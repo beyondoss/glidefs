@@ -32,7 +32,7 @@
 2.3	s3.2	-	-	-	-	-	-	n	CONF:2.3	[W2 LIVE] single PUT create-only; AlreadyExists -> HEAD -> stored
 2.4	s3.3	-	-	-	-	-	-	n	CONF:2.4	[W2 MISSING] cid = content id over (offset, hash, len, bytes) with the GLPK format version as a domain prefix
 2.5	s3.3	-	-	-	-	-	-	n	CONF:2.5	[W2 MISSING] small-path and multipart-path produce byte-identical objects (test + lemma)
-2.6	s3.4	-	-	-	-	-	-	n	CONF:2.6	[W2 CONTRADICTED] multipart completion is `If-None-Match: *` (C1-mp), no unconditional fallback
+2.6	s3.4	pack_put::after_exists	glidefs/src/block/content_store.rs::upload_pack	-	the_multipart_completion_is_create_only_on_the_pack_path	-	s3	n	CONF:2.6	[W2 WIRED, no model actor] every pack >= 5 MiB completes with `If-None-Match: *` through the one create-only uploader (parse_object_store::S3CreateOnly); 412 -> HEAD -> after_exists (same size: dedup hit, else error), the refused upload aborted; no unconditional fallback; mutant mut_multipart_unconditional (glidefs test, not a kernel mutant)
 2.7	s4.3	-	-	-	-	-	-	n	CONF:2.7	[W2 PROVEN-UNWIRED] restage after SlotLost
 2.8	s4.6	-	-	-	-	-	-	n	CONF:2.8	[W2 MISSING] metric `glidefs_gc_pending_unnamed_packs{state}` computed by every GC pass
 2.9	s1 (D14)	pack_window::pending_exec	-	-	-	-	-	n	CONF:2.9	[W2 LIVE] p/ packs need no marker or claim
@@ -49,7 +49,7 @@
 3.9	s6.5	-	-	-	-	-	-	n	CONF:3.9	[W3 PARTIAL] an unverified child is a Creating head completed or rolled back by the next create/attach (no TTL)
 3.10	s6.6	promote_plan::step	-	-	-	-	-	n	CONF:3.10	[W3 PARTIAL] promote_plan: GET S, tomb check, head, W-promote, PUT base (create-only, nonce), recheck, index CAS, rollback
 3.11	s6.6,s1	-	-	-	-	-	-	n	CONF:3.11	[W3 PARTIAL] base object = snapshot manifest + trailer {source (vol,inc,seq), attempt nonce}
-3.12	s1,s6.6	-	-	-	-	-	-	n	CONF:3.12	[W3 PARTIAL] image index `D/index/images/{name}.json`, kind-typed `Base{manifest} \
+3.12	s1,s6.6	promote_plan::index_plan	glidefs/src/block/router.rs::ExportRouter::index_image	-	a_well_formed_image_entry_of_either_kind_is_accepted_and_round_trips	-	s3	n	CONF:3.12	[W3 PARTIAL: `kind` stored (ImageEntry.kind), a read or write of an entry whose kind is not its manifest's is refused (mut_image_kind_unchecked, verus=- until a Verus kind-validator kernel); model + Verus mutant open] image index `D/index/images/{name}.json`, kind-typed `Base{manifest} \
 3.13	s11	-	-	-	-	-	-	n	CONF:3.13	[W3 CONTRADICTED] create+delete from a base W1 D1; fork from snapshot W2 R6 D1; promote W3 R6
 4.1	s1,s7.1	-	-	-	-	-	-	n	CONF:4.1	[W4 MISSING] snapshot object `s/{h}/{vol}/{inc}/{seq}` written after the cut_hw reserve
 4.2	s7.1	copy_verdict::cut_recheck	-	-	-	-	-	n	CONF:4.2	[W4 PROVEN-UNWIRED] cut recheck (`copy_verdict::cut_recheck`) after the snapshot lands; refused -> tomb
@@ -78,6 +78,6 @@
 5.10	s6.5 (extra)	gc_liveness::creating_head_reapable	glidefs/src/cli/gc.rs::reap_stale_creating_heads_at	models/src/v51.rs::Reaper::on_reply	a_failed_forks_forgotten_creating_head_is_reaped_once_stale	mut_creating_reaped_early	s3	y	-	[W5 PARTIAL] stale Creating heads reaped by wall-clock age
 6.1	s3.4,K11	store_probe::probe_step	-	-	-	-	-	n	CONF:6.1	[X LIVE] store probe covers C1, C2, C3, C1-mp, delete_if; fail closed at start
 6.2	s19 K1..K11	-	-	-	-	-	-	n	CONF:6.2	[X PARTIAL] Stateright harness calls the production kernels for every wired path (M1-M4, M6, M8-M10)
-6.3	s18	-	-	-	-	-	-	n	CONF:6.3	[X PARTIAL] `models/CORRESPONDENCE.md` rows map each model step to its production site
+6.3	s18	-	-	-	every_step_names_a_production_line_and_the_doc_is_current	-	-	n	CONF:6.3	[X PARTIAL: gate-correspondence.py (set check: no model transition without a row, no orphan row, one production line per row) is in CI; the doc render test runs under cargo] `models/CORRESPONDENCE.md` rows map each model step to its production site
 6.4	s10,s13	-	-	-	-	-	-	n	CONF:6.4	[X LIVE] crash replay of the head ops at every store-journal prefix
 7.2	T7.2	head_kernel::commit_needed	glidefs/src/head.rs::HeadHandle::commit	-	a_detach_after_a_write_lands_it	mut_commit_elided_when_manifest_moved,mut_cut_commit_elided,mut_commit_elided_when_not_live	-	n	T-8.2-writer-actor	[W3 P2] a commit that changes nothing (not a cut, the stored manifest, the held token) is not written; the model column opens with the T8.2 writer-actor refactor (models/src/v51.rs Writer restates the head body and cannot mint an Owned)

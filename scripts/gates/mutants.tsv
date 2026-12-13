@@ -154,6 +154,7 @@ mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
 mut_fork_recheck_ignores_source_head	y	kernels	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
+mut_fork_source_read_fabricated	-	glidefs:a_fork_of_a_purging_source_is_refused	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
 mut_g1_today	claimed	glidefs:test_g1_a_claimed_key_is_not_reused_by_a_writer	GATES-1
 mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
@@ -209,6 +210,7 @@ mut_json_deleted_is_conflict	y	kernels	-
 mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_keymap_insert_drops	y	kernels	-
+mut_image_kind_unchecked	-	glidefs:an_image_entry_of_the_wrong_kind_is_refused	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
@@ -239,7 +241,7 @@ mut_mp_abort_never_gives_up	-	kernels	-
 mut_mp_completing_not_aborted	-	kernels	-
 mut_mp_failed_abort_is_done	-	kernels	-
 mut_mp_open_not_aborted	-	kernels	-
-mut_multipart_probe_unconditional	-	glidefs:the_multipart_completion_is_create_only	-
+mut_multipart_unconditional	-	glidefs:the_multipart_completion_is_create_only	-
 mut_n10_ignores_replay_seq	claimed	kernels	GATES-1
 mut_n10_keeps_copy_on_fetch_error	-	kernels	-
 mut_n3_install_before_cas	claimed	kernels	GATES-1
@@ -294,10 +296,8 @@ mut_promote_admits_stale	-	kernels	-
 mut_promote_indexes_before_recheck	y	kernels	-
 mut_promote_no_recheck	y	kernels	-
 mut_promote_nonce_random	y	kernels	-
-mut_promote_raises_token	y	kernels	head_kernel
 mut_promote_retries_forever	y	kernels	-
 mut_promote_rollback_ignores_etag	y	kernels	-
-mut_promote_writes_manifest	y	kernels	head_kernel
 mut_publish_under_other_reservation	y	kernels	-
 mut_purge_absent_creates_head	y	kernels	-
 mut_purge_admits_foreign	y	kernels	-
@@ -450,4 +450,6 @@ mut_create_retry_adopts_other	y	kernels	-
 mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_drain_and_publish_is_refused	-
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
 mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-
+mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
+mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
 mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-

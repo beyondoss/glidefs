@@ -445,11 +445,11 @@ async fn claim_at_uses_the_callers_read_and_a_moved_head_is_raced() {
 }
 
 #[tokio::test]
-async fn a_clean_head_deletes_on_its_read_and_a_promoted_one_does_not() {
+async fn a_clean_head_deletes_on_its_read_and_a_cut_one_does_not() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    r.promote("vol", 10).await.unwrap();
+    a.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
     assert!(matches!(r.delete_clean("vol", inc, 10).await, Err(Error::Refused(Refusal::NotClean))));
     let c = created(&r, "other", 10).await;
     let inc = c.current().await.0.inc;
@@ -472,4 +472,97 @@ async fn an_ambiguous_delete_is_read_again_and_decided() {
     *m.lose.lock().unwrap() = true;
     assert!(r.delete_clean("other", inc, 10).await.unwrap());
     assert!(r.read("other").await.unwrap().is_none());
+}
+
+/// The sites in `src` (the production half of a source file: everything before its `#[cfg(test)]` module) whose enclosing `fn` mints an `Owned` from a read:
+/// a call of `adopt(` (the one wrapper over `head_kernel::attach`, `Owned::from_attach`), or of the kernel's `attach` / `from_attach` itself.
+fn mint_sites(src: &str) -> Vec<String> {
+    // The test module, not the first `#[cfg(test)]` item: a test-only helper above the code must not hide it.
+    let prod = src.split("#[cfg(test)]\nmod ").next().unwrap_or(src);
+    // `use glidefs_kernels::head_kernel::attach;` (or inside a braced list) makes a bare `attach(` the kernel's mint.
+    let direct = prod.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("use ") && l.contains("head_kernel::") && l.split(['{', '}', ',', ';', ' ', ':']).any(|w| w == "attach")
+    });
+    let mut sites = Vec::new();
+    let mut current = String::new();
+    for line in prod.lines() {
+        let t = line.trim_start();
+        if t.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = t.split("fn ").nth(1).filter(|_| t.contains("fn ") && !t.contains("\"")) {
+            current = rest.split(['(', '<']).next().unwrap_or("").to_string();
+        }
+        let bare_attach = t.contains("attach(") && !t.contains("_attach(") && !t.contains("::attach(") && !t.contains("fn attach") && !t.contains("pub use");
+        let calls = t.contains("adopt(") || t.contains("from_attach(") || t.contains("hk::attach(") || t.contains("head_kernel::attach(") || (direct && bare_attach);
+        let defines = t.contains("fn adopt(") || t.contains("pub async fn attach<") || t.contains("fn from_attach(");
+        if calls && !defines && current != "adopt" && !sites.contains(&current) {
+            sites.push(current.clone());
+        }
+    }
+    sites
+}
+
+/// DESIGN-v5.1 s2.1 (M8): `Owned::from_attach` is called at a short, named list of sites, so `step_owned` cannot be handed a version the writer did not write
+/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_on` (the
+/// attach/seize and the create; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
+/// `resume_claim` is the fourth site (DESIGN v5.2 W1-ROWS 1.4): a crashed purge's `Purging` head of the purge's own incarnation, no kernel step can re-write it.
+#[test]
+fn owned_is_minted_only_at_the_designed_sites() {
+    let mut elsewhere = Vec::new();
+    let mut scanned = 0;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![root.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "head.rs") && !p.ends_with("tests.rs") {
+                let src = std::fs::read_to_string(&p).unwrap();
+                scanned += 1;
+                if !mint_sites(&src).is_empty() {
+                    elsewhere.push(p.strip_prefix(&root).unwrap().display().to_string());
+                }
+            }
+        }
+    }
+    assert!(scanned > 20, "the walk read {scanned} source files under {}: it no longer finds the code", root.display());
+    assert!(elsewhere.is_empty(), "a mint site outside head.rs: {elsewhere:?}");
+    // The walk sees a direct import of the kernel's `attach` too (`use ...head_kernel::attach;` then `attach(&store)`): a bare call is a mint.
+    assert_eq!(mint_sites("use glidefs_kernels::head_kernel::attach;\nasync fn sneaky2() { let o = attach(&s).await; }"), ["sneaky2"]);
+    let head_rs = include_str!("../head.rs");
+    assert!(head_rs.contains("#[cfg(test)]\nmod tests"), "head.rs's test module marker moved: the walk would read test code as production");
+    let mut here = mint_sites(head_rs);
+    assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
+    here.sort();
+    assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
+}
+
+/// The walker has teeth: a fourth function that adopts a read is a site.
+#[test]
+fn the_mint_walk_sees_a_new_site() {
+    let src = "async fn create() { adopt(&f).await; }\nasync fn sneaky() {\n    let o = adopt(&r.fresh).await;\n}\n#[cfg(test)]\nmod tests { fn t() { adopt(&x); } }";
+    assert_eq!(mint_sites(src), ["create", "sneaky"]);
+}
+
+/// A resumed purge adopts a `Purging` head of its own incarnation only. Red under `mut_resume_claim_ignores_inc`.
+#[tokio::test]
+async fn a_resume_never_adopts_another_incarnation() {
+    let (r, _) = reg();
+    let a = created(&r, "resume-inc", 10).await;
+    let inc = a.current().await.0.inc;
+    r.claim("resume-inc", inc).await.unwrap();
+    assert!(r.resume_claim("resume-inc", inc).await.unwrap().is_some(), "the purge's own claim resumes");
+    assert!(matches!(r.resume_claim("resume-inc", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
+}
+
+/// A resumed purge never adopts a head that is not claimed. Red under `mut_resume_claim_adopts_live`.
+#[tokio::test]
+async fn a_resume_never_adopts_a_live_head() {
+    let (r, _) = reg();
+    let a = created(&r, "resume-live", 10).await;
+    let inc = a.current().await.0.inc;
+    assert!(r.resume_claim("resume-live", inc).await.unwrap().is_none());
 }

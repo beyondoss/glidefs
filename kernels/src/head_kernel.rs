@@ -11,7 +11,7 @@
 //!
 //! A head write is conditioned on a predecessor, and the type of the predecessor decides what the write may change:
 //!
-//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize, promote), none of which
+//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize), none of which
 //!   owns the manifest or `published`, so a CAS conditioned on a fresh read can never unname a block ([`thm_a_fresh_predecessor_never_moves_the_chain`]).
 //! * [`Owned`]: a version THIS writer wrote or adopted. Its field is private and it has NO public constructor: it is minted only inside this module,
 //!   by [`attach`] (a read of the store the writer adopts: the attach/seize, the create's completion, the handoff successor's adopt), by [`write`]
@@ -168,8 +168,6 @@ pub enum FreshEvent {
     Claim { inc: u128 },
     /// Owns `def`; the held token only has to pass the fence.
     Resize { inc: u128, held: u128, def: u128 },
-    /// Owns `indexed`; the held token only has to pass the fence.
-    Promote { inc: u128, held: u128 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +214,6 @@ pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { inc, .. } => inc,
         FreshEvent::Claim { inc } => inc,
         FreshEvent::Resize { inc, .. } => inc,
-        FreshEvent::Promote { inc, .. } => inc,
     }
 }
 
@@ -233,13 +230,12 @@ pub open spec fn ev_held_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { tok, .. } => tok,
         FreshEvent::Claim { .. } => 0,
         FreshEvent::Resize { held, .. } => held,
-        FreshEvent::Promote { held, .. } => held,
     }
 }
 
 /// The fresh events that write under the fence: they carry a held token that must not be below the stored one.
 pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
-    ev is Resize || ev is Promote
+    ev is Resize
 }
 
 pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
@@ -254,7 +250,6 @@ pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
         FreshEvent::Seize { tok, .. } => FreshEvent::Seize { inc, tok },
         FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
-        FreshEvent::Promote { held, .. } => FreshEvent::Promote { inc, held },
     }
 }
 
@@ -370,7 +365,7 @@ pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, h
         || (pred.life != Life::Live && !cfg!(feature = "mut_commit_elided_when_not_live"))
 }
 
-/// One write on any read: seize, claim, resize, promote. None owns the manifest or `published`.
+/// One write on any read: seize, claim, resize. None owns the manifest or `published`.
 pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, Refusal> {
     match gate_spec(pred, ev_inc_f(ev)) {
         Some(r) => Err(r),
@@ -396,16 +391,6 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         tok: if cfg!(feature = "mut_resize_raises_token") { held } else { pred.tok },
                         def,
                         indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
-                        ..pred
-                    }, pred.ver)),
-            },
-            FreshEvent::Promote { held, .. } => match fence_spec(pred, held) {
-                Some(r) => Err(r),
-                None => Ok(mk_checked(Head {
-                        ver: (pred.ver + 1) as u64,
-                        tok: if cfg!(feature = "mut_promote_raises_token") { held } else { pred.tok },
-                        indexed: true,
-                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
                         ..pred
                     }, pred.ver)),
             },
@@ -964,32 +949,10 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 }),
             },
         },
-        FreshEvent::Promote { inc, held } => match gate(pred, *inc) {
-            Some(x) => Err(x),
-            None => match fence(pred, *held) {
-                Some(x) => Err(x),
-                None => Ok(Checked {
-                    head: Head {
-                        fmt: pred.fmt,
-                        vol: pred.vol,
-                        inc: pred.inc,
-                        ver: pred.ver + 1,
-                        tok: if cfg!(feature = "mut_promote_raises_token") { *held } else { pred.tok },
-                        life: pred.life,
-                        def: pred.def,
-                        published: pred.published,
-                        cut_hw: pred.cut_hw,
-                        indexed: true,
-                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
-                    },
-                    cond: pred.ver,
-                }),
-            },
-        },
     }
 }
 
-/// One write on any read (seize, claim, resize, promote): none of them owns the manifest or `published`.
+/// One write on any read (seize, claim, resize): none of them owns the manifest or `published`.
 pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
     ensures
         r == step_fresh_spec(fr_head(*pred), *ev),
@@ -1235,7 +1198,7 @@ pub proof fn thm_step_preserves_validity(pred: Head, ev: OwnedEvent, ev2: FreshE
 }
 
 /// CE-B: each writer changes only the fields it owns; every other field is copied from `pred`. The token moves only for a commit (held, after the
-/// sync), a seize and a claim: a resize, a promote and a live never raise the fence.
+/// sync), a seize and a claim: a resize and a live never raise the fence.
 pub proof fn thm_step_keeps_unowned_fields(pred: Head, ev: OwnedEvent)
     requires
         step_owned_spec(pred, ev) is Ok,
@@ -1259,7 +1222,7 @@ pub proof fn thm_step_keeps_unowned_fields_fresh(pred: Head, ev: FreshEvent)
         !(ev is Claim) ==> made_f(pred, ev).life == pred.life,
         !(ev is Seize || ev is Claim) ==> made_f(pred, ev).tok == pred.tok,
         !(ev is Resize) ==> made_f(pred, ev).def == pred.def,
-        !(ev is Promote) ==> made_f(pred, ev).indexed == pred.indexed,
+        made_f(pred, ev).indexed == pred.indexed,
         ev is Seize ==> made_f(pred, ev).tok == ev_held_f(ev),
         ev is Claim ==> made_f(pred, ev).tok == TOK_MAX && made_f(pred, ev).life == Life::Purging,
 {
