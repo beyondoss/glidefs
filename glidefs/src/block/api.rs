@@ -5569,6 +5569,8 @@ mod tests {
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
+    /// The purge lost its image-entry sweep GET (nothing writes `index/images/{volume}`: GET 2 -> 1; the one left is the head the slow path claims on). The
+    /// HEAD of every purge row is the TEST store's conditional DELETE (`StoreCondDelete`: HEAD, compare, DELETE); production's S3 `If-Match` DELETE is one request.
     /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
@@ -5579,7 +5581,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 2, 2, 2, 0)),
+        ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
@@ -5590,7 +5592,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 2, 2, 2, 0)),
+        ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
