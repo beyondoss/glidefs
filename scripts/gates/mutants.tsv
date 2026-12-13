@@ -45,6 +45,7 @@ mut_cache_serves_unchecked	-	kernels	-
 mut_cgroup_failure_uncounted	-	glidefs:a_limit_or_kill_that_fails_is_counted	-
 mut_checkpoint_failure_uncounted	-	glidefs:a_failed_scheduler_checkpoint_is_counted	-
 mut_child_live_before_recheck	y	kernels	-
+mut_cid_no_domain	y	glidefs:a_content_id_is_domain_separated_by_the_pack_format_version	-
 mut_claim_admitted_on_creating	y	kernels	head_kernel
 mut_claim_collision_taken_back	y	kernels	-
 mut_claim_ignores_inc	y	kernels	head_kernel
@@ -153,6 +154,7 @@ mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
+mut_family_name_forgets_ix	y	glidefs:a_volume_named_for_a_key_family_is_refused	-
 mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
 mut_fast_delete_unconditional	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	-
 mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
@@ -288,6 +290,7 @@ mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_seq
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
 mut_pack_name_passes_held	-	glidefs:a_writer_whose_token_is_not_the_heads_names_nothing	-
+mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
 mut_pair_completes_foreign	y	kernels	-
 mut_pair_ignores_backend	y	kernels	-
 mut_pair_ignores_table_identity	y	kernels	-

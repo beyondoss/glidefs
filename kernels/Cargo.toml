@@ -77,6 +77,10 @@ mut_create_conflict_retries = []
 mut_halt_without_fence = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
+# pack_layout::cid_domain ignores the format version: Verus red on `thm_cids_of_different_format_versions_never_collide`; `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version`.
+mut_cid_no_domain = []
+# pack_layout::trailer writes nonzero reserved bytes: Verus red on `trailer`'s ensures; `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object`.
+mut_pack_trailer_diverges = []
 # manifest_cover: a flush that staged nothing evicts without a PUT although the in-memory manifest is ahead of the stored one: glidefs `write_cache::tests::a_failed_manifest_put_is_retried_before_any_block_is_evicted`.
 mut_new4_today = []
 # manifest_decode: any chunk size is written (truncated to u32): glidefs `volume_manifest::tests::a_chunk_size_the_format_cannot_hold_is_refused`.
@@ -161,7 +165,7 @@ mut_purge_gate_admits_packs = []
 mut_purge_refuses_d_keys = []
 # key_grammar::is_refused_fam (exec only): the gate refuses a manifest the spec set does not; Verus red on its `ensures r == purge_refused(f)`, `key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
 mut_purge_gate_family_set_drifts = []
-# key_grammar::family_name forgets "ix" (spec only): a volume named `ix` reads as a family; Verus red on `thm_no_volume_name_collides_with_a_family`.
+# key_grammar::family_name forgets "ix": a volume named `ix` reads as a free name; Verus red on `family_name_exec` / `thm_no_volume_name_collides_with_a_family`; Rust red in `block::router::tests::a_volume_named_for_a_key_family_is_refused`.
 mut_family_name_forgets_ix = []
 # key_grammar::shape_segs leaves out the owner markers' directory (`snapshot-owners`): a purge refuses a key it deletes today, no refusal changes; Verus red on `lemma_shape_tree` as called by `thm_the_keys_a_purge_deletes_today_are_allowed`; `kernels/tests/key_grammar.rs` the_purge_gate_refuses_what_only_gc_removes.
 mut_purge_shape_omits_owners = []
