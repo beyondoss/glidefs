@@ -2504,7 +2504,10 @@ impl ExportRouter {
                     let tok = stamp.map_or(held, |(g, l, _)| crate::block::fence::compose_token(g, l));
                     let bytes = vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                     let def = def_bytes(&config);
-                    match heads.create(&name, tok, crate::head::HeadLife::Live, def, bytes.into()).await {
+                    // `create_kernel::step(Req::Blank, ..)` decides the birth (DESIGN-v5.2 T1.2): no source, no recheck, so the head is PUT `Live`.
+                    let (_, born) = create_kernel::step(create_kernel::Req::Blank, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
+                    let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_blank_create_bypasses_step") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
+                    match heads.create(&name, tok, born_life, def, bytes.into()).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
                         Ok(crate::head::Created::Exists(_)) => return Err(RouterError::ContentStore(crate::head::Error::Exists.into())),
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),

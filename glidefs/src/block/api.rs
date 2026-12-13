@@ -4650,8 +4650,29 @@ mod tests {
         assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the child head is one PUT:\n{}", store.table());
         assert_eq!(store.count("HEAD", "manifests/bases/ubuntu"), 0, "a base fork rechecks nothing:\n{}", store.table());
         assert_eq!(store.total("HEAD"), 0, "{}", store.table());
+        // The per-op budget of a warm-or-cold base fork (the head PUT 2 -> 1 is the regression fix): the name's `export.json` GET, the image's
+        // entry, the base's manifest (a 200 on this first fork) and its boot-set (absent here) = 4 GETs; the head and the definition = 2 PUTs.
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 0, 2, 0), "{}", store.table());
+        // Liveness partner of the `bases/` refusal (`a_bases_manifest_name_is_refused`): the fork through `image:` is accepted and serves.
         let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// DESIGN-v5.2 T1.2: a blank create is born Live through `create_kernel::step(Req::Blank, ..)`: one head PUT, and the volume serves. Red under
+    /// `mut_blank_create_bypasses_step` (the head is left Creating, which is never served).
+    #[tokio::test]
+    async fn a_blank_create_is_born_live() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/blank1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let head = crate::head::key_of("blank1");
+        assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the head is one PUT:\n{}", store.table());
+        let hd = crate::head::HeadLife::Live;
+        let cs = crate::block::content_store::ContentStore::new(store.clone(), "test/exports/blank1");
+        let read = cs.heads().unwrap().read("blank1").await.unwrap().expect("the head");
+        assert_eq!(read.head().life, hd, "a blank create's head is Live");
     }
 
     /// DESIGN-v5.2 T1.2: a `bases/...` manifest name that did not come through `image:` is refused with 400: a snapshot entry that names a base's
