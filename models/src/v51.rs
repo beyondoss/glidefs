@@ -15,6 +15,7 @@ use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store, PURGING};
+use glidefs_kernels::cut_plan as cp;
 use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
 use glidefs_kernels::gc_liveness::creating_head_reapable;
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
@@ -400,12 +401,14 @@ pub struct Cutter {
     pc: Cpc,
     /// What the cut commit published: `(inc, published, packs)`.
     commit: Option<(u8, u8, PackSet)>,
+    /// `cut_plan`'s state: it decides the order of the cut's writes (the W-cut, then the snapshot PUT); the model issues what it asks for.
+    plan: cp::Cut,
     ok: bool,
 }
 
 impl Cutter {
     pub fn new(vol: u8) -> Role {
-        Role::Cutter(Cutter { after: None, vol, pc: Cpc::Get, commit: None, ok: false })
+        Role::Cutter(Cutter { after: None, vol, pc: Cpc::Get, commit: None, plan: cp::start(cp::Req { owned: false }).0, ok: false })
     }
     fn at(&self, pc: Cpc) -> Cutter {
         Cutter { pc, ..self.clone() }
@@ -428,15 +431,39 @@ impl Cutter {
                 if *tok == PURGING || *creating {
                     return self.at(Cpc::Done);
                 }
-                // W-cut: an empty commit when nothing is dirty, so every cut has its own `published` (s7.1).
+                // The flush ends clean (the model's writer commits every block it drops), so `cut_plan` asks for the W-cut: an empty commit when
+                // nothing is dirty, so every cut has its own `published` (s7.1).
+                let (plan, first) = cp::step(self.plan, cp::Obs::Flushed { wal: 0 }, true);
+                assert_eq!(first, cp::Next::Commit, "a cut commits before it puts any object");
                 let body = Body::Head { packs: *packs, inc: *inc, tok: *tok, published: published + 1, creating: false };
-                Cutter { commit: Some((*inc, published + 1, *packs)), pc: Cpc::Cut { etag: *etag, body }, ..self.clone() }
+                Cutter { plan, commit: Some((*inc, published + 1, *packs)), pc: Cpc::Cut { etag: *etag, body }, ..self.clone() }
             }
             (Cpc::Get, _) => self.at(Cpc::Done),
-            (Cpc::Cut { .. }, Reply::PutOk { .. }) => self.at(Cpc::Put),
-            (Cpc::Cut { .. }, _) => self.at(Cpc::Done),
-            (Cpc::Put, Reply::PutOk { .. }) => self.at(Cpc::Recheck),
-            (Cpc::Put, _) => self.at(Cpc::Done),
+            (Cpc::Cut { .. }, Reply::PutOk { .. }) => {
+                // The head applied the commit: `published` is its slot and the commit set `cut_hw` to it (`head_kernel::thm_every_cut_has_its_own_commit`).
+                let (_, published, _) = self.commit.expect("a cut commit");
+                let (plan, next) = cp::step(self.plan, cp::Obs::Committed { published: u64::from(published), cut_hw: u64::from(published) }, true);
+                match next {
+                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
+                }
+            }
+            (Cpc::Cut { .. }, _) => Cutter { plan: cp::step(self.plan, cp::Obs::Err, true).0, ..self.at(Cpc::Done) },
+            (Cpc::Put, Reply::PutOk { .. }) => {
+                let (plan, next) = cp::step(self.plan, cp::Obs::Put, true);
+                match next {
+                    cp::Next::Done { persisted: true, .. } => Cutter { plan, ..self.at(Cpc::Recheck) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
+                }
+            }
+            (Cpc::Put, _) => {
+                // A refused create-only PUT: `cut_plan` sends it again until its bound, then reports the snapshot not persisted.
+                let (plan, next) = cp::step(self.plan, cp::Obs::Err, true);
+                match next {
+                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
+                }
+            }
             (Cpc::Recheck, r) => {
                 let (inc0, published0, packs0) = self.commit.expect("a cut commit");
                 let head = match r {

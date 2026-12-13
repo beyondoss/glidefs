@@ -596,20 +596,21 @@ impl WriteCache<Active> {
     }
 
     /// The cut's final commit (`W-cut`, DESIGN-v5.1 s7.1): a commit of the live manifest that sets `cut_hw`, made even when no block is dirty
-    /// (CE-11). Returns its slot, the `published` the head holds after it; that slot, and nothing else, names the cut
-    /// (`head_kernel::cut_slot`). Callers hold `flush_lock`.
+    /// (CE-11). Returns the head's `published` and `cut_hw` after it; `cut_plan` names the cut by the slot it licenses
+    /// (`head_kernel::cut_slot`) and refuses a commit whose `cut_hw` is below it. Callers hold `flush_lock`.
     async fn commit_cut(
         &self,
         _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-    ) -> Result<u64, CacheError> {
+    ) -> Result<(u64, u64), CacheError> {
         // Mutant `mut_hop_snapshot_before_head`: the cut commits nothing here; it names the slot its late commit will take.
         if cfg!(feature = "mut_hop_snapshot_before_head") {
-            return Ok(self.inner.pack_slot.lock().as_ref().map_or(0, |s| s.published) + 1);
+            let slot = self.inner.pack_slot.lock().as_ref().map_or(0, |s| s.published) + 1;
+            return Ok((slot, slot));
         }
         match self.commit_head(content_store, volume_manifest, true).await {
-            Ok(Some(done)) => Ok(done.published),
+            Ok(Some(done)) => Ok((done.published, done.cut_hw)),
             Ok(None) => Err(CacheError::NoHead),
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
             Err(e) => Err(e),
@@ -2526,96 +2527,130 @@ impl WriteCache<Active> {
             }
         }
 
-        if cfg!(feature = "mut_hop_snapshot_before_head") {
-            DEFER_HEAD_COMMIT.store(true, Ordering::SeqCst);
-        }
-        let flushed = self
-            .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
-            .await;
-        DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
-        let (stats, wal_cutpoint) = flushed?;
-        // The cut's final commit (W-cut), made even when no block was dirty. Its slot names everything the cut writes; the WAL counter
-        // names nothing in the store (DESIGN-v5.2-delta T2.2a).
-        let published = self.commit_cut(&hold, content_store, volume_manifest).await?;
-        let seq_cutpoint = glidefs_kernels::head_kernel::cut_slot(published, wal_cutpoint);
-
-        let manifest_bytes = volume_manifest.read().serialize()?;
-        let manifest_etag = match self.head_handle() {
-            Some(h) => Some(h.etag().await),
-            None => None,
-        };
-
-        // An owned cut writes only while its request is younger than the bound, checked here under the lock before each write: a closed
-        // tag's marker is removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
+        // The cut's writes are decided by `cut_plan` (DESIGN-v5.2-delta T2.2): this loop issues what it says and feeds back what the store said.
+        // An owned cut writes only while its request is younger than the bound, checked under the lock before each write: a closed tag's marker is
+        // removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
         // (`glidefs_kernels::snapshot_owner::a_removed_closed_marker_has_no_late_cut_to_stop`).
-        let may_write = |started: std::time::Instant| {
-            owner.is_none()
-                || glidefs_kernels::snapshot_owner::cut_may_write(
-                    started.elapsed().as_secs(),
-                    glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS,
-                )
-        };
-        if !may_write(started) {
-            return Err(CacheError::OwnedCutExpired);
-        }
-        if let Some(owner) = owner {
-            self.put_cut_marker(&hold, content_store, owner, seq_cutpoint).await?;
-        }
-        if !may_write(started) {
-            return Err(CacheError::OwnedCutExpired);
-        }
-
-        let snapshot_persisted = {
-            let mut persisted = false;
-            let mut acked = None;
-            for attempt in 0..3u32 {
-                if !may_write(started) {
-                    return Err(CacheError::OwnedCutExpired);
-                }
-                match self.put_cut_manifest(&hold, content_store, seq_cutpoint, manifest_bytes.clone()).await {
-                    Ok(put) => {
-                        persisted = true;
-                        acked = put.manifest;
-                        break;
+        use glidefs_kernels::cut_plan::{start, step, Fail, Next, Obs, Req};
+        let mut stats = FlushStats::default();
+        let mut manifest_bytes = Vec::new();
+        let mut manifest_etag = None;
+        let mut acked_manifest = None;
+        let mut error: Option<CacheError> = None;
+        let (mut cut, mut next) = start(Req { owned: owner.is_some() });
+        loop {
+            let obs = match next {
+                Next::Flush => {
+                    if cfg!(feature = "mut_hop_snapshot_before_head") {
+                        DEFER_HEAD_COMMIT.store(true, Ordering::SeqCst);
                     }
-                    // A refused cut whose take-back is owed fails loudly (the snapshot is hidden from list and fork until the delete lands, and
-                    // `glidefs_take_back_failed_total` counts it); one whose take-back landed is a visible, cleaned-up failure: not persisted.
-                    Err(CutPutError::Unfenced { owed: true, error }) => {
-                        tracing::error!(sequence = seq_cutpoint, error = %error, "cut refused and its snapshot could not be taken back");
-                        return Err(CacheError::CutUnfenced { sequence: seq_cutpoint });
-                    }
-                    Err(CutPutError::Unfenced { .. }) => break,
-                    Err(CutPutError::Put(e)) => {
-                        warn!(
-                            error = %e, sequence = seq_cutpoint, attempt = attempt + 1,
-                            "failed to persist versioned snapshot, retrying"
-                        );
-                        if attempt < 2 {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                100 * (1 << attempt),
-                            ))
-                            .await;
+                    let flushed = self
+                        .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
+                        .await;
+                    DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
+                    match flushed {
+                        Ok((s, wal)) => {
+                            stats = s;
+                            Obs::Flushed { wal }
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            Obs::Err
                         }
                     }
                 }
-            }
-            (persisted, acked)
-        };
-        let (snapshot_persisted, acked_manifest) = snapshot_persisted;
-        // Mutant `mut_hop_snapshot_before_head`: the head commits only now, after the snapshot that names its packs has landed.
-        if cfg!(feature = "mut_hop_snapshot_before_head") {
-            self.publish_live(content_store, volume_manifest).await?;
+                Next::Commit => match self.commit_cut(&hold, content_store, volume_manifest).await {
+                    Ok((published, cut_hw)) => match volume_manifest.read().serialize() {
+                        Ok(bytes) => {
+                            manifest_bytes = bytes;
+                            manifest_etag = match self.head_handle() {
+                                Some(h) => Some(h.etag().await),
+                                None => None,
+                            };
+                            Obs::Committed { published, cut_hw }
+                        }
+                        Err(e) => {
+                            error = Some(e.into());
+                            Obs::Err
+                        }
+                    },
+                    Err(e) => {
+                        error = Some(e);
+                        Obs::Err
+                    }
+                },
+                Next::PutMarker { slot } => {
+                    // `owner` is set: the plan emits a marker only for an owned cut.
+                    let put = match owner {
+                        Some(owner) => self.put_cut_marker(&hold, content_store, owner, slot).await,
+                        None => Err(CacheError::CutPlanProtocol),
+                    };
+                    match put {
+                        Ok(()) => Obs::Put,
+                        Err(e) => {
+                            error = Some(e);
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::PutSnapshot { slot } => {
+                    // A failed PUT is sent again after a doubling wait (100 ms, 200 ms).
+                    if cut.failed > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
+                    }
+                    match self.put_cut_manifest(&hold, content_store, slot, manifest_bytes.clone()).await {
+                        Ok(put) => {
+                            acked_manifest = put.manifest;
+                            Obs::Put
+                        }
+                        // A refused cut whose take-back is owed fails loudly (the snapshot is hidden from list and fork until the delete lands, and
+                        // `glidefs_take_back_failed_total` counts it); one whose take-back landed is a visible, cleaned-up failure: not persisted.
+                        Err(CutPutError::Unfenced { owed, error: e }) => {
+                            if owed {
+                                tracing::error!(sequence = slot, error = %e, "cut refused and its snapshot could not be taken back");
+                            }
+                            Obs::Unfenced { owed }
+                        }
+                        Err(CutPutError::Put(e)) => {
+                            warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to persist versioned snapshot");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::Done { slot, persisted } => {
+                    if !persisted {
+                        acked_manifest = None;
+                    }
+                    // Mutant `mut_hop_snapshot_before_head`: the head commits only now, after the snapshot that names its packs has landed.
+                    if cfg!(feature = "mut_hop_snapshot_before_head") {
+                        self.publish_live(content_store, volume_manifest).await?;
+                    }
+                    return Ok(SnapshotResult {
+                        manifest_etag,
+                        sequence: slot,
+                        snapshot_persisted: persisted,
+                        acked_manifest,
+                        stats,
+                        manifest_bytes,
+                        already_cut: false,
+                    });
+                }
+                Next::Fail(f) => {
+                    return Err(error.take().unwrap_or(match f {
+                        Fail::Expired => CacheError::OwnedCutExpired,
+                        Fail::Unfenced => CacheError::CutUnfenced { sequence: cut.slot },
+                        Fail::NotACut => CacheError::CutNotCommitted,
+                        Fail::Flush | Fail::Commit | Fail::Marker | Fail::Protocol | Fail::Ended => CacheError::CutPlanProtocol,
+                    }));
+                }
+            };
+            let may_write = owner.is_none()
+                || glidefs_kernels::snapshot_owner::cut_may_write(
+                    started.elapsed().as_secs(),
+                    glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS,
+                );
+            (cut, next) = step(cut, obs, may_write);
         }
-
-        Ok(SnapshotResult {
-            manifest_etag,
-            sequence: seq_cutpoint,
-            snapshot_persisted,
-            acked_manifest,
-            stats,
-            manifest_bytes,
-            already_cut: false,
-        })
     }
 
     /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
