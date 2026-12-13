@@ -261,6 +261,25 @@ async fn a_dead_peers_last_commit_is_slot_lost_once_then_a_second_is_a_live_peer
     assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
 }
 
+/// A live second writer at the same token halts at its second foreign commit, LOUDLY: the metric `glidefs_same_token_live_peer_total{volume}` counts it
+/// and the exposition carries it (the alert pages on it). Red under `mut_live_peer_silent` (the kernel ends a live peer as a quiet `Halt`).
+#[tokio::test]
+async fn a_live_peer_halts_loudly_and_is_counted_per_volume() {
+    let (r, _) = reg();
+    let a = created(&r, "livepeer-vol", 10).await;
+    let dead = r.attach("livepeer-vol", 10).await.unwrap();
+    dead.commit(commit("peer1", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine", 10)).await, Err(Error::SlotLost(_))));
+    a.commit(commit("peer1+mine", 10)).await.unwrap();
+    assert_eq!(live_peer_count("livepeer-vol"), 0, "a slot lost is not a live peer");
+    r.attach("livepeer-vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
+    assert_eq!(live_peer_count("livepeer-vol"), 1);
+    let mut out = String::new();
+    write_prometheus(&mut out);
+    assert!(out.contains("glidefs_same_token_live_peer_total{volume=\"livepeer-vol\"} 1"), "{out}");
+}
+
 #[tokio::test]
 async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
     let (r, _) = reg();
