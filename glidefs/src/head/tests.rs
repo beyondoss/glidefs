@@ -132,6 +132,19 @@ fn commit(m: &str, held: u128) -> Commit {
     Commit { manifest: b(m), held, cut: false, keys: vec![] }
 }
 
+/// The head's key is `key_grammar`'s `P/h/{h}/{vol}` (s1): it parses back as a head of that volume, and is the key this store always used.
+#[test]
+fn a_head_key_is_the_grammars_and_parses_back() {
+    use glidefs_kernels::key_grammar::{Fam, parse};
+    let rel = key_of("vol1");
+    let h = blake3::hash(b"vol1");
+    assert_eq!(rel, format!("h/{:02x}{:02x}/vol1", h.as_bytes()[0], h.as_bytes()[1]));
+    let full = format!("db/exports/p/{rel}");
+    let p = parse(b"db/exports/p", b"db", full.as_bytes());
+    assert!(matches!(p.fam, Fam::Head), "{full}");
+    assert_eq!(p.vol_of(full.as_bytes()), b"vol1");
+}
+
 #[test]
 fn the_codec_round_trips_and_refuses_a_foreign_body() {
     let h = Head {

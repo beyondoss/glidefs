@@ -1752,6 +1752,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_take_back_failed_total Deletes of an object whose PUT errored (so it may have landed) that failed too; the key stays owed and is retried");
                 let _ = writeln!(output, "# TYPE glidefs_take_back_failed_total counter");
                 let _ = writeln!(output, "glidefs_take_back_failed_total {}", crate::block::content_store::take_backs_failed());
+                let _ = writeln!(output, "# HELP glidefs_slot_lost_unreadable_total Writers fenced because the stored manifest of a slot-lost commit could not be read");
+                let _ = writeln!(output, "# TYPE glidefs_slot_lost_unreadable_total counter");
+                let _ = writeln!(output, "glidefs_slot_lost_unreadable_total {}", crate::block::content_store::slot_lost_unreadable());
             }
             {
                 use crate::block::pack::{ABORT_ABANDONED, ABORT_ABORTED, ABORT_RETRIED, ABORT_SHUTDOWN_PENDING, ABORT_UNSCHEDULED};
