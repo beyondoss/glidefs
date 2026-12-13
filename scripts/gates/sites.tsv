@@ -197,8 +197,6 @@ failloud	glidefs/src/block/router.rs	rollback_unanswered_create	log_only	1	ok	-	
 failloud	glidefs/src/cli/gc.rs	reap_stale_creating_heads_at	log_only	2	ok	-	visible: the failure is counted (creating_heads_failed, in the GC report); the head stays a root and the next pass retries it
 failloud	glidefs/src/block/router.rs	finish_late_register	log_only	1	ok	-	visible: metric UNREGISTER_FAILURES counts the failed delete of a late register's device and the error log names it; the name is released either way
 failloud	glidefs/src/cli/gc/pass.rs	get_head	ok_discard	1	ok	-	visible: error `.ok()` is a UTF-8 check of a volume name, not an effect: a bad name is `GetErr` and the pass has no verdict
-failloud	glidefs/src/cli/gc/pass.rs	get_object	log_only	2	ok	-	visible: error GetErr/NotFound go to the kernel, which ends the pass with no verdict (counted pass_no_verdict, the run exits non-zero)
+failloud	glidefs/src/cli/gc/pass.rs	get_object	log_only	1	ok	-	visible: error GetErr/NotFound go to the kernel, which ends the pass with no verdict (counted pass_no_verdict, the run exits non-zero)
 failloud	glidefs/src/cli/gc/pass.rs	head	log_only	1	ok	-	visible: error a failed HEAD is `GetErr`: the kernel ends the pass with no verdict (counted pass_no_verdict, the run exits non-zero)
-failloud	glidefs/src/cli/gc/pass.rs	path	ok_discard	1	ok	-	visible: error `.ok()` is a UTF-8 check of a key: a bad key is `GetErr`, the pass has no verdict
 failloud	glidefs/src/cli/gc/pass.rs	put_create	log_only	1	ok	-	visible: error a PUT that is neither applied nor existing is `Refused`/`Ambiguous` to the kernel, which re-reads or ends with no verdict
-failloud	glidefs/src/cli/gc/pass.rs	send_delete	log_only	1	ok	-	visible: error a failed DELETE is returned in `failed`: the kernel counts it (pass_deletes_failed) and keeps the key for the next run
