@@ -1064,6 +1064,8 @@ impl Actor for Role {
             Role::Forker(a) => a.packs,
             // The pack an uploaded-but-uncommitted flush holds is pending (`pack_window::pending`: its slot is not yet passed) until the commit or the next pass.
             Role::Adder(a) if !matches!(a.pc, Apc::Done) => a.staged.map_or(0, bit),
+            // The flush's packs are uploaded and pending until its head commit names them (the `m/` PUT, when it spills, comes first).
+            Role::Spiller(a) if !matches!(a.pc, Spc::Done) => a.packs,
             _ => 0,
         }
     }
