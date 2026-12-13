@@ -1529,7 +1529,7 @@ where
                 },
                 _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
             };
-            let removed = if purge { router.purge_export_at(name, pool, generation, lease_revision, expect).await } else { router.detach_export(name).await };
+            let removed = if purge { router.purge_export_at(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await } else { router.detach_export(name).await };
             match removed {
                 Ok(()) => json_response(
                     StatusCode::OK,

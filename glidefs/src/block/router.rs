@@ -829,6 +829,8 @@ pub struct ExportRouter {
     /// The purge claims this process made (`W-claim`, the head `Purging`): the purge's own version, which its last step deletes
     /// (`purge_s3_state`). A purge in another process, or after a restart, resumes the claim from the head (`HeadRegister::resume_claim`).
     purge_claims: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Claim>>,
+    /// The incarnation a purge of a name began on (the caller's record): `resume_claim` adopts a `Purging` head of this incarnation and no other.
+    purge_incs: parking_lot::Mutex<std::collections::HashMap<String, u128>>,
     /// A conditional purge's one read of a head with nothing to clean: `purge_head` deletes on it (`HeadRegister::delete_clean_at`), never re-reading.
     purge_clean_reads: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Read>>,
     /// Cleanups of failed creates and purges that could not finish after the store's retries, by name: owed, replayed by [`Self::settle_owed`]
@@ -1225,6 +1227,7 @@ impl ExportRouter {
             local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            purge_incs: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_clean_reads: parking_lot::Mutex::new(std::collections::HashMap::new()),
             owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
             owed_journal,
@@ -1929,7 +1932,14 @@ impl ExportRouter {
         let owed = self.purge_claims.lock().remove(name);
         let claim = match owed {
             Some(c) => Some(c),
-            None => match heads.resume_claim(name).await.map_err(map_err)? {
+            None => match heads.resume_claim(name, match self.purge_incs.lock().remove(name) {
+                Some(i) => i,
+                // No purge began on a known incarnation (an owed sweep): the incarnation the head stands at is the one resumed.
+                None => match heads.read(name).await.map_err(map_err)? {
+                    Some(r) => r.head().inc,
+                    None => return Ok(()),
+                },
+            }).await.map_err(map_err)? {
                 Some(c) => Some(c),
                 // The claim is on the version just read (`claim_at`), so it names the incarnation read and no other: a head moved since is
                 // `Raced`, loud, and the redelivered purge decides again.
@@ -5462,7 +5472,7 @@ impl ExportRouter {
             } else {
                 self.owed_attempts.fetch_add(1, Ordering::Relaxed);
                 let done = if c.purge {
-                    self.purge_export_at(&c.name, &c.pool, c.generation, c.lease_revision, None).await
+                    self.purge_export_at(&c.name, &c.pool, c.generation, c.lease_revision, None, None).await
                 } else {
                     self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }).await
                 };
@@ -5799,15 +5809,19 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, the store state is still swept.
     pub async fn purge_export(&self, name: &str, generation: u64, lease_revision: u64) -> Result<(), RouterError> {
-        self.purge_export_at(name, name, generation, lease_revision, None).await
+        self.purge_export_at(name, name, generation, lease_revision, None, None).await
     }
 
     /// [`Self::purge_export`] of the volume at `pool`: the caller's pool, never one found by name (T4.12).
-    pub async fn purge_export_at(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>) -> Result<(), RouterError> {
+    pub async fn purge_export_at(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<(), RouterError> {
         validate_export_name(name)?;
         self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), None, expect).await?;
+        if let Some(i) = inc {
+            self.purge_incs.lock().insert(name.to_string(), i);
+        }
         use glidefs_kernels::object_owner::Owed;
         let purged = self.remove_export_at(name, true, Some(pool)).await;
+        self.purge_incs.lock().remove(name);
         let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
         match &purged {
             Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),

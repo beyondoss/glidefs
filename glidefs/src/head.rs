@@ -552,10 +552,17 @@ impl HeadRegister {
 
     /// The claim a purge made before it crashed: the head stands `Purging` (a redelivered purge). `None`: no head, or one that is not claimed.
     /// The claim is this purge's own (nothing else writes a `Purging` head), so it is adopted as `V_own` for the delete that ends the purge.
-    pub async fn resume_claim(&self, name: &str) -> Result<Option<Claim>> {
+    ///
+    /// The fourth `Owned` mint site (W1 row 1.4), legitimate only for a `Purging` head OF THE PURGE'S INCARNATION: `expected_inc` is the one the purge
+    /// began on, and a `Purging` head of another is [`hk::Refusal::WrongIncarnation`] with nothing adopted. The `Owned` is sealed inside the [`Claim`]
+    /// (a private field): only `delete_claimed` reaches it, so it can never carry a commit, a cut or a live.
+    pub async fn resume_claim(&self, name: &str, expected_inc: u128) -> Result<Option<Claim>> {
         let Some(r) = self.read(name).await? else { return Ok(None) };
-        if r.head().life != Life::Purging {
+        if r.head().life != Life::Purging && !cfg!(feature = "mut_resume_claim_adopts_live") {
             return Ok(None);
+        }
+        if r.head().inc != expected_inc && !cfg!(feature = "mut_resume_claim_ignores_inc") {
+            return Err(Error::Refused(hk::Refusal::WrongIncarnation));
         }
         Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag }))
     }

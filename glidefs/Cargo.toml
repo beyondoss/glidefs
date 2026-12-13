@@ -323,6 +323,12 @@ mut_ddb_probe_skips_protection = ["glidefs-kernels/mut_ddb_probe_skips_protectio
 mut_m404_is_lineage_lost = ["glidefs-kernels/mut_m404_is_lineage_lost"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
+# resume_claim adopts a Purging head of ANY incarnation: `head::tests::a_resume_never_adopts_another_incarnation` must fail.
+mut_resume_claim_ignores_inc = []
+# resume_claim adopts a head that is not Purging: `head::tests::a_resume_never_adopts_a_live_head` must fail.
+mut_resume_claim_adopts_live = []
+# A head write runs under the configured request bound, not 10 s: `metastore::objects::hygiene_tests::a_head_write_is_bounded_at_ten_seconds` must fail.
+mut_head_write_unbounded = []
 mut_ddb_eventual_read = []
 mut_create_ungated = []
 mut_resolve_ungated = []
