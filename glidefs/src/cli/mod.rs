@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub mod bless;
 pub mod gc;
 pub mod handoff_cmd;
+pub mod metastore;
 pub mod profile;
 pub mod push;
 pub mod server;
@@ -146,6 +147,11 @@ pub enum Commands {
         #[arg(long)]
         quarantine: Vec<String>,
     },
+    /// Metadata store operator acts.
+    Metastore {
+        #[command(subcommand)]
+        command: MetastoreCommand,
+    },
     /// Profile a blessed base's boot working set (off the bless critical path).
     ///
     /// Runs the base's entrypoint once inside an isolation sandbox over a
@@ -192,6 +198,25 @@ pub enum Commands {
         /// Cap on captured blocks.
         #[arg(long, default_value = "200000")]
         max_blocks: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MetastoreCommand {
+    /// Pair the configured DynamoDB table with this pool's S3 metastore (run once, before the first `glidefs run`).
+    ///
+    /// Writes the pairing sentinel to the table and to the storage URL's `metastore/store.pair`. Idempotent: a re-run on the same pair changes
+    /// nothing, and a re-run after a crash between the two writes completes the missing one. Refuses (non-zero, reason on stderr) a table or pool
+    /// already paired to something else, a pool whose head store is not empty, and a config that is not `backend = "dynamodb"`.
+    Pair {
+        /// Config file (storage URL, credentials and `[metastore]`)
+        #[arg(short, long)]
+        config: PathBuf,
+        /// The FA-operator re-pair instead: rewrite both sentinels with the table's current id and a new E ("the table was restored, I accept the
+        /// loss"; also the way out of a table whose sentinel has no S3 copy). Refuses a pool whose S3 side holds heads, an unreadable or
+        /// other-backend sentinel and a pool with no sentinel at all (that is the plain `pair`); a pair that already matches is left alone.
+        #[arg(long)]
+        repair: bool,
     },
 }
 

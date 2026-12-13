@@ -9,7 +9,8 @@
 //! Abstractions (each over-approximates the production schedules, never under):
 //! * a bulk DELETE of up to 1000 keys is one DELETE per key, in the kernel's order, each its own step (`Op::Delete`);
 //! * a process reads and writes through single-key calls and one LIST page per step, as in `gc.rs`;
-//! * a writer drops packs through a head CAS (`published + 1`); the Add path (`may_name`, `head_kernel`) is not modelled here.
+//! * a writer drops packs through a head CAS (`published + 1`); the Add path is the `Adder`: one pack at slot `published + 1`, a head CAS naming it,
+//!   and after a refusal `manifest_publish::restage_plan` decides whether to upload it again (`may_name` itself is not modelled).
 use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
@@ -178,9 +179,9 @@ impl Collector {
             Body::Head { packs, inc, tok, published, .. } => {
                 Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs), spill: None }
             }
-            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs), spill: None },
+            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
             Body::Rec => Dec::Record,
-            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs), spill: None },
+            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
             _ => {
                 let _ = key;
                 Dec::Undecodable
@@ -297,6 +298,83 @@ impl Writer {
             // Refused: the head moved; read it again.
             (Wpc::Put { .. }, _) => Reacted::from(Writer { pc: Wpc::Get, ..self.clone() }),
             (Wpc::Done, _) => Reacted::from(self.clone()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Adder: a commit that names a new pack, and the re-stage after a lost slot (`manifest_publish::restage_plan`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Apc {
+    Get,
+    PackPut { etag: u32, pack: u8, body: Body },
+    Commit { etag: u32, body: Body },
+    Done,
+}
+
+/// The guest wrote a block and flushed: the writer uploads a pack at the slot after the head's `published` and commits a head naming it. When the
+/// commit is refused (another commit moved the head) it reads the head again and asks the production kernel which of its blocks to upload again:
+/// `restage_plan` over the packs the stored head names and its one block, whose key is the pack it uploaded. Named by the stored head: done. Not
+/// named: upload again at the new slot. (The pack key digest is the model's pack index: injective, as `LocalBlock::key` requires.)
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Adder {
+    after: Option<usize>,
+    vol: u8,
+    /// The pack the writer's block was last uploaded in, unnamed so far.
+    staged: Option<u8>,
+    pc: Apc,
+}
+
+impl Adder {
+    pub fn new(vol: u8) -> Role {
+        Role::Adder(Adder { after: None, vol, staged: None, pc: Apc::Get })
+    }
+    fn moves(&self) -> Vec<Move<Adder>> {
+        match &self.pc {
+            Apc::Get => vec![Move::call(Site::V51AdderGet, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Apc::PackPut { pack, .. } => vec![Move::call(Site::V51AdderPackPut, Op::Put { key: Key::pack(*pack), body: Body::Pack, cond: Cond::Create }, self.clone())],
+            Apc::Commit { etag, body } => {
+                vec![Move::call(Site::V51AdderCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())]
+            }
+            Apc::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Reacted<Adder> {
+        use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
+        let done = |note| Reacted { to: Adder { pc: Apc::Done, ..self.clone() }, note };
+        match (&self.pc, reply) {
+            (Apc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
+                if *tok == PURGING || *creating || *published >= 15 {
+                    return done(None);
+                }
+                if let Some(m) = self.staged {
+                    let stored: Vec<u128> = packs_of(*packs).into_iter().map(u128::from).collect();
+                    let local = [LocalBlock { block: 0, state: BlockState::Syncing, key: Some(u128::from(m)) }];
+                    if restage_plan(&stored, &local).is_empty() {
+                        return done(None);
+                    }
+                }
+                // The slot after `published` is pack `published` (`real`: pack `p` is slot `p + 1`).
+                let pack = *published;
+                let body = Body::Head { packs: packs | bit(pack), inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Reacted::from(Adder { staged: Some(pack), pc: Apc::PackPut { etag: *etag, pack, body }, ..self.clone() })
+            }
+            (Apc::Get, _) => done(None),
+            // `Refused`: the key exists, one byte string (`pack_put::after_exists`): stored.
+            (Apc::PackPut { etag, body, .. }, Reply::PutOk { .. } | Reply::Refused) => Reacted::from(Adder { pc: Apc::Commit { etag: *etag, body: body.clone() }, ..self.clone() }),
+            (Apc::PackPut { .. }, _) => done(None),
+            (Apc::Commit { body, .. }, Reply::PutOk { .. }) => {
+                let packs = match body {
+                    Body::Head { packs, .. } => *packs,
+                    _ => 0,
+                };
+                done(Some(Note::Acked { vol: self.vol, packs: self.staged.map_or(0, bit) & packs }))
+            }
+            // Refused: the head moved; read it again.
+            (Apc::Commit { .. }, _) => Reacted::from(Adder { pc: Apc::Get, ..self.clone() }),
+            (Apc::Done, _) => Reacted::from(self.clone()),
         }
     }
 }
@@ -608,6 +686,7 @@ impl Reaper {
 pub enum Role {
     Collector(Collector),
     Writer(Writer),
+    Adder(Adder),
     Cutter(Cutter),
     Forker(Forker),
     Purger(Purger),
@@ -638,6 +717,7 @@ impl Role {
     pub fn after(mut self, slot: usize) -> Role {
         match &mut self {
             Role::Writer(a) => a.after = Some(slot),
+            Role::Adder(a) => a.after = Some(slot),
             Role::Cutter(a) => a.after = Some(slot),
             Role::Forker(a) => a.after = Some(slot),
             Role::Purger(a) => a.after = Some(slot),
@@ -653,6 +733,7 @@ impl Actor for Role {
         match self {
             Role::Collector(a) => lift(a.moves(), Role::Collector),
             Role::Writer(a) => lift(a.moves(), Role::Writer),
+            Role::Adder(a) => lift(a.moves(), Role::Adder),
             Role::Cutter(a) => lift(a.moves(), Role::Cutter),
             Role::Forker(a) => lift(a.moves(), Role::Forker),
             Role::Purger(a) => lift(a.moves(), Role::Purger),
@@ -666,6 +747,10 @@ impl Actor for Role {
             Role::Writer(a) => {
                 let r = a.on_reply(reply);
                 Reacted { to: Role::Writer(r.to), note: r.note }
+            }
+            Role::Adder(a) => {
+                let r = a.on_reply(reply);
+                Reacted { to: Role::Adder(r.to), note: r.note }
             }
             Role::Cutter(a) => Role::Cutter(a.on_reply(reply)).into(),
             Role::Forker(a) => Role::Forker(a.on_reply(reply)).into(),
@@ -686,6 +771,7 @@ impl Actor for Role {
             // A writer, cutter or purger that loses an answer reads the head again or gives up; a fork leaves what it did (it is not
             // committed, so nothing is owed to it).
             Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, ..a.clone() }),
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
@@ -698,6 +784,8 @@ impl Actor for Role {
         match self {
             Role::Collector(a) => Role::Collector(a.restart()),
             Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            // A restarted process remembers no staged pack.
+            Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, staged: None, ..a.clone() }),
             Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(Purger { pc: Ppc::Get, ..a.clone() }),
@@ -709,6 +797,7 @@ impl Actor for Role {
         match self {
             Role::Collector(_) => "collector".to_string(),
             Role::Writer(a) => format!("writer(v{})", a.vol),
+            Role::Adder(a) => format!("adder(v{})", a.vol),
             Role::Cutter(a) => format!("cut(v{})", a.vol),
             Role::Forker(a) => format!("fork(s{} -> v{})", a.snap, a.child),
             Role::Purger(a) => format!("purge(v{})", a.vol),
@@ -719,6 +808,8 @@ impl Actor for Role {
     fn holds(&self) -> PackSet {
         match self {
             Role::Forker(a) => a.packs,
+            // The pack an uploaded-but-uncommitted flush holds is pending (`pack_window::pending`: its slot is not yet passed) until the commit or the next pass.
+            Role::Adder(a) if !matches!(a.pc, Apc::Done) => a.staged.map_or(0, bit),
             _ => 0,
         }
     }
@@ -726,6 +817,7 @@ impl Actor for Role {
     fn needs(&self) -> Option<usize> {
         match self {
             Role::Writer(a) => a.after,
+            Role::Adder(a) => a.after,
             Role::Cutter(a) => a.after,
             Role::Forker(a) => a.after,
             Role::Purger(a) => a.after,
@@ -857,4 +949,13 @@ pub fn young_fork_not_reaped() -> V51 {
         Reaper::new(2, glidefs_kernels::gc_liveness::CREATING_REAP_MS - 1),
     ];
     scenario(store, actors, bounds(true))
+}
+
+/// A flush that names a new pack while another commit moves the head under it (a lost slot): the adder uploads at the slot it read, the commit is
+/// refused or lands, and after a refusal `restage_plan` decides whether the block is uploaded again at the new slot. A cut of the same volume is the other commit (an empty commit with its own `published`, which names no pack the
+/// adder's stale body drops); the collector runs. No pack a head names is ever missing (P1) and no acked pack is lost (P2).
+pub fn slot_lost(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Adder::new(1), Cutter::new(1)];
+    scenario(store, actors, bounds(only_p1))
 }
