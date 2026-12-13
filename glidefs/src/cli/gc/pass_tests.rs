@@ -21,6 +21,10 @@ use crate::block::pack_ref::{PackRef, vol_h};
 use crate::block::volume_manifest::VolumeManifest;
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build};
 
+#[allow(unused_imports)]
+use crate::metastore::dynamo::DdbApi; // mem_ddb.rs names the trait through its parent
+use crate::metastore::dynamo_tests::mem_ddb;
+
 const BASE: &str = "test/exports/pool";
 const DB: &str = "test";
 
@@ -96,13 +100,18 @@ struct World {
 impl World {
     fn new() -> Self {
         let store = Arc::new(Store::default());
+        let register = Self::s3_register(&store, "register");
+        Self::with_register(store, register)
+    }
+
+    /// The register is the daemon's metadata store, outside the pool's prefix.
+    fn s3_register(store: &Arc<Store>, root: &str) -> Arc<dyn crate::metastore::MetaStore> {
+        let s3: Arc<dyn ObjectStore> = Arc::clone(store) as _;
+        Arc::new(crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&s3), Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))), ObjectPath::from(root)))
+    }
+
+    fn with_register(store: Arc<Store>, register: Arc<dyn crate::metastore::MetaStore>) -> Self {
         let s3: Arc<dyn ObjectStore> = Arc::clone(&store) as _;
-        // The register is the daemon's metadata store, outside the pool's prefix.
-        let register: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
-            Arc::clone(&s3),
-            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
-            ObjectPath::from("register"),
-        ));
         let cs = ContentStore::new_for_test(s3, BASE).with_metastore(Some(register));
         Self { store, cs }
     }
@@ -336,4 +345,28 @@ async fn a_new_boot_deletes_the_records_an_earlier_boot_left() {
     let stats = w.run(false, 100).await;
     assert_eq!(stats.pass_no_verdict, 0);
     assert_eq!(w.records().await, vec![theirs], "only this id's earlier records go");
+}
+
+/// A DynamoDB pool starts every pass with the pairing check (s10): paired, the pass collects; the table restored under the same name (a new TableId),
+/// it has no verdict and deletes nothing. Red under `mut_gc_pass_pair_is_paired` (the performer answers every PairCheck Paired).
+#[tokio::test]
+async fn a_dynamodb_pool_is_collected_only_while_its_table_is_the_paired_one() {
+    let store = Arc::new(Store::default());
+    let api = Arc::new(mem_ddb::MemDdb::clean(9));
+    let sentinel = World::s3_register(&store, "sentinel");
+    let ddb = Arc::new(crate::metastore::dynamo::DdbMetaStore::with_api(api.clone(), "t", "pool", sentinel));
+    ddb.pair().await.unwrap();
+    let w = World::with_register(store, ddb);
+    let orphan = w.pack(vol_pack("orphan", 1)).await;
+    w.head("child", &[]).await;
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0), "paired");
+    assert!(!w.present(&orphan).await);
+
+    let orphan2 = w.pack(vol_pack("orphan", 2)).await;
+    api.restore_same_name("22222222-2222-4222-8222-222222222222");
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (0, 1), "a restored table");
+    assert!(w.present(&orphan2).await, "nothing is deleted");
+    assert!(w.records().await.is_empty());
 }

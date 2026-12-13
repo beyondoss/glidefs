@@ -145,6 +145,8 @@ mut_gc_pass_base_unread = []
 mut_gc_pass_legacy_snapshots_unchecked = []
 # A failed LIST is answered with an empty page.
 mut_gc_pass_list_error_is_empty = []
+# A DynamoDB pool's pairing check is answered Paired whatever the table.
+mut_gc_pass_pair_is_paired = []
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]

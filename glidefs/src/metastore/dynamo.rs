@@ -170,6 +170,9 @@ struct GateState {
     table_id: u128,
 }
 
+/// The name `MetaStore::backend` answers: what a collector reads to start a pass on the DynamoDB path (`Obs::StartDdb`).
+pub const BACKEND: &str = "dynamodb";
+
 pub struct DdbMetaStore {
     api: Arc<dyn DdbApi>,
     table: String,
@@ -640,7 +643,7 @@ impl MetaStore for DdbMetaStore {
     }
 
     fn backend(&self) -> &'static str {
-        "dynamodb"
+        BACKEND
     }
 
     fn max_value_bytes(&self) -> usize {
@@ -649,5 +652,13 @@ impl MetaStore for DdbMetaStore {
 
     async fn before_grant(&self) -> Result<()> {
         self.validate_grant().await
+    }
+
+    async fn pairing(&self) -> Option<PairVerdict> {
+        Some(match self.check_pair().await {
+            Ok(()) => PairVerdict::Paired,
+            Err(PairError::Unpaired(_)) => PairVerdict::Unpaired,
+            Err(PairError::Unknown(_) | PairError::Refused(_)) => PairVerdict::Unknown,
+        })
     }
 }
