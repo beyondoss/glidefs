@@ -1534,15 +1534,6 @@ impl ExportRouter {
         crate::block::registry::snapshot_index_path(&self.db_path, id)
     }
 
-    /// Persist an image-index entry (idempotent).
-    pub async fn save_image_entry(&self, entry: &ImageEntry) -> Result<(), RouterError> {
-        let path = self.index_image_path(&entry.name);
-        let json = serde_json::to_vec(entry)?;
-        crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
-        debug!("Saved image index entry: {}", path);
-        Ok(())
-    }
-
     /// Load an image-index entry by logical name.
     pub async fn load_image_entry(&self, name: &str) -> Result<Option<ImageEntry>, RouterError> {
         let path = self.index_image_path(name);
