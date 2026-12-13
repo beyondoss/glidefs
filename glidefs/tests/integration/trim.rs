@@ -86,8 +86,7 @@ async fn test_trim_then_flush_to_s3() {
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
         // Save manifest
-        let manifest_bytes = vm.read().serialize().unwrap();
-        cs.seed_manifest("trim-flush", manifest_bytes).await.unwrap();
+        cache.sync_manifest(&cs, &vm).await.unwrap();
     }
 
     // Cold reader: must see zeros (tombstone overrides the earlier 0xBB pack)
@@ -128,10 +127,7 @@ async fn test_trim_fork_semantics() {
             .unwrap();
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
-        let manifest_bytes = vm.read().serialize().unwrap();
-        cs.seed_manifest("trim-fork-parent", manifest_bytes)
-            .await
-            .unwrap();
+        cache.sync_manifest(&cs, &vm).await.unwrap();
         vm.read().clone()
     };
 
@@ -147,6 +143,7 @@ async fn test_trim_fork_semantics() {
         let cache = WriteCache::open_fresh_active(config).unwrap();
         let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let vm = Arc::new(parking_lot::RwLock::new(parent_manifest));
+        super::hold_head(&cache, &cs, "trim-fork-child", &vm).await;
         let cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let metrics = Arc::new(ExportMetrics::new());
 
@@ -165,10 +162,7 @@ async fn test_trim_fork_semantics() {
 
         // Flush child to S3 with tombstone
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
-        let manifest_bytes = vm.read().serialize().unwrap();
-        cs.seed_manifest("trim-fork-child", manifest_bytes)
-            .await
-            .unwrap();
+        cache.sync_manifest(&cs, &vm).await.unwrap();
     }
 
     // Verify parent data is unchanged via cold reader

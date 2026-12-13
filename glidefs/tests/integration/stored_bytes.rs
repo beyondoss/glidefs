@@ -8,6 +8,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration stored_bytes`
 
+use super::StoredVolumeManifest;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -253,7 +254,7 @@ async fn counts_persist_through_manifest_sync() {
     flush(&cache, &cs, &pic, &vm).await;
     cache.sync_manifest(&cs, &vm).await.unwrap();
 
-    let (data, _) = cs.get_manifest("sb-persist").await.unwrap().unwrap();
+    let (data, _) = cs.volume_manifest("sb-persist").await.unwrap().unwrap();
     let reloaded = VolumeManifest::deserialize(&data).unwrap();
     assert_eq!(reloaded.stored_bytes(), Some(8 * BS as u64));
     assert!(reloaded.chunks.values().all(|e| e.live_blocks.is_some()));
@@ -547,24 +548,24 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
 
     let (cold, _keep) = fresh_index_cache().await;
     assert_eq!(
-        snapshot_stored_bytes(&cs, &cold, "sb-snap", 0x7e57u128, snap).await.unwrap(),
+        snapshot_stored_bytes(&cs, &cold, "sb-snap", super::head_inc(&cs, "sb-snap").await, snap).await.unwrap(),
         Some(5 * BS as u64),
         "the snapshot keeps its own figure"
     );
 
     // A snapshot manifest written before counts existed: computed from the indexes.
-    let data = cs.get_snapshot("sb-snap", 0x7e57u128, snap).await.unwrap().unwrap();
+    let data = cs.get_snapshot("sb-snap", super::head_inc(&cs, "sb-snap").await, snap).await.unwrap().unwrap();
     let mut legacy = VolumeManifest::deserialize(&data).unwrap();
     for e in legacy.chunks.values_mut() {
         e.live_blocks = None;
     }
-    cs.put_snapshot("sb-snap", 0x7e57u128, 777, legacy.serialize().unwrap()).await.unwrap();
+    cs.put_snapshot("sb-snap", super::head_inc(&cs, "sb-snap").await, 777, legacy.serialize().unwrap()).await.unwrap();
     let (cold2, _keep2) = fresh_index_cache().await;
-    assert_eq!(snapshot_stored_bytes(&cs, &cold2, "sb-snap", 0x7e57u128, 777).await.unwrap(), Some(5 * BS as u64));
+    assert_eq!(snapshot_stored_bytes(&cs, &cold2, "sb-snap", super::head_inc(&cs, "sb-snap").await, 777).await.unwrap(), Some(5 * BS as u64));
 
     // Absent snapshot.
     assert!(matches!(
-        snapshot_stored_bytes(&cs, &cold2, "sb-snap", 0x7e57u128, 12345).await,
+        snapshot_stored_bytes(&cs, &cold2, "sb-snap", super::head_inc(&cs, "sb-snap").await, 12345).await,
         Err(SnapshotSizeError::NotFound)
     ));
 
@@ -572,5 +573,5 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
     let packs = legacy.chunks[&0].packs.clone();
     s3.delete(&pack_key(0, packs[0])).await.unwrap();
     let (cold3, _keep3) = fresh_index_cache().await;
-    assert_eq!(snapshot_stored_bytes(&cs, &cold3, "sb-snap", 0x7e57u128, 777).await.unwrap(), None);
+    assert_eq!(snapshot_stored_bytes(&cs, &cold3, "sb-snap", super::head_inc(&cs, "sb-snap").await, 777).await.unwrap(), None);
 }

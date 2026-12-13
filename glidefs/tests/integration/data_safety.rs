@@ -12,6 +12,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration data_safety`
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -592,6 +593,7 @@ async fn test_ssd_corruption_detected_during_flush() {
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
+    super::hold_head(&cache, &cs, "ssd-corrupt", &vm).await;
 
     // Write 3 blocks with distinct data
     let data0 = vec![0x11; BLOCK_SIZE];
@@ -704,7 +706,7 @@ async fn test_pack_index_corruption_returns_error() {
 
     // Fetch the manifest to get the VolumeManifest
     let (manifest_data, _etag) = reader_cs
-        .get_manifest("idx-corrupt")
+        .volume_manifest("idx-corrupt")
         .await
         .unwrap()
         .unwrap();
@@ -938,6 +940,7 @@ async fn test_multipart_finish_failure_preserves_dirty() {
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
+    super::hold_head(&cache, &cs, "finish-fail", &vm).await;
 
     // Write some blocks
     for i in 0..5 {
@@ -1069,11 +1072,8 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
         result1.err()
     );
 
-    // Upload manifest so GC can read it
-    {
-        let manifest_bytes = vm.read().serialize().unwrap();
-        cs.put_manifest("orphan-gc", manifest_bytes, None).await.unwrap();
-    }
+    // Publish the compacted manifest through the volume's head so GC reads [base_1], not [A,B,C,D]
+    cache.sync_manifest(&cs, &vm).await.unwrap();
 
     // Second compaction with SAME stale pack_ids — CAS fails because
     // the manifest now has [base_1], not [A,B,C,D].
@@ -1121,7 +1121,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     // The old packs [A,B,C,D] + the orphaned base pack from the failed second
     // compaction should all be identified as dead (not referenced by any manifest).
     assert!(
-        report.dead_found() > 0,
+        report.pass_packs_deleted() > 0,
         "GC should find dead packs (old replaced packs + orphan from failed compaction)"
     );
 }
@@ -1132,7 +1132,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
 
 /// Object store that allows pack uploads but fails manifest PUT.
 ///
-/// `put_opts` fails for paths containing "manifests/" when `fail_manifest` is set.
+/// `put_opts` fails for a volume's head (the key family `h/`: a volume's manifest is its head's, DESIGN-v5.1 s2) when `fail_manifest` is set.
 /// `put_multipart_opts` always succeeds (pack uploads go through multipart).
 #[derive(Debug)]
 struct ManifestFailingObjectStore {
@@ -1170,7 +1170,7 @@ impl ObjectStore for ManifestFailingObjectStore {
         opts: PutOptions,
     ) -> ObjectStoreResult<PutResult> {
         if self.fail_manifest.load(Ordering::SeqCst)
-            && location.to_string().contains("manifests/")
+            && location.to_string().contains("/h/")
         {
             self.manifest_put_attempts.fetch_add(1, Ordering::SeqCst);
             return Err(object_store::Error::Generic {
@@ -1242,6 +1242,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
     {
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
+    super::hold_head(&cache, &cs, "manifest-drain-fail", &vm).await;
 
         let data0 = vec![0xAA; BLOCK_SIZE];
         let data1 = vec![0xBB; BLOCK_SIZE];
@@ -1288,6 +1289,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &cs, "manifest-drain-fail", &vm2).await;
         let result = cache.flush_to_s3(&cs, &pic, &vm2).await;
         assert!(
             result.is_ok(),
@@ -1413,6 +1415,7 @@ async fn test_wal_replay_same_block_last_write_wins() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &cs, "wal-dup-3", &vm).await;
 
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
         drop(cache);
@@ -2037,7 +2040,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 /// is in the core write→flush→manifest→cold-read path.
 #[tokio::test]
 async fn test_full_chunk_cold_wake() {
-    use super::BLOCK_SIZE;
+use super::BLOCK_SIZE;
     use glidefs::block::cache::SimpleBlockCache;
     use glidefs::block::content_store::ContentStore;
     use glidefs::block::metrics::ExportMetrics;
@@ -2070,6 +2073,7 @@ async fn test_full_chunk_cold_wake() {
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = Arc::new(cache.skip_recovery_for_test());
+    super::hold_head(&cache, &content_store, "full-chunk", &volume_manifest).await;
 
     // Write each block with a unique pattern using 4K sub-block writes (like fio).
     // Block N gets filled with (N+1) as u8, written in 32 × 4K chunks.
@@ -2107,7 +2111,7 @@ async fn test_full_chunk_cold_wake() {
     // Fetch manifest from S3
     let reader_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let (manifest_data, _etag) = reader_cs
-        .get_manifest("full-chunk")
+        .volume_manifest("full-chunk")
         .await
         .expect("get_manifest failed")
         .expect("manifest not found in S3");
@@ -2366,6 +2370,7 @@ async fn test_c1_flushing_file_deleted_before_manifest_sync_causes_data_loss() {
 
     let cache = WriteCache::open(config.clone()).expect("open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, "c1-test", &volume_manifest).await;
 
     // Write known data pattern (0xAA) to 5 blocks.
     let original_data = vec![0xAA; BLOCK_SIZE];
@@ -2459,6 +2464,7 @@ async fn test_c2_flush_error_recovery_preserves_data() {
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, "c2-test", &volume_manifest).await;
 
     // Write known data.
     let original_data = vec![0xBB; BLOCK_SIZE];
