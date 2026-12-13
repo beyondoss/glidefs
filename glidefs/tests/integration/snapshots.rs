@@ -719,9 +719,11 @@ async fn test_snapshot_tag_and_fork() {
     let snap = router.snapshot_export("vm1", Some("setup-abc123")).await.unwrap();
     assert_eq!(snap.tag.as_deref(), Some("setup-abc123"));
 
-    // Head check: tagged manifest exists, nonexistent doesn't
-    assert!(router.head_manifest("vm1", "setup-abc123").await.unwrap());
-    assert!(!router.head_manifest("vm1", "nonexistent").await.unwrap());
+    // A tag is a pointer (P7d, CT 3.5): its image-index entry names the snapshot, and there is no manifest copy to HEAD (g4_crash_replay's Tag
+    // op asserts the same). A name that was never tagged has no entry.
+    assert!(router.load_image_entry("setup-abc123").await.unwrap().is_some_and(|e| e.manifest.starts_with("snap/")));
+    assert!(router.load_image_entry("nonexistent").await.unwrap().is_none());
+    assert!(!router.head_manifest("vm1", "setup-abc123").await.unwrap(), "a tag is never a manifest copy");
 
     // Fork from tag — should see 0xCC
     let fork_config = ExportConfig {
@@ -801,8 +803,9 @@ async fn test_standalone_tag() {
     router.snapshot_export("vm1", None).await.unwrap();
     router.tag_export("vm1", "my-tag").await.unwrap();
 
-    // Tag should exist
-    assert!(router.head_manifest("vm1", "my-tag").await.unwrap());
+    // Tag should exist, as a pointer to a snapshot, not as a manifest copy
+    assert!(router.load_image_entry("my-tag").await.unwrap().is_some_and(|e| e.manifest.starts_with("snap/")));
+    assert!(!router.head_manifest("vm1", "my-tag").await.unwrap(), "a tag is never a manifest copy");
 
     // Fork from standalone tag
     let fork_config = ExportConfig {
