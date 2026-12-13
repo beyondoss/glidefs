@@ -181,7 +181,7 @@ impl Io<'_> {
     /// Exactly the one request `next` names.
     pub(super) async fn perform(&self, next: Next) -> Obs {
         match next {
-            Next::PutCreate { key } => self.put_create(key).await,
+            n @ Next::PutCreate { .. } => self.put_create(n).await,
             Next::List { prefix, continuation } => {
                 // Every listing is one page: the stream is drained, and a stream error is the whole listing's error (never a short answer).
                 debug_assert!(continuation.is_none(), "a one-page listing has no continuation");
@@ -207,7 +207,8 @@ impl Io<'_> {
     }
 
     /// The pass record: its body is its own key, so a re-GET after an ambiguous PUT can tell it is ours.
-    async fn put_create(&self, key: Vec<u8>) -> Obs {
+    async fn put_create(&self, next: Next) -> Obs {
+        let Next::PutCreate { key } = next else { unreachable!("put_create is called with the kernel's PutCreate") };
         let Some(p) = path(&key) else { return Obs::Put { key, end: PutEnd::Err } };
         let end = match self.cs.object_store().put_opts(&p, PutPayload::from(key.clone()), PutOptions::from(PutMode::Create)).await {
             Ok(_) => PutEnd::Applied,
