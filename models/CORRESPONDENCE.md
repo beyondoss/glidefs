@@ -62,8 +62,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51AdderPackPut` | v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes) | `glidefs/src/block/content_store.rs:2065` |
 | `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:661` |
 | `V51CutHead` | v5.1 cut: GET the head (W-cut's predecessor, then the recheck read) | `kernels/src/copy_verdict.rs:309` |
-| `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published` | `kernels/src/head_kernel.rs:157` |
-| `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/head_kernel.rs:1319` |
+| `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step` | `kernels/src/cut_plan.rs:237` |
+| `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/cut_plan.rs:237` |
 | `V51CutTomb` | v5.1 cut: a refused recheck tombs the snapshot | `kernels/src/copy_verdict.rs:299` |
 | `V51ForkSnapshotGet` | v5.1 fork: the source snapshot, first read and recheck (version compared) | `kernels/src/copy_verdict.rs:258` |
 | `V51ForkTombGet` | v5.1 fork: the source snapshot's tomb, first read and recheck | `kernels/src/copy_verdict.rs:77` |
