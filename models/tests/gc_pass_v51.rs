@@ -69,3 +69,24 @@ fn a_relocated_volume_cuts_above_every_earlier_slot() {
 fn a_crashed_cut_is_cut_again_above_its_slot() {
     green("crashed cut", v51::crashed_cut_is_cut_again());
 }
+
+/// Row 1.22 on DynamoDB: a manifest over 8 KB is an `m/` PUT before the head that names it; the collector reads the `m/` with the head (`Dec::Spill`), so
+/// the packs only the `m/` names are never deleted (P1), no head names a missing `m/` (P11), and nothing over 8 KB is held inline (P10). Red under
+/// `mut_ddb_inline_unbounded` (P10), `mut_delete_pending` (the pending `m/` and pack are deleted: P1, P11).
+#[test]
+fn a_spilled_commit_names_its_m_first_and_loses_no_pack() {
+    green("spilled commit", v51::spilled_commit(false));
+}
+
+/// The same flush under 8 KB stays inline: no `m/`.
+#[test]
+fn a_manifest_under_8_kb_stays_inline() {
+    green("inline commit", v51::inline_commit());
+}
+
+/// Row 5.9: a wake that finds its `m/` gone re-reads the head and follows it to the new `m/`; LineageLost only if the head still names the missing one (P9).
+/// Red under `mut_m404_is_lineage_lost` (a failed re-read is Lost).
+#[test]
+fn a_wake_whose_m_is_collected_follows_the_head_and_is_never_lost_in_error() {
+    green("spill moves", v51::spill_moves());
+}

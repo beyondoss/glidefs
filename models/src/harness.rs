@@ -438,10 +438,18 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
             Property::always("P7 no two cuts of one volume share a seq", |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0),
             Property::always("P8 a cut's seq is above every earlier cut's of its volume", |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0),
+            Property::always("P9 a wake read is LineageLost only if the head still names the m/", |_, w: &World<A>| w.rec.violations & crate::recorder::P9 == 0),
+            Property::always("P10 no DynamoDB head holds a manifest over 8 KB inline", |_, w: &World<A>| w.rec.violations & crate::recorder::P10 == 0),
+            Property::always("P11 no head names a missing m/", |_, w: &World<A>| {
+                w.store.iter().all(|(k, o)| match &o.body {
+                    crate::store::Body::SpillHead { spill, .. } => w.store.get(&crate::store::Key::spill(k.a, *spill)).is_some(),
+                    _ => true,
+                })
+            }),
         ];
         if self.bounds.only_p1 {
             // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
-            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8"));
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8") || q.name.starts_with("P9"));
         }
         if self.bounds.liveness {
             p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));
