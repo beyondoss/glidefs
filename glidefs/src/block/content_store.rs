@@ -103,6 +103,10 @@ pub enum ContentStoreError {
     /// The head kernel refused the step (a pack name outside the slot window, a bad life, a stale incarnation).
     #[error("the head kernel refused: {0}")]
     HeadRefused(String),
+
+    /// The head names an `m/` that is gone and still names it after the re-read (`ddb_meta::after_404`, s9.6): its manifest is lost. Fail closed.
+    #[error("lineage lost: the head names an m/ that is gone")]
+    HeadLineageLost,
 }
 
 /// What [`ContentStore::create_base`] answered.
@@ -545,6 +549,7 @@ impl From<crate::head::Error> for ContentStoreError {
             // `HeadHandle::commit` is the only call that returns it, and `WriteCache::commit_head` takes it before this conversion.
             H::SlotLost(_) => Self::HeadRefused("a slot-lost commit reached a caller that does not restage".to_string()),
             H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
+            H::LineageLost => Self::HeadLineageLost,
         }
     }
 }
@@ -750,7 +755,8 @@ impl ContentStore {
         #[cfg(not(feature = "mut_heads_in_object_store"))]
         {
         let meta = self.meta.clone().ok_or(ContentStoreError::PurgeIncomplete("no metadata store: the head register lives in the daemon's [metastore]"))?;
-        Ok(crate::head::HeadRegister::new(meta))
+        // The pool's data store holds the `m/` objects a DynamoDB head spills its manifest to (beside the packs).
+        Ok(crate::head::HeadRegister::new(meta).with_objects(Arc::clone(&self.object_store), &self.base_path))
         }
     }
 

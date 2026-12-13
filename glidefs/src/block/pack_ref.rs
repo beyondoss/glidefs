@@ -151,7 +151,7 @@ impl Ids {
     }
 }
 
-fn key_text(pool: &str, args: &KeyArgs) -> String {
+pub(crate) fn key_text(pool: &str, args: &KeyArgs) -> String {
     String::from_utf8(build(pool.as_bytes(), b"", args)).expect("key_grammar::build writes ASCII")
 }
 

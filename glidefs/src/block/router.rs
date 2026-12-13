@@ -2797,9 +2797,13 @@ impl ExportRouter {
             // error, corruption), we MUST fail rather than start with an empty manifest: the first commit would then replace the real one and
             // lose every block reference.
             let heads = content_store.heads()?;
-            let stored = heads.read(&name).await.map_err(|e| RouterError::Manifest(format!(
-                "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
-            )))?;
+            let stored = heads.read(&name).await.map_err(|e| match e {
+                // The head names an `m/` that is gone (s9.6): the disk's block map is lost. Never start blank.
+                crate::head::Error::LineageLost => RouterError::LineageLost { name: name.clone(), source_ref: config.source.clone().unwrap_or_default() },
+                e => RouterError::Manifest(format!(
+                    "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
+                )),
+            })?;
             seen_inc = stored.as_ref().map(|r| r.head().inc);
             let stored_vm = match &stored {
                 Some(read) => {

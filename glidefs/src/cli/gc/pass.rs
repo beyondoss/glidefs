@@ -116,6 +116,9 @@ pub(super) async fn collect(
                 stats.pass_tombs_removed += r.tombs_removed + r.inc_tombs_removed;
                 stats.pass_deletes_failed += r.delete_failed;
                 stats.pass_snapshots_waiting += r.snapshots_waiting;
+                // A gauge of the pool's last completed pass, not a total over passes.
+                stats.pass_pending_unnamed = r.pending_unnamed;
+                stats.pass_pending_unnamed_bytes = r.pending_unnamed_bytes;
                 buckets = (r.candidates / 8).max(4096);
             }
             End::NoVerdict(why) => {
@@ -231,7 +234,7 @@ impl Io<'_> {
             match self.heads.names().await {
                 Ok(names) => names
                     .iter()
-                    .map(|n| Listed { key: head_key(self.base, n) })
+                    .map(|n| Listed { key: head_key(self.base, n), size: 0 })
                     .collect::<Vec<_>>(),
                 Err(e) => {
                     warn!(error = %e, "the heads could not be listed");
@@ -261,7 +264,7 @@ impl Io<'_> {
                     Ok(m) => {
                         let key = m.location.to_string().into_bytes();
                         self.listed.lock().unwrap().insert(key.clone(), m.e_tag);
-                        out.push(Listed { key });
+                        out.push(Listed { key, size: m.size });
                     }
                     Err(e) => {
                         warn!(prefix = %p, error = %e, "a listing failed");
@@ -308,6 +311,12 @@ impl Io<'_> {
             Fam::Snap => {
                 let base = self.base.to_string();
                 self.get_object(key, true, move |_, b| manifest_dec(b, &base, |names| Dec::Snap { names })).await
+            }
+            // A DynamoDB head's spilled manifest: its names are roots. Never memoed (it is read only through the head that names it, and a pass
+            // that lists no ETag for it must still read it).
+            Fam::Spill => {
+                let base = self.base.to_string();
+                self.get_object(key, false, move |_, b| manifest_dec(b, &base, |names| Dec::Spill { names })).await
             }
             Fam::Manifest => {
                 let base = self.base.to_string();
@@ -363,8 +372,15 @@ impl Io<'_> {
     /// A head through the register (S3 Standard or DynamoDB): its numbers and every `p/` key its manifest names.
     async fn get_head(&self, key: Vec<u8>, a: usize, b: usize) -> Obs {
         let Some(vol) = key.get(a..b).and_then(|v| std::str::from_utf8(v).ok()).map(str::to_string) else { return Obs::GetErr { key } };
-        match self.heads.read(&vol).await {
+        // The head as stored: a spilled head's `m/` is the kernel's next step (`Dec::Head.spill`, then `Fam::Spill`), so a 404 re-reads the head as
+        // a `gc_pass` step (s9.2, `ddb_meta::after_404`), never in a side loop here.
+        match self.heads.read_raw(&vol).await {
             Ok(None) => Obs::NotFound { key },
+            Ok(Some(r)) if HeadRegister::spill_key(&r).is_some() => {
+                let h = r.head();
+                let rec = HeadRec { inc: h.inc, tok: h.tok, published: h.published };
+                Obs::Got { key, dec: Dec::Head { rec, names: Vec::new(), spill: HeadRegister::spill_key(&r).map(String::into_bytes) } }
+            }
             Ok(Some(r)) => {
                 let h = r.head();
                 let rec = HeadRec { inc: h.inc, tok: h.tok, published: h.published };

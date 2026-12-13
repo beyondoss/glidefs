@@ -14,7 +14,7 @@ production runs, not a copy of it.
   atomic multi-root read that made Theorem G false (V4-REVIEW s2). Each call has its own life: it lands (the linearization point),
   its reply may be lost, its caller may give up and it may still land later or never; an actor can be killed at any step with its
   calls still in flight, and restarted.
-* `src/recorder.rs`: P1..P8 and the liveness hook L1, read from the store's truth and the acks actors report.
+* `src/recorder.rs`: P1..P10 and the liveness hook L1 (P9 is a state predicate over the wake reader, P11 over the store), read from the store's truth and the acks actors report.
 
 | property | meaning |
 |---|---|
@@ -26,6 +26,9 @@ production runs, not a copy of it.
 | P6 | a `Creating` head inside the reap margin is never reaped |
 | P7 | (v5.1) no two cuts of one volume name the same snapshot seq; the seq is `head_kernel::cut_slot` of the W-cut's published and the node's WAL counter |
 | P8 | (v5.1) a cut's seq is above every earlier cut's of its volume, across a relocation (a fresh WAL counter) and a crashed cut that is cut again |
+| P9 | (v5.1, DynamoDB) a wake read answers LineageLost for a spilled manifest only when the head read after the `m/` answered 404 still names that `m/` (`ddb_meta::after_404`; a lost re-read is unavailable, never lost) |
+| P10 | (v5.1, DynamoDB) no head holds a manifest over `ddb_meta::INLINE_MAX` (8 KB) inline (`manifest_form`) |
+| P11 | (v5.1, DynamoDB) no head names an `m/` that is missing: the `m/` is PUT before the head CAS and the collector never deletes one a head names |
 | L1 | (`Bounds::liveness`) a run that ends leaves no pack nothing names, holds or marks |
 
 ## What is a protocol (`src/gc.rs`)
