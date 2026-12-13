@@ -205,7 +205,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     );
 
     // Recover only THIS node's working set — the exports it owns a device for
-    // (per the local device maps), not every export.json in the shared bucket.
+    // (per the local device maps and the pool each was attached at), not every head in the shared bucket.
     // Anything else attaches on demand by name (resolve-by-name).
     info!("Recovering this node's exports from local device map...");
     // Per export (`export_lifecycle::boot_fate`): an export whose recovery failed, or whose static definition could not be saved, is not served;
@@ -227,7 +227,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(discovered)
                 .map(|config| {
                     let router = Arc::clone(&router);
-                    async move { router.boot_recover(config, false).await }
+                    async move { router.boot_recover(config).await }
                 })
                 .buffer_unordered(16)
                 .collect()
@@ -259,7 +259,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 let router = Arc::clone(&router);
                 async move {
                     info!("Loading static export '{}' ({}GB)", config.name, config.size_gb);
-                    router.boot_recover(config, true).await
+                    router.boot_recover(config).await
                 }
             })
             .buffer_unordered(16)
@@ -863,8 +863,8 @@ async fn dispatch_handoff(
         // systemd resolves that stall by SIGKILLing us at
         // `TimeoutStartSec` (600s in the shipped unit) and cold-restarting
         // the service. Cold start re-derives exports from the local device
-        // map plus each export's S3 `export.json`, so an export that isn't
-        // S3-discoverable is dropped outright — along with the guest whose
+        // map plus each export's pool record and head, so an export that isn't
+        // in the store is dropped outright — along with the guest whose
         // block device it backed. Without this line, a deliberately safe,
         // non-destructive abort escalates into an outage ten minutes later.
         //
