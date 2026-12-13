@@ -3257,8 +3257,8 @@ mod tests {
     async fn the_heads_route_lists_the_heads_a_node_holds() {
         let temp = TempDir::new().unwrap();
         let router = create_test_router(&temp).await;
-        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/va?intent=create&holder=1:7&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
-        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vb?intent=create&holder=2:9&class=node_scoped", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/va?intent=create&pool=shared&holder=1:7&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vb?intent=create&pool=shared&holder=2:9&class=node_scoped", Some(r#"{"size_gb": 0.01}"#)).await).await;
         let pool = a["pool"].as_str().unwrap().to_string();
         assert_eq!(b["pool"].as_str().unwrap(), pool, "the two volumes share the default pool");
         let got = body_json(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}&node=1"), None).await).await;
