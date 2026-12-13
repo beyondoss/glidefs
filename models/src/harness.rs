@@ -68,6 +68,10 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn moves(&self) -> Vec<Move<Self>>;
     fn on_reply(&self, op: &Op, reply: &Reply) -> Reacted<Self>;
     fn on_ambiguous(&self, op: &Op) -> Self;
+    /// Whether a call of this actor may time out when the world restricts timeouts to flagged calls (`World::only_flagged_timeouts`).
+    fn may_time_out(&self, _op: &Op) -> bool {
+        false
+    }
     /// The next incarnation after a kill; `n` counts the restarts of this actor so far.
     fn restart(&self, n: u8) -> Self;
     fn name(&self) -> String;
@@ -166,6 +170,8 @@ pub struct World<A> {
     pub slots: Vec<Slot<A>>,
     pub kills_left: u8,
     pub timeouts_left: u8,
+    /// Only calls an actor says may time out (`Actor::may_time_out`) do: a run that looks at one actor's lost answers keeps the state space to them.
+    pub only_flagged_timeouts: bool,
     pub rec: Recorder,
 }
 
@@ -184,6 +190,11 @@ pub enum Act {
     Restart(usize),
 }
 
+/// Whether slot `i`'s call `op` may time out now.
+fn times_out<A: Actor>(w: &World<A>, i: usize, op: &Op) -> bool {
+    w.timeouts_left > 0 && (!w.only_flagged_timeouts || w.slots[i].actor.may_time_out(op))
+}
+
 pub struct GcModel<A: Actor> {
     pub init: World<A>,
     pub bounds: Bounds,
@@ -197,6 +208,7 @@ impl<A: Actor> World<A> {
             slots: actors.into_iter().map(|actor| Slot { actor, phase: Phase::Idle, restarts: 0, sent: 0 }).collect(),
             kills_left: b.kills,
             timeouts_left: b.timeouts,
+            only_flagged_timeouts: false,
             rec: Recorder::default(),
         }
     }
@@ -335,12 +347,12 @@ impl<A: Actor> Model for GcModel<A> {
             for c in 0..n {
                 out.push(Act::Land(id, c, false, what.clone()));
                 let beginning = matches!(&r.op, Op::ListPage { token: None, .. }) && r.open.is_none();
-                if r.by.is_some() && w.timeouts_left > 0 && !beginning {
+                if r.by.is_some_and(|i| times_out(w, i, &r.op)) && !beginning {
                     out.push(Act::Land(id, c, true, format!("{what}, THE REPLY IS LOST")));
                 }
             }
             match r.by {
-                Some(_) if w.timeouts_left > 0 => out.push(Act::Timeout(id, format!("store: {who}: gives up on {}", r.op.short()))),
+                Some(i) if times_out(w, i, &r.op) => out.push(Act::Timeout(id, format!("store: {who}: gives up on {}", r.op.short()))),
                 None => out.push(Act::Drop(id, format!("store: {} is never applied", r.op.short()))),
                 _ => {}
             }

@@ -1178,6 +1178,11 @@ impl Actor for Role {
         }
     }
 
+    fn may_time_out(&self, op: &Op) -> bool {
+        // The cut's snapshot PUT: the call `cut_plan` retries and gives up on.
+        matches!((self, op), (Role::Cutter(_), Op::Put { key, .. }) if key.class == crate::store::Class::Snapshot)
+    }
+
     fn on_ambiguous(&self, op: &Op) -> Role {
         match self {
             Role::Collector(a) => Role::Collector(a.on_ambiguous(op)),
@@ -1198,7 +1203,6 @@ impl Actor for Role {
             },
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
-            Role::Retrier(a) => Role::Retrier(Retrier { pc: Ypc::Done, ..a.clone() }),
             Role::Retrier(a) => Role::Retrier(Retrier { pc: Ypc::Done, ..a.clone() }),
         }
     }
@@ -1411,7 +1415,10 @@ pub fn late_cut_put() -> V51 {
         Writer::new(1, bit(0)),       // 2: V1's guest drops P0
         Retrier::new(1, 2),           // 3: the owner's retry of that cut answers slot 2 if a snapshot is there and not tombed
     ];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 3, page: 2, liveness: false, only_p1: true })
+    let mut m = scenario(store, actors, Bounds { kills: 0, timeouts: 3, page: 2, liveness: false, only_p1: true });
+    // The cut's three snapshot PUTs are the calls that time out; every other actor's answers arrive.
+    m.init.only_flagged_timeouts = true;
+    m
 }
 
 /// A writer that drops the pack and a fork of a snapshot cut before: no chain.
