@@ -1930,9 +1930,11 @@ impl ExportRouter {
             };
         }
         let owed = self.purge_claims.lock().remove(name);
+        // Taken here, not in the `match` below: a parking_lot guard must not live across the head read (the r200 hang).
+        let purge_inc = self.purge_incs.lock().remove(name);
         let claim = match owed {
             Some(c) => Some(c),
-            None => match heads.resume_claim(name, match self.purge_incs.lock().remove(name) {
+            None => match heads.resume_claim(name, match purge_inc {
                 Some(i) => i,
                 // No purge began on a known incarnation (an owed sweep): the incarnation the head stands at is the one resumed.
                 None => match heads.read(name).await.map_err(map_err)? {
@@ -5801,7 +5803,7 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
-        self.remove_export(name, false).await
+        self.remove_export(name, false, None).await
     }
 
     /// Purge an export: delete its local files and its store state (manifest, snapshots, definition). Admitted only for a token at or above the
@@ -5820,7 +5822,7 @@ impl ExportRouter {
             self.purge_incs.lock().insert(name.to_string(), i);
         }
         use glidefs_kernels::object_owner::Owed;
-        let purged = self.remove_export_at(name, true, Some(pool)).await;
+        let purged = self.remove_export(name, true, Some(pool)).await;
         self.purge_incs.lock().remove(name);
         let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
         match &purged {
@@ -5844,13 +5846,9 @@ impl ExportRouter {
     /// If `purge` is true, also delete the local cache files.
     /// Properly transitions the cache through Draining state.
     ///
-    /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
-    async fn remove_export(&self, name: &str, purge: bool) -> Result<(), RouterError> {
-        self.remove_export_at(name, purge, None).await
-    }
-
-    /// [`Self::remove_export`]; `pool` is the caller's pool for a purge of a name with no export here.
-    async fn remove_export_at(&self, name: &str, purge: bool, pool: Option<&str>) -> Result<(), RouterError> {
+    /// **Idempotent**: If export doesn't exist, returns Ok(()) without error. `pool` is the caller's pool for a purge of a name with no export
+    /// here (T4.12): the sweep never looks a pool up by name.
+    async fn remove_export(&self, name: &str, purge: bool, pool: Option<&str>) -> Result<(), RouterError> {
         use glidefs_kernels::detach_handoff::Op;
         validate_export_name(name)?;
         self.admit_lifecycle(
@@ -5977,16 +5975,14 @@ impl ExportRouter {
     async fn purge_absent_export(&self, name: &str, pool: Option<&str>) -> Result<(), RouterError> {
         // Clean local cache files
         self.remove_local_files(name)?;
-        // The caller named the pool: sweep THAT pool's state for the name, with no lookup of a definition by name (T4.12).
-        if let Some(pool) = pool {
-            let cs = self.content_store_for_prefix(pool);
-            self.purge_s3_state(name, pool, &cs).await?;
-            return self.delete_snapshot_index_entries(name).await.map(|_| ());
-        }
-
         // S3 cleanup: load export config to discover s3_prefix,
         // then delete manifest, snapshots, and export definition.
-        match self.load_export(name).await {
+        // The caller named the pool: that pool's state is swept, with no definition looked up by name (T4.12).
+        let looked_up = match pool {
+            Some(p) => Ok(Some(ExportConfig { name: name.to_string(), size_gb: 0.0, s3_prefix: Some(p.to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None })),
+            None => self.load_export(name).await,
+        };
+        match looked_up {
             Ok(Some(config)) => {
                 let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
                 let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
@@ -8245,7 +8241,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find("heads.create(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
+        let put = fork.find("heads.create_as(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -8341,8 +8337,8 @@ mod tests {
         {
             let _claim = router.claim_for_resize("vol1").unwrap();
             assert!(matches!(router.claim_for_resize("vol1"), Err(RouterError::Resizing(_))), "a second resize is refused");
-            assert!(matches!(router.remove_export("vol1", false).await, Err(RouterError::Resizing(_))), "a detach is refused");
-            assert!(matches!(router.remove_export("vol1", true).await, Err(RouterError::Resizing(_))), "a purge is refused");
+            assert!(matches!(router.remove_export("vol1", false, None).await, Err(RouterError::Resizing(_))), "a detach is refused");
+            assert!(matches!(router.remove_export("vol1", true, None).await, Err(RouterError::Resizing(_))), "a purge is refused");
             assert!(matches!(router.promote_export("vol1", 0, 0).await, Err(RouterError::Resizing(_))), "a promote is refused");
             assert!(matches!(router.enforce_attach_fence("vol1", 1, 1, None).await, Err(RouterError::Resizing(_))), "an attach is refused");
             assert!(

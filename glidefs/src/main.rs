@@ -171,6 +171,9 @@ async fn async_main() -> Result<()> {
         } => {
             cli::push::run_push(manifest, image, s3_prefix, config, base_manifest).await?;
         }
+        cli::Commands::Orphan { config, list, purge, pool, ver } => {
+            cli::orphan::run_orphan(config, list, purge, pool, ver).await?;
+        }
         cli::Commands::Metastore { command: cli::MetastoreCommand::Pair { config, repair } } => {
             cli::metastore::run_pair(config, repair).await?;
         }

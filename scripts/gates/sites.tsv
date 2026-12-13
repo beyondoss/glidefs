@@ -35,7 +35,7 @@ effect	glidefs/src/block/router.rs	delete_snapshot_index_entries	store_delete	1	
 effect	glidefs/src/block/router.rs	purge_s3_state	store_delete	3	gap	GAPS:A1	known: 12-11 audit A1 (GAPS.md)
 effect	glidefs/src/block/router.rs	readiness_check	fs_remove	1	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
 effect	glidefs/src/block/router.rs	readiness_check	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: tokio::fs::write(&probe, b"ok").await.is_ok()
-effect	glidefs/src/block/router.rs	remove_export_at	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: purge_result = self.purge_s3_state(name, pool, cs).await;
+effect	glidefs/src/block/router.rs	remove_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: purge_result = self.purge_s3_state(name, pool, cs).await;
 effect	glidefs/src/block/router.rs	remove_file_if_exists	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::remove_file(path)
 effect	glidefs/src/block/server.rs	start	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(path);
 effect	glidefs/src/block/ublk/teardown.rs	step	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.ops.delete(self.dev_id) {
@@ -99,7 +99,7 @@ failloud	glidefs/src/block/router.rs	prefetch_chunk_metas	log_only	1	ok	-	visibl
 failloud	glidefs/src/block/router.rs	prewarm_base_caches	log_only	1	ok	-	visible: error a base manifest or listing that could not be fetched leaves the cache cold, WARN logged; the first fork of that base fetches it from the store (create_export_once reads through), no data or state changes
 failloud	glidefs/src/block/router.rs	purge_s3_state	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cs.delete_manifest(&self.db_path, name).await {
 failloud	glidefs/src/block/router.rs	readiness_check	is_ok_bool	3	ok	-	visible: error the probe's failure is the answer: cache_writable or s3_reachable is false in ReadinessStatus and /health/ready answers 503 (api.rs); nothing is retried or hidden
-failloud	glidefs/src/block/router.rs	remove_export_at	is_ok_bool	1	ok	-	visible: error a failed final manifest sync is final_sync_ok=false, which detach::leaves_the_map refuses: the export stays in the map and the call returns DrainIncomplete (the retry drains it again)
+failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	ok	-	visible: error a failed final manifest sync is final_sync_ok=false, which detach::leaves_the_map refuses: the export stays in the map and the call returns DrainIncomplete (the retry drains it again)
 failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	ok	-	visible: error a snapshot index entry that could not be written is snapshot_persisted=false in the response (snapshot_objects::snapshot_reported), so the caller retries; the owned retry rewrites the entry
 failloud	glidefs/src/block/router.rs	stop_flush_schedulers	let_discard	2	ok	-	visible: error compiled only with the test-utils feature (crash simulation, no production caller): a prefetch task is aborted, so its join is Err(Cancelled), and one that panicked was caught by spawn_supervised (counted by record_panic, logged ERROR) and comes back as Ok(Err(Panicked)), which is the report of that already-visible panic; a closed shutdown channel means the scheduler already exited
 failloud	glidefs/src/block/router.rs	stop_flush_schedulers	log_only	1	ok	-	visible: error compiled only with the test-utils feature (crash simulation): a scheduler panic or join error is logged WARN and the test then reopens the cache files, where WAL recovery is what it asserts
@@ -174,7 +174,7 @@ failloud	glidefs/src/oci/sandbox/namespaces.rs	setup_rootfs	ok_discard	1	gap	UNR
 failloud	glidefs/ublk-core/src/ctrl.rs	dump	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if ctrl.read_dev_info().is_err() {
 failloud	glidefs/ublk-core/src/ctrl.rs	dump_json	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if file.read_to_string(&mut json_str).is_err() {
 failloud	glidefs/ublk-core/src/zc.rs	send	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-effect	glidefs/src/block/router.rs	purge_absent_export	store_delete	3	gap	GAPS:B9	known: 12-11 audit B9 (GAPS.md); the purge of a name with no export in this process, now three deletes (the caller's-pool sweep adds the index-entry delete)
+effect	glidefs/src/block/router.rs	purge_absent_export	store_delete	2	gap	GAPS:B9	known: 12-11 audit B9 (GAPS.md); the purge of a name with no export in this process, now two deletes
 effect	glidefs/src/block/ublk/device_map.rs	load	fs_rename	1	gap	UNREVIEWED	sets a corrupt device map aside (.corrupt) and fails startup if it cannot; kernel load_verdict decides, no lock; not yet reviewed
 effect	glidefs/src/block/ublk/device_map.rs	remove_stray_tmps	fs_remove	1	gap	UNREVIEWED	startup removes stray <map>.<pid>.<n>.tmp files of a crashed run; not yet reviewed
 effect	glidefs/src/block/ublk/device_map.rs	write_file	fs_remove	1	gap	GAPS:A20	removes this write's own tmp file when the write failed; same fn as the A20 write
