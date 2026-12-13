@@ -852,11 +852,13 @@ pub struct SpillReader {
     pc: Rdc,
     /// How it ended: the manifest was read (`Some(true)`), or lost/unavailable/absent.
     pub served: Option<bool>,
+    /// It answered LineageLost without the head it read afterwards naming the missing `m/` (P9).
+    pub lost_unnamed: bool,
 }
 
 impl SpillReader {
     pub fn new(vol: u8) -> Role {
-        Role::SpillReader(SpillReader { after: None, vol, tried: 0, pc: Rdc::Head, served: None })
+        Role::SpillReader(SpillReader { after: None, vol, tried: 0, pc: Rdc::Head, served: None, lost_unnamed: false })
     }
     fn moves(&self) -> Vec<Move<SpillReader>> {
         let s = self.clone();
@@ -867,18 +869,18 @@ impl SpillReader {
             Rdc::Done => vec![],
         }
     }
-    fn done(&self, served: Option<bool>, note: Option<Note>) -> Reacted<SpillReader> {
-        Reacted { to: SpillReader { pc: Rdc::Done, served, ..self.clone() }, note }
+    fn done(&self, served: Option<bool>, lost_unnamed: bool) -> Reacted<SpillReader> {
+        Reacted::from(SpillReader { pc: Rdc::Done, served, lost_unnamed, ..self.clone() })
     }
     fn on_reply(&self, reply: &Reply) -> Reacted<SpillReader> {
         let at = |pc| SpillReader { pc, ..self.clone() };
         match (&self.pc, reply) {
             (Rdc::Head, Reply::Got { body: Body::SpillHead { spill, .. }, .. }) => Reacted::from(at(Rdc::Spill(*spill))),
-            (Rdc::Head, Reply::Got { .. }) => self.done(Some(true), None),
-            (Rdc::Head, _) => self.done(None, None),
-            (Rdc::Spill(_), Reply::Got { body: Body::Spill { .. }, .. }) => self.done(Some(true), None),
+            (Rdc::Head, Reply::Got { .. }) => self.done(Some(true), false),
+            (Rdc::Head, _) => self.done(None, false),
+            (Rdc::Spill(_), Reply::Got { body: Body::Spill { .. }, .. }) => self.done(Some(true), false),
             (Rdc::Spill(n), Reply::NotFound) => Reacted::from(at(Rdc::Reread(*n))),
-            (Rdc::Spill(_), _) => self.done(None, None),
+            (Rdc::Spill(_), _) => self.done(None, false),
             (Rdc::Reread(n), reply) => {
                 let (now, next) = match reply {
                     Reply::Got { body: Body::SpillHead { spill, .. }, .. } if spill == n => (HeadNow::NamesSame, None),
@@ -888,8 +890,8 @@ impl SpillReader {
                     _ => (HeadNow::Err, None),
                 };
                 match after_404(now, self.tried) {
-                    SpillVerdict::Lost => self.done(None, Some(Note::SpillLost { named_by_read: now == HeadNow::NamesSame })),
-                    SpillVerdict::Retry | SpillVerdict::Purged => self.done(None, None),
+                    SpillVerdict::Lost => self.done(None, now != HeadNow::NamesSame),
+                    SpillVerdict::Retry | SpillVerdict::Purged => self.done(None, false),
                     SpillVerdict::Reread => match next {
                         Some(pc) => Reacted::from(SpillReader { tried: self.tried + 1, pc, ..self.clone() }),
                         // The head holds its manifest inline now: the read is served by it.
@@ -901,7 +903,7 @@ impl SpillReader {
         }
     }
     fn done_served(self) -> Reacted<SpillReader> {
-        self.done(Some(true), None)
+        self.done(Some(true), false)
     }
 }
 
@@ -1093,6 +1095,10 @@ impl Actor for Role {
             Role::Forker(a) if !a.ok => Some(a.child),
             _ => None,
         }
+    }
+
+    fn lost_unnamed(&self) -> bool {
+        matches!(self, Role::SpillReader(a) if a.lost_unnamed)
     }
 
     fn cuts_snapshots(&self) -> bool {

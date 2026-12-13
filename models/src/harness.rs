@@ -89,6 +89,10 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn provisional(&self) -> Option<u8> {
         None
     }
+    /// A wake read of this actor answered LineageLost for an `m/` the head it read afterwards no longer named (or could not read): P9.
+    fn lost_unnamed(&self) -> bool {
+        false
+    }
     /// The fence token of a writer.
     fn writer_token(&self) -> Option<(u8, u8)> {
         None
@@ -438,7 +442,7 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
             Property::always("P7 no two cuts of one volume share a seq", |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0),
             Property::always("P8 a cut's seq is above every earlier cut's of its volume", |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0),
-            Property::always("P9 a wake read is LineageLost only if the head still names the m/", |_, w: &World<A>| w.rec.violations & crate::recorder::P9 == 0),
+            Property::always("P9 a wake read is LineageLost only if the head still names the m/", |_, w: &World<A>| !w.slots.iter().any(|s| s.actor.lost_unnamed())),
             Property::always("P10 no DynamoDB head holds a manifest over 8 KB inline", |_, w: &World<A>| w.rec.violations & crate::recorder::P10 == 0),
             Property::always("P11 no head names a missing m/", |_, w: &World<A>| {
                 w.store.iter().all(|(k, o)| match &o.body {
