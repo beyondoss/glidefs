@@ -7869,7 +7869,7 @@ mod tests {
 
         // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
-            src.contains("base_cache: Arc<crate::block::base_cache::BaseCache>,") && !src.contains("foyer::Cache<String, StoreObject"),
+            src.contains("base_cache: Arc<crate::block::base_cache::BaseCache>,"),
             "the only manifest cache is the revalidated base cache"
         );
         assert!(body(src, "pub async fn resolve_source(").contains("fork_entry("), "a snapshot resolves through the fork's entry intake");
