@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use tracing::{debug, instrument};
 
 use crate::block::state::Active;
@@ -45,16 +41,11 @@ impl WriteCache<Active> {
             }
             // A writer that may make the block DIRTY is counted before the CAS and until its append ends, so a writer that finds the block
             // DIRTY can tell whether the record of the block may still be owed (`write_order::append_needed`).
-            if unlogged.is_none()
-                && self.inner.state_map.get(idx) != crate::block::block_map::SparseBlockState::DIRTY
-            {
+            if unlogged.is_none() && self.inner.state_map.get(idx) != crate::block::block_map::SparseBlockState::DIRTY {
                 unlogged = Some(super::inner::Unlogged::enter(&self.inner.unlogged_appends));
             }
             let fresh = self.inner.transition_to_dirty(idx);
-            let in_flight = self
-                .inner
-                .unlogged_appends
-                .load(std::sync::atomic::Ordering::Acquire);
+            let in_flight = self.inner.unlogged_appends.load(std::sync::atomic::Ordering::Acquire);
             if glidefs_kernels::write_order::append_needed(fresh, in_flight) {
                 let seq = self.inner.sequence.next();
                 serialize_entry(&mut batch, block, seq);
@@ -62,17 +53,12 @@ impl WriteCache<Active> {
         }
 
         #[cfg(feature = "test-utils")]
-        self.inner
-            .sync_gate(super::inner::FlushStep::WriterMarkedBeforeAppend);
+        self.inner.sync_gate(super::inner::FlushStep::WriterMarkedBeforeAppend);
 
         let appended: Result<(), CacheError> = if batch.is_empty() {
             Ok(())
         } else {
-            self.inner
-                .wal
-                .append_batch(&mut batch)
-                .and_then(|()| self.inner.wal.flush())
-                .map_err(CacheError::from)
+            self.inner.wal.append_batch(&mut batch).and_then(|()| self.inner.wal.flush()).map_err(CacheError::from)
         };
         // Only a successful append releases the obligation (`write_order::obligation_after`): a failed one leaves the block DIRTY with no record,
         // so the counter keeps this writer's increment and every later write that finds a DIRTY block appends its own record.
@@ -98,7 +84,11 @@ impl WriteCache<Active> {
     /// Hash computation is deferred to flush-to-S3 time. The write path only
     /// does: set_present → pwrite → WAL append → mark dirty.
     #[instrument(skip(self, data), fields(offset = offset, len = data.len()))]
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
+    pub fn write(
+        &self,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), CacheError> {
         self.write_inner(offset, data, false)
     }
 
@@ -160,10 +150,10 @@ impl WriteCache<Active> {
         // section: `if_valid` holds the claim map, so a bypassing
         // NOT_PRESENT→CLEAN (which invalidates first, flips second) can
         // neither be missed here nor slip in before the pwrite lands.
-        let landed = self.inner.promote_claim.with_claim(
-            block_idx,
-            claim.token,
-            |live: bool| -> Result<bool, CacheError> {
+        let landed = self
+            .inner
+            .promote_claim
+            .with_claim(block_idx, claim.token, |live: bool| -> Result<bool, CacheError> {
                 // The claim's token must still be the live one and the block still CLEAN (`write_guard::preimage_lands`), both
                 // read under the claim map's lock, or the pre-image is stale.
                 if !glidefs_kernels::write_guard::preimage_lands(
@@ -180,8 +170,7 @@ impl WriteCache<Active> {
                 })?;
                 let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
                 Ok(true)
-            },
-        )?;
+            })?;
         drop(df);
         Ok(landed)
     }
@@ -192,7 +181,11 @@ impl WriteCache<Active> {
     /// in the range was evicted (NOT_PRESENT) and the flushing file is gone.
     /// Used by the handler's backfill path to detect flush eviction races
     /// and retry with a fresh S3 fetch.
-    pub fn write_with_eviction_check(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
+    pub fn write_with_eviction_check(
+        &self,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), CacheError> {
         self.write_inner(offset, data, true)
     }
 
@@ -220,18 +213,13 @@ impl WriteCache<Active> {
             Admit::Empty => Ok(None),
             Admit::Refuse(Refusal::Fenced) => {
                 let held = *self.inner.current_generation.lock();
-                Err(CacheError::Fenced {
-                    held,
-                    superseded_by: 0,
-                })
+                Err(CacheError::Fenced { held, superseded_by: 0 })
             }
             Admit::Refuse(Refusal::OutOfBounds) => Err(CacheError::offset_out_of_bounds(
                 end.unwrap_or(u64::MAX),
                 self.inner.config.device_size,
             )),
-            Admit::Refuse(other) => Err(CacheError::Io(std::io::Error::other(format!(
-                "write refused: {other:?}"
-            )))),
+            Admit::Refuse(other) => Err(CacheError::Io(std::io::Error::other(format!("write refused: {other:?}")))),
         }
     }
 
@@ -272,13 +260,7 @@ impl WriteCache<Active> {
         // state to recover data from the flushing file. If set_present runs
         // first, it masks NOT_PRESENT as CLEAN, and promote silently skips —
         // leaving zeros on the active file for sub-block writes.
-        let promoted = super::order::Promoted::promote(
-            &self.inner,
-            &df,
-            start_block,
-            end_block,
-            require_promotion,
-        )?;
+        let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, require_promotion)?;
 
         // Mark blocks present AFTER promote but BEFORE pwrite.
         // This prevents a race with prefetch where:
@@ -349,8 +331,7 @@ impl WriteCache<Active> {
 
         // Promote SYNCING blocks from flushing → active before zeroing.
         // Also recovers NOT_PRESENT blocks if flushing file is still available.
-        let promoted =
-            super::order::Promoted::promote(&self.inner, &df, start_block, end_block, false)?;
+        let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, false)?;
 
         // Mark blocks present AFTER promote but BEFORE zero write.
         // Same invariant as write() — prevents prefetch race where prefetch
@@ -367,48 +348,48 @@ impl WriteCache<Active> {
 
         // Zero the file range (after claiming blocks), then mark dirty; a failure gives the CLEANs back.
         let outcome = (|| -> Result<(), CacheError> {
-            let landed = promoted.land(|| -> Result<(), CacheError> {
-                #[cfg(target_os = "linux")]
-                {
-                    let fd = df.as_raw_fd();
+        let landed = promoted.land(|| -> Result<(), CacheError> {
+        #[cfg(target_os = "linux")]
+        {
+            let fd = df.as_raw_fd();
 
-                    // FALLOC_FL_ZERO_RANGE = 0x10
-                    // This zeros the range without deallocating - keeps the file contiguous
-                    const FALLOC_FL_ZERO_RANGE: libc::c_int = 0x10;
+            // FALLOC_FL_ZERO_RANGE = 0x10
+            // This zeros the range without deallocating - keeps the file contiguous
+            const FALLOC_FL_ZERO_RANGE: libc::c_int = 0x10;
 
-                    let ret = unsafe {
-                        libc::fallocate(
-                            fd,
-                            FALLOC_FL_ZERO_RANGE,
-                            offset as libc::off_t,
-                            len as libc::off_t,
-                        )
-                    };
+            let ret = unsafe {
+                libc::fallocate(
+                    fd,
+                    FALLOC_FL_ZERO_RANGE,
+                    offset as libc::off_t,
+                    len as libc::off_t,
+                )
+            };
 
-                    if ret != 0 {
-                        let err = std::io::Error::last_os_error();
-                        // If fallocate isn't supported, fall back to writing zeros
-                        if err.raw_os_error() == Some(libc::EOPNOTSUPP)
-                            || err.raw_os_error() == Some(libc::ENOTSUP)
-                        {
-                            self.zero_range_fallback_with(&df, offset, len)?;
-                        } else {
-                            return Err(CacheError::Io(err));
-                        }
-                    }
-                }
-
-                #[cfg(not(target_os = "linux"))]
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                // If fallocate isn't supported, fall back to writing zeros
+                if err.raw_os_error() == Some(libc::EOPNOTSUPP)
+                    || err.raw_os_error() == Some(libc::ENOTSUP)
                 {
                     self.zero_range_fallback_with(&df, offset, len)?;
+                } else {
+                    return Err(CacheError::Io(err));
                 }
+            }
+        }
 
-                self.inner.capture_zero_page_crcs(offset, len);
-                Ok(())
-            })?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.zero_range_fallback_with(&df, offset, len)?;
+        }
 
-            let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
-            Ok(())
+        self.inner.capture_zero_page_crcs(offset, len);
+        Ok(())
+        })?;
+
+        let _ = self.wal_append_and_mark_dirty(landed, start_block, end_block)?;
+        Ok(())
         })();
         if let Some(claims) = &claims {
             claims.settle_written(if outcome.is_ok() { len } else { 0 }, len);
@@ -525,7 +506,11 @@ impl WriteCache<Active> {
     /// rotation (which takes the write lock) waits for all writers.
     ///
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pwrite_and_commit(&self, offset: u64, data: &[u8]) -> Result<(), CacheError> {
+    pub fn pwrite_and_commit(
+        &self,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), CacheError> {
         let len = data.len() as u64;
         if self.admit_write(offset, len)?.is_none() {
             return Ok(());
@@ -544,8 +529,7 @@ impl WriteCache<Active> {
         // require_promotion=true: if the flushing file was already taken and
         // any block is NOT_PRESENT/SYNCING, return BlockEvicted so the ublk
         // handler can fall back to the full write path with S3 backfill.
-        let promoted =
-            super::order::Promoted::promote(&self.inner, &df, start_block, end_block, true)?;
+        let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, true)?;
 
         let landed = promoted.land(|| {
             df.write_all_at(data, offset)?;
@@ -557,11 +541,7 @@ impl WriteCache<Active> {
 
         drop(df);
 
-        tracing::debug!(
-            start_block,
-            end_block,
-            "pwrite_and_commit: wrote + marked dirty"
-        );
+        tracing::debug!(start_block, end_block, "pwrite_and_commit: wrote + marked dirty");
         Ok(())
     }
 

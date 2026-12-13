@@ -50,28 +50,20 @@ pub const REQUEST_TIMEOUT_SECS: u64 = 300;
 /// that date is within 15 minutes (+ clock skew) of its arrival (AX-s3-sigv4-skew), and only on receiving the whole body (AX-s3-whole-body); the
 /// body takes at most one request timeout after arrival, because the client abandons the request then and stops sending
 /// (`parse_object_store::an_abandoned_put_stops_sending_its_body`).
-pub const STORE_WRITE_SLACK_SECS: u64 =
-    REQUEST_TIMEOUT_SECS + SIGV4_WINDOW_SECS + CLOCK_SKEW_SECS + REQUEST_TIMEOUT_SECS;
+pub const STORE_WRITE_SLACK_SECS: u64 = REQUEST_TIMEOUT_SECS + SIGV4_WINDOW_SECS + CLOCK_SKEW_SECS + REQUEST_TIMEOUT_SECS;
 
-const _: () = assert!(
-    STORE_WRITE_SLACK_SECS == 2 * 300 + 900 + 60,
-    "store_config_admitted's 300 is REQUEST_TIMEOUT_SECS"
-);
+const _: () = assert!(STORE_WRITE_SLACK_SECS == 2 * 300 + 900 + 60, "store_config_admitted's 300 is REQUEST_TIMEOUT_SECS");
 
 /// The age a closed marker must pass before it is removed: the bound, the slack, and once more the clock skew, because the age is read
 /// against the marker's `last_modified`, which is S3's clock, while the cuts' times are GlideFS's (`a_removed_closed_marker_has_no_late_cut_to_stop`).
 #[cfg(not(feature = "mut_keep_omits_clock_skew"))]
-pub const CLOSED_MARKER_KEEP_SECS: u64 =
-    OWNED_CUT_REQUEST_BOUND_SECS + STORE_WRITE_SLACK_SECS + CLOCK_SKEW_SECS;
+pub const CLOSED_MARKER_KEEP_SECS: u64 = OWNED_CUT_REQUEST_BOUND_SECS + STORE_WRITE_SLACK_SECS + CLOCK_SKEW_SECS;
 /// Mutation: the age is not widened for the clock skew (the proof's red; the code's was this value before).
 #[cfg(feature = "mut_keep_omits_clock_skew")]
 pub const CLOSED_MARKER_KEEP_SECS: u64 = OWNED_CUT_REQUEST_BOUND_SECS + STORE_WRITE_SLACK_SECS;
 
 #[cfg(not(feature = "mut_keep_omits_clock_skew"))]
-const _: () = assert!(
-    CLOSED_MARKER_KEEP_SECS == 900 + (300 + 900 + 60 + 300) + 60,
-    "keep_s() in the proof is this value"
-);
+const _: () = assert!(CLOSED_MARKER_KEEP_SECS == 900 + (300 + 900 + 60 + 300) + 60, "keep_s() in the proof is this value");
 
 verus! {
 

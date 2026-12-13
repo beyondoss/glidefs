@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use tempfile::TempDir;
 
-use super::{BLOCK_SIZE, create_cold_reader, create_test_cache};
+use super::{create_cold_reader, create_test_cache, BLOCK_SIZE};
 
 /// Test: Data written on Node A is readable from Node B after flush to S3.
 ///
@@ -25,14 +25,8 @@ async fn test_wake_from_different_node() {
 
     // === NODE A: Write data and flush to S3 ===
     let node_a_dir = TempDir::new().unwrap();
-    let (
-        cache_a,
-        content_store_a,
-        pack_index_cache_a,
-        volume_manifest_a,
-        _clean_cache_a,
-        _metrics_a,
-    ) = create_test_cache(&node_a_dir, "vol1", Arc::clone(&s3) as _).await;
+    let (cache_a, content_store_a, pack_index_cache_a, volume_manifest_a, _clean_cache_a, _metrics_a) =
+        create_test_cache(&node_a_dir, "vol1", Arc::clone(&s3) as _).await;
 
     // Write test pattern: blocks 0, 1, 5 with distinct data
     let block_0_data: Vec<u8> = (0..128 * 1024).map(|i| (i % 256) as u8).collect();
@@ -209,39 +203,23 @@ async fn test_batch_prefetch_optimization() {
 
     // Write blocks 0-9 (all in same batch)
     let writer_dir = TempDir::new().unwrap();
-    let (
-        writer_cache,
-        writer_content_store,
-        writer_pack_index_cache,
-        writer_volume_manifest,
-        _writer_clean_cache,
-        _,
-    ) = create_test_cache(&writer_dir, "vol1", Arc::clone(&s3) as _).await;
+    let (writer_cache, writer_content_store, writer_pack_index_cache, writer_volume_manifest, _writer_clean_cache, _) =
+        create_test_cache(&writer_dir, "vol1", Arc::clone(&s3) as _).await;
 
     for i in 0..10u64 {
         let data: Vec<u8> = vec![i as u8; 128 * 1024];
         writer_cache.write(i * 128 * 1024, &data).unwrap();
     }
     writer_cache
-        .flush_to_s3(
-            &writer_content_store,
-            &writer_pack_index_cache,
-            &writer_volume_manifest,
-        )
+        .flush_to_s3(&writer_content_store, &writer_pack_index_cache, &writer_volume_manifest)
         .await
         .unwrap();
     drop(writer_cache);
 
     // Cold reader from manifest
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_cold_reader(&reader_dir, "vol1", Arc::clone(&s3) as _).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_cold_reader(&reader_dir, "vol1", Arc::clone(&s3) as _).await;
 
     // Read all 10 blocks and verify data integrity
     for i in 0..10u64 {
@@ -281,18 +259,13 @@ async fn test_batch_prefetch_optimization() {
 /// for unplanned host death.
 #[tokio::test]
 async fn test_recovery_after_pack_flush_without_drain() {
-    let s3: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let s3: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
 
     // === NODE A: Write data, flush packs + sync manifest (no drain) ===
     let node_a_dir = TempDir::new().unwrap();
-    let (
-        cache_a,
-        content_store_a,
-        pack_index_cache_a,
-        volume_manifest_a,
-        _clean_cache_a,
-        _metrics_a,
-    ) = create_test_cache(&node_a_dir, "vol1", Arc::clone(&s3)).await;
+    let (cache_a, content_store_a, pack_index_cache_a, volume_manifest_a, _clean_cache_a, _metrics_a) =
+        create_test_cache(&node_a_dir, "vol1", Arc::clone(&s3)).await;
 
     // Write 3 blocks with distinct patterns
     let block_0_data: Vec<u8> = vec![0xAA; BLOCK_SIZE];
@@ -307,12 +280,7 @@ async fn test_recovery_after_pack_flush_without_drain() {
     // Critically, we do NOT call flush_to_s3 or drain — this is what happens
     // when the host dies after the scheduler fires but before drain.
     let (stats, _seq_cutpoint) = cache_a
-        .flush_packs(
-            &content_store_a,
-            &pack_index_cache_a,
-            &volume_manifest_a,
-            None,
-        )
+        .flush_packs(&content_store_a, &pack_index_cache_a, &volume_manifest_a, None)
         .await
         .unwrap();
     assert!(stats.packs_uploaded > 0, "should have uploaded packs");
@@ -334,57 +302,21 @@ async fn test_recovery_after_pack_flush_without_drain() {
 
     // Read all 3 blocks — should succeed via S3 read-through
     let read_0 = cache_b
-        .read(
-            0,
-            BLOCK_SIZE,
-            clean_cache_b.as_ref(),
-            &pack_index_cache_b,
-            &volume_manifest_b,
-            &content_store_b,
-            &metrics_b,
-        )
+        .read(0, BLOCK_SIZE, clean_cache_b.as_ref(), &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
         .await
         .unwrap();
     let read_1 = cache_b
-        .read(
-            BLOCK_SIZE as u64,
-            BLOCK_SIZE,
-            clean_cache_b.as_ref(),
-            &pack_index_cache_b,
-            &volume_manifest_b,
-            &content_store_b,
-            &metrics_b,
-        )
+        .read(BLOCK_SIZE as u64, BLOCK_SIZE, clean_cache_b.as_ref(), &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
         .await
         .unwrap();
     let read_2 = cache_b
-        .read(
-            2 * BLOCK_SIZE as u64,
-            BLOCK_SIZE,
-            clean_cache_b.as_ref(),
-            &pack_index_cache_b,
-            &volume_manifest_b,
-            &content_store_b,
-            &metrics_b,
-        )
+        .read(2 * BLOCK_SIZE as u64, BLOCK_SIZE, clean_cache_b.as_ref(), &pack_index_cache_b, &volume_manifest_b, &content_store_b, &metrics_b)
         .await
         .unwrap();
 
-    assert_eq!(
-        read_0.as_ref(),
-        &block_0_data[..],
-        "Block 0 data mismatch after cross-host recovery"
-    );
-    assert_eq!(
-        read_1.as_ref(),
-        &block_1_data[..],
-        "Block 1 data mismatch after cross-host recovery"
-    );
-    assert_eq!(
-        read_2.as_ref(),
-        &block_2_data[..],
-        "Block 2 data mismatch after cross-host recovery"
-    );
+    assert_eq!(read_0.as_ref(), &block_0_data[..], "Block 0 data mismatch after cross-host recovery");
+    assert_eq!(read_1.as_ref(), &block_1_data[..], "Block 1 data mismatch after cross-host recovery");
+    assert_eq!(read_2.as_ref(), &block_2_data[..], "Block 2 data mismatch after cross-host recovery");
 
     let snapshot = metrics_b.snapshot();
     assert_eq!(snapshot.s3_get_errors, 0, "Should have no S3 errors");

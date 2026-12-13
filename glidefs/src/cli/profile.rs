@@ -63,11 +63,7 @@ pub async fn run_profile(args: ProfileArgs) -> Result<()> {
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
     )?;
-    let content_store = Arc::new(ContentStore::new(
-        Arc::clone(&object_store),
-        &base,
-        Arc::clone(&cond_delete),
-    ));
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     let sandbox = match &args.sandbox {
         Some(s) => Some(s.parse::<SandboxKind>()?),

@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! Two-tier pack index cache backed by foyer HybridCache.
 //!
 //! Keyed by `PackRef::cache_key` (128 bits). Each entry stores the block index for one pack,
@@ -22,7 +18,7 @@ use foyer::{
 };
 
 use super::block_map::Blake3Hash;
-use super::pack::{PACK_HEADER_SIZE, PackIndexEntry};
+use super::pack::{PackIndexEntry, PACK_HEADER_SIZE};
 use super::pack_ref::PackRef;
 
 /// Default memory tier: 64MB.
@@ -47,7 +43,8 @@ struct CachedPackIndex(Arc<[PackIndexEntry]>);
 impl Code for CachedPackIndex {
     fn encode(&self, writer: &mut impl std::io::Write) -> foyer::Result<()> {
         let raw = extent_encode(&self.0);
-        let compressed = zstd::bulk::compress(&raw, 1).map_err(foyer::Error::io_error)?;
+        let compressed =
+            zstd::bulk::compress(&raw, 1).map_err(foyer::Error::io_error)?;
         writer
             .write_all(&compressed)
             .map_err(foyer::Error::io_error)
@@ -70,12 +67,9 @@ impl Code for CachedPackIndex {
             .map_err(foyer::Error::io_error)?;
         extent_decode(&raw)
             .map(|v| CachedPackIndex(Arc::from(v)))
-            .ok_or_else(|| {
-                foyer::Error::io_error(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid extent-encoded pack index",
-                ))
-            })
+            .ok_or_else(|| foyer::Error::io_error(
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid extent-encoded pack index"),
+            ))
     }
 
     fn estimated_size(&self) -> usize {
@@ -107,11 +101,7 @@ struct OwnedRuntime(Option<tokio::runtime::Runtime>);
 
 impl OwnedRuntime {
     fn handle(&self) -> tokio::runtime::Handle {
-        self.0
-            .as_ref()
-            .expect("runtime present until drop")
-            .handle()
-            .clone()
+        self.0.as_ref().expect("runtime present until drop").handle().clone()
     }
 }
 
@@ -124,26 +114,21 @@ impl Drop for OwnedRuntime {
 }
 
 /// Closer threads that could not be spawned (the cache was shut down without a final flush).
-pub static CLOSER_SPAWN_FAILURES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+pub static CLOSER_SPAWN_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Drop for PackIndexCache {
     fn drop(&mut self) {
-        let Some(rt) = self.runtime.take() else {
-            return;
-        };
+        let Some(rt) = self.runtime.take() else { return };
         let inner = self.inner.clone();
         // Never block (or drop a runtime) on the caller's async thread: a plain thread closes
         // the cache on its own runtime, then shuts that runtime down.
-        let spawned = std::thread::Builder::new()
-            .name("pack-index-close".into())
-            .spawn(move || {
-                if let Err(e) = rt.handle().block_on(inner.close()) {
-                    tracing::warn!(error = %e, "pack index cache close failed");
-                }
-                drop(inner);
-                drop(rt); // shutdown_background
-            });
+        let spawned = std::thread::Builder::new().name("pack-index-close".into()).spawn(move || {
+            if let Err(e) = rt.handle().block_on(inner.close()) {
+                tracing::warn!(error = %e, "pack index cache close failed");
+            }
+            drop(inner);
+            drop(rt); // shutdown_background
+        });
         if let Err(e) = spawned {
             // The closure, and the `OwnedRuntime` it holds, is dropped unrun: the runtime shuts
             // down in the background (no panic), the fd is released, the final flush is lost.
@@ -157,14 +142,7 @@ impl PackIndexCache {
     /// Open the pack index cache with default tier sizes (64MB memory, 2GB SSD).
     /// Open with default tier sizes and buffered I/O (for ephemeral/CLI use).
     pub async fn open(cache_dir: &Path) -> anyhow::Result<Self> {
-        Self::open_with_sizes(
-            cache_dir,
-            DEFAULT_MEMORY_BYTES,
-            DEFAULT_SSD_BYTES,
-            false,
-            false,
-        )
-        .await
+        Self::open_with_sizes(cache_dir, DEFAULT_MEMORY_BYTES, DEFAULT_SSD_BYTES, false, false).await
     }
 
     /// Open with custom tier sizes. `direct` prefers `O_DIRECT` (falls back to
@@ -248,13 +226,9 @@ impl PackIndexCache {
     async fn read(&self, pack: PackRef) -> Option<foyer::HybridCacheEntry<u128, CachedPackIndex>> {
         #[cfg(test)]
         if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) {
-            return crate::failloud::cache_read::<_, &str>(Err("injected read error"), &|| {
-                format!("pack {pack}")
-            });
+            return crate::failloud::cache_read::<_, &str>(Err("injected read error"), &|| format!("pack {pack}"));
         }
-        crate::failloud::cache_read(self.inner.get(&pack.cache_key()).await, &|| {
-            format!("pack {pack}")
-        })
+        crate::failloud::cache_read(self.inner.get(&pack.cache_key()).await, &|| format!("pack {pack}"))
     }
 
     /// Get all index entries for a pack.
@@ -348,10 +322,7 @@ pub fn live_blocks_after(
     existing: &ExistingBlocks,
     new: impl IntoIterator<Item = (u32, bool)>,
 ) -> Option<u32> {
-    let old: Vec<(u32, bool)> = existing
-        .iter()
-        .map(|(&offset, &(_, comp_length))| (offset, comp_length > 0))
-        .collect();
+    let old: Vec<(u32, bool)> = existing.iter().map(|(&offset, &(_, comp_length))| (offset, comp_length > 0)).collect();
     let new: Vec<(u32, bool)> = new.into_iter().collect();
     glidefs_kernels::live_after::live_after(&old, &new)
 }
@@ -501,10 +472,7 @@ mod tests {
         let entries = vec![make_entry(0), make_entry(5), make_entry(10)];
         cache.insert_entries(pack_id, &entries);
 
-        let got = cache
-            .get_entries(pack_id)
-            .await
-            .expect("should find in cache");
+        let got = cache.get_entries(pack_id).await.expect("should find in cache");
         assert_eq!(got.len(), 3);
         assert_eq!(got[0].chunk_offset, 0);
         assert_eq!(got[1].chunk_offset, 5);
@@ -515,12 +483,7 @@ mod tests {
     async fn test_miss_returns_none() {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
-        assert!(
-            cache
-                .get_entries(PackRef::Chunk(0xDEADBEEF))
-                .await
-                .is_none()
-        );
+        assert!(cache.get_entries(PackRef::Chunk(0xDEADBEEF)).await.is_none());
     }
 
     #[tokio::test]
@@ -571,9 +534,7 @@ mod tests {
         cache.insert_entries(pack1, &[make_entry(0)]);
 
         // One real pack + one missing pack — should not error.
-        let hashes = cache
-            .known_hashes(&[pack1, PackRef::Chunk(0xDEADBEEF)])
-            .await;
+        let hashes = cache.known_hashes(&[pack1, PackRef::Chunk(0xDEADBEEF)]).await;
         assert_eq!(hashes.len(), 1);
     }
 
@@ -708,8 +669,7 @@ mod tests {
         let mut buf = Vec::new();
         cached.encode(&mut buf).expect("encode should succeed");
 
-        let decoded =
-            CachedPackIndex::decode(&mut Cursor::new(&buf)).expect("decode should succeed");
+        let decoded = CachedPackIndex::decode(&mut Cursor::new(&buf)).expect("decode should succeed");
         assert_eq!(decoded.0.len(), entries.len());
         for (a, b) in entries.iter().zip(decoded.0.iter()) {
             assert_eq!(a.hash, b.hash);
@@ -719,12 +679,7 @@ mod tests {
         }
 
         // Verify compression: encoded should be smaller than raw 28B * 100
-        assert!(
-            buf.len() < 100 * 28,
-            "compressed size {} should be < {}",
-            buf.len(),
-            100 * 28
-        );
+        assert!(buf.len() < 100 * 28, "compressed size {} should be < {}", buf.len(), 100 * 28);
     }
 
     #[tokio::test]
@@ -771,10 +726,7 @@ mod tests {
     }
 
     fn tombstone(chunk_offset: u32) -> PackIndexEntry {
-        PackIndexEntry {
-            comp_length: 0,
-            ..make_entry(chunk_offset)
-        }
+        PackIndexEntry { comp_length: 0, ..make_entry(chunk_offset) }
     }
 
     /// `live_blocks_after` over index entries applied oldest -> newest must
@@ -783,10 +735,7 @@ mod tests {
     async fn test_live_blocks_after_overwrite_zero_and_unzero() {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
-        cache.insert_entries(
-            PackRef::Chunk(0xA),
-            &[make_entry(0), make_entry(1), make_entry(2)],
-        );
+        cache.insert_entries(PackRef::Chunk(0xA), &[make_entry(0), make_entry(1), make_entry(2)]);
         let existing = cache.existing_blocks(&[PackRef::Chunk(0xA)]).await.unwrap();
         assert_eq!(live_blocks_after(&existing, []), Some(3));
         // overwrite 1 with new data: still 3
@@ -800,10 +749,7 @@ mod tests {
 
         // zero -> data: tombstone at 1 in a newer pack, then written again.
         cache.insert_entries(PackRef::Chunk(0xB), &[tombstone(1)]);
-        let existing = cache
-            .existing_blocks(&[PackRef::Chunk(0xA), PackRef::Chunk(0xB)])
-            .await
-            .unwrap();
+        let existing = cache.existing_blocks(&[PackRef::Chunk(0xA), PackRef::Chunk(0xB)]).await.unwrap();
         assert_eq!(live_blocks_after(&existing, []), Some(2));
         assert_eq!(live_blocks_after(&existing, [(1, true)]), Some(3));
         // zeroing the tombstone again: unchanged
@@ -813,24 +759,10 @@ mod tests {
     /// `live_after`: a block `new` zeroes twice is counted once (origin subtracted it twice and wrapped to a huge `u32`).
     #[test]
     fn a_block_zeroed_twice_is_counted_once() {
-        let existing: ExistingBlocks = [
-            (1u32, (Blake3Hash([1u8; 16]), 10u32)),
-            (2u32, (Blake3Hash([2u8; 16]), 10u32)),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(
-            live_blocks_after(&existing, [(1, false), (1, false)]),
-            Some(1)
-        );
-        assert_eq!(
-            live_blocks_after(&existing, [(1, false), (1, true)]),
-            Some(2)
-        );
-        assert_eq!(
-            live_blocks_after(&existing, [(7, true), (7, true)]),
-            Some(3)
-        );
+        let existing: ExistingBlocks = [(1u32, (Blake3Hash([1u8; 16]), 10u32)), (2u32, (Blake3Hash([2u8; 16]), 10u32))].into_iter().collect();
+        assert_eq!(live_blocks_after(&existing, [(1, false), (1, false)]), Some(1));
+        assert_eq!(live_blocks_after(&existing, [(1, false), (1, true)]), Some(2));
+        assert_eq!(live_blocks_after(&existing, [(7, true), (7, true)]), Some(3));
     }
 
     /// A read error of the disk tier is served as a miss and counted, on both read paths (a call site that drops the error is red).
@@ -842,28 +774,12 @@ mod tests {
         let pack = new_pack_id();
         cache.insert_entries(pack, &[make_entry(1)]);
         let before = count(Leak::PackIndexCache);
-        assert!(
-            cache.get_entries(pack).await.is_some() && cache.lookup_block(pack, 1).await.is_some()
-        );
-        assert_eq!(
-            count(Leak::PackIndexCache),
-            before,
-            "a healthy read is not a leak"
-        );
-        cache
-            .read_fails
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(cache.get_entries(pack).await.is_some() && cache.lookup_block(pack, 1).await.is_some());
+        assert_eq!(count(Leak::PackIndexCache), before, "a healthy read is not a leak");
+        cache.read_fails.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(cache.get_entries(pack).await.is_none());
-        assert_eq!(
-            count(Leak::PackIndexCache),
-            before + 1,
-            "get_entries counts"
-        );
+        assert_eq!(count(Leak::PackIndexCache), before + 1, "get_entries counts");
         assert!(cache.lookup_block(pack, 1).await.is_none());
-        assert_eq!(
-            count(Leak::PackIndexCache),
-            before + 2,
-            "lookup_block counts"
-        );
+        assert_eq!(count(Leak::PackIndexCache), before + 2, "lookup_block counts");
     }
 }

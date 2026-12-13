@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! NBD server implementation with multi-export support.
 //!
 //! This module provides a TCP/Unix socket NBD server that supports multiple
@@ -17,7 +13,7 @@
 //! - This allows multiple requests to be in-flight simultaneously
 
 use super::error::{NBDError, Result};
-use super::handler::{BlockDevice, BlockHandler};
+use super::handler::{BlockHandler, BlockDevice};
 use super::protocol::*;
 use super::router::ExportRouter;
 use crate::task;
@@ -30,7 +26,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -114,12 +110,7 @@ async fn run_mutating_request<F>(
         Err(payload) => {
             task::record_panic();
             let msg = task::panic_message(payload.as_ref());
-            error!(
-                cookie,
-                task = name,
-                "NBD mutating handler panicked: {}",
-                msg
-            );
+            error!(cookie, task = name, "NBD mutating handler panicked: {}", msg);
             // Bound the cross-connection blast radius: peer conns on this
             // export will see EIO from this point, until daemon restart.
             handler.mark_degraded(name);
@@ -213,11 +204,7 @@ impl NBDServer {
     /// (e.g. `docker_integration`).
     #[cfg(any(test, feature = "test-utils"))]
     pub fn new_tcp(router: Arc<ExportRouter>, socket: SocketAddr) -> Self {
-        Self::new_tcp_with_limiter(
-            router,
-            socket,
-            Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
-        )
+        Self::new_tcp_with_limiter(router, socket, Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)))
     }
 
     /// Create a TCP NBD server. The limiter caps concurrent connections
@@ -317,10 +304,7 @@ impl NBDServer {
         match &self.transport {
             Transport::Tcp(socket) => {
                 let listener = if let Some(fd) = self.inherited_listener.lock().take() {
-                    info!(
-                        "NBD TCP server inheriting listener fd from handoff predecessor (target {})",
-                        socket
-                    );
+                    info!("NBD TCP server inheriting listener fd from handoff predecessor (target {})", socket);
                     let std_listener = std::net::TcpListener::from(fd);
                     std_listener.set_nonblocking(true)?;
                     TcpListener::from_std(std_listener)?
@@ -370,10 +354,7 @@ impl NBDServer {
             }
             Transport::Unix(path) => {
                 let listener = if let Some(fd) = self.inherited_listener.lock().take() {
-                    info!(
-                        "NBD Unix server inheriting listener fd from handoff predecessor (target {:?})",
-                        path
-                    );
+                    info!("NBD Unix server inheriting listener fd from handoff predecessor (target {:?})", path);
                     let std_listener = std::os::unix::net::UnixListener::from(fd);
                     std_listener.set_nonblocking(true)?;
                     UnixListener::from_std(std_listener)?
@@ -473,7 +454,12 @@ struct NBDSession<R, W> {
 
 // Basic session methods - no 'static required
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NBDSession<R, W> {
-    fn new(reader: R, writer: W, router: Arc<ExportRouter>, shutdown: CancellationToken) -> Self {
+    fn new(
+        reader: R,
+        writer: W,
+        router: Arc<ExportRouter>,
+        shutdown: CancellationToken,
+    ) -> Self {
         Self {
             reader,
             writer,
@@ -662,8 +648,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NBDSession<R, W> {
         let export_name = match String::from_utf8(data[4..4 + name_len].to_vec()) {
             Ok(n) => n,
             Err(_) => {
-                self.send_option_reply(NBD_OPT_INFO, NBD_REP_ERR_INVALID, &[])
-                    .await?;
+                self.send_option_reply(NBD_OPT_INFO, NBD_REP_ERR_INVALID, &[]).await?;
                 self.writer.flush().await?;
                 return Ok(());
             }
@@ -696,7 +681,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NBDSession<R, W> {
         Ok(())
     }
 
-    async fn handle_go_option(&mut self, length: u32) -> Result<(BlockDevice, Arc<BlockHandler>)> {
+    async fn handle_go_option(
+        &mut self,
+        length: u32,
+    ) -> Result<(BlockDevice, Arc<BlockHandler>)> {
         let data = self.read_option_data(length).await?;
 
         // Parse export name
@@ -719,8 +707,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NBDSession<R, W> {
         let export_name = match String::from_utf8(name_bytes.to_vec()) {
             Ok(n) => n,
             Err(_) => {
-                self.send_option_reply(NBD_OPT_GO, NBD_REP_ERR_INVALID, &[])
-                    .await?;
+                self.send_option_reply(NBD_OPT_GO, NBD_REP_ERR_INVALID, &[]).await?;
                 self.writer.flush().await?;
                 return Err(NBDError::Protocol("export name is not valid UTF-8".into()));
             }
@@ -805,9 +792,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> NBDSession<R, W> {
 }
 
 // Transmission methods - require 'static for spawning tasks
-impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static>
-    NBDSession<R, W>
-{
+impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'static> NBDSession<R, W> {
     /// Handle the transmission phase with concurrent request processing.
     ///
     /// This implementation processes multiple requests concurrently:
@@ -829,13 +814,7 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
         };
 
         // Destructure self to split reader and writer
-        let NBDSession {
-            mut reader,
-            writer,
-            router,
-            shutdown,
-            ..
-        } = self;
+        let NBDSession { mut reader, writer, router, shutdown, .. } = self;
 
         // Channel for sending responses from handler tasks to writer task
         let (response_tx, response_rx) = mpsc::channel::<Response>(MAX_INFLIGHT_REQUESTS);
@@ -863,8 +842,7 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
             handler,
             response_tx.clone(),
             &mut tasks,
-        )
-        .await;
+        ).await;
 
         // Wait for all in-flight request tasks to complete
         // This ensures all responses are sent before we close the channel
@@ -958,20 +936,16 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     let mut remaining = u64::from(request.length);
                     while remaining > 0 {
                         let to_read = std::cmp::min(remaining, buf.len() as u64) as usize;
-                        reader
-                            .read_exact(&mut buf[..to_read])
-                            .await
+                        reader.read_exact(&mut buf[..to_read]).await
                             .map_err(NBDError::Io)?;
                         remaining -= to_read as u64;
                     }
                 }
-                let _ = response_tx
-                    .send(Response::Simple {
-                        cookie: request.cookie,
-                        error: super::error::CommandError::InvalidArgument.to_nbd_errno(),
-                        data: Bytes::new(),
-                    })
-                    .await;
+                let _ = response_tx.send(Response::Simple {
+                    cookie: request.cookie,
+                    error: super::error::CommandError::InvalidArgument.to_nbd_errno(),
+                    data: Bytes::new(),
+                }).await;
                 continue;
             }
 
@@ -994,27 +968,30 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     let cookie = request.cookie;
                     let sd = shutdown.clone();
 
-                    tasks.spawn(run_request("nbd-read", cookie, tx, sd, false, async move {
-                        let (error, data) = match h.read(offset, length).await {
-                            Ok(data) => (NBD_SUCCESS, data),
-                            Err(e) => {
-                                error!(offset, length, error = ?e, "NBD read failed");
-                                (e.to_nbd_errno(), Bytes::new())
+                    tasks.spawn(run_request(
+                        "nbd-read",
+                        cookie,
+                        tx,
+                        sd,
+                        false,
+                        async move {
+                            let (error, data) = match h.read(offset, length).await {
+                                Ok(data) => (NBD_SUCCESS, data),
+                                Err(e) => {
+                                    error!(offset, length, error = ?e, "NBD read failed");
+                                    (e.to_nbd_errno(), Bytes::new())
+                                }
+                            };
+                            // The reply's error and payload: an error carries none, a short read is EIO.
+                            #[allow(clippy::cast_possible_truncation)]
+                            let reply = glidefs_kernels::completion_kernel::read_reply(error, length, data.len() as u32);
+                            Response::Simple {
+                                cookie,
+                                error: reply.error,
+                                data: data.slice(..reply.payload as usize),
                             }
-                        };
-                        // The reply's error and payload: an error carries none, a short read is EIO.
-                        #[allow(clippy::cast_possible_truncation)]
-                        let reply = glidefs_kernels::completion_kernel::read_reply(
-                            error,
-                            length,
-                            data.len() as u32,
-                        );
-                        Response::Simple {
-                            cookie,
-                            error: reply.error,
-                            data: data.slice(..reply.payload as usize),
-                        }
-                    }));
+                        },
+                    ));
                 }
                 NBDCommand::Write => {
                     // Must read write data from socket before spawning task
@@ -1043,16 +1020,8 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                                 Err(e) => Err(e),
                             };
                             match result {
-                                Ok(()) => Response::Simple {
-                                    cookie,
-                                    error: NBD_SUCCESS,
-                                    data: Bytes::new(),
-                                },
-                                Err(e) => Response::Simple {
-                                    cookie,
-                                    error: e.to_nbd_errno(),
-                                    data: Bytes::new(),
-                                },
+                                Ok(()) => Response::Simple { cookie, error: NBD_SUCCESS, data: Bytes::new() },
+                                Err(e) => Response::Simple { cookie, error: e.to_nbd_errno(), data: Bytes::new() },
                             }
                         },
                     ));
@@ -1062,15 +1031,8 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     // draining. Without this, the drain can miss writes
                     // that are still executing their pwrite() calls.
                     while tasks.join_next().await.is_some() {}
-                    info!(
-                        "Client disconnecting from '{}', draining to S3...",
-                        export_name
-                    );
-                    let _ = response_tx
-                        .send(Response::Disconnect {
-                            export_name: export_name.to_string(),
-                        })
-                        .await;
+                    info!("Client disconnecting from '{}', draining to S3...", export_name);
+                    let _ = response_tx.send(Response::Disconnect { export_name: export_name.to_string() }).await;
                     return Ok(());
                 }
                 NBDCommand::Flush => {
@@ -1088,31 +1050,18 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                     // implies WAL or fsync poisoning; this and peer
                     // connections cannot continue safely).
                     let cookie = request.cookie;
-                    let response =
-                        match std::panic::catch_unwind(AssertUnwindSafe(|| handler.flush())) {
-                            Ok(Ok(())) => Response::Simple {
-                                cookie,
-                                error: NBD_SUCCESS,
-                                data: Bytes::new(),
-                            },
-                            Ok(Err(e)) => Response::Simple {
-                                cookie,
-                                error: e.to_nbd_errno(),
-                                data: Bytes::new(),
-                            },
-                            Err(payload) => {
-                                task::record_panic();
-                                let msg = task::panic_message(payload.as_ref());
-                                error!(cookie, "NBD flush handler panicked: {}", msg);
-                                handler.mark_degraded("nbd-flush");
-                                shutdown.cancel();
-                                Response::Simple {
-                                    cookie,
-                                    error: NBD_EIO,
-                                    data: Bytes::new(),
-                                }
-                            }
-                        };
+                    let response = match std::panic::catch_unwind(AssertUnwindSafe(|| handler.flush())) {
+                        Ok(Ok(())) => Response::Simple { cookie, error: NBD_SUCCESS, data: Bytes::new() },
+                        Ok(Err(e)) => Response::Simple { cookie, error: e.to_nbd_errno(), data: Bytes::new() },
+                        Err(payload) => {
+                            task::record_panic();
+                            let msg = task::panic_message(payload.as_ref());
+                            error!(cookie, "NBD flush handler panicked: {}", msg);
+                            handler.mark_degraded("nbd-flush");
+                            shutdown.cancel();
+                            Response::Simple { cookie, error: NBD_EIO, data: Bytes::new() }
+                        }
+                    };
                     let _ = response_tx.send(response).await;
                 }
                 NBDCommand::Trim => {
@@ -1134,16 +1083,8 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         async move {
                             let result = h.trim(offset, length, fua).await;
                             match result {
-                                Ok(()) => Response::Simple {
-                                    cookie,
-                                    error: NBD_SUCCESS,
-                                    data: Bytes::new(),
-                                },
-                                Err(e) => Response::Simple {
-                                    cookie,
-                                    error: e.to_nbd_errno(),
-                                    data: Bytes::new(),
-                                },
+                                Ok(()) => Response::Simple { cookie, error: NBD_SUCCESS, data: Bytes::new() },
+                                Err(e) => Response::Simple { cookie, error: e.to_nbd_errno(), data: Bytes::new() },
                             }
                         },
                     ));
@@ -1167,16 +1108,8 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         async move {
                             let result = h.write_zeroes(offset, length, fua).await;
                             match result {
-                                Ok(()) => Response::Simple {
-                                    cookie,
-                                    error: NBD_SUCCESS,
-                                    data: Bytes::new(),
-                                },
-                                Err(e) => Response::Simple {
-                                    cookie,
-                                    error: e.to_nbd_errno(),
-                                    data: Bytes::new(),
-                                },
+                                Ok(()) => Response::Simple { cookie, error: NBD_SUCCESS, data: Bytes::new() },
+                                Err(e) => Response::Simple { cookie, error: e.to_nbd_errno(), data: Bytes::new() },
                             }
                         },
                     ));
@@ -1200,16 +1133,8 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         async move {
                             let result = h.cache(offset, length);
                             match result {
-                                Ok(()) => Response::Simple {
-                                    cookie,
-                                    error: NBD_SUCCESS,
-                                    data: Bytes::new(),
-                                },
-                                Err(e) => Response::Simple {
-                                    cookie,
-                                    error: e.to_nbd_errno(),
-                                    data: Bytes::new(),
-                                },
+                                Ok(()) => Response::Simple { cookie, error: NBD_SUCCESS, data: Bytes::new() },
+                                Err(e) => Response::Simple { cookie, error: e.to_nbd_errno(), data: Bytes::new() },
                             }
                         },
                     ));
@@ -1223,20 +1148,21 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         cookie = request.cookie,
                         "Unknown NBD command"
                     );
-                    let _ = response_tx
-                        .send(Response::Simple {
-                            cookie: request.cookie,
-                            error: super::error::CommandError::InvalidArgument.to_nbd_errno(),
-                            data: Bytes::new(),
-                        })
-                        .await;
+                    let _ = response_tx.send(Response::Simple {
+                        cookie: request.cookie,
+                        error: super::error::CommandError::InvalidArgument.to_nbd_errno(),
+                        data: Bytes::new(),
+                    }).await;
                 }
             }
         }
     }
 
     /// Read write payload from socket (must be done before spawning handler task).
-    async fn read_write_payload(reader: &mut R, length: u32) -> super::error::CommandResult<Bytes> {
+    async fn read_write_payload(
+        reader: &mut R,
+        length: u32,
+    ) -> super::error::CommandResult<Bytes> {
         use super::error::CommandError;
 
         if length == 0 {
@@ -1265,11 +1191,7 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
             // Process all available responses before flushing
             loop {
                 match response {
-                    Response::Simple {
-                        cookie,
-                        error,
-                        data,
-                    } => {
+                    Response::Simple { cookie, error, data } => {
                         let reply = NBDSimpleReply::new(cookie, error);
                         let reply_bytes = match reply.to_bytes() {
                             Ok(b) => b,
@@ -1292,11 +1214,10 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
                         }
 
                         if !data.is_empty()
-                            && let Err(e) = writer.write_all(&data).await
-                        {
-                            debug!("Failed to write reply data: {:?}", e);
-                            break 'outer;
-                        }
+                            && let Err(e) = writer.write_all(&data).await {
+                                debug!("Failed to write reply data: {:?}", e);
+                                break 'outer;
+                            }
                     }
                     Response::Disconnect { export_name } => {
                         // Flush before drain
@@ -1328,13 +1249,14 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
             }
         }
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::io::{duplex, AsyncWriteExt};
 
     /// Build client flags bytes.
     fn client_flags_bytes(flags: u32) -> Vec<u8> {
@@ -1677,11 +1599,7 @@ mod tests {
 
         let resp = recv_one(&mut rx).await;
         match resp {
-            Response::Simple {
-                cookie: c,
-                error,
-                data,
-            } => {
+            Response::Simple { cookie: c, error, data } => {
                 assert_eq!(c, cookie);
                 assert_eq!(error, NBD_SUCCESS);
                 assert_eq!(&data[..], b"ok");
@@ -1718,25 +1636,15 @@ mod tests {
 
         let resp = recv_one(&mut rx).await;
         match resp {
-            Response::Simple {
-                cookie: c,
-                error,
-                data,
-            } => {
+            Response::Simple { cookie: c, error, data } => {
                 assert_eq!(c, cookie, "EIO must carry original cookie for client demux");
                 assert_eq!(error, NBD_EIO);
                 assert!(data.is_empty(), "non-read EIO carries empty payload");
             }
             other => panic!("expected Response::Simple, got {:?}", other),
         }
-        assert!(
-            !shutdown.is_cancelled(),
-            "cancel_on_panic=false must not fire token"
-        );
-        assert!(
-            task::panic_count() > panic_before,
-            "panic counter must increment"
-        );
+        assert!(!shutdown.is_cancelled(), "cancel_on_panic=false must not fire token");
+        assert!(task::panic_count() > panic_before, "panic counter must increment");
     }
 
     #[tokio::test]
@@ -1770,10 +1678,7 @@ mod tests {
             Response::Simple { error, .. } => assert_eq!(error, NBD_EIO),
             other => panic!("expected Response::Simple, got {:?}", other),
         }
-        assert!(
-            shutdown.is_cancelled(),
-            "cancel_on_panic=true must fire token"
-        );
+        assert!(shutdown.is_cancelled(), "cancel_on_panic=true must fire token");
     }
 
     #[tokio::test]

@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! Metrics for tracking write amplification and cache effectiveness.
 //!
 //! These metrics help answer:
@@ -11,9 +7,9 @@
 //! - How effective is read caching? (cache hits vs misses)
 //! - Where is latency coming from? (read/write/s3 timing breakdown)
 
-use parking_lot::Mutex;
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use parking_lot::Mutex;
 use std::time::Duration;
 
 /// Sample rate for latency histograms: record 1 in N operations.
@@ -170,11 +166,7 @@ impl SampledHistogram {
 
     #[inline]
     fn record(&self, duration: Duration) {
-        if self
-            .counter
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(LATENCY_SAMPLE_INTERVAL)
-        {
+        if self.counter.fetch_add(1, Ordering::Relaxed).is_multiple_of(LATENCY_SAMPLE_INTERVAL) {
             self.histogram.lock().record(duration);
         }
     }
@@ -272,21 +264,13 @@ impl IoSizeHistogram {
 
     #[inline]
     pub fn record(&self, bytes: u64) {
-        let idx = if bytes < 4096 {
-            0
-        } else if bytes < 8192 {
-            1
-        } else if bytes < 16384 {
-            2
-        } else if bytes < 32768 {
-            3
-        } else if bytes < 65536 {
-            4
-        } else if bytes < 131072 {
-            5
-        } else {
-            6
-        };
+        let idx = if bytes < 4096 { 0 }
+            else if bytes < 8192 { 1 }
+            else if bytes < 16384 { 2 }
+            else if bytes < 32768 { 3 }
+            else if bytes < 65536 { 4 }
+            else if bytes < 131072 { 5 }
+            else { 6 };
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
         self.sum_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
@@ -333,16 +317,10 @@ impl IoSizeSnapshot {
         let mut cumulative = 0u64;
         for (i, le) in LE.iter().enumerate() {
             cumulative += self.buckets[i];
-            let _ = writeln!(
-                out,
-                "{metric_name}_bucket{{{label},le=\"{le}\"}} {cumulative}"
-            );
+            let _ = writeln!(out, "{metric_name}_bucket{{{label},le=\"{le}\"}} {cumulative}");
         }
         cumulative += self.buckets[6];
-        let _ = writeln!(
-            out,
-            "{metric_name}_bucket{{{label},le=\"+Inf\"}} {cumulative}"
-        );
+        let _ = writeln!(out, "{metric_name}_bucket{{{label},le=\"+Inf\"}} {cumulative}");
         let _ = writeln!(out, "{metric_name}_sum{{{label}}} {}", self.sum_bytes);
         let _ = writeln!(out, "{metric_name}_count{{{label}}} {}", self.count);
     }
@@ -486,12 +464,7 @@ impl ExportMetrics {
     /// Record a guest write operation.
     /// A zero-copy promote was refused: over a held slot (`held`) or not.
     pub fn record_zc_refused(&self, held: bool) {
-        if held {
-            &self.zc_refused_held
-        } else {
-            &self.zc_refused_evicted
-        }
-        .fetch_add(1, Ordering::Relaxed);
+        if held { &self.zc_refused_held } else { &self.zc_refused_evicted }.fetch_add(1, Ordering::Relaxed);
     }
 
     /// A zero-copy write was failed with EIO by `zc_prepare_write`'s refusal bound.
@@ -864,162 +837,42 @@ impl MetricsSnapshot {
         let label = format!("export=\"{}\"", export_name);
 
         // Guest I/O counters
-        let _ = writeln!(
-            out,
-            "glidefs_guest_bytes_written_total{{{label}}} {}",
-            self.guest_bytes_written
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_guest_write_ops_total{{{label}}} {}",
-            self.guest_write_ops
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_zc_refused_held_total{{{label}}} {}",
-            self.zc_refused_held
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_zc_refused_evicted_total{{{label}}} {}",
-            self.zc_refused_evicted
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_zc_prepare_gave_up_total{{{label}}} {}",
-            self.zc_prepare_gave_up
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_zc_slot_wait_timeouts_total{{{label}}} {}",
-            self.zc_slot_wait_timeouts
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_clean_wait_timeouts_total{{{label}}} {}",
-            self.clean_wait_timeouts
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_backfill_fetch_timeouts_total{{{label}}} {}",
-            self.backfill_fetch_timeouts
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_guest_bytes_read_total{{{label}}} {}",
-            self.guest_bytes_read
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_guest_read_ops_total{{{label}}} {}",
-            self.guest_read_ops
-        );
+        let _ = writeln!(out, "glidefs_guest_bytes_written_total{{{label}}} {}", self.guest_bytes_written);
+        let _ = writeln!(out, "glidefs_guest_write_ops_total{{{label}}} {}", self.guest_write_ops);
+        let _ = writeln!(out, "glidefs_zc_refused_held_total{{{label}}} {}", self.zc_refused_held);
+        let _ = writeln!(out, "glidefs_zc_refused_evicted_total{{{label}}} {}", self.zc_refused_evicted);
+        let _ = writeln!(out, "glidefs_zc_prepare_gave_up_total{{{label}}} {}", self.zc_prepare_gave_up);
+        let _ = writeln!(out, "glidefs_zc_slot_wait_timeouts_total{{{label}}} {}", self.zc_slot_wait_timeouts);
+        let _ = writeln!(out, "glidefs_clean_wait_timeouts_total{{{label}}} {}", self.clean_wait_timeouts);
+        let _ = writeln!(out, "glidefs_backfill_fetch_timeouts_total{{{label}}} {}", self.backfill_fetch_timeouts);
+        let _ = writeln!(out, "glidefs_guest_bytes_read_total{{{label}}} {}", self.guest_bytes_read);
+        let _ = writeln!(out, "glidefs_guest_read_ops_total{{{label}}} {}", self.guest_read_ops);
 
         // S3 I/O counters
-        let _ = writeln!(
-            out,
-            "glidefs_s3_bytes_written_total{{{label}}} {}",
-            self.s3_bytes_written
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_s3_write_ops_total{{{label}}} {}",
-            self.s3_write_ops
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_s3_batches_written_total{{{label}}} {}",
-            self.batches_written
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_s3_bytes_read_total{{{label}}} {}",
-            self.s3_bytes_read
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_s3_read_ops_total{{{label}}} {}",
-            self.s3_read_ops
-        );
+        let _ = writeln!(out, "glidefs_s3_bytes_written_total{{{label}}} {}", self.s3_bytes_written);
+        let _ = writeln!(out, "glidefs_s3_write_ops_total{{{label}}} {}", self.s3_write_ops);
+        let _ = writeln!(out, "glidefs_s3_batches_written_total{{{label}}} {}", self.batches_written);
+        let _ = writeln!(out, "glidefs_s3_bytes_read_total{{{label}}} {}", self.s3_bytes_read);
+        let _ = writeln!(out, "glidefs_s3_read_ops_total{{{label}}} {}", self.s3_read_ops);
 
         // Cache counters
-        let _ = writeln!(
-            out,
-            "glidefs_cache_hits_total{{{label}}} {}",
-            self.cache_hits
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_cache_misses_total{{{label}}} {}",
-            self.cache_misses
-        );
+        let _ = writeln!(out, "glidefs_cache_hits_total{{{label}}} {}", self.cache_hits);
+        let _ = writeln!(out, "glidefs_cache_misses_total{{{label}}} {}", self.cache_misses);
 
         // Error counters
-        let _ = writeln!(
-            out,
-            "glidefs_s3_put_errors_total{{{label}}} {}",
-            self.s3_put_errors
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_s3_get_errors_total{{{label}}} {}",
-            self.s3_get_errors
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_flush_errors_total{{{label}}} {}",
-            self.flush_errors
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_checkpoint_errors_total{{{label}}} {}",
-            self.checkpoint_errors
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_flush_blocks_cas_failed_total{{{label}}} {}",
-            self.flush_blocks_cas_failed
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_flush_blocks_crc_mismatched_total{{{label}}} {}",
-            self.flush_blocks_crc_mismatched
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_manifest_sync_errors_total{{{label}}} {}",
-            self.manifest_sync_errors
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_manifest_pending{{{label}}} {}",
-            u64::from(self.manifest_pending)
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_manifest_last_sync_epoch{{{label}}} {}",
-            self.manifest_last_sync_epoch
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_recovery_warnings_total{{{label}}} {}",
-            self.recovery_warnings
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_flush_task_panics_total{{{label}}} {}",
-            self.flush_task_panics
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_flush_degraded{{{label}}} {}",
-            u64::from(self.flush_degraded)
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_write_cache_degraded{{{label}}} {}",
-            u64::from(self.write_cache_degraded)
-        );
+        let _ = writeln!(out, "glidefs_s3_put_errors_total{{{label}}} {}", self.s3_put_errors);
+        let _ = writeln!(out, "glidefs_s3_get_errors_total{{{label}}} {}", self.s3_get_errors);
+        let _ = writeln!(out, "glidefs_flush_errors_total{{{label}}} {}", self.flush_errors);
+        let _ = writeln!(out, "glidefs_checkpoint_errors_total{{{label}}} {}", self.checkpoint_errors);
+        let _ = writeln!(out, "glidefs_flush_blocks_cas_failed_total{{{label}}} {}", self.flush_blocks_cas_failed);
+        let _ = writeln!(out, "glidefs_flush_blocks_crc_mismatched_total{{{label}}} {}", self.flush_blocks_crc_mismatched);
+        let _ = writeln!(out, "glidefs_manifest_sync_errors_total{{{label}}} {}", self.manifest_sync_errors);
+        let _ = writeln!(out, "glidefs_manifest_pending{{{label}}} {}", u64::from(self.manifest_pending));
+        let _ = writeln!(out, "glidefs_manifest_last_sync_epoch{{{label}}} {}", self.manifest_last_sync_epoch);
+        let _ = writeln!(out, "glidefs_recovery_warnings_total{{{label}}} {}", self.recovery_warnings);
+        let _ = writeln!(out, "glidefs_flush_task_panics_total{{{label}}} {}", self.flush_task_panics);
+        let _ = writeln!(out, "glidefs_flush_degraded{{{label}}} {}", u64::from(self.flush_degraded));
+        let _ = writeln!(out, "glidefs_write_cache_degraded{{{label}}} {}", u64::from(self.write_cache_degraded));
 
         // Cache state (gauges)
         if let Some(dirty) = self.dirty_blocks {
@@ -1036,21 +889,9 @@ impl MetricsSnapshot {
         }
 
         // Derived metrics (gauges)
-        let _ = writeln!(
-            out,
-            "glidefs_write_amplification{{{label}}} {:.6}",
-            self.write_amplification
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_coalesce_ratio{{{label}}} {:.6}",
-            self.coalesce_ratio
-        );
-        let _ = writeln!(
-            out,
-            "glidefs_cache_hit_rate{{{label}}} {:.6}",
-            self.cache_hit_rate
-        );
+        let _ = writeln!(out, "glidefs_write_amplification{{{label}}} {:.6}", self.write_amplification);
+        let _ = writeln!(out, "glidefs_coalesce_ratio{{{label}}} {:.6}", self.coalesce_ratio);
+        let _ = writeln!(out, "glidefs_cache_hit_rate{{{label}}} {:.6}", self.cache_hit_rate);
 
         // Latency histograms (Prometheus histogram format)
         if let Some(ref lat) = self.read_latency {
@@ -1086,53 +927,35 @@ impl MetricsSnapshot {
     pub fn print_latency_summary(&self) {
         eprintln!("\n=== Latency Breakdown ===");
         if let Some(ref lat) = self.read_latency
-            && lat.count > 0
-        {
-            eprintln!(
-                "  Read:       {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
-                lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket
-            );
-        }
+            && lat.count > 0 {
+                eprintln!("  Read:       {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
+                    lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket);
+            }
         if let Some(ref lat) = self.write_latency
-            && lat.count > 0
-        {
-            eprintln!(
-                "  Write:      {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
-                lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket
-            );
-        }
+            && lat.count > 0 {
+                eprintln!("  Write:      {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
+                    lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket);
+            }
         if let Some(ref lat) = self.s3_fetch_latency
-            && lat.count > 0
-        {
-            eprintln!(
-                "  S3 Fetch:   {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
-                lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket
-            );
-        }
+            && lat.count > 0 {
+                eprintln!("  S3 Fetch:   {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
+                    lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket);
+            }
         if let Some(ref lat) = self.file_read_latency
-            && lat.count > 0
-        {
-            eprintln!(
-                "  File Read:  {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
-                lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket
-            );
-        }
+            && lat.count > 0 {
+                eprintln!("  File Read:  {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
+                    lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket);
+            }
         if let Some(ref lat) = self.file_write_latency
-            && lat.count > 0
-        {
-            eprintln!(
-                "  File Write: {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
-                lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket
-            );
-        }
+            && lat.count > 0 {
+                eprintln!("  File Write: {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
+                    lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket);
+            }
         if let Some(ref lat) = self.s3_put_latency
-            && lat.count > 0
-        {
-            eprintln!(
-                "  S3 PUT:     {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
-                lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket
-            );
-        }
+            && lat.count > 0 {
+                eprintln!("  S3 PUT:     {:>8.0}us avg, {:>8}us max, {} ops (p50: {}, p99: {})",
+                    lat.avg_us, lat.max_us, lat.count, lat.p50_bucket, lat.p99_bucket);
+            }
     }
 }
 
@@ -1277,22 +1100,19 @@ mod tests {
     fn test_io_size_histogram_buckets() {
         let h = IoSizeHistogram::new();
         // One into each bucket boundary
-        h.record(512); // <4K  -> bucket 0
-        h.record(4096); // <8K  -> bucket 1
-        h.record(12000); // <16K -> bucket 2
-        h.record(20000); // <32K -> bucket 3
-        h.record(50000); // <64K -> bucket 4
-        h.record(100_000); // <128K -> bucket 5
-        h.record(131_072); // >=128K -> bucket 6
+        h.record(512);       // <4K  -> bucket 0
+        h.record(4096);      // <8K  -> bucket 1
+        h.record(12000);     // <16K -> bucket 2
+        h.record(20000);     // <32K -> bucket 3
+        h.record(50000);     // <64K -> bucket 4
+        h.record(100_000);   // <128K -> bucket 5
+        h.record(131_072);   // >=128K -> bucket 6
         h.record(1_000_000); // >=128K -> bucket 6
 
         let s = h.snapshot();
         assert_eq!(s.count, 8);
         assert_eq!(s.buckets, [1, 1, 1, 1, 1, 1, 2]);
-        assert_eq!(
-            s.sum_bytes,
-            512 + 4096 + 12000 + 20000 + 50000 + 100_000 + 131_072 + 1_000_000
-        );
+        assert_eq!(s.sum_bytes, 512 + 4096 + 12000 + 20000 + 50000 + 100_000 + 131_072 + 1_000_000);
     }
 
     #[test]
@@ -1331,10 +1151,6 @@ mod tests {
         assert!(out.contains("le=\"131072\"} 2"), "got:\n{}", out);
         assert!(out.contains("le=\"+Inf\"} 3"), "got:\n{}", out);
         assert!(out.contains("_count{export=\"vol1\"} 3"), "got:\n{}", out);
-        assert!(
-            out.contains("_sum{export=\"vol1\"} 143360"),
-            "got:\n{}",
-            out
-        );
+        assert!(out.contains("_sum{export=\"vol1\"} 143360"), "got:\n{}", out);
     }
 }

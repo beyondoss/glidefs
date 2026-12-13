@@ -24,7 +24,7 @@
 //! `snapshot_reported`'s proof red.
 
 #[cfg(verus_only)]
-use crate::pack_liveness::{Verdict, verdict_spec};
+use crate::pack_liveness::{verdict_spec, Verdict};
 use vstd::prelude::*;
 
 verus! {

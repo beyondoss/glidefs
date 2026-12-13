@@ -5,25 +5,16 @@
 //! * a fork whose child head is reaped while it runs fails at its `Live` write (a version-conditional PUT on a head that is gone): no pack a
 //!   committed root names is lost (P1), and the fork does not commit. Visible failure, never data loss.
 //! * a young `Creating` head is never reaped (P6; red under `mut_creating_reaped_early`).
-#![allow(
-    clippy::expect_used,
-    clippy::panic,
-    clippy::never_loop,
-    clippy::unwrap_used
-)]
+#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::gc::{self, Gate};
 use glidefs_models::harness::{Act, Actor};
 use glidefs_models::v51::{self, V51};
 use stateright::{Checker, Model, Path};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 fn trace(p: Path<<V51 as Model>::State, Act>) -> Vec<String> {
-    p.into_actions()
-        .iter()
-        .enumerate()
-        .map(|(i, a)| format!("{:>2}. {a:?}", i + 1))
-        .collect()
+    p.into_actions().iter().enumerate().map(|(i, a)| format!("{:>2}. {a:?}", i + 1)).collect()
 }
 
 #[test]
@@ -36,10 +27,7 @@ fn a_fork_whose_child_head_is_reaped_fails_visibly_and_loses_no_pack() {
         .threads(8)
         .visitor(move |path: Path<<V51 as Model>::State, Act>| {
             let w = path.last_state();
-            if w.slots[4].actor.reaped()
-                && w.slots[2].actor.finished()
-                && !w.slots[2].actor.committed()
-            {
+            if w.slots[4].actor.reaped() && w.slots[2].actor.finished() && !w.slots[2].actor.committed() {
                 probe.store(true, Ordering::Relaxed);
             }
         })
@@ -49,19 +37,12 @@ fn a_fork_whose_child_head_is_reaped_fails_visibly_and_loses_no_pack() {
     for (prop, p) in c.discoveries() {
         panic!("{prop} is violated:\n{}", trace(p).join("\n"));
     }
-    assert!(
-        seen.load(Ordering::Relaxed),
-        "the model must reach a fork reaped mid-run that then failed (else the scenario proves nothing)"
-    );
+    assert!(seen.load(Ordering::Relaxed), "the model must reach a fork reaped mid-run that then failed (else the scenario proves nothing)");
 }
 
 #[test]
 fn a_young_creating_head_is_never_reaped() {
-    let c = v51::young_fork_not_reaped()
-        .checker()
-        .threads(8)
-        .spawn_bfs()
-        .join();
+    let c = v51::young_fork_not_reaped().checker().threads(8).spawn_bfs().join();
     println!("young fork: {} unique states", c.unique_state_count());
     for (prop, p) in c.discoveries() {
         panic!("{prop} is violated:\n{}", trace(p).join("\n"));
@@ -69,24 +50,12 @@ fn a_young_creating_head_is_never_reaped() {
 }
 
 fn gc_trace(p: Path<<gc::Gc as Model>::State, Act>) -> Vec<String> {
-    p.into_actions()
-        .iter()
-        .enumerate()
-        .map(|(i, a)| format!("{:>2}. {a:?}", i + 1))
-        .collect()
+    p.into_actions().iter().enumerate().map(|(i, a)| format!("{:>2}. {a:?}", i + 1)).collect()
 }
 
 fn bless_run(last: u8, gate: Gate) -> (usize, Vec<(&'static str, Vec<String>)>) {
-    let c = gc::bless_against_collector(last, gate)
-        .checker()
-        .threads(8)
-        .spawn_bfs()
-        .join();
-    let found = c
-        .discoveries()
-        .into_iter()
-        .map(|(n, p)| (n, gc_trace(p)))
-        .collect();
+    let c = gc::bless_against_collector(last, gate).checker().threads(8).spawn_bfs().join();
+    let found = c.discoveries().into_iter().map(|(n, p)| (n, gc_trace(p))).collect();
     (c.unique_state_count(), found)
 }
 
@@ -119,34 +88,18 @@ fn a_bless_publish_that_lands_after_the_margin_is_refused_and_no_base_names_the_
             .visitor(move |path: Path<<gc::Gc as Model>::State, Act>| {
                 let w = path.last_state();
                 let bless = &w.slots[2].actor;
-                let named = w
-                    .store
-                    .get(&Key::manifest(gc::BLESS_BASE))
-                    .map_or(0, |o| o.body.names());
-                let clock_at_4 = matches!(
-                    w.store.get(&Key::clock()).map(|o| &o.body),
-                    Some(Body::Clock(4))
-                );
-                if clock_at_4
-                    && bless.bless_refused_and_ended()
-                    && !w.store.has_pack(1)
-                    && named == 0
-                {
+                let named = w.store.get(&Key::manifest(gc::BLESS_BASE)).map_or(0, |o| o.body.names());
+                let clock_at_4 = matches!(w.store.get(&Key::clock()).map(|o| &o.body), Some(Body::Clock(4)));
+                if clock_at_4 && bless.bless_refused_and_ended() && !w.store.has_pack(1) && named == 0 {
                     probe.store(true, Ordering::Relaxed);
                 }
             })
             .spawn_bfs()
             .join();
-        println!(
-            "bless {gate:?}, clock to 4: {} unique states",
-            c.unique_state_count()
-        );
+        println!("bless {gate:?}, clock to 4: {} unique states", c.unique_state_count());
         for (prop, p) in c.discoveries() {
             panic!("{gate:?}: {prop} is violated:\n{}", gc_trace(p).join("\n"));
         }
-        assert!(
-            seen.load(Ordering::Relaxed),
-            "{gate:?}: the model must reach the late PUT refused with the pack deleted (else the scenario proves nothing)"
-        );
+        assert!(seen.load(Ordering::Relaxed), "{gate:?}: the model must reach the late PUT refused with the pack deleted (else the scenario proves nothing)");
     }
 }

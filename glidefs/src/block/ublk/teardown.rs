@@ -16,15 +16,15 @@
 //! deleted), so admission never over-admits while a kernel device is still there. Each hand-off, failed attempt and completion is logged and counted.
 
 use std::any::Any;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glidefs_kernels::ublk_admit_kernel as kernel;
 use glidefs_kernels::ublk_admit_kernel::{DelMode, DelVerdict, TeardownStep};
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
-use ublk_core::UblkError;
 use ublk_core::ctrl::UblkCtrl;
+use ublk_core::UblkError;
 
 use super::device::signal_eventfd;
 use super::worker_pool::{QueueKey, WorkerHandleSnapshot, WorkerMsg};
@@ -211,10 +211,7 @@ impl Teardown {
         for i in 0..self.queues.len() {
             if let Queue::Unsent(snap, key) = &self.queues[i] {
                 let (done, rx) = oneshot::channel();
-                match snap
-                    .inbox
-                    .try_send(WorkerMsg::RemoveQueue { key: *key, done })
-                {
+                match snap.inbox.try_send(WorkerMsg::RemoveQueue { key: *key, done }) {
                     Ok(()) => {
                         signal_eventfd(snap.eventfd.fd());
                         self.queues[i] = Queue::Pending(rx);
@@ -223,11 +220,7 @@ impl Teardown {
                     Err(TrySendError::Full(_)) => {}
                     // The worker thread is gone with its ring: its queue is already removed.
                     Err(TrySendError::Closed(_)) => {
-                        tracing::warn!(
-                            dev_id = self.dev_id,
-                            qid = key.qid,
-                            "ublk teardown: worker inbox closed (worker exited)"
-                        );
+                        tracing::warn!(dev_id = self.dev_id, qid = key.qid, "ublk teardown: worker inbox closed (worker exited)");
                         self.mark_gone(i);
                     }
                 }
@@ -291,10 +284,7 @@ impl Teardown {
                                 // The kernel may have removed the device: never delete again, confirm by the release poll.
                                 self.delete_taken = true;
                                 self.confirm = DelMode::Async;
-                                tracing::warn!(
-                                    dev_id = self.dev_id,
-                                    "ublk teardown: the delete was interrupted; waiting for the device's release instead of deleting again"
-                                );
+                                tracing::warn!(dev_id = self.dev_id, "ublk teardown: the delete was interrupted; waiting for the device's release instead of deleting again");
                             }
                             // A second `Unsupported` in one pass (the mode did not change) is a failure, never a loop.
                             DelVerdict::Unsupported if !fell_back => {
@@ -302,21 +292,11 @@ impl Teardown {
                                 // This kernel has no `DEL_DEV_ASYNC`: every delete from now is synchronous. Visible: counted and logged, never silent.
                                 self.ops.async_unsupported();
                                 DEL_ASYNC_UNSUPPORTED.fetch_add(1, Ordering::Relaxed);
-                                tracing::error!(
-                                    dev_id = self.dev_id,
-                                    "ublk teardown: the kernel does not know DEL_DEV_ASYNC; deleting synchronously (slower under churn)"
-                                );
+                                tracing::error!(dev_id = self.dev_id, "ublk teardown: the kernel does not know DEL_DEV_ASYNC; deleting synchronously (slower under churn)");
                                 continue;
                             }
                             DelVerdict::Unsupported | DelVerdict::Failed => {
-                                return self.failed(
-                                    if matches!(mode, DelMode::Async) {
-                                        "DEL_DEV_ASYNC"
-                                    } else {
-                                        "DEL_DEV"
-                                    },
-                                    res,
-                                );
+                                return self.failed(if matches!(mode, DelMode::Async) { "DEL_DEV_ASYNC" } else { "DEL_DEV" }, res)
                             }
                         }
                     }
@@ -344,12 +324,7 @@ impl Teardown {
 
     fn failed(&mut self, command: &str, errno: i32) -> Step {
         TEARDOWN_ATTEMPTS_FAILED.fetch_add(1, Ordering::Relaxed);
-        tracing::error!(
-            dev_id = self.dev_id,
-            errno,
-            command,
-            "ublk teardown: control command failed; it is retried"
-        );
+        tracing::error!(dev_id = self.dev_id, errno, command, "ublk teardown: control command failed; it is retried");
         self.settle(false);
         Step::Failed
     }
@@ -367,12 +342,7 @@ impl Teardown {
                         return Err(self);
                     }
                     if last_warn.elapsed() >= Duration::from_secs(5) {
-                        tracing::warn!(
-                            dev_id = self.dev_id,
-                            removed = self.removed,
-                            dispatched = self.dispatched,
-                            "ublk teardown: waiting for workers to remove queues"
-                        );
+                        tracing::warn!(dev_id = self.dev_id, removed = self.removed, dispatched = self.dispatched, "ublk teardown: waiting for workers to remove queues");
                         last_warn = Instant::now();
                     }
                     std::thread::sleep(Duration::from_millis(1));
@@ -384,21 +354,15 @@ impl Teardown {
     /// Run to the end on a blocking thread, whatever becomes of the caller: the blocking closure detaches an unfinished teardown itself,
     /// so a caller that is dropped (its client went away) or whose await is cancelled cannot leave the device in the kernel with no
     /// retry and its slots released. `Ok(true)`: deleted inline. `Ok(false)`: unfinished, now owned by the background thread.
-    pub(super) async fn finish(
-        self,
-        budget: Duration,
-        why: &'static str,
-    ) -> Result<bool, tokio::task::JoinError> {
+    pub(super) async fn finish(self, budget: Duration, why: &'static str) -> Result<bool, tokio::task::JoinError> {
         if cfg!(feature = "mut_teardown_detach_in_caller") {
-            return Ok(
-                match tokio::task::spawn_blocking(move || self.run_inline(budget)).await? {
-                    Ok(()) => true,
-                    Err(unfinished) => {
-                        unfinished.detach(why);
-                        false
-                    }
-                },
-            );
+            return Ok(match tokio::task::spawn_blocking(move || self.run_inline(budget)).await? {
+                Ok(()) => true,
+                Err(unfinished) => {
+                    unfinished.detach(why);
+                    false
+                }
+            });
         }
         tokio::task::spawn_blocking(move || match self.run_inline(budget) {
             Ok(()) => true,
@@ -414,20 +378,11 @@ impl Teardown {
     /// pool until then.
     pub(super) fn detach(mut self, why: &str) {
         TEARDOWNS_BACKGROUNDED.fetch_add(1, Ordering::Relaxed);
-        let mut hold = SlotHold {
-            counter: Arc::clone(&self.counter),
-            held: 0,
-        };
+        let mut hold = SlotHold { counter: Arc::clone(&self.counter), held: 0 };
         hold.add(self.removed as usize);
         self.held = Some(hold);
         let dev_id = self.dev_id;
-        tracing::error!(
-            dev_id,
-            why,
-            removed = self.removed,
-            dispatched = self.dispatched,
-            "ublk teardown handed to the background: the device stays until DEL_DEV succeeds"
-        );
+        tracing::error!(dev_id, why, removed = self.removed, dispatched = self.dispatched, "ublk teardown handed to the background: the device stays until DEL_DEV succeeds");
         if let Err(e) = std::thread::Builder::new()
             .name(format!("ublk-teardown-{dev_id}"))
             .spawn(move || self.run_background())
@@ -443,10 +398,7 @@ impl Teardown {
             match self.step() {
                 Step::Done => {
                     TEARDOWNS_COMPLETED.fetch_add(1, Ordering::Relaxed);
-                    tracing::info!(
-                        dev_id = self.dev_id,
-                        "ublk teardown: device deleted in the background"
-                    );
+                    tracing::info!(dev_id = self.dev_id, "ublk teardown: device deleted in the background");
                     return;
                 }
                 Step::Failed | Step::Waiting => {
@@ -499,8 +451,7 @@ mod tests {
     }
 
     fn dec(n: &AtomicUsize) -> bool {
-        n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
-            .is_ok()
+        n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1)).is_ok()
     }
 
     impl CtrlOps for Fake {
@@ -554,13 +505,7 @@ mod tests {
     /// A worker handle plus the receiving end a test plays the worker with.
     fn worker(capacity: usize) -> (WorkerHandleSnapshot, mpsc::Receiver<WorkerMsg>) {
         let (tx, rx) = mpsc::channel(capacity);
-        (
-            WorkerHandleSnapshot {
-                inbox: tx,
-                eventfd: Arc::new(EventFd::new().unwrap()),
-            },
-            rx,
-        )
+        (WorkerHandleSnapshot { inbox: tx, eventfd: Arc::new(EventFd::new().unwrap()) }, rx)
     }
 
     /// The worker answers every `RemoveQueue` it receives.
@@ -574,11 +519,7 @@ mod tests {
         })
     }
 
-    fn job(
-        ops: Arc<Fake>,
-        counter: &Arc<AtomicUsize>,
-        workers: usize,
-    ) -> (Teardown, Vec<std::thread::JoinHandle<()>>) {
+    fn job(ops: Arc<Fake>, counter: &Arc<AtomicUsize>, workers: usize) -> (Teardown, Vec<std::thread::JoinHandle<()>>) {
         let mut handles = Vec::new();
         let mut queues = Vec::new();
         for q in 0..workers {
@@ -586,10 +527,7 @@ mod tests {
             handles.push(answer_all(rx));
             queues.push((q as u16, snap));
         }
-        (
-            Teardown::new(7, queues, None, Arc::clone(counter), ops),
-            handles,
-        )
+        (Teardown::new(7, queues, None, Arc::clone(counter), ops), handles)
     }
 
     fn wait_for(f: impl Fn() -> bool) {
@@ -624,13 +562,7 @@ mod tests {
             });
             queues.push((q, snap));
         }
-        let td = Teardown::new(
-            7,
-            queues,
-            None,
-            Arc::clone(&counter),
-            Arc::clone(&ops) as Arc<dyn CtrlOps>,
-        );
+        let td = Teardown::new(7, queues, None, Arc::clone(&counter), Arc::clone(&ops) as Arc<dyn CtrlOps>);
         let caller = tokio::spawn(td.finish(Duration::from_secs(30), "test"));
         tokio::time::sleep(Duration::from_millis(100)).await;
         caller.abort();
@@ -638,10 +570,7 @@ mod tests {
         gate.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ops.deleted.load(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "the device was never deleted: its teardown was dropped with its caller"
-            );
+            assert!(Instant::now() < deadline, "the device was never deleted: its teardown was dropped with its caller");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
@@ -656,19 +585,12 @@ mod tests {
         let (td, _w) = job(Arc::clone(&ops), &counter, 4);
         let failed0 = TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed);
         let bg0 = TEARDOWNS_BACKGROUNDED.load(Ordering::Relaxed);
-        let td = td
-            .run_inline(Duration::from_secs(5))
-            .err()
-            .expect("the stop failed: the teardown is unfinished");
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the stop failed: the teardown is unfinished");
         td.detach("test");
         wait_for(|| ops.deleted.load(Ordering::SeqCst));
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
         let log = ops.log.lock().unwrap().clone();
-        assert_eq!(
-            log,
-            ["stop-fail", "stop-fail", "stop-fail", "stop", "del", "gone"],
-            "stop succeeds before the delete runs"
-        );
+        assert_eq!(log, ["stop-fail", "stop-fail", "stop-fail", "stop", "del", "gone"], "stop succeeds before the delete runs");
         assert!(TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed) >= failed0 + 3);
         assert!(TEARDOWNS_BACKGROUNDED.load(Ordering::Relaxed) > bg0);
     }
@@ -680,10 +602,7 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let ops = Fake::new(0, 4);
         let (td, _w) = job(Arc::clone(&ops), &counter, 4);
-        let td = td
-            .run_inline(Duration::from_secs(5))
-            .err()
-            .expect("the delete failed");
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the delete failed");
         td.detach("test");
         // Three more failed deletes (2 + 4 + 8 ms of backoff) happen before the fourth retry succeeds: the slots are held until it does.
         loop {
@@ -692,10 +611,7 @@ mod tests {
             if ops.deleted.load(Ordering::SeqCst) {
                 break;
             }
-            assert_eq!(
-                held, 4,
-                "the device is still in the kernel: its four queues stay counted"
-            );
+            assert_eq!(held, 4, "the device is still in the kernel: its four queues stay counted");
             std::thread::sleep(Duration::from_millis(1));
         }
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
@@ -717,18 +633,12 @@ mod tests {
             marked_sync: AtomicBool::new(false),
         });
         let (td, _w) = job(Arc::clone(&ops), &counter, 2);
-        assert!(
-            td.run_inline(Duration::from_secs(5)).is_ok(),
-            "-ENODEV on the delete is success"
-        );
+        assert!(td.run_inline(Duration::from_secs(5)).is_ok(), "-ENODEV on the delete is success");
         assert_eq!(counter.load(Ordering::SeqCst), 0);
         // An error that is not "missing" is not a success.
         let ops = Fake::new(0, 1);
         let (td, _w) = job(Arc::clone(&ops), &counter, 2);
-        assert!(
-            td.run_inline(Duration::from_secs(5)).is_err(),
-            "-EBUSY on the delete is not success"
-        );
+        assert!(td.run_inline(Duration::from_secs(5)).is_err(), "-EBUSY on the delete is not success");
     }
 
     /// A worker whose inbox stays full no longer hangs the caller: the inline run ends at its budget with the teardown unfinished, the
@@ -740,26 +650,12 @@ mod tests {
         let (snap, mut rx) = worker(1);
         // Fill the inbox: the worker is wedged and takes nothing.
         let (filler, _filler_rx) = oneshot::channel();
-        snap.inbox
-            .try_send(WorkerMsg::RemoveQueue {
-                key: QueueKey { dev_id: 99, qid: 0 },
-                done: filler,
-            })
-            .unwrap();
+        snap.inbox.try_send(WorkerMsg::RemoveQueue { key: QueueKey { dev_id: 99, qid: 0 }, done: filler }).unwrap();
         let td = Teardown::new(7, [(0u16, snap)], None, Arc::clone(&counter), ops.clone());
         let t0 = Instant::now();
-        let td = td
-            .run_inline(Duration::from_millis(100))
-            .err()
-            .expect("the inbox never drained: unfinished");
-        assert!(
-            t0.elapsed() < Duration::from_secs(5),
-            "bounded by the budget"
-        );
-        assert!(
-            !ops.deleted.load(Ordering::SeqCst),
-            "no delete while the queue is still hosted"
-        );
+        let td = td.run_inline(Duration::from_millis(100)).err().expect("the inbox never drained: unfinished");
+        assert!(t0.elapsed() < Duration::from_secs(5), "bounded by the budget");
+        assert!(!ops.deleted.load(Ordering::SeqCst), "no delete while the queue is still hosted");
         td.detach("test");
         // The worker recovers: it drains the filler and then answers the real removal.
         let _ = rx.blocking_recv().unwrap();
@@ -791,11 +687,7 @@ mod tests {
         let mut td = td;
         td.dev = Some(Arc::new(Handle(Arc::clone(&ops))));
         assert!(td.run_inline(Duration::from_secs(5)).is_ok());
-        assert_eq!(
-            *ops.log.lock().unwrap(),
-            ["stop", "del", "close", "gone"],
-            "the handle is still open when the kernel is asked to delete, and closed before the device counts as gone"
-        );
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del", "close", "gone"], "the handle is still open when the kernel is asked to delete, and closed before the device counts as gone");
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
@@ -808,29 +700,20 @@ mod tests {
         ops.gone_fails.store(3, Ordering::SeqCst);
         let unreleased0 = DEL_NOT_RELEASED.load(Ordering::Relaxed);
         let (td, _w) = job(Arc::clone(&ops), &counter, 4);
-        let td = td
-            .run_inline(Duration::from_secs(5))
-            .err()
-            .expect("the device is still there: unfinished");
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the device is still there: unfinished");
         td.detach("test");
         loop {
             let held = counter.load(Ordering::SeqCst);
             if ops.deleted.load(Ordering::SeqCst) {
                 break;
             }
-            assert_eq!(
-                held, 4,
-                "the kernel still has the device: its four queues stay counted"
-            );
+            assert_eq!(held, 4, "the kernel still has the device: its four queues stay counted");
             std::thread::sleep(Duration::from_millis(1));
         }
         wait_for(|| counter.load(Ordering::SeqCst) == 0);
         let log = ops.log.lock().unwrap().clone();
         assert_eq!(log.iter().filter(|l| **l == "gone-fail").count(), 3);
-        assert!(
-            DEL_NOT_RELEASED.load(Ordering::Relaxed) >= unreleased0 + 3,
-            "every delete the kernel took but did not release is counted"
-        );
+        assert!(DEL_NOT_RELEASED.load(Ordering::Relaxed) >= unreleased0 + 3, "every delete the kernel took but did not release is counted");
         assert_eq!(log.last(), Some(&"gone"));
     }
     /// A kernel without `DEL_DEV_ASYNC` answers it `-EOPNOTSUPP`: the delete falls back to the synchronous `DEL_DEV`, handle closed first, counted and
@@ -851,25 +734,9 @@ mod tests {
         let (mut td, _w) = job(Arc::clone(&ops), &counter, 2);
         td.dev = Some(Arc::new(Handle(Arc::clone(&ops))));
         assert!(td.run_inline(Duration::from_secs(5)).is_ok());
-        assert_eq!(
-            *ops.log.lock().unwrap(),
-            [
-                "stop",
-                "del-async-unsupported",
-                "mark-sync",
-                "close",
-                "del-sync"
-            ],
-            "the synchronous delete runs with the handle closed, and no release wait"
-        );
-        assert!(
-            DEL_ASYNC_UNSUPPORTED.load(Ordering::Relaxed) > fallbacks0,
-            "the fallback is counted"
-        );
-        assert!(
-            DEL_SYNC.load(Ordering::Relaxed) > sync0,
-            "the synchronous delete is counted"
-        );
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del-async-unsupported", "mark-sync", "close", "del-sync"], "the synchronous delete runs with the handle closed, and no release wait");
+        assert!(DEL_ASYNC_UNSUPPORTED.load(Ordering::Relaxed) > fallbacks0, "the fallback is counted");
+        assert!(DEL_SYNC.load(Ordering::Relaxed) > sync0, "the synchronous delete is counted");
         assert_eq!(counter.load(Ordering::SeqCst), 0);
         // The next device on this kernel does not ask the asynchronous opcode again.
         ops.log.lock().unwrap().clear();
@@ -887,20 +754,10 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let ops = Fake::new(0, 1);
         let (td, _w) = job(Arc::clone(&ops), &counter, 1);
-        let td = td
-            .run_inline(Duration::from_secs(5))
-            .err()
-            .expect("the delete failed: unfinished");
-        assert!(
-            TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed) > failed0,
-            "the failure is counted"
-        );
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the delete failed: unfinished");
+        assert!(TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed) > failed0, "the failure is counted");
         assert!(td.run_inline(Duration::from_secs(5)).is_ok());
-        assert_eq!(
-            *ops.log.lock().unwrap(),
-            ["stop", "del-fail", "del", "gone"],
-            "retried with the same asynchronous delete"
-        );
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del-fail", "del", "gone"], "retried with the same asynchronous delete");
     }
     /// A delete the kernel took is never sent again: the kernel frees the device number at its release, so a retry after the number went to a new device
     /// would delete that device. The retry only polls. Red under `mut_reissue_delete_on_retry`.
@@ -910,18 +767,11 @@ mod tests {
         let ops = Fake::new(0, 0);
         ops.gone_fails.store(1, Ordering::SeqCst);
         let (td, _w) = job(Arc::clone(&ops), &counter, 1);
-        let td = td
-            .run_inline(Duration::from_secs(5))
-            .err()
-            .expect("the kernel has not released the device: unfinished");
+        let td = td.run_inline(Duration::from_secs(5)).err().expect("the kernel has not released the device: unfinished");
         // The holder closes and a new device takes the same number: any delete sent now would hit it.
         ops.log.lock().unwrap().push("id-reused");
         assert!(td.run_inline(Duration::from_secs(5)).is_ok());
-        assert_eq!(
-            *ops.log.lock().unwrap(),
-            ["stop", "del", "gone-fail", "id-reused", "gone"],
-            "no delete after the id was reused"
-        );
+        assert_eq!(*ops.log.lock().unwrap(), ["stop", "del", "gone-fail", "id-reused", "gone"], "no delete after the id was reused");
     }
 
     /// A synchronous delete interrupted (`-EINTR`) may have removed the device: the retry polls the release and never deletes again.
@@ -930,20 +780,11 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let ops = Fake::new(0, 1);
         ops.async_ok.store(false, Ordering::SeqCst);
-        let ops = Arc::new(Fake {
-            del_errno: -libc::EINTR,
-            ..Arc::try_unwrap(ops).ok().unwrap()
-        });
+        let ops = Arc::new(Fake { del_errno: -libc::EINTR, ..Arc::try_unwrap(ops).ok().unwrap() });
         let (td, _w) = job(Arc::clone(&ops), &counter, 1);
         assert!(td.run_inline(Duration::from_secs(5)).is_ok());
         let log = ops.log.lock().unwrap().clone();
-        assert_eq!(
-            log.iter()
-                .filter(|l| l.starts_with("del-fail") || **l == "del-sync")
-                .count(),
-            1,
-            "one delete: {log:?}"
-        );
+        assert_eq!(log.iter().filter(|l| l.starts_with("del-fail") || **l == "del-sync").count(), 1, "one delete: {log:?}");
         assert_eq!(log.last(), Some(&"gone"));
     }
 }

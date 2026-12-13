@@ -11,8 +11,7 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
 };
 
 use super::pass::{Collector, PASSES_PER_RUN};
@@ -56,43 +55,21 @@ impl std::fmt::Display for Store {
 }
 
 fn boom(what: &str) -> object_store::Error {
-    object_store::Error::Generic {
-        store: "Store",
-        source: Box::new(std::io::Error::other(what.to_string())),
-    }
+    object_store::Error::Generic { store: "Store", source: Box::new(std::io::Error::other(what.to_string())) }
 }
 
 #[async_trait]
 impl ObjectStore for Store {
-    async fn put_opts(
-        &self,
-        location: &ObjectPath,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> ObjectStoreResult<PutResult> {
+    async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> ObjectStoreResult<PutResult> {
         self.note("PUT", location.as_ref());
         self.inner.put_opts(location, payload, opts).await
     }
-    async fn put_multipart_opts(
-        &self,
-        location: &ObjectPath,
-        opts: PutMultipartOptions,
-    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
-    async fn get_opts(
-        &self,
-        location: &ObjectPath,
-        options: GetOptions,
-    ) -> ObjectStoreResult<GetResult> {
+    async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> ObjectStoreResult<GetResult> {
         self.note(if options.head { "HEAD" } else { "GET" }, location.as_ref());
-        if self
-            .fail_get
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|f| location.as_ref().contains(f.as_str()))
-        {
+        if self.fail_get.lock().unwrap().iter().any(|f| location.as_ref().contains(f.as_str())) {
             return Err(boom("get"));
         }
         self.inner.get_opts(location, options).await
@@ -102,10 +79,7 @@ impl ObjectStore for Store {
         self.inner.delete(location).await
     }
     /// S3's `DeleteObjects` takes 1000 keys: one request per chunk of 1000, counted as `BULK n`.
-    fn delete_stream<'a>(
-        &'a self,
-        locations: BoxStream<'a, ObjectStoreResult<ObjectPath>>,
-    ) -> BoxStream<'a, ObjectStoreResult<ObjectPath>> {
+    fn delete_stream<'a>(&'a self, locations: BoxStream<'a, ObjectStoreResult<ObjectPath>>) -> BoxStream<'a, ObjectStoreResult<ObjectPath>> {
         use futures::StreamExt;
         locations
             .chunks(1000)
@@ -113,11 +87,7 @@ impl ObjectStore for Store {
                 let paths: Vec<ObjectStoreResult<ObjectPath>> = chunk;
                 if let Some(Ok(first)) = paths.first() {
                     if first.as_ref().starts_with(BASE) {
-                        self.log.lock().unwrap().push(format!(
-                            "BULK {} {}",
-                            paths.len(),
-                            first.as_ref()
-                        ));
+                        self.log.lock().unwrap().push(format!("BULK {} {}", paths.len(), first.as_ref()));
                     }
                 }
                 futures::stream::iter(paths).then(move |p| async move {
@@ -128,50 +98,30 @@ impl ObjectStore for Store {
             })
             .boxed()
     }
-    fn list(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
         if let Some(p) = prefix {
             self.note("LIST", p.as_ref());
-            if self
-                .fail_list
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|f| p.as_ref().contains(f.as_str()))
-            {
+            if self.fail_list.lock().unwrap().iter().any(|f| p.as_ref().contains(f.as_str())) {
                 return Box::pin(futures::stream::once(async { Err(boom("list")) }));
             }
             if p.as_ref() == format!("{BASE}/p") {
                 // Log what this LIST answers, at the time it is made.
                 let keys: HashSet<String> = futures::executor::block_on(async {
                     use futures::StreamExt;
-                    self.inner
-                        .list(Some(p))
-                        .filter_map(|m| async { m.ok().map(|m| m.location.to_string()) })
-                        .collect()
-                        .await
+                    self.inner.list(Some(p)).filter_map(|m| async { m.ok().map(|m| m.location.to_string()) }).collect().await
                 });
                 self.p_lists.lock().unwrap().push(keys);
             }
         }
         self.inner.list(prefix)
     }
-    async fn list_with_delimiter(
-        &self,
-        prefix: Option<&ObjectPath>,
-    ) -> ObjectStoreResult<ListResult> {
+    async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> ObjectStoreResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
     async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> ObjectStoreResult<()> {
         self.inner.copy(from, to).await
     }
-    async fn copy_if_not_exists(
-        &self,
-        from: &ObjectPath,
-        to: &ObjectPath,
-    ) -> ObjectStoreResult<()> {
+    async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> ObjectStoreResult<()> {
         self.inner.copy_if_not_exists(from, to).await
     }
 }
@@ -191,11 +141,7 @@ impl World {
     /// The register is the daemon's metadata store, outside the pool's prefix.
     fn s3_register(store: &Arc<Store>, root: &str) -> Arc<dyn crate::metastore::MetaStore> {
         let s3: Arc<dyn ObjectStore> = Arc::clone(store) as _;
-        Arc::new(crate::metastore::objects::ObjectMetaStore::new(
-            Arc::clone(&s3),
-            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
-            ObjectPath::from(root),
-        ))
+        Arc::new(crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&s3), Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))), ObjectPath::from(root)))
     }
 
     fn with_register(store: Arc<Store>, register: Arc<dyn crate::metastore::MetaStore>) -> Self {
@@ -213,23 +159,13 @@ impl World {
         self.cs
             .heads()
             .unwrap()
-            .create_unheld(
-                vol,
-                crate::block::fence::compose_token(1, 0),
-                crate::head::HeadLife::Live,
-                bytes::Bytes::from_static(b"{}"),
-                vm.serialize().unwrap().into(),
-            )
+            .create_unheld(vol, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
             .await
             .unwrap();
     }
 
     async fn put(&self, key: &str, body: Vec<u8>) {
-        self.store
-            .inner
-            .put(&ObjectPath::from(key), body.into())
-            .await
-            .unwrap();
+        self.store.inner.put(&ObjectPath::from(key), body.into()).await.unwrap();
     }
 
     /// A pack object of a volume nobody has a head for (so no slot is pending): `p/{h}/{vol}/{inc}/1/{seq}.{cid}`.
@@ -257,12 +193,7 @@ impl World {
 
     async fn records(&self) -> Vec<String> {
         use futures::StreamExt;
-        self.store
-            .inner
-            .list(Some(&ObjectPath::from(format!("{BASE}/gc.pass"))))
-            .map(|m| m.unwrap().location.to_string())
-            .collect()
-            .await
+        self.store.inner.list(Some(&ObjectPath::from(format!("{BASE}/gc.pass")))).map(|m| m.unwrap().location.to_string()).collect().await
     }
 }
 
@@ -287,17 +218,11 @@ async fn a_pack_no_root_names_is_deleted_and_a_named_one_stays() {
     let orphan = w.pack(vol_pack("orphan", 1)).await;
     w.head("child", &[vol_pack("src", 5)]).await;
     let stats = w.run(false, 100).await;
-    assert_eq!(
-        (stats.passes_done, stats.pass_no_verdict),
-        (PASSES_PER_RUN, 0)
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
     assert!(w.present(&named).await, "a head names it");
     assert!(!w.present(&orphan).await, "nothing names it");
     assert_eq!(stats.pass_packs_deleted, 1);
-    assert!(
-        w.records().await.is_empty(),
-        "every pass deleted its own record"
-    );
+    assert!(w.records().await.is_empty(), "every pass deleted its own record");
 }
 
 /// The margin (s5.2): the first pass of a run only finds the pack dead; the second deletes it. The pack is listed by both passes. Red under
@@ -311,10 +236,7 @@ async fn the_first_pass_of_a_run_deletes_nothing() {
     assert_eq!(stats.pass_packs_deleted, 1);
     let lists = w.store.p_lists.lock().unwrap().clone();
     assert_eq!(lists.len(), PASSES_PER_RUN, "one p/ LIST per pass");
-    assert!(
-        lists.iter().all(|l| l.contains(&orphan)),
-        "the pack was still there when the second pass listed it: the first pass deleted nothing"
-    );
+    assert!(lists.iter().all(|l| l.contains(&orphan)), "the pack was still there when the second pass listed it: the first pass deleted nothing");
 }
 
 /// A dry run sends no data DELETE. Red under `mut_gc_pass_dry_run_deletes`.
@@ -326,10 +248,7 @@ async fn a_dry_run_deletes_no_pack() {
     let stats = w.run(true, 100).await;
     assert!(w.present(&orphan).await);
     assert_eq!(stats.pass_no_verdict, 0);
-    assert!(
-        w.records().await.is_empty(),
-        "a dry run still ends its passes"
-    );
+    assert!(w.records().await.is_empty(), "a dry run still ends its passes");
 }
 
 /// `--max-deletes` caps the keys a DELETE sends; the rest are counted, kept and left for the next run. Red under `mut_gc_pass_budget_ignored`.
@@ -342,14 +261,7 @@ async fn the_delete_budget_caps_what_a_run_sends() {
     let stats = w.run(false, 1).await;
     let left = u32::from(w.present(&a).await) + u32::from(w.present(&b).await);
     assert_eq!(left, 1, "one DELETE was sent");
-    assert_eq!(
-        (
-            stats.pass_packs_deleted,
-            stats.pass_budget_denied,
-            stats.pass_deletes_failed
-        ),
-        (1, 1, 1)
-    );
+    assert_eq!((stats.pass_packs_deleted, stats.pass_budget_denied, stats.pass_deletes_failed), (1, 1, 1));
 }
 
 /// A base (`manifests/`) is a root: a pack only it names stays (s9.1). Red under `mut_pass_ignores_snapshots`-style loss of a root class, and under
@@ -358,11 +270,7 @@ async fn the_delete_budget_caps_what_a_run_sends() {
 async fn a_pack_a_base_names_stays() {
     let w = World::new();
     let only_base = w.pack(vol_pack("src", 9)).await;
-    w.put(
-        &format!("{BASE}/manifests/base1"),
-        manifest_naming(&[vol_pack("src", 9)]),
-    )
-    .await;
+    w.put(&format!("{BASE}/manifests/base1"), manifest_naming(&[vol_pack("src", 9)])).await;
     w.head("child", &[]).await;
     let stats = w.run(false, 100).await;
     assert_eq!(stats.pass_no_verdict, 0);
@@ -373,17 +281,10 @@ async fn a_pack_a_base_names_stays() {
 #[tokio::test]
 async fn a_sidecar_under_manifests_is_not_a_root_and_not_an_error() {
     let w = World::new();
-    w.put(
-        &format!("{BASE}/manifests/base1.boot-set"),
-        b"not a manifest".to_vec(),
-    )
-    .await;
+    w.put(&format!("{BASE}/manifests/base1.boot-set"), b"not a manifest".to_vec()).await;
     w.head("child", &[]).await;
     let stats = w.run(false, 100).await;
-    assert_eq!(
-        (stats.passes_done, stats.pass_no_verdict),
-        (PASSES_PER_RUN, 0)
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
 }
 
 /// An `s/` snapshot object is a root (s9.1): a pack only it names stays.
@@ -391,21 +292,7 @@ async fn a_sidecar_under_manifests_is_not_a_root_and_not_an_error() {
 async fn a_pack_a_snapshot_names_stays() {
     let w = World::new();
     let only_snap = w.pack(vol_pack("src", 4)).await;
-    let skey = String::from_utf8(build(
-        BASE.as_bytes(),
-        DB.as_bytes(),
-        &KeyArgs {
-            fam: Fam::Snap,
-            h: vol_h("src"),
-            vol: b"src",
-            inc: 7,
-            tok: 0,
-            seq: 1,
-            cid: 0,
-            x: b"",
-        },
-    ))
-    .unwrap();
+    let skey = String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Snap, h: vol_h("src"), vol: b"src", inc: 7, tok: 0, seq: 1, cid: 0, x: b"" })).unwrap();
     w.put(&skey, manifest_naming(&[vol_pack("src", 4)])).await;
     w.head("child", &[]).await;
     let stats = w.run(false, 100).await;
@@ -419,29 +306,12 @@ async fn a_pack_a_snapshot_names_stays() {
 async fn an_old_layout_snapshot_in_the_pool_means_no_verdict() {
     let w = World::new();
     let only_old_snapshot = w.pack(vol_pack("src", 3)).await;
-    w.put(
-        &format!("{BASE}/snapshots/src/00000000000000000001"),
-        manifest_naming(&[vol_pack("src", 3)]),
-    )
-    .await;
+    w.put(&format!("{BASE}/snapshots/src/00000000000000000001"), manifest_naming(&[vol_pack("src", 3)])).await;
     w.head("child", &[]).await;
     let stats = w.run(false, 100).await;
-    assert_eq!(
-        (
-            stats.passes_done,
-            stats.pass_no_verdict,
-            stats.pass_legacy_snapshots_refused
-        ),
-        (0, 1, 1)
-    );
-    assert!(
-        w.present(&only_old_snapshot).await,
-        "the old snapshot names it"
-    );
-    assert!(
-        w.records().await.is_empty(),
-        "a pass with no verdict deletes its own record"
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict, stats.pass_legacy_snapshots_refused), (0, 1, 1));
+    assert!(w.present(&only_old_snapshot).await, "the old snapshot names it");
+    assert!(w.records().await.is_empty(), "a pass with no verdict deletes its own record");
 }
 
 /// A LIST that fails decides nothing (s5.2): the pack stays, the run reports it. Red under `mut_gc_pass_list_error_is_empty` (the performer answers a
@@ -452,17 +322,9 @@ async fn a_failed_listing_is_no_verdict_never_an_empty_page() {
         let w = World::new();
         let orphan = w.pack(vol_pack("orphan", 1)).await;
         w.head("child", &[]).await;
-        w.store
-            .fail_list
-            .lock()
-            .unwrap()
-            .push(format!("{BASE}{failing}"));
+        w.store.fail_list.lock().unwrap().push(format!("{BASE}{failing}"));
         let stats = w.run(false, 100).await;
-        assert_eq!(
-            (stats.passes_done, stats.pass_no_verdict),
-            (0, 1),
-            "{failing}"
-        );
+        assert_eq!((stats.passes_done, stats.pass_no_verdict), (0, 1), "{failing}");
         assert!(w.present(&orphan).await, "{failing}");
         assert!(w.records().await.is_empty(), "{failing}");
     }
@@ -482,21 +344,14 @@ async fn an_unreadable_root_decides_nothing_until_the_operator_quarantines_it() 
     let bad_key = format!("{BASE}/manifests/base-bad");
     let collector = Collector::new("c1", vec![bad_key]).unwrap();
     let stats = w.run_with(&collector, false, 100).await;
-    assert_eq!(
-        (stats.passes_done, stats.pass_no_verdict),
-        (PASSES_PER_RUN, 0)
-    );
-    assert!(
-        !w.present(&orphan).await,
-        "the rest of the pool is collected"
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
+    assert!(!w.present(&orphan).await, "the rest of the pool is collected");
 }
 
 impl World {
     /// An object under `manifests/` no decoder reads.
     async fn base_garbage(&self, name: &str) {
-        self.put(&format!("{BASE}/manifests/{name}"), b"garbage".to_vec())
-            .await;
+        self.put(&format!("{BASE}/manifests/{name}"), b"garbage".to_vec()).await;
     }
 }
 
@@ -507,19 +362,9 @@ async fn a_pool_with_a_p_pack_and_no_head_has_no_verdict() {
     let w = World::new();
     let orphan = w.pack(vol_pack("orphan", 1)).await;
     let mut state = new_gc_state_for_test();
-    let r: GcTestReport =
-        reconcile_prefix_bare_for_test(&w.cs, &mut state, Duration::ZERO, 100, false, false)
-            .await
-            .unwrap();
-    assert_eq!(
-        r.total_wipe_refused(),
-        0,
-        "reconcile_prefix's guard counts chunks/ and snapshots/ only; this pack is under p/"
-    );
-    assert!(
-        w.present(&orphan).await,
-        "no head: the pass has no verdict (gc_pass::total_wipe)"
-    );
+    let r: GcTestReport = reconcile_prefix_bare_for_test(&w.cs, &mut state, Duration::ZERO, 100, false, false).await.unwrap();
+    assert_eq!(r.total_wipe_refused(), 0, "reconcile_prefix's guard counts chunks/ and snapshots/ only; this pack is under p/");
+    assert!(w.present(&orphan).await, "no head: the pass has no verdict (gc_pass::total_wipe)");
     assert_eq!(r.pass_no_verdict(), 1);
 }
 
@@ -528,20 +373,12 @@ async fn a_pool_with_a_p_pack_and_no_head_has_no_verdict() {
 async fn a_new_boot_deletes_the_records_an_earlier_boot_left() {
     let w = World::new();
     w.head("child", &[]).await;
-    w.put(
-        &format!("{BASE}/gc.pass/c1/00000000000000000000000000000001/00000000000000000001"),
-        b"stale".to_vec(),
-    )
-    .await;
+    w.put(&format!("{BASE}/gc.pass/c1/00000000000000000000000000000001/00000000000000000001"), b"stale".to_vec()).await;
     let theirs = format!("{BASE}/gc.pass/c2/00000000000000000000000000000001/00000000000000000001");
     w.put(&theirs, b"another collector's".to_vec()).await;
     let stats = w.run(false, 100).await;
     assert_eq!(stats.pass_no_verdict, 0);
-    assert_eq!(
-        w.records().await,
-        vec![theirs],
-        "only this id's earlier records go"
-    );
+    assert_eq!(w.records().await, vec![theirs], "only this id's earlier records go");
 }
 
 /// A DynamoDB pool starts every pass with the pairing check (s10): paired, the pass collects; the table restored under the same name (a new TableId),
@@ -551,32 +388,19 @@ async fn a_dynamodb_pool_is_collected_only_while_its_table_is_the_paired_one() {
     let store = Arc::new(Store::default());
     let api = Arc::new(mem_ddb::MemDdb::clean(9));
     let sentinel = World::s3_register(&store, "sentinel");
-    let ddb = Arc::new(crate::metastore::dynamo::DdbMetaStore::with_api(
-        api.clone(),
-        "t",
-        "pool",
-        sentinel,
-    ));
+    let ddb = Arc::new(crate::metastore::dynamo::DdbMetaStore::with_api(api.clone(), "t", "pool", sentinel));
     ddb.pair().await.unwrap();
     let w = World::with_register(store, ddb);
     let orphan = w.pack(vol_pack("orphan", 1)).await;
     w.head("child", &[]).await;
     let stats = w.run(false, 100).await;
-    assert_eq!(
-        (stats.passes_done, stats.pass_no_verdict),
-        (PASSES_PER_RUN, 0),
-        "paired"
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0), "paired");
     assert!(!w.present(&orphan).await);
 
     let orphan2 = w.pack(vol_pack("orphan", 2)).await;
     api.restore_same_name("22222222-2222-4222-8222-222222222222");
     let stats = w.run(false, 100).await;
-    assert_eq!(
-        (stats.passes_done, stats.pass_no_verdict),
-        (0, 1),
-        "a restored table"
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (0, 1), "a restored table");
     assert!(w.present(&orphan2).await, "nothing is deleted");
     assert!(w.records().await.is_empty());
 }
@@ -585,10 +409,7 @@ async fn a_dynamodb_pool_is_collected_only_while_its_table_is_the_paired_one() {
 fn passes(w: &World) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = vec![Vec::new()];
     for e in w.store.log.lock().unwrap().iter() {
-        if e.starts_with(&format!("PUT {BASE}/gc.pass/"))
-            && !out.last().unwrap().is_empty()
-            && out.last().unwrap().iter().any(|x| x.starts_with("PUT "))
-        {
+        if e.starts_with(&format!("PUT {BASE}/gc.pass/")) && !out.last().unwrap().is_empty() && out.last().unwrap().iter().any(|x| x.starts_with("PUT ")) {
             out.push(Vec::new());
         }
         out.last_mut().unwrap().push(e.clone());
@@ -597,9 +418,7 @@ fn passes(w: &World) -> Vec<Vec<String>> {
 }
 
 fn count(pass: &[String], verb: &str, sub: &str) -> usize {
-    pass.iter()
-        .filter(|e| e.starts_with(&format!("{verb} ")) && e.contains(sub))
-        .count()
+    pass.iter().filter(|e| e.starts_with(&format!("{verb} ")) && e.contains(sub)).count()
 }
 
 /// The request count of one `p/` pass over the pool's own keys (the register's are outside it), as a formula:
@@ -614,86 +433,25 @@ fn count(pass: &[String], verb: &str, sub: &str) -> usize {
 async fn a_second_pass_over_an_unchanged_pool_reads_no_root_it_read_before() {
     let w = World::new();
     w.head("child", &[]).await;
-    w.put(
-        &format!("{BASE}/manifests/base1"),
-        manifest_naming(&[vol_pack("src", 9)]),
-    )
-    .await;
-    w.put(
-        &format!("{BASE}/manifests/base1.boot-set"),
-        b"sidecar".to_vec(),
-    )
-    .await;
-    let skey = String::from_utf8(build(
-        BASE.as_bytes(),
-        DB.as_bytes(),
-        &KeyArgs {
-            fam: Fam::Snap,
-            h: vol_h("src"),
-            vol: b"src",
-            inc: 7,
-            tok: 0,
-            seq: 1,
-            cid: 0,
-            x: b"",
-        },
-    ))
-    .unwrap();
+    w.put(&format!("{BASE}/manifests/base1"), manifest_naming(&[vol_pack("src", 9)])).await;
+    w.put(&format!("{BASE}/manifests/base1.boot-set"), b"sidecar".to_vec()).await;
+    let skey = String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Snap, h: vol_h("src"), vol: b"src", inc: 7, tok: 0, seq: 1, cid: 0, x: b"" })).unwrap();
     w.put(&skey, manifest_naming(&[vol_pack("src", 4)])).await;
     let stats = w.run(false, 100).await;
-    assert_eq!(
-        (stats.passes_done, stats.pass_no_verdict),
-        (PASSES_PER_RUN, 0)
-    );
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
     let ps = passes(&w);
     assert_eq!(ps.len(), PASSES_PER_RUN, "{ps:#?}");
     let roots = |p: &[String]| count(p, "GET", "/s/") + count(p, "GET", "/manifests/");
-    assert_eq!(
-        roots(&ps[0]),
-        3,
-        "the first pass reads the snapshot, the base and the sidecar: {:#?}",
-        ps[0]
-    );
-    assert_eq!(
-        roots(&ps[1]),
-        0,
-        "the second reads none of them: {:#?}",
-        ps[1]
-    );
+    assert_eq!(roots(&ps[0]), 3, "the first pass reads the snapshot, the base and the sidecar: {:#?}", ps[0]);
+    assert_eq!(roots(&ps[1]), 0, "the second reads none of them: {:#?}", ps[1]);
     // 6 LISTs a pass over the pool's keys (`p/`, `s/`, the old-layout `snapshots/` probe, `manifests/`, `gc.pass/` at the decision, `gc.pass/` for the
     // open records); the first pass of a process makes one more at its start (the own records of earlier boots).
-    assert_eq!(
-        (count(&ps[0], "LIST", ""), count(&ps[1], "LIST", "")),
-        (7, 6),
-        "{ps:#?}"
-    );
+    assert_eq!((count(&ps[0], "LIST", ""), count(&ps[1], "LIST", "")), (7, 6), "{ps:#?}");
     for (i, p) in ps.iter().enumerate() {
-        assert_eq!(
-            count(p, "GET", "/gc.pass/"),
-            1,
-            "pass {i}: the own record is read once (the recheck)"
-        );
-        assert_eq!(
-            count(p, "PUT", ""),
-            1,
-            "pass {i}: one create-only PUT, the own record"
-        );
-        let deletes: usize = p
-            .iter()
-            .filter(|e| e.starts_with("BULK "))
-            .map(|e| {
-                e.split(' ')
-                    .nth(1)
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap()
-                    .div_ceil(1000)
-            })
-            .sum();
-        assert_eq!(
-            deletes, 1,
-            "pass {i}: only the own record is deleted, in one request: {p:#?}"
-        );
+        assert_eq!(count(p, "GET", "/gc.pass/"), 1, "pass {i}: the own record is read once (the recheck)");
+        assert_eq!(count(p, "PUT", ""), 1, "pass {i}: one create-only PUT, the own record");
+        let deletes: usize = p.iter().filter(|e| e.starts_with("BULK ")).map(|e| e.split(' ').nth(1).unwrap().parse::<usize>().unwrap().div_ceil(1000)).sum();
+        assert_eq!(deletes, 1, "pass {i}: only the own record is deleted, in one request: {p:#?}");
         assert_eq!(count(p, "DELETE", ""), 0, "pass {i}: no per-key DELETE");
     }
 }
@@ -707,21 +465,7 @@ async fn a_root_that_changed_between_passes_is_read_again() {
     let w = World::new();
     let orphan = w.pack(vol_pack("src", 4)).await;
     w.head("child", &[]).await;
-    let skey = String::from_utf8(build(
-        BASE.as_bytes(),
-        DB.as_bytes(),
-        &KeyArgs {
-            fam: Fam::Snap,
-            h: vol_h("src"),
-            vol: b"src",
-            inc: 7,
-            tok: 0,
-            seq: 1,
-            cid: 0,
-            x: b"",
-        },
-    ))
-    .unwrap();
+    let skey = String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Snap, h: vol_h("src"), vol: b"src", inc: 7, tok: 0, seq: 1, cid: 0, x: b"" })).unwrap();
     w.put(&skey, manifest_naming(&[vol_pack("src", 4)])).await;
     let heads = w.cs.heads().unwrap();
     let mut gc = Gc::new(BASE.as_bytes(), DB.as_bytes(), b"c1", 1);
@@ -734,32 +478,14 @@ async fn a_root_that_changed_between_passes_is_read_again() {
             w.put(&skey, manifest_naming(&[])).await;
         }
         let before = w.store.log.lock().unwrap().len();
-        let io = Io {
-            cs: &w.cs,
-            heads: &heads,
-            base: BASE,
-            dry_run: false,
-            budget: &budget,
-            counts: Default::default(),
-            memo: &memo,
-            listed: Default::default(),
-        };
+        let io = Io { cs: &w.cs, heads: &heads, base: BASE, dry_run: false, budget: &budget, counts: Default::default(), memo: &memo, listed: Default::default() };
         run_pass(&mut gc, &io, vec![], false, 4096, false).await;
-        memo.lock()
-            .unwrap()
-            .retain(|k, _| io.listed.lock().unwrap().contains_key(k));
+        memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
         let log = w.store.log.lock().unwrap()[before..].to_vec();
         roots.push(count(&log, "GET", "/s/"));
     }
-    assert_eq!(
-        roots,
-        vec![1, 1, 0],
-        "read, read again (it changed), memoed"
-    );
-    assert!(
-        !w.present(&orphan).await,
-        "dead in the passes after the change, so deleted in the last"
-    );
+    assert_eq!(roots, vec![1, 1, 0], "read, read again (it changed), memoed");
+    assert!(!w.present(&orphan).await, "dead in the passes after the change, so deleted in the last");
 }
 
 /// A pass deletes in bulk: 2500 packs are three requests (1000, 1000, 500), never one per key (s5.2: at most 1000 per request). Red under a per-key
@@ -774,18 +500,8 @@ async fn packs_are_deleted_in_bulk_requests_of_at_most_a_thousand() {
     let stats = w.run(false, 100_000).await;
     assert_eq!((stats.pass_no_verdict, stats.pass_packs_deleted), (0, 2500));
     let log = w.store.log.lock().unwrap().clone();
-    let mut sizes: Vec<usize> = log
-        .iter()
-        .filter(|e| e.starts_with("BULK ") && e.contains("/p/"))
-        .map(|e| e.split(' ').nth(1).unwrap().parse().unwrap())
-        .collect();
+    let mut sizes: Vec<usize> = log.iter().filter(|e| e.starts_with("BULK ") && e.contains("/p/")).map(|e| e.split(' ').nth(1).unwrap().parse().unwrap()).collect();
     sizes.sort_unstable();
     assert_eq!(sizes, vec![500, 1000, 1000], "ceil(2500 / 1000) requests");
-    assert_eq!(
-        log.iter()
-            .filter(|e| e.starts_with("DELETE ") && e.contains("/p/"))
-            .count(),
-        0,
-        "no per-key DELETE of a pack"
-    );
+    assert_eq!(log.iter().filter(|e| e.starts_with("DELETE ") && e.contains("/p/")).count(), 0, "no per-key DELETE of a pack");
 }

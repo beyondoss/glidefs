@@ -554,44 +554,17 @@ pub enum SourceHead {
 /// cross-incarnation refusal and the tombs (`tomb`, `inc_tomb`) come with the inc-keyed keys, when a tomb family has a writer; until then no tomb
 /// is claimed read. Production (`content_store::fork_source_read`) and the GC model (`models/src/gc.rs`) both build the read here.
 /// Mutant `mut_fork_source_read_fabricated`: the head reply is ignored and a live head of S's incarnation is assumed (the removed constructor).
-pub fn fork_source_read(
-    read_version: Option<&str>,
-    now: &Option<Option<String>>,
-    head: SourceHead,
-) -> SourceRead {
+pub fn fork_source_read(read_version: Option<&str>, now: &Option<Option<String>>, head: SourceHead) -> SourceRead {
     let s = match now {
         None => SObs::Absent,
-        Some(v) => SObs::Present {
-            sameness: sameness(
-                read_version.map(str::as_bytes),
-                v.as_deref().map(str::as_bytes),
-            ),
-        },
+        Some(v) => SObs::Present { sameness: sameness(read_version.map(str::as_bytes), v.as_deref().map(str::as_bytes)) },
     };
     if cfg!(feature = "mut_fork_source_read_fabricated") {
-        return SourceRead {
-            s_inc: 0,
-            s,
-            tomb: false,
-            head: Head::Present {
-                inc: 0,
-                purging: false,
-            },
-        };
+        return SourceRead { s_inc: 0, s, tomb: false, head: Head::Present { inc: 0, purging: false } };
     }
     match head {
-        SourceHead::Absent => SourceRead {
-            s_inc: 0,
-            s,
-            tomb: false,
-            head: Head::Absent { inc_tomb: false },
-        },
-        SourceHead::Present { inc, purging } => SourceRead {
-            s_inc: inc,
-            s,
-            tomb: false,
-            head: Head::Present { inc, purging },
-        },
+        SourceHead::Absent => SourceRead { s_inc: 0, s, tomb: false, head: Head::Absent { inc_tomb: false } },
+        SourceHead::Present { inc, purging } => SourceRead { s_inc: inc, s, tomb: false, head: Head::Present { inc, purging } },
     }
 }
 

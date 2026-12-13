@@ -34,8 +34,8 @@ async fn main() -> anyhow::Result<()> {
     use glidefs::block::content_store::ContentStore;
     use glidefs::block::volume_manifest::VolumeManifest;
     use glidefs::config::Settings;
-    use glidefs::oci::boot_capture_served::{BootProfileOptions, capture_boot_blocks_served};
-    use glidefs::oci::sandbox::{Sandbox, select_sandbox};
+    use glidefs::oci::boot_capture_served::{capture_boot_blocks_served, BootProfileOptions};
+    use glidefs::oci::sandbox::{select_sandbox, Sandbox};
     use glidefs::parse_object_store::parse_url_opts;
 
     tracing_subscriber::fmt()
@@ -54,14 +54,12 @@ async fn main() -> anyhow::Result<()> {
         None => (&args[1..], Vec::new()),
     };
     if head.len() < 4 || run_cmd.is_empty() {
-        anyhow::bail!("usage: boot_profile <name> <s3_prefix> <config> <fs_type> -- <run_cmd...>");
+        anyhow::bail!(
+            "usage: boot_profile <name> <s3_prefix> <config> <fs_type> -- <run_cmd...>"
+        );
     }
-    let (name, s3_prefix, config, fs_type) = (
-        &head[0],
-        &head[1],
-        std::path::PathBuf::from(&head[2]),
-        &head[3],
-    );
+    let (name, s3_prefix, config, fs_type) =
+        (&head[0], &head[1], std::path::PathBuf::from(&head[2]), &head[3]);
     let max_blocks: usize = std::env::var("GLIDEFS_BOOT_SET_MAX")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -102,11 +100,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(
-        Arc::clone(&object_store),
-        &base,
-        Arc::clone(&cond_delete),
-    ));
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // ---- load the blessed manifest ----
     let manifest_key = format!("bases/{name}");
@@ -139,14 +133,8 @@ async fn main() -> anyhow::Result<()> {
     let timeout = std::env::var("GLIDEFS_PROFILE_TIMEOUT")
         .ok()
         .and_then(|s| s.parse().ok())
-        .map_or(
-            std::time::Duration::from_secs(15),
-            std::time::Duration::from_secs,
-        );
-    let runs = std::env::var("GLIDEFS_PROFILE_RUNS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(1);
+        .map_or(std::time::Duration::from_secs(15), std::time::Duration::from_secs);
+    let runs = std::env::var("GLIDEFS_PROFILE_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
     eprintln!("[profile] serving {name} ({fs_type}) — running {run_cmd:?} under sandbox");
     let opts = BootProfileOptions {
         sandbox,
@@ -190,15 +178,9 @@ async fn main() -> anyhow::Result<()> {
 
     println!("\n==== BOOT SET: {name} ====");
     println!("  boot blocks:        {}", boot_set.len());
-    println!(
-        "  boot set size:      {boot_mib:.1} MiB ({}-KiB blocks)",
-        block_size / 1024
-    );
+    println!("  boot set size:      {boot_mib:.1} MiB ({}-KiB blocks)", block_size / 1024);
     println!("  chunks spanned:     {}", chunks.len());
-    println!(
-        "  PACKS spanned:      {}  (of {total_packs} total in image)",
-        packs.len()
-    );
+    println!("  PACKS spanned:      {}  (of {total_packs} total in image)", packs.len());
     println!(
         "  → readahead pays ~{} cold GET(s); a reorder collapses that to ~1.",
         packs.len()
@@ -243,7 +225,7 @@ async fn profile_layered(
     use glidefs::block::ublk::UblkServer;
     use glidefs::block::volume_manifest::VolumeManifest;
     use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
-    use glidefs::block::write_trace::{WriteTracer, boot_set_from_trace};
+    use glidefs::block::write_trace::{boot_set_from_trace, WriteTracer};
     use glidefs::oci::layer_store::{get_image_descriptor, layer_base_path};
     use tokio::sync::Notify;
 
@@ -253,10 +235,7 @@ async fn profile_layered(
     let desc = get_image_descriptor(&object_store, db_path, name)
         .await?
         .ok_or_else(|| anyhow::anyhow!("image descriptor 'images/{name}' not found"))?;
-    eprintln!(
-        "[layered] {name}: {} layers (bottom→top)",
-        desc.layers.len()
-    );
+    eprintln!("[layered] {name}: {} layers (bottom→top)", desc.layers.len());
 
     let tmp = tempfile::TempDir::new()?;
     let mut server = UblkServer::new();
@@ -276,11 +255,7 @@ async fn profile_layered(
 
     for (i, digest) in desc.layers.iter().enumerate() {
         let base = layer_base_path(db_path, digest);
-        let cs = Arc::new(ContentStore::new(
-            Arc::clone(&object_store),
-            &base,
-            Arc::clone(&cond_delete),
-        ));
+        let cs = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
         let (data, _e) = cs
             .get_manifest("layer")
             .await?
@@ -291,12 +266,7 @@ async fn profile_layered(
         let vm = Arc::new(parking_lot::RwLock::new(manifest));
 
         let rtrace = tmp.path().join(format!("L{i}.rtrace"));
-        let tracer = Arc::new(WriteTracer::new(
-            &rtrace,
-            block_size,
-            device_size / u64::from(block_size),
-            digest,
-        )?);
+        let tracer = Arc::new(WriteTracer::new(&rtrace, block_size, device_size / u64::from(block_size), digest)?);
         let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
             cache_dir: tmp.path().to_path_buf(),
             device_name: format!("proflyr-{i}"),
@@ -334,27 +304,11 @@ async fn profile_layered(
             .with_read_tracer(Some(Arc::clone(&tracer))),
         );
         let dev_name = format!("proflyr-{i}");
-        let dev = server
-            .add_device(&dev_name, Arc::clone(&handler), None)
-            .await?;
+        let dev = server.add_device(&dev_name, Arc::clone(&handler), None).await?;
         let lower = tmp.path().join(format!("lower{i}"));
         std::fs::create_dir_all(&lower)?;
-        eprintln!(
-            "[layered] L{i} {} → {} ({:.1} MB)",
-            &digest[..19.min(digest.len())],
-            dev.display(),
-            device_size as f64 / 1e6
-        );
-        layers.push(Layer {
-            digest: digest.clone(),
-            vm,
-            tracer,
-            rtrace,
-            dev,
-            dev_name,
-            lower,
-            block_size,
-        });
+        eprintln!("[layered] L{i} {} → {} ({:.1} MB)", &digest[..19.min(digest.len())], dev.display(), device_size as f64 / 1e6);
+        layers.push(Layer { digest: digest.clone(), vm, tracer, rtrace, dev, dev_name, lower, block_size });
     }
 
     // Mount each layer ext4 ro, overlay-stack (top = last layer), chroot + run.
@@ -364,24 +318,14 @@ async fn profile_layered(
     for d in [&merged, &upper, &work] {
         std::fs::create_dir_all(d)?;
     }
-    let mounts: Vec<(std::path::PathBuf, std::path::PathBuf)> = layers
-        .iter()
-        .map(|l| (l.dev.clone(), l.lower.clone()))
-        .collect();
-    let lowerdirs: Vec<String> = layers
-        .iter()
-        .rev()
-        .map(|l| l.lower.display().to_string())
-        .collect();
+    let mounts: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        layers.iter().map(|l| (l.dev.clone(), l.lower.clone())).collect();
+    let lowerdirs: Vec<String> = layers.iter().rev().map(|l| l.lower.display().to_string()).collect();
     let run_cmd_c = run_cmd.to_vec();
     let ran = tokio::task::spawn_blocking(move || -> Result<(), String> {
         use std::process::Command;
         for (dev, lower) in &mounts {
-            let m = Command::new("mount")
-                .args(["-t", "ext4", "-o", "ro"])
-                .arg(dev)
-                .arg(lower)
-                .status();
+            let m = Command::new("mount").args(["-t", "ext4", "-o", "ro"]).arg(dev).arg(lower).status();
             if !matches!(m, Ok(s) if s.success()) {
                 return Err(format!("mount ext4 {} failed: {m:?}", dev.display()));
             }
@@ -392,36 +336,19 @@ async fn profile_layered(
             upper.display(),
             work.display()
         );
-        let m = Command::new("mount")
-            .args(["-t", "overlay", "overlay", "-o", &opt])
-            .arg(&merged)
-            .status();
+        let m = Command::new("mount").args(["-t", "overlay", "overlay", "-o", &opt]).arg(&merged).status();
         if !matches!(m, Ok(s) if s.success()) {
             return Err(format!("overlay mount failed: {m:?}"));
         }
-        let _ = Command::new("mount")
-            .args(["--bind", "/proc"])
-            .arg(merged.join("proc"))
-            .status();
-        let _ = Command::new("mount")
-            .args(["--bind", "/dev"])
-            .arg(merged.join("dev"))
-            .status();
-        let _ = Command::new("mount")
-            .args(["--bind", "/sys"])
-            .arg(merged.join("sys"))
-            .status();
+        let _ = Command::new("mount").args(["--bind", "/proc"]).arg(merged.join("proc")).status();
+        let _ = Command::new("mount").args(["--bind", "/dev"]).arg(merged.join("dev")).status();
+        let _ = Command::new("mount").args(["--bind", "/sys"]).arg(merged.join("sys")).status();
         let timeout_s = std::env::var("GLIDEFS_PROFILE_TIMEOUT").unwrap_or_else(|_| "60".into());
         let mut chroot = Command::new("timeout");
-        chroot
-            .args(["--signal=KILL", &timeout_s, "chroot"])
-            .arg(&merged);
+        chroot.args(["--signal=KILL", &timeout_s, "chroot"]).arg(&merged);
         chroot.args(&run_cmd_c);
         chroot.env_clear();
-        chroot.env(
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        );
+        chroot.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         chroot.env("HOME", "/root");
         chroot.env("LANG", "C");
         let st = chroot.status();
@@ -468,10 +395,7 @@ async fn profile_layered(
         let mib = bs.len() as f64 * l.block_size as f64 / (1024.0 * 1024.0);
         println!(
             "  L{i} {}: {} blocks, {:.1} MiB, {} packs",
-            &l.digest[..19.min(l.digest.len())],
-            bs.len(),
-            mib,
-            packs.len()
+            &l.digest[..19.min(l.digest.len())], bs.len(), mib, packs.len()
         );
         tot_blocks += bs.len();
         tot_packs += packs.len();
@@ -488,8 +412,6 @@ async fn profile_layered(
         "  TOTAL boot set: {tot_blocks} blocks, {tot_mib:.1} MiB across {tot_packs} layer-packs (in {} layers)",
         layers.len()
     );
-    println!(
-        "  → cannot reorder shared immutable layers ⇒ runtime PRECISE warm across layer-packs."
-    );
+    println!("  → cannot reorder shared immutable layers ⇒ runtime PRECISE warm across layer-packs.");
     Ok(())
 }

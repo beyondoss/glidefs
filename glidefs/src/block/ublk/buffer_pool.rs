@@ -207,10 +207,15 @@ impl Future for AcquireFut {
         // backpressure on this worker.
         let this = self.get_mut();
         if !this.registered {
-            this.pool.backpressure_waits.fetch_add(1, Ordering::Relaxed);
+            this.pool
+                .backpressure_waits
+                .fetch_add(1, Ordering::Relaxed);
             GLOBAL_BACKPRESSURE_WAITS.fetch_add(1, Ordering::Relaxed);
         }
-        this.pool.waiters.borrow_mut().push_back(cx.waker().clone());
+        this.pool
+            .waiters
+            .borrow_mut()
+            .push_back(cx.waker().clone());
         this.registered = true;
         Poll::Pending
     }
@@ -290,7 +295,9 @@ pub fn worker_pool() -> Option<Rc<WorkerBufferPool>> {
         if let Some(pool) = cell.get() {
             // Recovered (or never degraded). Log the upgrade once.
             if POOL_DEGRADED.with(|d| d.replace(false)) {
-                tracing::info!("worker buffer pool recovered — back to bounded bounce buffers");
+                tracing::info!(
+                    "worker buffer pool recovered — back to bounded bounce buffers"
+                );
             }
             return Some(pool.clone());
         }
@@ -302,7 +309,9 @@ pub fn worker_pool() -> Option<Rc<WorkerBufferPool>> {
                 let _ = cell.set(pool.clone());
                 GLOBAL_POOLS_INITIALIZED.fetch_add(1, Ordering::Relaxed);
                 if POOL_DEGRADED.with(|d| d.replace(false)) {
-                    tracing::info!("worker buffer pool recovered — back to bounded bounce buffers");
+                    tracing::info!(
+                        "worker buffer pool recovered — back to bounded bounce buffers"
+                    );
                 }
                 Some(pool)
             }
@@ -397,12 +406,8 @@ mod tests {
 
     fn noop_waker() -> Waker {
         use std::task::{RawWaker, RawWakerVTable};
-        const VTABLE: RawWakerVTable = RawWakerVTable::new(
-            |_| RawWaker::new(std::ptr::null(), &VTABLE),
-            |_| {},
-            |_| {},
-            |_| {},
-        );
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|_| RawWaker::new(std::ptr::null(), &VTABLE), |_| {}, |_| {}, |_| {});
         unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
     }
 
@@ -522,11 +527,7 @@ mod tests {
         // Release one slot — only the older waiter (fut_a) should be
         // woken via the FIFO waiter queue. fut_b's waker stays parked.
         held.pop();
-        assert_eq!(
-            pool.waiters.borrow().len(),
-            1,
-            "exactly one waker should have been popped"
-        );
+        assert_eq!(pool.waiters.borrow().len(), 1, "exactly one waker should have been popped");
 
         // Poll fut_a — receives the just-released slot. We BIND the slot
         // here so it's not dropped mid-expression (which would re-release

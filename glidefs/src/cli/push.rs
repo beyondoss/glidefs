@@ -59,16 +59,13 @@ pub async fn run_push(
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
     )?;
-    let content_store = Arc::new(ContentStore::new(
-        Arc::clone(&object_store),
-        &base,
-        Arc::clone(&cond_delete),
-    ));
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Load target manifest from S3 ---
     info!(manifest = %manifest_name, "loading volume manifest from S3");
 
-    let target_handler = load_readonly_handler(&content_store, &manifest_name, "target").await?;
+    let target_handler =
+        load_readonly_handler(&content_store, &manifest_name, "target").await?;
 
     // --- Push to OCI registry ---
     let registry_client = RegistryClient::new();
@@ -84,7 +81,8 @@ pub async fn run_push(
             "pushing incremental delta to registry"
         );
 
-        let base_handler = load_readonly_handler(&content_store, base_name, "base").await?;
+        let base_handler =
+            load_readonly_handler(&content_store, base_name, "base").await?;
 
         crate::oci::push::push_delta_image(
             &registry_client,
@@ -144,10 +142,7 @@ async fn load_readonly_handler(
         .map_err(|e| anyhow::anyhow!("failed to deserialize volume manifest: {e}"))?;
 
     let device_size = volume_manifest.size;
-    info!(
-        device_size,
-        label, "manifest loaded, setting up read-only handler"
-    );
+    info!(device_size, label, "manifest loaded, setting up read-only handler");
 
     let temp_dir = tempfile::TempDir::new().context("failed to create temp dir")?;
     let cache_config = WriteCacheConfig {
@@ -173,7 +168,7 @@ async fn load_readonly_handler(
             memory_bytes: 64 * 1024 * 1024,
             ssd_bytes: 256 * 1024 * 1024,
             ssd_dir: foyer_dir,
-            direct: false,   // ephemeral CLI cache; buffered is fine
+            direct: false, // ephemeral CLI cache; buffered is fine
             io_uring: false, // ephemeral CLI cache; psync avoids the idle-spin
         })
         .await

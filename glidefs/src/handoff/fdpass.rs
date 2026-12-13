@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! SCM_RIGHTS file-descriptor passing over a SOCK_SEQPACKET socket.
 //!
 //! Used by the handoff protocol to pass listener fds (NBD TCP / Unix,
@@ -32,7 +28,11 @@ pub const MAX_FDS: usize = 64;
 /// `socket` must be in SEQPACKET mode (set at bind/connect time).
 /// Returns the number of payload bytes sent (= `payload.len()` on success
 /// for a SEQPACKET socket; partial sends are not possible on SEQPACKET).
-pub fn sendmsg_with_fds(socket: &UnixDatagram, payload: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+pub fn sendmsg_with_fds(
+    socket: &UnixDatagram,
+    payload: &[u8],
+    fds: &[RawFd],
+) -> io::Result<usize> {
     if fds.len() > MAX_FDS {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -81,7 +81,9 @@ pub fn sendmsg_with_fds(socket: &UnixDatagram, payload: &[u8], fds: &[RawFd]) ->
             let cmsg = libc::CMSG_FIRSTHDR(&msghdr);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of_val(fds) as u32) as _;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(
+                std::mem::size_of_val(fds) as u32,
+            ) as _;
             let data_ptr = libc::CMSG_DATA(cmsg) as *mut RawFd;
             for (i, fd) in fds.iter().enumerate() {
                 data_ptr.add(i).write_unaligned(*fd);
@@ -113,7 +115,9 @@ pub fn recvmsg_with_fds(
     };
 
     // SAFETY: `CMSG_SPACE` is a pure size computation; it touches no memory.
-    let cmsg_buflen = unsafe { libc::CMSG_SPACE((std::mem::size_of::<RawFd>() * MAX_FDS) as u32) };
+    let cmsg_buflen = unsafe {
+        libc::CMSG_SPACE((std::mem::size_of::<RawFd>() * MAX_FDS) as u32)
+    };
     let mut cmsg_buf = vec![0u8; cmsg_buflen as usize];
 
     let mut msghdr = libc::msghdr {
@@ -146,9 +150,12 @@ pub fn recvmsg_with_fds(
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msghdr);
         while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+            {
                 let data_ptr = libc::CMSG_DATA(cmsg) as *const RawFd;
-                let payload_len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let payload_len = (*cmsg).cmsg_len as usize
+                    - libc::CMSG_LEN(0) as usize;
                 let nfds = payload_len / std::mem::size_of::<RawFd>();
                 for i in 0..nfds {
                     let raw = data_ptr.add(i).read_unaligned();

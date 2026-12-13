@@ -17,9 +17,9 @@ use std::fmt;
 use std::ptr;
 
 #[cfg(feature = "loom")]
-use loom::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering};
+use loom::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
 #[cfg(not(feature = "loom"))]
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicU8, Ordering};
 
 // ============================================================================
 // Blake3Hash -- 16-byte truncated content hash
@@ -508,11 +508,7 @@ impl SparseStateMap {
     /// The capability proves the caller holds a `ClaimSet` (the only way to make a block CLEAN): it cannot be
     /// constructed outside `write_cache::claim`.
     #[inline]
-    pub fn try_set_present_with(
-        &self,
-        idx: usize,
-        _cap: &crate::block::write_cache::ClaimCap,
-    ) -> bool {
+    pub fn try_set_present_with(&self, idx: usize, _cap: &crate::block::write_cache::ClaimCap) -> bool {
         let (page_idx, byte_idx, shift) = Self::split_index(idx);
         let page = self.ensure_page(page_idx);
         let mask = 0x3u8 << shift;
@@ -593,30 +589,28 @@ impl SparseStateMap {
             let page = self.load_page(page_idx);
             let page_start = page_idx * STATE_PAGE_ENTRIES;
 
-            (0..STATE_PAGE_BYTES)
-                .flat_map(move |byte_idx| {
-                    let val = page
-                        .map(|p| p.data[byte_idx].load(Ordering::Relaxed))
-                        .unwrap_or(0);
-                    if val == 0 {
-                        // All 4 entries NOT_PRESENT — skip entire byte.
+            (0..STATE_PAGE_BYTES).flat_map(move |byte_idx| {
+                let val = page
+                    .map(|p| p.data[byte_idx].load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                if val == 0 {
+                    // All 4 entries NOT_PRESENT — skip entire byte.
+                    return None;
+                }
+                let base = page_start + byte_idx * ENTRIES_PER_BYTE;
+                Some((0..ENTRIES_PER_BYTE as u32).filter_map(move |slot| {
+                    let idx = base + slot as usize;
+                    if idx >= num_entries {
                         return None;
                     }
-                    let base = page_start + byte_idx * ENTRIES_PER_BYTE;
-                    Some((0..ENTRIES_PER_BYTE as u32).filter_map(move |slot| {
-                        let idx = base + slot as usize;
-                        if idx >= num_entries {
-                            return None;
-                        }
-                        let state = (val >> (slot * 2)) & 0x3;
-                        if state == target_state {
-                            Some(idx)
-                        } else {
-                            None
-                        }
-                    }))
-                })
-                .flatten()
+                    let state = (val >> (slot * 2)) & 0x3;
+                    if state == target_state {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                }))
+            }).flatten()
         })
     }
 
@@ -631,29 +625,27 @@ impl SparseStateMap {
             let page = self.load_page(page_idx);
             let page_start = page_idx * STATE_PAGE_ENTRIES;
 
-            (0..STATE_PAGE_BYTES)
-                .flat_map(move |byte_idx| {
-                    let val = page
-                        .map(|p| p.data[byte_idx].load(Ordering::Relaxed))
-                        .unwrap_or(0);
-                    if val == 0 {
+            (0..STATE_PAGE_BYTES).flat_map(move |byte_idx| {
+                let val = page
+                    .map(|p| p.data[byte_idx].load(Ordering::Relaxed))
+                    .unwrap_or(0);
+                if val == 0 {
+                    return None;
+                }
+                let base = page_start + byte_idx * ENTRIES_PER_BYTE;
+                Some((0..ENTRIES_PER_BYTE as u32).filter_map(move |slot| {
+                    let idx = base + slot as usize;
+                    if idx >= num_entries {
                         return None;
                     }
-                    let base = page_start + byte_idx * ENTRIES_PER_BYTE;
-                    Some((0..ENTRIES_PER_BYTE as u32).filter_map(move |slot| {
-                        let idx = base + slot as usize;
-                        if idx >= num_entries {
-                            return None;
-                        }
-                        let state = (val >> (slot * 2)) & 0x3;
-                        if state != SparseBlockState::NOT_PRESENT {
-                            Some((idx, state))
-                        } else {
-                            None
-                        }
-                    }))
-                })
-                .flatten()
+                    let state = (val >> (slot * 2)) & 0x3;
+                    if state != SparseBlockState::NOT_PRESENT {
+                        Some((idx, state))
+                    } else {
+                        None
+                    }
+                }))
+            }).flatten()
         })
     }
 
@@ -680,12 +672,17 @@ impl SparseStateMap {
 
             // The target is the kernel's: a guest write leaves the block DIRTY (`flush_kernel::step`).
             let written = block_phase::next(current, Event::Write);
-            if current == SparseBlockState::CLEAN || current == SparseBlockState::NOT_PRESENT {
+            if current == SparseBlockState::CLEAN
+                || current == SparseBlockState::NOT_PRESENT
+            {
                 if self.cas(idx, current, written).is_ok() {
                     return DirtyTransition::FromCleanOrNotPresent;
                 }
             } else if current == SparseBlockState::SYNCING {
-                if self.cas(idx, SparseBlockState::SYNCING, written).is_ok() {
+                if self
+                    .cas(idx, SparseBlockState::SYNCING, written)
+                    .is_ok()
+                {
                     return DirtyTransition::FromSyncing;
                 }
             } else {
@@ -701,23 +698,15 @@ impl SparseStateMap {
     #[inline]
     pub fn transition_dirty_to_syncing(&self, idx: usize) -> bool {
         // The target is the kernel's: a claim takes a DIRTY block to SYNCING (`flush_kernel::step`).
-        self.cas(
-            idx,
-            SparseBlockState::DIRTY,
-            block_phase::next(SparseBlockState::DIRTY, Event::Claim),
-        )
-        .is_ok()
+        self.cas(idx, SparseBlockState::DIRTY, block_phase::next(SparseBlockState::DIRTY, Event::Claim))
+            .is_ok()
     }
 
     /// Give a CLEAN block back: CLEAN → NOT_PRESENT (`flush_kernel::Event::Drop`). Returns true if this call did it (the block was CLEAN).
     #[inline]
     pub fn drop_clean(&self, idx: usize) -> bool {
-        self.cas(
-            idx,
-            SparseBlockState::CLEAN,
-            block_phase::next(SparseBlockState::CLEAN, Event::Drop),
-        )
-        .is_ok()
+        self.cas(idx, SparseBlockState::CLEAN, block_phase::next(SparseBlockState::CLEAN, Event::Drop))
+            .is_ok()
     }
 
     /// A flush failed and this claimed block's data was copied back to the active file: SYNCING → DIRTY (`flush_kernel::Event::Requeue`).
@@ -753,12 +742,8 @@ impl SparseStateMap {
     /// Caller is responsible for counters.
     #[inline]
     pub fn transition_syncing_to_not_present(&self, idx: usize) -> bool {
-        self.cas(
-            idx,
-            SparseBlockState::SYNCING,
-            SparseBlockState::NOT_PRESENT,
-        )
-        .is_ok()
+        self.cas(idx, SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT)
+            .is_ok()
     }
 
     /// Count blocks with a non-zero state (present blocks).
@@ -788,6 +773,7 @@ impl SparseStateMap {
     }
 }
 
+
 // ============================================================================
 // SequenceNumber -- monotonic counter
 // ============================================================================
@@ -816,11 +802,9 @@ impl SequenceNumber {
     /// the monotonicity invariant that WAL replay depends on.
     #[inline]
     pub fn next(&self) -> u64 {
-        match self.0.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            glidefs_kernels::seq_counter::next_value,
-        ) {
+        match self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, glidefs_kernels::seq_counter::next_value) {
             Ok(prev) => prev + 1,
             Err(_) => {
                 tracing::error!(
@@ -868,7 +852,9 @@ pub fn lz4_compress(data: &[u8]) -> Vec<u8> {
 /// Validates that the claimed uncompressed size does not exceed `MAX_DECOMPRESSED_SIZE`
 /// (2 MB) before allocating — a corrupted or adversarial size prefix cannot OOM the process.
 #[inline]
-pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, lz4_flex::block::DecompressError> {
+pub fn lz4_decompress(
+    compressed: &[u8],
+) -> Result<Vec<u8>, lz4_flex::block::DecompressError> {
     // The first 4 bytes are the little-endian uncompressed size.
     // Max legitimate block is 1 MB; allow 2× headroom.
     const MAX_DECOMPRESSED_SIZE: u32 = 2 * 1024 * 1024;
@@ -876,7 +862,8 @@ pub fn lz4_decompress(compressed: &[u8]) -> Result<Vec<u8>, lz4_flex::block::Dec
     if compressed.len() < 4 {
         return Err(lz4_flex::block::DecompressError::ExpectedAnotherByte);
     }
-    let claimed_size = u32::from_le_bytes(compressed[..4].try_into().unwrap());
+    let claimed_size =
+        u32::from_le_bytes(compressed[..4].try_into().unwrap());
     if claimed_size > MAX_DECOMPRESSED_SIZE {
         return Err(lz4_flex::block::DecompressError::OutputTooSmall {
             expected: claimed_size as usize,
@@ -1048,10 +1035,7 @@ mod tests {
     #[test]
     fn a_write_to_a_syncing_block_makes_it_dirty() {
         let map = SparseStateMap::new(8);
-        assert_eq!(
-            map.transition_to_dirty(3),
-            DirtyTransition::FromCleanOrNotPresent
-        );
+        assert_eq!(map.transition_to_dirty(3), DirtyTransition::FromCleanOrNotPresent);
         assert!(map.transition_dirty_to_syncing(3));
         assert_eq!(map.get(3), SparseBlockState::SYNCING);
         assert_eq!(map.transition_to_dirty(3), DirtyTransition::FromSyncing);
@@ -1075,26 +1059,12 @@ mod tests {
 
     #[test]
     fn zstd_decompress_roundtrips_all_sizes() {
-        for &size in &[
-            0usize,
-            1,
-            7,
-            31,
-            64,
-            100,
-            1000,
-            4096,
-            32 * 1024,
-            200 * 1024,
-            1024 * 1024,
-        ] {
+        for &size in &[0usize, 1, 7, 31, 64, 100, 1000, 4096, 32 * 1024, 200 * 1024, 1024 * 1024] {
             // Deterministic mixed-entropy payload (like extent-encoded indices).
             let mut x: u64 = 0x1234_5678 ^ size as u64 | 1;
             let raw: Vec<u8> = (0..size)
                 .map(|i| {
-                    x ^= x << 13;
-                    x ^= x >> 7;
-                    x ^= x << 17;
+                    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
                     if i % 5 == 0 { 0 } else { (x >> 24) as u8 }
                 })
                 .collect();
@@ -1105,10 +1075,7 @@ mod tests {
             assert_eq!(out, raw, "size {size}: content mismatch");
             // Must agree with the stock decompressor it replaced.
             let stock = zstd::bulk::decompress(&compressed, 1024 * 1024).unwrap();
-            assert_eq!(
-                out, stock,
-                "size {size}: disagrees with zstd::bulk::decompress"
-            );
+            assert_eq!(out, stock, "size {size}: disagrees with zstd::bulk::decompress");
         }
     }
 
@@ -1163,8 +1130,9 @@ mod tests {
 
     #[test]
     fn test_blake3_debug_format() {
-        let h =
-            Blake3Hash::from_bytes([0xa1, 0xb2, 0xc3, 0xd4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let h = Blake3Hash::from_bytes([
+            0xa1, 0xb2, 0xc3, 0xd4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]);
         let dbg = format!("{:?}", h);
         assert_eq!(dbg, "blake3:a1b2c3d4");
     }
@@ -1211,7 +1179,8 @@ mod tests {
 
     #[test]
     fn test_lz4_roundtrip() {
-        let data = b"hello world, this is a test of lz4 compression roundtrip";
+        let data =
+            b"hello world, this is a test of lz4 compression roundtrip";
         let compressed = lz4_compress(data);
         let decompressed = lz4_decompress(&compressed).unwrap();
         assert_eq!(&decompressed, data);
@@ -1254,11 +1223,7 @@ mod tests {
         for level in [1, 3, 19] {
             let c = compress_block(&data, level);
             assert!(c.len() < data.len(), "zstd-{level} should shrink");
-            assert_eq!(
-                decompress_block(&c).unwrap(),
-                data,
-                "zstd-{level} roundtrip"
-            );
+            assert_eq!(decompress_block(&c).unwrap(), data, "zstd-{level} roundtrip");
         }
     }
 
@@ -1298,10 +1263,7 @@ mod tests {
         // zstd magic's high byte 0xFD reads as a >2MiB claimed size → guard
         // trips), never silently return wrong bytes.
         let zstd = compress_block(b"written after the swap", 3);
-        assert!(
-            lz4_decompress(&zstd).is_err(),
-            "old LZ4 path must reject a zstd frame, not corrupt"
-        );
+        assert!(lz4_decompress(&zstd).is_err(), "old LZ4 path must reject a zstd frame, not corrupt");
     }
 
     // ========================================================================
@@ -1333,22 +1295,19 @@ mod tests {
             assert!(map.is_present(idx));
 
             // Transition through all states
-            assert!(
-                map.cas(idx, SparseBlockState::CLEAN, SparseBlockState::DIRTY)
-                    .is_ok()
-            );
+            assert!(map
+                .cas(idx, SparseBlockState::CLEAN, SparseBlockState::DIRTY)
+                .is_ok());
             assert_eq!(map.get(idx), SparseBlockState::DIRTY);
 
-            assert!(
-                map.cas(idx, SparseBlockState::DIRTY, SparseBlockState::SYNCING)
-                    .is_ok()
-            );
+            assert!(map
+                .cas(idx, SparseBlockState::DIRTY, SparseBlockState::SYNCING)
+                .is_ok());
             assert_eq!(map.get(idx), SparseBlockState::SYNCING);
 
-            assert!(
-                map.cas(idx, SparseBlockState::SYNCING, SparseBlockState::CLEAN)
-                    .is_ok()
-            );
+            assert!(map
+                .cas(idx, SparseBlockState::SYNCING, SparseBlockState::CLEAN)
+                .is_ok());
             assert_eq!(map.get(idx), SparseBlockState::CLEAN);
         }
     }
@@ -1522,7 +1481,7 @@ mod tests {
         let n = STATE_PAGE_ENTRIES * 10; // 163,840 entries
         let map = SparseStateMap::new(n);
 
-        let old_num_pages = n / 4096; // 1 byte per entry, 4096 entries/page = 40
+        let old_num_pages = n / 4096;  // 1 byte per entry, 4096 entries/page = 40
         let new_num_pages = n / 16384; // 2 bits per entry, 16384 entries/page = 10
         assert_eq!(map.num_pages, new_num_pages);
         assert_eq!(old_num_pages, new_num_pages * 4); // exactly 4x fewer pages
@@ -1594,4 +1553,5 @@ mod tests {
         assert_eq!(present.len(), n);
         assert!(present.iter().all(|&(idx, _)| idx < n));
     }
+
 }

@@ -33,7 +33,10 @@ async fn test_client_storm_concurrent_reads() {
     // Write 10 blocks
     for i in 0..10usize {
         cache
-            .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
+            .write(
+                (i * BLOCK_SIZE) as u64,
+                &vec![(i as u8) + 1; BLOCK_SIZE],
+            )
             .unwrap();
     }
 
@@ -142,7 +145,9 @@ async fn test_concurrent_read_write_same_block() {
     let cs = Arc::new(cs);
 
     // Initial write: block 0 = 0xAA
-    cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
+    cache
+        .write(0, &vec![0xAA; BLOCK_SIZE])
+        .unwrap();
 
     // Spawn 10 writers overwriting block 0 with different patterns
     let mut write_handles = Vec::new();

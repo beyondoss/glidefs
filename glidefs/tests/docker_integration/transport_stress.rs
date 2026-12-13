@@ -140,10 +140,7 @@ async fn test_connection_close_during_inflight() {
         .unwrap();
     client2.flush().await.unwrap();
 
-    let data = client2
-        .read(BLOCK_SIZE as u64, BLOCK_SIZE as u32)
-        .await
-        .unwrap();
+    let data = client2.read(BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
     assert!(
         data.iter().all(|&b| b == 0xBB),
         "second client should work after first client dropped"

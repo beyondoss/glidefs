@@ -277,8 +277,8 @@ async fn test_pressure_flush_concurrent_with_drain() {
         device_size: 256 * 1024 * 1024,
         block_size: BLOCK_SIZE,
     };
-    let reader_cache =
-        glidefs::block::write_cache::WriteCache::open_fresh_active(reader_config).unwrap();
+    let reader_cache = glidefs::block::write_cache::WriteCache::open_fresh_active(reader_config)
+        .unwrap();
     let reader_pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let reader_vm = Arc::new(parking_lot::RwLock::new(vm));
     let reader_clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
@@ -344,8 +344,12 @@ async fn test_snapshot_does_not_block_create() {
 
     // Run snapshot and create concurrently — both should succeed
     let router_snap = Arc::clone(&router);
-    let snap_handle =
-        tokio::spawn(async move { router_snap.snapshot_export("export-a", None).await.unwrap() });
+    let snap_handle = tokio::spawn(async move {
+        router_snap
+            .snapshot_export("export-a", None)
+            .await
+            .unwrap()
+    });
 
     let router_create = Arc::clone(&router);
     let create_handle = tokio::spawn(async move {
@@ -420,10 +424,7 @@ async fn test_drain_all_returns_errors_on_s3_failure() {
     assert!(
         failed.is_empty(),
         "drain_all should succeed after S3 recovers, got: {:?}",
-        failed
-            .iter()
-            .map(|(n, e)| format!("{n}: {e}"))
-            .collect::<Vec<_>>()
+        failed.iter().map(|(n, e)| format!("{n}: {e}")).collect::<Vec<_>>()
     );
 
     // Verify data integrity from a cold reader for both exports
@@ -481,10 +482,7 @@ async fn test_resize_export_preserves_data() {
     let handler = router.get_handler("vm1").await.unwrap();
     let new_size = handler.device_size();
     let expected_size = (0.02 * 1_073_741_824.0) as u64;
-    assert_eq!(
-        new_size, expected_size,
-        "device should be 20MB after resize"
-    );
+    assert_eq!(new_size, expected_size, "device should be 20MB after resize");
 
     // Original data should still be readable
     for i in 0..5 {
@@ -699,10 +697,7 @@ async fn test_save_export_failure_makes_export_undiscoverable() {
     // Now fail S3 and attempt save_export — should fail
     s3.set_fail_puts(true);
     let save_result = router.save_export(&config).await;
-    assert!(
-        save_result.is_err(),
-        "save_export should fail when S3 is down"
-    );
+    assert!(save_result.is_err(), "save_export should fail when S3 is down");
     s3.set_fail_puts(false);
 
     // Simulate a new node: fresh router discovers exports from S3.
@@ -809,10 +804,7 @@ async fn test_failed_drain_preserves_data_for_retry() {
     assert!(
         failed.is_empty(),
         "drain retry should succeed, got: {:?}",
-        failed
-            .iter()
-            .map(|(n, e)| format!("{n}: {e}"))
-            .collect::<Vec<_>>()
+        failed.iter().map(|(n, e)| format!("{n}: {e}")).collect::<Vec<_>>()
     );
 
     // Verify data integrity from cold reader
@@ -831,8 +823,8 @@ async fn test_failed_drain_preserves_data_for_retry() {
         device_size: vm.size,
         block_size: BLOCK_SIZE,
     };
-    let reader_cache =
-        glidefs::block::write_cache::WriteCache::open_fresh_active(reader_config).unwrap();
+    let reader_cache = glidefs::block::write_cache::WriteCache::open_fresh_active(reader_config)
+        .unwrap();
     let reader_pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let reader_vm = Arc::new(parking_lot::RwLock::new(vm));
     let reader_clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
@@ -1093,7 +1085,10 @@ async fn test_readahead_prefetches_next_pack_index() {
     let discovered = router2.discover_exports().await.unwrap();
     assert_eq!(discovered.len(), 1);
     for ec in discovered {
-        router2.create_export(ec, false, None, None).await.unwrap();
+        router2
+            .create_export(ec, false, None, None)
+            .await
+            .unwrap();
     }
 
     let handler2 = router2.get_handler("vm1").await.unwrap();
@@ -1130,7 +1125,8 @@ async fn test_readahead_prefetches_next_pack_index() {
         .await
         .unwrap();
     assert_eq!(
-        data[0], DEFAULT_FLUSH_THRESHOLD as u8,
+        data[0],
+        DEFAULT_FLUSH_THRESHOLD as u8,
         "block {} should be readable (readahead should have prefetched pack 1 index)",
         DEFAULT_FLUSH_THRESHOLD
     );

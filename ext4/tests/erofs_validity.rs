@@ -14,7 +14,7 @@ use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
-use ext4::tar_convert::{ConvertOptions, convert_oci_layers_to_erofs};
+use ext4::tar_convert::{convert_oci_layers_to_erofs, ConvertOptions};
 use ext4::writer::WriterOption;
 
 // ---- tar construction helpers ----
@@ -111,10 +111,8 @@ fn representative_layers() -> Vec<Vec<u8>> {
 }
 
 fn merged_erofs() -> Vec<u8> {
-    let mut layers: Vec<Cursor<Vec<u8>>> = representative_layers()
-        .into_iter()
-        .map(Cursor::new)
-        .collect();
+    let mut layers: Vec<Cursor<Vec<u8>>> =
+        representative_layers().into_iter().map(Cursor::new).collect();
     let opts = ConvertOptions {
         convert_backslash: false,
         writer_options: vec![WriterOption::Uuid([0x42u8; 16])],
@@ -161,10 +159,7 @@ fn erofs_merge_fsck() {
     };
     let img = merged_erofs();
     let tmp = write_temp(&img);
-    let out = Command::new(&fsck)
-        .arg(tmp.path())
-        .output()
-        .expect("run fsck.erofs");
+    let out = Command::new(&fsck).arg(tmp.path()).output().expect("run fsck.erofs");
     if !out.status.success() {
         panic!(
             "fsck.erofs rejected the image:\nstdout: {}\nstderr: {}",
@@ -206,8 +201,7 @@ fn erofs_merge_kernel_mount() {
     let result = std::panic::catch_unwind(|| {
         use std::os::unix::fs::MetadataExt;
         let p = |rel: &str| mnt.path().join(rel);
-        let read =
-            |rel: &str| std::fs::read(p(rel)).map(|v| String::from_utf8_lossy(&v).into_owned());
+        let read = |rel: &str| std::fs::read(p(rel)).map(|v| String::from_utf8_lossy(&v).into_owned());
 
         // override
         assert_eq!(read("etc/hostname").unwrap(), "top-host");
@@ -237,10 +231,7 @@ fn erofs_merge_kernel_mount() {
         assert!(m1.nlink() >= 2, "hardlinked file nlink must be >= 2");
     });
 
-    let _ = Command::new("sudo")
-        .args(["-n", "umount"])
-        .arg(mnt.path())
-        .status();
+    let _ = Command::new("sudo").args(["-n", "umount"]).arg(mnt.path()).status();
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }
@@ -263,8 +254,8 @@ fn erofs_merge_kernel_mount() {
 /// that the aligned image is still a structurally valid EROFS (`fsck.erofs`).
 #[test]
 fn erofs_alignment_recovers_dedup_under_churn() {
-    use ext4::File;
     use ext4::erofs::Writer;
+    use ext4::File;
 
     const GRID: usize = 128 * 1024; // production dedup-block size (131072)
     const S_IFREG: u16 = 0x8000;
@@ -295,11 +286,7 @@ fn erofs_alignment_recovers_dedup_under_churn() {
     }
 
     let big = payload(0xC0FFEE, 512 * 1024); // 4 full grid blocks
-    let regf = |size: i64| File {
-        mode: S_IFREG | 0o644,
-        size,
-        ..Default::default()
-    };
+    let regf = |size: i64| File { mode: S_IFREG | 0o644, size, ..Default::default() };
 
     // Build {big.bin} plus `extra` small files, with alignment on/off. The small
     // files are inline tails — they grow the metadata region and thus shift the
@@ -307,10 +294,7 @@ fn erofs_alignment_recovers_dedup_under_churn() {
     let build = |extra: usize, align: bool| -> Vec<u8> {
         let mut opts = vec![WriterOption::Uuid([0x42u8; 16])];
         if align {
-            opts.push(WriterOption::AlignData {
-                align: GRID as u32,
-                min_size: 4096,
-            });
+            opts.push(WriterOption::AlignData { align: GRID as u32, min_size: 4096 });
         }
         let mut w = Writer::new(Cursor::new(Vec::new()), &opts);
         // Names sort before "big.bin" so they're laid out first.
@@ -355,10 +339,7 @@ fn erofs_alignment_recovers_dedup_under_churn() {
     // legal; the kernel/fsck never touch them).
     let tmp = write_temp(&b_aligned);
     if let Some(fsck) = find_tool("fsck.erofs") {
-        let out = Command::new(&fsck)
-            .arg(tmp.path())
-            .output()
-            .expect("run fsck.erofs");
+        let out = Command::new(&fsck).arg(tmp.path()).output().expect("run fsck.erofs");
         assert!(
             out.status.success(),
             "fsck.erofs rejected the aligned image:\n{}",
@@ -377,8 +358,8 @@ fn erofs_alignment_recovers_dedup_under_churn() {
 /// Also asserts determinism and `fsck.erofs` validity.
 #[test]
 fn erofs_priority_order_places_priority_file_first() {
-    use ext4::File;
     use ext4::erofs::Writer;
+    use ext4::File;
 
     const GRID: usize = 128 * 1024;
     const S_IFREG: u16 = 0x8000;
@@ -402,19 +383,12 @@ fn erofs_priority_order_places_priority_file_first() {
     // first); "hot" is created last but marked priority.
     let cold = payload(1, 300 * 1024);
     let hot = payload(2, 300 * 1024);
-    let regf = |size: i64| File {
-        mode: S_IFREG | 0o644,
-        size,
-        ..Default::default()
-    };
+    let regf = |size: i64| File { mode: S_IFREG | 0o644, size, ..Default::default() };
 
     let build = |priority: bool| -> Vec<u8> {
         let mut opts = vec![
             WriterOption::Uuid([0x42u8; 16]),
-            WriterOption::AlignData {
-                align: GRID as u32,
-                min_size: 4096,
-            },
+            WriterOption::AlignData { align: GRID as u32, min_size: 4096 },
         ];
         if priority {
             opts.push(WriterOption::PriorityOrder(vec!["dir/hot.bin".to_string()]));
@@ -442,11 +416,7 @@ fn erofs_priority_order_places_priority_file_first() {
     let prio = build(true);
 
     // Determinism with priority on.
-    assert_eq!(
-        prio,
-        build(true),
-        "priority layout must be byte-deterministic"
-    );
+    assert_eq!(prio, build(true), "priority layout must be byte-deterministic");
 
     let (c_plain, h_plain) = (
         first_offset(&plain, cold_marker).expect("cold in plain"),
@@ -458,27 +428,18 @@ fn erofs_priority_order_places_priority_file_first() {
     );
 
     // Natural order: cold (created first) is earlier than hot.
-    assert!(
-        c_plain < h_plain,
-        "without priority, creation order holds (cold before hot)"
-    );
+    assert!(c_plain < h_plain, "without priority, creation order holds (cold before hot)");
     // Priority flips it: hot is laid out before cold despite being created last.
     assert!(
         h_prio < c_prio,
         "priority must place hot.bin ({h_prio}) before cold.bin ({c_prio}) in the image"
     );
     // And hot moved strictly earlier than it was without priority.
-    assert!(
-        h_prio < h_plain,
-        "priority must move hot.bin earlier ({h_prio} < {h_plain})"
-    );
+    assert!(h_prio < h_plain, "priority must move hot.bin earlier ({h_prio} < {h_plain})");
 
     let tmp = write_temp(&prio);
     if let Some(fsck) = find_tool("fsck.erofs") {
-        let out = Command::new(&fsck)
-            .arg(tmp.path())
-            .output()
-            .expect("run fsck.erofs");
+        let out = Command::new(&fsck).arg(tmp.path()).output().expect("run fsck.erofs");
         assert!(
             out.status.success(),
             "fsck.erofs rejected the priority-ordered image:\n{}",
@@ -495,8 +456,8 @@ fn erofs_priority_order_places_priority_file_first() {
 /// `prefetch_len` is sane in each case. All variants must pass `fsck.erofs`.
 #[test]
 fn erofs_priority_order_edge_cases() {
-    use ext4::File;
     use ext4::erofs::Writer;
+    use ext4::File;
 
     const GRID: usize = 128 * 1024;
     const S_IFREG: u16 = 0x8000;
@@ -515,20 +476,13 @@ fn erofs_priority_order_edge_cases() {
     }
 
     let big = payload(7, 300 * 1024); // 2+ grid blocks → would normally align
-    let regf = |size: i64| File {
-        mode: S_IFREG | 0o644,
-        size,
-        ..Default::default()
-    };
+    let regf = |size: i64| File { mode: S_IFREG | 0o644, size, ..Default::default() };
 
     // Build a tree with: a dir, a symlink, a big regular file, and padding.
     let build = |priority: Vec<&str>| -> (Vec<u8>, u64) {
         let mut opts = vec![
             WriterOption::Uuid([0x42u8; 16]),
-            WriterOption::AlignData {
-                align: GRID as u32,
-                min_size: 4096,
-            },
+            WriterOption::AlignData { align: GRID as u32, min_size: 4096 },
         ];
         if !priority.is_empty() {
             opts.push(WriterOption::PriorityOrder(
@@ -539,22 +493,14 @@ fn erofs_priority_order_edge_cases() {
         w.make_parents("d/sub/x").unwrap();
         w.create(
             "d/sub",
-            &File {
-                mode: 0x4000 | 0o755,
-                ..Default::default()
-            },
+            &File { mode: 0x4000 | 0o755, ..Default::default() },
         )
         .unwrap();
         w.create("big.bin", &regf(big.len() as i64)).unwrap();
         w.write_all(&big).unwrap();
         w.create(
             "link",
-            &File {
-                mode: S_IFLNK | 0o777,
-                linkname: "big.bin".into(),
-                size: 7,
-                ..Default::default()
-            },
+            &File { mode: S_IFLNK | 0o777, linkname: "big.bin".into(), size: 7, ..Default::default() },
         )
         .unwrap();
         for i in 0..40 {
@@ -570,10 +516,7 @@ fn erofs_priority_order_edge_cases() {
     let fsck_ok = |img: &[u8], label: &str| {
         let tmp = write_temp(img);
         if let Some(fsck) = find_tool("fsck.erofs") {
-            let out = Command::new(&fsck)
-                .arg(tmp.path())
-                .output()
-                .expect("run fsck.erofs");
+            let out = Command::new(&fsck).arg(tmp.path()).output().expect("run fsck.erofs");
             assert!(
                 out.status.success(),
                 "fsck.erofs rejected {label}:\n{}",
@@ -622,8 +565,8 @@ fn erofs_priority_order_edge_cases() {
 
 #[test]
 fn erofs_xattrs() {
-    use ext4::File;
     use ext4::erofs::Writer;
+    use ext4::File;
     use std::collections::BTreeMap;
 
     let img = {
@@ -658,10 +601,7 @@ fn erofs_xattrs() {
 
     let tmp = write_temp(&img);
     if let Some(fsck) = find_tool("fsck.erofs") {
-        let out = Command::new(&fsck)
-            .arg(tmp.path())
-            .output()
-            .expect("run fsck.erofs");
+        let out = Command::new(&fsck).arg(tmp.path()).output().expect("run fsck.erofs");
         assert!(
             out.status.success(),
             "fsck.erofs rejected xattr image:\n{}",
@@ -675,12 +615,7 @@ fn erofs_xattrs() {
         eprintln!("SKIP: set EROFS_MOUNT_TEST=1 to verify xattr values via getfattr");
         return;
     }
-    if Command::new("sudo")
-        .args(["-n", "true"])
-        .status()
-        .map(|s| !s.success())
-        .unwrap_or(true)
-    {
+    if Command::new("sudo").args(["-n", "true"]).status().map(|s| !s.success()).unwrap_or(true) {
         eprintln!("SKIP: passwordless sudo unavailable");
         return;
     }
@@ -704,24 +639,16 @@ fn erofs_xattrs() {
             .arg(&path)
             .output()
             .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let result = std::panic::catch_unwind(|| {
-        assert_eq!(
-            getval(mnt.path().join("file"), "user.greeting").as_deref(),
-            Some("hi")
-        );
+        assert_eq!(getval(mnt.path().join("file"), "user.greeting").as_deref(), Some("hi"));
         assert_eq!(
             getval(mnt.path().join("opq"), "trusted.overlay.opaque").as_deref(),
             Some("y")
         );
     });
-    let _ = Command::new("sudo")
-        .args(["-n", "umount"])
-        .arg(mnt.path())
-        .status();
+    let _ = Command::new("sudo").args(["-n", "umount"]).arg(mnt.path()).status();
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }

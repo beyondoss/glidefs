@@ -6,19 +6,9 @@ use glidefs_kernels::snapshot_objects::snapshot_reported;
 fn a_cut_is_reported_exactly_when_persisted_and_indexed() {
     for persisted in [false, true] {
         for indexed in [false, true] {
-            assert_eq!(
-                snapshot_reported(persisted, indexed),
-                persisted && indexed,
-                "persisted={persisted} indexed={indexed}"
-            );
+            assert_eq!(snapshot_reported(persisted, indexed), persisted && indexed, "persisted={persisted} indexed={indexed}");
         }
     }
-    assert!(
-        !snapshot_reported(true, false),
-        "a cut whose index entry is not saved is not reported"
-    );
-    assert!(
-        snapshot_reported(true, true),
-        "the retry that saves the entry is reported"
-    );
+    assert!(!snapshot_reported(true, false), "a cut whose index entry is not saved is not reported");
+    assert!(snapshot_reported(true, true), "the retry that saves the entry is reported");
 }

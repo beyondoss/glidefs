@@ -49,17 +49,14 @@
 //! `write_cache::tests::a_materialization_takes_its_steps_in_the_kernels_order`), `mut_x4_preimage_ignores_token` (see `write_guard`), and the six
 //! of `promote` (`kernels/tests/promote.rs`).
 
-#[cfg(verus_only)]
-use crate::flush_kernel::step_spec;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use crate::flush_kernel::{Event, Phase};
 #[cfg(verus_only)]
-use crate::promote::{
-    CopyV, ReadV, WaitV, attempt_spec, copy_spec, evict_spec, pin_down_spec, pin_up_spec,
-    pinned_spec, read_spec, recheck_spec, wait_spec,
-};
+use crate::flush_kernel::step_spec;
 #[cfg(verus_only)]
 use crate::write_guard::preimage_lands_spec;
+#[cfg(verus_only)]
+use crate::promote::{attempt_spec, copy_spec, evict_spec, pin_down_spec, pin_up_spec, pinned_spec, read_spec, recheck_spec, wait_spec, CopyV, ReadV, WaitV};
 use vstd::prelude::*;
 
 verus! {

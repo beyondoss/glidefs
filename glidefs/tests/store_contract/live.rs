@@ -31,10 +31,7 @@ pub struct Budget(AtomicU64);
 impl Budget {
     pub fn spend(&self) {
         let n = self.0.fetch_add(1, Relaxed) + 1;
-        assert!(
-            n <= BUDGET,
-            "a live leg is over its request budget of {BUDGET}: it is low-volume by rule"
-        );
+        assert!(n <= BUDGET, "a live leg is over its request budget of {BUDGET}: it is low-volume by rule");
     }
     pub fn used(&self) -> u64 {
         self.0.load(Relaxed)
@@ -50,13 +47,7 @@ pub struct Counted {
 #[async_trait]
 impl ContractStore for Counted {
     async fn call(&self, op: &Op) -> Outcome {
-        if !matches!(
-            op,
-            Op::Put {
-                cond: Cond::CreateMultipart,
-                ..
-            }
-        ) {
+        if !matches!(op, Op::Put { cond: Cond::CreateMultipart, .. }) {
             self.budget.spend();
         }
         self.inner.call(op).await
@@ -75,11 +66,7 @@ impl ConditionalDelete for S3Cd {
 /// environment) the credentials of the environment.
 fn s3_options() -> Vec<(String, String)> {
     let mut o = vec![("aws_region".to_string(), region())];
-    for (env, key) in [
-        ("AWS_ACCESS_KEY_ID", "aws_access_key_id"),
-        ("AWS_SECRET_ACCESS_KEY", "aws_secret_access_key"),
-        ("AWS_SESSION_TOKEN", "aws_session_token"),
-    ] {
+    for (env, key) in [("AWS_ACCESS_KEY_ID", "aws_access_key_id"), ("AWS_SECRET_ACCESS_KEY", "aws_secret_access_key"), ("AWS_SESSION_TOKEN", "aws_session_token")] {
         if let Ok(v) = std::env::var(env) {
             o.push((key.to_string(), v));
         }
@@ -92,30 +79,16 @@ fn s3_options() -> Vec<(String, String)> {
 /// inside one call, where nothing can count the requests: with none, one call is one request and [`Budget`] counts requests, not calls. A 5xx or
 /// a timeout is then an ambiguous answer (C10) at once, which the spec already allows (the leg's spec has `lost_retry_rejects` off: no retry exists to reject a write's own landing).
 pub fn s3(bucket: &str, run: &str) -> (Arc<dyn ObjectStore>, Arc<dyn ConditionalDelete>, Path) {
-    let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}")
-        .parse()
-        .unwrap();
-    let mut b =
-        AmazonS3Builder::new()
-            .with_url(url.to_string())
-            .with_retry(object_store::RetryConfig {
-                max_retries: 0,
-                ..Default::default()
-            });
+    let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}").parse().unwrap();
+    let mut b = AmazonS3Builder::new().with_url(url.to_string()).with_retry(object_store::RetryConfig { max_retries: 0, ..Default::default() });
     for (k, v) in s3_options() {
         if let Ok(k) = k.parse::<object_store::aws::AmazonS3ConfigKey>() {
             b = b.with_config(k, v);
         }
     }
     let store = b.build().expect("the S3 store");
-    let cd = s3_conditional_delete(&url, s3_options(), None, None)
-        .expect("the production conditional delete")
-        .expect("an S3 url");
-    (
-        Arc::new(store),
-        Arc::new(S3Cd(cd)),
-        Path::from(format!("glidefs-store-contract/{run}")),
-    )
+    let cd = s3_conditional_delete(&url, s3_options(), None, None).expect("the production conditional delete").expect("an S3 url");
+    (Arc::new(store), Arc::new(S3Cd(cd)), Path::from(format!("glidefs-store-contract/{run}")))
 }
 
 /// Raw signed S3 requests: what `object_store` cannot send (`If-None-Match` on `CompleteMultipartUpload`).
@@ -130,43 +103,16 @@ pub struct S3Mp {
 impl S3Mp {
     pub fn new(bucket: &str, calls: Arc<Budget>) -> Self {
         let region = region();
-        let store = AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .with_region(&region)
-            .build()
-            .expect("AWS credentials");
-        S3Mp {
-            store,
-            http: reqwest::Client::new(),
-            bucket: bucket.into(),
-            region,
-            calls,
-        }
+        let store = AmazonS3Builder::from_env().with_bucket_name(bucket).with_region(&region).build().expect("AWS credentials");
+        S3Mp { store, http: reqwest::Client::new(), bucket: bucket.into(), region, calls }
     }
 
-    async fn raw(
-        &self,
-        method: http::Method,
-        path: &Path,
-        query: &str,
-        body: Vec<u8>,
-        extra: &[(&'static str, &str)],
-    ) -> Result<(u16, Option<String>, String), String> {
+    async fn raw(&self, method: http::Method, path: &Path, query: &str, body: Vec<u8>, extra: &[(&'static str, &str)]) -> Result<(u16, Option<String>, String), String> {
         self.calls.spend();
-        let cred = self
-            .store
-            .credentials()
-            .get_credential()
-            .await
-            .map_err(|e| e.to_string())?;
-        let url = format!(
-            "https://s3.{}.amazonaws.com/{}/{}{}",
-            self.region, self.bucket, path, query
-        );
+        let cred = self.store.credentials().get_credential().await.map_err(|e| e.to_string())?;
+        let url = format!("https://s3.{}.amazonaws.com/{}/{}{}", self.region, self.bucket, path, query);
         let bytes = bytes::Bytes::from(body);
-        let mut req = object_store::client::HttpRequest::new(
-            object_store::client::HttpRequestBody::from(bytes.clone()),
-        );
+        let mut req = object_store::client::HttpRequest::new(object_store::client::HttpRequestBody::from(bytes.clone()));
         *req.method_mut() = method.clone();
         *req.uri_mut() = url.parse::<http::Uri>().map_err(|e| e.to_string())?;
         for (k, v) in extra {
@@ -174,46 +120,16 @@ impl S3Mp {
         }
         AwsAuthorizer::new(&cred, "s3", &self.region).authorize(&mut req, None);
         let (parts, _) = req.into_parts();
-        let r = self
-            .http
-            .request(method, url)
-            .headers(parts.headers)
-            .body(bytes)
-            .timeout(std::time::Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let (st, etag) = (
-            r.status().as_u16(),
-            r.headers()
-                .get("etag")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string),
-        );
+        let r = self.http.request(method, url).headers(parts.headers).body(bytes).timeout(std::time::Duration::from_secs(20)).send().await.map_err(|e| e.to_string())?;
+        let (st, etag) = (r.status().as_u16(), r.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_string));
         Ok((st, etag, r.text().await.unwrap_or_default()))
     }
 
     /// Initiate and upload the one part; `Ok((upload id, part ETag))`.
     pub async fn initiate(&self, path: &Path, bytes: Vec<u8>) -> Result<(String, String), String> {
-        let (_, _, xml) = self
-            .raw(http::Method::POST, path, "?uploads", vec![], &[])
-            .await?;
-        let id = xml
-            .split("<UploadId>")
-            .nth(1)
-            .and_then(|x| x.split("</UploadId>").next())
-            .ok_or(format!("no UploadId in {xml}"))?
-            .to_string();
-        match self
-            .raw(
-                http::Method::PUT,
-                path,
-                &format!("?partNumber=1&uploadId={id}"),
-                bytes,
-                &[],
-            )
-            .await
-        {
+        let (_, _, xml) = self.raw(http::Method::POST, path, "?uploads", vec![], &[]).await?;
+        let id = xml.split("<UploadId>").nth(1).and_then(|x| x.split("</UploadId>").next()).ok_or(format!("no UploadId in {xml}"))?.to_string();
+        match self.raw(http::Method::PUT, path, &format!("?partNumber=1&uploadId={id}"), bytes, &[]).await {
             Ok((200, Some(etag), _)) => Ok((id, etag)),
             other => {
                 self.abort(path, &id).await;
@@ -223,38 +139,15 @@ impl S3Mp {
     }
 
     pub async fn abort(&self, path: &Path, id: &str) {
-        let _ = self
-            .raw(
-                http::Method::DELETE,
-                path,
-                &format!("?uploadId={id}"),
-                vec![],
-                &[],
-            )
-            .await;
+        let _ = self.raw(http::Method::DELETE, path, &format!("?uploadId={id}"), vec![], &[]).await;
     }
 
     /// Complete with `If-None-Match: *`. A 200 can carry an `<Error>` body (S3 documents it): that is not a completion.
     pub async fn complete(&self, path: &Path, id: &str, part_etag: &str) -> Outcome {
-        let done = format!(
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>"
-        );
-        match self
-            .raw(
-                http::Method::POST,
-                path,
-                &format!("?uploadId={id}"),
-                done.into_bytes(),
-                &[("if-none-match", "*")],
-            )
-            .await
-        {
+        let done = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part_etag}</ETag></Part></CompleteMultipartUpload>");
+        match self.raw(http::Method::POST, path, &format!("?uploadId={id}"), done.into_bytes(), &[("if-none-match", "*")]).await {
             Ok((200, _, xml)) if !xml.contains("<Error>") => {
-                let etag = xml
-                    .split("<ETag>")
-                    .nth(1)
-                    .and_then(|x| x.split("</ETag>").next())
-                    .map(|e| e.replace("&quot;", "\""));
+                let etag = xml.split("<ETag>").nth(1).and_then(|x| x.split("</ETag>").next()).map(|e| e.replace("&quot;", "\""));
                 match etag {
                     Some(etag) => Outcome::Reply(Reply::PutOk { etag }),
                     None => Outcome::Ambiguous,
@@ -302,10 +195,7 @@ pub async fn multipart_create_only(bucket: &str, run: &str) -> Result<MultipartP
     let k = |n: &str| Path::from(format!("glidefs-store-contract/{run}/mp-{n}"));
     // 1. the key exists before initiate
     let existing = k("existing");
-    mp.store
-        .put(&existing, "existing".into())
-        .await
-        .map_err(|e| e.to_string())?;
+    mp.store.put(&existing, "existing".into()).await.map_err(|e| e.to_string())?;
     let (id, part) = mp.initiate(&existing, b"multipart".to_vec()).await?;
     let (st, ..) = mp.raw(http::Method::POST, &existing, &format!("?uploadId={id}"), format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{part}</ETag></Part></CompleteMultipartUpload>").into_bytes(), &[("if-none-match", "*")]).await?;
     if st != 200 {
@@ -314,43 +204,17 @@ pub async fn multipart_create_only(bucket: &str, run: &str) -> Result<MultipartP
     // 2. the key is created between initiate and Complete
     let raced = k("raced");
     let (id, part) = mp.initiate(&raced, b"multipart".to_vec()).await?;
-    mp.store
-        .put(&raced, "winner".into())
-        .await
-        .map_err(|e| e.to_string())?;
+    mp.store.put(&raced, "winner".into()).await.map_err(|e| e.to_string())?;
     let race = mp.complete(&raced, &id, &part).await;
-    let intact = mp
-        .store
-        .get(&existing)
-        .await
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?
-        .as_ref()
-        == b"existing"
-        && mp
-            .store
-            .get(&raced)
-            .await
-            .map_err(|e| e.to_string())?
-            .bytes()
-            .await
-            .map_err(|e| e.to_string())?
-            .as_ref()
-            == b"winner";
+    let intact = mp.store.get(&existing).await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?.as_ref() == b"existing"
+        && mp.store.get(&raced).await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?.as_ref() == b"winner";
     // 3. the control
     let control = k("absent");
     let c = mp.create(&control, b"multipart".to_vec()).await;
     for p in [&existing, &raced, &control] {
         let _ = mp.store.delete(p).await;
     }
-    Ok(MultipartProbe {
-        complete_over_existing: st,
-        race_refused: race == Outcome::Reply(Reply::AlreadyExists),
-        existing_intact: intact,
-        control_completes: matches!(c, Outcome::Reply(Reply::PutOk { .. })),
-    })
+    Ok(MultipartProbe { complete_over_existing: st, race_refused: race == Outcome::Reply(Reply::AlreadyExists), existing_intact: intact, control_completes: matches!(c, Outcome::Reply(Reply::PutOk { .. })) })
 }
 
 /// A DynamoDB transport that spends the leg's request budget on every request (cleanup included): past it the leg PANICS.
@@ -361,11 +225,7 @@ pub struct CountedApi {
 
 #[async_trait]
 impl glidefs::metastore::dynamo::DdbApi for CountedApi {
-    async fn call(
-        &self,
-        target: &str,
-        body: serde_json::Value,
-    ) -> Result<(u16, serde_json::Value), String> {
+    async fn call(&self, target: &str, body: serde_json::Value) -> Result<(u16, serde_json::Value), String> {
         self.budget.spend();
         self.inner.call(target, body).await
     }

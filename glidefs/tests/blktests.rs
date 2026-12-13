@@ -20,8 +20,8 @@ mod blktests {
     use glidefs::block::router::{ExportRouter, RouterConfig};
     use glidefs::block::ublk::UblkServer;
     use glidefs::config::ExportConfig;
-    use object_store::ObjectStore;
     use object_store::memory::InMemory;
+    use object_store::ObjectStore;
     use tempfile::TempDir;
 
     const DEVICE_SIZE_GB: f64 = 1.0;
@@ -72,16 +72,13 @@ mod blktests {
             std::fs::create_dir_all(&dir).expect("create blktests dir");
             assert!(
                 git(&dir, &["init", "-q"])
-                    && git(
-                        &dir,
-                        &[
-                            "fetch",
-                            "-q",
-                            "--depth=1",
-                            "https://github.com/osandov/blktests.git",
-                            BLKTESTS_REV,
-                        ]
-                    )
+                    && git(&dir, &[
+                        "fetch",
+                        "-q",
+                        "--depth=1",
+                        "https://github.com/osandov/blktests.git",
+                        BLKTESTS_REV,
+                    ])
                     && git(&dir, &["checkout", "-q", "FETCH_HEAD"]),
                 "fetching blktests {BLKTESTS_REV} failed"
             );
@@ -114,7 +111,11 @@ mod blktests {
         let blktests_dir = blktests_dir.to_path_buf();
         let groups: Vec<String> = groups.iter().map(|s| s.to_string()).collect();
 
-        eprintln!("[blktests] running {:?} against {}", groups, dev_str);
+        eprintln!(
+            "[blktests] running {:?} against {}",
+            groups,
+            dev_str
+        );
 
         const INFRA_ONLY: &[&str] = &[
             "block/003", // discard/TRIM — glidefs doesn't support TRIM
@@ -255,7 +256,8 @@ mod blktests {
                     .unwrap();
 
                 let size = (DEVICE_SIZE_GB * 1024.0 * 1024.0 * 1024.0) as u64;
-                let mut mgr = NbdDeviceManager::new().with_dead_conn_timeout(0);
+                let mut mgr = NbdDeviceManager::new()
+                    .with_dead_conn_timeout(0);
                 let dev = mgr
                     .add_device("blktest-nbd", Arc::clone(&router), size)
                     .await
@@ -349,26 +351,18 @@ mod blktests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn dio_offsets_flake_hunt() {
-        if !is_root() || !ublk_available() {
-            return;
-        }
+        if !is_root() || !ublk_available() { return; }
         let blktests = ensure_blktests();
         let server = BlktestServer::start().await;
-        let Some(ref dev) = server.ublk_dev else {
-            return;
-        };
+        let Some(ref dev) = server.ublk_dev else { return; };
         let iters = std::env::var("DIO_DIRECT_ITERS")
-            .ok()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(20);
+            .ok().and_then(|s| s.parse::<i32>().ok()).unwrap_or(20);
         let dio_offsets_bin = blktests.join("src/dio-offsets");
         assert!(dio_offsets_bin.exists(), "dio-offsets binary not built");
         let dev_name = dev.file_name().unwrap().to_str().unwrap().to_string();
         let read_sysfs = |attr: &str| -> String {
             std::fs::read_to_string(format!("/sys/class/block/{dev_name}/queue/{attr}"))
-                .unwrap()
-                .trim()
-                .to_string()
+                .unwrap().trim().to_string()
         };
         let max_segments = read_sysfs("max_segments");
         let max_sectors_kb = read_sysfs("max_sectors_kb");
@@ -376,9 +370,7 @@ mod blktests {
         let virt_boundary = read_sysfs("virt_boundary_mask");
         let logical_block_size = read_sysfs("logical_block_size");
         let dev_str = dev.to_str().unwrap().to_string();
-        eprintln!(
-            "device={dev_str} max_seg={max_segments} max_kb={max_sectors_kb} dma={dma_alignment} virt={virt_boundary} lbs={logical_block_size}"
-        );
+        eprintln!("device={dev_str} max_seg={max_segments} max_kb={max_sectors_kb} dma={dma_alignment} virt={virt_boundary} lbs={logical_block_size}");
         let mut pass = 0;
         let mut fail = 0;
         for i in 0..iters {
@@ -390,24 +382,18 @@ mod blktests {
                 let da = dma_alignment.clone();
                 let vb = virt_boundary.clone();
                 let lbs = logical_block_size.clone();
-                move || {
-                    std::process::Command::new(bin)
-                        .args([&dev, &ms, &mkb, &da, &vb, &lbs])
-                        .output()
-                        .expect("dio-offsets failed to exec")
-                }
-            })
-            .await
-            .unwrap();
+                move || std::process::Command::new(bin)
+                    .args([&dev, &ms, &mkb, &da, &vb, &lbs])
+                    .output()
+                    .expect("dio-offsets failed to exec")
+            }).await.unwrap();
             if output.status.success() {
                 pass += 1;
                 eprintln!("iter {i}: PASS");
             } else {
                 fail += 1;
-                eprintln!(
-                    "iter {i}: FAIL stderr={}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                );
+                eprintln!("iter {i}: FAIL stderr={}",
+                    String::from_utf8_lossy(&output.stderr).trim());
             }
         }
         eprintln!("=== summary: pass={pass} fail={fail} ===");
@@ -434,14 +420,18 @@ mod blktests {
         // Run block/ tests against NBD device
         if let Some(ref dev) = server.nbd_dev {
             let (passed, failed, skipped) = run_blktests(&blktests, dev, &["block"]).await;
-            eprintln!("[blktests] NBD block/: {passed} passed, {failed} failed, {skipped} skipped");
+            eprintln!(
+                "[blktests] NBD block/: {passed} passed, {failed} failed, {skipped} skipped"
+            );
             total_failed += failed;
         }
 
         // Run nbd/ tests against NBD device
         if let Some(ref dev) = server.nbd_dev {
             let (passed, failed, skipped) = run_blktests(&blktests, dev, &["nbd"]).await;
-            eprintln!("[blktests] NBD nbd/: {passed} passed, {failed} failed, {skipped} skipped");
+            eprintln!(
+                "[blktests] NBD nbd/: {passed} passed, {failed} failed, {skipped} skipped"
+            );
             total_failed += failed;
         }
 

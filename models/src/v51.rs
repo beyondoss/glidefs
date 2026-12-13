@@ -14,18 +14,16 @@
 use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
-use crate::store::{Body, Cond, Key, ListToken, Op, PURGING, PackSet, Prefix, Reply, Store};
-use glidefs_kernels::copy_verdict::{
-    self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via,
-};
+use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store, PURGING};
 use glidefs_kernels::cut_plan as cp;
+use glidefs_kernels::snapshot_delete as sd;
+use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
 use glidefs_kernels::gc_liveness::creating_head_reapable;
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
-use glidefs_kernels::head_kernel as hk;
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
 use glidefs_kernels::promote_plan::{self as pt, Kind};
+use glidefs_kernels::head_kernel as hk;
 use glidefs_kernels::purge_plan as pp;
-use glidefs_kernels::snapshot_delete as sd;
 
 pub const P: &[u8] = b"db/exports/pool";
 pub const D: &[u8] = b"db";
@@ -48,66 +46,17 @@ pub fn real(k: &Key) -> Vec<u8> {
     use crate::store::Class::*;
     let vol_of = |v: u8| vol_name(v);
     let a = |fam, h: u8, vol: &[u8], inc: u128, tok: u128, seq: u64, cid: u64, x: &[u8]| {
-        build(
-            P,
-            D,
-            &KeyArgs {
-                fam,
-                h: u16::from(h),
-                vol,
-                inc,
-                tok,
-                seq,
-                cid,
-                x,
-            },
-        )
+        build(P, D, &KeyArgs { fam, h: u16::from(h), vol, inc, tok, seq, cid, x })
     };
     match k.class {
         Head => a(Fam::Head, k.a, &vol_of(k.a), 0, 0, 0, 0, b""),
         // Pack `p` is volume 1's, incarnation 1, token 1, slot p + 1.
         Pack => a(Fam::Pack, 1, &vol_of(1), 1, 1, u64::from(k.a) + 1, 0, b""),
         // A snapshot and its tomb are named by the cut's slot: `k.b` is the seq.
-        Snapshot => a(
-            Fam::Snap,
-            k.a,
-            &vol_of(k.a),
-            u128::from(k.a),
-            0,
-            u64::from(k.b),
-            0,
-            b"",
-        ),
-        Tomb => a(
-            Fam::Tomb,
-            k.a,
-            &vol_of(k.a),
-            u128::from(k.a),
-            0,
-            u64::from(k.b),
-            0,
-            b"",
-        ),
-        IncTomb => a(
-            Fam::IncTomb,
-            k.a,
-            &vol_of(k.a),
-            u128::from(k.a),
-            0,
-            0,
-            0,
-            b"",
-        ),
-        Rec => a(
-            Fam::GcPass,
-            0,
-            b"",
-            u128::from(k.b),
-            0,
-            u64::from(k.c),
-            0,
-            COLLECTOR,
-        ),
+        Snapshot => a(Fam::Snap, k.a, &vol_of(k.a), u128::from(k.a), 0, u64::from(k.b), 0, b""),
+        Tomb => a(Fam::Tomb, k.a, &vol_of(k.a), u128::from(k.a), 0, u64::from(k.b), 0, b""),
+        IncTomb => a(Fam::IncTomb, k.a, &vol_of(k.a), u128::from(k.a), 0, 0, 0, b""),
+        Rec => a(Fam::GcPass, 0, b"", u128::from(k.b), 0, u64::from(k.c), 0, COLLECTOR),
         // `P/store.pair`.
         Def => a(Fam::StorePair, 0, b"", 0, 0, 0, 0, b""),
         other => panic!("{other:?} is not a v5.1 key"),
@@ -117,11 +66,7 @@ pub fn real(k: &Key) -> Vec<u8> {
 /// The model key of a text the kernel names.
 pub fn model(text: &[u8]) -> Option<Key> {
     let r = parse(P, D, text);
-    let vol = |r: &glidefs_kernels::key_grammar::Parsed| {
-        text.get(r.vol.a..r.vol.b)
-            .and_then(|v| v.first())
-            .map(|b| b - b'0')
-    };
+    let vol = |r: &glidefs_kernels::key_grammar::Parsed| text.get(r.vol.a..r.vol.b).and_then(|v| v.first()).map(|b| b - b'0');
     Some(match r.fam {
         Fam::Head => Key::head(vol(&r)?),
         Fam::Pack => Key::pack(u8::try_from(r.seq).ok()?.checked_sub(1)?),
@@ -137,9 +82,7 @@ pub fn model(text: &[u8]) -> Option<Key> {
 fn prefix_of(text: &[u8]) -> Prefix {
     let mut p = P.to_vec();
     p.push(b'/');
-    let rest = text
-        .strip_prefix(p.as_slice())
-        .expect("a prefix under the pool");
+    let rest = text.strip_prefix(p.as_slice()).expect("a prefix under the pool");
     match rest {
         b"p/" => Prefix::class(crate::store::Class::Pack),
         b"m/" => Prefix::class(crate::store::Class::Chunk),
@@ -153,10 +96,7 @@ fn prefix_of(text: &[u8]) -> Prefix {
 }
 
 fn names_of(packs: PackSet) -> Vec<Vec<u8>> {
-    packs_of(packs)
-        .into_iter()
-        .map(|p| real(&Key::pack(p)))
-        .collect()
+    packs_of(packs).into_iter().map(|p| real(&Key::pack(p))).collect()
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -185,34 +125,13 @@ impl Collector {
     }
 
     pub fn with(boot: u8, quarantine: Vec<Key>, pool_drained: bool) -> Role {
-        Role::Collector(Collector::fresh(
-            u128::from(boot),
-            quarantine.iter().map(real).collect(),
-            pool_drained,
-        ))
+        Role::Collector(Collector::fresh(u128::from(boot), quarantine.iter().map(real).collect(), pool_drained))
     }
 
     fn fresh(boot: u128, quarantine: Vec<Vec<u8>>, pool_drained: bool) -> Collector {
         let mut gc = gp::Gc::new_one_pass(P, D, COLLECTOR, boot);
-        let next = gp::step(
-            &mut gc,
-            Obs::Start {
-                quarantine: quarantine.clone(),
-                pool_drained,
-                buckets: 4,
-            },
-        );
-        Collector {
-            gc,
-            boot,
-            next: Some(next),
-            tok: None,
-            del: None,
-            verdict: None,
-            deleted: vec![],
-            pool_drained,
-            quarantine,
-        }
+        let next = gp::step(&mut gc, Obs::Start { quarantine: quarantine.clone(), pool_drained, buckets: 4 });
+        Collector { gc, boot, next: Some(next), tok: None, del: None, verdict: None, deleted: vec![], pool_drained, quarantine }
     }
 
     fn finish(&self, n: &Next) -> Option<String> {
@@ -235,43 +154,17 @@ impl Collector {
     fn moves(&self) -> Vec<Move<Collector>> {
         if let Some((keys, i, _)) = &self.del {
             let k = model(&keys[*i]).expect("a delete names a model key");
-            return vec![Move::call(
-                Site::V51Delete,
-                Op::Delete { key: k },
-                self.clone(),
-            )];
+            return vec![Move::call(Site::V51Delete, Op::Delete { key: k }, self.clone())];
         }
         let Some(n) = &self.next else { return vec![] };
         match n {
             Next::PutCreate { key } => {
                 let k = model(key).expect("a record key");
-                vec![Move::call(
-                    Site::V51RecordPut,
-                    Op::Put {
-                        key: k,
-                        body: Body::Rec,
-                        cond: Cond::Create,
-                    },
-                    self.clone(),
-                )]
+                vec![Move::call(Site::V51RecordPut, Op::Put { key: k, body: Body::Rec, cond: Cond::Create }, self.clone())]
             }
-            Next::List {
-                prefix,
-                continuation,
-            } => {
-                let token = if continuation.is_some() {
-                    self.tok.clone()
-                } else {
-                    None
-                };
-                vec![Move::call(
-                    Site::V51List,
-                    Op::ListPage {
-                        prefix: prefix_of(prefix),
-                        token,
-                    },
-                    self.clone(),
-                )]
+            Next::List { prefix, continuation } => {
+                let token = if continuation.is_some() { self.tok.clone() } else { None };
+                vec![Move::call(Site::V51List, Op::ListPage { prefix: prefix_of(prefix), token }, self.clone())]
             }
             Next::Get { key } | Next::Head { key } => {
                 let k = model(key).expect("a key the model holds");
@@ -280,11 +173,7 @@ impl Collector {
             Next::Delete { keys, .. } => {
                 let mut c = self.clone();
                 c.del = Some((keys.clone(), 0, vec![]));
-                vec![Move::local(
-                    Site::V51Delete,
-                    format!("delete {} keys", keys.len()),
-                    c,
-                )]
+                vec![Move::local(Site::V51Delete, format!("delete {} keys", keys.len()), c)]
             }
             Next::PairCheck => unreachable!("the model runs an S3 pool"),
             Next::Done { .. } | Next::NoVerdict { .. } => vec![],
@@ -293,28 +182,12 @@ impl Collector {
 
     fn dec_of(key: &Key, body: &Body) -> Dec {
         match body {
-            Body::Head {
-                packs,
-                inc,
-                tok,
-                published,
-                ..
-            } => Dec::Head {
-                rec: HeadRec {
-                    inc: u128::from(*inc),
-                    tok: u128::from(*tok),
-                    published: u64::from(*published),
-                },
-                names: names_of(*packs),
-                spill: None,
-            },
-            Body::Snapshot { packs } => Dec::Snap {
-                names: names_of(*packs),
-            },
+            Body::Head { packs, inc, tok, published, .. } => {
+                Dec::Head { rec: HeadRec { inc: u128::from(*inc), tok: u128::from(*tok), published: u64::from(*published) }, names: names_of(*packs), spill: None }
+            }
+            Body::Snapshot { packs } => Dec::Snap { names: names_of(*packs) },
             Body::Rec => Dec::Record,
-            Body::Manifest { packs, .. } => Dec::Base {
-                names: names_of(*packs),
-            },
+            Body::Manifest { packs, .. } => Dec::Base { names: names_of(*packs) },
             _ => {
                 let _ = key;
                 Dec::Undecodable
@@ -329,23 +202,12 @@ impl Collector {
             return c.after_delete(keys.clone(), *i, failed.clone());
         }
         match (op, reply) {
-            (Op::Put { key, .. }, Reply::PutOk { .. }) => self.feed(Obs::Put {
-                key: real(key),
-                end: PutEnd::Applied,
-            }),
-            (Op::Put { key, .. }, _) => self.feed(Obs::Put {
-                key: real(key),
-                end: PutEnd::Exists,
-            }),
-            (Op::Get { key }, Reply::Got { body, .. }) => self.feed(Obs::Got {
-                key: real(key),
-                dec: Collector::dec_of(key, body),
-            }),
+            (Op::Put { key, .. }, Reply::PutOk { .. }) => self.feed(Obs::Put { key: real(key), end: PutEnd::Applied }),
+            (Op::Put { key, .. }, _) => self.feed(Obs::Put { key: real(key), end: PutEnd::Exists }),
+            (Op::Get { key }, Reply::Got { body, .. }) => self.feed(Obs::Got { key: real(key), dec: Collector::dec_of(key, body) }),
             (Op::Get { key }, Reply::NotFound) => self.feed(Obs::NotFound { key: real(key) }),
             (Op::ListPage { .. }, Reply::Listed { keys, next, .. }) => {
-                let Some(Next::List { prefix, .. }) = &self.next else {
-                    unreachable!("a LIST page answers a LIST")
-                };
+                let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("a LIST page answers a LIST") };
                 let mut c = self.feed(Obs::Page {
                     prefix: prefix.clone(),
                     keys: keys.iter().map(|k| Listed { key: real(k) }).collect(),
@@ -375,18 +237,11 @@ impl Collector {
             return self.clone().after_delete(keys.clone(), *i, failed);
         }
         match op {
-            Op::Put { key, .. } => self.feed(Obs::Put {
-                key: real(key),
-                end: PutEnd::Ambiguous,
-            }),
+            Op::Put { key, .. } => self.feed(Obs::Put { key: real(key), end: PutEnd::Ambiguous }),
             Op::Get { key } => self.feed(Obs::GetErr { key: real(key) }),
             Op::ListPage { .. } => {
-                let Some(Next::List { prefix, .. }) = &self.next else {
-                    unreachable!("an ambiguous LIST")
-                };
-                self.feed(Obs::ListErr {
-                    prefix: prefix.clone(),
-                })
+                let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("an ambiguous LIST") };
+                self.feed(Obs::ListErr { prefix: prefix.clone() })
             }
             other => panic!("an ambiguous {other:?}"),
         }
@@ -419,59 +274,21 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(vol: u8, drop: PackSet) -> Role {
-        Role::Writer(Writer {
-            after: None,
-            vol,
-            drop,
-            pc: Wpc::Get,
-        })
+        Role::Writer(Writer { after: None, vol, drop, pc: Wpc::Get })
     }
     fn moves(&self) -> Vec<Move<Writer>> {
         match &self.pc {
-            Wpc::Get => vec![Move::call(
-                Site::V51WriterGet,
-                Op::Get {
-                    key: Key::head(self.vol),
-                },
-                self.clone(),
-            )],
+            Wpc::Get => vec![Move::call(Site::V51WriterGet, Op::Get { key: Key::head(self.vol) }, self.clone())],
             Wpc::Put { etag, body } => {
-                vec![Move::call(
-                    Site::V51WriterCommit,
-                    Op::Put {
-                        key: Key::head(self.vol),
-                        body: body.clone(),
-                        cond: Cond::IfMatch(*etag),
-                    },
-                    self.clone(),
-                )]
+                vec![Move::call(Site::V51WriterCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())]
             }
             Wpc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Reacted<Writer> {
-        let done = |note| Reacted {
-            to: Writer {
-                pc: Wpc::Done,
-                ..self.clone()
-            },
-            note,
-        };
+        let done = |note| Reacted { to: Writer { pc: Wpc::Done, ..self.clone() }, note };
         match (&self.pc, reply) {
-            (
-                Wpc::Get,
-                Reply::Got {
-                    etag,
-                    body:
-                        Body::Head {
-                            packs,
-                            inc,
-                            tok,
-                            published,
-                            creating,
-                        },
-                },
-            ) => {
+            (Wpc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
                 if *tok == PURGING || *creating {
                     return done(None);
                 }
@@ -479,28 +296,13 @@ impl Writer {
                 if target == *packs {
                     return done(None);
                 }
-                let body = Body::Head {
-                    packs: target,
-                    inc: *inc,
-                    tok: *tok,
-                    published: published + 1,
-                    creating: false,
-                };
-                Reacted::from(Writer {
-                    pc: Wpc::Put { etag: *etag, body },
-                    ..self.clone()
-                })
+                let body = Body::Head { packs: target, inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Reacted::from(Writer { pc: Wpc::Put { etag: *etag, body }, ..self.clone() })
             }
             (Wpc::Get, _) => done(None),
-            (Wpc::Put { .. }, Reply::PutOk { .. }) => done(Some(Note::Dropped {
-                vol: self.vol,
-                packs: self.drop,
-            })),
+            (Wpc::Put { .. }, Reply::PutOk { .. }) => done(Some(Note::Dropped { vol: self.vol, packs: self.drop })),
             // Refused: the head moved; read it again.
-            (Wpc::Put { .. }, _) => Reacted::from(Writer {
-                pc: Wpc::Get,
-                ..self.clone()
-            }),
+            (Wpc::Put { .. }, _) => Reacted::from(Writer { pc: Wpc::Get, ..self.clone() }),
             (Wpc::Done, _) => Reacted::from(self.clone()),
         }
     }
@@ -533,129 +335,51 @@ pub struct Adder {
 
 impl Adder {
     pub fn new(vol: u8) -> Role {
-        Role::Adder(Adder {
-            after: None,
-            vol,
-            staged: None,
-            pc: Apc::Get,
-        })
+        Role::Adder(Adder { after: None, vol, staged: None, pc: Apc::Get })
     }
     fn moves(&self) -> Vec<Move<Adder>> {
         match &self.pc {
-            Apc::Get => vec![Move::call(
-                Site::V51AdderGet,
-                Op::Get {
-                    key: Key::head(self.vol),
-                },
-                self.clone(),
-            )],
-            Apc::PackPut { pack, .. } => vec![Move::call(
-                Site::V51AdderPackPut,
-                Op::Put {
-                    key: Key::pack(*pack),
-                    body: Body::Pack,
-                    cond: Cond::Create,
-                },
-                self.clone(),
-            )],
+            Apc::Get => vec![Move::call(Site::V51AdderGet, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Apc::PackPut { pack, .. } => vec![Move::call(Site::V51AdderPackPut, Op::Put { key: Key::pack(*pack), body: Body::Pack, cond: Cond::Create }, self.clone())],
             Apc::Commit { etag, body } => {
-                vec![Move::call(
-                    Site::V51AdderCommit,
-                    Op::Put {
-                        key: Key::head(self.vol),
-                        body: body.clone(),
-                        cond: Cond::IfMatch(*etag),
-                    },
-                    self.clone(),
-                )]
+                vec![Move::call(Site::V51AdderCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())]
             }
             Apc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Reacted<Adder> {
         use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
-        let done = |note| Reacted {
-            to: Adder {
-                pc: Apc::Done,
-                ..self.clone()
-            },
-            note,
-        };
+        let done = |note| Reacted { to: Adder { pc: Apc::Done, ..self.clone() }, note };
         match (&self.pc, reply) {
-            (
-                Apc::Get,
-                Reply::Got {
-                    etag,
-                    body:
-                        Body::Head {
-                            packs,
-                            inc,
-                            tok,
-                            published,
-                            creating,
-                        },
-                },
-            ) => {
+            (Apc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
                 if *tok == PURGING || *creating || *published >= 15 {
                     return done(None);
                 }
                 if let Some(m) = self.staged {
                     let stored: Vec<u128> = packs_of(*packs).into_iter().map(u128::from).collect();
-                    let local = [LocalBlock {
-                        block: 0,
-                        state: BlockState::Syncing,
-                        key: Some(u128::from(m)),
-                    }];
+                    let local = [LocalBlock { block: 0, state: BlockState::Syncing, key: Some(u128::from(m)) }];
                     if restage_plan(&stored, &local).is_empty() {
                         return done(None);
                     }
                 }
                 // The slot after `published` is pack `published` (`real`: pack `p` is slot `p + 1`).
                 let pack = *published;
-                let body = Body::Head {
-                    packs: packs | bit(pack),
-                    inc: *inc,
-                    tok: *tok,
-                    published: published + 1,
-                    creating: false,
-                };
-                Reacted::from(Adder {
-                    staged: Some(pack),
-                    pc: Apc::PackPut {
-                        etag: *etag,
-                        pack,
-                        body,
-                    },
-                    ..self.clone()
-                })
+                let body = Body::Head { packs: packs | bit(pack), inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Reacted::from(Adder { staged: Some(pack), pc: Apc::PackPut { etag: *etag, pack, body }, ..self.clone() })
             }
             (Apc::Get, _) => done(None),
             // `Refused`: the key exists, one byte string (`pack_put::after_exists`): stored.
-            (Apc::PackPut { etag, body, .. }, Reply::PutOk { .. } | Reply::Refused) => {
-                Reacted::from(Adder {
-                    pc: Apc::Commit {
-                        etag: *etag,
-                        body: body.clone(),
-                    },
-                    ..self.clone()
-                })
-            }
+            (Apc::PackPut { etag, body, .. }, Reply::PutOk { .. } | Reply::Refused) => Reacted::from(Adder { pc: Apc::Commit { etag: *etag, body: body.clone() }, ..self.clone() }),
             (Apc::PackPut { .. }, _) => done(None),
             (Apc::Commit { body, .. }, Reply::PutOk { .. }) => {
                 let packs = match body {
                     Body::Head { packs, .. } => *packs,
                     _ => 0,
                 };
-                done(Some(Note::Acked {
-                    vol: self.vol,
-                    packs: self.staged.map_or(0, bit) & packs,
-                }))
+                done(Some(Note::Acked { vol: self.vol, packs: self.staged.map_or(0, bit) & packs }))
             }
             // Refused: the head moved; read it again.
-            (Apc::Commit { .. }, _) => Reacted::from(Adder {
-                pc: Apc::Get,
-                ..self.clone()
-            }),
+            (Apc::Commit { .. }, _) => Reacted::from(Adder { pc: Apc::Get, ..self.clone() }),
             (Apc::Done, _) => Reacted::from(self.clone()),
         }
     }
@@ -696,21 +420,10 @@ impl Cutter {
     }
     /// A cut whose node's WAL counter reads `wal`.
     pub fn on_wal(vol: u8, wal: u8) -> Role {
-        Role::Cutter(Cutter {
-            wal,
-            ..Cutter::fresh(vol)
-        })
+        Role::Cutter(Cutter { wal, ..Cutter::fresh(vol) })
     }
     fn fresh(vol: u8) -> Cutter {
-        Cutter {
-            after: None,
-            vol,
-            pc: Cpc::Get,
-            commit: None,
-            plan: cp::start(cp::Req { owned: false }).0,
-            wal: 1,
-            ok: false,
-        }
+        Cutter { after: None, vol, pc: Cpc::Get, commit: None, plan: cp::start(cp::Req { owned: false }).0, wal: 1, ok: false }
     }
     /// The snapshot's seq: the slot `cut_plan` took from the W-cut's published (`head_kernel::cut_slot`) and the WAL counter.
     fn seq(&self) -> u8 {
@@ -721,53 +434,19 @@ impl Cutter {
     }
     fn moves(&self) -> Vec<Move<Cutter>> {
         match &self.pc {
-            Cpc::Get | Cpc::Recheck => vec![Move::call(
-                Site::V51CutHead,
-                Op::Get {
-                    key: Key::head(self.vol),
-                },
-                self.clone(),
-            )],
-            Cpc::Cut { etag, body } => vec![Move::call(
-                Site::V51CutCommit,
-                Op::Put {
-                    key: Key::head(self.vol),
-                    body: body.clone(),
-                    cond: Cond::IfMatch(*etag),
-                },
-                self.clone(),
-            )],
+            Cpc::Get | Cpc::Recheck => vec![Move::call(Site::V51CutHead, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Cpc::Cut { etag, body } => vec![Move::call(Site::V51CutCommit, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(*etag) }, self.clone())],
             Cpc::Put => {
                 let packs = self.commit.map_or(0, |c| c.2);
-                vec![Move::call(
-                    Site::V51CutSnapshotPut,
-                    Op::Put {
-                        key: Key::snapshot_at(self.vol, self.seq()),
-                        body: Body::Snapshot { packs },
-                        cond: Cond::Create,
-                    },
-                    self.clone(),
-                )]
+                vec![Move::call(Site::V51CutSnapshotPut, Op::Put { key: Key::snapshot_at(self.vol, self.seq()), body: Body::Snapshot { packs }, cond: Cond::Create }, self.clone())]
             }
-            Cpc::Tomb => vec![Move::call(
-                Site::V51CutTomb,
-                Op::Put {
-                    key: Key::tomb_at(self.vol, self.seq()),
-                    body: Body::Tomb,
-                    cond: Cond::Create,
-                },
-                self.clone(),
-            )],
+            Cpc::Tomb => vec![Move::call(Site::V51CutTomb, Op::Put { key: Key::tomb_at(self.vol, self.seq()), body: Body::Tomb, cond: Cond::Create }, self.clone())],
             Cpc::Done => vec![],
         }
     }
     /// The flush lock is taken for the whole cut, from its read of the head to its recheck (`flush.rs`): two cuts of a volume never interleave.
     fn holds_lock(&self) -> Option<u8> {
-        matches!(
-            self.pc,
-            Cpc::Cut { .. } | Cpc::Put | Cpc::Recheck | Cpc::Tomb
-        )
-        .then_some(self.vol)
+        matches!(self.pc, Cpc::Cut { .. } | Cpc::Put | Cpc::Recheck | Cpc::Tomb).then_some(self.vol)
     }
     fn wants_lock(&self) -> Option<u8> {
         matches!(self.pc, Cpc::Get).then_some(self.vol)
@@ -775,127 +454,54 @@ impl Cutter {
     fn on_reply(&self, reply: &Reply) -> Reacted<Cutter> {
         // The W-cut landed: the cut now owns its slot, and so its seq.
         let to = self.step(reply);
-        let note = matches!((&self.pc, reply), (Cpc::Cut { .. }, Reply::PutOk { .. })).then(|| {
-            Note::Cut {
-                vol: self.vol,
-                seq: to.seq(),
-            }
-        });
+        let note = matches!((&self.pc, reply), (Cpc::Cut { .. }, Reply::PutOk { .. })).then(|| Note::Cut { vol: self.vol, seq: to.seq() });
         Reacted { to, note }
     }
     fn step(&self, reply: &Reply) -> Cutter {
         match (&self.pc, reply) {
-            (
-                Cpc::Get,
-                Reply::Got {
-                    etag,
-                    body:
-                        Body::Head {
-                            packs,
-                            inc,
-                            tok,
-                            published,
-                            creating,
-                        },
-                },
-            ) => {
+            (Cpc::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
                 if *tok == PURGING || *creating {
                     return self.at(Cpc::Done);
                 }
                 // The flush ends clean (the model's writer commits every block it drops), so `cut_plan` asks for the W-cut: an empty commit when
                 // nothing is dirty, so every cut has its own `published` (s7.1).
-                let (plan, first) = cp::step(
-                    self.plan,
-                    cp::Obs::Flushed {
-                        wal: u64::from(self.wal),
-                    },
-                    true,
-                );
-                assert_eq!(
-                    first,
-                    cp::Next::Commit,
-                    "a cut commits before it puts any object"
-                );
-                let body = Body::Head {
-                    packs: *packs,
-                    inc: *inc,
-                    tok: *tok,
-                    published: published + 1,
-                    creating: false,
-                };
-                Cutter {
-                    plan,
-                    commit: Some((*inc, published + 1, *packs)),
-                    pc: Cpc::Cut { etag: *etag, body },
-                    ..self.clone()
-                }
+                let (plan, first) = cp::step(self.plan, cp::Obs::Flushed { wal: u64::from(self.wal) }, true);
+                assert_eq!(first, cp::Next::Commit, "a cut commits before it puts any object");
+                let body = Body::Head { packs: *packs, inc: *inc, tok: *tok, published: published + 1, creating: false };
+                Cutter { plan, commit: Some((*inc, published + 1, *packs)), pc: Cpc::Cut { etag: *etag, body }, ..self.clone() }
             }
             (Cpc::Get, _) => self.at(Cpc::Done),
             (Cpc::Cut { .. }, Reply::PutOk { .. }) => {
                 // The head applied the commit: `published` is its slot and the commit set `cut_hw` to it (`head_kernel::thm_every_cut_has_its_own_commit`).
                 let (_, published, _) = self.commit.expect("a cut commit");
-                let obs = cp::Obs::Committed {
-                    published: u64::from(published),
-                    cut_hw: u64::from(published),
-                };
+                let obs = cp::Obs::Committed { published: u64::from(published), cut_hw: u64::from(published) };
                 let (plan, next) = cp::step(self.plan, obs, true);
                 match next {
-                    cp::Next::PutSnapshot { .. } => Cutter {
-                        plan,
-                        ..self.at(Cpc::Put)
-                    },
-                    _ => Cutter {
-                        plan,
-                        ..self.at(Cpc::Done)
-                    },
+                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
                 }
             }
-            (Cpc::Cut { .. }, _) => Cutter {
-                plan: cp::step(self.plan, cp::Obs::Err, true).0,
-                ..self.at(Cpc::Done)
-            },
+            (Cpc::Cut { .. }, _) => Cutter { plan: cp::step(self.plan, cp::Obs::Err, true).0, ..self.at(Cpc::Done) },
             (Cpc::Put, Reply::PutOk { .. }) => {
                 let (plan, next) = cp::step(self.plan, cp::Obs::Put, true);
                 match next {
                     // The snapshot landed: `cut_plan` asks for the fresh head (`copy_verdict::cut_recheck` decides inside it).
-                    cp::Next::Recheck => Cutter {
-                        plan,
-                        ..self.at(Cpc::Recheck)
-                    },
-                    _ => Cutter {
-                        plan,
-                        ..self.at(Cpc::Done)
-                    },
+                    cp::Next::Recheck => Cutter { plan, ..self.at(Cpc::Recheck) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
                 }
             }
             (Cpc::Put, _) => {
                 // A refused create-only PUT: `cut_plan` sends it again until its bound, then reports the snapshot not persisted.
                 let (plan, next) = cp::step(self.plan, cp::Obs::Err, true);
                 match next {
-                    cp::Next::PutSnapshot { .. } => Cutter {
-                        plan,
-                        ..self.at(Cpc::Put)
-                    },
-                    _ => Cutter {
-                        plan,
-                        ..self.at(Cpc::Done)
-                    },
+                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+                    _ => Cutter { plan, ..self.at(Cpc::Done) },
                 }
             }
             (Cpc::Recheck, r) => {
                 let (inc0, published0, packs0) = self.commit.expect("a cut commit");
                 let head = match r {
-                    Reply::Got {
-                        body:
-                            Body::Head {
-                                packs,
-                                inc,
-                                tok,
-                                published,
-                                ..
-                            },
-                        ..
-                    } => CutHead::Present {
+                    Reply::Got { body: Body::Head { packs, inc, tok, published, .. }, .. } => CutHead::Present {
                         inc: u128::from(*inc),
                         purging: *tok == PURGING,
                         published: u64::from(*published),
@@ -906,30 +512,12 @@ impl Cutter {
                 };
                 // `copy_verdict::cut_recheck` judges the fresh head against the cut's commit; `cut_plan` acts on it: the index entry (the cut
                 // stands) or the tomb (the cut is refused).
-                let commit = CutCommit {
-                    inc: u128::from(inc0),
-                    published: u64::from(published0),
-                    man: u128::from(packs0),
-                    ver: 0,
-                };
-                let (plan, next) = cp::step(
-                    self.plan,
-                    cp::Obs::Rechecked(cv::cut_recheck(commit, head)),
-                    true,
-                );
+                let commit = CutCommit { inc: u128::from(inc0), published: u64::from(published0), man: u128::from(packs0), ver: 0 };
+                let (plan, next) = cp::step(self.plan, cp::Obs::Rechecked(cv::cut_recheck(commit, head)), true);
                 match next {
-                    cp::Next::PutIx { .. } => Cutter {
-                        plan,
-                        ok: true,
-                        ..self.at(Cpc::Done)
-                    },
-                    cp::Next::PutTomb { .. } => Cutter {
-                        plan,
-                        ..self.at(Cpc::Tomb)
-                    },
-                    other => {
-                        unreachable!("a recheck is answered by an index entry or a tomb: {other:?}")
-                    }
+                    cp::Next::PutIx { .. } => Cutter { plan, ok: true, ..self.at(Cpc::Done) },
+                    cp::Next::PutTomb { .. } => Cutter { plan, ..self.at(Cpc::Tomb) },
+                    other => unreachable!("a recheck is answered by an index entry or a tomb: {other:?}"),
                 }
             }
             (Cpc::Tomb, _) => self.at(Cpc::Done),
@@ -997,163 +585,52 @@ impl Forker {
         Forker { pc, ..self.clone() }
     }
     fn child_head(&self, creating: bool) -> Body {
-        Body::Head {
-            packs: self.packs,
-            inc: self.child,
-            tok: 1,
-            published: 1,
-            creating,
-        }
+        Body::Head { packs: self.packs, inc: self.child, tok: 1, published: 1, creating }
     }
     fn moves(&self) -> Vec<Move<Forker>> {
         let s = self.clone();
         match &self.pc {
-            Fpc::Read(_, Rd::Snap) => vec![Move::call(
-                Site::V51ForkSnapshotGet,
-                Op::Get {
-                    key: Key::snapshot_at(self.snap, self.seq),
-                },
-                s,
-            )],
-            Fpc::Read(_, Rd::Tomb) => vec![Move::call(
-                Site::V51ForkTombGet,
-                Op::Get {
-                    key: Key::tomb_at(self.snap, self.seq),
-                },
-                s,
-            )],
-            Fpc::Read(_, Rd::Head) => vec![Move::call(
-                Site::V51ForkHeadGet,
-                Op::Get {
-                    key: Key::head(self.snap),
-                },
-                s,
-            )],
-            Fpc::Read(_, Rd::IncTomb) => vec![Move::call(
-                Site::V51ForkHeadGet,
-                Op::Get {
-                    key: Key::inc_tomb(self.snap),
-                },
-                s,
-            )],
-            Fpc::Put => vec![Move::call(
-                Site::V51ForkChildPut,
-                Op::Put {
-                    key: Key::head(self.child),
-                    body: self.child_head(true),
-                    cond: Cond::Create,
-                },
-                s,
-            )],
-            Fpc::Live { etag } => vec![Move::call(
-                Site::V51ForkLive,
-                Op::Put {
-                    key: Key::head(self.child),
-                    body: self.child_head(false),
-                    cond: Cond::IfMatch(*etag),
-                },
-                s,
-            )],
-            Fpc::Rollback { etag } => vec![Move::call(
-                Site::V51ForkRollback,
-                Op::DeleteIfMatch {
-                    key: Key::head(self.child),
-                    etag: *etag,
-                },
-                s,
-            )],
+            Fpc::Read(_, Rd::Snap) => vec![Move::call(Site::V51ForkSnapshotGet, Op::Get { key: Key::snapshot_at(self.snap, self.seq) }, s)],
+            Fpc::Read(_, Rd::Tomb) => vec![Move::call(Site::V51ForkTombGet, Op::Get { key: Key::tomb_at(self.snap, self.seq) }, s)],
+            Fpc::Read(_, Rd::Head) => vec![Move::call(Site::V51ForkHeadGet, Op::Get { key: Key::head(self.snap) }, s)],
+            Fpc::Read(_, Rd::IncTomb) => vec![Move::call(Site::V51ForkHeadGet, Op::Get { key: Key::inc_tomb(self.snap) }, s)],
+            Fpc::Put => vec![Move::call(Site::V51ForkChildPut, Op::Put { key: Key::head(self.child), body: self.child_head(true), cond: Cond::Create }, s)],
+            Fpc::Live { etag } => vec![Move::call(Site::V51ForkLive, Op::Put { key: Key::head(self.child), body: self.child_head(false), cond: Cond::IfMatch(*etag) }, s)],
+            Fpc::Rollback { etag } => vec![Move::call(Site::V51ForkRollback, Op::DeleteIfMatch { key: Key::head(self.child), etag: *etag }, s)],
             Fpc::Done => vec![],
         }
     }
     fn verdict(&self, phase: Phase, head: CvHead) -> Verdict {
-        cv::copy_verdict(
-            Via::Snapshot,
-            phase,
-            SourceRead {
-                s_inc: u128::from(self.snap),
-                s: self.s,
-                tomb: self.tomb,
-                head,
-            },
-        )
+        cv::copy_verdict(Via::Snapshot, phase, SourceRead { s_inc: u128::from(self.snap), s: self.s, tomb: self.tomb, head })
     }
     fn on_reply(&self, reply: &Reply) -> Forker {
         match &self.pc {
             Fpc::Read(ph, Rd::Snap) => {
                 let (s, packs, etag) = match reply {
                     Reply::Got { etag, body } => {
-                        let sameness = if *ph == Phase::Recheck {
-                            cv::sameness(
-                                self.first_etag
-                                    .map(|e| e.to_le_bytes())
-                                    .as_ref()
-                                    .map(|b| b.as_slice()),
-                                Some(&etag.to_le_bytes()),
-                            )
-                        } else {
-                            cv::Sameness::Same
-                        };
+                        let sameness = if *ph == Phase::Recheck { cv::sameness(self.first_etag.map(|e| e.to_le_bytes()).as_ref().map(|b| b.as_slice()), Some(&etag.to_le_bytes())) } else { cv::Sameness::Same };
                         (SObs::Present { sameness }, body.names(), Some(*etag))
                     }
                     _ => (SObs::Absent, 0, None),
                 };
-                let first_etag = if *ph == Phase::First {
-                    etag
-                } else {
-                    self.first_etag
-                };
-                Forker {
-                    s,
-                    first_etag,
-                    packs: if *ph == Phase::First {
-                        packs
-                    } else {
-                        self.packs
-                    },
-                    pc: Fpc::Read(*ph, Rd::Tomb),
-                    ..self.clone()
-                }
+                let first_etag = if *ph == Phase::First { etag } else { self.first_etag };
+                Forker { s, first_etag, packs: if *ph == Phase::First { packs } else { self.packs }, pc: Fpc::Read(*ph, Rd::Tomb), ..self.clone() }
             }
-            Fpc::Read(ph, Rd::Tomb) => Forker {
-                tomb: matches!(reply, Reply::Got { .. }),
-                pc: Fpc::Read(*ph, Rd::Head),
-                ..self.clone()
-            },
+            Fpc::Read(ph, Rd::Tomb) => Forker { tomb: matches!(reply, Reply::Got { .. }), pc: Fpc::Read(*ph, Rd::Head), ..self.clone() },
             Fpc::Read(ph, Rd::Head) => match reply {
-                Reply::Got {
-                    body: Body::Head { inc, tok, .. },
-                    ..
-                } => {
-                    let head = CvHead::Present {
-                        inc: u128::from(*inc),
-                        purging: *tok == PURGING,
-                    };
+                Reply::Got { body: Body::Head { inc, tok, .. }, .. } => {
+                    let head = CvHead::Present { inc: u128::from(*inc), purging: *tok == PURGING };
                     self.decide(*ph, head)
                 }
                 // No head: the incarnation tomb says whether the volume was purged (D24).
-                _ => Forker {
-                    pc: Fpc::Read(*ph, Rd::IncTomb),
-                    ..self.clone()
-                },
+                _ => Forker { pc: Fpc::Read(*ph, Rd::IncTomb), ..self.clone() },
             },
-            Fpc::Read(ph, Rd::IncTomb) => self.decide(
-                *ph,
-                CvHead::Absent {
-                    inc_tomb: matches!(reply, Reply::Got { .. }),
-                },
-            ),
+            Fpc::Read(ph, Rd::IncTomb) => self.decide(*ph, CvHead::Absent { inc_tomb: matches!(reply, Reply::Got { .. }) }),
             Fpc::Put => match reply {
-                Reply::PutOk { etag } => Forker {
-                    pc: Fpc::Read(Phase::Recheck, Rd::Snap),
-                    put_etag: Some(*etag),
-                    ..self.clone()
-                },
+                Reply::PutOk { etag } => Forker { pc: Fpc::Read(Phase::Recheck, Rd::Snap), put_etag: Some(*etag), ..self.clone() },
                 _ => self.at(Fpc::Done),
             },
-            Fpc::Live { .. } => Forker {
-                ok: matches!(reply, Reply::PutOk { .. }),
-                ..self.at(Fpc::Done)
-            },
+            Fpc::Live { .. } => Forker { ok: matches!(reply, Reply::PutOk { .. }), ..self.at(Fpc::Done) },
             Fpc::Rollback { .. } => self.at(Fpc::Done),
             Fpc::Done => self.clone(),
         }
@@ -1162,12 +639,8 @@ impl Forker {
         match (ph, self.verdict(ph, head)) {
             (Phase::First, Verdict::Commit) => self.at(Fpc::Put),
             (Phase::First, Verdict::Refuse(_)) => self.at(Fpc::Done),
-            (Phase::Recheck, Verdict::Commit) => self.at(Fpc::Live {
-                etag: self.put_etag.expect("a child head"),
-            }),
-            (Phase::Recheck, Verdict::Refuse(_)) => self.at(Fpc::Rollback {
-                etag: self.put_etag.expect("a child head"),
-            }),
+            (Phase::Recheck, Verdict::Commit) => self.at(Fpc::Live { etag: self.put_etag.expect("a child head") }),
+            (Phase::Recheck, Verdict::Refuse(_)) => self.at(Fpc::Rollback { etag: self.put_etag.expect("a child head") }),
         }
     }
 }
@@ -1194,75 +667,28 @@ pub struct Purger {
 impl Purger {
     pub fn new(vol: u8) -> Role {
         let (plan, next) = pp::start(Self::req(vol));
-        Role::Purger(Purger {
-            after: None,
-            vol,
-            plan,
-            next,
-            etag: 0,
-            claim: None,
-            done: false,
-        })
+        Role::Purger(Purger { after: None, vol, plan, next, etag: 0, claim: None, done: false })
     }
     /// A crash or a timeout: the plan is lost and restarts at admission, which resumes from the head.
     fn restarted(&self) -> Purger {
         let (plan, next) = pp::start(Self::req(self.vol));
-        Purger {
-            plan,
-            next,
-            etag: 0,
-            claim: None,
-            done: false,
-            ..self.clone()
-        }
+        Purger { plan, next, etag: 0, claim: None, done: false, ..self.clone() }
     }
     fn req(vol: u8) -> pp::Req {
         // The purge's token is above every holder's: it is admitted.
         let _ = vol;
-        pp::Req {
-            inc: 0,
-            token: u128::MAX - 1,
-        }
+        pp::Req { inc: 0, token: u128::MAX - 1 }
     }
     fn moves(&self) -> Vec<Move<Purger>> {
         let s = self.clone();
         match self.next {
-            pp::Next::ReadHead => vec![Move::call(
-                Site::V51PurgeGet,
-                Op::Get {
-                    key: Key::head(self.vol),
-                },
-                s,
-            )],
+            pp::Next::ReadHead => vec![Move::call(Site::V51PurgeGet, Op::Get { key: Key::head(self.vol) }, s)],
             pp::Next::Claim { .. } => match &self.claim {
-                Some(body) => vec![Move::call(
-                    Site::V51PurgeClaim,
-                    Op::Put {
-                        key: Key::head(self.vol),
-                        body: body.clone(),
-                        cond: Cond::IfMatch(self.etag),
-                    },
-                    s,
-                )],
+                Some(body) => vec![Move::call(Site::V51PurgeClaim, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: Cond::IfMatch(self.etag) }, s)],
                 None => vec![],
             },
-            pp::Next::PutIncTomb { .. } => vec![Move::call(
-                Site::V51PurgeIncTomb,
-                Op::Put {
-                    key: Key::inc_tomb(self.vol),
-                    body: Body::IncTomb,
-                    cond: Cond::Create,
-                },
-                s,
-            )],
-            pp::Next::DeleteHead { .. } => vec![Move::call(
-                Site::V51PurgeHead,
-                Op::DeleteIfMatch {
-                    key: Key::head(self.vol),
-                    etag: self.etag,
-                },
-                s,
-            )],
+            pp::Next::PutIncTomb { .. } => vec![Move::call(Site::V51PurgeIncTomb, Op::Put { key: Key::inc_tomb(self.vol), body: Body::IncTomb, cond: Cond::Create }, s)],
+            pp::Next::DeleteHead { .. } => vec![Move::call(Site::V51PurgeHead, Op::DeleteIfMatch { key: Key::head(self.vol), etag: self.etag }, s)],
             _ => vec![],
         }
     }
@@ -1271,13 +697,7 @@ impl Purger {
         self.advance_from(None, o, etag, claim)
     }
     /// [`Self::advance`], admitting `first` (the head the purge read: `purge_plan::admit_from`) instead of stepping on `o` when it is given.
-    fn advance_from(
-        &self,
-        first: Option<pp::Source>,
-        mut o: pp::Obs,
-        etag: u32,
-        claim: Option<Body>,
-    ) -> Purger {
+    fn advance_from(&self, first: Option<pp::Source>, mut o: pp::Obs, etag: u32, claim: Option<Body>) -> Purger {
         let (mut plan, mut next) = match first {
             Some(src) => pp::admit_from(self.plan.req, src),
             None => pp::step(self.plan, o),
@@ -1286,26 +706,10 @@ impl Purger {
             o = match next {
                 pp::Next::DeleteIx { inc } | pp::Next::DeleteIxRange { inc, .. } => {
                     // The incarnation's index entries and owner markers are keys a purge may delete (`key_grammar::purge_allowed_inc`).
-                    let a = |fam| KeyArgs {
-                        fam,
-                        h: 0,
-                        vol: b"v",
-                        inc,
-                        tok: 0,
-                        seq: 1,
-                        cid: 0,
-                        x: b"o",
-                    };
+                    let a = |fam| KeyArgs { fam, h: 0, vol: b"v", inc, tok: 0, seq: 1, cid: 0, x: b"o" };
                     for fam in [Fam::Ix, Fam::Owner] {
                         let k = build(b"db/exports/p", b"db", &a(fam));
-                        assert!(
-                            glidefs_kernels::key_grammar::purge_allowed_inc(
-                                b"db/exports/p",
-                                b"db",
-                                &k
-                            ),
-                            "a purge of an incarnation deletes {fam:?}"
-                        );
+                        assert!(glidefs_kernels::key_grammar::purge_allowed_inc(b"db/exports/p", b"db", &k), "a purge of an incarnation deletes {fam:?}");
                     }
                     pp::Obs::Ok
                 }
@@ -1316,18 +720,8 @@ impl Purger {
             };
             (plan, next) = pp::step(plan, o);
         }
-        let done = matches!(
-            next,
-            pp::Next::Done | pp::Next::AlreadyGone | pp::Next::Stale | pp::Next::Failed
-        );
-        Purger {
-            plan,
-            next,
-            etag,
-            claim,
-            done,
-            ..self.clone()
-        }
+        let done = matches!(next, pp::Next::Done | pp::Next::AlreadyGone | pp::Next::Stale | pp::Next::Failed);
+        Purger { plan, next, etag, claim, done, ..self.clone() }
     }
     /// The purge read a head it decoded: its plan names the incarnation the head names, and claims the head.
     fn read_head(&self, etag: u32, packs: PackSet, inc: u8, tok: u8, published: u8) -> Purger {
@@ -1335,96 +729,33 @@ impl Purger {
         // The plan's purge names the incarnation it destroys: the model's purger names the one it reads (the request's `inc` is the head's).
         let mut p = self.clone();
         p.plan.req.inc = u128::from(inc);
-        let h = pp::HeadRead {
-            inc: u128::from(inc),
-            tok: u128::from(tok),
-            ver: u64::from(etag),
-            cut_hw: u64::from(published).max(1),
-            indexed: false,
-        };
-        let claim = Body::Head {
-            packs,
-            inc,
-            tok: PURGING,
-            published,
-            creating: false,
-        };
-        p.advance_from(
-            Some(pp::Source::Read(Some(h))),
-            Obs::Head(Some(h)),
-            etag,
-            Some(claim),
-        )
+        let h = pp::HeadRead { inc: u128::from(inc), tok: u128::from(tok), ver: u64::from(etag), cut_hw: u64::from(published).max(1), indexed: false };
+        let claim = Body::Head { packs, inc, tok: PURGING, published, creating: false };
+        p.advance_from(Some(pp::Source::Read(Some(h))), Obs::Head(Some(h)), etag, Some(claim))
     }
     fn on_reply(&self, reply: &Reply) -> Reacted<Purger> {
         use pp::Obs;
         let to = match (self.next, reply) {
-            (
-                pp::Next::ReadHead,
-                Reply::Got {
-                    etag,
-                    body:
-                        Body::Head {
-                            packs,
-                            inc,
-                            tok,
-                            published,
-                            ..
-                        },
-                },
-            ) => self.read_head(*etag, *packs, *inc, *tok, *published),
+            (pp::Next::ReadHead, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, .. } }) => self.read_head(*etag, *packs, *inc, *tok, *published),
             // A head an older release wrote decodes as production decodes it (`head::decode`): the kernel refuses its fmt and the purge ends there (T0.2 b: the
             // head is neither claimed nor deleted). A decoder that accepted it would purge it as any head.
-            (
-                pp::Next::ReadHead,
-                Reply::Got {
-                    etag,
-                    body: Body::LegacyHead,
-                },
-            ) => {
-                let w = hk::Wire {
-                    fmt: hk::FMT - 1,
-                    vol: 1,
-                    inc: 1,
-                    ver: u64::from(*etag),
-                    tok: 1,
-                    life_tag: 1,
-                    def: 0,
-                    published: 1,
-                    cut_hw: 0,
-                    indexed_tag: 0,
-                    man_tag: 0,
-                    man: 0,
-                    holder: 0,
-                    class_tag: 0,
-                };
+            (pp::Next::ReadHead, Reply::Got { etag, body: Body::LegacyHead }) => {
+                let w = hk::Wire { fmt: hk::FMT - 1, vol: 1, inc: 1, ver: u64::from(*etag), tok: 1, life_tag: 1, def: 0, published: 1, cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0 };
                 match hk::decode(&w, hk::WIRE_LEN, true) {
-                    None => Purger {
-                        next: pp::Next::Failed,
-                        done: true,
-                        ..self.clone()
-                    },
+                    None => Purger { next: pp::Next::Failed, done: true, ..self.clone() },
                     Some(_) => self.read_head(*etag, 0, 1, 1, 1),
                 }
             }
             (pp::Next::ReadHead, _) => self.advance(Obs::Head(None), self.etag, None),
-            (pp::Next::Claim { .. }, Reply::PutOk { etag }) => {
-                self.advance(Obs::Applied(u64::from(*etag)), *etag, None)
-            }
+            (pp::Next::Claim { .. }, Reply::PutOk { etag }) => self.advance(Obs::Applied(u64::from(*etag)), *etag, None),
             (pp::Next::Claim { .. }, _) => self.advance(Obs::Moved, self.etag, None),
             (pp::Next::PutIncTomb { .. }, _) => self.advance(Obs::Ok, self.etag, None),
-            (pp::Next::DeleteHead { .. }, Reply::CondDeleted(true) | Reply::Deleted) => {
-                self.advance(Obs::Ok, self.etag, None)
-            }
+            (pp::Next::DeleteHead { .. }, Reply::CondDeleted(true) | Reply::Deleted) => self.advance(Obs::Ok, self.etag, None),
             (pp::Next::DeleteHead { .. }, _) => self.advance(Obs::Moved, self.etag, None),
             _ => self.clone(),
         };
-        let purged =
-            matches!(self.next, pp::Next::DeleteHead { .. }) && matches!(to.next, pp::Next::Done);
-        Reacted {
-            to,
-            note: purged.then_some(Note::Purged { vol: self.vol }),
-        }
+        let purged = matches!(self.next, pp::Next::DeleteHead { .. }) && matches!(to.next, pp::Next::Done);
+        Reacted { to, note: purged.then_some(Note::Purged { vol: self.vol }) }
     }
 }
 
@@ -1454,57 +785,22 @@ pub struct Reaper {
 
 impl Reaper {
     pub fn new(vol: u8, age_ms: u64) -> Role {
-        Role::Reaper(Reaper {
-            after: None,
-            vol,
-            age_ms,
-            pc: Rpc::Get,
-            reaped: false,
-        })
+        Role::Reaper(Reaper { after: None, vol, age_ms, pc: Rpc::Get, reaped: false })
     }
     fn moves(&self) -> Vec<Move<Reaper>> {
         let s = self.clone();
         match &self.pc {
-            Rpc::Get => vec![Move::call(
-                Site::V51ReapGet,
-                Op::Get {
-                    key: Key::head(self.vol),
-                },
-                s,
-            )],
-            Rpc::Delete { etag } => vec![Move::call(
-                Site::V51ReapDelete,
-                Op::DeleteIfMatch {
-                    key: Key::head(self.vol),
-                    etag: *etag,
-                },
-                s,
-            )],
+            Rpc::Get => vec![Move::call(Site::V51ReapGet, Op::Get { key: Key::head(self.vol) }, s)],
+            Rpc::Delete { etag } => vec![Move::call(Site::V51ReapDelete, Op::DeleteIfMatch { key: Key::head(self.vol), etag: *etag }, s)],
             Rpc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Reacted<Reaper> {
         let at = |pc| Reaper { pc, ..self.clone() };
         match (&self.pc, reply) {
-            (
-                Rpc::Get,
-                Reply::Got {
-                    etag,
-                    body: Body::Head { creating, .. },
-                },
-            ) if creating_head_reapable(*creating, self.age_ms) => {
-                Reacted::from(at(Rpc::Delete { etag: *etag }))
-            }
+            (Rpc::Get, Reply::Got { etag, body: Body::Head { creating, .. } }) if creating_head_reapable(*creating, self.age_ms) => Reacted::from(at(Rpc::Delete { etag: *etag })),
             (Rpc::Get, _) => Reacted::from(at(Rpc::Done)),
-            (Rpc::Delete { .. }, Reply::CondDeleted(true)) => Reacted {
-                to: Reaper {
-                    reaped: true,
-                    ..at(Rpc::Done)
-                },
-                note: Some(Note::Reaped {
-                    age_ms: self.age_ms,
-                }),
-            },
+            (Rpc::Delete { .. }, Reply::CondDeleted(true)) => Reacted { to: Reaper { reaped: true, ..at(Rpc::Done) }, note: Some(Note::Reaped { age_ms: self.age_ms }) },
             (Rpc::Delete { .. }, _) => Reacted::from(at(Rpc::Done)),
             (Rpc::Done, _) => Reacted::from(self.clone()),
         }
@@ -1529,25 +825,11 @@ pub struct Deleter {
 impl Deleter {
     pub fn new(snap: u8) -> Role {
         let (del, next) = sd::start();
-        Role::Deleter(Deleter {
-            after: None,
-            snap,
-            seq: 0,
-            del,
-            next,
-        })
+        Role::Deleter(Deleter { after: None, snap, seq: 0, del, next })
     }
     fn moves(&self) -> Vec<Move<Deleter>> {
         match self.next {
-            sd::Next::PutTomb => vec![Move::call(
-                Site::V51DeleteTomb,
-                Op::Put {
-                    key: Key::tomb_at(self.snap, self.seq),
-                    body: Body::Tomb,
-                    cond: Cond::Create,
-                },
-                self.clone(),
-            )],
+            sd::Next::PutTomb => vec![Move::call(Site::V51DeleteTomb, Op::Put { key: Key::tomb_at(self.snap, self.seq), body: Body::Tomb, cond: Cond::Create }, self.clone())],
             _ => vec![],
         }
     }
@@ -1558,11 +840,7 @@ impl Deleter {
         while matches!(next, sd::Next::DeleteEntry | sd::Next::DeleteMarkers) {
             (del, next) = sd::step(del, sd::Obs::Ok);
         }
-        Deleter {
-            del,
-            next,
-            ..self.clone()
-        }
+        Deleter { del, next, ..self.clone() }
     }
     fn deleted(&self) -> bool {
         matches!(self.next, sd::Next::Done)
@@ -1594,36 +872,13 @@ pub struct Tagger {
 
 impl Tagger {
     pub fn new(snap: u8, name: u8) -> Role {
-        Role::Tagger(Tagger {
-            after: None,
-            snap,
-            seq: 0,
-            name,
-            pc: Tpc::Get,
-        })
+        Role::Tagger(Tagger { after: None, snap, seq: 0, name, pc: Tpc::Get })
     }
     fn moves(&self) -> Vec<Move<Tagger>> {
         match &self.pc {
-            Tpc::Get => vec![Move::call(
-                Site::V51TagGet,
-                Op::Get {
-                    key: Key::ix(self.name),
-                },
-                self.clone(),
-            )],
+            Tpc::Get => vec![Move::call(Site::V51TagGet, Op::Get { key: Key::ix(self.name) }, self.clone())],
             Tpc::Put { cond } => {
-                vec![Move::call(
-                    Site::V51TagPut,
-                    Op::Put {
-                        key: Key::ix(self.name),
-                        body: Body::IxTag {
-                            vol: self.snap,
-                            seq: self.seq,
-                        },
-                        cond: *cond,
-                    },
-                    self.clone(),
-                )]
+                vec![Move::call(Site::V51TagPut, Op::Put { key: Key::ix(self.name), body: Body::IxTag { vol: self.snap, seq: self.seq }, cond: *cond }, self.clone())]
             }
             Tpc::Done => vec![],
         }
@@ -1633,25 +888,13 @@ impl Tagger {
         match (&self.pc, reply) {
             (Tpc::Get, reply) => {
                 let (existing, same, etag) = match reply {
-                    Reply::Got {
-                        etag,
-                        body: Body::IxBase,
-                    } => (Some(Kind::Base), false, *etag),
-                    Reply::Got {
-                        etag,
-                        body: Body::IxTag { vol, seq },
-                    } => (
-                        Some(Kind::Tag),
-                        *vol == self.snap && *seq == self.seq,
-                        *etag,
-                    ),
+                    Reply::Got { etag, body: Body::IxBase } => (Some(Kind::Base), false, *etag),
+                    Reply::Got { etag, body: Body::IxTag { vol, seq } } => (Some(Kind::Tag), *vol == self.snap && *seq == self.seq, *etag),
                     _ => (None, false, 0),
                 };
                 match pt::index_plan(Kind::Tag, same, existing) {
                     pt::IxPlan::Create => at(Tpc::Put { cond: Cond::Create }),
-                    pt::IxPlan::Replace => at(Tpc::Put {
-                        cond: Cond::IfMatch(etag),
-                    }),
+                    pt::IxPlan::Replace => at(Tpc::Put { cond: Cond::IfMatch(etag) }),
                     pt::IxPlan::Same | pt::IxPlan::Refuse => at(Tpc::Done),
                 }
             }
@@ -1675,13 +918,9 @@ enum Ppc {
     Do,
     /// The base at the name, then the entry of that name: `base` is `(same manifest, etag)` of what the first GET found.
     BaseGet,
-    BaseIx {
-        base: (bool, u32),
-    },
+    BaseIx { base: (bool, u32) },
     /// The entry, for the index write (`Plan`) or read after an ambiguous write (`Read`).
-    IxGet {
-        plan: bool,
-    },
+    IxGet { plan: bool },
     IxPut,
     Done,
 }
@@ -1733,127 +972,49 @@ impl Promoter {
     fn moves(&self) -> Vec<Move<Promoter>> {
         let s = self.clone();
         match &self.pc {
-            Ppc::Read(_, Rd::Snap) => vec![Move::call(
-                Site::V51PromoteRead,
-                Op::Get {
-                    key: Key::snapshot_at(self.snap, self.seq),
-                },
-                s,
-            )],
-            Ppc::Read(_, Rd::Tomb) => vec![Move::call(
-                Site::V51PromoteRead,
-                Op::Get {
-                    key: Key::tomb_at(self.snap, self.seq),
-                },
-                s,
-            )],
-            Ppc::Read(_, Rd::Head) => vec![Move::call(
-                Site::V51PromoteRead,
-                Op::Get {
-                    key: Key::head(self.snap),
-                },
-                s,
-            )],
-            Ppc::Read(_, Rd::IncTomb) => vec![Move::call(
-                Site::V51PromoteRead,
-                Op::Get {
-                    key: Key::inc_tomb(self.snap),
-                },
-                s,
-            )],
+            Ppc::Read(_, Rd::Snap) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::snapshot_at(self.snap, self.seq) }, s)],
+            Ppc::Read(_, Rd::Tomb) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::tomb_at(self.snap, self.seq) }, s)],
+            Ppc::Read(_, Rd::Head) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::head(self.snap) }, s)],
+            Ppc::Read(_, Rd::IncTomb) => vec![Move::call(Site::V51PromoteRead, Op::Get { key: Key::inc_tomb(self.snap) }, s)],
             Ppc::Do => match self.act {
                 pt::Act::PutBase => match self.base_body() {
-                    Some(body) => vec![Move::call(
-                        Site::V51PromoteBasePut,
-                        Op::Put {
-                            key: Key::base(self.name),
-                            body,
-                            cond: Cond::Create,
-                        },
-                        s,
-                    )],
+                    Some(body) => vec![Move::call(Site::V51PromoteBasePut, Op::Put { key: Key::base(self.name), body, cond: Cond::Create }, s)],
                     None => vec![],
                 },
                 pt::Act::Delete(..) => match self.base_etag {
-                    Some(etag) => vec![Move::call(
-                        Site::V51PromoteBaseDelete,
-                        Op::DeleteIfMatch {
-                            key: Key::base(self.name),
-                            etag,
-                        },
-                        s,
-                    )],
+                    Some(etag) => vec![Move::call(Site::V51PromoteBaseDelete, Op::DeleteIfMatch { key: Key::base(self.name), etag }, s)],
                     None => vec![],
                 },
                 _ => vec![],
             },
-            Ppc::BaseGet => vec![Move::call(
-                Site::V51PromoteBaseGet,
-                Op::Get {
-                    key: Key::base(self.name),
-                },
-                s,
-            )],
-            Ppc::BaseIx { .. } | Ppc::IxGet { .. } => vec![Move::call(
-                Site::V51PromoteIxGet,
-                Op::Get {
-                    key: Key::ix(self.name),
-                },
-                s,
-            )],
-            Ppc::IxPut => vec![Move::call(
-                Site::V51PromoteIxPut,
-                Op::Put {
-                    key: Key::ix(self.name),
-                    body: Body::IxBase,
-                    cond: Cond::Create,
-                },
-                s,
-            )],
+            Ppc::BaseGet => vec![Move::call(Site::V51PromoteBaseGet, Op::Get { key: Key::base(self.name) }, s)],
+            Ppc::BaseIx { .. } | Ppc::IxGet { .. } => vec![Move::call(Site::V51PromoteIxGet, Op::Get { key: Key::ix(self.name) }, s)],
+            Ppc::IxPut => vec![Move::call(Site::V51PromoteIxPut, Op::Put { key: Key::ix(self.name), body: Body::IxBase, cond: Cond::Create }, s)],
             Ppc::Done => vec![],
         }
     }
     /// The base this attempt writes: the snapshot's manifest and a trailer naming its source (`trailer_source`). `None`: the volume's incarnation
     /// moved since the read, and the attempt fails visibly with nothing written.
     fn base_body(&self) -> Option<Body> {
-        let read = pt::SnapId {
-            inc: u128::from(self.snap),
-            seq: u64::from(self.seq),
-        };
+        let read = pt::SnapId { inc: u128::from(self.snap), seq: u64::from(self.seq) };
         let src = pt::trailer_source(read, u128::from(self.now_inc))?;
-        Some(Body::Base {
-            vol: self.snap,
-            inc: u8::try_from(src.inc).ok()?,
-            seq: u8::try_from(src.seq).ok()?,
-        })
+        Some(Body::Base { vol: self.snap, inc: u8::try_from(src.inc).ok()?, seq: u8::try_from(src.seq).ok()? })
     }
     /// The attempt after the plan answered `(ph, act)`: where the action sends it.
     fn acting(&self, (ph, act): (pt::Ph, pt::Act)) -> Promoter {
-        let to = Promoter {
-            ph,
-            act,
-            ..self.clone()
-        };
+        let to = Promoter { ph, act, ..self.clone() };
         match act {
             pt::Act::PutBase | pt::Act::Delete(..) => to.at(Ppc::Do),
             pt::Act::ReadBase => to.at(Ppc::BaseGet),
             pt::Act::ReadSource => to.at(Ppc::Read(Phase::Recheck, Rd::Snap)),
             pt::Act::IndexCas => to.at(Ppc::IxGet { plan: true }),
             pt::Act::ReadIndex => to.at(Ppc::IxGet { plan: false }),
-            pt::Act::Done(o) => Promoter {
-                outcome: Some(o),
-                ..to.at(Ppc::Done)
-            },
+            pt::Act::Done(o) => Promoter { outcome: Some(o), ..to.at(Ppc::Done) },
             pt::Act::Stay => to.at(Ppc::Done),
         }
     }
     fn source_read(&self, head: CvHead) -> pt::Ev {
-        let r = SourceRead {
-            s_inc: u128::from(self.snap),
-            s: self.s,
-            tomb: self.tomb,
-            head,
-        };
+        let r = SourceRead { s_inc: u128::from(self.snap), s: self.s, tomb: self.tomb, head };
         match self.pc {
             Ppc::Read(Phase::First, _) => pt::Ev::Source(r),
             _ => pt::Ev::Recheck(r),
@@ -1864,147 +1025,66 @@ impl Promoter {
             Ppc::Read(ph, Rd::Snap) => {
                 let (s, etag) = match reply {
                     Reply::Got { etag, .. } => {
-                        let sameness = if *ph == Phase::Recheck {
-                            cv::sameness(
-                                self.first_etag
-                                    .map(|e| e.to_le_bytes())
-                                    .as_ref()
-                                    .map(|b| b.as_slice()),
-                                Some(&etag.to_le_bytes()),
-                            )
-                        } else {
-                            cv::Sameness::Same
-                        };
+                        let sameness = if *ph == Phase::Recheck { cv::sameness(self.first_etag.map(|e| e.to_le_bytes()).as_ref().map(|b| b.as_slice()), Some(&etag.to_le_bytes())) } else { cv::Sameness::Same };
                         (SObs::Present { sameness }, Some(*etag))
                     }
                     _ => (SObs::Absent, None),
                 };
-                let first_etag = if *ph == Phase::First {
-                    etag
-                } else {
-                    self.first_etag
-                };
-                Promoter {
-                    s,
-                    first_etag,
-                    ..self.at(Ppc::Read(*ph, Rd::Tomb))
-                }
+                let first_etag = if *ph == Phase::First { etag } else { self.first_etag };
+                Promoter { s, first_etag, ..self.at(Ppc::Read(*ph, Rd::Tomb)) }
             }
-            Ppc::Read(ph, Rd::Tomb) => Promoter {
-                tomb: matches!(reply, Reply::Got { .. }),
-                ..self.at(Ppc::Read(*ph, Rd::Head))
-            },
+            Ppc::Read(ph, Rd::Tomb) => Promoter { tomb: matches!(reply, Reply::Got { .. }), ..self.at(Ppc::Read(*ph, Rd::Head)) },
             Ppc::Read(ph, Rd::Head) => match reply {
-                Reply::Got {
-                    body: Body::Head { inc, tok, .. },
-                    ..
-                } => {
-                    let me = Promoter {
-                        now_inc: *inc,
-                        ..self.clone()
-                    };
-                    me.acting(pt::step(
-                        me.ph,
-                        me.source_read(CvHead::Present {
-                            inc: u128::from(*inc),
-                            purging: *tok == PURGING,
-                        }),
-                    ))
+                Reply::Got { body: Body::Head { inc, tok, .. }, .. } => {
+                    let me = Promoter { now_inc: *inc, ..self.clone() };
+                    me.acting(pt::step(me.ph, me.source_read(CvHead::Present { inc: u128::from(*inc), purging: *tok == PURGING })))
                 }
                 // No head: the incarnation tomb says whether the volume was purged.
                 _ => self.at(Ppc::Read(*ph, Rd::IncTomb)),
             },
-            Ppc::Read(_, Rd::IncTomb) => self.acting(pt::step(
-                self.ph,
-                self.source_read(CvHead::Absent {
-                    inc_tomb: matches!(reply, Reply::Got { .. }),
-                }),
-            )),
+            Ppc::Read(_, Rd::IncTomb) => self.acting(pt::step(self.ph, self.source_read(CvHead::Absent { inc_tomb: matches!(reply, Reply::Got { .. }) }))),
             Ppc::Do => match (self.act, reply) {
-                (pt::Act::PutBase, Reply::PutOk { etag }) => Promoter {
-                    base_etag: Some(*etag),
-                    ..self.clone()
-                }
-                .acting(pt::step(self.ph, pt::Ev::Put(pt::PutOut::Landed))),
-                (pt::Act::PutBase, _) => {
-                    self.acting(pt::step(self.ph, pt::Ev::Put(pt::PutOut::Refused)))
-                }
+                (pt::Act::PutBase, Reply::PutOk { etag }) => Promoter { base_etag: Some(*etag), ..self.clone() }.acting(pt::step(self.ph, pt::Ev::Put(pt::PutOut::Landed))),
+                (pt::Act::PutBase, _) => self.acting(pt::step(self.ph, pt::Ev::Put(pt::PutOut::Refused))),
                 // The delete-if answered (deleted, or the base moved): the attempt reports its outcome either way.
-                (pt::Act::Delete(o, _), _) => Promoter {
-                    outcome: Some(o),
-                    ..self.at(Ppc::Done)
-                },
+                (pt::Act::Delete(o, _), _) => Promoter { outcome: Some(o), ..self.at(Ppc::Done) },
                 _ => self.at(Ppc::Done),
             },
             Ppc::BaseGet => match reply {
-                Reply::Got {
-                    etag,
-                    body: Body::Base { vol, seq, .. },
-                } => self.at(Ppc::BaseIx {
-                    base: (*vol == self.snap && *seq == self.seq, *etag),
-                }),
+                Reply::Got { etag, body: Body::Base { vol, seq, .. } } => self.at(Ppc::BaseIx { base: (*vol == self.snap && *seq == self.seq, *etag) }),
                 _ => self.acting(pt::step(self.ph, pt::Ev::Read(None))),
             },
-            Ppc::BaseIx {
-                base: (same_manifest, etag),
-            } => {
+            Ppc::BaseIx { base: (same_manifest, etag) } => {
                 let idx = match reply {
-                    Reply::Got {
-                        body: Body::IxBase, ..
-                    } => pt::Idx::Base,
+                    Reply::Got { body: Body::IxBase, .. } => pt::Idx::Base,
                     Reply::Got { .. } => pt::Idx::Other,
                     _ => pt::Idx::Absent,
                 };
-                let me = Promoter {
-                    base_etag: Some(*etag),
-                    ..self.clone()
-                };
-                me.acting(pt::step(
-                    me.ph,
-                    pt::Ev::Read(Some(pt::Found {
-                        same_manifest: *same_manifest,
-                        nonce: pt::Nonce::Ours,
-                        idx,
-                    })),
-                ))
+                let me = Promoter { base_etag: Some(*etag), ..self.clone() };
+                me.acting(pt::step(me.ph, pt::Ev::Read(Some(pt::Found { same_manifest: *same_manifest, nonce: pt::Nonce::Ours, idx }))))
             }
             Ppc::IxGet { plan: true } => {
                 let (existing, same) = match reply {
-                    Reply::Got {
-                        body: Body::IxBase, ..
-                    } => (Some(Kind::Base), true),
-                    Reply::Got {
-                        body: Body::IxTag { .. },
-                        ..
-                    } => (Some(Kind::Tag), false),
+                    Reply::Got { body: Body::IxBase, .. } => (Some(Kind::Base), true),
+                    Reply::Got { body: Body::IxTag { .. }, .. } => (Some(Kind::Tag), false),
                     _ => (None, false),
                 };
                 match pt::index_plan(Kind::Base, same, existing) {
                     pt::IxPlan::Create => self.at(Ppc::IxPut),
-                    pt::IxPlan::Same => self.acting(pt::step(
-                        self.ph,
-                        pt::Ev::Ix(pt::IxOut::Held(pt::Idx::Base)),
-                    )),
-                    pt::IxPlan::Replace | pt::IxPlan::Refuse => self.acting(pt::step(
-                        self.ph,
-                        pt::Ev::Ix(pt::IxOut::Held(pt::Idx::Other)),
-                    )),
+                    pt::IxPlan::Same => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Held(pt::Idx::Base)))),
+                    pt::IxPlan::Replace | pt::IxPlan::Refuse => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Held(pt::Idx::Other)))),
                 }
             }
             Ppc::IxGet { plan: false } => {
                 let idx = match reply {
-                    Reply::Got {
-                        body: Body::IxBase, ..
-                    } => pt::Idx::Base,
+                    Reply::Got { body: Body::IxBase, .. } => pt::Idx::Base,
                     Reply::Got { .. } => pt::Idx::Other,
                     _ => pt::Idx::Absent,
                 };
                 self.acting(pt::step(self.ph, pt::Ev::IxRead(idx)))
             }
             Ppc::IxPut => match reply {
-                Reply::PutOk { .. } => {
-                    self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Created)))
-                }
+                Reply::PutOk { .. } => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Created))),
                 _ => self.acting(pt::step(self.ph, pt::Ev::Ix(pt::IxOut::Ambiguous))),
             },
             Ppc::Done => self.clone(),
@@ -2033,16 +1113,8 @@ pub enum Role {
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
     ms.into_iter()
         .map(|m| match m {
-            Move::Local { to, site, text } => Move::Local {
-                to: f(to),
-                site,
-                text,
-            },
-            Move::Call { op, to, site } => Move::Call {
-                op,
-                to: f(to),
-                site,
-            },
+            Move::Local { to, site, text } => Move::Local { to: f(to), site, text },
+            Move::Call { op, to, site } => Move::Call { op, to: f(to), site },
         })
         .collect()
 }
@@ -2097,39 +1169,24 @@ impl Actor for Role {
             Role::Collector(a) => Role::Collector(a.on_reply(op, reply)).into(),
             Role::Writer(a) => {
                 let r = a.on_reply(reply);
-                Reacted {
-                    to: Role::Writer(r.to),
-                    note: r.note,
-                }
+                Reacted { to: Role::Writer(r.to), note: r.note }
             }
             Role::Adder(a) => {
                 let r = a.on_reply(reply);
-                Reacted {
-                    to: Role::Adder(r.to),
-                    note: r.note,
-                }
+                Reacted { to: Role::Adder(r.to), note: r.note }
             }
             Role::Cutter(a) => {
                 let r = a.on_reply(reply);
-                Reacted {
-                    to: Role::Cutter(r.to),
-                    note: r.note,
-                }
+                Reacted { to: Role::Cutter(r.to), note: r.note }
             }
             Role::Forker(a) => Role::Forker(a.on_reply(reply)).into(),
             Role::Purger(a) => {
                 let r = a.on_reply(reply);
-                Reacted {
-                    to: Role::Purger(r.to),
-                    note: r.note,
-                }
+                Reacted { to: Role::Purger(r.to), note: r.note }
             }
             Role::Reaper(a) => {
                 let r = a.on_reply(reply);
-                Reacted {
-                    to: Role::Reaper(r.to),
-                    note: r.note,
-                }
+                Reacted { to: Role::Reaper(r.to), note: r.note }
             }
             Role::Deleter(a) => Role::Deleter(a.on_reply(reply)).into(),
             Role::Tagger(a) => Role::Tagger(a.on_reply(reply)).into(),
@@ -2142,78 +1199,35 @@ impl Actor for Role {
             Role::Collector(a) => Role::Collector(a.on_ambiguous(op)),
             // A writer, cutter or purger that loses an answer reads the head again or gives up; a fork leaves what it did (it is not
             // committed, so nothing is owed to it).
-            Role::Writer(a) => Role::Writer(Writer {
-                pc: Wpc::Get,
-                ..a.clone()
-            }),
-            Role::Adder(a) => Role::Adder(Adder {
-                pc: Apc::Get,
-                ..a.clone()
-            }),
-            Role::Cutter(a) => Role::Cutter(Cutter {
-                pc: Cpc::Done,
-                ..a.clone()
-            }),
-            Role::Forker(a) => Role::Forker(Forker {
-                pc: Fpc::Done,
-                ..a.clone()
-            }),
+            Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
+            Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, ..a.clone() }),
+            Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
+            Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(a.restarted()),
             // An unanswered delete is read again next pass: the reaper reads the head afresh.
-            Role::Reaper(a) => Role::Reaper(Reaper {
-                pc: Rpc::Get,
-                ..a.clone()
-            }),
+            Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
             // A lost answer: the tagger reads the entry again; the promoter gives up visibly (its base, if any, is the retry's to find).
-            Role::Tagger(a) => Role::Tagger(Tagger {
-                pc: Tpc::Get,
-                ..a.clone()
-            }),
-            Role::Promoter(a) => Role::Promoter(Promoter {
-                pc: Ppc::Done,
-                ..a.clone()
-            }),
+            Role::Tagger(a) => Role::Tagger(Tagger { pc: Tpc::Get, ..a.clone() }),
+            Role::Promoter(a) => Role::Promoter(Promoter { pc: Ppc::Done, ..a.clone() }),
         }
     }
 
     fn restart(&self, _n: u8) -> Role {
         match self {
             Role::Collector(a) => Role::Collector(a.restart()),
-            Role::Writer(a) => Role::Writer(Writer {
-                pc: Wpc::Get,
-                ..a.clone()
-            }),
+            Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
             // A restarted process remembers no staged pack.
-            Role::Adder(a) => Role::Adder(Adder {
-                pc: Apc::Get,
-                staged: None,
-                ..a.clone()
-            }),
-            Role::Cutter(a) => Role::Cutter(Cutter {
-                pc: Cpc::Done,
-                ..a.clone()
-            }),
-            Role::Forker(a) => Role::Forker(Forker {
-                pc: Fpc::Done,
-                ..a.clone()
-            }),
+            Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, staged: None, ..a.clone() }),
+            Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
+            Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(a.restarted()),
-            Role::Reaper(a) => Role::Reaper(Reaper {
-                pc: Rpc::Get,
-                ..a.clone()
-            }),
+            Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
             Role::Deleter(a) => Role::Deleter(a.clone()),
-            Role::Tagger(a) => Role::Tagger(Tagger {
-                pc: Tpc::Get,
-                ..a.clone()
-            }),
-            Role::Promoter(a) => Role::Promoter(Promoter {
-                pc: Ppc::Done,
-                ..a.clone()
-            }),
+            Role::Tagger(a) => Role::Tagger(Tagger { pc: Tpc::Get, ..a.clone() }),
+            Role::Promoter(a) => Role::Promoter(Promoter { pc: Ppc::Done, ..a.clone() }),
         }
     }
 
@@ -2288,26 +1302,10 @@ impl Actor for Role {
     fn sees(&self, src: &Role) -> Role {
         match (self, src) {
             // The fork names the snapshot id its cut returned.
-            (Role::Forker(f), Role::Cutter(c)) if f.snap == c.vol && c.ok => Role::Forker(Forker {
-                seq: c.seq(),
-                ..f.clone()
-            }),
-            (Role::Deleter(d), Role::Cutter(c)) if d.snap == c.vol && c.ok => {
-                Role::Deleter(Deleter {
-                    seq: c.seq(),
-                    ..d.clone()
-                })
-            }
-            (Role::Tagger(t), Role::Cutter(c)) if t.snap == c.vol && c.ok => Role::Tagger(Tagger {
-                seq: c.seq(),
-                ..t.clone()
-            }),
-            (Role::Promoter(p), Role::Cutter(c)) if p.snap == c.vol && c.ok => {
-                Role::Promoter(Promoter {
-                    seq: c.seq(),
-                    ..p.clone()
-                })
-            }
+            (Role::Forker(f), Role::Cutter(c)) if f.snap == c.vol && c.ok => Role::Forker(Forker { seq: c.seq(), ..f.clone() }),
+            (Role::Deleter(d), Role::Cutter(c)) if d.snap == c.vol && c.ok => Role::Deleter(Deleter { seq: c.seq(), ..d.clone() }),
+            (Role::Tagger(t), Role::Cutter(c)) if t.snap == c.vol && c.ok => Role::Tagger(Tagger { seq: c.seq(), ..t.clone() }),
+            (Role::Promoter(p), Role::Cutter(c)) if p.snap == c.vol && c.ok => Role::Promoter(Promoter { seq: c.seq(), ..p.clone() }),
             _ => self.clone(),
         }
     }
@@ -2328,39 +1326,17 @@ pub type V51 = GcModel<Role>;
 
 /// A live volume `vol` (incarnation `vol`, token 1, published 1) whose head names `packs`, and the packs (volume 1's).
 pub fn volume(vol: u8, packs: PackSet) -> Vec<(Key, Body)> {
-    let mut v = vec![(
-        Key::head(vol),
-        Body::Head {
-            packs,
-            inc: vol,
-            tok: 1,
-            published: 1,
-            creating: false,
-        },
-    )];
-    v.extend(
-        packs_of(packs)
-            .into_iter()
-            .map(|p| (Key::pack(p), Body::Pack)),
-    );
+    let mut v = vec![(Key::head(vol), Body::Head { packs, inc: vol, tok: 1, published: 1, creating: false })];
+    v.extend(packs_of(packs).into_iter().map(|p| (Key::pack(p), Body::Pack)));
     v
 }
 
 pub fn scenario(store: Store, actors: Vec<Role>, bounds: Bounds) -> V51 {
-    GcModel {
-        init: World::new(store, actors, bounds),
-        bounds,
-    }
+    GcModel { init: World::new(store, actors, bounds), bounds }
 }
 
 fn bounds(only_p1: bool) -> Bounds {
-    Bounds {
-        kills: 0,
-        timeouts: 0,
-        page: 2,
-        liveness: false,
-        only_p1,
-    }
+    Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 }
 }
 
 /// V4-REVIEW s2's hop chain on the v5.1 layout: pack P0 is named by volume 1's head only; a snapshot of volume 1 is forked into volume 2, and
@@ -2370,12 +1346,12 @@ pub fn hop_chain(only_p1: bool) -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Cutter::new(1),                  // 1: cut V1 -> S1
-        Forker::new(1, 2).after(1),      // 2: fork S1 -> V2
-        Writer::new(1, bit(0)),          // 3: V1's guest drops P0
-        Cutter::new(2).after(2),         // 4: cut V2 -> S2
-        Forker::new(2, 3).after(4),      // 5: fork S2 -> V3
-        Writer::new(2, bit(0)).after(2), // 6: V2's guest drops P0
+        Cutter::new(1),                           // 1: cut V1 -> S1
+        Forker::new(1, 2).after(1),               // 2: fork S1 -> V2
+        Writer::new(1, bit(0)),                   // 3: V1's guest drops P0
+        Cutter::new(2).after(2),                  // 4: cut V2 -> S2
+        Forker::new(2, 3).after(4),               // 5: fork S2 -> V3
+        Writer::new(2, bit(0)).after(2),          // 6: V2's guest drops P0
     ];
     scenario(store, actors, bounds(only_p1))
 }
@@ -2385,12 +1361,12 @@ pub fn evacuation_chain(only_p1: bool) -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Cutter::new(1),             // 1: cut V -> S1
-        Forker::new(1, 2).after(1), // 2: fork S1 -> C
-        Purger::new(1).after(2),    // 3: purge V (head Purging, incarnation tomb, head gone)
-        Cutter::new(2).after(2),    // 4: cut C -> S2
-        Forker::new(2, 3).after(4), // 5: fork S2 -> D
-        Purger::new(2).after(5),    // 6: purge C
+        Cutter::new(1),                  // 1: cut V -> S1
+        Forker::new(1, 2).after(1),      // 2: fork S1 -> C
+        Purger::new(1).after(2),         // 3: purge V (head Purging, incarnation tomb, head gone)
+        Cutter::new(2).after(2),         // 4: cut C -> S2
+        Forker::new(2, 3).after(4),      // 5: fork S2 -> D
+        Purger::new(2).after(5),         // 6: purge C
     ];
     scenario(store, actors, bounds(only_p1))
 }
@@ -2401,10 +1377,10 @@ pub fn delete_races_a_fork(only_p1: bool) -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Cutter::new(1),             // 1: cut V1 -> S1
-        Forker::new(1, 2).after(1), // 2: fork S1 -> V2
-        Deleter::new(1).after(1),   // 3: delete S1 (tomb)
-        Writer::new(1, bit(0)),     // 4: V1's guest drops P0
+        Cutter::new(1),               // 1: cut V1 -> S1
+        Forker::new(1, 2).after(1),   // 2: fork S1 -> V2
+        Deleter::new(1).after(1),     // 3: delete S1 (tomb)
+        Writer::new(1, bit(0)),       // 4: V1's guest drops P0
     ];
     scenario(store, actors, bounds(only_p1))
 }
@@ -2412,12 +1388,7 @@ pub fn delete_races_a_fork(only_p1: bool) -> V51 {
 /// One evacuation.
 pub fn evacuation(only_p1: bool) -> V51 {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![
-        Collector::new(1),
-        Cutter::new(1),
-        Forker::new(1, 2).after(1),
-        Purger::new(1).after(2),
-    ];
+    let actors = vec![Collector::new(1), Cutter::new(1), Forker::new(1, 2).after(1), Purger::new(1).after(2)];
     scenario(store, actors, bounds(only_p1))
 }
 
@@ -2431,12 +1402,7 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
 /// A writer that drops the pack and a fork of a snapshot cut before: no chain.
 pub fn control_no_chain() -> V51 {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![
-        Collector::new(1),
-        Writer::new(1, bit(0)),
-        Cutter::new(1),
-        Forker::new(1, 2).after(2),
-    ];
+    let actors = vec![Collector::new(1), Writer::new(1, bit(0)), Cutter::new(1), Forker::new(1, 2).after(2)];
     scenario(store, actors, bounds(true))
 }
 
@@ -2447,10 +1413,10 @@ pub fn slow_fork_reaped() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Cutter::new(1),             // 1: cut V1 -> S1
-        Forker::new(1, 2).after(1), // 2: fork S1 -> V2
-        Writer::new(1, bit(0)),     // 3: V1's guest drops P0
-        Reaper::new(2, glidefs_kernels::gc_liveness::CREATING_REAP_MS), // 4: a pass reaps V2's head, whatever the fork is doing
+        Cutter::new(1),                                                          // 1: cut V1 -> S1
+        Forker::new(1, 2).after(1),                                              // 2: fork S1 -> V2
+        Writer::new(1, bit(0)),                                                  // 3: V1's guest drops P0
+        Reaper::new(2, glidefs_kernels::gc_liveness::CREATING_REAP_MS),          // 4: a pass reaps V2's head, whatever the fork is doing
     ];
     scenario(store, actors, bounds(true))
 }
@@ -2487,17 +1453,7 @@ pub fn relocated_cut() -> V51 {
         Cutter::on_wal(1, 5), // 0: the old holder's cut
         Cutter::on_wal(1, 1), // 1: the new holder's cut, its counter restarted
     ];
-    scenario(
-        store,
-        actors,
-        Bounds {
-            kills: 0,
-            timeouts: 0,
-            page: 2,
-            liveness: false,
-            only_p1: false,
-        },
-    )
+    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: false })
 }
 
 /// A cut that crashes after its W-cut (its slot is taken, its snapshot may never be written) and is cut again: the re-cut takes a new slot above
@@ -2505,17 +1461,7 @@ pub fn relocated_cut() -> V51 {
 pub fn crashed_cut_is_cut_again() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Cutter::on_wal(1, 1), Cutter::on_wal(1, 1)];
-    scenario(
-        store,
-        actors,
-        Bounds {
-            kills: 1,
-            timeouts: 0,
-            page: 2,
-            liveness: false,
-            only_p1: false,
-        },
-    )
+    scenario(store, actors, Bounds { kills: 1, timeouts: 0, page: 2, liveness: false, only_p1: false })
 }
 
 /// A tag of a cut's snapshot racing a promote of the same snapshot to a base of the SAME NAME, and a tag over a base entry that was there from the

@@ -18,8 +18,8 @@ use tracing::{info, warn};
 
 use super::content_store::{ContentStore, ContentStoreError};
 use super::pack::PackIndexEntry;
-use super::pack_index_cache::{ExistingBlocks, PackIndexCache, live_blocks_after};
 use super::pack_ref::PackRef;
+use super::pack_index_cache::{ExistingBlocks, PackIndexCache, live_blocks_after};
 use super::volume_manifest::VolumeManifest;
 
 /// Chunks whose indexes are being fetched at once, across every export in the
@@ -76,19 +76,12 @@ async fn ensure_once(
     let unknown = vm.read().unknown_live_chunks();
     let results: Vec<Result<(), ContentStoreError>> = stream::iter(unknown)
         .map(|(chunk_idx, pack_ids)| async move {
-            let _permit = CHUNK_PERMITS
-                .acquire()
-                .await
-                .expect("semaphore is never closed");
-            let existing =
-                load_existing(pack_index_cache, content_store, chunk_idx, &pack_ids).await?;
+            let _permit = CHUNK_PERMITS.acquire().await.expect("semaphore is never closed");
+            let existing = load_existing(pack_index_cache, content_store, chunk_idx, &pack_ids).await?;
             let live = live_blocks_after(&existing, []).ok_or_else(|| {
-                ContentStoreError::Undecodable(format!(
-                    "chunk {chunk_idx}: the live-block count is not a u32"
-                ))
+                ContentStoreError::Undecodable(format!("chunk {chunk_idx}: the live-block count is not a u32"))
             })?;
-            vm.write()
-                .set_live_blocks_if_unknown(chunk_idx, &pack_ids, live);
+            vm.write().set_live_blocks_if_unknown(chunk_idx, &pack_ids, live);
             Ok(())
         })
         .buffer_unordered(PER_CALL_CONCURRENCY)
@@ -142,8 +135,7 @@ pub async fn snapshot_stored_bytes(
         .get_snapshot(name, inc, sequence)
         .await?
         .ok_or(SnapshotSizeError::NotFound)?;
-    let vm = VolumeManifest::deserialize(&data)
-        .map_err(|e| SnapshotSizeError::Corrupt(e.to_string()))?;
+    let vm = VolumeManifest::deserialize(&data).map_err(|e| SnapshotSizeError::Corrupt(e.to_string()))?;
     let vm = Arc::new(parking_lot::RwLock::new(vm));
     Ok(stored_bytes_exact(&vm, content_store, pack_index_cache).await)
 }
@@ -158,10 +150,7 @@ pub async fn backfill_live_counts(
     if !needs_backfill(vm) {
         return;
     }
-    if stored_bytes_exact(vm, content_store, pack_index_cache)
-        .await
-        .is_some()
-    {
+    if stored_bytes_exact(vm, content_store, pack_index_cache).await.is_some() {
         info!("live-block counts backfilled");
     }
 }

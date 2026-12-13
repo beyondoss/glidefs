@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 /// Measure block-level churn between a base image and forked images.
 ///
 /// Compares 128KB blocks by BLAKE3 hash to produce empirical data on:
@@ -259,7 +255,11 @@ struct SubBlockStats {
 }
 
 impl SubBlockStats {
-    fn analyze(base_path: &PathBuf, fork_path: &PathBuf, dirty_indices: &[usize]) -> Self {
+    fn analyze(
+        base_path: &PathBuf,
+        fork_path: &PathBuf,
+        dirty_indices: &[usize],
+    ) -> Self {
         if dirty_indices.is_empty() {
             return Self {
                 total_blocks: 0,
@@ -381,10 +381,7 @@ impl SubBlockStats {
             page_buckets[bucket] += 1;
         }
 
-        println!(
-            "  Sub-Block Write Density ({} dirty blocks):",
-            self.total_blocks
-        );
+        println!("  Sub-Block Write Density ({} dirty blocks):", self.total_blocks);
         println!();
         println!(
             "    Bytes changed:  {} of {} ({:.1}%)",
@@ -484,8 +481,7 @@ fn main() {
     );
 
     let base_nonzero = base_hashes.iter().filter(|(_, z)| !z).count();
-    println!(
-        "Base: {} blocks, {} non-zero ({})",
+    println!("Base: {} blocks, {} non-zero ({})",
         base_hashes.len(),
         base_nonzero,
         human(base_nonzero * BLOCK_SIZE),
@@ -551,9 +547,15 @@ fn main() {
         let buckets = spatial_clustering(&churn.dirty_indices);
         if !buckets.is_empty() {
             println!("  Spatial Clustering ({} dirty blocks):", dirty_count);
-            println!("  ┌─────────────────┬────────┬────────┬──────────┐");
-            println!("  │ Run Length       │  Runs  │ Blocks │ % Blocks │");
-            println!("  ├─────────────────┼────────┼────────┼──────────┤");
+            println!(
+                "  ┌─────────────────┬────────┬────────┬──────────┐"
+            );
+            println!(
+                "  │ Run Length       │  Runs  │ Blocks │ % Blocks │"
+            );
+            println!(
+                "  ├─────────────────┼────────┼────────┼──────────┤"
+            );
             for b in &buckets {
                 if b.count > 0 {
                     println!(
@@ -565,7 +567,9 @@ fn main() {
                     );
                 }
             }
-            println!("  └─────────────────┴────────┴────────┴──────────┘");
+            println!(
+                "  └─────────────────┴────────┴────────┴──────────┘"
+            );
             println!();
         }
 

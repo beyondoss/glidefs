@@ -1,8 +1,8 @@
 //! DynamoDB's JSON API in memory: the semantics the backend relies on (conditional PutItem/DeleteItem with `ALL_OLD` on a failed condition,
 //! `ConsistentRead`, a paginated Scan with a filter, DescribeTable, DescribeTimeToLive), plus seeded faults and the table-level events a
 //! restore causes. The backend under test is the production `DdbMetaStore`; only the transport is this.
-use super::DdbApi; // the parent names the trait: the crate's own tests and the contract tests are two crates
 use async_trait::async_trait;
+use super::DdbApi; // the parent names the trait: the crate's own tests and the contract tests are two crates
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -48,16 +48,7 @@ fn attrs(it: &Item, pk: &str) -> Value {
 impl MemDdb {
     pub fn new(seed: u64, p_before: f64, p_after: f64, page: usize) -> Self {
         MemDdb {
-            st: Mutex::new(St {
-                items: BTreeMap::new(),
-                table_id: "11111111-1111-4111-8111-111111111111".into(),
-                exists: true,
-                status: "ACTIVE",
-                protected: true,
-                ttl: "DISABLED",
-                describe_fails: false,
-                rng: seed | 1,
-            }),
+            st: Mutex::new(St { items: BTreeMap::new(), table_id: "11111111-1111-4111-8111-111111111111".into(), exists: true, status: "ACTIVE", protected: true, ttl: "DISABLED", describe_fails: false, rng: seed | 1 }),
             p_before,
             p_after,
             page,
@@ -73,19 +64,10 @@ impl MemDdb {
     pub fn restore_same_name(&self, new_id: &str) {
         self.st.lock().unwrap().table_id = new_id.into();
     }
-    pub fn set_table(
-        &self,
-        f: impl FnOnce(&mut bool, &mut &'static str, &mut bool, &mut &'static str, &mut bool),
-    ) {
+    pub fn set_table(&self, f: impl FnOnce(&mut bool, &mut &'static str, &mut bool, &mut &'static str, &mut bool)) {
         let mut s = self.st.lock().unwrap();
         let s = &mut *s;
-        f(
-            &mut s.exists,
-            &mut s.status,
-            &mut s.protected,
-            &mut s.ttl,
-            &mut s.describe_fails,
-        );
+        f(&mut s.exists, &mut s.status, &mut s.protected, &mut s.ttl, &mut s.describe_fails);
     }
     pub fn len(&self) -> usize {
         self.st.lock().unwrap().items.len()
@@ -113,10 +95,7 @@ fn cond_ok(expr: Option<&str>, vals: &Value, cur: Option<&Item>) -> bool {
 impl DdbApi for MemDdb {
     async fn call(&self, target: &str, body: Value) -> Result<(u16, Value), String> {
         self.calls.fetch_add(1, Relaxed);
-        self.log
-            .lock()
-            .unwrap()
-            .push((target.to_string(), body.clone()));
+        self.log.lock().unwrap().push((target.to_string(), body.clone()));
         tokio::task::yield_now().await;
         let mut guard = self.st.lock().unwrap();
         let s = &mut *guard;
@@ -129,28 +108,16 @@ impl DdbApi for MemDdb {
                 if !s.exists {
                     return Ok((400, json!({ "__type": NOT_FOUND })));
                 }
-                return Ok((
-                    200,
-                    json!({ "Table": { "TableId": s.table_id, "TableStatus": s.status, "DeletionProtectionEnabled": s.protected, "TableArn": "arn:aws:dynamodb:us-west-2:0:table/t" } }),
-                ));
+                return Ok((200, json!({ "Table": { "TableId": s.table_id, "TableStatus": s.status, "DeletionProtectionEnabled": s.protected, "TableArn": "arn:aws:dynamodb:us-west-2:0:table/t" } })));
             }
-            "DescribeTimeToLive" => {
-                return Ok((
-                    200,
-                    json!({ "TimeToLiveDescription": { "TimeToLiveStatus": s.ttl } }),
-                ));
-            }
+            "DescribeTimeToLive" => return Ok((200, json!({ "TimeToLiveDescription": { "TimeToLiveStatus": s.ttl } }))),
             _ => {}
         }
         if !s.exists {
             return Ok((400, json!({ "__type": NOT_FOUND })));
         }
         if roll(&mut s.rng) < self.p_before {
-            return if roll(&mut s.rng) < 0.5 {
-                Err("timeout".into())
-            } else {
-                Ok((500, json!({ "__type": "ThrottlingException" })))
-            };
+            return if roll(&mut s.rng) < 0.5 { Err("timeout".into()) } else { Ok((500, json!({ "__type": "ThrottlingException" }))) };
         }
         let lose_answer = roll(&mut s.rng) < self.p_after;
         let consistent = body["ConsistentRead"].as_bool() == Some(true);
@@ -158,15 +125,9 @@ impl DdbApi for MemDdb {
             "PutItem" => {
                 let pk = body["Item"]["pk"]["S"].as_str().unwrap().to_string();
                 let cur = s.items.get(&pk);
-                if !cond_ok(
-                    body["ConditionExpression"].as_str(),
-                    &body["ExpressionAttributeValues"],
-                    cur,
-                ) {
+                if !cond_ok(body["ConditionExpression"].as_str(), &body["ExpressionAttributeValues"], cur) {
                     let mut v = json!({ "__type": CCF });
-                    if let (Some(c), Some("ALL_OLD")) =
-                        (cur, body["ReturnValuesOnConditionCheckFailure"].as_str())
-                    {
+                    if let (Some(c), Some("ALL_OLD")) = (cur, body["ReturnValuesOnConditionCheckFailure"].as_str()) {
                         v["Item"] = attrs(c, &pk);
                     }
                     (400, v)
@@ -174,35 +135,18 @@ impl DdbApi for MemDdb {
                     let it = &body["Item"];
                     // DynamoDB sizes the item by its attribute names and decoded values, not by the JSON
                     let size = pk.len() + it["v"]["B"].as_str().unwrap().len() / 4 * 3 + 40;
-                    assert!(
-                        size <= 409_600,
-                        "the request is over the item limit: {size}"
-                    );
+                    assert!(size <= 409_600, "the request is over the item limit: {size}");
                     let prev = cur.cloned().map(Box::new);
-                    s.items.insert(
-                        pk,
-                        Item {
-                            v: it["v"]["B"].as_str().unwrap().into(),
-                            inc: it["inc"]["B"].as_str().unwrap().into(),
-                            ver: it["ver"]["N"].as_str().unwrap().parse().unwrap(),
-                            prev,
-                        },
-                    );
+                    s.items.insert(pk, Item { v: it["v"]["B"].as_str().unwrap().into(), inc: it["inc"]["B"].as_str().unwrap().into(), ver: it["ver"]["N"].as_str().unwrap().parse().unwrap(), prev });
                     (200, json!({}))
                 }
             }
             "DeleteItem" => {
                 let pk = body["Key"]["pk"]["S"].as_str().unwrap().to_string();
                 let cur = s.items.get(&pk);
-                if !cond_ok(
-                    body["ConditionExpression"].as_str(),
-                    &body["ExpressionAttributeValues"],
-                    cur,
-                ) {
+                if !cond_ok(body["ConditionExpression"].as_str(), &body["ExpressionAttributeValues"], cur) {
                     let mut v = json!({ "__type": CCF });
-                    if let (Some(c), Some("ALL_OLD")) =
-                        (cur, body["ReturnValuesOnConditionCheckFailure"].as_str())
-                    {
+                    if let (Some(c), Some("ALL_OLD")) = (cur, body["ReturnValuesOnConditionCheckFailure"].as_str()) {
                         v["Item"] = attrs(c, &pk);
                     }
                     (400, v)
@@ -223,23 +167,12 @@ impl DdbApi for MemDdb {
                 }
             }
             "Scan" => {
-                let prefix = body["ExpressionAttributeValues"][":p"]["S"]
-                    .as_str()
-                    .unwrap_or("");
+                let prefix = body["ExpressionAttributeValues"][":p"]["S"].as_str().unwrap_or("");
                 let start = body["ExclusiveStartKey"]["pk"]["S"].as_str();
-                let page: Vec<(&String, &Item)> = s
-                    .items
-                    .iter()
-                    .filter(|(k, _)| start.is_none_or(|st| k.as_str() > st))
-                    .take(self.page)
-                    .collect();
+                let page: Vec<(&String, &Item)> = s.items.iter().filter(|(k, _)| start.is_none_or(|st| k.as_str() > st)).take(self.page).collect();
                 let last = page.last().map(|(k, _)| (*k).clone());
                 let more = last.as_ref().is_some_and(|l| s.items.keys().any(|k| k > l));
-                let items: Vec<Value> = page
-                    .iter()
-                    .filter(|(k, _)| k.starts_with(prefix))
-                    .map(|(k, _)| json!({ "pk": { "S": k } }))
-                    .collect();
+                let items: Vec<Value> = page.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, _)| json!({ "pk": { "S": k } })).collect();
                 let mut v = json!({ "Items": items });
                 if more {
                     v["LastEvaluatedKey"] = json!({ "pk": { "S": last.unwrap() } });

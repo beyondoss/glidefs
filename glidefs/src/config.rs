@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
@@ -58,10 +54,9 @@ impl Settings {
 
     pub fn ublk_nr_queues(&self) -> u16 {
         if let Some(ublk_cfg) = self.servers.ublk.as_ref()
-            && let Some(n) = ublk_cfg.nr_queues
-        {
-            return n;
-        }
+            && let Some(n) = ublk_cfg.nr_queues {
+                return n;
+            }
         self.servers
             .nbd
             .as_ref()
@@ -123,10 +118,7 @@ impl ProfileConfig {
     pub fn resource_limits(&self) -> crate::oci::sandbox::ResourceLimits {
         let d = crate::oci::sandbox::ResourceLimits::profiling_defaults();
         crate::oci::sandbox::ResourceLimits {
-            memory_max_bytes: self
-                .memory_max_mb
-                .map(|mb| mb * 1024 * 1024)
-                .or(d.memory_max_bytes),
+            memory_max_bytes: self.memory_max_mb.map(|mb| mb * 1024 * 1024).or(d.memory_max_bytes),
             pids_max: self.pids_max.or(d.pids_max),
             cpu_max_percent: self.cpu_max_percent.or(d.cpu_max_percent),
         }
@@ -481,10 +473,7 @@ pub enum ExportKind {
 
 impl ExportKind {
     /// The kind a re-attach records: the stored one, which no request changes; a request may declare one only for an export that has none.
-    pub fn on_reattach(
-        stored: Option<ExportKind>,
-        requested: Option<ExportKind>,
-    ) -> Option<ExportKind> {
+    pub fn on_reattach(stored: Option<ExportKind>, requested: Option<ExportKind>) -> Option<ExportKind> {
         stored.or(requested)
     }
 }
@@ -1042,10 +1031,7 @@ mod tests {
     #[test]
     fn an_exports_ublk_queues_survive_its_definition() {
         let mut c: ExportConfig = serde_json::from_str(r#"{"name":"vm-1","size_gb":1.0}"#).unwrap();
-        assert_eq!(
-            c.ublk_queues, None,
-            "a definition without the field names none"
-        );
+        assert_eq!(c.ublk_queues, None, "a definition without the field names none");
         assert!(!serde_json::to_string(&c).unwrap().contains("ublk_queues"));
         c.ublk_queues = Some(3);
         let back: ExportConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();

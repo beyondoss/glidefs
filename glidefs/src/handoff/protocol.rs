@@ -308,14 +308,8 @@ mod tests {
 
     #[test]
     fn capabilities_intersect() {
-        let a = Capabilities {
-            crh: true,
-            piod: true,
-        };
-        let b = Capabilities {
-            crh: true,
-            piod: false,
-        };
+        let a = Capabilities { crh: true, piod: true };
+        let b = Capabilities { crh: true, piod: false };
         let r = a.intersect(b);
         assert!(r.crh);
         assert!(!r.piod);

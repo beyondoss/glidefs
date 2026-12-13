@@ -22,8 +22,8 @@ mod fio_verify {
     use glidefs::block::router::{ExportRouter, RouterConfig};
     use glidefs::block::ublk::UblkServer;
     use glidefs::config::ExportConfig;
-    use object_store::ObjectStore;
     use object_store::memory::InMemory;
+    use object_store::ObjectStore;
     use tempfile::TempDir;
 
     const DEVICE_SIZE_GB: f64 = 1.0;
@@ -151,12 +151,9 @@ mod fio_verify {
     fn fio_write(name: &str, rw: &str, dev: &Path, extra: &[&str]) {
         let dev_str = dev.to_str().expect("non-utf8 dev path");
         let mut args = vec![
-            "--name",
-            name,
-            "--filename",
-            dev_str,
-            "--rw",
-            rw,
+            "--name", name,
+            "--filename", dev_str,
+            "--rw", rw,
             "--ioengine=io_uring",
             "--bs=4k",
             "--iodepth=32",
@@ -170,10 +167,7 @@ mod fio_verify {
         args.extend_from_slice(extra);
 
         eprintln!("[fio-verify] write phase: {name} ({rw})...");
-        let output = Command::new("fio")
-            .args(&args)
-            .output()
-            .expect("fio failed");
+        let output = Command::new("fio").args(&args).output().expect("fio failed");
         assert!(
             output.status.success(),
             "fio write failed (exit {}): {}",
@@ -186,12 +180,9 @@ mod fio_verify {
     fn fio_verify_read(name: &str, rw: &str, dev: &Path, extra: &[&str]) {
         let dev_str = dev.to_str().expect("non-utf8 dev path");
         let mut args = vec![
-            "--name",
-            name,
-            "--filename",
-            dev_str,
-            "--rw",
-            rw,
+            "--name", name,
+            "--filename", dev_str,
+            "--rw", rw,
             "--ioengine=io_uring",
             "--bs=4k",
             "--iodepth=32",
@@ -206,10 +197,7 @@ mod fio_verify {
         args.extend_from_slice(extra);
 
         eprintln!("[fio-verify] verify phase: {name} ({rw})...");
-        let output = Command::new("fio")
-            .args(&args)
-            .output()
-            .expect("fio failed");
+        let output = Command::new("fio").args(&args).output().expect("fio failed");
         assert!(
             output.status.success(),
             "fio verify FAILED (exit {}): {}\n{}",
@@ -228,9 +216,7 @@ mod fio_verify {
     /// Catches: block offset calculation errors, sequential I/O path bugs.
     #[tokio::test]
     async fn fio_verify_sequential() {
-        if skip_unless_ready() {
-            return;
-        }
+        if skip_unless_ready() { return; }
 
         let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let server = VerifyServer::start(s3).await;
@@ -249,29 +235,21 @@ mod fio_verify {
     /// Catches: cache coherence bugs under random access patterns.
     #[tokio::test]
     async fn fio_verify_random() {
-        if skip_unless_ready() {
-            return;
-        }
+        if skip_unless_ready() { return; }
 
         let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let server = VerifyServer::start(s3).await;
         let dev = &server.dev_path;
 
         // Write phase: random writes for 30s
-        fio_write(
-            "rand-write",
-            "randwrite",
-            dev,
-            &["--runtime=30", "--time_based", "--size=512m"],
-        );
+        fio_write("rand-write", "randwrite", dev, &[
+            "--runtime=30", "--time_based", "--size=512m",
+        ]);
 
         // Verify phase: random read back
-        fio_verify_read(
-            "rand-verify",
-            "randread",
-            dev,
-            &["--runtime=30", "--time_based", "--size=512m"],
-        );
+        fio_verify_read("rand-verify", "randread", dev, &[
+            "--runtime=30", "--time_based", "--size=512m",
+        ]);
 
         server.shutdown().await;
     }
@@ -280,9 +258,7 @@ mod fio_verify {
     /// Catches: read-write interleaving bugs, torn reads under concurrent writes.
     #[tokio::test]
     async fn fio_verify_mixed() {
-        if skip_unless_ready() {
-            return;
-        }
+        if skip_unless_ready() { return; }
 
         let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let server = VerifyServer::start(s3).await;
@@ -294,8 +270,7 @@ mod fio_verify {
         let output = Command::new("fio")
             .args([
                 "--name=mixed-verify",
-                "--filename",
-                dev_str,
+                "--filename", dev_str,
                 "--rw=randrw",
                 "--rwmixwrite=50",
                 "--ioengine=io_uring",
@@ -334,9 +309,7 @@ mod fio_verify {
     /// With current_thread, fio blocks the only worker and ublk I/O deadlocks.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn fio_verify_after_cold_wake() {
-        if skip_unless_ready() {
-            return;
-        }
+        if skip_unless_ready() { return; }
 
         let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -352,30 +325,17 @@ mod fio_verify {
 
         // Diagnostic: verify manifest and handler reads before shutdown
         {
-            let handler = server
-                .router
-                .get_handler("verify")
-                .await
+            let handler = server.router.get_handler("verify").await
                 .expect("handler should exist after drain");
             // Spot-check blocks at boundaries: first, middle, last
             for block in [0u64, 512, 960, 1023] {
                 let offset = block * 128 * 1024;
-                let data = handler.read(offset, 4096).await.unwrap_or_else(|e| {
-                    panic!("[diag] handler read at block {block} (offset {offset}) failed: {e:?}")
-                });
+                let data = handler.read(offset, 4096).await
+                    .unwrap_or_else(|e| panic!("[diag] handler read at block {block} (offset {offset}) failed: {e:?}"));
                 let nonzero = data.iter().any(|&b| b != 0);
-                eprintln!(
-                    "[diag] block {block} (offset {offset}): len={}, nonzero={nonzero}, first4=[{:#04x},{:#04x},{:#04x},{:#04x}]",
-                    data.len(),
-                    data[0],
-                    data[1],
-                    data[2],
-                    data[3]
-                );
-                assert!(
-                    nonzero,
-                    "[diag] block {block} is all zeros BEFORE shutdown — drain may have lost data"
-                );
+                eprintln!("[diag] block {block} (offset {offset}): len={}, nonzero={nonzero}, first4=[{:#04x},{:#04x},{:#04x},{:#04x}]",
+                    data.len(), data[0], data[1], data[2], data[3]);
+                assert!(nonzero, "[diag] block {block} is all zeros BEFORE shutdown — drain may have lost data");
             }
         }
 
@@ -385,7 +345,8 @@ mod fio_verify {
         // Phase 2: cold restart from S3 manifest
         eprintln!("[fio-verify] cold restart from S3...");
         let cache_dir2 = TempDir::new().unwrap();
-        let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let clean_cache: Arc<dyn BlockCache> =
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let router2 = Arc::new(
             ExportRouter::new(RouterConfig {
@@ -443,9 +404,7 @@ mod fio_verify {
 
         // Diagnostic: verify handler reads BEFORE fio (bypasses ublk, tests cold read path)
         {
-            let handler2 = router2
-                .get_handler("verify")
-                .await
+            let handler2 = router2.get_handler("verify").await
                 .expect("handler should exist on cold router");
             let mut cold_failures = Vec::new();
             for block in [0u64, 512, 960, 1000, 1023] {
@@ -453,10 +412,8 @@ mod fio_verify {
                 match handler2.read(offset, 4096).await {
                     Ok(data) => {
                         let nonzero = data.iter().any(|&b| b != 0);
-                        eprintln!(
-                            "[diag-cold] block {block} (offset {offset}): nonzero={nonzero}, first4=[{:#04x},{:#04x},{:#04x},{:#04x}]",
-                            data[0], data[1], data[2], data[3]
-                        );
+                        eprintln!("[diag-cold] block {block} (offset {offset}): nonzero={nonzero}, first4=[{:#04x},{:#04x},{:#04x},{:#04x}]",
+                            data[0], data[1], data[2], data[3]);
                         if !nonzero {
                             cold_failures.push(block);
                         }
@@ -468,17 +425,10 @@ mod fio_verify {
                 }
             }
             if !cold_failures.is_empty() {
-                eprintln!(
-                    "[diag-cold] CORRUPTION DETECTED via handler reads (no ublk): blocks {:?}",
-                    cold_failures
-                );
-                eprintln!(
-                    "[diag-cold] This means the bug is in the write/drain/manifest path, NOT ublk reads"
-                );
+                eprintln!("[diag-cold] CORRUPTION DETECTED via handler reads (no ublk): blocks {:?}", cold_failures);
+                eprintln!("[diag-cold] This means the bug is in the write/drain/manifest path, NOT ublk reads");
             } else {
-                eprintln!(
-                    "[diag-cold] All sampled blocks non-zero via handler — cold read path OK"
-                );
+                eprintln!("[diag-cold] All sampled blocks non-zero via handler — cold read path OK");
             }
         }
 
@@ -506,18 +456,13 @@ mod fio_verify {
     /// staleness after cold restart.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn fio_verify_cold_wake_stress() {
-        if skip_unless_ready() {
-            return;
-        }
+        if skip_unless_ready() { return; }
 
         const ITERATIONS: usize = 5;
         const WRITE_SIZE: &str = "256m";
 
         for iteration in 0..ITERATIONS {
-            eprintln!(
-                "\n[stress] === iteration {}/{ITERATIONS} ===",
-                iteration + 1
-            );
+            eprintln!("\n[stress] === iteration {}/{ITERATIONS} ===", iteration + 1);
 
             let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -525,16 +470,11 @@ mod fio_verify {
             let server = VerifyServer::start(Arc::clone(&s3)).await;
             let dev = &server.dev_path;
 
-            fio_write(
-                "stress-write",
-                "write",
-                dev,
-                &[
-                    &format!("--size={WRITE_SIZE}"),
-                    "--numjobs=4",
-                    "--iodepth=64",
-                ],
-            );
+            fio_write("stress-write", "write", dev, &[
+                &format!("--size={WRITE_SIZE}"),
+                "--numjobs=4",
+                "--iodepth=64",
+            ]);
 
             // Drain to S3
             eprintln!("[stress] draining to S3...");
@@ -598,16 +538,11 @@ mod fio_verify {
                 .await
                 .expect("failed to register ublk device");
 
-            fio_verify_read(
-                "stress-verify",
-                "read",
-                &dev_path2,
-                &[
-                    &format!("--size={WRITE_SIZE}"),
-                    "--numjobs=4",
-                    "--iodepth=64",
-                ],
-            );
+            fio_verify_read("stress-verify", "read", &dev_path2, &[
+                &format!("--size={WRITE_SIZE}"),
+                "--numjobs=4",
+                "--iodepth=64",
+            ]);
 
             eprintln!("[stress] iteration {} passed", iteration + 1);
 
@@ -633,9 +568,7 @@ mod fio_verify {
     /// are in-flight (between pre_write and post_write).
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn fio_verify_random_cold_wake() {
-        if skip_unless_ready() {
-            return;
-        }
+        if skip_unless_ready() { return; }
 
         let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
 
@@ -646,18 +579,13 @@ mod fio_verify {
         let dev = &server.dev_path;
 
         // Write phase: random writes across 512MB region
-        fio_write(
-            "rand-cold-write",
-            "randwrite",
-            dev,
-            &[
-                "--size=512m",
-                "--runtime=60",
-                "--time_based",
-                "--numjobs=4",
-                "--iodepth=64",
-            ],
-        );
+        fio_write("rand-cold-write", "randwrite", dev, &[
+            "--size=512m",
+            "--runtime=60",
+            "--time_based",
+            "--numjobs=4",
+            "--iodepth=64",
+        ]);
 
         // Now do a sequential write pass so we have known data for verification.
         // This overwrites everything with verifiable CRC32C headers.
@@ -671,7 +599,8 @@ mod fio_verify {
         // Phase 2: cold restart + verify
         eprintln!("[rand-cold] cold restart from S3...");
         let cache_dir2 = TempDir::new().unwrap();
-        let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let clean_cache: Arc<dyn BlockCache> =
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let router2 = Arc::new(
             ExportRouter::new(RouterConfig {

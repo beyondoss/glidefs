@@ -140,7 +140,9 @@ fn main() {
         for j in 0..blocks_to_dirty {
             let block_idx = (j * stride) % num_blocks;
             let offset = block_idx as u64 * BLOCK_SIZE as u64;
-            cache.write(offset, &write_buf).unwrap();
+            cache
+                .write(offset, &write_buf)
+                .unwrap();
         }
     }
     let write_elapsed = t1.elapsed();

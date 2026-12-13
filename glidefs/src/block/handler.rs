@@ -12,17 +12,17 @@
 use super::cache::BlockCache;
 use super::content_store::ContentStore;
 use super::error::{CommandError, CommandResult};
+use crate::task;
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+use super::write_cache::CacheError;
 use super::metrics::ExportMetrics;
 use super::pack_index_cache::PackIndexCache;
 use super::readahead::SequentialDetector;
 use super::state::Active;
 use super::volume_manifest::VolumeManifest;
-#[cfg(all(target_os = "linux", feature = "ublk"))]
-use super::write_cache::CacheError;
-use super::write_cache::ClaimSet;
 use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
-use crate::task;
+use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
 use glidefs_kernels::backfill_kernel;
 use parking_lot::Mutex;
@@ -75,8 +75,9 @@ pub struct BackfillSyncPoints {
     event_tx: tokio::sync::mpsc::UnboundedSender<BackfillEvent>,
     /// Per-writer proceed channels. Test sends () to release a specific writer.
     /// Keyed by writer_id. Writers register on first use.
-    proceed_channels:
-        parking_lot::Mutex<std::collections::HashMap<u64, tokio::sync::mpsc::UnboundedSender<()>>>,
+    proceed_channels: parking_lot::Mutex<
+        std::collections::HashMap<u64, tokio::sync::mpsc::UnboundedSender<()>>,
+    >,
     /// Counter for assigning writer IDs.
     next_writer_id: AtomicU64,
 }
@@ -140,10 +141,7 @@ const WRITE_REJECT_THRESHOLD: f64 = 0.95;
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 pub struct ZcWriteHold {
     claims: ClaimSet,
-    gate: parking_lot::lock_api::ArcRwLockReadGuard<
-        parking_lot::RawRwLock,
-        crate::block::write_cache::SyncFile,
-    >,
+    gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
     /// The promote the write did under the gate (`write_order`): taken once, by the commit after the kernel's data write.
     promoted: std::cell::Cell<Option<crate::block::write_cache::Promoted>>,
 }
@@ -152,24 +150,15 @@ pub struct ZcWriteHold {
 impl ZcWriteHold {
     pub fn new(
         claims: ClaimSet,
-        gate: parking_lot::lock_api::ArcRwLockReadGuard<
-            parking_lot::RawRwLock,
-            crate::block::write_cache::SyncFile,
-        >,
+        gate: parking_lot::lock_api::ArcRwLockReadGuard<parking_lot::RawRwLock, crate::block::write_cache::SyncFile>,
         promoted: crate::block::write_cache::Promoted,
     ) -> Self {
-        Self {
-            claims,
-            gate,
-            promoted: std::cell::Cell::new(Some(promoted)),
-        }
+        Self { claims, gate, promoted: std::cell::Cell::new(Some(promoted)) }
     }
 
     /// The data write completed: the token the commit needs. None if already taken.
     pub fn landed(&self) -> Option<crate::block::write_cache::Landed> {
-        self.promoted
-            .take()
-            .map(crate::block::write_cache::Promoted::kernel_landed)
+        self.promoted.take().map(crate::block::write_cache::Promoted::kernel_landed)
     }
 
     pub fn gate(&self) -> &crate::block::write_cache::SyncFile {
@@ -437,25 +426,12 @@ impl BlockHandler {
     /// path calls it (async, NBD, trim, write-zeroes, and the zero-copy pre-write and commit), so no path admits a write the others refuse.
     /// `Ok(None)` is an empty write (acknowledged, nothing to do); `Ok(Some(sync_after))` is whether a FLUSH must complete before the ack.
     /// `fenced` is the latch the fence kernel sets (`WriteCache::is_fenced`); the token comparison is not repeated here.
-    fn admit_write(
-        &self,
-        offset: u64,
-        length: u64,
-        fua: bool,
-        allocates: bool,
-    ) -> CommandResult<Option<bool>> {
+    fn admit_write(&self, offset: u64, length: u64, fua: bool, allocates: bool) -> CommandResult<Option<bool>> {
         use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
-        let in_bounds = offset
-            .checked_add(length)
-            .is_some_and(|end| end <= self.device_size());
-        let over =
-            f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed)) > WRITE_REJECT_THRESHOLD;
+        let in_bounds = offset.checked_add(length).is_some_and(|end| end <= self.device_size());
+        let over = f64::from_bits(self.ssd_utilization.load(Ordering::Relaxed)) > WRITE_REJECT_THRESHOLD;
         #[allow(clippy::cast_possible_truncation)]
-        let has_new_blocks = over
-            && allocates
-            && in_bounds
-            && length > 0
-            && self.cache.has_new_blocks(offset, length as usize);
+        let has_new_blocks = over && allocates && in_bounds && length > 0 && self.cache.has_new_blocks(offset, length as usize);
         let facts = WriteFacts {
             readonly: self.is_readonly(),
             in_bounds,
@@ -480,10 +456,7 @@ impl BlockHandler {
     /// True iff this handler's gate no longer admits writes (frozen or cut for a handoff).
     #[inline]
     pub fn is_frozen(&self) -> bool {
-        !matches!(
-            self.gate.phase(),
-            glidefs_kernels::handoff_phase::Phase::Serving
-        )
+        !matches!(self.gate.phase(), glidefs_kernels::handoff_phase::Phase::Serving)
     }
 
     /// `freeze_all` step 1: stop admitting writes. Idempotent.
@@ -536,7 +509,8 @@ impl BlockHandler {
     /// No-op when flush_threshold == 0 (manual flush mode).
     #[inline]
     fn check_flush_threshold(&self) {
-        if self.flush_threshold > 0 && self.cache.dirty_block_count() >= self.flush_threshold as u64
+        if self.flush_threshold > 0
+            && self.cache.dirty_block_count() >= self.flush_threshold as u64
         {
             self.flush_notify.notify_one();
         }
@@ -547,15 +521,12 @@ impl BlockHandler {
     /// the same walk `locate_block` makes (the pack's entries once, scanned linearly). A pack whose index is
     /// not cached is assumed to name the block.
     async fn block_needs_backfill(&self, block: u64) -> bool {
-        use backfill_kernel::{Probe, needs_backfill};
+        use backfill_kernel::{needs_backfill, Probe};
         let (bo, pids) = {
             let vm = self.volume_manifest.read();
             let ci = vm.chunk_idx_for_block(block);
             let bo = vm.block_offset_in_chunk(block);
-            let pids = vm
-                .chunk_pack_ids(ci)
-                .map(|ids| ids.to_vec())
-                .unwrap_or_default();
+            let pids = vm.chunk_pack_ids(ci).map(|ids| ids.to_vec()).unwrap_or_default();
             (bo, pids)
         };
         let mut probes: Vec<Probe> = Vec::with_capacity(pids.len());
@@ -573,28 +544,21 @@ impl BlockHandler {
     /// (`backfill_kernel::clean_wait`, the same deadline as the slot wait). The deadline is the WRITE's: `started` is when the write began, so
     /// every wait, retry and block of one write shares one budget. Never returns `Ok` over a block still `CLEAN`.
     async fn wait_out_clean_block(&self, idx: usize, started: Instant) -> CommandResult<()> {
-        use glidefs_kernels::backfill_kernel::{SlotWait, clean_wait};
+        use glidefs_kernels::backfill_kernel::{clean_wait, SlotWait};
         loop {
             let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let clean = self.cache.block_state(idx).is_clean();
             match clean_wait(clean, waited_ms, self.zc_slot_wait_deadline_ms) {
                 // The kernel's verdict is `!clean` (`clean_wait`'s ensures); a verdict that says otherwise is a bug, and the write fails loud.
                 SlotWait::Go if clean => {
-                    tracing::error!(
-                        block = idx,
-                        "write: the CLEAN wait released a write over a CLEAN block; failing the write"
-                    );
+                    tracing::error!(block = idx, "write: the CLEAN wait released a write over a CLEAN block; failing the write");
                     return Err(CommandError::IoError);
                 }
                 SlotWait::Go => return Ok(()),
                 SlotWait::Again => tokio::time::sleep(std::time::Duration::from_micros(50)).await,
                 SlotWait::TimedOut => {
                     self.metrics.record_clean_wait_timeout();
-                    tracing::error!(
-                        block = idx,
-                        waited_ms,
-                        "write: a sibling's claim still held the block CLEAN at the write's deadline; failing the write"
-                    );
+                    tracing::error!(block = idx, waited_ms, "write: a sibling's claim still held the block CLEAN at the write's deadline; failing the write");
                     return Err(CommandError::IoError);
                 }
             }
@@ -604,23 +568,13 @@ impl BlockHandler {
     /// Run a backfill fetch that holds a block's claim for what is left of the write's deadline. Past it the fetch is dropped and the caller
     /// releases the claim (`unclaim`), so no claim outlives the write's deadline and a sibling's CLEAN wait ends by the claim's release; the
     /// object store's 300 s request timeout no longer bounds how long a hung fetch holds a block CLEAN. Counted and logged.
-    async fn fetch_within<T>(
-        &self,
-        started: Instant,
-        idx: usize,
-        fut: impl std::future::Future<Output = T>,
-    ) -> CommandResult<T> {
-        let left = std::time::Duration::from_millis(self.zc_slot_wait_deadline_ms)
-            .saturating_sub(started.elapsed());
+    async fn fetch_within<T>(&self, started: Instant, idx: usize, fut: impl std::future::Future<Output = T>) -> CommandResult<T> {
+        let left = std::time::Duration::from_millis(self.zc_slot_wait_deadline_ms).saturating_sub(started.elapsed());
         match tokio::time::timeout(left, fut).await {
             Ok(v) => Ok(v),
             Err(_) => {
                 self.metrics.record_backfill_fetch_timeout();
-                tracing::error!(
-                    block = idx,
-                    deadline_ms = self.zc_slot_wait_deadline_ms,
-                    "write: a backfill fetch was still running at the write's deadline; releasing its claim and failing the write"
-                );
+                tracing::error!(block = idx, deadline_ms = self.zc_slot_wait_deadline_ms, "write: a backfill fetch was still running at the write's deadline; releasing its claim and failing the write");
                 Err(CommandError::IoError)
             }
         }
@@ -631,13 +585,7 @@ impl BlockHandler {
     /// Used by trim/write_zeroes: fetch complete blocks from foyer/S3 so
     /// the zero operation only destroys data in the zeroed sub-range, not
     /// in the rest of the block.
-    async fn backfill_blocks_in_range(
-        &self,
-        offset: u64,
-        len: u64,
-        claims: &mut ClaimSet,
-        started: Instant,
-    ) -> CommandResult<()> {
+    async fn backfill_blocks_in_range(&self, offset: u64, len: u64, claims: &mut ClaimSet, started: Instant) -> CommandResult<()> {
         let block_size = self.cache.block_size();
         let block_size_u64 = block_size as u64;
         let start_block = offset / block_size_u64;
@@ -719,20 +667,14 @@ impl BlockHandler {
                 continue;
             };
             // Fetch prior data from S3 while holding the claim.
-            let fetched = self
-                .fetch_within(
-                    started,
-                    idx,
-                    self.cache.resolve_block_for_backfill(
-                        &claim,
-                        self.clean_cache.as_ref(),
-                        &self.pack_index_cache,
-                        &self.volume_manifest,
-                        &self.content_store,
-                        Some(&self.metrics),
-                    ),
-                )
-                .await;
+            let fetched = self.fetch_within(started, idx, self.cache.resolve_block_for_backfill(
+                &claim,
+                self.clean_cache.as_ref(),
+                &self.pack_index_cache,
+                &self.volume_manifest,
+                &self.content_store,
+                Some(&self.metrics),
+            )).await;
             let block_data = match fetched {
                 Ok(Ok(data)) => data,
                 Err(e) => {
@@ -769,10 +711,7 @@ impl BlockHandler {
             // claim (committed newer data) while we fetched. On a steal the
             // block is DIRTY with the guest's bytes; our stale pre-image
             // must NOT land. The caller's own WRITE_FIXED still follows.
-            match self
-                .cache
-                .write_materialized(block_start, &block_data, &claim)
-            {
+            match self.cache.write_materialized(block_start, &block_data, &claim) {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::debug!(
@@ -818,12 +757,7 @@ impl BlockHandler {
     /// Only the "winner" does the merge+write. "Losers" yield until the
     /// block transitions to DIRTY (winner's `cache.write` completed),
     /// then write their sub-range on top.
-    async fn backfill_and_write(
-        &self,
-        offset: u64,
-        data: &[u8],
-        started: Instant,
-    ) -> CommandResult<()> {
+    async fn backfill_and_write(&self, offset: u64, data: &[u8], started: Instant) -> CommandResult<()> {
         let block_size = self.cache.block_size();
         let block_size_u64 = block_size as u64;
         let start_block = offset / block_size_u64;
@@ -831,16 +765,14 @@ impl BlockHandler {
 
         // Test-only: register this writer and get a proceed channel.
         #[cfg(feature = "test-utils")]
-        let (mut _sync_writer_id, mut _sync_proceed_rx): (
-            Option<u64>,
-            Option<tokio::sync::mpsc::UnboundedReceiver<()>>,
-        ) = match &self.backfill_sync {
-            Some(sp) => {
-                let (id, rx) = sp.register_writer();
-                (Some(id), Some(rx))
-            }
-            None => (None, None),
-        };
+        let (mut _sync_writer_id, mut _sync_proceed_rx): (Option<u64>, Option<tokio::sync::mpsc::UnboundedReceiver<()>>) =
+            match &self.backfill_sync {
+                Some(sp) => {
+                    let (id, rx) = sp.register_writer();
+                    (Some(id), Some(rx))
+                }
+                None => (None, None),
+            };
 
         // Test-only gate macro: send event, wait for proceed signal.
         macro_rules! _backfill_gate {
@@ -867,8 +799,9 @@ impl BlockHandler {
         // CLEAN = claimed but not yet written — must NOT write sub-range yet.
         // NOT_PRESENT = needs backfill.
         {
-            let all_ready = (start_block..=end_block)
-                .all(|b| self.cache.block_state(b as usize).has_local_data());
+            let all_ready = (start_block..=end_block).all(|b| {
+                self.cache.block_state(b as usize).has_local_data()
+            });
             if all_ready {
                 match self.cache.write_with_eviction_check(offset, data) {
                     Ok(()) => return Ok(()),
@@ -917,14 +850,9 @@ impl BlockHandler {
                         // via promote_syncing_blocks (copies from flushing file).
                         // Use eviction check: if flush evicted the block between
                         // our state check and the pwrite, BlockEvicted retries.
-                        match self.cache.write_with_eviction_check(
-                            write_start,
-                            &data[data_offset..data_offset + write_len],
-                        ) {
+                        match self.cache.write_with_eviction_check(write_start, &data[data_offset..data_offset + write_len]) {
                             Ok(()) => break 'block_retry,
-                            Err(super::write_cache::CacheError::BlockEvicted) => {
-                                continue 'block_retry;
-                            }
+                            Err(super::write_cache::CacheError::BlockEvicted) => continue 'block_retry,
                             Err(e) => return Err(e.into()),
                         }
                     }
@@ -959,8 +887,7 @@ impl BlockHandler {
                     if !claims.claim(idx) {
                         continue 'block_retry;
                     }
-                    self.cache
-                        .write(write_start, &data[data_offset..data_offset + write_len])?;
+                    self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
                     claims.settle(0);
                     break 'block_retry;
                 }
@@ -970,16 +897,11 @@ impl BlockHandler {
 
                 if !has_s3_data {
                     // No prior data in S3 — just write the sub-block directly.
-                    self.cache
-                        .write(write_start, &data[data_offset..data_offset + write_len])?;
+                    self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
                     break 'block_retry;
                 }
 
-                _backfill_gate!(
-                    BackfillStep::BeforeCas,
-                    idx,
-                    crate::block::block_map::SparseBlockState::NOT_PRESENT
-                );
+                _backfill_gate!(BackfillStep::BeforeCas, idx, crate::block::block_map::SparseBlockState::NOT_PRESENT);
 
                 // CLAIM FIRST (materialization claim: CAS NOT_PRESENT→CLEAN
                 // + held promote claim), THEN fetch. The state claim pins
@@ -997,34 +919,23 @@ impl BlockHandler {
                 // guest-write promotes park on CLEAN instead of racing our
                 // merged pwrite (`preimage::thm_x_a_stale_preimage_never_lands`).
                 let mut claims = self.cache.claim_set();
-                let Some(claim) = self.cache.claim_block_for_materialization(idx, &mut claims)
-                else {
+                let Some(claim) = self.cache.claim_block_for_materialization(idx, &mut claims) else {
                     // Another writer/materializer owns it. Re-enter outer
                     // match to wait for their write to complete.
                     continue 'block_retry;
                 };
 
-                _backfill_gate!(
-                    BackfillStep::AfterCas,
-                    idx,
-                    self.cache.block_state(idx).raw()
-                );
+                _backfill_gate!(BackfillStep::AfterCas, idx, self.cache.block_state(idx).raw());
 
                 // Fetch prior data from S3 while holding the claim.
-                let fetched = self
-                    .fetch_within(
-                        started,
-                        idx,
-                        self.cache.resolve_block_for_backfill(
-                            &claim,
-                            self.clean_cache.as_ref(),
-                            &self.pack_index_cache,
-                            &self.volume_manifest,
-                            &self.content_store,
-                            Some(&self.metrics),
-                        ),
-                    )
-                    .await;
+                let fetched = self.fetch_within(started, idx, self.cache.resolve_block_for_backfill(
+                    &claim,
+                    self.clean_cache.as_ref(),
+                    &self.pack_index_cache,
+                    &self.volume_manifest,
+                    &self.content_store,
+                    Some(&self.metrics),
+                )).await;
                 let prior = match fetched {
                     Ok(Ok(prior)) => prior,
                     Err(e) => {
@@ -1047,11 +958,7 @@ impl BlockHandler {
                     }
                 };
 
-                _backfill_gate!(
-                    BackfillStep::S3FetchDone,
-                    idx,
-                    self.cache.block_state(idx).raw()
-                );
+                _backfill_gate!(BackfillStep::S3FetchDone, idx, self.cache.block_state(idx).raw());
 
                 // If prior data is all zeros, just write the sub-block. The
                 // block is CLEAN (claimed); cache.write transitions it DIRTY
@@ -1096,11 +1003,7 @@ impl BlockHandler {
                 block_buf[block_local_start..end]
                     .copy_from_slice(&data[data_offset..data_offset + write_len]);
 
-                _backfill_gate!(
-                    BackfillStep::BeforeWrite,
-                    idx,
-                    self.cache.block_state(idx).raw()
-                );
+                _backfill_gate!(BackfillStep::BeforeWrite, idx, self.cache.block_state(idx).raw());
 
                 // Materialized write (write lock + CLEAN + claim-identity
                 // re-check). A steal means a concurrent guest write committed
@@ -1109,10 +1012,7 @@ impl BlockHandler {
                 // machine: the block is now DIRTY (or re-claimed by a later
                 // writer), and the retry writes only our own guest sub-range
                 // on top of whatever materialized it.
-                match self
-                    .cache
-                    .write_materialized(block_start, &block_buf, &claim)
-                {
+                match self.cache.write_materialized(block_start, &block_buf, &claim) {
                     Ok(true) => {
                         drop(claim);
                         break 'block_retry;
@@ -1160,18 +1060,17 @@ impl BlockHandler {
 
         // Clamp reads that partially extend past the device boundary:
         // return real data for the on-device portion, zeros for the rest.
-        let clamped_len = std::cmp::min(u64::from(length), self.device_size() - offset) as u32;
+        let clamped_len = std::cmp::min(
+            u64::from(length),
+            self.device_size() - offset,
+        ) as u32;
 
         self.metrics.record_guest_read(u64::from(clamped_len));
 
         // Boot-fault profiler hook (None in production): record the faulted block
         // range in first-touch order so the profiler can derive the boot set.
         if let Some(t) = &self.read_tracer {
-            t.record(
-                offset,
-                u64::from(clamped_len),
-                crate::block::write_trace::TraceOp::Read,
-            );
+            t.record(offset, u64::from(clamped_len), crate::block::write_trace::TraceOp::Read);
         }
 
         let data = self
@@ -1229,25 +1128,21 @@ impl BlockHandler {
         }
 
         // Clamp reads that partially extend past the device boundary.
-        let clamped_len = std::cmp::min(u64::from(length), self.device_size() - offset) as u32;
+        let clamped_len = std::cmp::min(
+            u64::from(length),
+            self.device_size() - offset,
+        ) as u32;
 
         self.metrics.record_guest_read(u64::from(clamped_len));
 
         // Boot-fault profiler hook (None in production).
         if let Some(t) = &self.read_tracer {
-            t.record(
-                offset,
-                u64::from(clamped_len),
-                crate::block::write_trace::TraceOp::Read,
-            );
+            t.record(offset, u64::from(clamped_len), crate::block::write_trace::TraceOp::Read);
         }
 
         // Fast path: all blocks present on local SSD → pread directly into
         // caller buffer. Zero allocation, zero memcpy.
-        if let Some(result) = self
-            .cache
-            .try_pread_local(offset, clamped_len as usize, buf)
-        {
+        if let Some(result) = self.cache.try_pread_local(offset, clamped_len as usize, buf) {
             let n = result?;
             // Zero-pad if we clamped.
             if clamped_len < length {
@@ -1300,12 +1195,7 @@ impl BlockHandler {
         let blocks = end_block - start_block + 1;
         let mut guards = Vec::with_capacity(blocks.min(WRITE_LOCK_SHARDS as u64) as usize);
         let mut from = 0;
-        while let Some(shard) = glidefs_kernels::write_guard::next_shard(
-            start_block,
-            end_block,
-            WRITE_LOCK_SHARDS,
-            from,
-        ) {
+        while let Some(shard) = glidefs_kernels::write_guard::next_shard(start_block, end_block, WRITE_LOCK_SHARDS, from) {
             guards.push(self.block_write_locks[shard].lock().await);
             from = shard + 1;
         }
@@ -1401,8 +1291,7 @@ impl BlockHandler {
         };
 
         let mut claims = self.cache.claim_set();
-        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims, Instant::now())
-            .await?;
+        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims, Instant::now()).await?;
         self.cache.zero_range(offset, u64::from(length))?;
         claims.settle(0);
 
@@ -1435,8 +1324,7 @@ impl BlockHandler {
         };
 
         let mut claims = self.cache.claim_set();
-        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims, Instant::now())
-            .await?;
+        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims, Instant::now()).await?;
         self.cache.zero_range(offset, u64::from(length))?;
         claims.settle(0);
 
@@ -1459,10 +1347,7 @@ impl BlockHandler {
     /// Cache hint - no-op for our implementation.
     pub fn cache(&self, offset: u64, length: u32) -> CommandResult<()> {
         self.check_not_degraded()?;
-        if offset
-            .checked_add(u64::from(length))
-            .is_none_or(|end| end > self.device_size())
-        {
+        if offset.checked_add(u64::from(length)).is_none_or(|end| end > self.device_size()) {
             return Err(CommandError::InvalidArgument);
         }
         Ok(())
@@ -1553,12 +1438,10 @@ impl BlockHandler {
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     pub fn try_zc_inflight_enter(
         &self,
-    ) -> Option<
-        parking_lot::lock_api::ArcRwLockReadGuard<
-            parking_lot::RawRwLock,
-            crate::block::write_cache::SyncFile,
-        >,
-    > {
+    ) -> Option<parking_lot::lock_api::ArcRwLockReadGuard<
+        parking_lot::RawRwLock,
+        crate::block::write_cache::SyncFile,
+    >> {
         self.cache.inner().try_zc_inflight_enter()
     }
 
@@ -1575,12 +1458,7 @@ impl BlockHandler {
     /// Used by the ZC inline fast path to keep the loop thread out of
     /// the async runtime entirely when no S3 traffic is needed.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pre_write_sync(
-        &self,
-        offset: u64,
-        length: u64,
-        fua: bool,
-    ) -> Option<CommandResult<ClaimSet>> {
+    pub fn pre_write_sync(&self, offset: u64, length: u64, fua: bool) -> Option<CommandResult<ClaimSet>> {
         // Under the caller's rotation-gate guard (see `cut_for_handoff`): the handoff gate's answer: `None` (take the async path, which waits at the gate) when it admits no write.
         if !self.gate.admits() {
             return None;
@@ -1657,7 +1535,11 @@ impl BlockHandler {
     /// Holds `data_file.read()` briefly — does NOT enter the rotation gate,
     /// callers must already be inside [`zc_inflight_enter`].
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn zc_backfill_pwrite(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    pub fn zc_backfill_pwrite(
+        &self,
+        offset: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
         self.cache.inner().pwrite_data_file(data, offset)
     }
 
@@ -1666,13 +1548,7 @@ impl BlockHandler {
     /// Validates the request (readonly, SSD-full, bounds), then marks blocks
     /// present and clears CRC32. Call BEFORE the data write.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub async fn pre_write(
-        &self,
-        offset: u64,
-        length: u64,
-        fua: bool,
-        started: Instant,
-    ) -> CommandResult<ClaimSet> {
+    pub async fn pre_write(&self, offset: u64, length: u64, fua: bool, started: Instant) -> CommandResult<ClaimSet> {
         let mut claims = self.cache.claim_set();
         if self.admit_write(offset, length, fua, true)?.is_none() {
             return Ok(claims);
@@ -1680,8 +1556,7 @@ impl BlockHandler {
 
         // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
         // Phase 2 (pwrite_and_commit) is synchronous and can't fetch from S3.
-        self.backfill_blocks_in_range(offset, length, &mut claims, started)
-            .await?;
+        self.backfill_blocks_in_range(offset, length, &mut claims, started).await?;
         self.cache.pre_write(offset, length, &mut claims)?;
 
         // Guard against a flush completing between backfill and
@@ -1707,8 +1582,7 @@ impl BlockHandler {
                         started,
                     )
                     .await?;
-                    self.cache
-                        .pre_write(block * block_size, block_size, &mut claims)?;
+                    self.cache.pre_write(block * block_size, block_size, &mut claims)?;
                 }
             }
         }
@@ -1723,7 +1597,12 @@ impl BlockHandler {
     /// can snapshot dirty blocks between pwrite and transition_to_dirty, leaving
     /// the block's data stranded in the flushing file (deleted after flush).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pwrite_and_commit(&self, offset: u64, data: &[u8], fua: bool) -> CommandResult<()> {
+    pub fn pwrite_and_commit(
+        &self,
+        offset: u64,
+        data: &[u8],
+        fua: bool,
+    ) -> CommandResult<()> {
         let length = data.len() as u64;
         if length == 0 {
             return Ok(());
@@ -1816,20 +1695,15 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<ZcWriteHold> {
-        use glidefs_kernels::attempts::{Next, Site, bound, next_try, zc_refused_next};
-        use glidefs_kernels::backfill_kernel::{SlotWait, slot_wait};
+        use glidefs_kernels::attempts::{bound, next_try, zc_refused_next, Next, Site};
+        use glidefs_kernels::backfill_kernel::{slot_wait, SlotWait};
         // The blocks the write covers pin against eviction from before the first state read to the return (the gate held by the returned hold
         // keeps the flusher out after that), so each block is refused at most once, by an eviction or by a sibling's held slot: the refusal loop
         // below is bounded by the range (`attempts::zc_refused_next`, one ranking over the sum of both counts), the slot wait by its deadline
         // (`backfill_kernel::slot_wait`), and the handoff retry by `Site::ZcBackfill`. Each bound ends in a loud EIO that drops the pin.
         let _pin = self.cache.zc_pin(offset, length);
         let block_size = self.cache.block_size() as u64;
-        let blocks = u32::try_from(if length == 0 {
-            1
-        } else {
-            (offset + length - 1) / block_size - offset / block_size + 1
-        })
-        .unwrap_or(u32::MAX);
+        let blocks = u32::try_from(if length == 0 { 1 } else { (offset + length - 1) / block_size - offset / block_size + 1 }).unwrap_or(u32::MAX);
         let mut cut = 0u32;
         let (mut held, mut evicted) = (0u32, 0u32);
         // One deadline for the whole prepare: every slot wait, CLEAN wait and fetch of every attempt and block spends the same budget.
@@ -1850,12 +1724,7 @@ impl BlockHandler {
                 drop(gate);
                 cut += 1;
                 if next_try(Site::ZcBackfill, cut, true) == Next::GiveUp {
-                    tracing::error!(
-                        offset,
-                        length,
-                        retries = bound(Site::ZcBackfill),
-                        "ZC write: gave up after repeated handoff cuts"
-                    );
+                    tracing::error!(offset, length, retries = bound(Site::ZcBackfill), "ZC write: gave up after repeated handoff cuts");
                     return Err(CommandError::IoError);
                 }
                 continue;
@@ -1870,30 +1739,11 @@ impl BlockHandler {
                     drop(claims);
                     let was_held = self.cache.zc_range_slot_held(offset, length);
                     self.metrics.record_zc_refused(was_held);
-                    if was_held {
-                        held += 1
-                    } else {
-                        evicted += 1
-                    }
-                    tracing::debug!(
-                        offset,
-                        length,
-                        attempt,
-                        was_held,
-                        held,
-                        evicted,
-                        "ZC write: promote refused in backfill→gate gap; re-backfilling"
-                    );
+                    if was_held { held += 1 } else { evicted += 1 }
+                    tracing::debug!(offset, length, attempt, was_held, held, evicted, "ZC write: promote refused in backfill→gate gap; re-backfilling");
                     if zc_refused_next(held, evicted, blocks) == Next::GiveUp {
                         self.metrics.record_zc_prepare_gave_up();
-                        tracing::error!(
-                            offset,
-                            length,
-                            blocks,
-                            held,
-                            evicted,
-                            "ZC write: gave up, refused more often than its range allows despite its pin"
-                        );
+                        tracing::error!(offset, length, blocks, held, evicted, "ZC write: gave up, refused more often than its range allows despite its pin");
                         return Err(CommandError::IoError);
                     }
                     // Wait the held slot out before retrying (a retry before it ends is refused again), or fail at the deadline.
@@ -1902,28 +1752,16 @@ impl BlockHandler {
                         let released = self.cache.zc_slot_released().notified();
                         tokio::pin!(released);
                         released.as_mut().enable();
-                        let waited_ms =
-                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        match slot_wait(
-                            self.cache.zc_range_slot_held(offset, length),
-                            waited_ms,
-                            self.zc_slot_wait_deadline_ms,
-                        ) {
+                        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        match slot_wait(self.cache.zc_range_slot_held(offset, length), waited_ms, self.zc_slot_wait_deadline_ms) {
                             SlotWait::Go => break,
                             SlotWait::TimedOut => {
                                 self.metrics.record_zc_slot_wait_timeout();
-                                tracing::error!(
-                                    offset,
-                                    length,
-                                    waited_ms,
-                                    "ZC write: a sibling's promote slot was still held at the wait's deadline; failing the write"
-                                );
+                                tracing::error!(offset, length, waited_ms, "ZC write: a sibling's promote slot was still held at the wait's deadline; failing the write");
                                 return Err(CommandError::IoError);
                             }
                             SlotWait::Again => {
-                                let left = std::time::Duration::from_millis(
-                                    self.zc_slot_wait_deadline_ms.saturating_sub(waited_ms),
-                                );
+                                let left = std::time::Duration::from_millis(self.zc_slot_wait_deadline_ms.saturating_sub(waited_ms));
                                 // A release or the rest of the deadline: either way look again (the verdict above ends the wait).
                                 match tokio::time::timeout(left, released).await {
                                     Ok(()) | Err(_) => {}
@@ -2041,10 +1879,7 @@ impl BlockHandler {
         offset: u64,
         length: u32,
     ) -> CommandResult<super::write_cache::ReadPlan> {
-        if offset
-            .checked_add(u64::from(length))
-            .is_none_or(|end| end > self.device_size())
-        {
+        if offset.checked_add(u64::from(length)).is_none_or(|end| end > self.device_size()) {
             return Err(CommandError::InvalidArgument);
         }
 
@@ -2138,16 +1973,12 @@ pub(crate) mod tests {
         // Create in-memory S3 store for tests
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
 
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::clone(&object_store),
-            "test",
-        ));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(
+            VolumeManifest::new(1024 * 1024, 4096),
+        ));
 
         // Create metrics for this handler
         let metrics = Arc::new(ExportMetrics::new());
@@ -2217,45 +2048,24 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_zero_copy_writes_are_refused_when_fenced_or_degraded() {
         let (handler, _temp) = test_handler().await;
-        assert!(matches!(
-            handler.pre_write_sync(0, 4096, false),
-            Some(Ok(_))
-        ));
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Ok(_))));
         handler.cache.inner().fenced.store(true, Ordering::Release);
-        assert!(matches!(
-            handler.pre_write_sync(0, 4096, false),
-            Some(Err(CommandError::IoError))
-        ));
-        assert!(matches!(
-            handler.pre_write(0, 4096, false, Instant::now()).await,
-            Err(CommandError::IoError)
-        ));
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
+        assert!(matches!(handler.pre_write(0, 4096, false, Instant::now()).await, Err(CommandError::IoError)));
         let gate = handler.zc_inflight_enter();
-        let landed = handler
-            .zc_promote_for_write_with(&gate, 0, 4096)
-            .unwrap()
-            .kernel_landed();
+        let landed = handler.zc_promote_for_write_with(&gate, 0, 4096).unwrap().kernel_landed();
         assert!(matches!(
             handler.commit_after_zc_write_with(&gate, landed, 0, 4096, false),
             Err(CommandError::IoError)
         ));
         drop(gate);
-        assert!(matches!(
-            handler.write(0, &[1u8; 4096], false).await,
-            Err(CommandError::IoError)
-        ));
+        assert!(matches!(handler.write(0, &[1u8; 4096], false).await, Err(CommandError::IoError)));
 
         let (handler, _temp) = test_handler().await;
         handler.mark_degraded("test");
-        assert!(matches!(
-            handler.pre_write_sync(0, 4096, false),
-            Some(Err(CommandError::IoError))
-        ));
+        assert!(matches!(handler.pre_write_sync(0, 4096, false), Some(Err(CommandError::IoError))));
         let gate = handler.zc_inflight_enter();
-        let landed = handler
-            .zc_promote_for_write_with(&gate, 0, 4096)
-            .unwrap()
-            .kernel_landed();
+        let landed = handler.zc_promote_for_write_with(&gate, 0, 4096).unwrap().kernel_landed();
         assert!(matches!(
             handler.commit_after_zc_write_with(&gate, landed, 0, 4096, true),
             Err(CommandError::IoError)
@@ -2270,47 +2080,21 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zc_prepare_write_never_loses_to_the_flusher() {
         let temp_dir = TempDir::new().unwrap();
-        let config = WriteCacheConfig {
-            cache_dir: temp_dir.path().to_path_buf(),
-            device_name: "test".to_string(),
-            device_size: 1024 * 1024,
-            block_size: 4096,
-        };
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::clone(&object_store),
-            "test",
-        ));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
 
         let flushes = Arc::new(AtomicU64::new(0));
         let hook: ZcGapHook = {
-            let (cache, cs, pic, vm, flushes) = (
-                Arc::clone(&cache),
-                Arc::clone(&content_store),
-                Arc::clone(&pack_index_cache),
-                Arc::clone(&volume_manifest),
-                Arc::clone(&flushes),
-            );
+            let (cache, cs, pic, vm, flushes) = (Arc::clone(&cache), Arc::clone(&content_store), Arc::clone(&pack_index_cache), Arc::clone(&volume_manifest), Arc::clone(&flushes));
             Arc::new(move |_attempt| {
-                let (cache, cs, pic, vm, flushes) = (
-                    Arc::clone(&cache),
-                    Arc::clone(&cs),
-                    Arc::clone(&pic),
-                    Arc::clone(&vm),
-                    Arc::clone(&flushes),
-                );
+                let (cache, cs, pic, vm, flushes) = (Arc::clone(&cache), Arc::clone(&cs), Arc::clone(&pic), Arc::clone(&vm), Arc::clone(&flushes));
                 Box::pin(async move {
-                    cache
-                        .flush_to_s3(&cs, &pic, &vm)
-                        .await
-                        .expect("the gap flush");
+                    cache.flush_to_s3(&cs, &pic, &vm).await.expect("the gap flush");
                     flushes.fetch_add(1, Ordering::Relaxed);
                 })
             })
@@ -2333,52 +2117,26 @@ pub(crate) mod tests {
 
         // Block 0 lives only in the store: written, flushed, evicted.
         handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
-        cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .unwrap();
-        assert_eq!(
-            cache.block_state(0),
-            crate::block::block_map::SparseBlockState::NOT_PRESENT
-        );
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.block_state(0), crate::block::block_map::SparseBlockState::NOT_PRESENT);
 
         // A sub-block zero-copy write: its backfill must fetch the rest of the block, and a flush runs in the gap after it.
-        let hold = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            handler.zc_prepare_write(512, 512, false),
-        )
-        .await
-        .expect("zc_prepare_write hung")
-        .expect("the guest's write failed against our own flusher");
-        assert!(
-            flushes.load(Ordering::Relaxed) >= 1,
-            "the gap flush never ran: the test did not exercise the race"
-        );
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(60), handler.zc_prepare_write(512, 512, false))
+            .await
+            .expect("zc_prepare_write hung")
+            .expect("the guest's write failed against our own flusher");
+        assert!(flushes.load(Ordering::Relaxed) >= 1, "the gap flush never ran: the test did not exercise the race");
         // The kernel's WRITE_FIXED, then the commit.
         hold.gate().write_all_at(&[0xBBu8; 512], 512).unwrap();
         let landed = hold.landed().unwrap();
-        handler
-            .commit_after_zc_write_with(hold.gate(), landed, 512, 512, false)
-            .unwrap();
+        handler.commit_after_zc_write_with(hold.gate(), landed, 512, 512, false).unwrap();
         drop(hold);
 
         let got = handler.read(0, 4096).await.unwrap();
-        assert!(
-            got[..512].iter().all(|&b| b == 0xAA),
-            "the block's head was lost"
-        );
-        assert!(
-            got[512..1024].iter().all(|&b| b == 0xBB),
-            "the write did not land"
-        );
-        assert!(
-            got[1024..].iter().all(|&b| b == 0xAA),
-            "the block's tail was lost"
-        );
-        assert_eq!(
-            handler.metrics.zc_prepare_gave_up.load(Ordering::Relaxed),
-            0
-        );
+        assert!(got[..512].iter().all(|&b| b == 0xAA), "the block's head was lost");
+        assert!(got[512..1024].iter().all(|&b| b == 0xBB), "the write did not land");
+        assert!(got[1024..].iter().all(|&b| b == 0xAA), "the block's tail was lost");
+        assert_eq!(handler.metrics.zc_prepare_gave_up.load(Ordering::Relaxed), 0);
     }
 
     /// The pin is released when the write's future is dropped mid-prepare (a cancelled or timed-out request): the blocks it pinned evict at the next
@@ -2387,21 +2145,10 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_zc_prepare_releases_its_pin() {
         let temp_dir = TempDir::new().unwrap();
-        let config = WriteCacheConfig {
-            cache_dir: temp_dir.path().to_path_buf(),
-            device_name: "test".to_string(),
-            device_size: 1024 * 1024,
-            block_size: 4096,
-        };
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::new(InMemory::new()),
-            "test",
-        ));
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::new(InMemory::new()), "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
         // The gap never ends: the write is parked there, pinned, until its future is dropped.
         let hook: ZcGapHook = Arc::new(|_| Box::pin(std::future::pending()));
@@ -2422,56 +2169,23 @@ pub(crate) mod tests {
         .with_zc_gap_hook(hook);
         handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
 
-        let parked = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            handler.zc_prepare_write(512, 512, false),
-        )
-        .await;
-        assert!(
-            parked.is_err(),
-            "the write was meant to stay parked in the gap"
-        );
+        let parked = tokio::time::timeout(std::time::Duration::from_millis(200), handler.zc_prepare_write(512, 512, false)).await;
+        assert!(parked.is_err(), "the write was meant to stay parked in the gap");
         // Dropped: a flush now evicts block 0 (it would stay SYNCING if the pin leaked).
-        cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .unwrap();
-        assert_eq!(
-            cache.block_state(0),
-            crate::block::block_map::SparseBlockState::NOT_PRESENT,
-            "the pin outlived its dropped write"
-        );
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.block_state(0), crate::block::block_map::SparseBlockState::NOT_PRESENT, "the pin outlived its dropped write");
     }
 
     /// A handler whose gap hook parks `guard` (a sibling's promote slot on block 1) on the first attempt.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    async fn slot_held_handler(
-        deadline_ms: u64,
-    ) -> (
-        BlockHandler,
-        Arc<WriteCache<crate::block::state::Active>>,
-        Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>>,
-        TempDir,
-    ) {
+    async fn slot_held_handler(deadline_ms: u64) -> (BlockHandler, Arc<WriteCache<crate::block::state::Active>>, Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
-        let config = WriteCacheConfig {
-            cache_dir: temp_dir.path().to_path_buf(),
-            device_name: "test".to_string(),
-            device_size: 1024 * 1024,
-            block_size: 4096,
-        };
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::new(InMemory::new()),
-            "test",
-        ));
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::new(InMemory::new()), "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
-        let slot: Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>> =
-            Arc::new(parking_lot::Mutex::new(None));
+        let slot: Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>> = Arc::new(parking_lot::Mutex::new(None));
         let hook: ZcGapHook = {
             let (cache, slot) = (Arc::clone(&cache), Arc::clone(&slot));
             let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -2513,29 +2227,15 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             drop(release.lock().take());
         });
-        let hold = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            handler.zc_prepare_write(4096 + 512, 512, false),
-        )
-        .await
-        .expect("hung")
-        .expect("the write must proceed once the sibling's slot is released");
-        assert!(
-            start.elapsed() >= std::time::Duration::from_millis(250),
-            "the write did not wait for the slot"
-        );
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false))
+            .await
+            .expect("hung")
+            .expect("the write must proceed once the sibling's slot is released");
+        assert!(start.elapsed() >= std::time::Duration::from_millis(250), "the write did not wait for the slot");
         drop(hold);
         dropper.await.unwrap();
         let m = handler.metrics.snapshot();
-        assert_eq!(
-            (
-                m.zc_refused_held,
-                m.zc_refused_evicted,
-                m.zc_prepare_gave_up,
-                m.zc_slot_wait_timeouts
-            ),
-            (1, 0, 0, 0)
-        );
+        assert_eq!((m.zc_refused_held, m.zc_refused_evicted, m.zc_prepare_gave_up, m.zc_slot_wait_timeouts), (1, 0, 0, 0));
     }
 
     /// A slot held past the deadline fails the write with EIO, counted and logged, and the pin is released (the next write proceeds once the slot is
@@ -2544,26 +2244,12 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_held_past_the_slot_deadline_fails_eio() {
         let (handler, cache, slot, _t) = slot_held_handler(300).await;
-        let r = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            handler.zc_prepare_write(4096 + 512, 512, false),
-        )
-        .await
-        .expect("the wait ignored its deadline");
-        assert!(
-            matches!(r, Err(CommandError::IoError)),
-            "expected EIO at the deadline"
-        );
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false)).await.expect("the wait ignored its deadline");
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
         assert_eq!(handler.metrics.snapshot().zc_slot_wait_timeouts, 1);
         // The failed write released its pin; with the slot gone the next write goes through.
         drop(slot.lock().take());
-        let hold = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            handler.zc_prepare_write(4096 + 512, 512, false),
-        )
-        .await
-        .expect("hung")
-        .expect("the next write must proceed");
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false)).await.expect("hung").expect("the next write must proceed");
         drop(hold);
         assert!(!cache.zc_range_slot_held(4096, 4096));
     }
@@ -2581,36 +2267,15 @@ pub(crate) mod tests {
         Nobody,
     }
 
-    async fn hung_clean_claim(
-        deadline_ms: u64,
-        claimant: Claimant,
-    ) -> (
-        Arc<BlockHandler>,
-        Arc<WriteCache<crate::block::state::Active>>,
-        tokio::task::JoinHandle<()>,
-        TempDir,
-    ) {
+    async fn hung_clean_claim(deadline_ms: u64, claimant: Claimant) -> (Arc<BlockHandler>, Arc<WriteCache<crate::block::state::Active>>, tokio::task::JoinHandle<()>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let s3 = Arc::new(FailingObjectStore::new());
-        let config = WriteCacheConfig {
-            cache_dir: temp_dir.path().to_path_buf(),
-            device_name: "test".to_string(),
-            device_size: 1024 * 1024,
-            block_size: 4096,
-        };
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
-            "test",
-        ));
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>, "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
-        cache
-            .hold_blank_head(&content_store, &volume_manifest)
-            .await;
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
         let handler = Arc::new(
             BlockHandler::new(
                 Arc::clone(&cache),
@@ -2629,16 +2294,9 @@ pub(crate) mod tests {
             .with_zc_slot_wait_deadline_ms(deadline_ms),
         );
         handler.write(0, &[0xAAu8; 4096], false).await.unwrap();
-        cache
-            .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-            .await
-            .unwrap();
-        assert!(
-            !cache.is_block_present(0),
-            "block 0 must live only in the store"
-        );
-        s3.hang_gets
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert!(!cache.is_block_present(0), "block 0 must live only in the store");
+        s3.hang_gets.store(true, std::sync::atomic::Ordering::SeqCst);
         // The sibling: a sub-block write whose backfill claims block 0 and then hangs in the store's GET.
         let sibling = {
             let handler = Arc::clone(&handler);
@@ -2649,18 +2307,11 @@ pub(crate) mod tests {
             })
         };
         if claimant == Claimant::Leaked {
-            std::mem::forget(
-                cache
-                    .claim_block_for_materialization_leaked(0)
-                    .expect("block 0 is claimable"),
-            );
+            std::mem::forget(cache.claim_block_for_materialization_leaked(0).expect("block 0 is claimable"));
         }
         let start = std::time::Instant::now();
         while claimant != Claimant::Nobody && !cache.block_state(0).is_clean() {
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(20),
-                "the sibling never claimed block 0"
-            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "the sibling never claimed block 0");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         (handler, cache, sibling, temp_dir)
@@ -2674,30 +2325,13 @@ pub(crate) mod tests {
     async fn a_zc_write_behind_a_hung_clean_claim_fails_eio() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, Claimant::Sibling).await;
         let start = std::time::Instant::now();
-        let r = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            handler.zc_prepare_write(512, 512, false),
-        )
-        .await
-        .expect("the write ignored its deadline");
-        assert!(
-            matches!(r, Err(CommandError::IoError)),
-            "expected EIO at the deadline"
-        );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "one deadline bounds the whole write"
-        );
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(512, 512, false)).await.expect("the write ignored its deadline");
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "one deadline bounds the whole write");
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sibling).await;
         let m = handler.metrics.snapshot();
-        assert!(
-            m.backfill_fetch_timeouts >= 1,
-            "the hung fetch must be abandoned and counted"
-        );
-        assert!(
-            !cache.block_state(0).is_clean(),
-            "no claim outlives the deadline"
-        );
+        assert!(m.backfill_fetch_timeouts >= 1, "the hung fetch must be abandoned and counted");
+        assert!(!cache.block_state(0).is_clean(), "no claim outlives the deadline");
     }
 
     /// The same for a plain write (`backfill_and_write`'s CLEAN wait) behind a claim that is never settled.
@@ -2706,22 +2340,10 @@ pub(crate) mod tests {
     async fn a_write_behind_a_hung_clean_claim_fails_eio() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, Claimant::Leaked).await;
         eprintln!("DBG before write: raw state {}", cache.block_state(0).raw());
-        let r = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            handler.write(512, &[0xCCu8; 512], false),
-        )
-        .await;
-        eprintln!(
-            "DBG after: raw state {} r={:?} metrics={}",
-            cache.block_state(0).raw(),
-            r.is_ok(),
-            handler.metrics.snapshot().clean_wait_timeouts
-        );
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), handler.write(512, &[0xCCu8; 512], false)).await;
+        eprintln!("DBG after: raw state {} r={:?} metrics={}", cache.block_state(0).raw(), r.is_ok(), handler.metrics.snapshot().clean_wait_timeouts);
         let r = r.expect("the CLEAN wait ignored its deadline");
-        assert!(
-            matches!(r, Err(CommandError::IoError)),
-            "expected EIO at the deadline"
-        );
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
         assert_eq!(handler.metrics.snapshot().clean_wait_timeouts, 1);
         assert!(cache.block_state(0).is_clean());
         sibling.abort();
@@ -2732,18 +2354,10 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hung_backfill_fetch_is_abandoned_at_the_deadline_and_its_claim_released() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, Claimant::Nobody).await;
-        let r = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            handler.write(512, &[0xDDu8; 512], false),
-        )
-        .await
-        .expect("the fetch ignored the deadline");
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.write(512, &[0xDDu8; 512], false)).await.expect("the fetch ignored the deadline");
         assert!(matches!(r, Err(CommandError::IoError)));
         assert_eq!(handler.metrics.snapshot().backfill_fetch_timeouts, 1);
-        assert!(
-            !cache.block_state(0).is_clean(),
-            "the abandoned fetch's claim must be released"
-        );
+        assert!(!cache.block_state(0).is_clean(), "the abandoned fetch's claim must be released");
         sibling.abort();
     }
 
@@ -2753,18 +2367,13 @@ pub(crate) mod tests {
         let (handler, _temp) = test_handler().await;
         // Bounded: a lock order that retakes a shard it holds would wait on itself; that fails the test instead of hanging it.
         let deadline = std::time::Duration::from_secs(5);
-        let guards = tokio::time::timeout(deadline, handler.lock_write_range(5000, 5002))
-            .await
-            .expect("lock_write_range deadlocked on itself");
+        let guards = tokio::time::timeout(deadline, handler.lock_write_range(5000, 5002)).await.expect("lock_write_range deadlocked on itself");
         assert_eq!(guards.len(), 3);
         drop(guards);
         // A range that wraps the array locks both of its shards, in ascending order, and one block locks one shard.
-        let guards = tokio::time::timeout(
-            deadline,
-            handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64),
-        )
-        .await
-        .expect("lock_write_range deadlocked on itself");
+        let guards = tokio::time::timeout(deadline, handler.lock_write_range(WRITE_LOCK_SHARDS as u64 - 1, WRITE_LOCK_SHARDS as u64))
+            .await
+            .expect("lock_write_range deadlocked on itself");
         assert_eq!(guards.len(), 2);
         drop(guards);
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
@@ -2784,18 +2393,9 @@ pub(crate) mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!waiter.is_finished(), "the waiter needs shard 0");
         let free = handler.block_write_locks[top as usize].try_lock().is_ok();
-        assert!(
-            free,
-            "a writer waiting on shard 0 must not hold shard {top}"
-        );
+        assert!(free, "a writer waiting on shard 0 must not hold shard {top}");
         drop(held);
-        assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
-                .await
-                .expect("the waiter never got its shards")
-                .unwrap(),
-            2
-        );
+        assert_eq!(tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("the waiter never got its shards").unwrap(), 2);
     }
 
     #[tokio::test]
@@ -2848,37 +2448,19 @@ pub(crate) mod tests {
     async fn degraded_short_circuits_all_ops_with_io_error() {
         let (handler, _temp) = test_handler().await;
         // Sanity: a read works pre-degradation.
-        handler
-            .read(0, 1024)
-            .await
-            .expect("baseline read should succeed");
+        handler.read(0, 1024).await.expect("baseline read should succeed");
         let data = vec![1u8; 4096];
-        handler
-            .write(0, &data, false)
-            .await
-            .expect("baseline write should succeed");
+        handler.write(0, &data, false).await.expect("baseline write should succeed");
 
         // Simulate the panic-catcher's mark_degraded call.
         handler.mark_degraded("test");
         assert!(handler.is_degraded());
 
         // Every op now returns IoError.
-        assert!(matches!(
-            handler.read(0, 1024).await,
-            Err(CommandError::IoError)
-        ));
-        assert!(matches!(
-            handler.write(0, &data, false).await,
-            Err(CommandError::IoError)
-        ));
-        assert!(matches!(
-            handler.trim(0, 4096, false).await,
-            Err(CommandError::IoError)
-        ));
-        assert!(matches!(
-            handler.write_zeroes(0, 4096, false).await,
-            Err(CommandError::IoError)
-        ));
+        assert!(matches!(handler.read(0, 1024).await, Err(CommandError::IoError)));
+        assert!(matches!(handler.write(0, &data, false).await, Err(CommandError::IoError)));
+        assert!(matches!(handler.trim(0, 4096, false).await, Err(CommandError::IoError)));
+        assert!(matches!(handler.write_zeroes(0, 4096, false).await, Err(CommandError::IoError)));
         assert!(matches!(handler.cache(0, 4096), Err(CommandError::IoError)));
         assert!(matches!(handler.flush(), Err(CommandError::IoError)));
     }
@@ -2893,26 +2475,17 @@ pub(crate) mod tests {
             assert!(handler.cache.block_state(3).is_clean());
             // dropped: a failed `pre_write`, a failed ZC write, or a later block forcing the deferred path
         }
-        assert!(
-            !handler.cache.block_state(3).is_clean(),
-            "a dropped set leaves no block CLEAN"
-        );
+        assert!(!handler.cache.block_state(3).is_clean(), "a dropped set leaves no block CLEAN");
         let mut claims = handler.cache.claim_set();
         assert!(claims.claim(4));
         claims.settle(4096);
         drop(claims);
-        assert!(
-            handler.cache.block_state(4).is_clean(),
-            "a committed write's claim is not released"
-        );
+        assert!(handler.cache.block_state(4).is_clean(), "a committed write's claim is not released");
         let mut claims = handler.cache.claim_set();
         assert!(claims.claim(5));
         claims.settle(-5);
         drop(claims);
-        assert!(
-            !handler.cache.block_state(5).is_clean(),
-            "a failed write's claim is released"
-        );
+        assert!(!handler.cache.block_state(5).is_clean(), "a failed write's claim is released");
     }
 
     #[tokio::test]
@@ -3057,10 +2630,7 @@ pub(crate) mod tests {
         let (handler, _temp) = test_handler_with_readonly(true).await;
 
         // FLUSH on a readonly export should succeed (local SSD sync is harmless)
-        assert!(
-            handler.flush().is_ok(),
-            "flush on readonly export must succeed"
-        );
+        assert!(handler.flush().is_ok(), "flush on readonly export must succeed");
     }
 
     #[tokio::test]
@@ -3069,10 +2639,7 @@ pub(crate) mod tests {
 
         // Zero-length READ should succeed with empty response
         let result = handler.read(0, 0).await.unwrap();
-        assert!(
-            result.is_empty(),
-            "zero-length read should return empty bytes"
-        );
+        assert!(result.is_empty(), "zero-length read should return empty bytes");
     }
 
     #[tokio::test]
@@ -3121,16 +2688,12 @@ pub(crate) mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::clone(&object_store),
-            "test",
-        ));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(
+            VolumeManifest::new(1024 * 1024, 4096),
+        ));
         let metrics = Arc::new(ExportMetrics::new());
         let flush_notify = Arc::new(Notify::new());
 
@@ -3237,16 +2800,12 @@ pub(crate) mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::clone(&object_store),
-            "test",
-        ));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-            1024 * 1024,
-            4096,
-        )));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(
+            VolumeManifest::new(1024 * 1024, 4096),
+        ));
         let metrics = Arc::new(ExportMetrics::new());
         let ssd_util = Arc::new(AtomicU64::new(0f64.to_bits()));
 
@@ -3409,9 +2968,7 @@ pub(crate) mod tests {
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
         let cache = Arc::new(cache);
-        cache
-            .hold_blank_head(&content_store, &volume_manifest)
-            .await;
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let handler = BlockHandler::new(
             Arc::clone(&cache),
@@ -3491,9 +3048,7 @@ pub(crate) mod tests {
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
         let cache = Arc::new(cache);
-        cache
-            .hold_blank_head(&content_store, &volume_manifest)
-            .await;
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let handler = BlockHandler::new(
             Arc::clone(&cache),
@@ -3557,10 +3112,7 @@ pub(crate) mod tests {
 
         // Write to block 1 — should fail (new block requires SSD allocation)
         assert!(
-            matches!(
-                handler.write(4096, &[0xCC; 4096], false).await,
-                Err(CommandError::NoSpace)
-            ),
+            matches!(handler.write(4096, &[0xCC; 4096], false).await, Err(CommandError::NoSpace)),
             "write to new block should return ENOSPC at 96% utilization"
         );
 
@@ -3573,4 +3125,5 @@ pub(crate) mod tests {
             "write to new block should succeed after pressure drops"
         );
     }
+
 }

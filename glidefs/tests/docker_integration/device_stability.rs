@@ -34,8 +34,7 @@ async fn test_nbd_kernel_device_stable_after_crash() {
     let ctx = TestContext::new().await;
     let cache_dir = tempfile::TempDir::new().unwrap();
 
-    let server =
-        TestServer::start(Arc::clone(&ctx.object_store), "nbd-stable", Transport::Nbd).await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), "nbd-stable", Transport::Nbd).await;
     server.create_export("stable-test", 0.01).await;
 
     let handler = server
@@ -46,8 +45,8 @@ async fn test_nbd_kernel_device_stable_after_crash() {
     let size = handler.device_size();
 
     // --- Phase 1: Register device, write data ---
-    let mut manager1 =
-        glidefs::block::nbd::NbdDeviceManager::new().with_cache_dir(cache_dir.path().to_path_buf());
+    let mut manager1 = glidefs::block::nbd::NbdDeviceManager::new()
+        .with_cache_dir(cache_dir.path().to_path_buf());
 
     let path1 = manager1
         .add_device("stable-test", Arc::clone(&server.router), size)
@@ -55,10 +54,7 @@ async fn test_nbd_kernel_device_stable_after_crash() {
         .expect("first registration should succeed");
 
     let map_path = cache_dir.path().join("nbd_devices.json");
-    assert!(
-        map_path.exists(),
-        "nbd_devices.json must exist after add_device"
-    );
+    assert!(map_path.exists(), "nbd_devices.json must exist after add_device");
 
     // Write a recognizable pattern through the kernel device.
     let pattern: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
@@ -83,8 +79,8 @@ async fn test_nbd_kernel_device_stable_after_crash() {
     assert!(map_path.exists(), "nbd_devices.json must survive crash");
 
     // --- Phase 3: Restart — new manager, same cache dir ---
-    let mut manager2 =
-        glidefs::block::nbd::NbdDeviceManager::new().with_cache_dir(cache_dir.path().to_path_buf());
+    let mut manager2 = glidefs::block::nbd::NbdDeviceManager::new()
+        .with_cache_dir(cache_dir.path().to_path_buf());
 
     let path2 = manager2
         .add_device("stable-test", Arc::clone(&server.router), size)
@@ -92,8 +88,7 @@ async fn test_nbd_kernel_device_stable_after_crash() {
         .expect("second registration should succeed");
 
     assert_eq!(
-        path1,
-        path2,
+        path1, path2,
         "NBD device path must be stable across crash: {} != {}",
         path1.display(),
         path2.display()
@@ -103,10 +98,7 @@ async fn test_nbd_kernel_device_stable_after_crash() {
     {
         let mut client = NbdKernelClient::open(&path2, size).unwrap();
         let block0 = client.read(0, BLOCK_SIZE as u32).await.unwrap();
-        let block1 = client
-            .read(BLOCK_SIZE as u64, BLOCK_SIZE as u32)
-            .await
-            .unwrap();
+        let block1 = client.read(BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
         assert_eq!(block0, pattern, "block 0 data must survive crash");
         assert_eq!(block1, pattern, "block 1 data must survive crash");
     }
@@ -189,8 +181,7 @@ async fn test_ublk_device_stable_after_crash() {
     let ctx = TestContext::new().await;
     let cache_dir = tempfile::TempDir::new().unwrap();
 
-    let server =
-        TestServer::start(Arc::clone(&ctx.object_store), "ublk-stable", Transport::Nbd).await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), "ublk-stable", Transport::Nbd).await;
     server.create_export("stable-test", 0.01).await;
 
     let handler = server
@@ -201,43 +192,28 @@ async fn test_ublk_device_stable_after_crash() {
     let size = handler.device_size();
 
     // --- Phase 1: Register device, write data ---
-    let mut ublk1 =
-        glidefs::block::ublk::UblkServer::new().with_cache_dir(cache_dir.path().to_path_buf());
+    let mut ublk1 = glidefs::block::ublk::UblkServer::new()
+        .with_cache_dir(cache_dir.path().to_path_buf());
 
-    let path1 = phase(
-        "first add_device",
-        ublk1.add_device("stable-test", Arc::clone(&handler), None),
-    )
-    .await
-    .expect("first registration should succeed");
+    let path1 = phase("first add_device", ublk1.add_device("stable-test", Arc::clone(&handler), None))
+        .await
+        .expect("first registration should succeed");
     // The map is written off the server mutex: await its flush, as the router does before it reports the device (router.rs register).
     phase("first map flush", ublk1.flush().wait()).await;
 
     let map_path = cache_dir.path().join("ublk_devices.json");
-    assert!(
-        map_path.exists(),
-        "ublk_devices.json must exist after add_device"
-    );
+    assert!(map_path.exists(), "ublk_devices.json must exist after add_device");
 
     // Write a recognizable pattern through the kernel device.
     let pattern: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
     {
         let mut client = UblkClient::open(&path1, size).unwrap();
-        phase("pre-crash write 0", client.write(0, &pattern))
-            .await
-            .unwrap();
-        phase(
-            "pre-crash write 1",
-            client.write(BLOCK_SIZE as u64, &pattern),
-        )
-        .await
-        .unwrap();
+        phase("pre-crash write 0", client.write(0, &pattern)).await.unwrap();
+        phase("pre-crash write 1", client.write(BLOCK_SIZE as u64, &pattern)).await.unwrap();
         phase("pre-crash flush", client.flush()).await.unwrap();
 
         // Sanity: read back before crash.
-        let readback = phase("pre-crash read", client.read(0, BLOCK_SIZE as u32))
-            .await
-            .unwrap();
+        let readback = phase("pre-crash read", client.read(0, BLOCK_SIZE as u32)).await.unwrap();
         assert_eq!(readback, pattern, "pre-crash read must match write");
     }
 
@@ -253,19 +229,15 @@ async fn test_ublk_device_stable_after_crash() {
     assert!(map_path.exists(), "ublk_devices.json must survive crash");
 
     // --- Phase 3: Restart — new server, same cache dir ---
-    let mut ublk2 =
-        glidefs::block::ublk::UblkServer::new().with_cache_dir(cache_dir.path().to_path_buf());
+    let mut ublk2 = glidefs::block::ublk::UblkServer::new()
+        .with_cache_dir(cache_dir.path().to_path_buf());
 
-    let path2 = phase(
-        "second add_device",
-        ublk2.add_device("stable-test", Arc::clone(&handler), None),
-    )
-    .await
-    .expect("second registration should succeed");
+    let path2 = phase("second add_device", ublk2.add_device("stable-test", Arc::clone(&handler), None))
+        .await
+        .expect("second registration should succeed");
 
     assert_eq!(
-        path1,
-        path2,
+        path1, path2,
         "ublk device path must be stable across crash: {} != {}",
         path1.display(),
         path2.display()
@@ -274,15 +246,10 @@ async fn test_ublk_device_stable_after_crash() {
     // Read through the recovered device — data must survive.
     {
         let mut client = UblkClient::open(&path2, size).unwrap();
-        let block0 = phase("post-restart read 0", client.read(0, BLOCK_SIZE as u32))
+        let block0 = phase("post-restart read 0", client.read(0, BLOCK_SIZE as u32)).await.unwrap();
+        let block1 = phase("post-restart read 1", client.read(BLOCK_SIZE as u64, BLOCK_SIZE as u32))
             .await
             .unwrap();
-        let block1 = phase(
-            "post-restart read 1",
-            client.read(BLOCK_SIZE as u64, BLOCK_SIZE as u32),
-        )
-        .await
-        .unwrap();
         assert_eq!(block0, pattern, "block 0 data must survive crash");
         assert_eq!(block1, pattern, "block 1 data must survive crash");
     }
@@ -309,35 +276,18 @@ async fn test_ublk_taken_id_hint_adds_at_any_id_and_leaves_live_device_alone() {
     }
 
     let ctx = TestContext::new().await;
-    let server = TestServer::start(
-        Arc::clone(&ctx.object_store),
-        "ublk-foreign",
-        Transport::Nbd,
-    )
-    .await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), "ublk-foreign", Transport::Nbd).await;
     server.create_export("owner", 0.01).await;
     server.create_export("intruder", 0.01).await;
-    let owner = server
-        .router
-        .get_handler("owner")
-        .await
-        .expect("handler must exist");
-    let intruder = server
-        .router
-        .get_handler("intruder")
-        .await
-        .expect("handler must exist");
+    let owner = server.router.get_handler("owner").await.expect("handler must exist");
+    let intruder = server.router.get_handler("intruder").await.expect("handler must exist");
     let size = owner.device_size();
 
     let owner_cache = tempfile::TempDir::new().unwrap();
-    let mut ublk_owner =
-        glidefs::block::ublk::UblkServer::new().with_cache_dir(owner_cache.path().to_path_buf());
-    let owner_path = phase(
-        "owner add_device",
-        ublk_owner.add_device("owner", owner, None),
-    )
-    .await
-    .expect("owner registration should succeed");
+    let mut ublk_owner = glidefs::block::ublk::UblkServer::new().with_cache_dir(owner_cache.path().to_path_buf());
+    let owner_path = phase("owner add_device", ublk_owner.add_device("owner", owner, None))
+        .await
+        .expect("owner registration should succeed");
     let owner_id: i32 = owner_path
         .to_string_lossy()
         .trim_start_matches("/dev/ublkb")
@@ -346,9 +296,7 @@ async fn test_ublk_taken_id_hint_adds_at_any_id_and_leaves_live_device_alone() {
 
     let pattern: Vec<u8> = (0..BLOCK_SIZE).map(|i| (i % 251) as u8).collect();
     let mut client = UblkClient::open(&owner_path, size).unwrap();
-    phase("owner write", client.write(0, &pattern))
-        .await
-        .unwrap();
+    phase("owner write", client.write(0, &pattern)).await.unwrap();
     phase("owner flush", client.flush()).await.unwrap();
 
     // The intruder's persisted id is the owner's live device.
@@ -360,37 +308,23 @@ async fn test_ublk_taken_id_hint_adds_at_any_id_and_leaves_live_device_alone() {
     .unwrap();
     let mut ublk_intruder =
         glidefs::block::ublk::UblkServer::new().with_cache_dir(intruder_cache.path().to_path_buf());
-    let before =
-        glidefs::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed);
-    let intruder_path = phase(
-        "intruder add_device",
-        ublk_intruder.add_device("intruder", intruder, None),
-    )
-    .await
-    .expect("a taken id hint adds the device at any id");
+    let before = glidefs::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed);
+    let intruder_path = phase("intruder add_device", ublk_intruder.add_device("intruder", intruder, None))
+        .await
+        .expect("a taken id hint adds the device at any id");
     assert_ne!(intruder_path, owner_path, "the intruder got its own device");
-    assert!(
-        glidefs::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed)
-            > before,
-        "the taken hint is counted"
-    );
+    assert!(glidefs::block::ublk::device::UBLK_ID_HINT_TAKEN.load(std::sync::atomic::Ordering::Relaxed) > before, "the taken hint is counted");
 
     // The owner's device is untouched: still serving, same data.
-    let readback = phase(
-        "owner read after the intruder's add",
-        client.read(0, BLOCK_SIZE as u32),
-    )
-    .await
-    .expect("the owner's device must still serve I/O");
+    let readback = phase("owner read after the intruder's add", client.read(0, BLOCK_SIZE as u32))
+        .await
+        .expect("the owner's device must still serve I/O");
     assert_eq!(readback, pattern, "owner data must be intact");
 
     drop(client);
-    phase(
-        "intruder remove_device",
-        ublk_intruder.remove_device("intruder"),
-    )
-    .await
-    .expect("intruder remove should succeed");
+    phase("intruder remove_device", ublk_intruder.remove_device("intruder"))
+        .await
+        .expect("intruder remove should succeed");
     phase("owner remove_device", ublk_owner.remove_device("owner"))
         .await
         .expect("owner remove should succeed");

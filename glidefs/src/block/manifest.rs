@@ -6,16 +6,7 @@
 /// Generate S3 key for a manifest: "manifests/{name}"
 pub fn manifest_s3_key(name: &str) -> String {
     use glidefs_kernels::key_grammar::{Fam, KeyArgs};
-    super::pack_ref::rel_key(&KeyArgs {
-        fam: Fam::Manifest,
-        h: 0,
-        vol: b"",
-        inc: 0,
-        tok: 0,
-        seq: 0,
-        cid: 0,
-        x: name.as_bytes(),
-    })
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Manifest, h: 0, vol: b"", inc: 0, tok: 0, seq: 0, cid: 0, x: name.as_bytes() })
 }
 
 /// The snapshot's key below the pool (T3.2): `s/{h}/{vol}/{inc}/{seq:020}`, built by `key_grammar` like every key. The incarnation is in the
@@ -24,31 +15,13 @@ pub fn manifest_s3_key(name: &str) -> String {
 /// Zero-padded to 20 digits so S3 LIST returns lexicographic = numeric order.
 pub fn snapshot_s3_key(name: &str, inc: u128, sequence: u64) -> String {
     use glidefs_kernels::key_grammar::{Fam, KeyArgs};
-    super::pack_ref::rel_key(&KeyArgs {
-        fam: Fam::Snap,
-        h: super::pack_ref::vol_h(name),
-        vol: name.as_bytes(),
-        inc,
-        tok: 0,
-        seq: sequence,
-        cid: 0,
-        x: b"",
-    })
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Snap, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: b"" })
 }
 
 /// The tomb of a snapshot: `s/{h}/{vol}/{inc}/{seq}.tomb` (`key_grammar::Fam::Tomb`).
 pub fn snapshot_tomb_s3_key(name: &str, inc: u128, sequence: u64) -> String {
     use glidefs_kernels::key_grammar::{Fam, KeyArgs};
-    super::pack_ref::rel_key(&KeyArgs {
-        fam: Fam::Tomb,
-        h: super::pack_ref::vol_h(name),
-        vol: name.as_bytes(),
-        inc,
-        tok: 0,
-        seq: sequence,
-        cid: 0,
-        x: b"",
-    })
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Tomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: b"" })
 }
 
 /// The prefix every snapshot of one incarnation lists under: `s/{h}/{vol}/{inc}/`.
@@ -64,16 +37,7 @@ pub fn snapshot_prefix(name: &str, inc: u128) -> String {
 /// write counter, so two cuts with no write between share it).
 pub fn snapshot_owner_s3_key(name: &str, inc: u128, owner: &str, sequence: u64) -> String {
     use glidefs_kernels::key_grammar::{Fam, KeyArgs};
-    super::pack_ref::rel_key(&KeyArgs {
-        fam: Fam::Owner,
-        h: super::pack_ref::vol_h(name),
-        vol: name.as_bytes(),
-        inc,
-        tok: 0,
-        seq: sequence,
-        cid: 0,
-        x: owner.as_bytes(),
-    })
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Owner, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: owner.as_bytes() })
 }
 
 /// The prefix of one incarnation's owner markers: `so/{h}/{vol}/{inc}/`.
@@ -87,16 +51,7 @@ pub fn snapshot_owners_prefix(name: &str, inc: u128) -> String {
 /// Its name is not a sequence, so the owner's listing never reads it.
 pub fn snapshot_owner_closed_s3_key(name: &str, inc: u128, owner: &str) -> String {
     use glidefs_kernels::key_grammar::{Fam, KeyArgs};
-    super::pack_ref::rel_key(&KeyArgs {
-        fam: Fam::OwnerClosed,
-        h: super::pack_ref::vol_h(name),
-        vol: name.as_bytes(),
-        inc,
-        tok: 0,
-        seq: 0,
-        cid: 0,
-        x: owner.as_bytes(),
-    })
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::OwnerClosed, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: owner.as_bytes() })
 }
 
 /// Magic for the boot block-list codec (a base's precise boot working set).
@@ -128,18 +83,12 @@ pub fn deserialize_block_list(data: &[u8]) -> anyhow::Result<Vec<u64>> {
     let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let expected_len = 8 + count * 8;
     if data.len() < expected_len {
-        anyhow::bail!(
-            "block list truncated: expected {} bytes, got {}",
-            expected_len,
-            data.len()
-        );
+        anyhow::bail!("block list truncated: expected {} bytes, got {}", expected_len, data.len());
     }
     let mut blocks = Vec::with_capacity(count);
     for i in 0..count {
         let offset = 8 + i * 8;
-        blocks.push(u64::from_le_bytes(
-            data[offset..offset + 8].try_into().unwrap(),
-        ));
+        blocks.push(u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap()));
     }
     Ok(blocks)
 }
@@ -151,10 +100,7 @@ mod tests {
     #[test]
     fn test_manifest_s3_key() {
         assert_eq!(manifest_s3_key("my-vm"), "manifests/my-vm");
-        assert_eq!(
-            manifest_s3_key("bases/b1.boot-set"),
-            "manifests/bases/b1.boot-set"
-        );
+        assert_eq!(manifest_s3_key("bases/b1.boot-set"), "manifests/bases/b1.boot-set");
     }
 
     /// A manifest key is the key `key_grammar` parses back to its family and name.
@@ -198,35 +144,10 @@ mod tests {
         // No other function builds a manifest key and PUTs it.
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         let writers = prod.matches("manifest_s3_key(name)").count();
-        let reads_or_head = [
-            "get_manifest(",
-            "get_base_object(",
-            "create_base(",
-            "delete_base_if(",
-            "head_manifest(",
-            "head_manifest_seen(",
-            "head_fork_source(",
-            "get_bless_slot(",
-            "delete_manifest(",
-            "publish_manifest(",
-            "seed_manifest(",
-        ];
-        let accounted: usize = reads_or_head
-            .iter()
-            .map(|f| {
-                usize::from(body(&format!("pub async fn {f}")).contains("manifest_s3_key(name)"))
-            })
-            .sum();
-        assert_eq!(
-            writers, accounted,
-            "a function builds a manifest key outside the accounted readers and the publish path"
-        );
+        let reads_or_head = ["get_manifest(", "get_base_object(", "create_base(", "delete_base_if(", "head_manifest(", "head_manifest_seen(", "head_fork_source(", "get_bless_slot(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
+        let accounted: usize = reads_or_head.iter().map(|f| usize::from(body(&format!("pub async fn {f}")).contains("manifest_s3_key(name)"))).sum();
+        assert_eq!(writers, accounted, "a function builds a manifest key outside the accounted readers and the publish path");
         let seed = body("pub async fn seed_manifest(");
-        assert!(
-            src[..src.find("pub async fn seed_manifest(").unwrap()]
-                .trim_end()
-                .ends_with("#[cfg(any(test, feature = \"test-utils\"))]"),
-            "seed_manifest is test-only: {seed}"
-        );
+        assert!(src[..src.find("pub async fn seed_manifest(").unwrap()].trim_end().ends_with("#[cfg(any(test, feature = \"test-utils\"))]"), "seed_manifest is test-only: {seed}");
     }
 }

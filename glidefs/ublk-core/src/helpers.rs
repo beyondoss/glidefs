@@ -54,9 +54,7 @@ impl<T> IoBuf<T> {
         };
         // a failed mapping (address space or overcommit exhausted) aborts like a failed allocation, never a null deref later
         if p == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(size, 4096).unwrap(),
-            );
+            std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(size, 4096).unwrap());
         }
         let ptr = p as *mut T;
 

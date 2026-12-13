@@ -37,7 +37,11 @@ fn metadata_equal(a: &WalkEntry, b: &WalkEntry) -> bool {
 /// child entries are suppressed since the whiteout removes the entire subtree.
 ///
 /// File data is streamed from `target` on demand (not buffered in full).
-pub fn diff_to_tar<R1, R2, W>(base: &mut Reader<R1>, target: &mut Reader<R2>, w: W) -> io::Result<W>
+pub fn diff_to_tar<R1, R2, W>(
+    base: &mut Reader<R1>,
+    target: &mut Reader<R2>,
+    w: W,
+) -> io::Result<W>
 where
     R1: Read + Seek,
     R2: Read + Seek,
@@ -48,10 +52,8 @@ where
 
     let base_map: BTreeMap<&str, &WalkEntry> =
         base_entries.iter().map(|e| (e.path.as_str(), e)).collect();
-    let target_map: BTreeMap<&str, &WalkEntry> = target_entries
-        .iter()
-        .map(|e| (e.path.as_str(), e))
-        .collect();
+    let target_map: BTreeMap<&str, &WalkEntry> =
+        target_entries.iter().map(|e| (e.path.as_str(), e)).collect();
 
     let mut builder = tar::Builder::new(w);
     let mut seen_inodes: BTreeMap<InodeNumber, String> = BTreeMap::new();
@@ -221,14 +223,8 @@ mod tests {
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
-        assert!(
-            paths.contains(&"b.txt"),
-            "added file should be in delta: {paths:?}"
-        );
-        assert!(
-            !paths.contains(&"a.txt"),
-            "unchanged file should not be in delta: {paths:?}"
-        );
+        assert!(paths.contains(&"b.txt"), "added file should be in delta: {paths:?}");
+        assert!(!paths.contains(&"a.txt"), "unchanged file should not be in delta: {paths:?}");
 
         let b_entry = entries.iter().find(|(p, _)| p == "b.txt").unwrap();
         assert_eq!(b_entry.1, b"bbb");
@@ -253,10 +249,7 @@ mod tests {
             paths.contains(&".wh.b.txt"),
             "deleted file should have whiteout: {paths:?}"
         );
-        assert!(
-            !paths.contains(&"a.txt"),
-            "unchanged file should not be in delta: {paths:?}"
-        );
+        assert!(!paths.contains(&"a.txt"), "unchanged file should not be in delta: {paths:?}");
     }
 
     #[test]
@@ -337,7 +330,8 @@ mod tests {
             ("a/b/d.txt", format::S_IFREG | 0o644, b"also nested"),
         ]);
         // Keep directory but delete one file
-        let target_img = make_image(&[("a/b/d.txt", format::S_IFREG | 0o644, b"also nested")]);
+        let target_img =
+            make_image(&[("a/b/d.txt", format::S_IFREG | 0o644, b"also nested")]);
 
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();

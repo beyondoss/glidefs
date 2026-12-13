@@ -163,7 +163,10 @@ where
 /// Like `spawn_supervised` but for blocking work. Catches panics inside the
 /// blocking closure and reports them via `Err(Panicked)`.
 #[allow(dead_code)]
-pub fn spawn_blocking_supervised<T, F>(name: &'static str, f: F) -> JoinHandle<Result<T, Panicked>>
+pub fn spawn_blocking_supervised<T, F>(
+    name: &'static str,
+    f: F,
+) -> JoinHandle<Result<T, Panicked>>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
@@ -207,9 +210,7 @@ mod tests {
             #[allow(unreachable_code)]
             ()
         });
-        let result = handle
-            .await
-            .expect("join should succeed even on inner panic");
+        let result = handle.await.expect("join should succeed even on inner panic");
         let panicked = result.expect_err("expected Panicked");
         assert_eq!(panicked.task, "test-panic");
         assert!(
@@ -273,18 +274,9 @@ mod worker_stop_tests {
     #[test]
     fn a_worker_that_panicked_fails_the_shutdown() {
         worker_stop_result(&[], 0).expect("no panic is a clean stop");
-        let err =
-            worker_stop_result(&[2, 5], 0).expect_err("a panicked worker is not a clean stop");
-        assert!(
-            err.to_string().contains("2 worker thread(s) panicked")
-                && err.to_string().contains("[2, 5]"),
-            "{err}"
-        );
+        let err = worker_stop_result(&[2, 5], 0).expect_err("a panicked worker is not a clean stop");
+        assert!(err.to_string().contains("2 worker thread(s) panicked") && err.to_string().contains("[2, 5]"), "{err}");
         let err = worker_stop_result(&[], 1).expect_err("a join that failed is not a clean stop");
-        assert!(
-            err.to_string().contains("0 worker thread(s) panicked")
-                && err.to_string().contains("1 join task(s) failed"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("0 worker thread(s) panicked") && err.to_string().contains("1 join task(s) failed"), "{err}");
     }
 }

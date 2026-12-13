@@ -2,9 +2,9 @@
 //! answers 500 (then 412 to a retry: what `object_store`'s default retry turns into "not applied"), a create refused 409 while the key is
 //! absent (ConditionalRequestConflict), a 403. The metastore client makes one attempt per call, so none of these is read as a refusal of a
 //! write that applied. Red under `mut_metastore_retries` (the default retry policy).
+use bytes::Bytes;
 use crate::metastore::objects::ObjectMetaStore;
 use crate::metastore::{Cas, Created, Failure, MetaStore};
-use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -25,11 +25,7 @@ enum Mode {
     Forbidden,
 }
 
-async fn serve(
-    listener: tokio::net::TcpListener,
-    st: Arc<Mutex<Option<Obj>>>,
-    mode: Arc<Mutex<Mode>>,
-) {
+async fn serve(listener: tokio::net::TcpListener, st: Arc<Mutex<Option<Obj>>>, mode: Arc<Mutex<Mode>>) {
     loop {
         let (mut c, _) = listener.accept().await.unwrap();
         let (st, mode) = (st.clone(), mode.clone());
@@ -50,17 +46,11 @@ async fn serve(
                     }
                 }
                 let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-                let hdr = |name: &str| {
-                    head.lines().find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.trim()
-                            .eq_ignore_ascii_case(name)
-                            .then(|| v.trim().to_string())
-                    })
-                };
-                let len: usize = hdr("content-length")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                let hdr = |name: &str| head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                });
+                let len: usize = hdr("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
                 while buf.len() < head_end + len {
                     let n = match c.read(&mut tmp).await {
                         Ok(0) | Err(_) => return,
@@ -88,14 +78,7 @@ async fn serve(
                                 if create && m == Mode::Create409 {
                                     (409, None)
                                 } else if !ok {
-                                    (
-                                        if cur.is_none() && hdr("if-match").is_some() {
-                                            404
-                                        } else {
-                                            412
-                                        },
-                                        None,
-                                    )
+                                    (if cur.is_none() && hdr("if-match").is_some() { 404 } else { 412 }, None)
                                 } else {
                                     let o = g.get_or_insert_with(Obj::default);
                                     o.puts += 1;
@@ -137,57 +120,31 @@ async fn stub() -> (ObjectMetaStore, Arc<Mutex<Option<Obj>>>, Arc<Mutex<Mode>>) 
     tokio::spawn(serve(listener, st.clone(), mode.clone()));
     let url: url::Url = "s3://b/pool".parse().unwrap();
     let opts = vec![
-        (
-            "aws_endpoint".to_string(),
-            format!("http://127.0.0.1:{port}"),
-        ),
+        ("aws_endpoint".to_string(), format!("http://127.0.0.1:{port}")),
         ("aws_allow_http".to_string(), "true".to_string()),
         ("aws_access_key_id".to_string(), "k".to_string()),
         ("aws_secret_access_key".to_string(), "s".to_string()),
         ("aws_region".to_string(), "us-east-1".to_string()),
-        (
-            "aws_virtual_hosted_style_request".to_string(),
-            "false".to_string(),
-        ),
+        ("aws_virtual_hosted_style_request".to_string(), "false".to_string()),
     ];
-    (
-        ObjectMetaStore::s3(&url, opts, None, None).expect("the production constructor"),
-        st,
-        mode,
-    )
+    (ObjectMetaStore::s3(&url, opts, None, None).expect("the production constructor"), st, mode)
 }
 
 /// A conditional write that applied and answered 5xx is `Ambiguous`, never `Precondition` (the retry's 412) and never `AlreadyExists`.
 #[tokio::test]
 async fn a_conditional_write_that_applied_then_answered_5xx_is_ambiguous() {
     let (m, st, mode) = stub().await;
-    let Created::Created(e1) = m
-        .create("k", Bytes::from_static(b"one"))
-        .await
-        .expect("create")
-    else {
-        panic!("create")
-    };
+    let Created::Created(e1) = m.create("k", Bytes::from_static(b"one")).await.expect("create") else { panic!("create") };
     *mode.lock().unwrap() = Mode::Apply500;
     let r = m.put_if("k", &e1, Bytes::from_static(b"two")).await;
-    assert_eq!(
-        st.lock().unwrap().as_ref().unwrap().body,
-        b"two",
-        "the conditional PUT applied"
-    );
-    assert!(
-        matches!(r, Err(Failure::Ambiguous(_))),
-        "an applied write answered {r:?}"
-    );
+    assert_eq!(st.lock().unwrap().as_ref().unwrap().body, b"two", "the conditional PUT applied");
+    assert!(matches!(r, Err(Failure::Ambiguous(_))), "an applied write answered {r:?}");
     // the same for a create: it applied, the answer was lost
     let (m, st, mode) = stub().await;
     *mode.lock().unwrap() = Mode::Apply500;
     let r = m.create("c", Bytes::from_static(b"one")).await;
     assert!(st.lock().unwrap().is_some(), "the create applied");
-    assert!(
-        matches!(r, Err(Failure::Ambiguous(_))),
-        "an applied create answered {r:?}"
-    );
+    assert!(matches!(r, Err(Failure::Ambiguous(_))), "an applied create answered {r:?}");
 }
 
 /// A 409 on a create whose key is absent is `DeletedConcurrently`; a refusal with the key present is `AlreadyExists`.
@@ -195,23 +152,11 @@ async fn a_conditional_write_that_applied_then_answered_5xx_is_ambiguous() {
 async fn a_create_refused_with_the_key_absent_is_deleted_concurrently_not_already_exists() {
     let (m, _st, mode) = stub().await;
     *mode.lock().unwrap() = Mode::Create409;
-    assert_eq!(
-        m.create("k", Bytes::from_static(b"one")).await,
-        Ok(Created::DeletedConcurrently)
-    );
+    assert_eq!(m.create("k", Bytes::from_static(b"one")).await, Ok(Created::DeletedConcurrently));
     *mode.lock().unwrap() = Mode::Ok;
-    assert!(matches!(
-        m.create("k", Bytes::from_static(b"one")).await,
-        Ok(Created::Created(_))
-    ));
-    assert_eq!(
-        m.create("k", Bytes::from_static(b"two")).await,
-        Ok(Created::AlreadyExists)
-    );
-    assert!(matches!(
-        m.put_if("k", "\"stale\"", Bytes::from_static(b"x")).await,
-        Ok(Cas::Precondition)
-    ));
+    assert!(matches!(m.create("k", Bytes::from_static(b"one")).await, Ok(Created::Created(_))));
+    assert_eq!(m.create("k", Bytes::from_static(b"two")).await, Ok(Created::AlreadyExists));
+    assert!(matches!(m.put_if("k", "\"stale\"", Bytes::from_static(b"x")).await, Ok(Cas::Precondition)));
 }
 
 /// A 403 is a refusal (it did not apply and no retry fixes it), not an ambiguity the startup probe would wait on for ever.
@@ -219,18 +164,8 @@ async fn a_create_refused_with_the_key_absent_is_deleted_concurrently_not_alread
 async fn a_403_is_refused_and_the_probe_exits_at_once() {
     let (m, _st, mode) = stub().await;
     *mode.lock().unwrap() = Mode::Forbidden;
-    assert!(matches!(
-        m.create("k", Bytes::from_static(b"one")).await,
-        Err(Failure::Refused(_))
-    ));
+    assert!(matches!(m.create("k", Bytes::from_static(b"one")).await, Err(Failure::Refused(_))));
     let q = std::time::Duration::from_millis(1);
-    let r = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        crate::metastore::probe::startup(&m, "dir", q, q),
-    )
-    .await;
-    assert!(
-        matches!(r, Ok(Err(_))),
-        "the probe must fail closed at once: {r:?}"
-    );
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), crate::metastore::probe::startup(&m, "dir", q, q)).await;
+    assert!(matches!(r, Ok(Err(_))), "the probe must fail closed at once: {r:?}");
 }

@@ -34,21 +34,14 @@ impl BaseCache {
         let manifests = foyer::Cache::builder(bytes / 2)
             .with_name("glidefs-base-manifests")
             .with_eviction_config(foyer::EvictionConfig::S3Fifo(foyer::S3FifoConfig::default()))
-            .with_weighter(|k: &String, v: &Entry<Arc<VolumeManifest>>| {
-                k.len() + v.1.size_estimate()
-            })
+            .with_weighter(|k: &String, v: &Entry<Arc<VolumeManifest>>| k.len() + v.1.size_estimate())
             .build();
         let boot_sets = foyer::Cache::builder(bytes / 2)
             .with_name("glidefs-base-boot-sets")
             .with_eviction_config(foyer::EvictionConfig::S3Fifo(foyer::S3FifoConfig::default()))
             .with_weighter(|k: &String, v: &Entry<Arc<Vec<u8>>>| k.len() + v.1.len())
             .build();
-        Self {
-            manifests,
-            boot_sets,
-            hits_304: AtomicU64::new(0),
-            hits_200: AtomicU64::new(0),
-        }
+        Self { manifests, boot_sets, hits_304: AtomicU64::new(0), hits_200: AtomicU64::new(0) }
     }
 
     /// Bytes held (`glidefs_base_cache_bytes`).
@@ -58,24 +51,15 @@ impl BaseCache {
 
     /// `(304, 200)` reads so far.
     pub fn hits(&self) -> (u64, u64) {
-        (
-            self.hits_304.load(Ordering::Relaxed),
-            self.hits_200.load(Ordering::Relaxed),
-        )
+        (self.hits_304.load(Ordering::Relaxed), self.hits_200.load(Ordering::Relaxed))
     }
 
     /// The base manifest `name` (`bases/{n}`) of `cs`'s pool as the store holds it now: one GET, conditional on the cached ETag.
-    pub async fn manifest(
-        &self,
-        cs: &ContentStore,
-        name: &str,
-    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
+    pub async fn manifest(&self, cs: &ContentStore, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         let key = manifest_s3_key(name);
         let ck = format!("{}/{key}", cs.base_path());
         let cached = self.manifests.get(&ck).map(|e| e.value().clone());
-        let reply = cs
-            .get_if_none_match(&key, cached.as_ref().map(|c| c.0.as_str()))
-            .await?;
+        let reply = cs.get_if_none_match(&key, cached.as_ref().map(|c| c.0.as_str())).await?;
         let (r, body) = match reply {
             Conditional::NotModified => (Reply::NotModified, None),
             Conditional::Absent => (Reply::Absent, None),
@@ -92,18 +76,13 @@ impl BaseCache {
                     self.manifests.remove(&ck);
                     // A 304 against a GET that named no ETag is the store breaking the protocol: loud, never an absent base.
                     return match r {
-                        Reply::NotModified => Err(ContentStoreError::Undecodable(format!(
-                            "{ck}: 304 with no cached entry"
-                        ))),
+                        Reply::NotModified => Err(ContentStoreError::Undecodable(format!("{ck}: 304 with no cached entry"))),
                         _ => Ok(None),
                     };
                 };
                 self.hits_200.fetch_add(1, Ordering::Relaxed);
                 let (manifest, _) = base_trailer::split(&bytes);
-                let vm = Arc::new(
-                    VolumeManifest::deserialize(manifest)
-                        .map_err(|e| ContentStoreError::Undecodable(e.to_string()))?,
-                );
+                let vm = Arc::new(VolumeManifest::deserialize(manifest).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?);
                 match (serve(cached.is_some(), r), etag.as_ref()) {
                     (Act::Replace, Some(e)) => {
                         self.manifests.insert(ck, (e.clone(), Arc::clone(&vm)));
@@ -118,17 +97,11 @@ impl BaseCache {
     }
 
     /// The boot-set of base `name`, as `manifest` reads the manifest. `None`: the base has none.
-    pub async fn boot_set(
-        &self,
-        cs: &ContentStore,
-        name: &str,
-    ) -> Result<Option<Arc<Vec<u8>>>, ContentStoreError> {
+    pub async fn boot_set(&self, cs: &ContentStore, name: &str) -> Result<Option<Arc<Vec<u8>>>, ContentStoreError> {
         let key = format!("manifests/bases/{name}.boot-set");
         let ck = format!("{}/{key}", cs.base_path());
         let cached = self.boot_sets.get(&ck).map(|e| e.value().clone());
-        let reply = cs
-            .get_if_none_match(&key, cached.as_ref().map(|c| c.0.as_str()))
-            .await?;
+        let reply = cs.get_if_none_match(&key, cached.as_ref().map(|c| c.0.as_str())).await?;
         let (r, body) = match reply {
             Conditional::NotModified => (Reply::NotModified, None),
             Conditional::Absent => (Reply::Absent, None),
@@ -144,9 +117,7 @@ impl BaseCache {
                 let Some((bytes, etag)) = body else {
                     self.boot_sets.remove(&ck);
                     return match r {
-                        Reply::NotModified => Err(ContentStoreError::Undecodable(format!(
-                            "{ck}: 304 with no cached entry"
-                        ))),
+                        Reply::NotModified => Err(ContentStoreError::Undecodable(format!("{ck}: 304 with no cached entry"))),
                         _ => Ok(None),
                     };
                 };

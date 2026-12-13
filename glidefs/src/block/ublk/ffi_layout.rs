@@ -24,7 +24,8 @@ use static_assertions::{assert_eq_size, const_assert};
 // macro is writing past the end of the SQE and we have a real soundness
 // regression to investigate.
 const_assert!(
-    std::mem::size_of::<ublk_core::io::RawSqe>() <= std::mem::size_of::<io_uring::squeue::Entry>()
+    std::mem::size_of::<ublk_core::io::RawSqe>()
+        <= std::mem::size_of::<io_uring::squeue::Entry>()
 );
 const_assert!(
     std::mem::align_of::<ublk_core::io::RawSqe>()

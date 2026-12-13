@@ -12,7 +12,7 @@
 //! when the pack index's lookup raced its insertion), `mut_zc5_clean_wait_ignores_deadline` (the CLEAN wait never times out), `mut_zc6_clean_wait_proceeds_at_deadline` (it goes on past a CLEAN block at the deadline).
 
 #[cfg(verus_only)]
-use crate::read_locate::{Cold, cold_location_spec};
+use crate::read_locate::{cold_location_spec, Cold};
 use vstd::prelude::*;
 
 verus! {

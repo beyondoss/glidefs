@@ -8,9 +8,7 @@ use parking_lot::Mutex;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as IoWrite};
 use std::sync::Arc;
-use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
-};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use tracing::{debug, info, warn};
 
 use crate::block::block_map::{Blake3Hash, SequenceNumber, SparseBlockState, SparseStateMap};
@@ -26,6 +24,7 @@ use bytes::Bytes;
 pub(super) const METADATA_MAGIC: &[u8; 8] = b"GLIDECCH";
 /// Version 5: sparse state map + trailing max_sequence u64
 pub(super) const METADATA_VERSION: u32 = 5;
+
 
 /// Sealed module for `SyncFile`. The `File` field is private to this module,
 /// preventing any code outside from accessing seek-based methods. This makes
@@ -401,11 +400,7 @@ impl PromoteClaimBitmap {
     }
 
     /// Apply `e` to `idx`'s slot (`preimage::claim_step`, under the map's lock) and store what it returns; whether `e` took effect.
-    fn step(
-        g: &mut std::collections::HashMap<usize, ClaimSlot>,
-        idx: usize,
-        e: glidefs_kernels::preimage::CEv,
-    ) -> bool {
+    fn step(g: &mut std::collections::HashMap<usize, ClaimSlot>, idx: usize, e: glidefs_kernels::preimage::CEv) -> bool {
         let (slot, took) = glidefs_kernels::preimage::claim_step(g.get(&idx).copied(), e);
         match slot {
             Some(s) => {
@@ -421,15 +416,7 @@ impl PromoteClaimBitmap {
     fn claim(&self, idx: usize, materializing: bool) -> Option<ClaimToken> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let mut g = self.in_flight.lock();
-        Self::step(
-            &mut g,
-            idx,
-            glidefs_kernels::preimage::CEv::Claim {
-                token,
-                materializing,
-            },
-        )
-        .then_some(ClaimToken(token))
+        Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Claim { token, materializing }).then_some(ClaimToken(token))
     }
 
     /// Is `token` still the live, un-invalidated claim on `idx`?
@@ -456,17 +443,9 @@ impl PromoteClaimBitmap {
     /// caller decides (`write_guard::preimage_lands`) and, if it lands, writes inside the same critical section.
     ///
     /// `f` must not re-enter the claim map (the mutex is not reentrant).
-    pub(super) fn with_claim<R>(
-        &self,
-        idx: usize,
-        token: ClaimToken,
-        f: impl FnOnce(bool) -> R,
-    ) -> R {
+    pub(super) fn with_claim<R>(&self, idx: usize, token: ClaimToken, f: impl FnOnce(bool) -> R) -> R {
         let g = self.in_flight.lock();
-        f(glidefs_kernels::preimage::slot_live(
-            g.get(&idx).copied(),
-            token.0,
-        ))
+        f(glidefs_kernels::preimage::slot_live(g.get(&idx).copied(), token.0))
     }
 
     /// Invalidate the live claim on `idx`, if any. Called by every
@@ -474,11 +453,7 @@ impl PromoteClaimBitmap {
     /// state flips — so a holder that reads `CLEAN` and then finds its token
     /// still valid is guaranteed to be looking at its own claim.
     pub(super) fn invalidate(&self, idx: usize) {
-        Self::step(
-            &mut self.in_flight.lock(),
-            idx,
-            glidefs_kernels::preimage::CEv::Invalidate,
-        );
+        Self::step(&mut self.in_flight.lock(), idx, glidefs_kernels::preimage::CEv::Invalidate);
     }
 
     /// Park until another task `release`s `idx` (or `deadline` passes).
@@ -505,7 +480,7 @@ impl PromoteClaimBitmap {
     pub(super) fn release(&self, idx: usize) {
         self.in_flight.lock().remove(&idx);
         self.released.notify_all();
-        self.released_async.notify_waiters();
+            self.released_async.notify_waiters();
     }
 
     /// Release `idx` only if `token` is still the live claim on it. A claim
@@ -518,11 +493,7 @@ impl PromoteClaimBitmap {
 
     pub(super) fn release_token(&self, idx: usize, token: ClaimToken) {
         let mut g = self.in_flight.lock();
-        if Self::step(
-            &mut g,
-            idx,
-            glidefs_kernels::preimage::CEv::Release { token: token.0 },
-        ) {
+        if Self::step(&mut g, idx, glidefs_kernels::preimage::CEv::Release { token: token.0 }) {
             self.released.notify_all();
             self.released_async.notify_waiters();
         }
@@ -863,11 +834,11 @@ pub(super) const CKPT_MAX_SKIPS: u32 = 2;
 #[cfg(feature = "test-utils")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushStep {
-    AfterCrcPrepass, // F1→F2
-    AfterRotation,   // F5
-    AfterCompute,    // F6→F7
-    BeforeEvict,     // F7→F8
-    AfterEvict,      // F8→F9
+    AfterCrcPrepass,  // F1→F2
+    AfterRotation,    // F5
+    AfterCompute,     // F6→F7
+    BeforeEvict,      // F7→F8
+    AfterEvict,       // F8→F9
     /// checkpoint(): after save_block_states, before wal.truncate.
     CheckpointAfterSnapshot,
     /// save_block_states(): after the entries are collected, before the
@@ -904,24 +875,10 @@ pub struct FlushGateEvent {
 
 #[cfg(feature = "test-utils")]
 impl FlushSyncPoints {
-    pub fn new() -> (
-        Self,
-        tokio::sync::mpsc::UnboundedReceiver<FlushGateEvent>,
-        tokio::sync::mpsc::UnboundedSender<()>,
-    ) {
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<FlushGateEvent>, tokio::sync::mpsc::UnboundedSender<()>) {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (proceed_tx, proceed_rx) = tokio::sync::mpsc::unbounded_channel();
-        (
-            Self {
-                tx: event_tx,
-                rx: tokio::sync::Mutex::new(proceed_rx),
-                only: Vec::new(),
-                once: false,
-                fired: std::sync::atomic::AtomicBool::new(false),
-            },
-            event_rx,
-            proceed_tx,
-        )
+        (Self { tx: event_tx, rx: tokio::sync::Mutex::new(proceed_rx), only: Vec::new(), once: false, fired: std::sync::atomic::AtomicBool::new(false) }, event_rx, proceed_tx)
     }
 
     /// Gate only at these steps; every other step passes straight through.
@@ -939,11 +896,8 @@ impl FlushSyncPoints {
     pub(crate) fn wants(&self, step: FlushStep) -> bool {
         // The checkpoint and writer steps are opt-in: the flush interleaving tests
         // build an unfiltered set and never release them.
-        (if self.only.is_empty() {
-            !step.is_opt_in()
-        } else {
-            self.only.contains(&step)
-        }) && !(self.once && self.fired.load(std::sync::atomic::Ordering::Acquire))
+        (if self.only.is_empty() { !step.is_opt_in() } else { self.only.contains(&step) })
+            && !(self.once && self.fired.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub(crate) async fn gate(&self, step: FlushStep, block_count: usize) {
@@ -968,9 +922,9 @@ pub struct PromoteSyncPoints {
 #[cfg(feature = "test-utils")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromoteStep {
-    AfterCloneArc, // P1
-    AfterRead,     // P3→P4 (between pread and pwrite)
-    BeforeCas,     // P4→P5 (between pwrite and CAS)
+    AfterCloneArc,  // P1
+    AfterRead,      // P3→P4 (between pread and pwrite)
+    BeforeCas,      // P4→P5 (between pwrite and CAS)
     /// Between a promoter's state read and its `try_claim`. Opt-in, one-shot:
     /// see [`PromoteSyncPoints::arm_before_claim`].
     BeforeClaim,
@@ -993,9 +947,9 @@ pub struct ReadSyncPoints {
 #[cfg(feature = "test-utils")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadStep {
-    AfterStateCheck, // R3: after locate_block state check
-    AfterRecheck,    // R4: after sync_read_local_block re-check
-    BeforePread,     // R2/R5: before pread from active or flushing file
+    AfterStateCheck,   // R3: after locate_block state check
+    AfterRecheck,      // R4: after sync_read_local_block re-check
+    BeforePread,       // R2/R5: before pread from active or flushing file
 }
 
 #[cfg(feature = "test-utils")]
@@ -1008,52 +962,29 @@ pub struct ReadGateEvent {
 
 #[cfg(feature = "test-utils")]
 impl ReadSyncPoints {
-    pub fn new() -> (
-        Self,
-        tokio::sync::mpsc::UnboundedReceiver<ReadGateEvent>,
-        tokio::sync::mpsc::UnboundedSender<()>,
-    ) {
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<ReadGateEvent>, tokio::sync::mpsc::UnboundedSender<()>) {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (proceed_tx, proceed_rx) = tokio::sync::mpsc::unbounded_channel();
-        (
-            Self {
-                tx: event_tx,
-                rx: tokio::sync::Mutex::new(proceed_rx),
-            },
-            event_rx,
-            proceed_tx,
-        )
+        (Self { tx: event_tx, rx: tokio::sync::Mutex::new(proceed_rx) }, event_rx, proceed_tx)
     }
 
     pub(crate) async fn gate(&self, step: ReadStep, block_idx: usize, block_state: u8) {
-        let _ = self.tx.send(ReadGateEvent {
-            step,
-            block_idx,
-            block_state,
-        });
+        let _ = self.tx.send(ReadGateEvent { step, block_idx, block_state });
         let _ = self.rx.lock().await.recv().await;
     }
 }
 
 #[cfg(feature = "test-utils")]
 impl PromoteSyncPoints {
-    pub fn new() -> (
-        Self,
-        tokio::sync::mpsc::UnboundedReceiver<PromoteGateEvent>,
-        std::sync::mpsc::SyncSender<()>,
-    ) {
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<PromoteGateEvent>, std::sync::mpsc::SyncSender<()>) {
         let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
         let (proceed_tx, proceed_rx) = std::sync::mpsc::sync_channel(1);
-        (
-            Self {
-                tx: event_tx,
-                rx: std::sync::Mutex::new(proceed_rx),
-                before_claim_armed: std::sync::atomic::AtomicBool::new(false),
-                before_claim_only: std::sync::atomic::AtomicBool::new(false),
-            },
-            event_rx,
-            proceed_tx,
-        )
+        (Self {
+            tx: event_tx,
+            rx: std::sync::Mutex::new(proceed_rx),
+            before_claim_armed: std::sync::atomic::AtomicBool::new(false),
+            before_claim_only: std::sync::atomic::AtomicBool::new(false),
+        }, event_rx, proceed_tx)
     }
 
     /// Park the next promoter between its state read and its claim attempt.
@@ -1084,6 +1015,7 @@ impl PromoteSyncPoints {
     }
 }
 
+
 /// The tail of a copy-back from the flushing file (`durability::recover_plan`): the plan's fsync of the active file and of the directory,
 /// then the unlink of the flushing file. The copied blocks are then the only copy, and they are durable before the other goes.
 pub(super) fn finish_copy_back(
@@ -1110,9 +1042,7 @@ pub(super) fn finish_copy_back(
 
 /// The recovery plan for a copy-back made while running (a failed flush giving its blocks back, a post-takeover recovery): the same
 /// decision as `open`'s, over the facts at the call.
-pub(super) fn copy_back_plan(
-    sequence: u64,
-) -> Result<glidefs_kernels::durability::RecoverPlan, CacheError> {
+pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durability::RecoverPlan, CacheError> {
     use glidefs_kernels::durability::{Recover, RecoverFacts, recover_plan};
     match recover_plan(RecoverFacts {
         flushing_exists: true,
@@ -1135,20 +1065,14 @@ pub(super) struct Unlogged<'a>(&'a AtomicUsize);
 impl<'a> Unlogged<'a> {
     pub(super) fn enter(count: &'a AtomicUsize) -> Self {
         use glidefs_kernels::write_order::{ObEv, obligation_after};
-        let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-            Some(obligation_after(c, ObEv::Enter))
-        });
+        let _ = count.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(obligation_after(c, ObEv::Enter)));
         Self(count)
     }
 
     /// The append returned `ok`: a successful one releases the obligation, a failed one leaves it standing.
     pub(super) fn settle(self, ok: bool) {
         use glidefs_kernels::write_order::{ObEv, obligation_after};
-        let _ = self
-            .0
-            .fetch_update(Ordering::Release, Ordering::Acquire, |c| {
-                Some(obligation_after(c, ObEv::Settle { ok }))
-            });
+        let _ = self.0.fetch_update(Ordering::Release, Ordering::Acquire, |c| Some(obligation_after(c, ObEv::Settle { ok })));
     }
 }
 
@@ -1217,17 +1141,19 @@ impl CacheInner {
         let ppb = self.pages_per_block;
 
         // Fast path: single page-aligned write within one block (common case).
-        if start_block == end_block && offset.is_multiple_of(PAGE_SIZE) && {
-            #[allow(clippy::cast_possible_truncation)]
-            let page_size = PAGE_SIZE as usize; // usize >= u64 on 64-bit
-            data.len() == page_size
-        } {
+        if start_block == end_block
+            && offset.is_multiple_of(PAGE_SIZE)
+            && {
+                #[allow(clippy::cast_possible_truncation)]
+                let page_size = PAGE_SIZE as usize; // usize >= u64 on 64-bit
+                data.len() == page_size
+            }
+        {
             let page = ((offset % block_size) / PAGE_SIZE) as usize;
             let crc = crc_fast::crc32_iscsi(data);
             // Try update existing entry first (common after first write).
             #[allow(clippy::cast_possible_truncation)]
-            if let Some(mut entry) = self.page_crcs.get_mut(&(start_block as u32)) {
-                // block numbers fit in u32
+            if let Some(mut entry) = self.page_crcs.get_mut(&(start_block as u32)) { // block numbers fit in u32
                 entry[page] = crc;
             } else {
                 // Allocate outside any lock, then insert.
@@ -1255,8 +1181,9 @@ impl CacheInner {
                         let slice_start = (page_start - offset) as usize; // usize >= u64 on 64-bit
                         #[allow(clippy::cast_possible_truncation)]
                         let page_size = PAGE_SIZE as usize; // usize >= u64 on 64-bit
-                        entry[page] =
-                            crc_fast::crc32_iscsi(&data[slice_start..slice_start + page_size]);
+                        entry[page] = crc_fast::crc32_iscsi(
+                            &data[slice_start..slice_start + page_size],
+                        );
                     } else if end > page_start && offset < page_end {
                         entry[page] = 0;
                     }
@@ -1271,8 +1198,9 @@ impl CacheInner {
                         let slice_start = (page_start - offset) as usize; // usize >= u64 on 64-bit
                         #[allow(clippy::cast_possible_truncation)]
                         let page_size = PAGE_SIZE as usize; // usize >= u64 on 64-bit
-                        crcs[page] =
-                            crc_fast::crc32_iscsi(&data[slice_start..slice_start + page_size]);
+                        crcs[page] = crc_fast::crc32_iscsi(
+                            &data[slice_start..slice_start + page_size],
+                        );
                     } else if end > page_start && offset < page_end {
                         crcs[page] = 0;
                     }
@@ -1421,12 +1349,9 @@ impl CacheInner {
     /// (`block_counters::lemma_a_block_move_keeps_the_counters_equal`, with `recount` at the open).
     #[inline]
     pub(super) fn count_move(&self, from: u8, to: u8) {
-        use glidefs_kernels::block_counters::{Step, move_delta};
+        use glidefs_kernels::block_counters::{move_delta, Step};
         let d = move_delta(from, to);
-        for (counter, step) in [
-            (&self.dirty_block_count, d.dirty),
-            (&self.syncing_block_count, d.syncing),
-        ] {
+        for (counter, step) in [(&self.dirty_block_count, d.dirty), (&self.syncing_block_count, d.syncing)] {
             match step {
                 Step::Up => {
                     counter.fetch_add(1, Ordering::Release);
@@ -1516,14 +1441,8 @@ impl CacheInner {
     #[inline]
     pub(super) fn evict_synced(&self, _drained: &Drained<'_>, idx: usize, covered: bool) -> bool {
         // The kernel's decision (`promote::evict_admitted`): with the data-file write lock held, so that no promoter's claimed state flips under it.
-        let pinned = glidefs_kernels::promote::is_pinned(
-            self.zc_pins.lock().get(&idx).copied().unwrap_or(0),
-        );
-        let admitted = glidefs_kernels::promote::evict_admitted(
-            self.data_file.is_locked_exclusive(),
-            covered,
-            pinned,
-        );
+        let pinned = glidefs_kernels::promote::is_pinned(self.zc_pins.lock().get(&idx).copied().unwrap_or(0));
+        let admitted = glidefs_kernels::promote::evict_admitted(self.data_file.is_locked_exclusive(), covered, pinned);
         if self.state_map.evict_synced(idx, admitted) {
             self.count_move(SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT);
             self.evicted_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1571,7 +1490,7 @@ impl CacheInner {
         end_block: u64,
         require_promotion: bool,
     ) -> Result<(), super::CacheError> {
-        use crate::block::block_map::{SparseBlockState, phase_of_raw};
+        use crate::block::block_map::{phase_of_raw, SparseBlockState};
         use glidefs_kernels::flush_kernel::Phase;
         use glidefs_kernels::promote::{self, CopyV, ReadV, WaitV};
 
@@ -1596,19 +1515,17 @@ impl CacheInner {
 
         let ffp = ff.is_some();
         // Allocate once, reuse across blocks (avoids per-block 128KB alloc churn).
-        let mut buf = if ffp {
-            vec![0u8; block_size as usize]
-        } else {
-            Vec::new()
-        };
+        let mut buf = if ffp { vec![0u8; block_size as usize] } else { Vec::new() };
         for block in start_block..=end_block {
             let idx = block as usize;
             if idx >= self.num_blocks {
                 continue;
             }
             let offset = block * block_size;
-            let valid =
-                std::cmp::min(block_size, self.config.device_size.saturating_sub(offset)) as usize;
+            let valid = std::cmp::min(
+                block_size,
+                self.config.device_size.saturating_sub(offset),
+            ) as usize;
             if valid == 0 {
                 continue;
             }
@@ -1632,9 +1549,7 @@ impl CacheInner {
             let mut reread = false;
             loop {
                 // The state and whether the slot is held, read in one critical section of the claim map (as the model's read step).
-                let (state, claimed) = self
-                    .promote_claim
-                    .with_presence(idx, |claimed| (self.state_map.get(idx), claimed));
+                let (state, claimed) = self.promote_claim.with_presence(idx, |claimed| (self.state_map.get(idx), claimed));
                 #[cfg(feature = "test-utils")]
                 {
                     let sp = self.promote_sync.lock().clone();
@@ -1662,24 +1577,17 @@ impl CacheInner {
                     let released = self.promote_claim.wait_for_release(idx, deadline);
                     match promote::after_wait(released, require_promotion) {
                         WaitV::Bail => {
-                            tracing::warn!(
-                                block = idx,
-                                "promote: still waiting for the block's promote claim"
-                            );
+                            tracing::warn!(block = idx, "promote: still waiting for the block's promote claim");
                             // Refuse to proceed on an unverified block: the caller re-backfills from S3. Erring is recoverable; proceeding
                             // can corrupt.
                             return Err(super::CacheError::BlockEvicted);
                         }
                         WaitV::Recheck => {
                             if !released {
-                                tracing::warn!(
-                                    block = idx,
-                                    "promote: still waiting for the block's promote claim"
-                                );
+                                tracing::warn!(block = idx, "promote: still waiting for the block's promote claim");
                                 // Plain writers have no retry path and must not proceed unpromoted. The holder needs only a disk read and
                                 // write and drops its claim through a RAII guard: a slow disk delays this write, it does not fail it.
-                                deadline =
-                                    std::time::Instant::now() + std::time::Duration::from_secs(5);
+                                deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                             }
                             reread = true;
                             continue;
@@ -1700,11 +1608,7 @@ impl CacheInner {
                         self.claim.release_token(self.idx, self.token);
                     }
                 }
-                let _guard = ClaimGuard {
-                    claim: &self.promote_claim,
-                    idx,
-                    token,
-                };
+                let _guard = ClaimGuard { claim: &self.promote_claim, idx, token };
 
                 // `state` was read before the claim, and a holder releases the claim as soon as it has promoted (DIRTY), before its caller's
                 // WRITE_FIXED / pwrite lands. Winning the claim after such a holder and acting on that stale `state` would copy the flushing
@@ -1753,15 +1657,8 @@ impl CacheInner {
                     // NOT_PRESENT) for a SYNCING block: the CAS fails harmlessly, the pwrite we already landed is still correct in the active
                     // file and the write's own commit dirties the block.
                     let unlogged = Unlogged::enter(&self.unlogged_appends);
-                    let from = if seen == Phase::Syncing {
-                        SparseBlockState::SYNCING
-                    } else {
-                        SparseBlockState::NOT_PRESENT
-                    };
-                    let dirtied = self
-                        .state_map
-                        .cas(idx, from, SparseBlockState::DIRTY)
-                        .is_ok();
+                    let from = if seen == Phase::Syncing { SparseBlockState::SYNCING } else { SparseBlockState::NOT_PRESENT };
+                    let dirtied = self.state_map.cas(idx, from, SparseBlockState::DIRTY).is_ok();
                     if dirtied {
                         self.count_move(from, SparseBlockState::DIRTY);
                     }
@@ -1772,11 +1669,7 @@ impl CacheInner {
                 // live lands before any such write can, and one that does not retries.
                 let (verdict, locked) = self.promote_claim.with_claim(idx, token, |live| {
                     let v = promote::copy_verdict(seen, zero, require_promotion, live);
-                    let landed = if v == CopyV::CopyLocked {
-                        copy.take().map(|f| f())
-                    } else {
-                        None
-                    };
+                    let landed = if v == CopyV::CopyLocked { copy.take().map(|f| f()) } else { None };
                     (v, landed)
                 });
                 let landed = match verdict {
@@ -1793,20 +1686,12 @@ impl CacheInner {
                     CopyV::CopyLocked => locked,
                     CopyV::Copy => copy.take().map(|f| f()),
                 };
-                let Some(landed) = landed else {
-                    return Err(super::CacheError::BlockEvicted);
-                };
+                let Some(landed) = landed else { return Err(super::CacheError::BlockEvicted) };
                 let (unlogged, dirtied) = landed?;
                 let appended = if dirtied {
                     let mut batch = Vec::new();
-                    crate::block::wal::serialize_entry(
-                        &mut batch,
-                        idx as u64,
-                        self.sequence.next(),
-                    );
-                    self.wal
-                        .append_batch(&mut batch)
-                        .and_then(|()| self.wal.flush())
+                    crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
+                    self.wal.append_batch(&mut batch).and_then(|()| self.wal.flush())
                 } else {
                     Ok(())
                 };
@@ -1836,10 +1721,7 @@ impl CacheInner {
     /// The data of every block the snapshot names is made durable first (`durability::checkpoint_data_plan`), after the blocks are collected: a
     /// durable DIRTY mark over data that never reached the disk reads zeros where the store holds an older value (H-2). `data_lock_wait` bounds
     /// the wait for the data file's lock (a caller that holds the WAL guard must not block behind a queued writer); `None` waits.
-    pub(super) fn save_block_states(
-        &self,
-        data_lock_wait: Option<std::time::Duration>,
-    ) -> Result<(u64, u64), CacheError> {
+    pub(super) fn save_block_states(&self, data_lock_wait: Option<std::time::Duration>) -> Result<(u64, u64), CacheError> {
         let covered_seq = self.sequence.current();
         // Read BEFORE the state map is serialized: every eviction counted here changed its block's state before it was counted, so the
         // snapshot shows it. An eviction counted later is not claimed as covered.
@@ -1925,8 +1807,7 @@ impl CacheInner {
         }
 
         // The `.meta` naming these evictions is in place: the flushing file is no longer the only way back for them.
-        self.checkpointed_epoch
-            .fetch_max(evicted_at_snapshot, Ordering::AcqRel);
+        self.checkpointed_epoch.fetch_max(evicted_at_snapshot, Ordering::AcqRel);
 
         let present_count = entry_count;
         debug!(
@@ -1939,10 +1820,7 @@ impl CacheInner {
     }
 
     /// Sync the data files a snapshot's blocks live in, as `durability::checkpoint_data_plan` says.
-    pub(super) fn sync_data_for_snapshot(
-        &self,
-        wait: Option<std::time::Duration>,
-    ) -> std::io::Result<()> {
+    pub(super) fn sync_data_for_snapshot(&self, wait: Option<std::time::Duration>) -> std::io::Result<()> {
         let df = match wait {
             None => Some(self.data_file.read()),
             Some(d) => self.data_file.try_read_for(d),
@@ -1954,10 +1832,7 @@ impl CacheInner {
             ));
         };
         let rotated = self.flushing_file.lock().clone();
-        let plan = glidefs_kernels::durability::checkpoint_data_plan(
-            rotated.is_some(),
-            self.rotated_synced.load(Ordering::Acquire),
-        );
+        let plan = glidefs_kernels::durability::checkpoint_data_plan(rotated.is_some(), self.rotated_synced.load(Ordering::Acquire));
         if plan.active {
             df.sync_all()?;
         }
@@ -1987,9 +1862,7 @@ impl CacheInner {
         let _ck = self.ckpt_lock.lock();
         let (_, rename_epoch) = self.save_block_states(None)?;
         if self.dir_synced_epoch.load(Ordering::Acquire) < rename_epoch {
-            return Err(CacheError::Io(std::io::Error::other(
-                "metadata rename not yet durable: directory fsync failed",
-            )));
+            return Err(CacheError::Io(std::io::Error::other("metadata rename not yet durable: directory fsync failed")));
         }
         Ok(())
     }

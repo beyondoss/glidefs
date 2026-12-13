@@ -11,11 +11,7 @@ use std::sync::Arc;
 
 /// The production S3 backend over the fault store: the same `ObjectMetaStore` that runs on S3 Standard.
 fn meta(s: FaultStore) -> Arc<dyn MetaStore> {
-    Arc::new(ObjectMetaStore::new(
-        Arc::new(s.clone()),
-        Arc::new(s),
-        Path::from("c"),
-    ))
+    Arc::new(ObjectMetaStore::new(Arc::new(s.clone()), Arc::new(s), Path::from("c")))
 }
 
 fn backend(s: FaultStore) -> Arc<dyn ContractStore> {
@@ -29,11 +25,7 @@ fn fresh(faults: Faults, mutant: Option<Mutant>) -> impl FnMut(u64) -> Arc<dyn C
 /// (a) the in-memory store, with seeded 503s, delays, timeouts before and after the apply: every history is linearizable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_in_memory_store_conforms_under_faults() {
-    let cfg = SuiteCfg {
-        histories: 120,
-        metastore: true,
-        ..SuiteCfg::CI
-    };
+    let cfg = SuiteCfg { histories: 120, metastore: true, ..SuiteCfg::CI };
     let stores = std::sync::Mutex::new(Vec::new());
     let sum = conformance(cfg, |seed| {
         let s = FaultStore::new(seed, Faults::SOME, None);
@@ -43,41 +35,18 @@ async fn the_in_memory_store_conforms_under_faults() {
     .await
     .unwrap_or_else(|v| panic!("the in-memory store broke the contract:\n{}", v.0));
     let n = |f: fn(&super::fault_store::Stats) -> &std::sync::atomic::AtomicU64| -> u64 {
-        stores
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|s| f(s.stats()).load(std::sync::atomic::Ordering::Relaxed))
-            .sum()
+        stores.lock().unwrap().iter().map(|s| f(s.stats()).load(std::sync::atomic::Ordering::Relaxed)).sum()
     };
-    assert!(
-        n(|s| &s.rejected_503) > 0 && n(|s| &s.timeout_before) > 0 && n(|s| &s.timeout_after) > 0,
-        "a fault kind never fired"
-    );
+    assert!(n(|s| &s.rejected_503) > 0 && n(|s| &s.timeout_before) > 0 && n(|s| &s.timeout_after) > 0, "a fault kind never fired");
     // the faults really fired, or the run proved nothing about them
-    assert!(
-        sum.ambiguous >= 20,
-        "only {} ambiguous calls in {} histories",
-        sum.ambiguous,
-        sum.histories
-    );
+    assert!(sum.ambiguous >= 20, "only {} ambiguous calls in {} histories", sum.ambiguous, sum.histories);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_in_memory_store_conforms_without_faults() {
-    let cfg = SuiteCfg {
-        histories: 60,
-        seed: 5000,
-        metastore: true,
-        ..SuiteCfg::CI
-    };
-    let sum = conformance(cfg, fresh(Faults::NONE, None))
-        .await
-        .unwrap_or_else(|v| panic!("{}", v.0));
-    assert_eq!(
-        sum.ambiguous, 0,
-        "a store with no faults answered ambiguously"
-    );
+    let cfg = SuiteCfg { histories: 60, seed: 5000, metastore: true, ..SuiteCfg::CI };
+    let sum = conformance(cfg, fresh(Faults::NONE, None)).await.unwrap_or_else(|v| panic!("{}", v.0));
+    assert_eq!(sum.ambiguous, 0, "a store with no faults answered ambiguously");
 }
 
 /// Each mutant store breaks one clause; the suite must go red on it. Its faults are on: a red that needs none would also be red
@@ -88,37 +57,14 @@ async fn every_mutant_store_makes_the_suite_red() {
     for m in Mutant::ALL {
         // few keys: the racing mutants need two writers on one key
         // the object store's own calls (a ranged read, a multipart create, an overwrite) are not MetaStore operations; #237's suite covers them
-        if matches!(
-            m,
-            Mutant::ListReversed
-                | Mutant::RangeOffByOne
-                | Mutant::MultipartIgnoresCondition
-                | Mutant::MultipartCondAtInitiate
-        ) {
+        if matches!(m, Mutant::ListReversed | Mutant::RangeOffByOne | Mutant::MultipartIgnoresCondition | Mutant::MultipartCondAtInitiate) {
             continue;
         }
-        let cfg = SuiteCfg {
-            histories: 200,
-            seed: 9000,
-            nkeys: 3,
-            metastore: true,
-            ..SuiteCfg::CI
-        };
+        let cfg = SuiteCfg { histories: 200, seed: 9000, nkeys: 3, metastore: true, ..SuiteCfg::CI };
         // red under the CI spec AND under the S3 spec (C14: a 409 on a create is admitted only behind a delete)
-        let s3 = SuiteCfg {
-            spec: SpecCfg {
-                lost_retry_rejects: false,
-                conflict_409: true,
-            },
-            ..cfg
-        };
-        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m)))
-            .await
-            .is_err()
-            && conformance(s3, fresh(Faults::SOME, Some(m))).await.is_err();
-        let red_scenario = stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(m))(1), 1 << 40)
-            .await
-            .is_err();
+        let s3 = SuiteCfg { spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..cfg };
+        let red_suite = conformance(cfg, fresh(Faults::SOME, Some(m))).await.is_err() && conformance(s3, fresh(Faults::SOME, Some(m))).await.is_err();
+        let red_scenario = stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(m))(1), 1 << 40).await.is_err();
         if !red_suite && !red_scenario {
             green.push(m);
         }
@@ -128,17 +74,8 @@ async fn every_mutant_store_makes_the_suite_red() {
 
 #[tokio::test]
 async fn a_stale_incarnation_cas_is_refused() {
-    stale_incarnation_is_refused(&*fresh(Faults::NONE, None)(7), 1 << 40)
-        .await
-        .unwrap();
-    assert!(
-        stale_incarnation_is_refused(
-            &*fresh(Faults::NONE, Some(Mutant::EtagRestartsAfterDelete))(7),
-            1 << 40
-        )
-        .await
-        .is_err()
-    );
+    stale_incarnation_is_refused(&*fresh(Faults::NONE, None)(7), 1 << 40).await.unwrap();
+    assert!(stale_incarnation_is_refused(&*fresh(Faults::NONE, Some(Mutant::EtagRestartsAfterDelete))(7), 1 << 40).await.is_err());
 }
 
 /// The value bound is the trait's, not a backend's: an oversized value is refused (never truncated, never ambiguous), and so is a key no
@@ -148,26 +85,12 @@ async fn an_oversized_value_and_an_invalid_key_are_refused_not_ambiguous() {
     use glidefs::metastore::{Failure, OBJECT_MAX_VALUE_BYTES as MAX_VALUE_BYTES};
     let m = meta(FaultStore::new(1, Faults::NONE, None));
     let big = bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES + 1]);
-    assert!(matches!(
-        m.create("k", big.clone()).await,
-        Err(Failure::Refused(_))
-    ));
-    assert!(matches!(
-        m.put_if("k", "e", big).await,
-        Err(Failure::Refused(_))
-    ));
+    assert!(matches!(m.create("k", big.clone()).await, Err(Failure::Refused(_))));
+    assert!(matches!(m.put_if("k", "e", big).await, Err(Failure::Refused(_))));
     for bad in ["", "a//b", "a/../b", "/a"] {
-        assert!(
-            matches!(m.get(bad).await, Err(Failure::Refused(_))),
-            "{bad:?}"
-        );
+        assert!(matches!(m.get(bad).await, Err(Failure::Refused(_))), "{bad:?}");
     }
-    assert!(
-        m.create("k", bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES]))
-            .await
-            .is_ok(),
-        "the bound itself is accepted"
-    );
+    assert!(m.create("k", bytes::Bytes::from(vec![7u8; MAX_VALUE_BYTES])).await.is_ok(), "the bound itself is accepted");
 }
 
 /// The list is by whole segment and complete: `a/b` is under `a`, `ab` is not, and `""` is everything.
@@ -182,10 +105,7 @@ async fn a_list_is_by_whole_segment_and_complete() {
         v
     };
     assert_eq!(sorted(m.list("a").await.unwrap()), ["a/b", "a/c/d"]);
-    assert_eq!(
-        sorted(m.list("").await.unwrap()),
-        ["a/b", "a/c/d", "ab", "z"]
-    );
+    assert_eq!(sorted(m.list("").await.unwrap()), ["a/b", "a/c/d", "ab", "z"]);
     assert!(m.list("q").await.unwrap().is_empty());
 }
 
@@ -199,12 +119,8 @@ mod probe_tests {
     #[tokio::test]
     async fn the_probe_passes_a_store_that_keeps_the_contract_and_leaves_nothing() {
         let m = meta(FaultStore::new(3, Faults::NONE, None));
-        run_once(m.as_ref(), "dir")
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
-        run_once(m.as_ref(), "dir")
-            .await
-            .unwrap_or_else(|e| panic!("{e}"));
+        run_once(m.as_ref(), "dir").await.unwrap_or_else(|e| panic!("{e}"));
+        run_once(m.as_ref(), "dir").await.unwrap_or_else(|e| panic!("{e}"));
         assert!(m.list("").await.unwrap().is_empty(), "the probe left a key");
     }
 
@@ -212,35 +128,17 @@ mod probe_tests {
     /// checks, and a key some other run owns is left alone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_probes_at_once_on_one_store_both_pass_and_touch_only_their_own_keys() {
-        let m = meta(FaultStore::new(
-            9,
-            Faults {
-                p_503: 0.0,
-                p_timeout_before: 0.0,
-                p_timeout_after: 0.0,
-                max_delay_us: 300,
-            },
-            None,
-        ));
+        let m = meta(FaultStore::new(9, Faults { p_503: 0.0, p_timeout_before: 0.0, p_timeout_after: 0.0, max_delay_us: 300 }, None));
         let foreign = bytes::Bytes::from_static(b"another run's");
-        let glidefs::metastore::Created::Created(_) =
-            m.create("dir/other-run/probe", foreign).await.unwrap()
-        else {
-            panic!("create")
-        };
+        let glidefs::metastore::Created::Created(_) = m.create("dir/other-run/probe", foreign).await.unwrap() else { panic!("create") };
         let probes = (0..8).map(|_| {
             let m = m.clone();
             tokio::spawn(async move { run_once(m.as_ref(), "dir").await })
         });
         for r in futures::future::join_all(probes).await {
-            r.unwrap()
-                .unwrap_or_else(|e| panic!("a concurrent probe failed: {e}"));
+            r.unwrap().unwrap_or_else(|e| panic!("a concurrent probe failed: {e}"));
         }
-        assert_eq!(
-            m.list("").await.unwrap(),
-            vec!["dir/other-run/probe".to_string()],
-            "a probe removed a key it did not create, or left its own"
-        );
+        assert_eq!(m.list("").await.unwrap(), vec!["dir/other-run/probe".to_string()], "a probe removed a key it did not create, or left its own");
     }
 
     /// A probe whose key already stands (a 64-bit id collision with another node's live probe) is refused at its create and leaves that key
@@ -250,32 +148,18 @@ mod probe_tests {
         struct Collides(Arc<dyn MetaStore>, std::sync::Mutex<Option<String>>);
         #[async_trait::async_trait]
         impl MetaStore for Collides {
-            async fn create(
-                &self,
-                k: &str,
-                v: bytes::Bytes,
-            ) -> glidefs::metastore::Result<glidefs::metastore::Created> {
+            async fn create(&self, k: &str, v: bytes::Bytes) -> glidefs::metastore::Result<glidefs::metastore::Created> {
                 *self.1.lock().unwrap() = Some(k.to_string());
-                self.0
-                    .create(k, bytes::Bytes::from_static(b"theirs"))
-                    .await?;
+                self.0.create(k, bytes::Bytes::from_static(b"theirs")).await?;
                 self.0.create(k, v).await
             }
-            async fn put_if(
-                &self,
-                k: &str,
-                e: &str,
-                v: bytes::Bytes,
-            ) -> glidefs::metastore::Result<glidefs::metastore::Cas> {
+            async fn put_if(&self, k: &str, e: &str, v: bytes::Bytes) -> glidefs::metastore::Result<glidefs::metastore::Cas> {
                 self.0.put_if(k, e, v).await
             }
             async fn delete_if(&self, k: &str, e: &str) -> glidefs::metastore::Result<bool> {
                 self.0.delete_if(k, e).await
             }
-            async fn get(
-                &self,
-                k: &str,
-            ) -> glidefs::metastore::Result<Option<glidefs::metastore::Versioned>> {
+            async fn get(&self, k: &str) -> glidefs::metastore::Result<Option<glidefs::metastore::Versioned>> {
                 self.0.get(k).await
             }
             async fn list(&self, p: &str) -> glidefs::metastore::Result<Vec<String>> {
@@ -290,37 +174,18 @@ mod probe_tests {
         }
         let m = meta(FaultStore::new(4, Faults::NONE, None));
         let c = Collides(m.clone(), Default::default());
-        assert!(
-            run_once(&c, "dir").await.is_err(),
-            "a create answering exists must fail the probe"
-        );
+        assert!(run_once(&c, "dir").await.is_err(), "a create answering exists must fail the probe");
         let key = c.1.lock().unwrap().clone().expect("the probe created");
-        let g = m
-            .get(&key)
-            .await
-            .unwrap()
-            .expect("the other probe's key was removed");
+        let g = m.get(&key).await.unwrap().expect("the other probe's key was removed");
         assert_eq!(g.value, bytes::Bytes::from_static(b"theirs"));
     }
 
     /// A store that does not answer is waited out, and the probe then passes: seeded 503s and timeouts before and after the apply.
     #[tokio::test]
     async fn the_probe_waits_out_a_store_that_does_not_answer() {
-        let m = meta(FaultStore::new(
-            11,
-            Faults {
-                p_503: 0.04,
-                p_timeout_before: 0.03,
-                p_timeout_after: 0.05,
-                max_delay_us: 100,
-            },
-            None,
-        ));
+        let m = meta(FaultStore::new(11, Faults { p_503: 0.04, p_timeout_before: 0.03, p_timeout_after: 0.05, max_delay_us: 100 }, None));
         let q = Duration::from_millis(1);
-        tokio::time::timeout(Duration::from_secs(60), startup(m.as_ref(), "dir", q, q))
-            .await
-            .expect("no hang")
-            .unwrap_or_else(|e| panic!("{e}"));
+        tokio::time::timeout(Duration::from_secs(60), startup(m.as_ref(), "dir", q, q)).await.expect("no hang").unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// Each mutant that breaks a clause the probe checks on a quiet key is refused, naming that clause, counted.
@@ -344,11 +209,7 @@ mod probe_tests {
                 matches!(e.downcast_ref::<ProbeError>(), Some(ProbeError::Refused { clause: c, .. }) if *c == clause),
                 "{mutant:?}: {e}"
             );
-            assert_eq!(
-                refused(clause),
-                before + 1,
-                "{mutant:?}: the refusal is counted"
-            );
+            assert_eq!(refused(clause), before + 1, "{mutant:?}: the refusal is counted");
         }
     }
 }
@@ -364,30 +225,15 @@ mod live_tests {
     /// The leg's history count: the env may only LOWER it. 20 histories are 720 calls; with a create's readback and the cleanup they stay
     /// under `live::BUDGET` requests, which the leg enforces (it panics past it).
     fn histories(max: usize) -> usize {
-        std::env::var("STORE_CONTRACT_HISTORIES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(max)
-            .min(max)
+        std::env::var("STORE_CONTRACT_HISTORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(max).min(max)
     }
     /// The production client makes ONE attempt per call (`max_retries` 0): an answer is never the rejection of its own landed retry
     /// (C10 second half does not arise); a 409 on a create is a concurrent delete, which the adapter reports as the spec's C11.
     fn s3_cfg() -> SuiteCfg {
-        SuiteCfg {
-            histories: histories(20),
-            metastore: true,
-            spec: SpecCfg {
-                lost_retry_rejects: false,
-                conflict_409: true,
-            },
-            ..SuiteCfg::CI
-        }
+        SuiteCfg { histories: histories(20), metastore: true, spec: SpecCfg { lost_retry_rejects: false, conflict_409: true }, ..SuiteCfg::CI }
     }
     /// Run `body`; then ALWAYS `cleanup`, whether `body` passed or panicked; then give `body`'s result back.
-    async fn guarded<T>(
-        body: impl std::future::Future<Output = T>,
-        cleanup: impl std::future::Future<Output = ()>,
-    ) -> T {
+    async fn guarded<T>(body: impl std::future::Future<Output = T>, cleanup: impl std::future::Future<Output = ()>) -> T {
         let r = std::panic::AssertUnwindSafe(body).catch_unwind().await;
         cleanup.await;
         match r {
@@ -401,62 +247,25 @@ mod live_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: S3 Standard (BEYOND_S3_TEST_BUCKET)"]
     async fn live_s3_standard_conforms() {
-        let (bucket, run, budget) = (
-            env("BEYOND_S3_TEST_BUCKET"),
-            live::run_id(),
-            Arc::new(live::Budget::default()),
-        );
+        let (bucket, run, budget) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id(), Arc::new(live::Budget::default()));
         guarded(
             async {
-                let sum = conformance(s3_cfg(), |seed| {
-                    Arc::new(MetaBackend(live::s3(
-                        &bucket,
-                        &run,
-                        &format!("h{seed}"),
-                        &budget,
-                    )))
-                })
-                .await
-                .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
-                eprintln!(
-                    "S3 Standard: {sum:?}; requests spent so far: {}",
-                    budget.used()
-                );
-                assert!(
-                    sum.ambiguous * 5 <= sum.calls,
-                    "a run of mostly errors proves nothing: {sum:?}"
-                );
+                let sum = conformance(s3_cfg(), |seed| Arc::new(MetaBackend(live::s3(&bucket, &run, &format!("h{seed}"), &budget))))
+                    .await
+                    .unwrap_or_else(|v| panic!("S3 Standard broke the contract:\n{}", v.0));
+                eprintln!("S3 Standard: {sum:?}; requests spent so far: {}", budget.used());
+                assert!(sum.ambiguous * 5 <= sum.calls, "a run of mostly errors proves nothing: {sum:?}");
                 sum.at_least(&KINDS, 3).unwrap_or_else(|e| panic!("{e}"));
-                stale_incarnation_is_refused(
-                    &MetaBackend(live::s3(&bucket, &run, "inc", &budget)),
-                    1 << 41,
-                )
-                .await
-                .unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
+                stale_incarnation_is_refused(&MetaBackend(live::s3(&bucket, &run, "inc", &budget)), 1 << 41).await.unwrap_or_else(|e| panic!("S3 Standard, stale incarnation: {e}"));
                 // ABA, characterized (E-s3-etag-content): an S3 ETag names content, so a re-created key with IDENTICAL bytes has the old
                 // ETag and a stale put_if lands. A layout therefore never writes the same bytes twice (its values carry an incarnation).
                 let m = live::s3(&bucket, &run, "aba", &budget);
                 let same = bytes::Bytes::from_static(b"same bytes");
-                let Created::Created(e1) = m.create("k", same.clone()).await.unwrap() else {
-                    panic!("create")
-                };
+                let Created::Created(e1) = m.create("k", same.clone()).await.unwrap() else { panic!("create") };
                 assert!(m.delete_if("k", &e1).await.unwrap());
-                let Created::Created(e2) = m.create("k", same.clone()).await.unwrap() else {
-                    panic!("re-create")
-                };
-                assert_eq!(
-                    e1, e2,
-                    "S3 gave identical bytes two ETags: the ABA note is stale"
-                );
-                assert!(
-                    matches!(
-                        m.put_if("k", &e1, bytes::Bytes::from_static(b"other"))
-                            .await
-                            .unwrap(),
-                        Cas::Put(_)
-                    ),
-                    "a stale ETag with identical content lands on S3"
-                );
+                let Created::Created(e2) = m.create("k", same.clone()).await.unwrap() else { panic!("re-create") };
+                assert_eq!(e1, e2, "S3 gave identical bytes two ETags: the ABA note is stale");
+                assert!(matches!(m.put_if("k", &e1, bytes::Bytes::from_static(b"other")).await.unwrap(), Cas::Put(_)), "a stale ETag with identical content lands on S3");
             },
             live::clean_run(&bucket, &run),
         )
@@ -467,11 +276,7 @@ mod live_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "live: the startup probe (BEYOND_S3_TEST_BUCKET)"]
     async fn live_startup_probe_passes() {
-        let (bucket, run, budget) = (
-            env("BEYOND_S3_TEST_BUCKET"),
-            live::run_id(),
-            Arc::new(live::Budget::default()),
-        );
+        let (bucket, run, budget) = (env("BEYOND_S3_TEST_BUCKET"), live::run_id(), Arc::new(live::Budget::default()));
         guarded(
             async {
                 let store = live::s3(&bucket, &run, "probe", &budget);
@@ -537,17 +342,9 @@ mod live {
 
     /// S3 Standard under `glidefs-store-contract/{run}/{ns}/`.
     pub fn s3(bucket: &str, run: &str, ns: &str, budget: &Arc<Budget>) -> Arc<dyn MetaStore> {
-        let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}/{ns}")
-            .parse()
-            .unwrap();
-        let inner: Arc<dyn MetaStore> = Arc::new(
-            ObjectMetaStore::s3(&url, vec![("aws_region".into(), region())], None, None)
-                .expect("the production store builder"),
-        );
-        Arc::new(Counted {
-            inner,
-            budget: budget.clone(),
-        })
+        let url: url::Url = format!("s3://{bucket}/glidefs-store-contract/{run}/{ns}").parse().unwrap();
+        let inner: Arc<dyn MetaStore> = Arc::new(ObjectMetaStore::s3(&url, vec![("aws_region".into(), region())], None, None).expect("the production store builder"));
+        Arc::new(Counted { inner, budget: budget.clone() })
     }
 
     /// Remove every key of the run, and fail (panic) if any is left or any removal failed: a leak is a finding.
@@ -555,11 +352,7 @@ mod live {
         // its own budget: a leg that died over its cap must still clean up (one request per key, bounded by what the leg wrote)
         let store = s3(bucket, run, "", &Arc::new(Budget::default()));
         let mut failed = Vec::new();
-        for k in store
-            .list("")
-            .await
-            .unwrap_or_else(|e| panic!("cleanup of run {run}: list failed: {e}"))
-        {
+        for k in store.list("").await.unwrap_or_else(|e| panic!("cleanup of run {run}: list failed: {e}")) {
             match store.get(&k).await {
                 Ok(Some(Versioned { etag, .. })) => {
                     if let Err(e) = store.delete_if(&k, &etag).await {
@@ -570,14 +363,8 @@ mod live {
                 Err(e) => failed.push(format!("{k}: {e}")),
             }
         }
-        let left = store
-            .list("")
-            .await
-            .unwrap_or_else(|e| panic!("cleanup of run {run}: list failed: {e}"));
-        assert!(
-            failed.is_empty() && left.is_empty(),
-            "cleanup of run {run} left {} keys; failures: {failed:?}",
-            left.len()
-        );
+        let left = store.list("").await.unwrap_or_else(|e| panic!("cleanup of run {run}: list failed: {e}"));
+        assert!(failed.is_empty() && left.is_empty(), "cleanup of run {run} left {} keys; failures: {failed:?}", left.len());
     }
+    
 }

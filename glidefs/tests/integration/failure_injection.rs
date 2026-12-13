@@ -20,9 +20,9 @@ use object_store::{
 use tempfile::TempDir;
 
 use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
-use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::state::Active;
 use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
@@ -198,8 +198,7 @@ async fn create_test_cache(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store =
-        ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -238,8 +237,7 @@ async fn create_reader_from_manifest(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store =
-        ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
 
     // Fetch VolumeManifest from S3
     let (manifest_bytes, _etag) = content_store
@@ -264,7 +262,8 @@ async fn create_reader_from_manifest(
 
     // open_fresh_active creates a WriteCache with an empty local block map.
     // read resolves remote data via VolumeManifest + PackIndexCache.
-    let cache = WriteCache::open_fresh_active(config).expect("Failed to open fresh active cache");
+    let cache = WriteCache::open_fresh_active(config)
+        .expect("Failed to open fresh active cache");
 
     (
         Arc::new(cache),
@@ -295,7 +294,9 @@ async fn test_s3_failure_during_sync_marks_blocks_dirty() {
     // Write some blocks
     for i in 0..5 {
         let data = vec![i as u8; BLOCK_SIZE];
-        cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &data)
+            .unwrap();
     }
 
     assert_eq!(cache.dirty_block_count(), 5, "Should have 5 dirty blocks");
@@ -346,23 +347,15 @@ async fn test_s3_failure_during_read_returns_error() {
 
     // First, write data to S3 successfully
     let writer_dir = TempDir::new().unwrap();
-    let (
-        writer_cache,
-        writer_content_store,
-        writer_pack_index_cache,
-        writer_volume_manifest,
-        _writer_clean_cache,
-        _,
-    ) = create_test_cache(&writer_dir, "vol1", Arc::clone(&s3)).await;
+    let (writer_cache, writer_content_store, writer_pack_index_cache, writer_volume_manifest, _writer_clean_cache, _) =
+        create_test_cache(&writer_dir, "vol1", Arc::clone(&s3)).await;
 
     let data = vec![0xAB; BLOCK_SIZE];
-    writer_cache.write(0, &data).unwrap();
     writer_cache
-        .flush_to_s3(
-            &writer_content_store,
-            &writer_pack_index_cache,
-            &writer_volume_manifest,
-        )
+        .write(0, &data)
+        .unwrap();
+    writer_cache
+        .flush_to_s3(&writer_content_store, &writer_pack_index_cache, &writer_volume_manifest)
         .await
         .unwrap();
     drop(writer_cache);
@@ -370,14 +363,8 @@ async fn test_s3_failure_during_read_returns_error() {
     // Create a fresh reader from the volume manifest. read resolves
     // remote data via VolumeManifest + PackIndexCache.
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
 
     // Enable S3 failures
     s3.set_fail_gets(true);
@@ -456,14 +443,8 @@ async fn test_write_during_sync_preserves_new_data() {
     // Verify S3 has the new data by reading from a cold reader
     drop(cache);
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
 
     let s3_data = reader_cache
         .read(
@@ -566,7 +547,9 @@ async fn test_zero_blocks_produce_tombstones() {
     // First, write non-zero data so that subsequent zero writes need tombstones.
     let nonzero = vec![0xAA; BLOCK_SIZE];
     for i in 0..10 {
-        cache.write(i as u64 * BLOCK_SIZE as u64, &nonzero).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &nonzero)
+            .unwrap();
     }
     cache
         .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
@@ -576,7 +559,9 @@ async fn test_zero_blocks_produce_tombstones() {
     // Now overwrite with zero blocks
     let zeros = vec![0u8; BLOCK_SIZE];
     for i in 0..10 {
-        cache.write(i as u64 * BLOCK_SIZE as u64, &zeros).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &zeros)
+            .unwrap();
     }
 
     // Flush to S3
@@ -615,7 +600,9 @@ async fn test_mixed_zero_nonzero_batch() {
         } else {
             vec![0xAB; BLOCK_SIZE] // Non-zero block
         };
-        cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &data)
+            .unwrap();
     }
 
     // Flush
@@ -627,14 +614,8 @@ async fn test_mixed_zero_nonzero_batch() {
     // Verify by reading from a cold reader
     drop(cache);
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
 
     for i in 0..10 {
         let data = reader_cache
@@ -676,7 +657,9 @@ async fn test_data_integrity_after_failure_recovery() {
     for i in 0..20u8 {
         let data: Vec<u8> = (0..BLOCK_SIZE).map(|j| i.wrapping_add(j as u8)).collect();
         expected_data.push(data.clone());
-        cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &data)
+            .unwrap();
     }
 
     // Enable S3 failures and attempt flush
@@ -702,14 +685,8 @@ async fn test_data_integrity_after_failure_recovery() {
     // Verify from a cold reader
     drop(cache);
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
 
     for (i, expected) in expected_data.iter().enumerate() {
         let data = reader_cache
@@ -748,7 +725,9 @@ async fn test_concurrent_drain_safety() {
     // Write data
     for i in 0..10 {
         let data = vec![i as u8; BLOCK_SIZE];
-        cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &data)
+            .unwrap();
     }
 
     // Wrap in Arc for sharing across tasks (ContentStore doesn't implement
@@ -779,14 +758,8 @@ async fn test_concurrent_drain_safety() {
     // Verify data integrity from a cold reader
     drop(cache);
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
 
     for i in 0..10 {
         let data = reader_cache
@@ -835,7 +808,9 @@ async fn test_partial_pack_upload_preserves_dirty() {
         for j in 2..BLOCK_SIZE {
             data[j] = ((i as usize + j) % 256) as u8;
         }
-        cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
+        cache
+            .write(i as u64 * BLOCK_SIZE as u64, &data)
+            .unwrap();
     }
 
     let dirty_before = cache.dirty_block_count();
@@ -880,14 +855,8 @@ async fn test_partial_pack_upload_preserves_dirty() {
     // Verify data integrity from a cold reader
     drop(cache);
     let reader_dir = TempDir::new().unwrap();
-    let (
-        reader_cache,
-        reader_content_store,
-        reader_pack_index_cache,
-        reader_volume_manifest,
-        reader_clean_cache,
-        reader_metrics,
-    ) = create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
+    let (reader_cache, reader_content_store, reader_pack_index_cache, reader_volume_manifest, reader_clean_cache, reader_metrics) =
+        create_reader_from_manifest(&reader_dir, "vol1", Arc::clone(&s3)).await;
 
     for i in 0..num_blocks {
         let data = reader_cache

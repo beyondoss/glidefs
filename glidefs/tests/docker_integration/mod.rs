@@ -22,8 +22,8 @@ use object_store::aws::AmazonS3Builder;
 use tempfile::TempDir;
 use testcontainers::ContainerAsync;
 use testcontainers::core::{IntoContainerPort, Mount, WaitFor};
-use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
+use testcontainers::runners::AsyncRunner;
 use tokio_util::sync::CancellationToken;
 
 use glidefs::block::cache::{BlockCache, SimpleBlockCache};
@@ -197,9 +197,15 @@ pub enum ConnectInfo {
         export_name: String,
     },
     #[cfg(target_os = "linux")]
-    NbdKernel { dev_path: PathBuf, export_size: u64 },
+    NbdKernel {
+        dev_path: PathBuf,
+        export_size: u64,
+    },
     #[cfg(all(target_os = "linux", feature = "ublk"))]
-    Ublk { dev_path: PathBuf, export_size: u64 },
+    Ublk {
+        dev_path: PathBuf,
+        export_size: u64,
+    },
 }
 
 impl ConnectInfo {
@@ -269,7 +275,8 @@ static BUCKET_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// rather than `OnceLock<String>` for forward-compatibility with multiple
 /// shared containers; today there's only ever one.
 static ATEXIT_CONTAINER_IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-static ATEXIT_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ATEXIT_REGISTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn atexit_cleanup_containers() {
     // atexit runs after main() returns. The tokio runtime is gone by now,
@@ -356,10 +363,7 @@ async fn shared_minio() -> &'static SharedMinio {
                     }
                 }
                 port.unwrap_or_else(|| {
-                    panic!(
-                        "MinIO port 9000 not available after retries: {:?}",
-                        last_err
-                    )
+                    panic!("MinIO port 9000 not available after retries: {:?}", last_err)
                 })
             };
 
@@ -369,8 +373,7 @@ async fn shared_minio() -> &'static SharedMinio {
             // (no curl inside).
             let endpoint = format!("http://{}:{}", host, port);
             for attempt in 0..20 {
-                if host_curl(&["-o", "/dev/null", &format!("{endpoint}/minio/health/ready")]).await
-                {
+                if host_curl(&["-o", "/dev/null", &format!("{endpoint}/minio/health/ready")]).await {
                     break;
                 }
                 if attempt == 19 {
@@ -477,6 +480,7 @@ pub struct TestServer {
     ublk: Option<UblkState>,
 }
 
+
 /// Every pack-index cache any `TestServer` has opened, kept for the life of the test process.
 ///
 /// A `PackIndexCache` is a foyer `HybridCache`, and foyer 0.22's psync engine does its file I/O
@@ -490,10 +494,7 @@ pub struct TestServer {
 /// caches kept open, 0 of 2500. Production opens one cache at startup and keeps it until the
 /// process exits, so only a harness that opens and drops one per test is exposed.
 static KEPT_PACK_INDEX_CACHES: std::sync::Mutex<
-    Vec<(
-        Arc<glidefs::block::pack_index_cache::PackIndexCache>,
-        TempDir,
-    )>,
+    Vec<(Arc<glidefs::block::pack_index_cache::PackIndexCache>, TempDir)>,
 > = std::sync::Mutex::new(Vec::new());
 
 /// Open a pack-index cache in its own directory (a restarted server must not share foyer's
@@ -505,10 +506,7 @@ async fn kept_pack_index_cache() -> Arc<glidefs::block::pack_index_cache::PackIn
             .await
             .expect("pack index cache"),
     );
-    KEPT_PACK_INDEX_CACHES
-        .lock()
-        .unwrap()
-        .push((Arc::clone(&cache), dir));
+    KEPT_PACK_INDEX_CACHES.lock().unwrap().push((Arc::clone(&cache), dir));
     cache
 }
 
@@ -551,8 +549,7 @@ impl TestServer {
         // Hand the bound socket to the server: dropping it and rebinding the port races with every other test binding port 0.
         let listener_fd = std::os::fd::OwnedFd::from(listener.into_std().unwrap());
 
-        let nbd_server =
-            NBDServer::new_tcp(Arc::clone(&router), addr).with_inherited_listener(listener_fd);
+        let nbd_server = NBDServer::new_tcp(Arc::clone(&router), addr).with_inherited_listener(listener_fd);
         let shutdown_clone = shutdown.clone();
 
         let server_handle = tokio::spawn(async move {
@@ -647,8 +644,7 @@ impl TestServer {
         // Hand the bound socket to the server: dropping it and rebinding the port races with every other test binding port 0.
         let listener_fd = std::os::fd::OwnedFd::from(listener.into_std().unwrap());
 
-        let nbd_server =
-            NBDServer::new_tcp(Arc::clone(&router), addr).with_inherited_listener(listener_fd);
+        let nbd_server = NBDServer::new_tcp(Arc::clone(&router), addr).with_inherited_listener(listener_fd);
         let shutdown_clone = shutdown.clone();
 
         let server_handle = tokio::spawn(async move {
@@ -718,7 +714,10 @@ impl TestServer {
                 .add_device(name, handler, None)
                 .await
                 .unwrap_or_else(|e| panic!("failed to register ublk device for '{name}': {e}"));
-            ublk.dev_paths.lock().await.insert(name.to_string(), path);
+            ublk.dev_paths
+                .lock()
+                .await
+                .insert(name.to_string(), path);
         }
     }
 
@@ -914,17 +913,7 @@ impl TestServer {
             ublk_queues: None,
         };
         self.router
-            .create_export(
-                config,
-                false,
-                Some(source_manifest),
-                Some((
-                    self.router
-                        .export_inc(source_manifest)
-                        .expect("the source export"),
-                    snapshot_sequence,
-                )),
-            )
+            .create_export(config, false, Some(source_manifest), Some((self.router.export_inc(source_manifest).expect("the source export"), snapshot_sequence)))
             .await
             .unwrap();
         self.register_nbd_kernel_device(name).await;

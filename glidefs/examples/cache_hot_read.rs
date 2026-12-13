@@ -51,9 +51,7 @@ async fn main() {
         .with_weighter(|_k: &Blake3Hash, v: &Bytes| v.len())
         .storage()
         .with_engine_config(BlockEngineConfig::new(device))
-        .with_io_engine_config(
-            Box::new(foyer::PsyncIoEngineConfig::new()) as Box<dyn IoEngineConfig>
-        )
+        .with_io_engine_config(Box::new(foyer::PsyncIoEngineConfig::new()) as Box<dyn IoEngineConfig>)
         .with_recover_mode(RecoverMode::Quiet)
         .build()
         .await

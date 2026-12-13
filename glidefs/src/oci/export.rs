@@ -41,8 +41,8 @@ mod tests {
     use crate::block::pack_index_cache::PackIndexCache;
     use crate::block::volume_manifest::VolumeManifest;
     use crate::block::write_cache::{WriteCache, WriteCacheConfig};
-    use ext4::format;
     use ext4::writer::{File as Ext4File, Writer, WriterOption};
+    use ext4::format;
     use object_store::memory::InMemory;
     use std::io::Read;
     use std::sync::atomic::AtomicU64;
@@ -59,10 +59,7 @@ mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(
-            Arc::clone(&object_store),
-            "test",
-        ));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn crate::block::cache::BlockCache> =
             Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
@@ -102,10 +99,7 @@ mod tests {
         let handler2 = Arc::clone(&handler);
         tokio::task::spawn_blocking(move || {
             let adapter = BlockAdapter::new(&handler2, rt);
-            let mut writer = Writer::new(
-                adapter,
-                &[WriterOption::MaximumDiskSize(device_size as i64)],
-            );
+            let mut writer = Writer::new(adapter, &[WriterOption::MaximumDiskSize(device_size as i64)]);
 
             let data = b"export test content";
             writer
@@ -151,7 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_ingest_export_roundtrip() {
-        use crate::oci::ingest::{IngestOptions, ingest_tar};
+        use crate::oci::ingest::{ingest_tar, IngestOptions};
 
         let device_size = 16 * 1024 * 1024;
         let (handler, _temp) = test_handler(device_size).await;

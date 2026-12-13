@@ -13,8 +13,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::ObjectStore;
 use object_store::memory::InMemory;
+use object_store::ObjectStore;
 use tempfile::TempDir;
 
 use glidefs::block::content_store::ContentStore;
@@ -62,10 +62,7 @@ async fn test_snapshot_persists_versioned_key() {
         create_test_cache(&dir, "vm1", Arc::clone(&s3) as _).await;
 
     write_blocks(&cache, 0, 3, 1, cc.as_ref());
-    let result = cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    let result = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     // Snapshot sequence should be listed
     let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
@@ -79,10 +76,7 @@ async fn test_snapshot_persists_versioned_key() {
         .expect("snapshot should exist");
     let vm = VolumeManifest::deserialize(&data).unwrap();
     // 3 blocks written into a single chunk → 1 chunk entry
-    assert!(
-        !vm.chunks.is_empty(),
-        "volume manifest should have chunk entries"
-    );
+    assert!(!vm.chunks.is_empty(), "volume manifest should have chunk entries");
 }
 
 /// Multiple snapshots accumulate and list in ascending order.
@@ -94,22 +88,13 @@ async fn test_multiple_snapshots_accumulate() {
         create_test_cache(&dir, "vm1", Arc::clone(&s3) as _).await;
 
     write_blocks(&cache, 0, 2, 1, cc.as_ref());
-    let r1 = cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    let r1 = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     write_blocks(&cache, 2, 2, 2, cc.as_ref());
-    let r2 = cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    let r2 = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     write_blocks(&cache, 4, 2, 3, cc.as_ref());
-    let r3 = cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    let r3 = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(snapshots, vec![r1.sequence, r2.sequence, r3.sequence]);
@@ -126,18 +111,12 @@ async fn test_sync_manifest_does_not_create_snapshots() {
     write_blocks(&cache, 0, 3, 1, cc.as_ref());
 
     // flush_packs + sync_manifest (the background flush path)
-    let (_stats, _seq) = cache
-        .flush_packs(&cs, &pack_index_cache, &volume_manifest, None)
-        .await
-        .unwrap();
+    let (_stats, _seq) = cache.flush_packs(&cs, &pack_index_cache, &volume_manifest, None).await.unwrap();
     cache.sync_manifest(&cs, &volume_manifest).await.unwrap();
 
     // No snapshot should be created by sync_manifest
     let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
-    assert!(
-        snapshots.is_empty(),
-        "sync_manifest should not create snapshot keys"
-    );
+    assert!(snapshots.is_empty(), "sync_manifest should not create snapshot keys");
 }
 
 /// Fork from a specific snapshot_sequence restores state at that point in time.
@@ -211,12 +190,7 @@ async fn test_fork_from_snapshot() {
         ublk_queues: None,
     };
     router
-        .create_export(
-            fork_config,
-            false,
-            Some("vm1"),
-            Some((0x7e57u128, snap1.sequence)),
-        )
+        .create_export(fork_config, false, Some("vm1"), Some((0x7e57u128, snap1.sequence)))
         .await
         .unwrap();
 
@@ -238,17 +212,11 @@ async fn test_gc_respects_snapshot_packs() {
 
     // Write blocks and snapshot (creates snapshot manifest referencing pack_A)
     write_blocks(&cache, 0, 3, 1, cc.as_ref());
-    let snap = cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    let snap = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     // Overwrite same blocks with different data and flush (creates pack_B)
     write_blocks(&cache, 0, 3, 2, cc.as_ref());
-    cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     // pack_A is no longer referenced by manifests/{name} but IS referenced by the first snapshot.
     // GC should NOT delete pack_A.
@@ -275,20 +243,14 @@ async fn test_gc_respects_snapshot_packs() {
         let packs = cs.list_chunk_packs(chunk_idx).await.unwrap();
         for &pack_id in &entry.packs {
             assert!(
-                packs
-                    .iter()
-                    .any(|p| p.contains(&format!("{:016x}", pack_id.cid()))),
+                packs.iter().any(|p| p.contains(&format!("{:016x}", pack_id.cid()))),
                 "pack referenced by snapshot should not be deleted"
             );
         }
     }
 
     // No packs should have been deleted (both snap1 and snap2 reference their packs)
-    assert_eq!(
-        report.packs_deleted(),
-        0,
-        "GC should not delete packs referenced by snapshots"
-    );
+    assert_eq!(report.packs_deleted(), 0, "GC should not delete packs referenced by snapshots");
 }
 
 /// Deleting a snapshot allows GC to free packs only referenced by that snapshot.
@@ -318,11 +280,7 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
 
     // Build a snapshot manifest that includes the orphan pack along with live packs
     let mut snap_vm = volume_manifest.read().clone();
-    snap_vm.append_pack(
-        0,
-        glidefs::block::pack_ref::PackRef::Chunk(orphan_pack_id),
-        None,
-    );
+    snap_vm.append_pack(0, glidefs::block::pack_ref::PackRef::Chunk(orphan_pack_id), None);
     let snap_seq = 1u64;
     cs.put_snapshot("vm1", 0x7e57u128, snap_seq, snap_vm.serialize().unwrap())
         .await
@@ -333,11 +291,7 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     let report = reconcile_prefix_for_test(&cs, &mut gc_state, Duration::ZERO, 1000, false)
         .await
         .unwrap();
-    assert_eq!(
-        report.dead_found(),
-        0,
-        "orphan pack should be live via snapshot"
-    );
+    assert_eq!(report.dead_found(), 0, "orphan pack should be live via snapshot");
 
     // Delete the snapshot
     super::delete_snapshot_and_object(&cs, &s3, "vm1", 0x7e57u128, snap_seq).await;
@@ -409,23 +363,13 @@ async fn test_purge_export_deletes_snapshots() {
 
     // Verify snapshot exists
     let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
-    assert!(
-        !cs.list_snapshots("vm1", 0x7e57u128)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(!cs.list_snapshots("vm1", 0x7e57u128).await.unwrap().is_empty());
 
     // Remove with purge
     router.purge_export("vm1", 0, 0).await.unwrap();
 
     // Snapshots should be gone
-    assert!(
-        cs.list_snapshots("vm1", 0x7e57u128)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(cs.list_snapshots("vm1", 0x7e57u128).await.unwrap().is_empty());
 }
 
 /// Purging an export deletes its `index/snapshots/{name}@*` entries (and only
@@ -475,10 +419,7 @@ async fn test_purge_deletes_snapshot_index_entries() {
         ublk_queues: None,
     };
     for name in ["vm1", "vm10", "vm2"] {
-        router
-            .create_export(cfg(name), false, None, None)
-            .await
-            .unwrap();
+        router.create_export(cfg(name), false, None, None).await.unwrap();
         router.save_export(&cfg(name)).await.unwrap();
         for seed in [0xA1u8, 0xB2] {
             // A flush between snapshots gives each its own sequence.
@@ -505,28 +446,20 @@ async fn test_purge_deletes_snapshot_index_entries() {
     // Attached purge removes exactly vm1's entries; vm10 and vm2 are untouched.
     router.purge_export("vm1", 0, 0).await.unwrap();
     let keys = index_keys(&s3).await;
-    assert!(
-        keys.iter().all(|k| !k.starts_with("vm1@")),
-        "vm1 entries remain: {keys:?}"
-    );
+    assert!(keys.iter().all(|k| !k.starts_with("vm1@")), "vm1 entries remain: {keys:?}");
     assert_eq!(keys.len(), 4, "siblings keep their entries: {keys:?}");
 
     // Detached (removed without purge, then purged) takes the other path.
     router.detach_export("vm10").await.unwrap();
     router.purge_export("vm10", 0, 0).await.unwrap();
     let keys = index_keys(&s3).await;
-    assert!(
-        keys.iter().all(|k| !k.starts_with("vm10@")),
-        "vm10 entries remain: {keys:?}"
-    );
+    assert!(keys.iter().all(|k| !k.starts_with("vm10@")), "vm10 entries remain: {keys:?}");
     assert_eq!(keys.len(), 2, "vm2 keeps its entries: {keys:?}");
 
     // An orphaned entry (its volume's definition is already gone) is still swept,
     // and purging again is a no-op success.
     let orphan = object_store::path::Path::from("test/index/snapshots/vm1@9.json");
-    s3.put(&orphan, bytes::Bytes::from_static(b"{}").into())
-        .await
-        .unwrap();
+    s3.put(&orphan, bytes::Bytes::from_static(b"{}").into()).await.unwrap();
     router.purge_export("vm1", 0, 0).await.unwrap();
     router.purge_export("vm1", 0, 0).await.unwrap();
     let keys = index_keys(&s3).await;
@@ -640,10 +573,7 @@ async fn test_snapshot_empty_export() {
         create_test_cache(&dir, "vm1", Arc::clone(&s3) as _).await;
 
     // Snapshot immediately — no writes. Sequence may be 0 (no flushes yet).
-    let result = cache
-        .snapshot(&cs, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    let result = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(snapshots, vec![result.sequence]);
@@ -764,18 +694,12 @@ async fn test_snapshot_tag_and_fork() {
         kind: None,
         ublk_queues: None,
     };
-    router
-        .create_export(config, false, None, None)
-        .await
-        .unwrap();
+    router.create_export(config, false, None, None).await.unwrap();
 
     let handler = router.get_handler("vm1").await.unwrap();
     handler.write(0, &[0xCC; BLOCK_SIZE], false).await.unwrap();
 
-    let snap = router
-        .snapshot_export("vm1", Some("setup-abc123"))
-        .await
-        .unwrap();
+    let snap = router.snapshot_export("vm1", Some("setup-abc123")).await.unwrap();
     assert_eq!(snap.tag.as_deref(), Some("setup-abc123"));
 
     // Head check: tagged manifest exists, nonexistent doesn't
@@ -848,10 +772,7 @@ async fn test_standalone_tag() {
         kind: None,
         ublk_queues: None,
     };
-    router
-        .create_export(config, false, None, None)
-        .await
-        .unwrap();
+    router.create_export(config, false, None, None).await.unwrap();
 
     let handler = router.get_handler("vm1").await.unwrap();
     handler.write(0, &[0xDD; BLOCK_SIZE], false).await.unwrap();
@@ -916,8 +837,11 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
 
-    let packs_after_flush1: Vec<PackRef> =
-        volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
+    let packs_after_flush1: Vec<PackRef> = volume_manifest
+        .read()
+        .chunk_pack_ids(0)
+        .unwrap()
+        .to_vec();
     assert_eq!(packs_after_flush1.len(), 1);
 
     // Flush 2: overwrite same blocks → pack B
@@ -927,8 +851,11 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
 
-    let packs_after_flush2: Vec<PackRef> =
-        volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
+    let packs_after_flush2: Vec<PackRef> = volume_manifest
+        .read()
+        .chunk_pack_ids(0)
+        .unwrap()
+        .to_vec();
     assert_eq!(packs_after_flush2.len(), 2);
 
     // Take snapshot — snapshot manifest references both pack A and pack B
@@ -940,9 +867,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
     // Compact: merge [A, B] → C, live manifest now has [C]
     let old_packs = packs_after_flush2.clone();
     let blocks_per_chunk = volume_manifest.read().blocks_per_chunk();
-    let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(
-        glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024),
-    );
+    let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     compact::compact_chunk(
         0,
         &old_packs,
@@ -951,8 +876,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-        &glidefs::block::write_cache::compact::test_namer("test"),
-    )
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await
     .unwrap();
 
@@ -966,8 +890,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
     assert_eq!(
-        report.dead_found(),
-        0,
+        report.dead_found(), 0,
         "old packs should be live via snapshot manifest"
     );
 
@@ -1042,9 +965,9 @@ async fn test_snapshot_idempotent_when_no_writes() {
 /// correct data.
 #[tokio::test]
 async fn test_fork_during_compaction_sees_consistent_data() {
-    use glidefs::block::metrics::ExportMetrics;
     use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
+    use glidefs::block::metrics::ExportMetrics;
 
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
@@ -1065,12 +988,12 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         .await
         .unwrap();
 
-    let packs_before: Vec<PackRef> = volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
-    assert_eq!(
-        packs_before.len(),
-        2,
-        "should have 2 packs before compaction"
-    );
+    let packs_before: Vec<PackRef> = volume_manifest
+        .read()
+        .chunk_pack_ids(0)
+        .unwrap()
+        .to_vec();
+    assert_eq!(packs_before.len(), 2, "should have 2 packs before compaction");
 
     // Sync manifest to S3 so fork can load it
     cache.sync_manifest(&cs, &volume_manifest).await.unwrap();
@@ -1085,21 +1008,10 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         let vm = Arc::clone(&volume_manifest);
         let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
         tokio::spawn(async move {
-            let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(
-                glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024),
-            );
-            compact::compact_chunk(
-                0,
-                &packs,
-                blocks_per_chunk,
-                &cs_clone,
-                &pic,
-                &vm,
-                &compact_cc,
-                &glidefs::block::write_cache::compact::test_namer("test"),
-            )
-            .await
-            .unwrap();
+            let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
+                .await
+                .unwrap();
             // Sync the compacted manifest to S3
             cache.sync_manifest(&cs_clone, &vm).await.unwrap();
         })
@@ -1124,17 +1036,15 @@ async fn test_fork_during_compaction_sees_consistent_data() {
     let fork_dir = TempDir::new().unwrap();
     let fork_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let fork_vm = Arc::new(parking_lot::RwLock::new(fork_manifest));
-    let fork_cc = Arc::new(glidefs::block::cache::SimpleBlockCache::new(
-        64 * 1024 * 1024,
-    ));
+    let fork_cc = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let fork_config = glidefs::block::write_cache::WriteCacheConfig {
         cache_dir: fork_dir.path().to_path_buf(),
         device_name: "fork-reader".to_string(),
         device_size: super::DEVICE_SIZE,
         block_size: BLOCK_SIZE,
     };
-    let fork_cache =
-        glidefs::block::write_cache::WriteCache::open_fresh_active(fork_config).unwrap();
+    let fork_cache = glidefs::block::write_cache::WriteCache::open_fresh_active(fork_config)
+        .unwrap();
     let fork_metrics = Arc::new(ExportMetrics::new());
 
     // Read blocks through the fork manifest — all should contain seed=2 data
@@ -1181,7 +1091,11 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
             .unwrap();
     }
 
-    let pack_count = volume_manifest.read().chunk_pack_ids(0).unwrap().len();
+    let pack_count = volume_manifest
+        .read()
+        .chunk_pack_ids(0)
+        .unwrap()
+        .len();
     assert!(
         pack_count >= 17,
         "should have 17+ packs to trigger compaction, got {}",
@@ -1197,14 +1111,20 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
     let pic2 = Arc::clone(&pack_index_cache);
     let vm2 = Arc::clone(&volume_manifest);
 
-    let flush_handle = tokio::spawn(async move { cache2.flush_to_s3(&cs2, &pic2, &vm2).await });
+    let flush_handle = tokio::spawn(async move {
+        cache2
+            .flush_to_s3(&cs2, &pic2, &vm2)
+            .await
+    });
 
     let snapshot_handle = {
         let cache3 = Arc::clone(&cache);
         let cs3 = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic3 = Arc::clone(&pack_index_cache);
         let vm3 = Arc::clone(&volume_manifest);
-        tokio::spawn(async move { cache3.snapshot(&cs3, &pic3, &vm3).await })
+        tokio::spawn(async move {
+            cache3.snapshot(&cs3, &pic3, &vm3).await
+        })
     };
 
     let (flush_result, snap_result) = tokio::join!(flush_handle, snapshot_handle);
@@ -1264,7 +1184,9 @@ async fn test_zero_overwrite_cold_reader_sees_zeros() {
     // Overwrite blocks 0-2 with all zeros
     for i in 0..3 {
         let offset = i * BLOCK_SIZE;
-        cache.write(offset as u64, &vec![0u8; BLOCK_SIZE]).unwrap();
+        cache
+            .write(offset as u64, &vec![0u8; BLOCK_SIZE])
+            .unwrap();
     }
     cache
         .flush_to_s3(&cs, &pack_index_cache, &volume_manifest)
@@ -1368,7 +1290,11 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
     // Overwrite with zeros and snapshot again (creates tombstones)
     for i in 0..3 {
         handler
-            .write(i as u64 * BLOCK_SIZE as u64, &vec![0u8; BLOCK_SIZE], false)
+            .write(
+                i as u64 * BLOCK_SIZE as u64,
+                &vec![0u8; BLOCK_SIZE],
+                false,
+            )
             .await
             .unwrap();
     }
@@ -1389,12 +1315,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_queues: None,
     };
     router
-        .create_export(
-            fork_config,
-            false,
-            Some("vm1"),
-            Some((0x7e57u128, snap1.sequence)),
-        )
+        .create_export(fork_config, false, Some("vm1"), Some((0x7e57u128, snap1.sequence)))
         .await
         .unwrap();
 
@@ -1427,12 +1348,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_queues: None,
     };
     router
-        .create_export(
-            fork2_config,
-            false,
-            Some("vm1"),
-            Some((0x7e57u128, _snap2.sequence)),
-        )
+        .create_export(fork2_config, false, Some("vm1"), Some((0x7e57u128, _snap2.sequence)))
         .await
         .unwrap();
 
@@ -1482,14 +1398,16 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         .await
         .unwrap();
 
-    let stale_packs: Vec<PackRef> = volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
+    let stale_packs: Vec<PackRef> = volume_manifest
+        .read()
+        .chunk_pack_ids(0)
+        .unwrap()
+        .to_vec();
     assert_eq!(stale_packs.len(), 2);
 
     // Compaction #1: [A, B] → [C] (succeeds)
     let blocks_per_chunk = volume_manifest.read().blocks_per_chunk();
-    let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(
-        glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024),
-    );
+    let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     compact::compact_chunk(
         0,
         &stale_packs,
@@ -1498,19 +1416,17 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-        &glidefs::block::write_cache::compact::test_namer("test"),
-    )
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await
     .unwrap();
 
     // Manifest now has [C]
-    let packs_after_compact: Vec<PackRef> =
-        volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
-    assert_eq!(
-        packs_after_compact.len(),
-        1,
-        "compaction should produce 1 pack"
-    );
+    let packs_after_compact: Vec<PackRef> = volume_manifest
+        .read()
+        .chunk_pack_ids(0)
+        .unwrap()
+        .to_vec();
+    assert_eq!(packs_after_compact.len(), 1, "compaction should produce 1 pack");
 
     // Sync manifest to S3 so GC sees [C]
     cache.sync_manifest(&cs, &volume_manifest).await.unwrap();
@@ -1524,8 +1440,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-        &glidefs::block::write_cache::compact::test_namer("test"),
-    )
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await;
     assert!(
         result.is_err(),
@@ -1609,12 +1524,7 @@ async fn test_head_manifest_not_found() {
     .unwrap();
 
     // No exports, no manifests — should return false, not error
-    assert!(
-        !router
-            .head_manifest("nonexistent-prefix", "nonexistent-tag")
-            .await
-            .unwrap()
-    );
+    assert!(!router.head_manifest("nonexistent-prefix", "nonexistent-tag").await.unwrap());
 }
 
 // =========================================================================
@@ -2121,11 +2031,17 @@ async fn test_fork_from_snapshot_during_active_writes() {
     let handler = router.get_handler("vm1").await.unwrap();
 
     // Write block 0 with 0xAA and snapshot
-    handler.write(0, &[0xAA; BLOCK_SIZE], false).await.unwrap();
+    handler
+        .write(0, &[0xAA; BLOCK_SIZE], false)
+        .await
+        .unwrap();
     let snap = router.snapshot_export("vm1", None).await.unwrap();
 
     // Continue writing: overwrite block 0 with 0xBB, write block 1 with 0xCC
-    handler.write(0, &[0xBB; BLOCK_SIZE], false).await.unwrap();
+    handler
+        .write(0, &[0xBB; BLOCK_SIZE], false)
+        .await
+        .unwrap();
     handler
         .write(BLOCK_SIZE as u64, &[0xCC; BLOCK_SIZE], false)
         .await
@@ -2147,12 +2063,7 @@ async fn test_fork_from_snapshot_during_active_writes() {
         ublk_queues: None,
     };
     router
-        .create_export(
-            fork_config,
-            false,
-            Some("vm1"),
-            Some((0x7e57u128, snap.sequence)),
-        )
+        .create_export(fork_config, false, Some("vm1"), Some((0x7e57u128, snap.sequence)))
         .await
         .unwrap();
 
@@ -2167,10 +2078,7 @@ async fn test_fork_from_snapshot_during_active_writes() {
     );
 
     // Block 1: should be zeros (not written at snapshot time)
-    let data = fork
-        .read(BLOCK_SIZE as u64, BLOCK_SIZE as u32)
-        .await
-        .unwrap();
+    let data = fork.read(BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
     assert!(
         data.iter().all(|&b| b == 0),
         "block 1 should be zeros at snapshot time, got 0x{:02x}",
@@ -2228,7 +2136,10 @@ async fn test_fork_both_children_from_same_parent() {
         .unwrap();
 
     let parent = router.get_handler("parent").await.unwrap();
-    parent.write(0, &[0xAA; BLOCK_SIZE], false).await.unwrap();
+    parent
+        .write(0, &[0xAA; BLOCK_SIZE], false)
+        .await
+        .unwrap();
     router.snapshot_export("parent", None).await.unwrap();
 
     // Fork B and C from parent
@@ -2254,10 +2165,16 @@ async fn test_fork_both_children_from_same_parent() {
 
     // Write different data to block 0 on each child
     let child_b = router.get_handler("child-b").await.unwrap();
-    child_b.write(0, &[0xBB; BLOCK_SIZE], false).await.unwrap();
+    child_b
+        .write(0, &[0xBB; BLOCK_SIZE], false)
+        .await
+        .unwrap();
 
     let child_c = router.get_handler("child-c").await.unwrap();
-    child_c.write(0, &[0xCC; BLOCK_SIZE], false).await.unwrap();
+    child_c
+        .write(0, &[0xCC; BLOCK_SIZE], false)
+        .await
+        .unwrap();
 
     // Verify isolation
     let b_data = child_b.read(0, BLOCK_SIZE as u32).await.unwrap();
@@ -2328,9 +2245,15 @@ async fn test_snapshot_gc_race() {
     });
 
     let gc_handle = tokio::spawn(async move {
-        reconcile_prefix_for_test(&cs_gc, &mut gc_state, Duration::from_secs(0), 1000, false)
-            .await
-            .unwrap()
+        reconcile_prefix_for_test(
+            &cs_gc,
+            &mut gc_state,
+            Duration::from_secs(0),
+            1000,
+            false,
+        )
+        .await
+        .unwrap()
     });
 
     let (delete_result, gc_result) = tokio::join!(delete_handle, gc_handle);

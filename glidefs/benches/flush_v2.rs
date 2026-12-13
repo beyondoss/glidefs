@@ -46,10 +46,9 @@ impl V2BenchHarness {
         };
 
         let content_store = ContentStore::new_for_test(Arc::clone(&s3_backend), "bench");
-        let volume_manifest = Arc::new(RwLock::new(VolumeManifest::new(
-            device_size,
-            BLOCK_SIZE as u32,
-        )));
+        let volume_manifest = Arc::new(RwLock::new(
+            VolumeManifest::new(device_size, BLOCK_SIZE as u32),
+        ));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let cache = WriteCache::open(config).expect("Failed to open cache");
@@ -77,7 +76,8 @@ fn bench_v2_flush_latency(c: &mut Criterion) {
     // Single PackIndexCache shared across all iterations (SSD tier holds FDs;
     // creating one per iteration exhausts the FD limit).
     let pic_dir = TempDir::new().unwrap();
-    let pack_index_cache = Arc::new(rt.block_on(PackIndexCache::open(pic_dir.path())).unwrap());
+    let pack_index_cache =
+        Arc::new(rt.block_on(PackIndexCache::open(pic_dir.path())).unwrap());
 
     for dirty_mb in [1u64, 10, 50] {
         let dirty_blocks = dirty_mb * 1024 * 1024 / BLOCK_SIZE as u64;
@@ -101,13 +101,22 @@ fn bench_v2_flush_latency(c: &mut Criterion) {
                                 let data: Vec<u8> = (0..BLOCK_SIZE)
                                     .map(|j| ((i as usize * 31 + j * 7) % 256) as u8)
                                     .collect();
-                                h.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
+                                h.cache
+                                    .write(
+                                        i * BLOCK_SIZE as u64,
+                                        &data,
+                                    )
+                                    .unwrap();
                             }
 
                             let start = std::time::Instant::now();
                             let _stats = h
                                 .cache
-                                .flush_to_s3(&h.content_store, &pic, &h.volume_manifest)
+                                .flush_to_s3(
+                                    &h.content_store,
+                                    &pic,
+                                    &h.volume_manifest,
+                                )
                                 .await
                                 .unwrap();
                             total += start.elapsed();
@@ -135,7 +144,8 @@ fn bench_v2_dedup_speedup(c: &mut Criterion) {
     group.throughput(Throughput::Elements(dirty_blocks));
 
     let pic_dir = TempDir::new().unwrap();
-    let pack_index_cache = Arc::new(rt.block_on(PackIndexCache::open(pic_dir.path())).unwrap());
+    let pack_index_cache =
+        Arc::new(rt.block_on(PackIndexCache::open(pic_dir.path())).unwrap());
 
     // Cold flush (nothing deduped)
     {
@@ -151,7 +161,12 @@ fn bench_v2_dedup_speedup(c: &mut Criterion) {
 
                         for i in 0..dirty_blocks {
                             let data = vec![(i % 256) as u8; BLOCK_SIZE];
-                            h.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
+                            h.cache
+                                .write(
+                                    i * BLOCK_SIZE as u64,
+                                    &data,
+                                )
+                                .unwrap();
                         }
 
                         let start = std::time::Instant::now();
@@ -183,7 +198,12 @@ fn bench_v2_dedup_speedup(c: &mut Criterion) {
                         // First: write and flush to populate chunk meta cache
                         for i in 0..dirty_blocks {
                             let data = vec![(i % 256) as u8; BLOCK_SIZE];
-                            h.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
+                            h.cache
+                                .write(
+                                    i * BLOCK_SIZE as u64,
+                                    &data,
+                                )
+                                .unwrap();
                         }
                         h.cache
                             .flush_to_s3(&h.content_store, &pic, &h.volume_manifest)
@@ -194,7 +214,10 @@ fn bench_v2_dedup_speedup(c: &mut Criterion) {
                         for i in 0..dirty_blocks {
                             let data = vec![(i % 256) as u8; BLOCK_SIZE];
                             h.cache
-                                .write((i + dirty_blocks) * BLOCK_SIZE as u64, &data)
+                                .write(
+                                    (i + dirty_blocks) * BLOCK_SIZE as u64,
+                                    &data,
+                                )
                                 .unwrap();
                         }
 

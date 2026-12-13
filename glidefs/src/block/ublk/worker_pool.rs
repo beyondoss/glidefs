@@ -27,12 +27,12 @@ use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::block::handler::BlockHandler;
-use ublk_core::UblkUringData;
 use ublk_core::io::{UblkDev, UblkQueue, WorkerRing};
+use ublk_core::UblkUringData;
 
 use super::device::{
-    EventFd, QueueExecutor, ZcRoute, drain_eventfd, io_task, is_zero_copy, place_zero_copy,
-    signal_eventfd,
+    drain_eventfd, io_task, is_zero_copy, place_zero_copy, signal_eventfd, EventFd, QueueExecutor,
+    ZcRoute,
 };
 use super::numa::NodeTopology;
 use super::zc_pool::ZcPool;
@@ -190,7 +190,12 @@ impl WorkerHandle {
                 if let Err(payload) = result {
                     crate::task::record_panic();
                     let msg = crate::task::panic_message(payload.as_ref());
-                    tracing::error!(worker = idx, cpu, "ublk worker thread panicked: {}", msg,);
+                    tracing::error!(
+                        worker = idx,
+                        cpu,
+                        "ublk worker thread panicked: {}",
+                        msg,
+                    );
                     // Pool detects worker death lazily: subsequent
                     // WorkerHandle::send to this worker fails with
                     // SendError (channel disconnected because rx was
@@ -199,13 +204,7 @@ impl WorkerHandle {
                     // which surfaces it via the existing error path.
                 }
             })?;
-        Ok(Self {
-            inbox: tx,
-            eventfd,
-            stats,
-            join: Some(join),
-            idx,
-        })
+        Ok(Self { inbox: tx, eventfd, stats, join: Some(join), idx })
     }
 
     /// Borrow the live `WorkerStats` for read-only observation.
@@ -216,10 +215,7 @@ impl WorkerHandle {
 
     /// Send a message and wake the worker's `io_uring_enter`. Returns
     /// `Err` only if the worker has exited and the channel is closed.
-    pub(super) async fn send(
-        &self,
-        msg: WorkerMsg,
-    ) -> Result<(), mpsc::error::SendError<WorkerMsg>> {
+    pub(super) async fn send(&self, msg: WorkerMsg) -> Result<(), mpsc::error::SendError<WorkerMsg>> {
         self.inbox.send(msg).await?;
         signal_eventfd(self.eventfd.fd());
         Ok(())
@@ -364,12 +360,7 @@ impl WorkerPool {
             per_node,
             "ublk worker pool spawned"
         );
-        Ok(Self {
-            nodes,
-            topology,
-            zc,
-            teardown_held: Arc::new(AtomicUsize::new(0)),
-        })
+        Ok(Self { nodes, topology, zc, teardown_held: Arc::new(AtomicUsize::new(0)) })
     }
 
     /// Zero-copy queues the host can hold (`K * ZC_MAX_QUEUES`).
@@ -507,9 +498,10 @@ impl WorkerPool {
                 // (panic, channel-close path, etc.). The thread join below
                 // will surface the panic itself; this just makes the early
                 // exit visible in the shutdown trace.
-                Err(_) => {
-                    tracing::warn!(worker = idx, "worker exited without sending shutdown ack")
-                }
+                Err(_) => tracing::warn!(
+                    worker = idx,
+                    "worker exited without sending shutdown ack"
+                ),
             }
         });
         futures::future::join_all(ack_futs).await;
@@ -667,7 +659,11 @@ fn worker_thread_main(
         libc::CPU_ZERO(&mut set);
         libc::CPU_SET(cpu, &mut set);
         let tid = libc::gettid();
-        let ret = libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        let ret = libc::sched_setaffinity(
+            tid,
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &set,
+        );
         if ret != 0 {
             let err = std::io::Error::last_os_error();
             tracing::warn!(
@@ -718,10 +714,7 @@ fn worker_thread_main(
     };
     // Publish the fixed slot capacity once so readers see a sensible
     // value before the first AddQueue.
-    state
-        .stats
-        .capacity
-        .store(state.executor.capacity(), Ordering::Relaxed);
+    state.stats.capacity.store(state.executor.capacity(), Ordering::Relaxed);
 
     // Tokio handlers (S3 fetches, write_cache flush, etc.) call
     // `tokio::spawn`, `Notify`, etc. The runtime context must be set
@@ -806,12 +799,7 @@ async fn run_worker_loop(
                     tracing::debug!(worker = idx, "shutdown received");
                     return;
                 }
-                Ok(WorkerMsg::AddQueue {
-                    dev,
-                    handler,
-                    qid,
-                    ready,
-                }) => {
+                Ok(WorkerMsg::AddQueue { dev, handler, qid, ready }) => {
                     handle_add_queue(idx, ring, state, dev, handler, qid, ready);
                     publish_stats(state);
                     just_added_queue = true;
@@ -841,8 +829,7 @@ async fn run_worker_loop(
                                 done: Some(done),
                             });
                             tracing::debug!(
-                                worker = idx,
-                                ?key,
+                                worker = idx, ?key,
                                 "queue removal pending io_task drain"
                             );
                         }
@@ -986,14 +973,8 @@ async fn run_worker_loop(
 /// (see `worker_thread_main`). If executor capacity ever becomes mutable
 /// (e.g. dynamic `WakeupBits` resize), update this function to match.
 fn publish_stats(state: &WorkerState<'_>) {
-    state
-        .stats
-        .used
-        .store(state.executor.used(), Ordering::Relaxed);
-    state
-        .stats
-        .hosted_queues
-        .store(state.hosted.len(), Ordering::Relaxed);
+    state.stats.used.store(state.executor.used(), Ordering::Relaxed);
+    state.stats.hosted_queues.store(state.hosted.len(), Ordering::Relaxed);
 }
 
 fn handle_add_queue(
@@ -1028,8 +1009,7 @@ fn handle_add_queue(
     let t_preflight_us = t_preflight.elapsed().as_micros();
     if avail < needed {
         tracing::error!(
-            worker = worker_idx,
-            ?key,
+            worker = worker_idx, ?key,
             needed,
             available = avail,
             capacity = state.executor.capacity(),
@@ -1082,9 +1062,7 @@ fn handle_add_queue(
             Ok(t) => Some(t),
             Err(e) => {
                 tracing::error!(worker = worker_idx, ?key, error = ?e, "ZC queue placement failed");
-                let _ = ready
-                    .take()
-                    .map(|r| r.send(Err(format!("ZC queue placement failed: {e:?}"))));
+                let _ = ready.take().map(|r| r.send(Err(format!("ZC queue placement failed: {e:?}"))));
                 return;
             }
         }
@@ -1102,20 +1080,17 @@ fn handle_add_queue(
         } else {
             None
         };
-        state
-            .executor
-            .spawn(async move {
-                match io_task(&q_for_task, tag, &h_for_task, ticket).await {
-                    Ok(()) => {}
-                    Err(ublk_core::UblkError::QueueIsDown) => {
-                        // Normal kill_dev / shutdown path.
-                    }
-                    Err(e) => {
-                        tracing::error!(qid, tag, error = ?e, "ublk io_task failed");
-                    }
+        state.executor.spawn(async move {
+            match io_task(&q_for_task, tag, &h_for_task, ticket).await {
+                Ok(()) => {}
+                Err(ublk_core::UblkError::QueueIsDown) => {
+                    // Normal kill_dev / shutdown path.
                 }
-            })
-            .expect("preflight reserved queue_depth slots; spawn must not fail");
+                Err(e) => {
+                    tracing::error!(qid, tag, error = ?e, "ublk io_task failed");
+                }
+            }
+        }).expect("preflight reserved queue_depth slots; spawn must not fail");
     }
     let t_spawn_loop_us = t_spawn_loop.elapsed().as_micros();
 
@@ -1259,11 +1234,7 @@ mod tests {
         // Best-effort: ≥ 2 distinct workers across 4 qids. (4/4 distinct
         // is not guaranteed for arbitrary inputs but the seed is chosen
         // to be a permutation; if this fails we want to know.)
-        assert!(
-            seen.len() >= 2,
-            "qid_seed didn't spread: only {} workers",
-            seen.len()
-        );
+        assert!(seen.len() >= 2, "qid_seed didn't spread: only {} workers", seen.len());
         pool.shutdown().await.expect("shutdown");
     }
 
@@ -1296,18 +1267,13 @@ mod tests {
         let pool = WorkerPool::new(8, topo).expect("spawn pool");
         for qid in 0..16u16 {
             let w = pool.worker_for("any-export", qid, Some(0));
-            assert!(
-                w.idx < 4,
-                "preferred node 0 must land in 0..4, got {}",
-                w.idx
-            );
+            assert!(w.idx < 4, "preferred node 0 must land in 0..4, got {}", w.idx);
         }
         for qid in 0..16u16 {
             let w = pool.worker_for("any-export", qid, Some(1));
             assert!(
                 w.idx >= 4 && w.idx < 8,
-                "preferred node 1 must land in 4..8, got {}",
-                w.idx
+                "preferred node 1 must land in 4..8, got {}", w.idx
             );
         }
         pool.shutdown().await.expect("shutdown");
@@ -1379,7 +1345,7 @@ mod tests {
         use std::sync::mpsc as std_mpsc;
         use ublk_core::ctrl::UblkCtrlBuilder;
         use ublk_core::io::UblkDev;
-        use ublk_core::{UblkFlags, sys};
+        use ublk_core::{sys, UblkFlags};
 
         let pool = WorkerPool::new(workers, single_node_topo()).expect("spawn pool");
         let (handler, _tmp) = crate::block::handler::tests::test_handler().await;
@@ -1506,11 +1472,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert_eq!(
-            pool.zc.hosted_queues(),
-            queues,
-            "ZC queues were not all placed"
-        );
+        assert_eq!(pool.zc.hosted_queues(), queues, "ZC queues were not all placed");
     }
 
     /// Thread count must be set by the host (worker count), not by how many
@@ -1518,7 +1480,9 @@ mod tests {
     /// device (32 at 8 devices, 160 at 40).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zc_threads_are_bounded_by_workers_not_devices() {
-        if !std::path::Path::new("/dev/ublk-control").exists() || unsafe { libc::geteuid() } != 0 {
+        if !std::path::Path::new("/dev/ublk-control").exists()
+            || unsafe { libc::geteuid() } != 0
+        {
             eprintln!("skip: needs root and /dev/ublk-control");
             return;
         }
@@ -1529,27 +1493,12 @@ mod tests {
         const LARGE: usize = 40;
         let (small, small_iowq) = zc_thread_cost(8, WORKERS).await;
         let (large, large_iowq) = zc_thread_cost(LARGE, WORKERS).await;
-        eprintln!(
-            "zc threads: 8 devices={small} {LARGE} devices={large} (io-wq {small_iowq}/{large_iowq})"
-        );
-        assert!(
-            small >= 1 && large >= 1,
-            "no ZC threads at all — queues not hosted?"
-        );
-        assert!(
-            small <= WORKERS,
-            "8 devices spawned {small} ZC threads (> {WORKERS} workers)"
-        );
-        assert!(
-            large <= WORKERS,
-            "{LARGE} devices spawned {large} ZC threads (> {WORKERS} workers)"
-        );
-        let iowq_cap =
-            WORKERS * (ublk_core::zc::ZC_IOWQ_BOUNDED + ublk_core::zc::ZC_IOWQ_UNBOUNDED) as usize;
-        assert!(
-            large_iowq <= iowq_cap,
-            "io-wq workers {large_iowq} exceed cap {iowq_cap}"
-        );
+        eprintln!("zc threads: 8 devices={small} {LARGE} devices={large} (io-wq {small_iowq}/{large_iowq})");
+        assert!(small >= 1 && large >= 1, "no ZC threads at all — queues not hosted?");
+        assert!(small <= WORKERS, "8 devices spawned {small} ZC threads (> {WORKERS} workers)");
+        assert!(large <= WORKERS, "{LARGE} devices spawned {large} ZC threads (> {WORKERS} workers)");
+        let iowq_cap = WORKERS * (ublk_core::zc::ZC_IOWQ_BOUNDED + ublk_core::zc::ZC_IOWQ_UNBOUNDED) as usize;
+        assert!(large_iowq <= iowq_cap, "io-wq workers {large_iowq} exceed cap {iowq_cap}");
     }
 
     // -----------------------------------------------------------------
@@ -1563,18 +1512,11 @@ mod tests {
     async fn metal_host_gets_k_zc_workers() {
         let topo: Arc<dyn NodeTopology> = Arc::new(FakeTopology::two_node(36, 36));
         let k = crate::block::ublk::numa::worker_count(&*topo);
-        assert_eq!(
-            k, 32,
-            "72 CPUs on 2 nodes must size the pool at min(cpus, 32)"
-        );
+        assert_eq!(k, 32, "72 CPUs on 2 nodes must size the pool at min(cpus, 32)");
         let pool = WorkerPool::new(k, topo).expect("spawn pool");
         assert_eq!(pool.num_workers(), 32);
         assert_eq!(pool.num_nodes(), 2);
-        assert_eq!(
-            pool.zc.num_slots(),
-            32,
-            "one ZC worker slot per user-copy worker"
-        );
+        assert_eq!(pool.zc.num_slots(), 32, "one ZC worker slot per user-copy worker");
         pool.shutdown().await.expect("shutdown");
     }
 
@@ -1600,10 +1542,7 @@ mod tests {
         assert_eq!(total, DEVICES * 4);
         let mean = total / 32;
         let (min, max) = (*loads.iter().min().unwrap(), *loads.iter().max().unwrap());
-        assert!(
-            min > 0 && max <= 2 * mean,
-            "uneven spread: min {min} max {max} mean {mean}: {loads:?}"
-        );
+        assert!(min > 0 && max <= 2 * mean, "uneven spread: min {min} max {max} mean {mean}: {loads:?}");
         pool.shutdown().await.expect("shutdown");
     }
 
@@ -1615,17 +1554,11 @@ mod tests {
         let pool = WorkerPool::new_with_zc_limit(4, topo, 3).expect("spawn pool");
         // Everything prefers worker 0: workers fill in turn, node 0 first.
         for n in 0..12 {
-            let got = pool
-                .zc
-                .reserve_for_test(0)
-                .unwrap_or_else(|| panic!("queue {n} refused"));
+            let got = pool.zc.reserve_for_test(0).unwrap_or_else(|| panic!("queue {n} refused"));
             let expect = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3][n];
             assert_eq!(got, expect, "queue {n}");
         }
-        assert!(
-            pool.zc.reserve_for_test(0).is_none(),
-            "13th queue must be refused"
-        );
+        assert!(pool.zc.reserve_for_test(0).is_none(), "13th queue must be refused");
         pool.shutdown().await.expect("shutdown");
     }
 
@@ -1643,15 +1576,13 @@ mod tests {
         }
         use ublk_core::ctrl::UblkCtrlBuilder;
         use ublk_core::io::UblkDev;
-        use ublk_core::{UblkFlags, sys};
+        use ublk_core::{sys, UblkFlags};
 
         // One worker, room for one device (4 queues).
         let pool = WorkerPool::new_with_zc_limit(1, single_node_topo(), 4).expect("spawn pool");
         let (handler, _tmp) = crate::block::handler::tests::test_handler().await;
         let handler = Arc::new(handler);
-        let snaps: Vec<_> = (0..4u16)
-            .map(|q| pool.worker_snapshot("full-zc", q, None))
-            .collect();
+        let snaps: Vec<_> = (0..4u16).map(|q| pool.worker_snapshot("full-zc", q, None)).collect();
 
         // Each queue's AddQueue reply, per device. The ctrl thread keeps the
         // devices alive until told to tear down (after the pool, whose ZC
@@ -1732,21 +1663,13 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            results[0].iter().all(Result::is_ok),
-            "first device must fit: {:?}",
-            results[0]
-        );
+        assert!(results[0].iter().all(Result::is_ok), "first device must fit: {:?}", results[0]);
         assert!(
             results[1].iter().all(Result::is_err),
             "device past capacity must be refused at AddQueue: {:?}",
             results[1]
         );
-        assert!(
-            results[1][0].as_ref().unwrap_err().contains("placement"),
-            "{:?}",
-            results[1]
-        );
+        assert!(results[1][0].as_ref().unwrap_err().contains("placement"), "{:?}", results[1]);
         pool.shutdown().await.expect("shutdown");
         teardown_tx.send(()).unwrap();
         tokio::task::spawn_blocking(move || ctrl_thread.join().unwrap())
@@ -1767,32 +1690,14 @@ mod tests {
             eprintln!("skip: needs root, /dev/ublk-control and a zero-copy kernel");
             return;
         }
-        let devs = || {
-            std::fs::read_dir("/dev")
-                .unwrap()
-                .filter(|e| {
-                    e.as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("ublkc")
-                })
-                .count()
-        };
+        let devs = || std::fs::read_dir("/dev").unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("ublkc")).count();
         let (handler, _tmp) = crate::block::handler::tests::test_handler().await;
         let handler = Arc::new(handler);
         for (limit, name) in [(6usize, "room-for-two"), (4usize, "room-for-none")] {
             let before = devs();
-            let pool =
-                WorkerPool::new_with_zc_limit(1, single_node_topo(), limit).expect("spawn pool");
+            let pool = WorkerPool::new_with_zc_limit(1, single_node_topo(), limit).expect("spawn pool");
             let first = crate::block::ublk::device::UblkDevice::register(
-                Arc::clone(&handler),
-                4,
-                "fits".into(),
-                &features,
-                None,
-                None,
-                &pool,
+                Arc::clone(&handler), 4, "fits".into(), &features, None, None, &pool,
             )
             .await
             .expect("the first device fits");
@@ -1801,37 +1706,19 @@ mod tests {
             let second = tokio::time::timeout(
                 std::time::Duration::from_secs(60),
                 crate::block::ublk::device::UblkDevice::register(
-                    Arc::clone(&handler),
-                    4,
-                    name.into(),
-                    &features,
-                    None,
-                    None,
-                    &pool,
+                    Arc::clone(&handler), 4, name.into(), &features, None, None, &pool,
                 ),
             )
             .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "{name}: the failed registration returned (its delete did not wait for ever)"
-                )
-            });
+            .unwrap_or_else(|_| panic!("{name}: the failed registration returned (its delete did not wait for ever)"));
             assert!(second.is_err(), "{name}: the queues do not fit");
-            assert_eq!(
-                devs(),
-                before + 1,
-                "{name}: the failed device is deleted, the first one stays"
-            );
+            assert_eq!(devs(), before + 1, "{name}: the failed device is deleted, the first one stays");
             // Its slots come back once the aborted queues end.
             let deadline = Instant::now() + std::time::Duration::from_secs(10);
             while pool.zc_queues_in_use() != 4 && Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            assert_eq!(
-                pool.zc_queues_in_use(),
-                4,
-                "{name}: the failed device gives its slots back"
-            );
+            assert_eq!(pool.zc_queues_in_use(), 4, "{name}: the failed device gives its slots back");
             first.unregister().await.expect("the first device deletes");
             assert_eq!(devs(), before, "{name}: nothing is left");
             pool.shutdown().await.expect("shutdown");

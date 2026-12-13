@@ -15,13 +15,13 @@ use bytes::Bytes;
 use futures::stream::{self, StreamExt};
 use tracing::{debug, info, warn};
 
-use crate::block::block_map::Blake3Hash;
 use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
 use crate::block::pack::{PackId, PackIndexEntry};
-use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::pack_ref::PackRef;
+use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::volume_manifest::VolumeManifest;
+use crate::block::block_map::Blake3Hash;
 use glidefs_kernels::compaction_kernel::{self as kernel, Trigger};
 
 use super::CacheError;
@@ -87,7 +87,8 @@ async fn dead_block_counts(
                     match pack_index_cache.get_entries(pack_id).await {
                         Some(entries) => entries,
                         None => {
-                            let fetched = content_store.get_pack_index(chunk_idx, pack_id).await?;
+                            let fetched =
+                                content_store.get_pack_index(chunk_idx, pack_id).await?;
                             pack_index_cache.insert_entries(pack_id, &fetched);
                             Arc::from(fetched)
                         }
@@ -140,15 +141,16 @@ pub async fn compact_chunk(
         let results: Vec<Result<(PackRef, std::sync::Arc<[PackIndexEntry]>), CacheError>> =
             stream::iter(pack_ids.iter().copied())
                 .map(|pid| async move {
-                    let entries: std::sync::Arc<[PackIndexEntry]> =
-                        match pack_index_cache.get_entries(pid).await {
-                            Some(e) => e,
-                            None => {
-                                let fetched = content_store.get_pack_index(chunk_idx, pid).await?;
-                                pack_index_cache.insert_entries(pid, &fetched);
-                                std::sync::Arc::from(fetched)
-                            }
-                        };
+                    let entries: std::sync::Arc<[PackIndexEntry]> = match pack_index_cache.get_entries(pid).await {
+                        Some(e) => e,
+                        None => {
+                            let fetched = content_store
+                                .get_pack_index(chunk_idx, pid)
+                                .await?;
+                            pack_index_cache.insert_entries(pid, &fetched);
+                            std::sync::Arc::from(fetched)
+                        }
+                    };
                     Ok((pid, entries))
                 })
                 .buffer_unordered(16)
@@ -182,10 +184,9 @@ pub async fn compact_chunk(
     if merge_plan.live() == 0 {
         // Edge case: all packs were empty. Remove them from the manifest
         // without uploading an empty pack to S3.
-        let Some(swapped) =
-            volume_manifest
-                .write()
-                .replace_packs_cas_listing(chunk_idx, pack_ids, vec![])
+        let Some(swapped) = volume_manifest
+            .write()
+            .replace_packs_cas_listing(chunk_idx, pack_ids, vec![])
         else {
             warn!(
                 chunk_idx,
@@ -231,41 +232,41 @@ pub async fn compact_chunk(
     // fetch fails.
     let need_s3 = blocks_to_fetch;
 
-    let fetched_blocks: Vec<FetchResult> = stream::iter(need_s3)
-        .map(|(chunk_offset, pid, hash, pack_offset, comp_length)| {
-            let cs = content_store;
-            async move {
-                let compressed = cs
-                    .get_chunk_block(chunk_idx, pid, pack_offset, comp_length)
-                    .await?;
-                // Verify integrity: decompress and check blake3 hash.
-                // Compaction is the one data-movement path where corrupted
-                // S3 data could become the sole copy after GC deletes the
-                // original packs. The decompress+hash cost is acceptable
-                // since compaction is not latency-sensitive.
-                let decompressed =
-                    crate::block::block_map::decompress_block(&compressed).map_err(|e| {
-                        CacheError::DecompressFailed(format!(
+    let fetched_blocks: Vec<FetchResult> =
+        stream::iter(need_s3)
+            .map(|(chunk_offset, pid, hash, pack_offset, comp_length)| {
+                let cs = content_store;
+                async move {
+                    let compressed = cs
+                        .get_chunk_block(chunk_idx, pid, pack_offset, comp_length)
+                        .await?;
+                    // Verify integrity: decompress and check blake3 hash.
+                    // Compaction is the one data-movement path where corrupted
+                    // S3 data could become the sole copy after GC deletes the
+                    // original packs. The decompress+hash cost is acceptable
+                    // since compaction is not latency-sensitive.
+                    let decompressed = crate::block::block_map::decompress_block(&compressed)
+                        .map_err(|e| CacheError::DecompressFailed(format!(
                             "compaction: chunk {} pack {} offset {}: {}",
                             chunk_idx, pid, pack_offset, e
-                        ))
-                    })?;
-                let actual_hash = crate::block::block_map::blake3_128(&decompressed);
-                if !kernel::hash_matches(&hash.0, &actual_hash.0) {
-                    return Err(CacheError::HashMismatch {
-                        expected: format!("{:?}", hash),
-                        actual: format!("{:?}", actual_hash),
-                    });
+                        )))?;
+                    let actual_hash = crate::block::block_map::blake3_128(&decompressed);
+                    if !kernel::hash_matches(&hash.0, &actual_hash.0) {
+                        return Err(CacheError::HashMismatch {
+                            expected: format!("{:?}", hash),
+                            actual: format!("{:?}", actual_hash),
+                        });
+                    }
+                    Ok((hash, chunk_offset, Bytes::copy_from_slice(&compressed)))
                 }
-                Ok((hash, chunk_offset, Bytes::copy_from_slice(&compressed)))
-            }
-        })
-        .buffer_unordered(8) // bounded concurrency for S3 reads
-        .collect()
-        .await;
+            })
+            .buffer_unordered(8) // bounded concurrency for S3 reads
+            .collect()
+            .await;
 
     // Collect results, propagating errors
-    let mut blocks_for_pack: Vec<(Blake3Hash, u32, Bytes)> = Vec::with_capacity(live_block_count);
+    let mut blocks_for_pack: Vec<(Blake3Hash, u32, Bytes)> =
+        Vec::with_capacity(live_block_count);
     blocks_for_pack.extend(zero_tombstones);
     for result in fetched_blocks {
         blocks_for_pack.push(result?);
@@ -281,9 +282,7 @@ pub async fn compact_chunk(
     // writable/non-EROFS volumes, the runtime precise warm is the cold-read lever.
     blocks_for_pack.sort_by_key(|&(_, co, _)| co);
     let base_pack = name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
-    let index_entries = content_store
-        .put_volume_pack(base_pack, &blocks_for_pack, blocks_per_chunk)
-        .await?;
+    let index_entries = content_store.put_volume_pack(base_pack, &blocks_for_pack, blocks_per_chunk).await?;
 
     // Derive pack size from index entries (for logging/stats only).
     let pack_size: u64 = index_entries
@@ -296,10 +295,9 @@ pub async fn compact_chunk(
 
     // 5. Update manifest: replace N packs with 1, preserving concurrent appends
     // The result is named in memory only; the stored manifest names it once the caller syncs it, and names the old packs until then.
-    let Some(swapped) =
-        volume_manifest
-            .write()
-            .replace_packs_cas_listing(chunk_idx, pack_ids, vec![base_pack])
+    let Some(swapped) = volume_manifest
+        .write()
+        .replace_packs_cas_listing(chunk_idx, pack_ids, vec![base_pack])
     else {
         warn!(
             chunk_idx,
@@ -381,9 +379,7 @@ pub async fn compact_if_needed(
 
     // The threshold, in millionths of the entries (the kernel's unit).
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let threshold_ppm = (dead_ratio_threshold * 1_000_000.0)
-        .round()
-        .clamp(0.0, u32::MAX as f32) as u32;
+    let threshold_ppm = (dead_ratio_threshold * 1_000_000.0).round().clamp(0.0, u32::MAX as f32) as u32;
 
     // Evaluate dead-block ratio for candidates concurrently.
     {
@@ -488,3 +484,4 @@ pub async fn compact_if_needed(
 
     Ok(results)
 }
+

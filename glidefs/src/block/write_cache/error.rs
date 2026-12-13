@@ -26,9 +26,7 @@ pub enum CacheError {
 
     /// A cut landed its snapshot and the copy epoch could not be moved (`gc_hop`, Theorem H): the snapshot was taken back (or its delete is
     /// owed) and the cut is not acknowledged; a retry cuts again.
-    #[error(
-        "cut {sequence} was not fenced against the collector: the copy epoch could not be moved"
-    )]
+    #[error("cut {sequence} was not fenced against the collector: the copy epoch could not be moved")]
     CutUnfenced { sequence: u64 },
 
     /// The owned cut's request outlived the bound before it wrote: nothing was written (`snapshot_owner::cut_may_write`).
@@ -41,9 +39,7 @@ pub enum CacheError {
 
     /// The head moved, was purged or is gone between the cut's commit and its recheck (or the entry could not be written): the snapshot is tombed and the cut is
     /// not acknowledged; a retry cuts again (`cut_plan::Fail::CutRefused`).
-    #[error(
-        "cut {sequence} was refused: the head no longer names its commit; the snapshot is tombed"
-    )]
+    #[error("cut {sequence} was refused: the head no longer names its commit; the snapshot is tombed")]
     CutRefused { sequence: u64 },
 
     /// The tomb of a refused cut's snapshot could not be written: the unindexed object stays and is counted (`cut_plan::Fail::TombOwed`).
@@ -84,9 +80,7 @@ pub enum CacheError {
 
     /// A flush failed and its claimed blocks could not be copied back from the flushing file: they stay SYNCING in it and the next flush
     /// retries (`flush_kernel::Event::Stranded`). Nothing was dropped.
-    #[error(
-        "flush failed; {blocks} claimed block(s) could not be copied back and stay in the flushing file"
-    )]
+    #[error("flush failed; {blocks} claimed block(s) could not be copied back and stay in the flushing file")]
     FlushStranded { blocks: usize },
 
     /// A flush could not rotate: an earlier flushing file stood in its way and could not be removed. It flushed nothing, so a cut that
@@ -103,10 +97,7 @@ pub enum CacheError {
     /// The WAL could not be opened (not because another process holds it). It is left on disk: it holds the dirty marks of writes the guest
     /// was told are durable (`flushing_file::wal_open_verdict`).
     #[error("WAL {path} could not be opened and was left in place: {source}")]
-    WalUnreadable {
-        path: std::path::PathBuf,
-        source: std::io::Error,
-    },
+    WalUnreadable { path: std::path::PathBuf, source: std::io::Error },
 
     /// A flushing file is on disk and the rotation marker that says which writes it holds is missing or unreadable, and the `.meta` has none
     /// either: recovery cannot tell the flushing file's writes from the active file's, so it refuses to open and touches nothing.
@@ -115,13 +106,8 @@ pub enum CacheError {
 
     /// A fresh cache was asked for over a directory holding an earlier export's unflushed state; nothing was touched
     /// (`flushing_file::fresh_open_verdict`).
-    #[error(
-        "cache directory holds an earlier export's {what} ({path}); not opening a fresh cache over it"
-    )]
-    StaleCacheState {
-        what: &'static str,
-        path: std::path::PathBuf,
-    },
+    #[error("cache directory holds an earlier export's {what} ({path}); not opening a fresh cache over it")]
+    StaleCacheState { what: &'static str, path: std::path::PathBuf },
 
     /// The writer holds no head to commit through (`WriteCache::set_head` was never called): nothing was published.
     #[error("no head: the writer holds no head register handle, so it commits nothing")]

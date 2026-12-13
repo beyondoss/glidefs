@@ -16,10 +16,10 @@
 use crate::correspondence::Site;
 use crate::recorder::{Note, Recorder};
 use crate::store::{Op, Open, PackSet, Reply, Store};
-use stateright::{Model, Property};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::hash::Hash;
+use stateright::{Model, Property};
 
 /// What an actor does next.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -33,11 +33,7 @@ pub enum Move<A> {
 
 impl<A> Move<A> {
     pub fn local(site: Site, text: impl Into<String>, to: A) -> Move<A> {
-        Move::Local {
-            to,
-            site,
-            text: text.into(),
-        }
+        Move::Local { to, site, text: text.into() }
     }
     pub fn call(site: Site, op: Op, to: A) -> Move<A> {
         Move::Call { op, to, site }
@@ -196,15 +192,7 @@ impl<A: Actor> World<A> {
         World {
             store,
             reqs: BTreeMap::new(),
-            slots: actors
-                .into_iter()
-                .map(|actor| Slot {
-                    actor,
-                    phase: Phase::Idle,
-                    restarts: 0,
-                    sent: 0,
-                })
-                .collect(),
+            slots: actors.into_iter().map(|actor| Slot { actor, phase: Phase::Idle, restarts: 0, sent: 0 }).collect(),
             kills_left: b.kills,
             timeouts_left: b.timeouts,
             rec,
@@ -213,43 +201,25 @@ impl<A: Actor> World<A> {
 
     /// Packs held by a live actor or named by a write still in flight.
     pub fn held(&self) -> PackSet {
-        let live = self
-            .slots
-            .iter()
-            .filter(|s| s.phase != Phase::Dead)
-            .fold(0, |acc, s| acc | s.actor.holds());
-        self.reqs
-            .values()
-            .fold(live, |acc, r| acc | op_names(&r.op))
+        let live = self.slots.iter().filter(|s| s.phase != Phase::Dead).fold(0, |acc, s| acc | s.actor.holds());
+        self.reqs.values().fold(live, |acc, r| acc | op_names(&r.op))
     }
 
     /// The packs the committed roots name: every head (a fork child that has not passed its recheck is not committed) and every snapshot
     /// (in a world whose actors cut snapshots, only a snapshot whose cut passed its recheck and that nothing tombed).
     pub fn committed_named(&self) -> PackSet {
         use crate::store::Class;
-        let provisional: Vec<u8> = self
-            .slots
-            .iter()
-            .filter_map(|s| s.actor.provisional())
-            .collect();
+        let provisional: Vec<u8> = self.slots.iter().filter_map(|s| s.actor.provisional()).collect();
         let cuts = self.slots.iter().any(|s| s.actor.cuts_snapshots());
         self.store
             .iter()
-            .filter(|(k, _)| {
-                !(matches!(k.class, Class::Manifest | Class::Head) && provisional.contains(&k.a))
-            })
+            .filter(|(k, _)| !(matches!(k.class, Class::Manifest | Class::Head) && provisional.contains(&k.a)))
             .filter(|(k, _)| {
                 k.class != Class::Snapshot
                     || !cuts
-                    || (self
-                        .slots
-                        .iter()
-                        .any(|s| s.actor.committed_snapshot() == Some((k.a, k.b)))
-                        && self
-                            .store
-                            .get(&crate::store::Key::tomb_at(k.a, k.b))
-                            .is_none()
-                        && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
+                        || (self.slots.iter().any(|s| s.actor.committed_snapshot() == Some((k.a, k.b)))
+                            && self.store.get(&crate::store::Key::tomb_at(k.a, k.b)).is_none()
+                            && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
             })
             .fold(0, |acc, (_, o)| acc | o.body.names())
     }
@@ -265,12 +235,8 @@ impl<A: Actor> World<A> {
 
     fn settle(&mut self, before: &Store) {
         let held = self.held();
-        let tokens: Vec<(u8, u8)> = self
-            .slots
-            .iter()
-            .filter(|s| s.phase != Phase::Dead)
-            .filter_map(|s| s.actor.writer_token())
-            .collect();
+        let tokens: Vec<(u8, u8)> =
+            self.slots.iter().filter(|s| s.phase != Phase::Dead).filter_map(|s| s.actor.writer_token()).collect();
         self.rec.after_step(before, &self.store, held, &tokens);
     }
 }
@@ -309,14 +275,8 @@ impl<A: Actor> GcModel<A> {
     fn answers(&self, store: &Store, r: &Req) -> Vec<Reply> {
         match (&r.op, &r.open) {
             (Op::ListPage { token: None, .. }, None) => vec![Reply::NotFound],
-            (Op::ListPage { prefix, .. }, Some(open)) => {
-                store.pages(*prefix, open.start, None, &open.keys, self.bounds.page)
-            }
-            (op, _) => store
-                .outcomes(op, self.bounds.page)
-                .into_iter()
-                .map(|(_, r)| r)
-                .collect(),
+            (Op::ListPage { prefix, .. }, Some(open)) => store.pages(*prefix, open.start, None, &open.keys, self.bounds.page),
+            (op, _) => store.outcomes(op, self.bounds.page).into_iter().map(|(_, r)| r).collect(),
         }
     }
 }
@@ -334,12 +294,9 @@ impl<A: Actor> Model for GcModel<A> {
             match s.phase {
                 Phase::Idle => {
                     let free = s.actor.wants_lock().is_none_or(|v| {
-                        !w.slots.iter().enumerate().any(|(j, o)| {
-                            j != i && o.phase != Phase::Dead && o.actor.holds_lock() == Some(v)
-                        })
+                        !w.slots.iter().enumerate().any(|(j, o)| j != i && o.phase != Phase::Dead && o.actor.holds_lock() == Some(v))
                     });
-                    let ready =
-                        free && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
+                    let ready = free && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
                     let actor = w.view(i);
                     for m in 0..actor.moves().len() {
                         if !ready {
@@ -366,8 +323,7 @@ impl<A: Actor> Model for GcModel<A> {
         }
         for (&id, r) in &w.reqs {
             let n = self.answers(&w.store, r).len();
-            let who =
-                r.by.map_or("(caller gone)".to_string(), |i| w.slots[i].actor.name());
+            let who = r.by.map_or("(caller gone)".to_string(), |i| w.slots[i].actor.name());
             let phase = match (&r.op, &r.open) {
                 (Op::ListPage { token: None, .. }, None) => "LIST begins",
                 (Op::ListPage { .. }, _) => "LIST page answers",
@@ -376,21 +332,14 @@ impl<A: Actor> Model for GcModel<A> {
             let what = format!("store: {who}: {} {phase}", r.op.short());
             for c in 0..n {
                 out.push(Act::Land(id, c, false, what.clone()));
-                let beginning =
-                    matches!(&r.op, Op::ListPage { token: None, .. }) && r.open.is_none();
+                let beginning = matches!(&r.op, Op::ListPage { token: None, .. }) && r.open.is_none();
                 if r.by.is_some() && w.timeouts_left > 0 && !beginning {
                     out.push(Act::Land(id, c, true, format!("{what}, THE REPLY IS LOST")));
                 }
             }
             match r.by {
-                Some(_) if w.timeouts_left > 0 => out.push(Act::Timeout(
-                    id,
-                    format!("store: {who}: gives up on {}", r.op.short()),
-                )),
-                None => out.push(Act::Drop(
-                    id,
-                    format!("store: {} is never applied", r.op.short()),
-                )),
+                Some(_) if w.timeouts_left > 0 => out.push(Act::Timeout(id, format!("store: {who}: gives up on {}", r.op.short()))),
+                None => out.push(Act::Drop(id, format!("store: {} is never applied", r.op.short()))),
                 _ => {}
             }
         }
@@ -407,14 +356,7 @@ impl<A: Actor> Model for GcModel<A> {
                     Move::Call { op, to, .. } => {
                         let id = ((i as u16) << 8) | u16::from(n.slots[i].sent);
                         n.slots[i].sent += 1;
-                        n.reqs.insert(
-                            id,
-                            Req {
-                                by: Some(i),
-                                op,
-                                open: None,
-                            },
-                        );
+                        n.reqs.insert(id, Req { by: Some(i), op, open: None });
                         n.slots[i].actor = to;
                         n.slots[i].phase = Phase::Waiting(id);
                     }
@@ -422,10 +364,7 @@ impl<A: Actor> Model for GcModel<A> {
             }
             Act::Land(id, c, lost, _) => {
                 // A LIST's first page lands in two steps: it begins, then it answers.
-                if let Op::ListPage {
-                    prefix,
-                    token: None,
-                } = &w.reqs.get(&id)?.op
+                if let Op::ListPage { prefix, token: None } = &w.reqs.get(&id)?.op
                     && w.reqs[&id].open.is_none()
                 {
                     let (store, open) = w.store.open_list(*prefix);
@@ -436,21 +375,12 @@ impl<A: Actor> Model for GcModel<A> {
                 }
                 let r = n.reqs.remove(&id)?;
                 let (store, reply) = if r.open.is_some() {
-                    let Op::ListPage { prefix, .. } = &r.op else {
-                        return None;
-                    };
+                    let Op::ListPage { prefix, .. } = &r.op else { return None };
                     let open = r.open.as_ref()?;
-                    let reply = w
-                        .store
-                        .pages(*prefix, open.start, None, &open.keys, self.bounds.page)
-                        .into_iter()
-                        .nth(c)?;
+                    let reply = w.store.pages(*prefix, open.start, None, &open.keys, self.bounds.page).into_iter().nth(c)?;
                     (w.store.clone(), reply)
                 } else {
-                    w.store
-                        .outcomes(&r.op, self.bounds.page)
-                        .into_iter()
-                        .nth(c)?
+                    w.store.outcomes(&r.op, self.bounds.page).into_iter().nth(c)?
                 };
                 n.store = store;
                 n.rec.landed(&before, &r.op, &reply, &n.store);
@@ -502,63 +432,24 @@ impl<A: Actor> Model for GcModel<A> {
 
     fn properties(&self) -> Vec<Property<Self>> {
         let mut p = vec![
-            Property::always("P1 no pack a root names is deleted", |_, w: &World<A>| {
-                w.committed_named() & !present(&w.store) == 0
-            }),
-            Property::always("P2 no acked write is lost", |_, w: &World<A>| {
-                w.rec.acked_lost(&w.store) == 0
-            }),
-            Property::always("P3 at most one live writer per token", |_, w: &World<A>| {
-                w.rec.violations & crate::recorder::P3 == 0
-            }),
-            Property::always("P4 a dead pack stays dead", |_, w: &World<A>| {
-                w.rec.violations & crate::recorder::P4 == 0
-            }),
-            Property::always("P5 counters are monotone", |_, w: &World<A>| {
-                w.rec.violations & crate::recorder::P5 == 0
-            }),
-            Property::always(
-                "P6 a Creating head inside the reap margin is never reaped",
-                |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0,
-            ),
-            Property::always(
-                "P7 no two cuts of one volume share a seq",
-                |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0,
-            ),
-            Property::always(
-                "P8 a cut's seq is above every earlier cut's of its volume",
-                |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0,
-            ),
-            Property::always(
-                "P9 an image-index entry never changes kind",
-                |_, w: &World<A>| w.rec.violations & crate::recorder::P9 == 0,
-            ),
-            Property::always(
-                "P10 a base's trailer names the snapshot it was copied from",
-                |_, w: &World<A>| w.rec.violations & crate::recorder::P10 == 0,
-            ),
-            Property::always(
-                "P11 a head of another fmt is never served, claimed or deleted",
-                |_, w: &World<A>| w.rec.violations & crate::recorder::P11 == 0,
-            ),
+            Property::always("P1 no pack a root names is deleted", |_, w: &World<A>| w.committed_named() & !present(&w.store) == 0),
+            Property::always("P2 no acked write is lost", |_, w: &World<A>| w.rec.acked_lost(&w.store) == 0),
+            Property::always("P3 at most one live writer per token", |_, w: &World<A>| w.rec.violations & crate::recorder::P3 == 0),
+            Property::always("P4 a dead pack stays dead", |_, w: &World<A>| w.rec.violations & crate::recorder::P4 == 0),
+            Property::always("P5 counters are monotone", |_, w: &World<A>| w.rec.violations & crate::recorder::P5 == 0),
+            Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
+            Property::always("P7 no two cuts of one volume share a seq", |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0),
+            Property::always("P8 a cut's seq is above every earlier cut's of its volume", |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0),
+            Property::always("P9 an image-index entry never changes kind", |_, w: &World<A>| w.rec.violations & crate::recorder::P9 == 0),
+            Property::always("P10 a base's trailer names the snapshot it was copied from", |_, w: &World<A>| w.rec.violations & crate::recorder::P10 == 0),
+            Property::always("P11 a head of another fmt is never served, claimed or deleted", |_, w: &World<A>| w.rec.violations & crate::recorder::P11 == 0),
         ];
         if self.bounds.only_p1 {
             // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
-            p.retain(|q| {
-                q.name.starts_with("P1")
-                    || q.name.starts_with("P6")
-                    || q.name.starts_with("P7")
-                    || q.name.starts_with("P8")
-                    || q.name.starts_with("P9")
-                    || q.name.starts_with("P10")
-                    || q.name.starts_with("P11")
-            });
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8") || q.name.starts_with("P9") || q.name.starts_with("P10") || q.name.starts_with("P11"));
         }
         if self.bounds.liveness {
-            p.push(Property::eventually(
-                "L1 a pack nothing names, holds or marks is deleted",
-                |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held()),
-            ));
+            p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));
         }
         p
     }
@@ -566,7 +457,5 @@ impl<A: Actor> Model for GcModel<A> {
 
 /// The packs the store holds.
 pub fn present(s: &Store) -> PackSet {
-    (0..16u8)
-        .filter(|p| s.has_pack(*p))
-        .fold(0, |acc, p| acc | 1 << p)
+    (0..16u8).filter(|p| s.has_pack(*p)).fold(0, |acc, p| acc | 1 << p)
 }

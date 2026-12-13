@@ -21,11 +21,7 @@ fn entries() -> Vec<Entry> {
 fn a_live_base_survives_every_command() {
     for why in [Why::Aged, Why::Named, Why::ScratchReapable, Why::Fresh] {
         for ours in [false, true] {
-            assert_eq!(
-                abandon_plan(Entry::Base { ours }, why),
-                Reap::Leave,
-                "{why:?}"
-            );
+            assert_eq!(abandon_plan(Entry::Base { ours }, why), Reap::Leave, "{why:?}");
         }
         assert_eq!(abandon_plan(Entry::Retired, why), Reap::Leave);
     }
@@ -33,10 +29,7 @@ fn a_live_base_survives_every_command() {
     for op in ALL_OPS {
         for ours in [false, true] {
             let p = write_plan(op, Some(Entry::Base { ours }));
-            assert!(
-                op == Op::Retire && p == Plan::PutIf || p != Plan::PutIf && p != Plan::Create,
-                "{op:?} {p:?}"
-            );
+            assert!(op == Op::Retire && p == Plan::PutIf || p != Plan::PutIf && p != Plan::Create, "{op:?} {p:?}");
         }
     }
 }
@@ -45,55 +38,14 @@ fn a_live_base_survives_every_command() {
 /// `mut_stage_unconditioned`: a promoter whose claim was taken writes nothing.
 #[test]
 fn a_stalled_promoter_writes_nothing() {
-    for e in [
-        None,
-        Some(Entry::Abandoning),
-        Some(Entry::Retired),
-        Some(Entry::Base { ours: true }),
-    ] {
+    for e in [None, Some(Entry::Abandoning), Some(Entry::Retired), Some(Entry::Base { ours: true })] {
         assert_eq!(write_plan(Op::Stage, e), Plan::Refuse, "{e:?}");
         assert_eq!(write_plan(Op::Live, e), Plan::Refuse, "{e:?}");
     }
-    assert_eq!(
-        write_plan(
-            Op::Stage,
-            Some(Entry::Promoting {
-                ours: false,
-                staged: false
-            })
-        ),
-        Plan::Refuse
-    );
-    assert_eq!(
-        write_plan(
-            Op::Live,
-            Some(Entry::Promoting {
-                ours: true,
-                staged: false
-            })
-        ),
-        Plan::Refuse
-    );
-    assert_eq!(
-        write_plan(
-            Op::Stage,
-            Some(Entry::Promoting {
-                ours: true,
-                staged: false
-            })
-        ),
-        Plan::PutIf
-    );
-    assert_eq!(
-        write_plan(
-            Op::Live,
-            Some(Entry::Promoting {
-                ours: true,
-                staged: true
-            })
-        ),
-        Plan::PutIf
-    );
+    assert_eq!(write_plan(Op::Stage, Some(Entry::Promoting { ours: false, staged: false })), Plan::Refuse);
+    assert_eq!(write_plan(Op::Live, Some(Entry::Promoting { ours: true, staged: false })), Plan::Refuse);
+    assert_eq!(write_plan(Op::Stage, Some(Entry::Promoting { ours: true, staged: false })), Plan::PutIf);
+    assert_eq!(write_plan(Op::Live, Some(Entry::Promoting { ours: true, staged: true })), Plan::PutIf);
 }
 
 /// A claim over another writer's Promoting is refused (a promote meeting a bless claim answers 409); over our own it adopts. Red under
@@ -101,30 +53,12 @@ fn a_stalled_promoter_writes_nothing() {
 #[test]
 fn a_claim_never_adopts_a_foreign_claim() {
     for staged in [false, true] {
-        assert_eq!(
-            write_plan(
-                Op::Claim,
-                Some(Entry::Promoting {
-                    ours: false,
-                    staged
-                })
-            ),
-            Plan::Refuse
-        );
-        assert_eq!(
-            write_plan(Op::Claim, Some(Entry::Promoting { ours: true, staged })),
-            Plan::Adopt
-        );
+        assert_eq!(write_plan(Op::Claim, Some(Entry::Promoting { ours: false, staged })), Plan::Refuse);
+        assert_eq!(write_plan(Op::Claim, Some(Entry::Promoting { ours: true, staged })), Plan::Adopt);
     }
     assert_eq!(write_plan(Op::Claim, None), Plan::Create);
-    assert_eq!(
-        write_plan(Op::Claim, Some(Entry::Base { ours: true })),
-        Plan::AlreadyThere
-    );
-    assert_eq!(
-        write_plan(Op::Claim, Some(Entry::Base { ours: false })),
-        Plan::Refuse
-    );
+    assert_eq!(write_plan(Op::Claim, Some(Entry::Base { ours: true })), Plan::AlreadyThere);
+    assert_eq!(write_plan(Op::Claim, Some(Entry::Base { ours: false })), Plan::Refuse);
     assert_eq!(write_plan(Op::Claim, Some(Entry::Retired)), Plan::Refuse);
     assert_eq!(write_plan(Op::Claim, Some(Entry::Abandoning)), Plan::Refuse);
 }
@@ -137,46 +71,10 @@ fn the_reaper_abandons_then_deletes_only_a_claim() {
         let r = abandon_plan(e, Why::Aged);
         assert_eq!(r == Reap::Delete, e == Entry::Abandoning, "{e:?}");
     }
-    assert_eq!(
-        abandon_plan(
-            Entry::Promoting {
-                ours: false,
-                staged: true
-            },
-            why(PROMOTE_REAP_MS, false, false)
-        ),
-        Reap::Abandon
-    );
-    assert_eq!(
-        abandon_plan(
-            Entry::Promoting {
-                ours: false,
-                staged: false
-            },
-            why(PROMOTE_REAP_MS - 1, false, false)
-        ),
-        Reap::Leave
-    );
-    assert_eq!(
-        abandon_plan(
-            Entry::Promoting {
-                ours: false,
-                staged: false
-            },
-            why(0, true, false)
-        ),
-        Reap::Abandon
-    );
-    assert_eq!(
-        abandon_plan(
-            Entry::Promoting {
-                ours: false,
-                staged: false
-            },
-            why(0, false, true)
-        ),
-        Reap::Abandon
-    );
+    assert_eq!(abandon_plan(Entry::Promoting { ours: false, staged: true }, why(PROMOTE_REAP_MS, false, false)), Reap::Abandon);
+    assert_eq!(abandon_plan(Entry::Promoting { ours: false, staged: false }, why(PROMOTE_REAP_MS - 1, false, false)), Reap::Leave);
+    assert_eq!(abandon_plan(Entry::Promoting { ours: false, staged: false }, why(0, true, false)), Reap::Abandon);
+    assert_eq!(abandon_plan(Entry::Promoting { ours: false, staged: false }, why(0, false, true)), Reap::Abandon);
 }
 
 /// A fork reads only a Base.
@@ -184,10 +82,6 @@ fn the_reaper_abandons_then_deletes_only_a_claim() {
 fn a_fork_reads_only_a_base() {
     assert!(!serves_fork(None));
     for e in entries() {
-        assert_eq!(
-            serves_fork(Some(e)),
-            matches!(e, Entry::Base { .. }),
-            "{e:?}"
-        );
+        assert_eq!(serves_fork(Some(e)), matches!(e, Entry::Base { .. }), "{e:?}");
     }
 }

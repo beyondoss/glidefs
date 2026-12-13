@@ -48,10 +48,9 @@ impl BenchHarness {
         };
 
         let content_store = ContentStore::new_for_test(Arc::clone(&s3), "bench");
-        let volume_manifest = Arc::new(RwLock::new(VolumeManifest::new(
-            device_size,
-            BLOCK_SIZE as u32,
-        )));
+        let volume_manifest = Arc::new(RwLock::new(
+            VolumeManifest::new(device_size, BLOCK_SIZE as u32),
+        ));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let cache = WriteCache::open(config).expect("Failed to open cache");
@@ -93,7 +92,9 @@ fn bench_flush_is_local_only(c: &mut Criterion) {
                 // Write `blocks` worth of data (these become dirty)
                 let data = vec![42u8; BLOCK_SIZE];
                 for i in 0..blocks {
-                    h.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
+                    h.cache
+                        .write(i * BLOCK_SIZE as u64, &data)
+                        .unwrap();
                 }
 
                 // Benchmark flush - should be ~constant time
@@ -127,7 +128,9 @@ fn bench_flush_vs_s3(c: &mut Criterion) {
 
         let data = vec![42u8; BLOCK_SIZE];
         for i in 0..dirty_blocks {
-            h.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
+            h.cache
+                .write(i * BLOCK_SIZE as u64, &data)
+                .unwrap();
         }
 
         b.iter(|| {
@@ -149,12 +152,18 @@ fn bench_flush_vs_s3(c: &mut Criterion) {
 
                         let data = vec![42u8; BLOCK_SIZE];
                         for i in 0..dirty_blocks {
-                            h.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
+                            h.cache
+                                .write(i * BLOCK_SIZE as u64, &data)
+                                .unwrap();
                         }
 
                         let start = std::time::Instant::now();
                         h.cache
-                            .flush_to_s3(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
+                            .flush_to_s3(
+                                &h.content_store,
+                                &h.pack_index_cache,
+                                &h.volume_manifest,
+                            )
                             .await
                             .unwrap();
                         total += start.elapsed();
@@ -188,7 +197,9 @@ fn bench_write_throughput(c: &mut Criterion) {
         let mut offset = 0u64;
 
         b.iter(|| {
-            h.cache.write(offset, &data).unwrap();
+            h.cache
+                .write(offset, &data)
+                .unwrap();
             offset = (offset + block_size as u64) % (100 * 1024 * 1024);
         });
     });

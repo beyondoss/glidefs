@@ -26,14 +26,8 @@ fn decompress(blob: &Path) -> std::io::Result<File> {
 }
 
 fn main() {
-    let dir = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .expect("usage: oci_to_erofs <dir> <out>"),
-    );
-    let out = std::env::args()
-        .nth(2)
-        .expect("usage: oci_to_erofs <dir> <out>");
+    let dir = PathBuf::from(std::env::args().nth(1).expect("usage: oci_to_erofs <dir> <out>"));
+    let out = std::env::args().nth(2).expect("usage: oci_to_erofs <dir> <out>");
     let bytes = std::fs::read(dir.join("manifest.json")).expect("read manifest.json");
     let v: serde_json::Value = serde_json::from_slice(&bytes).expect("parse manifest");
     let mut layers: Vec<File> = v["layers"]
@@ -53,26 +47,19 @@ fn main() {
     const GRID: u32 = 128 * 1024;
     let writer_options = vec![
         WriterOption::Uuid([0u8; 16]),
-        WriterOption::AlignData {
-            align: GRID,
-            min_size: 16 * 1024,
-        },
+        WriterOption::AlignData { align: GRID, min_size: 16 * 1024 },
     ];
-    let opts = ConvertOptions {
-        convert_backslash: false,
-        writer_options,
-    };
+    let opts = ConvertOptions { convert_backslash: false, writer_options };
     let t = std::time::Instant::now();
-    let mut fs =
-        ext4::convert_oci_layers_to_erofs(&mut layers, tempfile::tempfile().unwrap(), &opts)
-            .expect("convert erofs");
+    let mut fs = ext4::convert_oci_layers_to_erofs(
+        &mut layers,
+        tempfile::tempfile().unwrap(),
+        &opts,
+    )
+    .expect("convert erofs");
     fs.seek(SeekFrom::Start(0)).unwrap();
     let mut buf = Vec::new();
     fs.read_to_end(&mut buf).unwrap();
     std::fs::write(&out, &buf).expect("write out");
-    eprintln!(
-        "built {out} ({} bytes) in {} ms",
-        buf.len(),
-        t.elapsed().as_millis()
-    );
+    eprintln!("built {out} ({} bytes) in {} ms", buf.len(), t.elapsed().as_millis());
 }

@@ -291,7 +291,8 @@ async fn test_gc_fork_then_delete_source() {
         .unwrap();
 
     // Delete parent manifest (simulate VM deletion)
-    let parent_manifest_key = object_store::path::Path::from("test/manifests/parent".to_string());
+    let parent_manifest_key =
+        object_store::path::Path::from("test/manifests/parent".to_string());
     s3.delete(&parent_manifest_key).await.unwrap();
 
     // Run GC -- parent packs should be live because child manifest references them
@@ -392,8 +393,12 @@ async fn test_gc_concurrent_with_flush() {
             .unwrap()
     });
 
-    let flush_handle =
-        tokio::spawn(async move { cache2.flush_to_s3(&cs_flush, &pic2, &vm2).await.unwrap() });
+    let flush_handle = tokio::spawn(async move {
+        cache2
+            .flush_to_s3(&cs_flush, &pic2, &vm2)
+            .await
+            .unwrap()
+    });
 
     let (gc_result, flush_result) = tokio::join!(gc_handle, flush_handle);
     let _gc_report = gc_result.unwrap();

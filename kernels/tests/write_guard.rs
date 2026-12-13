@@ -20,14 +20,8 @@ fn a_blocks_shard_is_a_lock_of_the_array() {
 #[test]
 fn a_preimage_lands_only_under_a_live_token_on_a_clean_block() {
     assert!(preimage_lands(true, true));
-    assert!(
-        !preimage_lands(false, true),
-        "a re-claimed block: the token is not the claim's"
-    );
-    assert!(
-        !preimage_lands(true, false),
-        "a committed guest write: the block is not CLEAN"
-    );
+    assert!(!preimage_lands(false, true), "a re-claimed block: the token is not the claim's");
+    assert!(!preimage_lands(true, false), "a committed guest write: the block is not CLEAN");
     assert!(!preimage_lands(false, false));
 }
 
@@ -41,10 +35,7 @@ fn a_ranges_shards_are_taken_lowest_first_each_once() {
                 let mut got = Vec::new();
                 let mut from = 0;
                 while let Some(x) = next_shard(s, e, shards, from) {
-                    assert!(
-                        x >= from && x < shards,
-                        "shards={shards} s={s} e={e}: {x} after {from}"
-                    );
+                    assert!(x >= from && x < shards, "shards={shards} s={s} e={e}: {x} after {from}");
                     got.push(x);
                     from = x + 1;
                 }

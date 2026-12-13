@@ -76,23 +76,22 @@ impl SysfsTopology {
     pub fn detect() -> Self {
         match Self::detect_inner() {
             Ok(nodes) if !nodes.is_empty() => {
-                tracing::debug!(nodes = nodes.len(), "NUMA topology probed");
+                tracing::debug!(
+                    nodes = nodes.len(),
+                    "NUMA topology probed"
+                );
                 Self { nodes }
             }
             Ok(_) => {
                 tracing::warn!("NUMA probe returned zero nodes; using single-node fallback");
-                Self {
-                    nodes: single_node_fallback(),
-                }
+                Self { nodes: single_node_fallback() }
             }
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     "NUMA probe failed; using single-node fallback"
                 );
-                Self {
-                    nodes: single_node_fallback(),
-                }
+                Self { nodes: single_node_fallback() }
             }
         }
     }
@@ -102,7 +101,8 @@ impl SysfsTopology {
         let ids = parse_int_list(&online);
         let mut nodes = Vec::with_capacity(ids.len());
         for id in ids {
-            let cpulist_path = format!("/sys/devices/system/node/node{id}/cpulist");
+            let cpulist_path =
+                format!("/sys/devices/system/node/node{id}/cpulist");
             let cpulist = fs::read_to_string(&cpulist_path)?;
             let cpus = parse_int_list(&cpulist);
             if !cpus.is_empty() {
@@ -142,10 +142,7 @@ fn single_node_fallback() -> Vec<NodeInfo> {
     // SAFETY: sysconf has no preconditions.
     let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
     let num_cpus = usize::try_from(online).ok().filter(|&n| n > 0).unwrap_or(1);
-    vec![NodeInfo {
-        id: 0,
-        cpus: (0..num_cpus).collect(),
-    }]
+    vec![NodeInfo { id: 0, cpus: (0..num_cpus).collect() }]
 }
 
 /// Test-only injectable topology. Workers will pin to the listed CPUs,
@@ -159,20 +156,14 @@ pub struct FakeTopology {
 impl FakeTopology {
     pub fn single_node(num_cpus: usize) -> Self {
         Self {
-            nodes: vec![NodeInfo {
-                id: 0,
-                cpus: (0..num_cpus).collect(),
-            }],
+            nodes: vec![NodeInfo { id: 0, cpus: (0..num_cpus).collect() }],
         }
     }
 
     pub fn two_node(cpus_node_0: usize, cpus_node_1: usize) -> Self {
         Self {
             nodes: vec![
-                NodeInfo {
-                    id: 0,
-                    cpus: (0..cpus_node_0).collect(),
-                },
+                NodeInfo { id: 0, cpus: (0..cpus_node_0).collect() },
                 NodeInfo {
                     id: 1,
                     cpus: (cpus_node_0..cpus_node_0 + cpus_node_1).collect(),

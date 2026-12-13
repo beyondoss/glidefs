@@ -704,10 +704,7 @@ impl SuperBlock {
     /// Parse a SuperBlock from a 1024-byte slice. Only reads fields the reader needs.
     pub fn read_from(buf: &[u8]) -> io::Result<Self> {
         if buf.len() < 1024 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "superblock too short",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "superblock too short"));
         }
         let magic = le_u16(buf, 56);
         if magic != SUPER_BLOCK_MAGIC {
@@ -799,10 +796,7 @@ impl GroupDescriptor {
     /// Parse a GroupDescriptor from a 32-byte slice.
     pub fn read_from(buf: &[u8]) -> io::Result<Self> {
         if buf.len() < GROUP_DESCRIPTOR_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "group descriptor too short",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "group descriptor too short"));
         }
         Ok(GroupDescriptor {
             block_bitmap_low: le_u32(buf, 0),
@@ -845,10 +839,7 @@ impl ParsedInode {
     /// Parse a 256-byte on-disk inode.
     pub fn read_from(buf: &[u8]) -> io::Result<Self> {
         if buf.len() < INODE_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "inode too short",
-            ));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "inode too short"));
         }
 
         let mode = le_u16(buf, 0);
@@ -942,9 +933,9 @@ impl ExtentHeader {
 /// Parsed extent leaf node (12 bytes) — maps logical block range to physical blocks.
 #[derive(Debug)]
 pub struct ExtentLeaf {
-    pub block: u32, // logical block offset
+    pub block: u32,     // logical block offset
     pub length: u16,
-    pub start: u64, // physical block (low + high combined)
+    pub start: u64,     // physical block (low + high combined)
 }
 
 impl ExtentLeaf {
@@ -962,8 +953,8 @@ impl ExtentLeaf {
 /// Parsed extent index node (12 bytes) — points to next level of extent tree.
 #[derive(Debug)]
 pub struct ExtentIndex {
-    pub block: u32, // logical block covered by this subtree
-    pub leaf: u64,  // physical block of next-level node (low + high combined)
+    pub block: u32,     // logical block covered by this subtree
+    pub leaf: u64,      // physical block of next-level node (low + high combined)
 }
 
 impl ExtentIndex {
@@ -1032,13 +1023,7 @@ impl DirEntry {
             _ => FileType::Unknown,
         };
 
-        Ok(Some(DirEntry {
-            inode,
-            rec_len,
-            name_len,
-            file_type,
-            name,
-        }))
+        Ok(Some(DirEntry { inode, rec_len, name_len, file_type, name }))
     }
 }
 
@@ -1070,34 +1055,13 @@ struct XattrPrefix {
 }
 
 const XATTR_PREFIXES: &[XattrPrefix] = &[
-    XattrPrefix {
-        index: 2,
-        prefix: "system.posix_acl_access",
-    },
-    XattrPrefix {
-        index: 3,
-        prefix: "system.posix_acl_default",
-    },
-    XattrPrefix {
-        index: 8,
-        prefix: "system.richacl",
-    },
-    XattrPrefix {
-        index: 7,
-        prefix: "system.",
-    },
-    XattrPrefix {
-        index: 1,
-        prefix: "user.",
-    },
-    XattrPrefix {
-        index: 4,
-        prefix: "trusted.",
-    },
-    XattrPrefix {
-        index: 6,
-        prefix: "security.",
-    },
+    XattrPrefix { index: 2, prefix: "system.posix_acl_access" },
+    XattrPrefix { index: 3, prefix: "system.posix_acl_default" },
+    XattrPrefix { index: 8, prefix: "system.richacl" },
+    XattrPrefix { index: 7, prefix: "system." },
+    XattrPrefix { index: 1, prefix: "user." },
+    XattrPrefix { index: 4, prefix: "trusted." },
+    XattrPrefix { index: 6, prefix: "security." },
 ];
 
 pub fn compress_xattr_name(name: &str) -> (u8, &str) {
@@ -1137,8 +1101,7 @@ pub fn get_xattrs(buf: &[u8], xattrs: &mut BTreeMap<String, Vec<u8>>, offset_del
         let Some(offset) = raw_offset.checked_sub(offset_delta) else {
             break;
         };
-        let value_len =
-            u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]) as usize;
+        let value_len = u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]) as usize;
         // Validate name and value bounds before accessing.
         if pos + 16 + name_len > buf.len() {
             break;

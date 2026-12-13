@@ -23,9 +23,9 @@
 //! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
 //! `mut_cut_plan_expires_early`, `mut_cut_plan_gives_up_at_once`.
 
+use crate::attempts::{next_try, Next as Retry, Site};
 #[cfg(verus_only)]
 use crate::attempts::next_spec;
-use crate::attempts::{Next as Retry, Site, next_try};
 use crate::copy_verdict::Verdict;
 use crate::head_kernel::cut_slot;
 #[cfg(verus_only)]

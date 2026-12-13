@@ -46,10 +46,10 @@
 //! during its second scan: P(trusted) = exp(-L*T) for a cut rate L and a scan of T seconds.
 
 #[cfg(verus_only)]
-use crate::copy_verdict::{Head, Phase, SObs, Sameness, SourceRead, Verdict, Via, copy_spec};
-use crate::gc_liveness::Root;
+use crate::copy_verdict::{copy_spec, Head, Phase, SObs, Sameness, SourceRead, Verdict, Via};
 #[cfg(verus_only)]
-use crate::gc_liveness::{FinalAction, Kind, delete_decision_spec, scan_after_spec};
+use crate::gc_liveness::{delete_decision_spec, scan_after_spec, FinalAction, Kind};
+use crate::gc_liveness::Root;
 use vstd::prelude::*;
 
 verus! {

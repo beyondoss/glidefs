@@ -28,7 +28,9 @@ pub struct ReadonlyHandler {
 }
 
 /// Parse the GlideFS config file and create an object store + base path.
-pub fn setup_object_store(settings: &Settings) -> Result<(Arc<dyn ObjectStore>, String)> {
+pub fn setup_object_store(
+    settings: &Settings,
+) -> Result<(Arc<dyn ObjectStore>, String)> {
     let url = settings.storage.url.clone();
     let env_vars = settings.cloud_provider_env_vars();
     let (object_store, path_from_url) = parse_url_opts(
@@ -67,11 +69,7 @@ pub async fn load_readonly_handler(
         .map_err(|e| anyhow::anyhow!("failed to deserialize volume manifest: {e}"))?;
 
     let device_size = volume_manifest.size;
-    tracing::info!(
-        device_size,
-        label,
-        "manifest loaded, setting up read-only handler"
-    );
+    tracing::info!(device_size, label, "manifest loaded, setting up read-only handler");
 
     let temp_dir = tempfile::TempDir::new().context("failed to create temp dir")?;
     let cache_config = WriteCacheConfig {
@@ -97,7 +95,7 @@ pub async fn load_readonly_handler(
             memory_bytes: 64 * 1024 * 1024,
             ssd_bytes: 256 * 1024 * 1024,
             ssd_dir: foyer_dir,
-            direct: false,   // ephemeral registry cache; buffered is fine
+            direct: false, // ephemeral registry cache; buffered is fine
             io_uring: false, // ephemeral registry cache; psync avoids the idle-spin
         })
         .await

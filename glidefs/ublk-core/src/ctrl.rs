@@ -7,7 +7,6 @@ use io_uring::{opcode, squeue, types, IoUring};
 use log::{error, trace};
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, RwLock};
 use std::{
@@ -15,6 +14,7 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
+use std::os::unix::fs::OpenOptionsExt as _;
 
 const CTRL_PATH: &str = "/dev/ublk-control";
 
@@ -276,13 +276,9 @@ impl UblkQueueAffinity {
         // SAFETY: an all-zero `cpu_set_t` is a valid empty set (plain bit array).
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
         // SAFETY: `set` is a live, exclusively borrowed `cpu_set_t` and `size_of` is its exact size; the kernel writes only it.
-        let rc = unsafe {
-            libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
-        };
+        let rc = unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO));
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
         }
         let mut fresh = Bitmap::<1024>::new();
         for cpu in 0..libc::CPU_SETSIZE as usize {
@@ -357,10 +353,7 @@ impl UblkQueueAffinity {
 }
 
 /// Queue one control SQE. `Err(-EBUSY)` when the SQ is full (the caller must fail the command, never wait on it).
-fn push_ctrl_sqe(
-    ring: &mut IoUring<squeue::Entry128>,
-    sqe: &squeue::Entry128,
-) -> Result<(), UblkError> {
+fn push_ctrl_sqe(ring: &mut IoUring<squeue::Entry128>, sqe: &squeue::Entry128) -> Result<(), UblkError> {
     // SAFETY: the SQE is a 128-byte UringCmd80 whose payload is inline (copied into the ring slot by `push`) and whose
     // fd is `UblkCtrlInner::file`, open for as long as the caller's `&mut self` borrow; the only pointer it can carry
     // is the command's `addr`, which `ublk_ctrl_cmd{,_async}` keeps alive until the command completes.
@@ -1214,7 +1207,8 @@ impl UblkCtrlInner {
     /// Must run AFTER `detect_features()` and BEFORE `handle_device_lifecycle()`
     /// (which sends the final `dev_info` to the kernel via `UBLK_CMD_ADD_DEV`).
     fn maybe_enable_zero_copy(&mut self) {
-        const ZC_BITS: u64 = (sys::UBLK_F_SUPPORT_ZERO_COPY | sys::UBLK_F_AUTO_BUF_REG) as u64;
+        const ZC_BITS: u64 =
+            (sys::UBLK_F_SUPPORT_ZERO_COPY | sys::UBLK_F_AUTO_BUF_REG) as u64;
         const TRANSPORT_PICKED: u64 = (sys::UBLK_F_USER_COPY
             | sys::UBLK_F_AUTO_BUF_REG
             | sys::UBLK_F_SUPPORT_ZERO_COPY) as u64;
@@ -1226,7 +1220,9 @@ impl UblkCtrlInner {
         let mlock = self
             .dev_flags
             .intersects(UblkFlags::UBLK_DEV_F_MLOCK_IO_BUFFER);
-        let kernel_supports = self.features.map_or(false, |f| (f & ZC_BITS) == ZC_BITS);
+        let kernel_supports = self
+            .features
+            .map_or(false, |f| (f & ZC_BITS) == ZC_BITS);
 
         if !opt_in || caller_picked || mlock {
             return;
@@ -1481,10 +1477,7 @@ impl UblkCtrlInner {
         let f = UblkUringOpFuture::new(0);
         let sqe = self.ublk_ctrl_prep_cmd(fd, dev_id, data, f.user_data);
 
-        let pushed =
-            with_ctrl_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry128>| push_ctrl_sqe(
-                ring, &sqe
-            ));
+        let pushed = with_ctrl_ring_mut_internal!(|ring: &mut IoUring<squeue::Entry128>| push_ctrl_sqe(ring, &sqe));
         match pushed {
             Ok(Ok(())) => {}
             // SQ full: the SQE was never queued, so no CQE will ever complete the future. Fail it now (loudly) rather
@@ -1565,9 +1558,7 @@ impl UblkCtrlInner {
         // legacy one (`ublk_ctrl_kernel::legacy_retry`): a kernel from before the ioctl encoding. Any other failure is the command's own
         // answer (`-EEXIST`, `-ENOMEM`, `-EINVAL`...) and is returned unchanged. A command that is already legacy-encoded is never asked
         // again. If the legacy attempt also fails, its error is the result and the encoded attempt's is logged by the caller loop.
-        if !glidefs_kernels::ublk_ctrl_kernel::legacy_retry(res)
-            || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2)
-        {
+        if !glidefs_kernels::ublk_ctrl_kernel::legacy_retry(res) || (legacy_op > sys::UBLK_CMD_GET_DEV_INFO2) {
             false
         } else {
             *new_data = *data;
@@ -1587,11 +1578,7 @@ impl UblkCtrlInner {
 
     /// Convert uring result to UblkError
     fn ublk_err_to_result(&self, res: i32) -> Result<i32, UblkError> {
-        match glidefs_kernels::ublk_ctrl_kernel::ctrl_verdict(
-            res,
-            self.busy_waited_ms,
-            self.busy_budget_ms,
-        ) {
+        match glidefs_kernels::ublk_ctrl_kernel::ctrl_verdict(res, self.busy_waited_ms, self.busy_budget_ms) {
             glidefs_kernels::ublk_ctrl_kernel::Ctrl::Done => Ok(res),
             // A busy device is an error for the caller; `start_user_recover` asks the kernel again whether to wait.
             _ => Err(UblkError::UringIOError(res)),
@@ -2018,7 +2005,8 @@ impl UblkCtrlInner {
         if self.dev_info.state != sys::UBLK_S_DEV_QUIESCED as u16 {
             self.start_async(std::process::id() as i32).await
         } else if self.for_recover_dev() {
-            self.end_user_recover_async(std::process::id() as i32).await
+            self.end_user_recover_async(std::process::id() as i32)
+                .await
         } else {
             Err(crate::UblkError::OtherError(-libc::EINVAL))
         }
@@ -2772,12 +2760,7 @@ impl UblkCtrl {
             )
         };
         if rc != 0 {
-            log::warn!(
-                "queue {} tid {}: sched_setaffinity failed: {}",
-                qid,
-                tid,
-                std::io::Error::last_os_error()
-            );
+            log::warn!("queue {} tid {}: sched_setaffinity failed: {}", qid, tid, std::io::Error::last_os_error());
         }
     }
 
@@ -2895,7 +2878,8 @@ impl UblkCtrl {
         // worth logging rather than silently swallowing.
         match self.stop_dev() {
             Ok(_) => {}
-            Err(UblkError::UringIOError(e) | UblkError::OtherError(e)) if e == -libc::ENOENT => {}
+            Err(UblkError::UringIOError(e) | UblkError::OtherError(e))
+                if e == -libc::ENOENT => {}
             Err(e) => {
                 error!(
                     "dev-{} stop_dev during run failed: {e}",
@@ -2940,29 +2924,11 @@ mod legacy_retry_tests {
     fn only_an_encoded_opcode_answered_eopnotsupp_is_retried_with_the_legacy_one() {
         let data = UblkCtrlCmdData::new_simple_cmd(sys::UBLK_U_CMD_ADD_DEV);
         let mut new = data;
-        assert!(UblkCtrlInner::ublk_ctrl_need_retry(
-            &mut new,
-            &data,
-            -libc::EOPNOTSUPP
-        ));
-        assert_eq!(
-            new.cmd_op,
-            sys::UBLK_CMD_ADD_DEV,
-            "the retry carries the legacy opcode"
-        );
-        for res in [
-            0,
-            3,
-            -libc::EINVAL,
-            -libc::EEXIST,
-            -libc::ENOMEM,
-            -libc::EBUSY,
-        ] {
+        assert!(UblkCtrlInner::ublk_ctrl_need_retry(&mut new, &data, -libc::EOPNOTSUPP));
+        assert_eq!(new.cmd_op, sys::UBLK_CMD_ADD_DEV, "the retry carries the legacy opcode");
+        for res in [0, 3, -libc::EINVAL, -libc::EEXIST, -libc::ENOMEM, -libc::EBUSY] {
             let mut new = data;
-            assert!(
-                !UblkCtrlInner::ublk_ctrl_need_retry(&mut new, &data, res),
-                "{res} is the command's own answer"
-            );
+            assert!(!UblkCtrlInner::ublk_ctrl_need_retry(&mut new, &data, res), "{res} is the command's own answer");
             assert_eq!(new.cmd_op, data.cmd_op);
         }
     }
@@ -2990,12 +2956,8 @@ mod unsafe_audit_tests {
     /// then waited for a CQE that could never come).
     #[test]
     fn a_full_ctrl_sq_fails_the_push_with_ebusy() {
-        let mut ring = IoUring::<squeue::Entry128>::builder()
-            .build(2)
-            .expect("io_uring_setup");
-        let sqe = opcode::UringCmd80::new(types::Fd(-1), 0)
-            .cmd([0; 80])
-            .build();
+        let mut ring = IoUring::<squeue::Entry128>::builder().build(2).expect("io_uring_setup");
+        let sqe = opcode::UringCmd80::new(types::Fd(-1), 0).cmd([0; 80]).build();
         let cap = ring.submission().capacity();
         for _ in 0..cap {
             push_ctrl_sqe(&mut ring, &sqe).expect("room in the SQ");
@@ -3020,17 +2982,10 @@ mod unsafe_audit_tests {
         // SAFETY: an all-zero cpu_set_t is a valid empty set.
         let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
         // SAFETY: fills the live `set` for the calling thread.
-        assert_eq!(
-            unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) },
-            0
-        );
+        assert_eq!(unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) }, 0);
         for c in 0..libc::CPU_SETSIZE as usize {
             // SAFETY: CPU_ISSET reads bit c < CPU_SETSIZE of the live `set`.
-            assert_eq!(
-                a.to_bits_vec().contains(&c),
-                unsafe { libc::CPU_ISSET(c, &set) },
-                "cpu {c}"
-            );
+            assert_eq!(a.to_bits_vec().contains(&c), unsafe { libc::CPU_ISSET(c, &set) }, "cpu {c}");
         }
         // a thread that does not exist: Err(ESRCH), mask untouched
         let before = a.to_bits_vec();

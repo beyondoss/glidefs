@@ -86,10 +86,7 @@ impl CutoverStrategy for CrhStrategy {
                 return Ok(0);
             }
 
-            tracing::info!(
-                count = ids.len(),
-                "CRH: successor takeover — recovering devices"
-            );
+            tracing::info!(count = ids.len(), "CRH: successor takeover — recovering devices");
 
             // Strategy holds no per-export state; the coordinator owns
             // the UblkServer that does the actual recovery work.
@@ -99,11 +96,7 @@ impl CutoverStrategy for CrhStrategy {
                 .await
                 .context("CRH successor takeover failed during recover_devices_by_id")?;
 
-            tracing::info!(
-                recovered,
-                total = ids.len(),
-                "CRH: successor takeover complete"
-            );
+            tracing::info!(recovered, total = ids.len(), "CRH: successor takeover complete");
             Ok(recovered)
         }
         #[cfg(not(all(target_os = "linux", feature = "ublk")))]

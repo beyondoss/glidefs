@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
+#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 /// tar-to-ext4 conversion.
 ///
 /// Ported from: github.com/Microsoft/hcsshim/ext4/tar2ext4
@@ -170,7 +166,11 @@ where
 ///
 /// `layer` must be a seekable decompressed tar stream (two passes: one to find
 /// opaque directories, one to write).
-pub fn convert_layer_to_ext4<R, W>(layer: R, output: W, options: &ConvertOptions) -> io::Result<W>
+pub fn convert_layer_to_ext4<R, W>(
+    layer: R,
+    output: W,
+    options: &ConvertOptions,
+) -> io::Result<W>
 where
     R: Read + Seek,
     W: Read + Write + Seek,
@@ -183,7 +183,11 @@ where
 /// EROFS variant of [`convert_layer_to_ext4`]: emit a single OCI layer as an
 /// overlay-preserving, deterministic **EROFS** image — the per-layer blob form
 /// that is byte-identical across images and therefore dedups in storage.
-pub fn convert_layer_to_erofs<R, W>(layer: R, output: W, options: &ConvertOptions) -> io::Result<W>
+pub fn convert_layer_to_erofs<R, W>(
+    layer: R,
+    output: W,
+    options: &ConvertOptions,
+) -> io::Result<W>
 where
     R: Read + Seek,
     W: Read + Write + Seek,
@@ -383,7 +387,11 @@ fn write_tar_entry_inner<R: Read, S: FsSink>(
     if let Some(pax) = entry.pax_extensions()? {
         for ext in pax {
             let ext = ext.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if let Some(attr_name) = ext.key().ok().and_then(|k| k.strip_prefix("SCHILY.xattr.")) {
+            if let Some(attr_name) = ext
+                .key()
+                .ok()
+                .and_then(|k| k.strip_prefix("SCHILY.xattr."))
+            {
                 xattrs.insert(attr_name.to_string(), ext.value_bytes().to_vec());
             }
         }
@@ -478,7 +486,10 @@ fn build_ownership_map<R: Read + Seek>(
 
     // Apply opaque whiteouts: any path owned by a layer below the opaque
     // layer and under the opaque directory gets deleted.
-    let owned_paths: Vec<(String, usize)> = owner.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    let owned_paths: Vec<(String, usize)> = owner
+        .iter()
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
     for (path, owning_layer) in owned_paths {
         for (opaque_dir, &opaque_layer) in &opaque_dirs {
             if owning_layer < opaque_layer && is_child_of(&path, opaque_dir) {
@@ -522,10 +533,9 @@ fn write_layer_entries<R: Read, S: FsSink>(
 
         // Skip if a different (higher) layer owns this path.
         if let Some(&owning_layer) = merge.owner.get(&normalized)
-            && owning_layer != layer_idx
-        {
-            continue;
-        }
+            && owning_layer != layer_idx {
+                continue;
+            }
 
         fs.make_parents(&name)?;
         write_tar_entry_with_pax(fs, &mut entry, &name, &link_name)?;
@@ -643,7 +653,10 @@ mod tests {
         let layer0 = build_tar(&[("a.txt", b"hello")]);
         let layer1 = build_tar(&[("b.txt", b"world")]);
 
-        let mut layers: Vec<Cursor<Vec<u8>>> = vec![Cursor::new(layer0), Cursor::new(layer1)];
+        let mut layers: Vec<Cursor<Vec<u8>>> = vec![
+            Cursor::new(layer0),
+            Cursor::new(layer1),
+        ];
         let output = Cursor::new(Vec::new());
         let opts = ConvertOptions::default();
         let result = convert_oci_layers_to_ext4(&mut layers, output, &opts).unwrap();
@@ -658,7 +671,10 @@ mod tests {
         let layer0 = build_tar(&[("a.txt", b"old")]);
         let layer1 = build_tar(&[("a.txt", b"new")]);
 
-        let mut layers: Vec<Cursor<Vec<u8>>> = vec![Cursor::new(layer0), Cursor::new(layer1)];
+        let mut layers: Vec<Cursor<Vec<u8>>> = vec![
+            Cursor::new(layer0),
+            Cursor::new(layer1),
+        ];
         let output = Cursor::new(Vec::new());
         let opts = ConvertOptions::default();
         let result = convert_oci_layers_to_ext4(&mut layers, output, &opts).unwrap();
@@ -670,9 +686,14 @@ mod tests {
     #[test]
     fn test_merge_whiteout() {
         let layer0 = build_tar(&[("a.txt", b"hello"), ("b.txt", b"keep")]);
-        let layer1 = build_tar_with_dirs(&[TarEntry::Whiteout(".wh.a.txt")]);
+        let layer1 = build_tar_with_dirs(&[
+            TarEntry::Whiteout(".wh.a.txt"),
+        ]);
 
-        let mut layers: Vec<Cursor<Vec<u8>>> = vec![Cursor::new(layer0), Cursor::new(layer1)];
+        let mut layers: Vec<Cursor<Vec<u8>>> = vec![
+            Cursor::new(layer0),
+            Cursor::new(layer1),
+        ];
         let output = Cursor::new(Vec::new());
         let opts = ConvertOptions::default();
         let result = convert_oci_layers_to_ext4(&mut layers, output, &opts).unwrap();
@@ -695,7 +716,10 @@ mod tests {
             TarEntry::File("dir/c.txt", b"from-top"),
         ]);
 
-        let mut layers: Vec<Cursor<Vec<u8>>> = vec![Cursor::new(layer0), Cursor::new(layer1)];
+        let mut layers: Vec<Cursor<Vec<u8>>> = vec![
+            Cursor::new(layer0),
+            Cursor::new(layer1),
+        ];
         let output = Cursor::new(Vec::new());
         let opts = ConvertOptions::default();
         let result = convert_oci_layers_to_ext4(&mut layers, output, &opts).unwrap();
@@ -821,30 +845,15 @@ mod tests {
         let c = convert_with_fixed_uuid();
 
         assert_eq!(a.len(), b.len(), "image length must be stable");
-        assert_eq!(
-            a, b,
-            "two conversions of the same input must be byte-identical"
-        );
-        assert_eq!(
-            b, c,
-            "conversion must be byte-identical across repeated runs"
-        );
+        assert_eq!(a, b, "two conversions of the same input must be byte-identical");
+        assert_eq!(b, c, "conversion must be byte-identical across repeated runs");
 
         // Sanity: the image actually contains the merged result, not an empty fs.
         assert_eq!(read_file(&a, "/etc/hostname").unwrap(), b"top-host");
-        assert!(
-            !path_exists(&a, "/etc/passwd"),
-            "whiteout must delete passwd"
-        );
-        assert!(
-            !path_exists(&a, "/var/log/old.log"),
-            "opaque whiteout must drop old.log"
-        );
+        assert!(!path_exists(&a, "/etc/passwd"), "whiteout must delete passwd");
+        assert!(!path_exists(&a, "/var/log/old.log"), "opaque whiteout must drop old.log");
         assert_eq!(read_file(&a, "/var/log/new.log").unwrap(), b"fresh");
-        assert_eq!(
-            read_file(&a, "/app/main.bin").unwrap(),
-            b"\x00\x01\x02\x03binary-ish\xff"
-        );
+        assert_eq!(read_file(&a, "/app/main.bin").unwrap(), b"\x00\x01\x02\x03binary-ish\xff");
     }
 
     /// Overlay-preserving single-layer conversion must keep deletion markers in
@@ -862,10 +871,7 @@ mod tests {
         ]);
         let opts = ConvertOptions {
             convert_backslash: false,
-            writer_options: vec![
-                WriterOption::Uuid([0x42u8; 16]),
-                WriterOption::Journal(1024),
-            ],
+            writer_options: vec![WriterOption::Uuid([0x42u8; 16]), WriterOption::Journal(1024)],
         };
         let image = convert_layer_to_ext4(Cursor::new(layer), Cursor::new(Vec::new()), &opts)
             .unwrap()
@@ -877,11 +883,7 @@ mod tests {
 
         assert!(by("etc/keep").is_some(), "normal file preserved");
         let wh = by("etc/removed").expect("whiteout present as a node");
-        assert_eq!(
-            wh.mode & format::TYPE_MASK,
-            format::S_IFCHR,
-            "whiteout is a char device"
-        );
+        assert_eq!(wh.mode & format::TYPE_MASK, format::S_IFCHR, "whiteout is a char device");
         assert_eq!((wh.devmajor, wh.devminor), (0, 0), "whiteout rdev is 0,0");
         let opq = by("opq").expect("opaque dir present");
         assert_eq!(
@@ -916,11 +918,7 @@ mod tests {
                 .unwrap()
                 .into_inner()
         };
-        assert_eq!(
-            make(),
-            make(),
-            "same layer + same UUID must be byte-identical"
-        );
+        assert_eq!(make(), make(), "same layer + same UUID must be byte-identical");
     }
 
     /// A different UUID must change the bytes (proving the UUID genuinely flows
@@ -952,14 +950,7 @@ mod tests {
                 .into_inner()
         };
 
-        assert_eq!(
-            with_a.len(),
-            with_b.len(),
-            "only the UUID changed; layout is identical"
-        );
-        assert_ne!(
-            with_a, with_b,
-            "the UUID must actually flow into the image bytes"
-        );
+        assert_eq!(with_a.len(), with_b.len(), "only the UUID changed; layout is identical");
+        assert_ne!(with_a, with_b, "the UUID must actually flow into the image bytes");
     }
 }

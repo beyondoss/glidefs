@@ -43,10 +43,7 @@ async fn open_and_drop_cycles_return_to_the_baseline_exactly() {
         drop(open_default(dir.path()).await);
     }
     let end = until_back_to(base).await;
-    eprintln!(
-        "FDCOUNT 20 cycles: fds {base}->{end}, threads {t0}->{}",
-        threads()
-    );
+    eprintln!("FDCOUNT 20 cycles: fds {base}->{end}, threads {t0}->{}", threads());
     assert_eq!(end, base, "20 open+drop cycles leaked fds");
 }
 
@@ -72,19 +69,10 @@ async fn n_open_caches_cost_n_times_one() {
     }
     let all = fds() - f0;
     eprintln!("FDCOUNT one cache {per} fds; {N} caches {all} fds");
-    assert!(
-        all <= N * per + 8,
-        "{N} caches hold {all} fds, one holds {per}"
-    );
-    assert!(
-        per <= 32,
-        "one cache holds {per} fds: the SSD tier must not cost one fd per block"
-    );
+    assert!(all <= N * per + 8, "{N} caches hold {all} fds, one holds {per}");
+    assert!(per <= 32, "one cache holds {per} fds: the SSD tier must not cost one fd per block");
     drop(held);
-    assert!(
-        until_back_to(f0).await <= f0,
-        "dropping {N} caches kept fds"
-    );
+    assert!(until_back_to(f0).await <= f0, "dropping {N} caches kept fds");
 }
 
 /// The drop must close (flush) the cache, not only shut its runtime down: an entry inserted
@@ -96,25 +84,13 @@ async fn drop_flushes_the_ssd_tier() {
     let dir = tempfile::tempdir().unwrap();
     let f0 = fds();
     let pack_id: u64 = 0x5eed_1234;
-    let entries = [PackIndexEntry {
-        hash: glidefs::block::block_map::Blake3Hash::from_bytes([7; 16]),
-        chunk_offset: 3,
-        offset: 3000,
-        comp_length: 65536,
-    }];
-    let c = PackIndexCache::open_with_sizes(dir.path(), 1 << 20, 64 << 20, false, false)
-        .await
-        .unwrap();
+    let entries = [PackIndexEntry { hash: glidefs::block::block_map::Blake3Hash::from_bytes([7; 16]), chunk_offset: 3, offset: 3000, comp_length: 65536 }];
+    let c = PackIndexCache::open_with_sizes(dir.path(), 1 << 20, 64 << 20, false, false).await.unwrap();
     c.insert_entries(glidefs::block::pack_ref::PackRef::Chunk(pack_id), &entries);
     drop(c);
     // The closer thread shuts the runtime down only after the close: the fds are back then.
     until_back_to(f0).await;
-    let c = PackIndexCache::open_with_sizes(dir.path(), 1 << 20, 64 << 20, false, false)
-        .await
-        .unwrap();
-    let got = c
-        .get_entries(glidefs::block::pack_ref::PackRef::Chunk(pack_id))
-        .await
-        .expect("the dropped cache flushed its entry to the SSD tier");
+    let c = PackIndexCache::open_with_sizes(dir.path(), 1 << 20, 64 << 20, false, false).await.unwrap();
+    let got = c.get_entries(glidefs::block::pack_ref::PackRef::Chunk(pack_id)).await.expect("the dropped cache flushed its entry to the SSD tier");
     assert_eq!(got.len(), 1);
 }

@@ -64,7 +64,9 @@ pub fn record_outcome(kind: HandoffOutcomeKind) {
         HandoffOutcomeKind::AbortedWarmingFailed => &OUTCOME_ABORTED_WARMING_FAILED,
         HandoffOutcomeKind::AbortedFreezeFailed => &OUTCOME_ABORTED_FREEZE_FAILED,
         HandoffOutcomeKind::AbortedOther => &OUTCOME_ABORTED_OTHER,
-        HandoffOutcomeKind::RevivedAfterSuccessorCrash => &OUTCOME_REVIVED_AFTER_SUCCESSOR_CRASH,
+        HandoffOutcomeKind::RevivedAfterSuccessorCrash => {
+            &OUTCOME_REVIVED_AFTER_SUCCESSOR_CRASH
+        }
         HandoffOutcomeKind::RevivedAfterTimeout => &OUTCOME_REVIVED_AFTER_TIMEOUT,
         HandoffOutcomeKind::Failed => &OUTCOME_FAILED,
     };
@@ -107,30 +109,17 @@ pub fn render_prometheus() -> String {
     use std::fmt::Write;
     let mut out = String::new();
 
-    writeln!(
-        out,
-        "# HELP glidefs_handoff_outcome_total Counter of handoff outcomes by result."
-    )
-    .ok();
+    writeln!(out, "# HELP glidefs_handoff_outcome_total Counter of handoff outcomes by result.").ok();
     writeln!(out, "# TYPE glidefs_handoff_outcome_total counter").ok();
     let outcomes = [
         ("success", &OUTCOME_SUCCEEDED),
-        (
-            "aborted_version_mismatch",
-            &OUTCOME_ABORTED_VERSION_MISMATCH,
-        ),
-        (
-            "aborted_no_common_strategy",
-            &OUTCOME_ABORTED_NO_COMMON_STRATEGY,
-        ),
+        ("aborted_version_mismatch", &OUTCOME_ABORTED_VERSION_MISMATCH),
+        ("aborted_no_common_strategy", &OUTCOME_ABORTED_NO_COMMON_STRATEGY),
         ("aborted_export_mismatch", &OUTCOME_ABORTED_EXPORT_MISMATCH),
         ("aborted_warming_failed", &OUTCOME_ABORTED_WARMING_FAILED),
         ("aborted_freeze_failed", &OUTCOME_ABORTED_FREEZE_FAILED),
         ("aborted_other", &OUTCOME_ABORTED_OTHER),
-        (
-            "revived_after_successor_crash",
-            &OUTCOME_REVIVED_AFTER_SUCCESSOR_CRASH,
-        ),
+        ("revived_after_successor_crash", &OUTCOME_REVIVED_AFTER_SUCCESSOR_CRASH),
         ("revived_after_timeout", &OUTCOME_REVIVED_AFTER_TIMEOUT),
         ("failed", &OUTCOME_FAILED),
     ];
@@ -144,16 +133,8 @@ pub fn render_prometheus() -> String {
         .ok();
     }
 
-    writeln!(
-        out,
-        "# HELP glidefs_handoff_stall_duration_seconds Histogram of handoff stall durations."
-    )
-    .ok();
-    writeln!(
-        out,
-        "# TYPE glidefs_handoff_stall_duration_seconds histogram"
-    )
-    .ok();
+    writeln!(out, "# HELP glidefs_handoff_stall_duration_seconds Histogram of handoff stall durations.").ok();
+    writeln!(out, "# TYPE glidefs_handoff_stall_duration_seconds histogram").ok();
     let buckets = [
         ("0.01", &STALL_LE_10MS),
         ("0.05", &STALL_LE_50MS),
@@ -174,18 +155,9 @@ pub fn render_prometheus() -> String {
         .ok();
     }
     let total = STALL_TOTAL.load(Ordering::Relaxed);
-    writeln!(
-        out,
-        "glidefs_handoff_stall_duration_seconds_bucket{{le=\"+Inf\"}} {total}"
-    )
-    .ok();
+    writeln!(out, "glidefs_handoff_stall_duration_seconds_bucket{{le=\"+Inf\"}} {total}").ok();
     let sum_ms = STALL_SUM_MS.load(Ordering::Relaxed);
-    writeln!(
-        out,
-        "glidefs_handoff_stall_duration_seconds_sum {}",
-        sum_ms as f64 / 1000.0
-    )
-    .ok();
+    writeln!(out, "glidefs_handoff_stall_duration_seconds_sum {}", sum_ms as f64 / 1000.0).ok();
     writeln!(out, "glidefs_handoff_stall_duration_seconds_count {total}").ok();
 
     out

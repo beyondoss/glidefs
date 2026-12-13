@@ -21,25 +21,25 @@ use std::io::{Cursor, Write};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use flate2::Compression;
 use flate2::write::GzEncoder;
-use object_store::ObjectStore;
+use flate2::Compression;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
+use object_store::ObjectStore;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage};
 
 use ext4::format;
 use ext4::reader::Reader;
-use ext4::tar_convert::{ConvertOptions, convert_layer_to_ext4, convert_oci_layers_to_ext4};
+use ext4::tar_convert::{convert_layer_to_ext4, convert_oci_layers_to_ext4, ConvertOptions};
 use ext4::writer::WriterOption;
 
 use glidefs::block::content_store::ContentStore;
 use glidefs::oci::ext4_store::{deterministic_uuid, store_ext4_stream};
 use glidefs::oci::hex_sha256;
 use glidefs::oci::layer_store::{
-    ImageDescriptor, StoredLayer, ensure_layer_stored, get_image_descriptor, layer_base_path,
-    list_image_descriptors, put_image_descriptor,
+    ensure_layer_stored, get_image_descriptor, layer_base_path, list_image_descriptors,
+    put_image_descriptor, ImageDescriptor, StoredLayer,
 };
 use glidefs::oci::pull::pull_layer_to_tempfile;
 use oci_registry::{
@@ -142,19 +142,13 @@ fn gzip(raw: &[u8]) -> Vec<u8> {
 
 /// Push a multi-layer image (gzip layers + minimal config + manifest) and return
 /// its reference string.
-async fn push_image(
-    client: &RegistryClient,
-    addr: &str,
-    repo_tag: &str,
-    layers_raw: &[Vec<u8>],
-) -> String {
+async fn push_image(client: &RegistryClient, addr: &str, repo_tag: &str, layers_raw: &[Vec<u8>]) -> String {
     let auth = Credentials::Anonymous;
     let image_ref = format!("{addr}/test/{repo_tag}");
     let image: Reference = image_ref.parse().unwrap();
 
     let config_bytes =
-        br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#
-            .to_vec();
+        br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#.to_vec();
     let config_digest = format!("sha256:{}", hex_sha256(&config_bytes));
     client
         .push_blob(
@@ -199,10 +193,7 @@ async fn push_image(
         layers: descriptors,
         ..Default::default()
     };
-    client
-        .push_manifest(&image, &manifest, &auth)
-        .await
-        .unwrap();
+    client.push_manifest(&image, &manifest, &auth).await.unwrap();
     image_ref
 }
 
@@ -228,15 +219,9 @@ async fn bless_layered(
         let tmp = pull_layer_to_tempfile(client, &image, layer, &auth)
             .await
             .unwrap();
-        let stored = ensure_layer_stored(
-            object_store,
-            db_path,
-            &layer.digest,
-            tmp,
-            glidefs::block::content_store::test_cond_delete(object_store),
-        )
-        .await
-        .unwrap();
+        let stored = ensure_layer_stored(object_store, db_path, &layer.digest, tmp, glidefs::block::content_store::test_cond_delete(object_store))
+            .await
+            .unwrap();
         digests.push(layer.digest.clone());
         sizes.push(layer.size as u64);
         results.push(stored);
@@ -287,15 +272,10 @@ async fn merged_stored_bytes(
         Arc::clone(object_store),
         &format!("{db_path}/exports/{name}"),
     ));
-    let (_vm, stats) = store_ext4_stream(
-        &cs,
-        Cursor::new(ext4),
-        device_size,
-        glidefs::block::block_map::COMPRESSION_BLESS,
-        &glidefs::block::content_store::PublishOwner::new("test", 0, 0),
-    )
-    .await
-    .unwrap();
+    let (_vm, stats) =
+        store_ext4_stream(&cs, Cursor::new(ext4), device_size, glidefs::block::block_map::COMPRESSION_BLESS, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+            .await
+            .unwrap();
     stats.bytes_uploaded
 }
 
@@ -445,14 +425,9 @@ async fn layered_oci_bless_dedups_shared_layers_e2e() {
     assert!(!r1[0].already_present, "first image stores the base layer");
     assert!(r2[0].already_present, "second image reuses the base layer");
     assert!(r3[0].already_present, "third image reuses the base layer");
-    assert!(
-        !r1[1].already_present && !r2[1].already_present && !r3[1].already_present,
-        "each upper layer is unique and stored fresh"
-    );
-    assert_eq!(
-        r1[0].digest, r2[0].digest,
-        "base layer digest is identical across images"
-    );
+    assert!(!r1[1].already_present && !r2[1].already_present && !r3[1].already_present,
+        "each upper layer is unique and stored fresh");
+    assert_eq!(r1[0].digest, r2[0].digest, "base layer digest is identical across images");
     assert_eq!(r2[0].digest, r3[0].digest);
     let base_digest = r1[0].digest.clone();
     assert!(
@@ -480,19 +455,10 @@ async fn layered_oci_bless_dedups_shared_layers_e2e() {
     // deletion and the opaque /dir.
     let overlay = overlay_files(&img2_layers);
     let merged = merged_files(&img2_layers);
-    assert_eq!(
-        overlay, merged,
-        "overlay composition must equal the merged filesystem"
-    );
+    assert_eq!(overlay, merged, "overlay composition must equal the merged filesystem");
     assert!(!merged.contains_key("b"), "whiteout deleted /b");
-    assert!(
-        !merged.contains_key("dir/x") && !merged.contains_key("dir/y"),
-        "opaque dropped lower /dir entries"
-    );
-    assert_eq!(
-        merged.get("dir/z").map(Vec::as_slice),
-        Some(b"z".as_slice())
-    );
+    assert!(!merged.contains_key("dir/x") && !merged.contains_key("dir/y"), "opaque dropped lower /dir entries");
+    assert_eq!(merged.get("dir/z").map(Vec::as_slice), Some(b"z".as_slice()));
     assert_eq!(merged.get("app2.bin").map(|v| v.len()), Some(60_000));
 
     // (4) GC reference invariant: dropping one image keeps the base referenced.

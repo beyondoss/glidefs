@@ -30,9 +30,7 @@ impl Mem {
         *n
     }
     fn faulted(&self, applied: bool) -> Option<Failure> {
-        if (std::mem::take(&mut *self.lose.lock().unwrap()) || *self.outage.lock().unwrap())
-            && !applied
-        {
+        if (std::mem::take(&mut *self.lose.lock().unwrap()) || *self.outage.lock().unwrap()) && !applied {
             return Some(Failure::Ambiguous("lost".into()));
         }
         None
@@ -95,26 +93,14 @@ impl MetaStore for Mem {
     }
     async fn get(&self, key: &str) -> metastore::Result<Option<Versioned>> {
         *self.gets.lock().unwrap() += 1;
-        Ok(self.objs.lock().unwrap().get(key).map(|(v, e)| Versioned {
-            value: v.clone(),
-            etag: e.to_string(),
-        }))
+        Ok(self.objs.lock().unwrap().get(key).map(|(v, e)| Versioned { value: v.clone(), etag: e.to_string() }))
     }
     async fn list(&self, prefix: &str) -> metastore::Result<Vec<String>> {
-        Ok(self
-            .objs
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|k| k.starts_with(prefix))
-            .cloned()
-            .collect())
+        Ok(self.objs.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
     }
     async fn before_grant(&self) -> metastore::Result<()> {
         if *self.restored.lock().unwrap() {
-            return Err(Failure::Refused(
-                "table restored under the same name".into(),
-            ));
+            return Err(Failure::Refused("table restored under the same name".into()));
         }
         Ok(())
     }
@@ -136,23 +122,14 @@ fn b(s: &str) -> Bytes {
 }
 
 async fn created(r: &HeadRegister, name: &str, tok: u128) -> HeadHandle {
-    match r
-        .create_unheld(name, tok, Life::Live, b("def0"), b("m0"))
-        .await
-        .unwrap()
-    {
+    match r.create_unheld(name, tok, Life::Live, b("def0"), b("m0")).await.unwrap() {
         Created::Created(h) => h,
         _ => panic!("create"),
     }
 }
 
 fn commit(m: &str, held: u128) -> Commit {
-    Commit {
-        manifest: b(m),
-        held,
-        cut: false,
-        keys: vec![],
-    }
+    Commit { manifest: b(m), held, cut: false, keys: vec![] }
 }
 
 /// The head's key is `key_grammar`'s `P/h/{h}/{vol}` (s1): it parses back as a head of that volume, and is the key this store always used.
@@ -161,10 +138,7 @@ fn a_head_key_is_the_grammars_and_parses_back() {
     use glidefs_kernels::key_grammar::{Fam, parse};
     let rel = key_of("vol1");
     let h = blake3::hash(b"vol1");
-    assert_eq!(
-        rel,
-        format!("h/{:02x}{:02x}/vol1", h.as_bytes()[0], h.as_bytes()[1])
-    );
+    assert_eq!(rel, format!("h/{:02x}{:02x}/vol1", h.as_bytes()[0], h.as_bytes()[1]));
     let full = format!("db/exports/p/{rel}");
     let p = parse(b"db/exports/p", b"db", full.as_bytes());
     assert!(matches!(p.fam, Fam::Head), "{full}");
@@ -191,14 +165,8 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         holder: 0,
         class: hk::Class::DataVolume,
     };
-    let body = Body {
-        def: b("d"),
-        manifest: b("m"),
-    };
-    assert!(
-        decode("k", &encode(&h, &body)).is_ok(),
-        "this release's fmt decodes"
-    );
+    let body = Body { def: b("d"), manifest: b("m") };
+    assert!(decode("k", &encode(&h, &body)).is_ok(), "this release's fmt decodes");
     let before = head_fmt_refused_count(hk::FMT - 1);
     for legacy in [hk::FMT - 1, hk::FMT + 1] {
         // A head an older binary wrote carries its own fmt and a valid CRC over it.
@@ -208,20 +176,10 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         let err = decode("k", &Bytes::from(x)).unwrap_err();
         assert!(err.to_string().contains("legacy head"), "{err}");
     }
-    assert_eq!(
-        head_fmt_refused_count(hk::FMT - 1),
-        before + 1,
-        "the refusal is counted by the fmt it carries"
-    );
+    assert_eq!(head_fmt_refused_count(hk::FMT - 1), before + 1, "the refusal is counted by the fmt it carries");
     let mut out = String::new();
     write_prometheus(&mut out);
-    assert!(
-        out.contains(&format!(
-            "glidefs_head_fmt_refused_total{{fmt=\"{}\"}}",
-            hk::FMT - 1
-        )),
-        "{out}"
-    );
+    assert!(out.contains(&format!("glidefs_head_fmt_refused_total{{fmt=\"{}\"}}", hk::FMT - 1)), "{out}");
 }
 
 #[test]
@@ -241,25 +199,16 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
         holder: (9u128 << 64) | 7,
         class: hk::Class::DataVolume,
     };
-    let body = Body {
-        def: b("d"),
-        manifest: b("m"),
-    };
+    let body = Body { def: b("d"), manifest: b("m") };
     let bytes = encode(&h, &body);
     let (f, got) = decode("k", &bytes).unwrap();
     assert_eq!((*f.head(), got), (h, body.clone()));
     let mut x = bytes.to_vec();
     *x.last_mut().unwrap() ^= 1;
-    assert!(
-        decode("k", &Bytes::from(x)).is_err(),
-        "a manifest that is not the one named"
-    );
+    assert!(decode("k", &Bytes::from(x)).is_err(), "a manifest that is not the one named");
     let mut x = bytes.to_vec();
     x[20] ^= 1;
-    assert!(
-        decode("k", &Bytes::from(x)).is_err(),
-        "a flipped scalar fails the CRC"
-    );
+    assert!(decode("k", &Bytes::from(x)).is_err(), "a flipped scalar fails the CRC");
     assert!(decode("k", &bytes.slice(..WIRE_LEN)).is_err(), "no body");
 }
 
@@ -267,12 +216,7 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
 async fn create_attach_and_commit_chain_published() {
     let (r, _) = reg();
     let h = created(&r, "vol", 10).await;
-    assert!(matches!(
-        r.create_unheld("vol", 10, Life::Live, b("x"), b("y"))
-            .await
-            .unwrap(),
-        Created::Exists(_)
-    ));
+    assert!(matches!(r.create_unheld("vol", 10, Life::Live, b("x"), b("y")).await.unwrap(), Created::Exists(_)));
     let c1 = h.commit(commit("m1", 10)).await.unwrap();
     let c2 = h.commit(commit("m2", 10)).await.unwrap();
     assert_eq!((c1.published, c2.published, c2.ver), (1, 2, 3));
@@ -289,16 +233,8 @@ async fn a_commit_that_changes_nothing_writes_nothing() {
     let c1 = h.commit(commit("m1", 10)).await.unwrap();
     let before = *m.writes.lock().unwrap();
     let again = h.commit(commit("m1", 10)).await.unwrap();
-    assert_eq!(
-        *m.writes.lock().unwrap(),
-        before,
-        "the same manifest under the same token is not written"
-    );
-    assert_eq!(
-        (again.published, again.ver, again.tok),
-        (c1.published, c1.ver, c1.tok),
-        "it answers the version the handle holds"
-    );
+    assert_eq!(*m.writes.lock().unwrap(), before, "the same manifest under the same token is not written");
+    assert_eq!((again.published, again.ver, again.tok), (c1.published, c1.ver, c1.tok), "it answers the version the handle holds");
     // The creating manifest counts too: a volume that never wrote anything commits nothing.
     let (r2, m2) = reg();
     let h2 = created(&r2, "idle", 10).await;
@@ -315,11 +251,7 @@ async fn a_detach_after_a_write_lands_it() {
     let h = created(&r, "vol", 10).await;
     let c = h.commit(commit("m1", 10)).await.unwrap();
     assert_eq!(c.published, 1, "a changed manifest is a commit");
-    assert_eq!(
-        r.read("vol").await.unwrap().unwrap().body.manifest,
-        b("m1"),
-        "the store holds what the writer committed"
-    );
+    assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m1"), "the store holds what the writer committed");
     let w = *m.writes.lock().unwrap();
     h.commit(commit("m1", 10)).await.unwrap();
     assert_eq!(*m.writes.lock().unwrap(), w, "and the repeat is not");
@@ -334,22 +266,10 @@ async fn a_cut_commit_is_never_elided() {
     let h = created(&r, "vol", 10).await;
     h.commit(commit("m1", 10)).await.unwrap();
     let w = *m.writes.lock().unwrap();
-    let c = h
-        .commit(Commit {
-            manifest: b("m1"),
-            held: 10,
-            cut: true,
-            keys: vec![],
-        })
-        .await
-        .unwrap();
+    let c = h.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
     assert_eq!(*m.writes.lock().unwrap(), w + 1, "a cut commits");
     assert_eq!(c.published, 2);
-    assert_eq!(
-        r.read("vol").await.unwrap().unwrap().head().cut_hw,
-        2,
-        "its own slot is its cut high-water"
-    );
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().cut_hw, 2, "its own slot is its cut high-water");
 }
 
 /// T7.2: only an unchanged token is elided. A lower held token is the refusal the writer must hear; a higher one is a write (it moves the token).
@@ -358,20 +278,10 @@ async fn a_commit_under_another_token_is_not_elided() {
     let (r, m) = reg();
     let h = created(&r, "vol", 10).await;
     h.commit(commit("m1", 10)).await.unwrap();
-    assert!(
-        matches!(
-            h.commit(commit("m1", 9)).await,
-            Err(Error::Refused(Refusal::Fenced))
-        ),
-        "a lower token is refused, never answered from the handle"
-    );
+    assert!(matches!(h.commit(commit("m1", 9)).await, Err(Error::Refused(Refusal::Fenced))), "a lower token is refused, never answered from the handle");
     let w = *m.writes.lock().unwrap();
     let c = h.commit(commit("m1", 11)).await.unwrap();
-    assert_eq!(
-        *m.writes.lock().unwrap(),
-        w + 1,
-        "a higher token is written"
-    );
+    assert_eq!(*m.writes.lock().unwrap(), w + 1, "a higher token is written");
     assert_eq!(c.tok, 11);
 }
 
@@ -380,16 +290,10 @@ async fn a_higher_attach_seizes_and_fences_the_old_holder() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     a.commit(commit("m1", 10)).await.unwrap();
-    assert!(matches!(
-        r.attach("vol", 9).await,
-        Err(Error::Fenced { .. })
-    ));
+    assert!(matches!(r.attach("vol", 9).await, Err(Error::Fenced { .. })));
     let s = r.attach("vol", 11).await.unwrap();
     assert_eq!(s.current().await.0.tok, 11);
-    assert!(matches!(
-        a.commit(commit("m2", 10)).await,
-        Err(Error::Fenced { .. })
-    ));
+    assert!(matches!(a.commit(commit("m2", 10)).await, Err(Error::Fenced { .. })));
     s.commit(commit("m2", 11)).await.unwrap();
     assert!(matches!(r.attach("nope", 1).await, Err(Error::NotFound)));
 }
@@ -409,11 +313,7 @@ async fn an_equal_token_attach_writes_nothing() {
 async fn a_create_on_a_restored_table_is_refused_with_no_write() {
     let (r, m) = reg();
     *m.restored.lock().unwrap() = true;
-    assert!(matches!(
-        r.create_unheld("vol", 10, Life::Live, b("def0"), b("m0"))
-            .await,
-        Err(Error::Store(Failure::Refused(_)))
-    ));
+    assert!(matches!(r.create_unheld("vol", 10, Life::Live, b("def0"), b("m0")).await, Err(Error::Store(Failure::Refused(_)))));
     assert_eq!(*m.writes.lock().unwrap(), 0, "no PutItem reached the store");
 }
 
@@ -424,15 +324,8 @@ async fn a_resolve_on_a_restored_table_is_refused_with_no_write() {
     let h = created(&r, "vol", 10).await;
     let before = *m.writes.lock().unwrap();
     *m.restored.lock().unwrap() = true;
-    assert!(matches!(
-        h.resolve(10).await,
-        Err(Error::Store(Failure::Refused(_)))
-    ));
-    assert_eq!(
-        *m.writes.lock().unwrap(),
-        before,
-        "no write reached the store"
-    );
+    assert!(matches!(h.resolve(10).await, Err(Error::Store(Failure::Refused(_)))));
+    assert_eq!(*m.writes.lock().unwrap(), before, "no write reached the store");
 }
 
 #[tokio::test]
@@ -448,10 +341,7 @@ async fn a_commit_whose_reply_is_lost_landed() {
     let c = h.commit(commit("m3", 10)).await.unwrap();
     assert_eq!(c.published, 3);
     let stored = r.read("vol").await.unwrap().unwrap();
-    assert_eq!(
-        (stored.head().published, stored.body.manifest),
-        (3, b("m3"))
-    );
+    assert_eq!((stored.head().published, stored.body.manifest), (3, b("m3")));
 }
 
 /// A store that answers every write with an error is an outage, not a lost race: the commit fails as a transient store error (the flush retries with
@@ -474,24 +364,14 @@ async fn a_dead_peers_last_commit_is_slot_lost_once_then_a_second_is_a_live_peer
     let dead = r.attach("vol", 10).await.unwrap();
     // The same-token peer's commit lands after this process attached: one foreign commit on the attach version.
     dead.commit(commit("peer1", 10)).await.unwrap();
-    let Err(Error::SlotLost(stored)) = a.commit(commit("mine", 10)).await else {
-        panic!("slot lost")
-    };
+    let Err(Error::SlotLost(stored)) = a.commit(commit("mine", 10)).await else { panic!("slot lost") };
     assert_eq!(stored.body.manifest, b("peer1"));
     // Re-staged on the stored head, the commit lands.
     a.commit(commit("peer1+mine", 10)).await.unwrap();
     // The peer is stale now (a's commit moved the head); a live second writer re-attaches at the equal token and commits: a live peer.
     drop(dead);
-    r.attach("vol", 10)
-        .await
-        .unwrap()
-        .commit(commit("peer2", 10))
-        .await
-        .unwrap();
-    assert!(matches!(
-        a.commit(commit("mine2", 10)).await,
-        Err(Error::LivePeer)
-    ));
+    r.attach("vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
 }
 
 /// A live second writer at the same token halts at its second foreign commit, LOUDLY: the metric `glidefs_same_token_live_peer_total{volume}` counts it
@@ -502,33 +382,15 @@ async fn a_live_peer_halts_loudly_and_is_counted_per_volume() {
     let a = created(&r, "livepeer-vol", 10).await;
     let dead = r.attach("livepeer-vol", 10).await.unwrap();
     dead.commit(commit("peer1", 10)).await.unwrap();
-    assert!(matches!(
-        a.commit(commit("mine", 10)).await,
-        Err(Error::SlotLost(_))
-    ));
+    assert!(matches!(a.commit(commit("mine", 10)).await, Err(Error::SlotLost(_))));
     a.commit(commit("peer1+mine", 10)).await.unwrap();
-    assert_eq!(
-        live_peer_count("livepeer-vol"),
-        0,
-        "a slot lost is not a live peer"
-    );
-    r.attach("livepeer-vol", 10)
-        .await
-        .unwrap()
-        .commit(commit("peer2", 10))
-        .await
-        .unwrap();
-    assert!(matches!(
-        a.commit(commit("mine2", 10)).await,
-        Err(Error::LivePeer)
-    ));
+    assert_eq!(live_peer_count("livepeer-vol"), 0, "a slot lost is not a live peer");
+    r.attach("livepeer-vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
     assert_eq!(live_peer_count("livepeer-vol"), 1);
     let mut out = String::new();
     write_prometheus(&mut out);
-    assert!(
-        out.contains("glidefs_same_token_live_peer_total{volume=\"livepeer-vol\"} 1"),
-        "{out}"
-    );
+    assert!(out.contains("glidefs_same_token_live_peer_total{volume=\"livepeer-vol\"} 1"), "{out}");
 }
 
 #[tokio::test]
@@ -547,10 +409,7 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
     a.commit(commit("m3", 10)).await.unwrap();
     let read = r.read("vol").await.unwrap().unwrap();
     let published = read.head().published;
-    assert_eq!(
-        (read.body.def, read.body.manifest, published),
-        (b("def2"), b("m3"), 3)
-    );
+    assert_eq!((read.body.def, read.body.manifest, published), (b("def2"), b("m3"), 3));
 }
 
 /// T7.2: only a `Live` head's commit is ever elided. A `Creating` head's repeat commit goes to the kernel and is refused `BadLife`, not answered from
@@ -558,48 +417,17 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
 #[tokio::test]
 async fn a_commit_of_a_creating_head_is_never_elided() {
     let (r, _) = reg();
-    let Created::Created(h) = r
-        .create(
-            "vol",
-            10,
-            Life::Creating,
-            b("d"),
-            b("m0"),
-            Holder::new(0, 0, Class::Instance),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(
-        matches!(
-            h.commit(commit("m0", 10)).await,
-            Err(Error::Refused(Refusal::BadLife))
-        ),
-        "the unchanged commit of a Creating head is refused, not elided"
-    );
+    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0"), Holder::new(0, 0, Class::Instance)).await.unwrap() else { panic!() };
+    assert!(matches!(h.commit(commit("m0", 10)).await, Err(Error::Refused(Refusal::BadLife))), "the unchanged commit of a Creating head is refused, not elided");
 }
 
 #[tokio::test]
 async fn creating_goes_live_once() {
     let (r, _) = reg();
-    let Created::Created(h) = r
-        .create_unheld("vol", 0, Life::Creating, b("d"), b("m"))
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
+    let Created::Created(h) = r.create_unheld("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
     h.live().await.unwrap();
-    assert!(matches!(
-        h.live().await,
-        Err(Error::Refused(Refusal::BadLife))
-    ));
-    assert_eq!(
-        r.read("vol").await.unwrap().unwrap().head().life,
-        Life::Live
-    );
+    assert!(matches!(h.live().await, Err(Error::Refused(Refusal::BadLife))));
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
 }
 
 #[tokio::test]
@@ -624,10 +452,7 @@ async fn a_claim_of_another_incarnation_is_refused_and_writes_nothing() {
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
     let ver = r.read("vol").await.unwrap().unwrap().head().ver;
-    assert!(matches!(
-        r.claim("vol", inc ^ 1).await,
-        Err(Error::Refused(Refusal::WrongIncarnation))
-    ));
+    assert!(matches!(r.claim("vol", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
     let h = r.read("vol").await.unwrap().unwrap();
     assert_eq!((h.head().life, h.head().ver), (Life::Live, ver));
 }
@@ -643,31 +468,18 @@ async fn claim_at_uses_the_callers_read_and_a_moved_head_is_raced() {
     let claim = r.claim_at("vol", read.clone()).await.unwrap();
     assert_eq!(*m.gets.lock().unwrap(), before, "the claim read nothing");
     assert_eq!(claim.head().tok, hk::TOK_MAX);
-    assert_eq!(
-        r.read("vol").await.unwrap().unwrap().head().life,
-        Life::Purging
-    );
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Purging);
     // The head moved since the read (a seize stamped it): the CAS on the old etag is refused and the newer head stands.
     let b = created(&r, "other", 10).await;
     let stale = r.read("other").await.unwrap().unwrap();
     let _ = r.attach("other", 11).await.unwrap();
     let now = r.read("other").await.unwrap().unwrap();
     assert_ne!(stale.etag, now.etag);
-    assert!(matches!(
-        r.claim_at("other", stale).await,
-        Err(Error::Raced)
-    ));
-    assert_eq!(
-        r.read("other").await.unwrap().unwrap(),
-        now,
-        "a refused claim writes nothing"
-    );
+    assert!(matches!(r.claim_at("other", stale).await, Err(Error::Raced)));
+    assert_eq!(r.read("other").await.unwrap().unwrap(), now, "a refused claim writes nothing");
     // Deleted since the read: the key is gone.
     assert!(r.delete_claimed(&claim, claim.head().inc, 0).await.unwrap());
-    assert!(matches!(
-        r.claim_at("vol", read).await,
-        Err(Error::NotFound)
-    ));
+    assert!(matches!(r.claim_at("vol", read).await, Err(Error::NotFound)));
     drop((a, b));
 }
 
@@ -676,18 +488,8 @@ async fn a_clean_head_deletes_on_its_read_and_a_cut_one_does_not() {
     let (r, _) = reg();
     let a = created(&r, "vol", 10).await;
     let inc = a.current().await.0.inc;
-    a.commit(Commit {
-        manifest: b("m1"),
-        held: 10,
-        cut: true,
-        keys: vec![],
-    })
-    .await
-    .unwrap();
-    assert!(matches!(
-        r.delete_clean("vol", inc, 10).await,
-        Err(Error::Refused(Refusal::NotClean))
-    ));
+    a.commit(Commit { manifest: b("m1"), held: 10, cut: true, keys: vec![] }).await.unwrap();
+    assert!(matches!(r.delete_clean("vol", inc, 10).await, Err(Error::Refused(Refusal::NotClean))));
     let c = created(&r, "other", 10).await;
     let inc = c.current().await.0.inc;
     assert!(r.delete_clean("other", inc, 10).await.unwrap());
@@ -719,10 +521,7 @@ fn mint_sites(src: &str) -> Vec<String> {
     // `use glidefs_kernels::head_kernel::attach;` (or inside a braced list) makes a bare `attach(` the kernel's mint.
     let direct = prod.lines().any(|l| {
         let l = l.trim_start();
-        l.starts_with("use ")
-            && l.contains("head_kernel::")
-            && l.split(['{', '}', ',', ';', ' ', ':'])
-                .any(|w| w == "attach")
+        l.starts_with("use ") && l.contains("head_kernel::") && l.split(['{', '}', ',', ';', ' ', ':']).any(|w| w == "attach")
     });
     let mut sites = Vec::new();
     let mut current = String::new();
@@ -731,26 +530,12 @@ fn mint_sites(src: &str) -> Vec<String> {
         if t.starts_with("//") {
             continue;
         }
-        if let Some(rest) = t
-            .split("fn ")
-            .nth(1)
-            .filter(|_| t.contains("fn ") && !t.contains("\""))
-        {
+        if let Some(rest) = t.split("fn ").nth(1).filter(|_| t.contains("fn ") && !t.contains("\"")) {
             current = rest.split(['(', '<']).next().unwrap_or("").to_string();
         }
-        let bare_attach = t.contains("attach(")
-            && !t.contains("_attach(")
-            && !t.contains("::attach(")
-            && !t.contains("fn attach")
-            && !t.contains("pub use");
-        let calls = t.contains("adopt(")
-            || t.contains("from_attach(")
-            || t.contains("hk::attach(")
-            || t.contains("head_kernel::attach(")
-            || (direct && bare_attach);
-        let defines = t.contains("fn adopt(")
-            || t.contains("pub async fn attach<")
-            || t.contains("fn from_attach(");
+        let bare_attach = t.contains("attach(") && !t.contains("_attach(") && !t.contains("::attach(") && !t.contains("fn attach") && !t.contains("pub use");
+        let calls = t.contains("adopt(") || t.contains("from_attach(") || t.contains("hk::attach(") || t.contains("head_kernel::attach(") || (direct && bare_attach);
+        let defines = t.contains("fn adopt(") || t.contains("pub async fn attach<") || t.contains("fn from_attach(");
         if calls && !defines && current != "adopt" && !sites.contains(&current) {
             sites.push(current.clone());
         }
@@ -773,10 +558,7 @@ fn owned_is_minted_only_at_the_designed_sites() {
             let p = e.unwrap().path();
             if p.is_dir() {
                 stack.push(p);
-            } else if p.extension().is_some_and(|x| x == "rs")
-                && p.file_name().is_some_and(|n| n != "head.rs")
-                && !p.ends_with("tests.rs")
-            {
+            } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "head.rs") && !p.ends_with("tests.rs") {
                 let src = std::fs::read_to_string(&p).unwrap();
                 scanned += 1;
                 if !mint_sites(&src).is_empty() {
@@ -785,38 +567,16 @@ fn owned_is_minted_only_at_the_designed_sites() {
             }
         }
     }
-    assert!(
-        scanned > 20,
-        "the walk read {scanned} source files under {}: it no longer finds the code",
-        root.display()
-    );
-    assert!(
-        elsewhere.is_empty(),
-        "a mint site outside head.rs: {elsewhere:?}"
-    );
+    assert!(scanned > 20, "the walk read {scanned} source files under {}: it no longer finds the code", root.display());
+    assert!(elsewhere.is_empty(), "a mint site outside head.rs: {elsewhere:?}");
     // The walk sees a direct import of the kernel's `attach` too (`use ...head_kernel::attach;` then `attach(&store)`): a bare call is a mint.
-    assert_eq!(
-        mint_sites(
-            "use glidefs_kernels::head_kernel::attach;\nasync fn sneaky2() { let o = attach(&s).await; }"
-        ),
-        ["sneaky2"]
-    );
+    assert_eq!(mint_sites("use glidefs_kernels::head_kernel::attach;\nasync fn sneaky2() { let o = attach(&s).await; }"), ["sneaky2"]);
     let head_rs = include_str!("../head.rs");
-    assert!(
-        head_rs.contains("#[cfg(test)]\nmod tests"),
-        "head.rs's test module marker moved: the walk would read test code as production"
-    );
+    assert!(head_rs.contains("#[cfg(test)]\nmod tests"), "head.rs's test module marker moved: the walk would read test code as production");
     let mut here = mint_sites(head_rs);
-    assert!(
-        !here.is_empty(),
-        "the walk parsed zero mint sites in head.rs: it no longer reads the code"
-    );
+    assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
     here.sort();
-    assert_eq!(
-        here,
-        ["attach_on", "create", "resume_claim"],
-        "the sites that mint an Owned from a read"
-    );
+    assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
 }
 
 /// The walker has teeth: a fourth function that adopts a read is a site.
@@ -833,17 +593,8 @@ async fn a_resume_never_adopts_another_incarnation() {
     let a = created(&r, "resume-inc", 10).await;
     let inc = a.current().await.0.inc;
     r.claim("resume-inc", inc).await.unwrap();
-    assert!(
-        r.resume_claim("resume-inc", inc, None)
-            .await
-            .unwrap()
-            .is_some(),
-        "the purge's own claim resumes"
-    );
-    assert!(matches!(
-        r.resume_claim("resume-inc", inc ^ 1, None).await,
-        Err(Error::Refused(Refusal::WrongIncarnation))
-    ));
+    assert!(r.resume_claim("resume-inc", inc, None).await.unwrap().is_some(), "the purge's own claim resumes");
+    assert!(matches!(r.resume_claim("resume-inc", inc ^ 1, None).await, Err(Error::Refused(Refusal::WrongIncarnation))));
 }
 
 /// A resumed purge never adopts a head that is not claimed. Red under `mut_resume_claim_adopts_live`.
@@ -852,12 +603,7 @@ async fn a_resume_never_adopts_a_live_head() {
     let (r, _) = reg();
     let a = created(&r, "resume-live", 10).await;
     let inc = a.current().await.0.inc;
-    assert!(
-        r.resume_claim("resume-live", inc, None)
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(r.resume_claim("resume-live", inc, None).await.unwrap().is_none());
 }
 
 /// T4.14 r17: an attach writes iff `attach_seize` says so. An equal token from the same holder writes nothing; from another holder it writes
@@ -867,42 +613,17 @@ async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not(
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r
-        .create("vol", 10, Life::Live, b("d"), b("m"), a)
-        .await
-        .unwrap()
-    else {
-        panic!()
-    };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
     let created_ver = r.read("vol").await.unwrap().unwrap().head().ver;
     r.attach_on("vol", 10, None, Some(a)).await.unwrap();
-    assert_eq!(
-        r.read("vol").await.unwrap().unwrap().head().ver,
-        created_ver,
-        "the same holder at an equal token writes nothing"
-    );
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().ver, created_ver, "the same holder at an equal token writes nothing");
     r.attach_on("vol", 10, None, Some(hb)).await.unwrap();
     let h = *r.read("vol").await.unwrap().unwrap().head();
-    assert_eq!(
-        (h.ver, h.holder, h.class, h.tok),
-        (created_ver + 1, hb.id, Class::DataVolume, 10),
-        "another holder at an equal token writes"
-    );
-    assert!(matches!(
-        r.attach_on("vol", 9, None, Some(a)).await,
-        Err(Error::Fenced { .. })
-    ));
+    assert_eq!((h.ver, h.holder, h.class, h.tok), (created_ver + 1, hb.id, Class::DataVolume, 10), "another holder at an equal token writes");
+    assert!(matches!(r.attach_on("vol", 9, None, Some(a)).await, Err(Error::Fenced { .. })));
     r.attach_on("vol", 11, None, Some(a)).await.unwrap();
     let h = *r.read("vol").await.unwrap().unwrap().head();
-    assert_eq!(
-        (h.holder, h.class, h.tok),
-        (a.id, Class::Instance, 11),
-        "a higher token seizes and stamps the holder"
-    );
+    assert_eq!((h.holder, h.class, h.tok), (a.id, Class::Instance, 11), "a higher token seizes and stamps the holder");
     r.attach_on("vol", 11, None, None).await.unwrap();
-    assert_eq!(
-        r.read("vol").await.unwrap().unwrap().head().holder,
-        a.id,
-        "a recovery attach keeps the stored holder"
-    );
+    assert_eq!(r.read("vol").await.unwrap().unwrap().head().holder, a.id, "a recovery attach keeps the stored holder");
 }

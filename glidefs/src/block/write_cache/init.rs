@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, recovered_phase, wal_open_verdict};
 use std::collections::HashSet;
 use std::marker::PhantomData;
@@ -40,20 +36,21 @@ impl WriteCache<Initializing> {
 
         // Load block states (or create fresh)
         let num_blocks = config.num_blocks();
-        let (state_map, persisted_max_seq, rotation_seq) = CacheInner::load_metadata(&config)?;
+        let (state_map, persisted_max_seq, rotation_seq) =
+            CacheInner::load_metadata(&config)?;
         let present_count = state_map.count_present();
         let held_token = Self::read_held_token(&config)?;
 
         let wal_path = config.wal_path();
         let export_name = config.device_name.clone();
 
+
         // Replay WAL entries after persisted sequence. When recovering from
         // a mid-flush crash (rotation_seq > 0), replay from the rotation point
         // to capture post-rotation writes — these blocks have authoritative data
         // in the active file (even zeros). Safe: already-DIRTY blocks from the
         // metadata are skipped (idempotent state transitions).
-        let wal_min_seq =
-            glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
+        let wal_min_seq = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
         // A handoff successor opens while its predecessor is alive: no power was lost, so every record marks (its tail replay and the freeze's
         // FLUSH finish the job). Any other open may follow a power loss: only records below a durable marker mark their blocks.
         let in_successor_passive_mode = super::inner::successor_passive();
@@ -75,9 +72,9 @@ impl WriteCache<Initializing> {
                 replay
             }
             Err(e) => {
-                return Err(CacheError::Io(std::io::Error::other(format!(
-                    "WAL replay failed, refusing to open cache: {e}"
-                ))));
+                return Err(CacheError::Io(std::io::Error::other(
+                    format!("WAL replay failed, refusing to open cache: {e}"),
+                )));
             }
         };
         // Torn tail records dropped: the counted warning.
@@ -90,15 +87,13 @@ impl WriteCache<Initializing> {
         // flushing file, the sequence counter's start.
         let flushing_path = config.flushing_path();
         let flushing_exists = flushing_path.exists();
-        let plan = match glidefs_kernels::durability::recover_plan(
-            glidefs_kernels::durability::RecoverFacts {
-                flushing_exists,
-                passive: in_successor_passive_mode,
-                wal_corrupt: replay.corrupt_records > 0,
-                persisted_max_seq,
-                wal_max_seq: max_wal_seq_seen,
-            },
-        ) {
+        let plan = match glidefs_kernels::durability::recover_plan(glidefs_kernels::durability::RecoverFacts {
+            flushing_exists,
+            passive: in_successor_passive_mode,
+            wal_corrupt: replay.corrupt_records > 0,
+            persisted_max_seq,
+            wal_max_seq: max_wal_seq_seen,
+        }) {
             glidefs_kernels::durability::Recover::Go(plan) => plan,
             glidefs_kernels::durability::Recover::Refuse => {
                 return Err(CacheError::Io(std::io::Error::other(format!(
@@ -216,10 +211,7 @@ impl WriteCache<Initializing> {
             (WalOpen::RefuseLocked, _) => return Err(CacheError::Locked(wal_path.clone())),
             (_, Err(e)) => {
                 warn!(error = %e, path = %wal_path.display(), "failed to open WAL; leaving it in place and refusing to open the cache");
-                return Err(CacheError::WalUnreadable {
-                    path: wal_path.clone(),
-                    source: e,
-                });
+                return Err(CacheError::WalUnreadable { path: wal_path.clone(), source: e });
             }
             (_, Ok(_)) => unreachable!("wal_open_verdict refuses only a WAL that failed to open"),
         };
@@ -273,10 +265,7 @@ impl WriteCache<Initializing> {
                 "found flushing file — deferring recovery until after handoff cutover (passive mode)"
             );
         } else if plan.copy_back {
-            info!(
-                rotation_seq,
-                "found flushing file — recovering from interrupted flush"
-            );
+            info!(rotation_seq, "found flushing file — recovering from interrupted flush");
             let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
             let block_size = config.block_size;
 
@@ -287,8 +276,7 @@ impl WriteCache<Initializing> {
                 None if rotation_seq > 0 => rotation_seq,
                 None => return Err(CacheError::RotationBoundaryLost(flushing_path.clone())),
             };
-            let mut wal_latest: std::collections::HashMap<usize, u64> =
-                std::collections::HashMap::new();
+            let mut wal_latest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
             for e in wal_entries {
                 let idx = e.block_index as usize;
                 if idx < num_blocks {
@@ -301,10 +289,7 @@ impl WriteCache<Initializing> {
             for (idx, state) in state_map.iter_present() {
                 use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
                 // The kernel decides: copy the block's bytes from the flushing file, or keep the active file's (a write after the rotation).
-                let meta_state = meta_phases
-                    .get(&idx)
-                    .copied()
-                    .unwrap_or(SparseBlockState::NOT_PRESENT);
+                let meta_state = meta_phases.get(&idx).copied().unwrap_or(SparseBlockState::NOT_PRESENT);
                 match recopy_verdict(
                     crate::block::block_map::phase_of_raw(state),
                     wal_latest.get(&idx).copied(),
@@ -345,10 +330,7 @@ impl WriteCache<Initializing> {
             for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
                 if state == SparseBlockState::SYNCING {
                     // `flushing_file::recovered_phase`: the `.meta` lists the block as in flight, so it is flushed again from the active file.
-                    let target = crate::block::block_map::raw_of_phase(recovered_phase(
-                        crate::block::block_map::phase_of_raw(state),
-                        false,
-                    ));
+                    let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
                     let _ = state_map.cas(idx, SparseBlockState::SYNCING, target);
                 }
             }
@@ -360,10 +342,7 @@ impl WriteCache<Initializing> {
         // go through S3, which is safe.
         for (idx, state) in state_map.iter_present().collect::<Vec<_>>() {
             if state == SparseBlockState::CLEAN {
-                let target = crate::block::block_map::raw_of_phase(recovered_phase(
-                    crate::block::block_map::phase_of_raw(state),
-                    false,
-                ));
+                let target = crate::block::block_map::raw_of_phase(recovered_phase(crate::block::block_map::phase_of_raw(state), false));
                 let _ = state_map.cas(idx, SparseBlockState::CLEAN, target);
             }
         }
@@ -424,11 +403,14 @@ impl WriteCache<Initializing> {
             // `set_all_caches_phase(Warming)` runs in `run_server_as_successor`
             // — could fire a rotation during the brief window and break
             // cross-process file-handle sharing with the predecessor.
-            handoff_phase: std::sync::atomic::AtomicU8::new(if super::inner::successor_passive() {
-                super::inner::HandoffPhase::Warming as u8
-            } else {
-                super::inner::HandoffPhase::Idle as u8
-            }),
+            handoff_phase: std::sync::atomic::AtomicU8::new(
+                if super::inner::successor_passive()
+                {
+                    super::inner::HandoffPhase::Warming as u8
+                } else {
+                    super::inner::HandoffPhase::Idle as u8
+                },
+            ),
 
             flush_lock: tokio::sync::Mutex::new(()),
             head: parking_lot::Mutex::new(None),
@@ -524,12 +506,7 @@ impl WriteCache<Initializing> {
     fn open_rotation_file(config: &WriteCacheConfig) -> Result<std::fs::File, CacheError> {
         let path = config.rotation_path();
         let existed = path.exists();
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
+        let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
         if !existed {
             // The marker's directory entry is durable before it is trusted: an unsynced one is lost with the crash that needs it.
             std::fs::File::open(&config.cache_dir)?.sync_all()?;
@@ -542,14 +519,8 @@ impl WriteCache<Initializing> {
         use glidefs_kernels::flushing_file::{Fresh, MetaFact, Presence, fresh_open_verdict};
         // The entries the WAL holds (not its length: the file may carry a header), counted by the replay itself; a WAL that cannot be read is
         // a refusal.
-        let wal_entries = Wal::replay(&config.wal_path(), 0)
-            .map_err(CacheError::Io)?
-            .len() as u64;
-        let flushing = if config.flushing_path().exists() {
-            Presence::Present
-        } else {
-            Presence::Absent
-        };
+        let wal_entries = Wal::replay(&config.wal_path(), 0).map_err(CacheError::Io)?.len() as u64;
+        let flushing = if config.flushing_path().exists() { Presence::Present } else { Presence::Absent };
         let meta = if !config.metadata_path().exists() {
             MetaFact::Absent
         } else {
@@ -558,15 +529,10 @@ impl WriteCache<Initializing> {
                     let listed = map.iter_present().any(|(_, st)| {
                         matches!(
                             crate::block::block_map::phase_of_raw(st),
-                            glidefs_kernels::flush_kernel::Phase::Dirty
-                                | glidefs_kernels::flush_kernel::Phase::Syncing
+                            glidefs_kernels::flush_kernel::Phase::Dirty | glidefs_kernels::flush_kernel::Phase::Syncing
                         )
                     });
-                    if listed {
-                        MetaFact::Lists
-                    } else {
-                        MetaFact::Clear
-                    }
+                    if listed { MetaFact::Lists } else { MetaFact::Clear }
                 }
                 Err(_) => MetaFact::Unreadable,
             }
@@ -649,11 +615,14 @@ impl WriteCache<Initializing> {
             // Default to `Warming` if the process-global successor-passive flag
             // is set in the env. See the matching block in `open` for
             // the full rationale.
-            handoff_phase: std::sync::atomic::AtomicU8::new(if super::inner::successor_passive() {
-                super::inner::HandoffPhase::Warming as u8
-            } else {
-                super::inner::HandoffPhase::Idle as u8
-            }),
+            handoff_phase: std::sync::atomic::AtomicU8::new(
+                if super::inner::successor_passive()
+                {
+                    super::inner::HandoffPhase::Warming as u8
+                } else {
+                    super::inner::HandoffPhase::Idle as u8
+                },
+            ),
 
             flush_lock: tokio::sync::Mutex::new(()),
             head: parking_lot::Mutex::new(None),
@@ -709,6 +678,7 @@ impl WriteCache<Initializing> {
             _state: PhantomData,
         })
     }
+
 }
 
 #[cfg(test)]
@@ -716,12 +686,7 @@ mod failloud_tests {
     use super::*;
 
     fn config(dir: &std::path::Path) -> WriteCacheConfig {
-        WriteCacheConfig {
-            cache_dir: dir.to_path_buf(),
-            device_name: "rot".to_string(),
-            device_size: 1024 * 1024,
-            block_size: 4096,
-        }
+        WriteCacheConfig { cache_dir: dir.to_path_buf(), device_name: "rot".to_string(), device_size: 1024 * 1024, block_size: 4096 }
     }
 
     /// No marker, and an empty one, hold no boundary; a marker that cannot be read is an error, never "no marker": recovery would then run
@@ -730,27 +695,13 @@ mod failloud_tests {
     fn an_unreadable_rotation_marker_is_an_error_not_an_absent_one() {
         let dir = tempfile::TempDir::new().unwrap();
         let c = config(dir.path());
-        assert_eq!(
-            WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(),
-            None,
-            "no file"
-        );
+        assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), None, "no file");
         std::fs::write(c.rotation_path(), b"").unwrap();
-        assert_eq!(
-            WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(),
-            None,
-            "created empty, not yet written"
-        );
+        assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), None, "created empty, not yet written");
         std::fs::write(c.rotation_path(), 7u64.to_le_bytes()).unwrap();
-        assert_eq!(
-            WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(),
-            Some(7)
-        );
+        assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), Some(7));
         std::fs::remove_file(c.rotation_path()).unwrap();
         std::fs::create_dir(c.rotation_path()).unwrap(); // reading a directory: EISDIR, a read that fails
-        assert!(
-            WriteCache::<Initializing>::read_rotation_boundary(&c).is_err(),
-            "an unreadable marker is not an absent one"
-        );
+        assert!(WriteCache::<Initializing>::read_rotation_boundary(&c).is_err(), "an unreadable marker is not an absent one");
     }
 }

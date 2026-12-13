@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use crate::block::api::ApiServer;
 use crate::block::cache::{BlockCache, FoyerBlockCache, FoyerCacheConfig};
 use crate::block::router::ExportRouter;
@@ -87,11 +83,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
     )?
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "this store has no conditional DELETE: the server needs S3's `If-Match` DELETE"
-        )
-    })?;
+    .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE: the server needs S3's `If-Match` DELETE"))?;
 
     let db_path = path_from_url.to_string();
 
@@ -227,10 +219,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 router.withhold_unreadable(&name, message);
             }
             if local.map_unreadable > 0 {
-                warn!(
-                    "{} local device map(s) unreadable: exports they list cannot be recovered until the map is readable",
-                    local.map_unreadable
-                );
+                warn!("{} local device map(s) unreadable: exports they list cannot be recovered until the map is readable", local.map_unreadable);
             }
             let total = discovered.len();
             info!("Found {} local export(s), recovering in parallel...", total);
@@ -243,10 +232,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 .buffer_unordered(16)
                 .collect()
                 .await;
-            let count = fates
-                .iter()
-                .filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve)
-                .count();
+            let count = fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
             info!("Discovered {}/{} export(s) from S3", count, total);
 
             count
@@ -272,26 +258,16 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             .map(|config| {
                 let router = Arc::clone(&router);
                 async move {
-                    info!(
-                        "Loading static export '{}' ({}GB)",
-                        config.name, config.size_gb
-                    );
+                    info!("Loading static export '{}' ({}GB)", config.name, config.size_gb);
                     router.boot_recover(config, true).await
                 }
             })
             .buffer_unordered(16)
             .collect()
             .await;
-        recovered += fates
-            .iter()
-            .filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve)
-            .count();
+        recovered += fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
     }
-    info!(
-        "{} export(s) serving, {} withheld",
-        recovered,
-        router.withheld_count()
-    );
+    info!("{} export(s) serving, {} withheld", recovered, router.withheld_count());
 
     // FA-supervisor-retry: a withheld export is attempted again on a timer until it serves.
     if router.withheld_count() > 0 {
@@ -369,7 +345,8 @@ pub async fn run_server(config_path: PathBuf) -> Result<()> {
 /// See `deploy/udev/99-glidefs-ublk.rules` for the canonical version
 /// (the two MUST stay in sync — `include_str!` enforces that).
 #[cfg(all(target_os = "linux", feature = "ublk"))]
-const UBLK_UDEV_RULE: &str = include_str!("../../../deploy/udev/99-glidefs-ublk.rules");
+const UBLK_UDEV_RULE: &str =
+    include_str!("../../../deploy/udev/99-glidefs-ublk.rules");
 
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 const UBLK_UDEV_RULE_PATH: &str = "/etc/udev/rules.d/99-glidefs-ublk.rules";
@@ -439,9 +416,7 @@ async fn serve_with_router_with_inherited_fds(
 async fn serve_with_router_inner(
     built: BuiltRouter,
     config_path: PathBuf,
-    inherited_fds: Option<
-        std::sync::Arc<parking_lot::Mutex<crate::handoff::listener_registry::InheritedFds>>,
-    >,
+    inherited_fds: Option<std::sync::Arc<parking_lot::Mutex<crate::handoff::listener_registry::InheritedFds>>>,
 ) -> Result<()> {
     let BuiltRouter {
         router,
@@ -561,8 +536,7 @@ async fn serve_with_router_inner(
             // it skips bind() and reuses the predecessor's socket —
             // existing TCP clients see no disconnection.
             if let Some(ref fds) = inherited_fds {
-                let kind =
-                    crate::handoff::listener_registry::ListenerKind::NbdTcp(addr.to_string());
+                let kind = crate::handoff::listener_registry::ListenerKind::NbdTcp(addr.to_string());
                 if let Some(fd) = fds.lock().take(&kind) {
                     nbd_server = nbd_server.with_inherited_listener(fd);
                 }
@@ -670,7 +644,8 @@ async fn serve_with_router_inner(
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut sigusr1 =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())?;
-    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut sighup =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
     // Set to true when a successful handoff completes; the signal loop
     // breaks and the daemon proceeds to shutdown.
@@ -685,14 +660,11 @@ async fn serve_with_router_inner(
     // signal loop which mode to launch; reply carries the outcome back to the
     // waiting CLI.
     let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<CtlRequest>(1);
-    let ctrl_socket_path = std::path::PathBuf::from(crate::handoff::DEFAULT_HANDOFF_CTL_SOCKET);
+    let ctrl_socket_path =
+        std::path::PathBuf::from(crate::handoff::DEFAULT_HANDOFF_CTL_SOCKET);
     {
         let p = ctrl_socket_path.clone();
-        tokio::spawn(run_handoff_control_socket_counted(
-            p,
-            ctrl_tx,
-            &crate::failloud::HANDOFF_CTL_FAILURES,
-        ));
+        tokio::spawn(run_handoff_control_socket_counted(p, ctrl_tx, &crate::failloud::HANDOFF_CTL_FAILURES));
     }
 
     loop {
@@ -809,9 +781,7 @@ async fn serve_with_router_inner(
 
     info!("Shutdown complete");
     if let Some(reason) = not_served {
-        return Err(anyhow::anyhow!(
-            "handoff failed and the daemon is not serving its devices: {reason}"
-        ));
+        return Err(anyhow::anyhow!("handoff failed and the daemon is not serving its devices: {reason}"));
     }
     shutdown_result
 }
@@ -911,20 +881,13 @@ async fn dispatch_handoff(
 struct CtlRequest {
     dry_run: bool,
     /// The outcome, for the CLI that is waiting on it, with the channel on which the connection task reports that it wrote the verdict.
-    reply: tokio::sync::oneshot::Sender<(
-        std::result::Result<(), String>,
-        tokio::sync::oneshot::Sender<()>,
-    )>,
+    reply: tokio::sync::oneshot::Sender<(std::result::Result<(), String>, tokio::sync::oneshot::Sender<()>)>,
 }
 
 /// One control-socket handoff request, as the signal loop serves it: refuse it while another handoff runs, otherwise run `dispatch` and
 /// give the CLI its verdict. Returns whether the daemon exits (a handoff that cut over, or failed without serving): the verdict is then
 /// written before this returns, since the process exits right after.
-async fn serve_ctl_request<F, Fut>(
-    request: CtlRequest,
-    in_progress: &Arc<tokio::sync::Mutex<()>>,
-    dispatch: F,
-) -> bool
+async fn serve_ctl_request<F, Fut>(request: CtlRequest, in_progress: &Arc<tokio::sync::Mutex<()>>, dispatch: F) -> bool
 where
     F: FnOnce(bool) -> Fut,
     Fut: std::future::Future<Output = (bool, std::result::Result<(), String>)>,
@@ -945,14 +908,7 @@ where
 /// successful handoff, and a verdict still queued on that task is lost, so the CLI would report "closed the control socket without an
 /// outcome" for a handoff that succeeded. The wait ends when the task acknowledges or drops the acknowledgement (a task that is gone
 /// cannot be waited on); a write to a CLI that hung up fails at once, so it never blocks the exit.
-async fn reply_ctl(
-    reply: tokio::sync::oneshot::Sender<(
-        std::result::Result<(), String>,
-        tokio::sync::oneshot::Sender<()>,
-    )>,
-    result: std::result::Result<(), String>,
-    exiting: bool,
-) {
+async fn reply_ctl(reply: tokio::sync::oneshot::Sender<(std::result::Result<(), String>, tokio::sync::oneshot::Sender<()>)>, result: std::result::Result<(), String>, exiting: bool) {
     let (written_tx, written_rx) = tokio::sync::oneshot::channel();
     if reply.send((result, written_tx)).is_ok() && exiting {
         let _ = written_rx.await;
@@ -965,8 +921,8 @@ async fn run_predecessor_handoff_with_opts(
     dry_run: bool,
 ) -> Result<crate::handoff::HandoffOutcome> {
     let socket_path = std::path::PathBuf::from(crate::handoff::DEFAULT_HANDOFF_SOCKET);
-    let successor_binary =
-        successor_binary_path().context("resolving current binary path for successor exec")?;
+    let successor_binary = successor_binary_path()
+        .context("resolving current binary path for successor exec")?;
     let timeouts = crate::handoff::HandoffTimeouts::default();
     let coord = Arc::new(crate::handoff::HandoffCoordinator::new(router));
     crate::handoff::run_predecessor(
@@ -1050,9 +1006,7 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     // Build the handoff coordinator. It wraps the router and owns
     // every per-export handoff method (freeze_all, recover_handoff_devices,
     // revive_after_failed_handoff, etc.).
-    let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(
-        &built.router,
-    )));
+    let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&built.router)));
 
     // **Successor passive mode**: each WriteCache starts with
     // `handoff_phase=Warming` so its flush_scheduler doesn't truncate
@@ -1072,9 +1026,13 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     // Drive the handoff protocol. After this returns, our router owns
     // every device the predecessor used to own.
     let timeouts = crate::handoff::HandoffTimeouts::default();
-    let takeover = crate::handoff::run_successor(&socket_path, Arc::clone(&coord), timeouts)
-        .await
-        .context("handoff successor takeover failed")?;
+    let takeover = crate::handoff::run_successor(
+        &socket_path,
+        Arc::clone(&coord),
+        timeouts,
+    )
+    .await
+    .context("handoff successor takeover failed")?;
 
     info!(
         inherited_listeners = takeover.inherited_fds.len(),
@@ -1084,7 +1042,9 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     // Predecessor has fully exited (takeover wouldn't return ALIVE
     // otherwise). Resume per-export checkpoint truncation — we now
     // own the WAL exclusively.
-    coord.reopen_caches(true).await;
+    coord
+        .reopen_caches(true)
+        .await;
     // Caches created from now on (new exports) must be born Idle, or they never flush.
     crate::block::write_cache::set_successor_passive(false);
 
@@ -1092,8 +1052,12 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     // the HelloAck, we adopt them directly — no bind, no port
     // contention with the still-exiting predecessor process.
     if !takeover.inherited_fds.is_empty() {
-        return serve_with_router_with_inherited_fds(built, config_path, takeover.inherited_fds)
-            .await;
+        return serve_with_router_with_inherited_fds(
+            built,
+            config_path,
+            takeover.inherited_fds,
+        )
+        .await;
     }
 
     // Fallback (no inherited fds): wait briefly for the predecessor
@@ -1198,10 +1162,7 @@ async fn run_handoff_control_socket(
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             let response_byte = match dry_run {
                 None => crate::cli::handoff_cmd::wire::RESPONSE_UNSUPPORTED,
-                Some(dry_run) => match trigger.try_send(CtlRequest {
-                    dry_run,
-                    reply: reply_tx,
-                }) {
+                Some(dry_run) => match trigger.try_send(CtlRequest { dry_run, reply: reply_tx }) {
                     Ok(()) => crate::cli::handoff_cmd::wire::RESPONSE_ACCEPTED,
                     Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                         crate::cli::handoff_cmd::wire::RESPONSE_BUSY
@@ -1225,9 +1186,7 @@ async fn run_handoff_control_socket(
             };
             let _ = match outcome {
                 Ok(()) => {
-                    stream
-                        .write_all(&[crate::cli::handoff_cmd::wire::RESPONSE_OK])
-                        .await
+                    stream.write_all(&[crate::cli::handoff_cmd::wire::RESPONSE_OK]).await
                 }
                 Err(reason) => {
                     let mut msg = vec![crate::cli::handoff_cmd::wire::RESPONSE_FAILED];
@@ -1284,10 +1243,7 @@ mod ctl_tests {
             got
         });
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<CtlRequest>(1);
             tokio::spawn(run_handoff_control_socket(sock, tx));
@@ -1304,10 +1260,6 @@ mod ctl_tests {
         drop(rt); // the exit: every task still queued is dropped
 
         let got = client.join().unwrap();
-        assert_eq!(
-            got,
-            [RESPONSE_ACCEPTED, RESPONSE_OK],
-            "the CLI must read the verdict, not EOF"
-        );
+        assert_eq!(got, [RESPONSE_ACCEPTED, RESPONSE_OK], "the CLI must read the verdict, not EOF");
     }
 }

@@ -1212,8 +1212,8 @@ impl UblkQueue {
             );
         }
 
-        let off = libc::off_t::from(sys::UBLKSRV_CMD_BUF_OFFSET)
-            + libc::off_t::from(q_id) * max_cmd_buf_sz;
+        let off =
+            libc::off_t::from(sys::UBLKSRV_CMD_BUF_OFFSET) + libc::off_t::from(q_id) * max_cmd_buf_sz;
         // SAFETY: a fresh, kernel-chosen read-only shared mapping of the ublk char device (`cdev_fd`, owned by
         // `UblkDev::cdev_file`, open for this call) at the driver's per-queue offset; no existing Rust memory is
         // touched. The result is checked against MAP_FAILED below and unmapped in `Drop`.
@@ -2149,8 +2149,8 @@ impl UblkQueue {
     )]
     #[inline]
     pub fn complete_io_cmd(&self, tag: u16, buf_addr: *mut u8, res: Result<UblkIORes, UblkError>) {
-        self.ring
-            .with_mut(|r: &mut IoUring<squeue::Entry>| match res {
+        self.ring.with_mut(|r: &mut IoUring<squeue::Entry>| {
+            match res {
                 Ok(UblkIORes::Result(res))
                 | Err(UblkError::OtherError(res))
                 | Err(UblkError::UringIOError(res)) => {
@@ -2171,7 +2171,8 @@ impl UblkQueue {
                     }
                 },
                 _ => {}
-            });
+            }
+        });
     }
 
     #[inline(always)]
@@ -2219,8 +2220,8 @@ impl UblkQueue {
         buf_reg_data: &sys::ublk_auto_buf_reg,
         res: Result<UblkIORes, UblkError>,
     ) {
-        self.ring
-            .with_mut(|r: &mut IoUring<squeue::Entry>| match res {
+        self.ring.with_mut(|r: &mut IoUring<squeue::Entry>| {
+            match res {
                 Ok(UblkIORes::Result(res))
                 | Err(UblkError::OtherError(res))
                 | Err(UblkError::UringIOError(res)) => {
@@ -2253,7 +2254,8 @@ impl UblkQueue {
                     }
                 },
                 _ => {}
-            });
+            }
+        });
     }
 
     /// Complete one io command using unified buffer descriptor
@@ -2488,9 +2490,9 @@ impl UblkQueue {
 
         #[allow(clippy::collapsible_if)]
         if state.queue_is_done() {
-            if self
-                .ring
-                .with_mut(|ring: &mut IoUring<squeue::Entry>| ring.submission().is_empty())
+            if self.ring.with_mut(|ring: &mut IoUring<squeue::Entry>| ring
+                .submission()
+                .is_empty())
             {
                 return Err(UblkError::QueueIsDown);
             }
@@ -2527,12 +2529,11 @@ impl UblkQueue {
                 Ok(nr_cqes)
             }
             Err(UblkError::UringTimeout) => {
-                self.ring
-                    .with_mut(|r: &mut IoUring<io_uring::squeue::Entry>| {
-                        if r.submission().is_empty() {
-                            self.enter_queue_idle();
-                        }
-                    });
+                self.ring.with_mut(|r: &mut IoUring<io_uring::squeue::Entry>| {
+                    if r.submission().is_empty() {
+                        self.enter_queue_idle();
+                    }
+                });
                 Ok(0)
             }
             Err(err) => Err(err),
@@ -2653,10 +2654,9 @@ impl UblkQueue {
 
                 for i in 0..done {
                     let cqe = {
-                        match self
-                            .ring
-                            .with_mut(|ring: &mut IoUring<squeue::Entry>| ring.completion().next())
-                        {
+                        match self.ring.with_mut(|ring: &mut IoUring<squeue::Entry>| {
+                            ring.completion().next()
+                        }) {
                             None => {
                                 if cmd_cnt > 0 {
                                     self.update_state_batch(cmd_cnt, aborted);

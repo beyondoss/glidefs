@@ -1,17 +1,10 @@
 //! The device-I/O kernels called as production calls them: each test is red under the mutant its name says
 //! (`cargo test -p glidefs-kernels --features mut_x --test device_kernels`).
 
-use glidefs_kernels::backfill_kernel::{
-    Probe, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D, clean_wait, needs_backfill,
-};
-use glidefs_kernels::completion_kernel::{
-    Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop,
-    start,
-};
+use glidefs_kernels::backfill_kernel::{Probe, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D, clean_wait, needs_backfill};
+use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
 use glidefs_kernels::device_map_kernel::{Load, covered, load_verdict, needs_write, written_after};
-use glidefs_kernels::ublk_ctrl_kernel::{
-    Add, AddId, Ctrl, Scan, add_id_after, add_verdict, ctrl_verdict, legacy_retry, scan_verdict,
-};
+use glidefs_kernels::ublk_ctrl_kernel::{Add, AddId, Ctrl, Scan, add_id_after, add_verdict, ctrl_verdict, legacy_retry, scan_verdict};
 
 const QUIESCED: u32 = 2;
 
@@ -60,34 +53,16 @@ fn dv6_a_worker_that_did_not_shut_down_reports_failure() {
 
 #[test]
 fn dv4_a_device_recorded_for_another_export_is_not_recovered() {
-    assert_eq!(
-        add_verdict(b"glidefs", QUIESCED, Some(b"vol-a"), b"vol-a"),
-        Add::Recover
-    );
-    assert_eq!(
-        add_verdict(b"glidefs", QUIESCED, Some(b"vol-b"), b"vol-a"),
-        Add::Register
-    );
-    assert_eq!(
-        add_verdict(b"glidefs", QUIESCED, None, b"vol-a"),
-        Add::Register
-    );
-    assert_eq!(
-        add_verdict(b"other", QUIESCED, Some(b"vol-a"), b"vol-a"),
-        Add::Register
-    );
-    assert_eq!(
-        add_verdict(b"glidefs", 1, Some(b"vol-a"), b"vol-a"),
-        Add::Register
-    );
+    assert_eq!(add_verdict(b"glidefs", QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Recover);
+    assert_eq!(add_verdict(b"glidefs", QUIESCED, Some(b"vol-b"), b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(b"glidefs", QUIESCED, None, b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(b"other", QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(b"glidefs", 1, Some(b"vol-a"), b"vol-a"), Add::Register);
 }
 
 #[test]
 fn the_scan_never_touches_a_foreign_or_serving_device() {
-    assert_eq!(
-        scan_verdict(b"loop-ublk", QUIESCED, false, false),
-        Scan::Skip
-    );
+    assert_eq!(scan_verdict(b"loop-ublk", QUIESCED, false, false), Scan::Skip);
     assert_eq!(scan_verdict(b"glidefs", 1, true, false), Scan::Skip);
     assert_eq!(scan_verdict(b"glidefs", QUIESCED, false, false), Scan::Kill);
     assert_eq!(scan_verdict(b"glidefs", QUIESCED, true, true), Scan::Skip);
@@ -115,11 +90,7 @@ fn dv12_a_pack_that_names_the_block_is_backfilled() {
 fn a_write_never_proceeds_past_a_clean_block_and_fails_at_the_deadline() {
     assert_eq!(clean_wait(true, 0, D), SlotWait::Again);
     assert_eq!(clean_wait(true, D - 1, D), SlotWait::Again);
-    assert_eq!(
-        clean_wait(true, D, D),
-        SlotWait::TimedOut,
-        "a hung claimant holds the write for ever"
-    );
+    assert_eq!(clean_wait(true, D, D), SlotWait::TimedOut, "a hung claimant holds the write for ever");
     assert_eq!(clean_wait(true, D * 30, D), SlotWait::TimedOut);
     assert_eq!(clean_wait(false, 0, D), SlotWait::Go);
     assert_eq!(clean_wait(false, D * 30, D), SlotWait::Go);
@@ -161,10 +132,7 @@ fn a_release_gives_back_only_its_own_claim() {
 #[test]
 fn dm1_a_change_is_covered_only_by_a_write_at_least_as_new() {
     assert!(!covered(0, 1), "nothing written yet");
-    assert!(
-        !covered(3, 4),
-        "an older write does not cover a newer change"
-    );
+    assert!(!covered(3, 4), "an older write does not cover a newer change");
     assert!(covered(4, 4));
     assert!(covered(9, 4), "a newer write holds every older change");
 }
@@ -172,10 +140,7 @@ fn dm1_a_change_is_covered_only_by_a_write_at_least_as_new() {
 #[test]
 fn dm2_the_writer_writes_while_the_newest_change_is_past_the_last_write() {
     assert!(needs_write(1, 0));
-    assert!(
-        needs_write(7, 3),
-        "a change that arrived during write 3 is written"
-    );
+    assert!(needs_write(7, 3), "a change that arrived during write 3 is written");
     assert!(!needs_write(3, 3));
     assert!(!needs_write(0, 0));
 }
@@ -195,10 +160,7 @@ fn ua1_a_device_is_admitted_only_when_all_its_queues_fit() {
 fn ua2_a_delete_waits_for_every_dispatched_queue() {
     use glidefs_kernels::ublk_admit_kernel::del_may_run;
     assert!(!del_may_run(4, 0));
-    assert!(
-        !del_may_run(4, 1),
-        "one of four removed: the kernel would wait for the other three"
-    );
+    assert!(!del_may_run(4, 1), "one of four removed: the kernel would wait for the other three");
     assert!(!del_may_run(4, 3));
     assert!(del_may_run(4, 4));
     assert!(del_may_run(0, 0), "nothing dispatched, nothing to wait for");
@@ -206,13 +168,9 @@ fn ua2_a_delete_waits_for_every_dispatched_queue() {
 
 #[test]
 fn ua3_a_background_delete_runs_only_after_the_stop_and_every_queue_removal() {
-    use glidefs_kernels::ublk_admit_kernel::{TeardownStep, teardown_step};
+    use glidefs_kernels::ublk_admit_kernel::{teardown_step, TeardownStep};
     assert_eq!(teardown_step(false, 4, 0), TeardownStep::Stop);
-    assert_eq!(
-        teardown_step(false, 4, 4),
-        TeardownStep::Stop,
-        "queues removed but the stop failed: stop again, never delete"
-    );
+    assert_eq!(teardown_step(false, 4, 4), TeardownStep::Stop, "queues removed but the stop failed: stop again, never delete");
     assert_eq!(teardown_step(false, 0, 0), TeardownStep::Stop);
     assert_eq!(teardown_step(true, 4, 3), TeardownStep::Wait);
     assert_eq!(teardown_step(true, 4, 4), TeardownStep::Delete);
@@ -222,24 +180,18 @@ fn ua3_a_background_delete_runs_only_after_the_stop_and_every_queue_removal() {
 #[test]
 fn ua4_a_device_in_teardown_holds_its_slots_until_it_is_deleted() {
     use glidefs_kernels::ublk_admit_kernel::teardown_holds_slots;
-    assert!(
-        teardown_holds_slots(false),
-        "the delete has not happened: the slots stay counted"
-    );
+    assert!(teardown_holds_slots(false), "the delete has not happened: the slots stay counted");
     assert!(!teardown_holds_slots(true));
 }
 
 #[test]
 fn ua5_the_teardown_wait_is_bounded_and_grows() {
-    use glidefs_kernels::ublk_admit_kernel::{BACKOFF_BASE_MS, BACKOFF_CAP_MS, backoff_ms};
+    use glidefs_kernels::ublk_admit_kernel::{backoff_ms, BACKOFF_BASE_MS, BACKOFF_CAP_MS};
     let mut w = 0;
     let mut seen_cap = false;
     for _ in 0..64 {
         let next = backoff_ms(w);
-        assert!(
-            (BACKOFF_BASE_MS..=BACKOFF_CAP_MS).contains(&next),
-            "{w} -> {next}"
-        );
+        assert!((BACKOFF_BASE_MS..=BACKOFF_CAP_MS).contains(&next), "{w} -> {next}");
         if w < BACKOFF_CAP_MS {
             assert!(next > w, "it grows while below the cap");
         }
@@ -262,86 +214,51 @@ fn ua6_only_a_missing_device_counts_as_deleted() {
 
 #[test]
 fn ua8_the_delete_mode_follows_the_kernel_and_the_handle_outlives_only_an_async_delete() {
-    use glidefs_kernels::ublk_admit_kernel::{DelMode, close_before_delete, del_mode};
+    use glidefs_kernels::ublk_admit_kernel::{close_before_delete, del_mode, DelMode};
     assert_eq!(del_mode(true), DelMode::Async);
-    assert_eq!(
-        del_mode(false),
-        DelMode::Sync,
-        "a kernel without DEL_DEV_ASYNC is asked with DEL_DEV, never the opcode it does not know"
-    );
-    assert!(
-        !close_before_delete(DelMode::Async),
-        "the handle stays open across the asynchronous delete: the release runs in our close, outside ublk_ctl_mutex"
-    );
-    assert!(
-        close_before_delete(DelMode::Sync),
-        "the synchronous delete waits for the last handle"
-    );
+    assert_eq!(del_mode(false), DelMode::Sync, "a kernel without DEL_DEV_ASYNC is asked with DEL_DEV, never the opcode it does not know");
+    assert!(!close_before_delete(DelMode::Async), "the handle stays open across the asynchronous delete: the release runs in our close, outside ublk_ctl_mutex");
+    assert!(close_before_delete(DelMode::Sync), "the synchronous delete waits for the last handle");
 }
 
 #[test]
 fn ua9_only_an_unknown_opcode_falls_back_to_the_synchronous_delete() {
-    use glidefs_kernels::ublk_admit_kernel::{DelMode, DelVerdict, del_verdict};
+    use glidefs_kernels::ublk_admit_kernel::{del_verdict, DelMode, DelVerdict};
     assert_eq!(del_verdict(DelMode::Async, -95), DelVerdict::Unsupported);
-    assert_eq!(
-        del_verdict(DelMode::Sync, -95),
-        DelVerdict::Failed,
-        "the synchronous delete has no fallback"
-    );
+    assert_eq!(del_verdict(DelMode::Sync, -95), DelVerdict::Failed, "the synchronous delete has no fallback");
     for res in [-16, -5, -22, -1, -12] {
-        assert_eq!(
-            del_verdict(DelMode::Async, res),
-            DelVerdict::Failed,
-            "{res} is the command's own failure, retried, not a fallback"
-        );
+        assert_eq!(del_verdict(DelMode::Async, res), DelVerdict::Failed, "{res} is the command's own failure, retried, not a fallback");
         assert_eq!(del_verdict(DelMode::Sync, res), DelVerdict::Failed);
     }
     for mode in [DelMode::Async, DelMode::Sync] {
         assert_eq!(del_verdict(mode, 0), DelVerdict::Issued);
-        assert_eq!(
-            del_verdict(mode, -19),
-            DelVerdict::Issued,
-            "-ENODEV: the device does not exist, the delete is done"
-        );
+        assert_eq!(del_verdict(mode, -19), DelVerdict::Issued, "-ENODEV: the device does not exist, the delete is done");
         assert_eq!(del_verdict(mode, -2), DelVerdict::Issued);
     }
 }
 
 #[test]
 fn ua10_an_async_delete_is_done_only_once_the_kernel_released_the_device() {
-    use glidefs_kernels::ublk_admit_kernel::{DelMode, deleted};
-    assert!(
-        !deleted(DelMode::Async, false),
-        "issued is not deleted: the slots and the number stay held"
-    );
+    use glidefs_kernels::ublk_admit_kernel::{deleted, DelMode};
+    assert!(!deleted(DelMode::Async, false), "issued is not deleted: the slots and the number stay held");
     assert!(deleted(DelMode::Async, true));
-    assert!(
-        deleted(DelMode::Sync, false),
-        "the synchronous delete returns after the release"
-    );
+    assert!(deleted(DelMode::Sync, false), "the synchronous delete returns after the release");
     assert!(deleted(DelMode::Sync, true));
 }
 
 #[test]
 fn ua11_a_delete_the_kernel_took_is_never_issued_again() {
-    use glidefs_kernels::ublk_admit_kernel::{DelMode, DelVerdict, del_verdict, issue_delete};
+    use glidefs_kernels::ublk_admit_kernel::{del_verdict, issue_delete, DelMode, DelVerdict};
     assert!(issue_delete(false), "no delete taken yet: send it");
-    assert!(
-        !issue_delete(true),
-        "taken: a retry only polls for the release (the number may already be another device's)"
-    );
+    assert!(!issue_delete(true), "taken: a retry only polls for the release (the number may already be another device's)");
     for mode in [DelMode::Async, DelMode::Sync] {
-        assert_eq!(
-            del_verdict(mode, -4),
-            DelVerdict::Interrupted,
-            "-EINTR: the kernel may have removed the device"
-        );
+        assert_eq!(del_verdict(mode, -4), DelVerdict::Interrupted, "-EINTR: the kernel may have removed the device");
     }
 }
 
 #[test]
 fn ua7_a_ublk_queues_request_is_valid_from_one_to_the_cap() {
-    use glidefs_kernels::ublk_admit_kernel::{MAX_DEVICE_QUEUES, queues_request_ok};
+    use glidefs_kernels::ublk_admit_kernel::{queues_request_ok, MAX_DEVICE_QUEUES};
     assert_eq!(MAX_DEVICE_QUEUES, 4);
     assert!(!queues_request_ok(0));
     for q in 1..=4 {
@@ -366,16 +283,8 @@ fn dv11_only_an_unknown_opcode_is_retried_with_the_legacy_one() {
 fn dv12_a_taken_id_is_replaced_by_any_id_once() {
     assert_eq!(add_id_after(0, 5), AddId::Done);
     assert_eq!(add_id_after(-17, 5), AddId::AnyId);
-    assert_eq!(
-        add_id_after(-17, -1),
-        AddId::Failed,
-        "the second ask is not asked again"
-    );
-    assert_eq!(
-        add_id_after(-12, 5),
-        AddId::Failed,
-        "another id does not change a lack of memory"
-    );
+    assert_eq!(add_id_after(-17, -1), AddId::Failed, "the second ask is not asked again");
+    assert_eq!(add_id_after(-12, 5), AddId::Failed, "another id does not change a lack of memory");
     assert_eq!(add_id_after(-95, 5), AddId::Failed);
 }
 

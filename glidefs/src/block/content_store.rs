@@ -6,27 +6,19 @@
 use crate::circuit_breaker::CircuitBreaker;
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
-use object_store::{
-    GetOptions, GetRange, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload,
-    UpdateVersion,
-};
+use object_store::{GetOptions, GetRange, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, UpdateVersion};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument, warn};
 
-use super::manifest::{
-    manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_owners_prefix,
-    snapshot_prefix, snapshot_s3_key, snapshot_tomb_s3_key,
-};
+use glidefs_kernels::attempts::{next_try, Next, Site};
+use glidefs_kernels::marker_release;
+use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Slot, UploadVerdict};
+use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::pack_ref::PackRef;
 use super::volume_manifest::VolumeManifest;
-use glidefs_kernels::attempts::{Next, Site, next_try};
-use glidefs_kernels::gc_liveness::{
-    HeadVerdict, Slot, UploadVerdict, head_verdict, upload_verdict,
-};
-use glidefs_kernels::marker_release;
-use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
+use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_owners_prefix, snapshot_prefix, snapshot_s3_key, snapshot_tomb_s3_key};
 
 #[derive(Error, Debug)]
 pub enum ContentStoreError {
@@ -54,9 +46,7 @@ pub enum ContentStoreError {
 
     /// A manifest publish the kernel refused: the object exists and the backend returned no ETag to name the version read
     /// (`manifest_publish::publish_mode`: `Refuse`). Nothing was written.
-    #[error(
-        "manifest '{0}' exists and the store returned no ETag for it: refusing to replace a version that cannot be named"
-    )]
+    #[error("manifest '{0}' exists and the store returned no ETag for it: refusing to replace a version that cannot be named")]
     ManifestUnversioned(String),
 
     /// The manifest was deleted (a purge) after this writer read it: nothing was written.
@@ -71,9 +61,7 @@ pub enum ContentStoreError {
     ScratchMayNotPublish(String, &'static str),
 
     /// A bless could not take the name `{0}`: another bless's claim holds it (`promote_base::Claim::Taken`).
-    #[error(
-        "base name '{0}' is held by another bless's claim (it is reaped once that bless is dead, or `glidefs gc --abandon-bless`)"
-    )]
+    #[error("base name '{0}' is held by another bless's claim (it is reaped once that bless is dead, or `glidefs gc --abandon-bless`)")]
     BaseClaimed(String),
 
     /// Every attempt to rebase onto the writer's own newer version was refused again (`manifest_publish::Resolution::Rebase`): something
@@ -83,30 +71,19 @@ pub enum ContentStoreError {
 
     /// A strictly newer fence token owns the manifest (`manifest_publish::on_conflict`: `Fenced`).
     #[error("manifest fenced by generation {generation} lease {lease_revision}")]
-    ManifestFenced {
-        generation: u64,
-        lease_revision: u64,
-    },
+    ManifestFenced { generation: u64, lease_revision: u64 },
 
     #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
     PackClaimed { chunk_idx: u32, pack_id: u64 },
 
     /// The pack was gone at the HEAD after its claims listing, every time it was uploaded (`gc_liveness::head_verdict`): a collector deleted it
     /// each time. Nothing names it; the marker is removed.
-    #[error(
-        "pack {chunk_idx:04}/{pack_id:016x} was deleted by a collector after each of its uploads: retry the flush"
-    )]
+    #[error("pack {chunk_idx:04}/{pack_id:016x} was deleted by a collector after each of its uploads: retry the flush")]
     PackMissing { chunk_idx: u32, pack_id: u64 },
 
     /// A claim already stands under the collector's token (two passes hold one token): nothing was written or deleted at the key.
-    #[error(
-        "pack {chunk_idx:04}/{pack_id:016x} already has a claim under token {token}: two collector passes hold one token"
-    )]
-    PackClaimStanding {
-        chunk_idx: u32,
-        pack_id: u64,
-        token: u64,
-    },
+    #[error("pack {chunk_idx:04}/{pack_id:016x} already has a claim under token {token}: two collector passes hold one token")]
+    PackClaimStanding { chunk_idx: u32, pack_id: u64, token: u64 },
 
     #[error("snapshot {0} is already published with other bytes")]
     SnapshotConflict(String),
@@ -151,10 +128,7 @@ pub enum ManifestSeen {
 impl ManifestSeen {
     /// What a read of the object returned: `exists`, and its ETag if the backend gave one.
     pub fn read(exists: bool, etag: Option<String>) -> Self {
-        match (
-            glidefs_kernels::manifest_publish::seen_of(exists, etag.is_some()),
-            etag,
-        ) {
+        match (glidefs_kernels::manifest_publish::seen_of(exists, etag.is_some()), etag) {
             (glidefs_kernels::manifest_publish::Seen::Versioned, Some(e)) => Self::At(e),
             (glidefs_kernels::manifest_publish::Seen::Absent, _) => Self::Absent,
             _ => Self::Unversioned,
@@ -185,8 +159,7 @@ const MAX_PACK_ID_ATTEMPTS: u32 = 8;
 /// while the token is under `SCRATCH_MARKER_TTL_MS`; the budget keeps the bless from waiting on a PUT past the margin and reports it loudly. It does
 /// not cancel the request: a dropped future leaves the PUT in flight, and one that lands after the collector reaped the scratch's claim is refused by
 /// the store (`If-Match` on the claim, `promote_base::bless_put`), so what the PUT names is never a deleted pack.
-const SCRATCH_PUBLISH_BUDGET: std::time::Duration =
-    std::time::Duration::from_millis(glidefs_kernels::gc_liveness::REAP_MARGIN_MS / 2);
+const SCRATCH_PUBLISH_BUDGET: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::gc_liveness::REAP_MARGIN_MS / 2);
 
 /// A base's content for comparison: its fence stamp (generation and lease, which a bless takes) is not content.
 fn base_content(bytes: &[u8]) -> Vec<u8> {
@@ -201,19 +174,13 @@ fn base_content(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// What a name holds, as `promote_base::Slot`: a claim (`base_trailer::claim_token`), or a base, `same` as `ours` by `bless_verdict`.
-fn slot_of(
-    read: &Option<(Vec<u8>, Option<String>)>,
-    ours: &[u8],
-) -> glidefs_kernels::promote_base::Slot {
+fn slot_of(read: &Option<(Vec<u8>, Option<String>)>, ours: &[u8]) -> glidefs_kernels::promote_base::Slot {
     use glidefs_kernels::promote_base::{Promote, Slot, bless_verdict};
     match read {
         None => Slot::Free,
         Some((bytes, _)) => match super::base_trailer::claim_token(bytes) {
             Some(token) => Slot::Claimed(token),
-            None => Slot::Base {
-                same: bless_verdict(Some(&base_content(bytes)), &base_content(ours))
-                    == Promote::AlreadyThere,
-            },
+            None => Slot::Base { same: bless_verdict(Some(&base_content(bytes)), &base_content(ours)) == Promote::AlreadyThere },
         },
     }
 }
@@ -231,10 +198,7 @@ fn scratch_may_publish(name: &str, token: u64, now_ms: u64) -> Result<(), Conten
     }
     let why = "its token outlived the scratch TTL: the collector may have reclaimed its markers; run it again";
     crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
-    Err(ContentStoreError::ScratchMayNotPublish(
-        name.to_string(),
-        why,
-    ))
+    Err(ContentStoreError::ScratchMayNotPublish(name.to_string(), why))
 }
 
 /// The id an upload uses on its `attempt`-th try: the content id itself first, then fresh ones.
@@ -256,11 +220,7 @@ pub struct BulkDelete {
 impl BulkDelete {
     fn not_sent(keys: &[(u32, super::pack::PackId)], why: &str) -> Self {
         tracing::error!(keys = keys.len(), why, "a bulk delete was not sent");
-        Self {
-            unsent: keys.to_vec(),
-            errors: vec![why.to_string()],
-            ..Self::default()
-        }
+        Self { unsent: keys.to_vec(), errors: vec![why.to_string()], ..Self::default() }
     }
 }
 
@@ -279,23 +239,15 @@ pub enum ClaimEnd {
 /// that landed can come back as "already exists": the body is read, and one that is this token's is the pass's own claim
 /// (`object_owner::claim_fate`: `StandingOurs` is held); another token's is a collision, and an unreadable body is refused: the key is never
 /// deleted unless the PUT itself failed. `mode` is `PutMode::Create` (the mutations pass `Overwrite`).
-pub async fn put_claim(
-    store: &Arc<dyn ObjectStore>,
-    path: &ObjectPath,
-    token: u64,
-    mode: PutMode,
-) -> ClaimEnd {
-    use glidefs_kernels::object_owner::{ClaimFate, ClaimPut, claim_fate};
+pub async fn put_claim(store: &Arc<dyn ObjectStore>, path: &ObjectPath, token: u64, mode: PutMode) -> ClaimEnd {
+    use glidefs_kernels::object_owner::{claim_fate, ClaimFate, ClaimPut};
     // Create-if-absent is the one production mode; `Overwrite` is the mutation's.
     let opts = match mode {
         PutMode::Create => PutOptions::from(PutMode::Create),
         other => PutOptions::from(other),
     };
     let mut failed = None;
-    let put = match store
-        .put_opts(path, PutPayload::from(token.to_string()), opts)
-        .await
-    {
+    let put = match store.put_opts(path, PutPayload::from(token.to_string()), opts).await {
         Ok(_) => ClaimPut::Created,
         Err(object_store::Error::AlreadyExists { .. }) => match store.get(path).await {
             Ok(r) => match r.bytes().await {
@@ -320,10 +272,7 @@ pub async fn put_claim(
         (ClaimFate::Hold, _) => ClaimEnd::Held,
         (ClaimFate::Refuse, _) => ClaimEnd::Standing,
         (ClaimFate::TakeBack, Some(e)) => ClaimEnd::Failed(e),
-        (ClaimFate::TakeBack, None) => ClaimEnd::Failed(object_store::Error::Generic {
-            store: "put_claim",
-            source: "a standing claim was judged taken back".into(),
-        }),
+        (ClaimFate::TakeBack, None) => ClaimEnd::Failed(object_store::Error::Generic { store: "put_claim", source: "a standing claim was judged taken back".into() }),
     }
 }
 
@@ -338,11 +287,7 @@ pub struct PublishOwner {
 
 impl PublishOwner {
     pub fn new(volume: &str, generation: u64, lease: u64) -> Self {
-        Self {
-            volume: volume.to_string(),
-            generation,
-            lease,
-        }
+        Self { volume: volume.to_string(), generation, lease }
     }
 
     /// The marker's owner segment: the volume name in hex (one safe path segment whatever the name holds), `@`, the fence token.
@@ -355,9 +300,7 @@ impl PublishOwner {
 /// The `(chunk, pack)` pairs a manifest about to be published names (the markers its publish releases). A manifest this store cannot decode
 /// is never published: an empty set would release no marker and the bytes would be one a reader refuses.
 fn named_packs(data: &[u8]) -> Result<Vec<(u32, PackRef)>, ContentStoreError> {
-    VolumeManifest::deserialize(data)
-        .map(|vm| vm.all_pack_ids())
-        .map_err(|e| ContentStoreError::Undecodable(e.to_string()))
+    VolumeManifest::deserialize(data).map(|vm| vm.all_pack_ids()).map_err(|e| ContentStoreError::Undecodable(e.to_string()))
 }
 
 /// Markers of uploads whose manifest is not yet published; taken before the manifest is serialized, removed once it is in the store.
@@ -381,6 +324,7 @@ impl Drop for PublishTicket {
         }
     }
 }
+
 
 /// An object the store returned from a GET, or acknowledged on a PUT, and nothing else: its field is private to this module and only
 /// [`ContentStore::get_manifest_object`], [`ContentStore::get_snapshot_object`], [`ContentStore::put_snapshot`]'s [`PutAcked`] and
@@ -461,11 +405,7 @@ pub fn fork_source_verdict(
     now: &Option<Option<String>>,
 ) -> glidefs_kernels::copy_verdict::Verdict {
     use glidefs_kernels::copy_verdict::{Phase, Via, copy_verdict};
-    copy_verdict(
-        Via::Snapshot,
-        Phase::Recheck,
-        object_source_read(read_version, now),
-    )
+    copy_verdict(Via::Snapshot, Phase::Recheck, object_source_read(read_version, now))
 }
 
 /// The fork's intake of a snapshot's index entry: only an entry the store returned.
@@ -488,9 +428,7 @@ pub async fn put_json_guarded(
     path: &ObjectPath,
     json: Vec<u8>,
 ) -> Result<(), ContentStoreError> {
-    use glidefs_kernels::manifest_publish::{
-        JsonFate, Mode, PutErr, json_fate, publish_mode, reread_after,
-    };
+    use glidefs_kernels::manifest_publish::{JsonFate, Mode, PutErr, json_fate, publish_mode, reread_after};
     let seen = match store.head(path).await {
         Ok(meta) => ManifestSeen::read(true, meta.e_tag),
         Err(object_store::Error::NotFound { .. }) => ManifestSeen::Absent,
@@ -499,17 +437,11 @@ pub async fn put_json_guarded(
     let opts = match publish_mode(seen.kind()) {
         Mode::Refuse => return Err(ContentStoreError::ManifestUnversioned(path.to_string())),
         Mode::CreateOnly => PutOptions::from(PutMode::Create),
-        Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion {
-            e_tag: seen.etag().map(str::to_string),
-            version: None,
-        })),
+        Mode::Conditional => PutOptions::from(PutMode::Update(UpdateVersion { e_tag: seen.etag().map(str::to_string), version: None })),
         Mode::Overwrite => PutOptions::default(),
     };
     let json = bytes::Bytes::from(json);
-    let e = match store
-        .put_opts(path, PutPayload::from(json.clone()), opts)
-        .await
-    {
+    let e = match store.put_opts(path, PutPayload::from(json.clone()), opts).await {
         Ok(_) => return Ok(()),
         Err(e) => e,
     };
@@ -517,9 +449,7 @@ pub async fn put_json_guarded(
     // create-only PUT, `Precondition` for an If-Match one), and a 5xx that outlasts the retries may have landed too. The kernel decides
     // which errors are read back (`reread_after`) and, from the key's bytes, what the failure means (`json_fate`).
     let kind = match &e {
-        object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. } => {
-            PutErr::Refused
-        }
+        object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. } => PutErr::Refused,
         object_store::Error::PermissionDenied { .. }
         | object_store::Error::Unauthenticated { .. }
         | object_store::Error::NotSupported { .. }
@@ -555,17 +485,11 @@ pub async fn put_json_guarded(
 /// PUT a small JSON object of the store that the caller read as absent: create-only, no HEAD first (`publish_mode(Absent)` is create-only, the
 /// mode [`put_json_guarded`] takes for an absent key). A writer that created the key since makes the PUT fail with
 /// [`ContentStoreError::PreconditionFailed`] and nothing is replaced: the caller decides again with a read.
-pub async fn put_json_create(
-    store: &dyn ObjectStore,
-    path: &ObjectPath,
-    json: Vec<u8>,
-) -> Result<(), ContentStoreError> {
+pub async fn put_json_create(store: &dyn ObjectStore, path: &ObjectPath, json: Vec<u8>) -> Result<(), ContentStoreError> {
     use glidefs_kernels::manifest_publish::{Mode, publish_mode};
     let opts = match publish_mode(ManifestSeen::Absent.kind()) {
         Mode::CreateOnly => PutOptions::from(PutMode::Create),
-        Mode::Conditional | Mode::Refuse | Mode::Overwrite => {
-            return Err(ContentStoreError::ManifestUnversioned(path.to_string()));
-        }
+        Mode::Conditional | Mode::Refuse | Mode::Overwrite => return Err(ContentStoreError::ManifestUnversioned(path.to_string())),
     };
     store.put_opts(path, PutPayload::from(json), opts).await?;
     Ok(())
@@ -579,12 +503,8 @@ pub async fn get_json_object<T: serde::de::DeserializeOwned>(
     match store.get(path).await {
         Ok(result) => {
             let data = result.bytes().await?;
-            let v = serde_json::from_slice(&data)
-                .map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-            Ok(Some(StoreObject {
-                inner: v,
-                version: None,
-            }))
+            let v = serde_json::from_slice(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+            Ok(Some(StoreObject { inner: v, version: None }))
         }
         Err(object_store::Error::NotFound { .. }) => Ok(None),
         Err(e) => Err(e.into()),
@@ -600,9 +520,7 @@ impl ContentStoreError {
             ContentStoreError::ManifestFenced { .. } => Some(Failure::Fenced),
             // A refused conditional PUT over a key that then read absent: a concurrent delete won (`put_json_guarded`). Retrying would re-create
             // what a purge removed, so it ends the writer as a purged manifest does, never as a transient error.
-            ContentStoreError::ManifestGone(_) | ContentStoreError::DeletedDuringPut(_) => {
-                Some(Failure::Gone)
-            }
+            ContentStoreError::ManifestGone(_) | ContentStoreError::DeletedDuringPut(_) => Some(Failure::Gone),
             ContentStoreError::PreconditionFailed(_) => Some(Failure::Conflict),
             ContentStoreError::ManifestUnversioned(_) => Some(Failure::Unversioned),
             ContentStoreError::ManifestRaced(_) => Some(Failure::Raced),
@@ -617,28 +535,15 @@ impl From<crate::head::Error> for ContentStoreError {
     fn from(e: crate::head::Error) -> Self {
         use crate::head::Error as H;
         match e {
-            H::Fenced { stored } => Self::ManifestFenced {
-                generation: (stored >> 64) as u64,
-                lease_revision: stored as u64,
-            },
-            H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced {
-                generation: 0,
-                lease_revision: 0,
-            },
+            H::Fenced { stored } => Self::ManifestFenced { generation: (stored >> 64) as u64, lease_revision: stored as u64 },
+            H::HaltConflict | H::Refused(crate::head::Refusal::Fenced) => Self::ManifestFenced { generation: 0, lease_revision: 0 },
             H::Gone | H::NotFound => Self::ManifestGone("head".to_string()),
             H::Raced => Self::ManifestRaced("head".to_string()),
-            H::LivePeer | H::Exists => {
-                Self::PreconditionFailed(object_store::Error::Precondition {
-                    path: "head".to_string(),
-                    source: e.to_string().into(),
-                })
-            }
+            H::LivePeer | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
             H::Store(f) => Self::HeadStore(f.to_string()),
             H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
             // `HeadHandle::commit` is the only call that returns it, and `WriteCache::commit_head` takes it before this conversion.
-            H::SlotLost(_) => Self::HeadRefused(
-                "a slot-lost commit reached a caller that does not restage".to_string(),
-            ),
+            H::SlotLost(_) => Self::HeadRefused("a slot-lost commit reached a caller that does not restage".to_string()),
             H::Refused(r) => Self::HeadRefused(format!("{r:?}")),
         }
     }
@@ -647,8 +552,7 @@ impl From<crate::head::Error> for ContentStoreError {
 impl From<object_store::Error> for ContentStoreError {
     fn from(e: object_store::Error) -> Self {
         match e {
-            e @ (object_store::Error::Precondition { .. }
-            | object_store::Error::AlreadyExists { .. }) => Self::PreconditionFailed(e),
+            e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. }) => Self::PreconditionFailed(e),
             e => Self::ObjectStore(e),
         }
     }
@@ -751,10 +655,7 @@ fn refusal_of(e: &object_store::Error) -> glidefs_kernels::manifest_publish::Ref
         object_store::Error::AlreadyExists { source, .. }
             if matches!(
                 source.downcast_ref::<object_store::Error>(),
-                Some(
-                    object_store::Error::Precondition { .. }
-                        | object_store::Error::NotModified { .. }
-                )
+                Some(object_store::Error::Precondition { .. } | object_store::Error::NotModified { .. })
             ) =>
         {
             Refusal::KeyExisted
@@ -765,20 +666,14 @@ fn refusal_of(e: &object_store::Error) -> glidefs_kernels::manifest_publish::Ref
 
 /// Publishes abandoned because the manifest key was deleted under them (a purge or fork rollback), by refusal: index 0 = 412, 1 = 409
 /// (`glidefs_manifest_publish_abandoned_total{cause}`).
-static PUBLISH_DELETE_RACE: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+static PUBLISH_DELETE_RACE: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 /// Publishes that lost every rebase attempt (`glidefs_manifest_publish_raced_total`): terminal (`Failure::Raced` is `Halt`).
 static MANIFEST_RACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Total abandoned publishes since start: `(412, 409)`.
 pub fn publish_delete_race() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (
-        PUBLISH_DELETE_RACE[0].load(Relaxed),
-        PUBLISH_DELETE_RACE[1].load(Relaxed),
-    )
+    (PUBLISH_DELETE_RACE[0].load(Relaxed), PUBLISH_DELETE_RACE[1].load(Relaxed))
 }
 
 /// Total rebase-exhausted publishes since start.
@@ -794,20 +689,14 @@ pub fn is_manifest_sidecar(relative: &str) -> bool {
 
 /// The stand-in conditional DELETE over `object_store` that tests pass to [`ContentStore::new`].
 #[cfg(any(test, feature = "test-utils"))]
-pub fn test_cond_delete(
-    object_store: &Arc<dyn ObjectStore>,
-) -> Arc<dyn crate::metastore::CondDelete> {
+pub fn test_cond_delete(object_store: &Arc<dyn ObjectStore>) -> Arc<dyn crate::metastore::CondDelete> {
     Arc::new(crate::metastore::StoreCondDelete(Arc::clone(object_store)))
 }
 
 impl ContentStore {
     /// A store over `object_store` at `base_path`. `cond_delete` is the store's own conditional DELETE (`parse_object_store::s3_conditional_delete`):
     /// the daemon, the collector and every CLI pass S3's, a test passes [`test_cond_delete`]. There is one constructor and no default.
-    pub fn new(
-        object_store: Arc<dyn ObjectStore>,
-        base_path: &str,
-        cond_delete: Arc<dyn crate::metastore::CondDelete>,
-    ) -> Self {
+    pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str, cond_delete: Arc<dyn crate::metastore::CondDelete>) -> Self {
         Self {
             object_store: Arc::clone(&object_store),
             base_path: base_path.trim_end_matches('/').to_string(),
@@ -865,49 +754,26 @@ impl ContentStore {
         // Mutation `mut_heads_in_object_store`: the head register ignores the metadata store and writes S3 (the object store), as before the wiring.
         #[cfg(feature = "mut_heads_in_object_store")]
         {
-            let cd = Arc::new(crate::metastore::StoreCondDelete(Arc::clone(
-                &self.object_store,
-            )));
-            let meta = crate::metastore::objects::ObjectMetaStore::new(
-                Arc::clone(&self.object_store),
-                cd,
-                ObjectPath::from(self.base_path.as_str()),
-            );
+            let cd = Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&self.object_store)));
+            let meta = crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&self.object_store), cd, ObjectPath::from(self.base_path.as_str()));
             return Ok(crate::head::HeadRegister::new(Arc::new(meta)));
         }
         #[cfg(not(feature = "mut_heads_in_object_store"))]
         {
-            let meta = self.meta.clone().ok_or(ContentStoreError::PurgeIncomplete(
-                "no metadata store: the head register lives in the daemon's [metastore]",
-            ))?;
-            Ok(crate::head::HeadRegister::new(meta))
+        let meta = self.meta.clone().ok_or(ContentStoreError::PurgeIncomplete("no metadata store: the head register lives in the daemon's [metastore]"))?;
+        Ok(crate::head::HeadRegister::new(meta))
         }
     }
 
     /// Attach an existing head at `held`. The process that held it may have died between landing a cut and moving the copy epoch, so the
     /// store is opened on an existing head (`opened_on_head`) by the same call: no attach path can forget it.
-    pub async fn attach_head(
-        &self,
-        name: &str,
-        held: u128,
-    ) -> Result<crate::head::HeadHandle, crate::head::Error> {
+    pub async fn attach_head(&self, name: &str, held: u128) -> Result<crate::head::HeadHandle, crate::head::Error> {
         self.attach_head_as(name, held, None).await
     }
 
     /// [`Self::attach_head`] as `who` (an API attach, T4.14 r17): the head is written when the token rose or its holder is not `who`.
-    pub async fn attach_head_as(
-        &self,
-        name: &str,
-        held: u128,
-        who: Option<crate::head::Holder>,
-    ) -> Result<crate::head::HeadHandle, crate::head::Error> {
-        let handle = self
-            .heads()
-            .map_err(|e| {
-                crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string()))
-            })?
-            .attach_on(name, held, None, who)
-            .await?;
+    pub async fn attach_head_as(&self, name: &str, held: u128, who: Option<crate::head::Holder>) -> Result<crate::head::HeadHandle, crate::head::Error> {
+        let handle = self.heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?.attach_on(name, held, None, who).await?;
         self.opened_on_head(true);
         Ok(handle)
     }
@@ -979,10 +845,7 @@ impl ContentStore {
         seen: &ManifestSeen,
         held_token: u128,
     ) -> Result<ManifestSeen, ContentStoreError> {
-        use glidefs_kernels::manifest_publish::{
-            AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous,
-            on_conflict, publish_mode,
-        };
+        use glidefs_kernels::manifest_publish::{AbsentVerdict, Landing, Mode, Refusal, Resolution, absent_after_refusal, on_ambiguous, on_conflict, publish_mode};
         self.check_circuit()?;
         self.fence_before_publish().await?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
@@ -1003,29 +866,18 @@ impl ContentStore {
         // kernel (`attempts::Site::ManifestRebase`): a store that keeps changing the manifest under this token is reported, not spun on.
         let mut rebased = 0u32;
         loop {
-            let result = self
-                .object_store
-                .put_opts(&path, PutPayload::from(data.clone()), opts.clone())
-                .await;
+            let result = self.object_store.put_opts(&path, PutPayload::from(data.clone()), opts.clone()).await;
             self.record_s3_result(&result);
             match result {
                 Ok(put) => {
                     debug!("published manifest");
                     return Ok(ManifestSeen::read(true, put.e_tag));
                 }
-                Err(
-                    e @ (object_store::Error::Precondition { .. }
-                    | object_store::Error::AlreadyExists { .. }),
-                ) => {
+                Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
                     let (store, store_etag, store_token) = match self.get_bless_slot(name).await? {
                         Some((bytes, etag)) => {
                             let token = VolumeManifest::deserialize(&bytes)
-                                .map(|vm| {
-                                    glidefs_kernels::fence_kernel::compose_token(
-                                        vm.generation,
-                                        vm.lease_revision,
-                                    )
-                                })
+                                .map(|vm| glidefs_kernels::fence_kernel::compose_token(vm.generation, vm.lease_revision))
                                 .unwrap_or(0);
                             (Some(bytes), etag, token)
                         }
@@ -1043,11 +895,7 @@ impl ContentStore {
                                         version: None,
                                     }));
                                 }
-                                _ => {
-                                    return Err(ContentStoreError::ManifestUnversioned(
-                                        name.to_string(),
-                                    ));
-                                }
+                                _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
@@ -1062,30 +910,21 @@ impl ContentStore {
                             let refusal = refusal_of(&e);
                             return match absent_after_refusal(refusal) {
                                 AbsentVerdict::Purged => {
-                                    PUBLISH_DELETE_RACE[refusal as usize]
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    warn!(
-                                        name,
-                                        ?refusal,
-                                        "manifest publish abandoned: the key was deleted under it (a purge or a rollback)"
-                                    );
+                                    PUBLISH_DELETE_RACE[refusal as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    warn!(name, ?refusal, "manifest publish abandoned: the key was deleted under it (a purge or a rollback)");
                                     Err(ContentStoreError::ManifestGone(name.to_string()))
                                 }
                                 AbsentVerdict::Retry => continue,
                             };
                         }
                         Resolution::Fenced => {
-                            let vm = store
-                                .as_deref()
-                                .and_then(|b| VolumeManifest::deserialize(b).ok());
+                            let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
                             return Err(ContentStoreError::ManifestFenced {
                                 generation: vm.as_ref().map_or(0, |v| v.generation),
                                 lease_revision: vm.as_ref().map_or(0, |v| v.lease_revision),
                             });
                         }
-                        Resolution::Conflict => {
-                            return Err(ContentStoreError::PreconditionFailed(e));
-                        }
+                        Resolution::Conflict => return Err(ContentStoreError::PreconditionFailed(e)),
                     }
                 }
                 Err(e) => {
@@ -1103,9 +942,7 @@ impl ContentStore {
                                 return Ok(ManifestSeen::read(true, etag));
                             }
                         }
-                        Err(reread) => {
-                            warn!(name, error = %e, %reread, "manifest PUT errored and the re-read failed: whether it landed is unknown")
-                        }
+                        Err(reread) => warn!(name, error = %e, %reread, "manifest PUT errored and the re-read failed: whether it landed is unknown"),
                     }
                     return Err(e.into());
                 }
@@ -1115,11 +952,7 @@ impl ContentStore {
 
     /// Publish a manifest whose packs this store just uploaded (a bless, a layer): read the object's version, replace exactly it, and the
     /// markers of the packs the manifest names go once it is in the store (`begin_publish`/`end_publish`, the collector's publish ticket).
-    pub async fn replace_manifest_published(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<ManifestSeen, ContentStoreError> {
+    pub async fn replace_manifest_published(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
         let ticket = self.begin_publish();
         let named = named_packs(&data)?;
         let seen = self.replace_manifest(name, data).await?;
@@ -1133,11 +966,7 @@ impl ContentStore {
     /// and lease a bless takes, is not part of it): a free name is a create-only PUT (a base that lands between the read and the PUT is a
     /// conflict too), the same content is already there, any other content is a conflict and nothing is written. The markers of the packs
     /// the manifest names go once it is in the store. Returns the verdict and the version the store holds of the base afterwards.
-    pub async fn publish_base(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<(glidefs_kernels::promote_base::Promote, Option<String>), ContentStoreError> {
+    pub async fn publish_base(&self, name: &str, data: Vec<u8>) -> Result<(glidefs_kernels::promote_base::Promote, Option<String>), ContentStoreError> {
         self.publish_base_as(name, data, None).await
     }
 
@@ -1162,12 +991,7 @@ impl ContentStore {
             Put::AlreadyThere => return Ok((Promote::AlreadyThere, etag)),
             Put::Conflict => return Ok((Promote::Conflict, None)),
             // The claim is gone: the collector reaped it (the scratch's markers may be reclaimed, its packs deleted). Nothing is written.
-            Put::Refused => {
-                return Err(claim_gone(
-                    name,
-                    "its claim on the name is gone: the collector reaped it; run it again",
-                ));
-            }
+            Put::Refused => return Err(claim_gone(name, "its claim on the name is gone: the collector reaped it; run it again")),
             Put::CreateOnly => Some(ManifestSeen::Absent),
             Put::IfMatchClaim => Some(ManifestSeen::read(true, etag)),
             // Mutant `mut_bless_put_plain`: the PUT is not conditional on the claim.
@@ -1194,29 +1018,15 @@ impl ContentStore {
                         Ok(r) => r,
                         Err(_) => {
                             let why = "its PUT did not end within half the reap margin: it may still land, so the bless is not reported published; run it again";
-                            crate::failloud::record(
-                                crate::failloud::Leak::BlessExpired,
-                                name,
-                                &why,
-                            );
-                            return Err(ContentStoreError::ScratchMayNotPublish(
-                                name.to_string(),
-                                why,
-                            ));
+                            crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+                            return Err(ContentStoreError::ScratchMayNotPublish(name.to_string(), why));
                         }
                     }
                 };
                 match landed {
                     // The `If-Match` on the claim failed: the claim was deleted (404) or replaced (412). Nothing was written.
-                    Err(
-                        ContentStoreError::PreconditionFailed(_)
-                        | ContentStoreError::ManifestGone(_)
-                        | ContentStoreError::ObjectStore(object_store::Error::NotFound { .. }),
-                    ) => {
-                        return Err(claim_gone(
-                            name,
-                            "the store refused its PUT: its claim on the name is gone; run it again",
-                        ));
+                    Err(ContentStoreError::PreconditionFailed(_) | ContentStoreError::ManifestGone(_) | ContentStoreError::ObjectStore(object_store::Error::NotFound { .. })) => {
+                        return Err(claim_gone(name, "the store refused its PUT: its claim on the name is gone; run it again"));
                     }
                     other => other,
                 }
@@ -1234,11 +1044,7 @@ impl ContentStore {
     }
 
     /// The mutant's publish (`mut_bless_put_plain`): a PUT over whatever is at the name. Nothing else calls it.
-    async fn put_plain(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<ManifestSeen, ContentStoreError> {
+    async fn put_plain(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
         #[cfg(any(test, feature = "test-utils"))]
         {
             let etag = self.seed_manifest(name, data).await?;
@@ -1254,10 +1060,7 @@ impl ContentStore {
     /// What `manifests/{name}` holds as a bless sees it: a base's manifest (its trailer taken off) or a bless's claim (`base_trailer::claim_bytes`), and
     /// the object's ETag. Every other reader goes through [`Self::get_manifest`], which answers "no base" for a claim.
     #[allow(clippy::type_complexity)]
-    pub async fn get_bless_slot(
-        &self,
-        name: &str,
-    ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
+    pub async fn get_bless_slot(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let result = self.object_store.get(&ObjectPath::from(key)).await;
@@ -1289,19 +1092,9 @@ impl ContentStore {
             // A base stands: this bless can never write the name, so it needs no claim (its publish is `AlreadyThere` or `Conflict`).
             Claim::Settled => return Ok(()),
             Claim::Resume => {}
-            Claim::Create => match self
-                .publish_manifest(
-                    name,
-                    super::base_trailer::claim_bytes(token),
-                    &ManifestSeen::Absent,
-                    0,
-                )
-                .await
-            {
+            Claim::Create => match self.publish_manifest(name, super::base_trailer::claim_bytes(token), &ManifestSeen::Absent, 0).await {
                 Ok(_) => {}
-                Err(ContentStoreError::PreconditionFailed(_)) => {
-                    return Err(ContentStoreError::BaseClaimed(name.to_string()));
-                }
+                Err(ContentStoreError::PreconditionFailed(_)) => return Err(ContentStoreError::BaseClaimed(name.to_string())),
                 Err(e) => return Err(e),
             },
         }
@@ -1325,18 +1118,8 @@ impl ContentStore {
             match reap_verdict(slot_of(&existing, &[]), token) {
                 Reap::Leave => return Ok(false),
                 Reap::Delete => {
-                    let etag = existing
-                        .and_then(|(_, etag)| etag)
-                        .ok_or_else(|| ContentStoreError::ManifestUnversioned(name.to_string()))?;
-                    if self
-                        .delete_base_if(
-                            cd.as_ref(),
-                            name,
-                            glidefs_kernels::promote_plan::Guard::IfEtag,
-                            &etag,
-                        )
-                        .await?
-                    {
+                    let etag = existing.and_then(|(_, etag)| etag).ok_or_else(|| ContentStoreError::ManifestUnversioned(name.to_string()))?;
+                    if self.delete_base_if(cd.as_ref(), name, glidefs_kernels::promote_plan::Guard::IfEtag, &etag).await? {
                         return Ok(true);
                     }
                 }
@@ -1364,11 +1147,7 @@ impl ContentStore {
 
     /// Replace a manifest the caller owns by name (a tag, a base, a layer manifest): read the object's version, then publish over exactly it.
     /// A concurrent writer between the read and the PUT makes the PUT fail, never overwrites.
-    pub async fn replace_manifest(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<ManifestSeen, ContentStoreError> {
+    pub async fn replace_manifest(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
         let seen = self.head_manifest_seen(name).await?;
         self.publish_manifest(name, data, &seen, 0).await
     }
@@ -1376,30 +1155,16 @@ impl ContentStore {
     /// The test-only spelling of an arranged manifest PUT that older tests use: no ETag puts whatever the object is ([`Self::seed_manifest`]); an
     /// ETag replaces that version ([`Self::publish_manifest`]).
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn put_manifest(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-        expected_etag: Option<&str>,
-    ) -> Result<Option<String>, ContentStoreError> {
+    pub async fn put_manifest(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
         match expected_etag {
             None => self.seed_manifest(name, data).await,
-            Some(e) => Ok(self
-                .publish_manifest(name, data, &ManifestSeen::At(e.to_string()), 0)
-                .await?
-                .etag()
-                .map(str::to_string)),
+            Some(e) => Ok(self.publish_manifest(name, data, &ManifestSeen::At(e.to_string()), 0).await?.etag().map(str::to_string)),
         }
     }
 
     /// The test-only spelling #166's collector tests use: a manifest put inside the collector's publish ticket (no ETag: whatever the object is).
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn put_manifest_published(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-        expected_etag: Option<&str>,
-    ) -> Result<Option<String>, ContentStoreError> {
+    pub async fn put_manifest_published(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>) -> Result<Option<String>, ContentStoreError> {
         let ticket = self.begin_publish();
         let named = named_packs(&data)?;
         let etag = self.put_manifest(name, data, expected_etag).await?;
@@ -1409,21 +1174,10 @@ impl ContentStore {
 
     /// Put a manifest whatever the object is. Tests that arrange a store's contents only.
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn seed_manifest(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<Option<String>, ContentStoreError> {
+    pub async fn seed_manifest(&self, name: &str, data: Vec<u8>) -> Result<Option<String>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let put = self
-            .object_store
-            .put_opts(
-                &ObjectPath::from(key),
-                PutPayload::from(data),
-                PutOptions::default(),
-            )
-            .await?;
+        let put = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), PutOptions::default()).await?;
         Ok(put.e_tag)
     }
 
@@ -1433,12 +1187,7 @@ impl ContentStore {
     pub async fn delete_manifest(&self, db: &str, name: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or_else(|| {
-            ContentStoreError::PurgeRefused(
-                key.clone(),
-                glidefs_kernels::purge_gate::purge_refusal(db, &key),
-            )
-        })?;
+        let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or_else(|| ContentStoreError::PurgeRefused(key.clone(), glidefs_kernels::purge_gate::purge_refusal(db, &key)))?;
         let path = ObjectPath::from(target.key());
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
@@ -1459,9 +1208,7 @@ impl ContentStore {
         self.record_s3_result(&result);
         match result {
             // An object the size of a claim may be one (a bless that holds the name has published no base): read it to tell.
-            Ok(meta) if super::base_trailer::is_claim_size(meta.size as usize) => {
-                Ok(self.get_manifest(name).await?.is_some())
-            }
+            Ok(meta) if super::base_trailer::is_claim_size(meta.size as usize) => Ok(self.get_manifest(name).await?.is_some()),
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(e.into()),
@@ -1476,15 +1223,12 @@ impl ContentStore {
         &self,
         name: &str,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
-        Ok(self
-            .get_base_object(name)
-            .await?
-            .map(|(mut bytes, _, etag)| {
-                let (manifest, _) = super::base_trailer::split(&bytes);
-                let len = manifest.len();
-                bytes.truncate(len);
-                (bytes, etag)
-            }))
+        Ok(self.get_base_object(name).await?.map(|(mut bytes, _, etag)| {
+            let (manifest, _) = super::base_trailer::split(&bytes);
+            let len = manifest.len();
+            bytes.truncate(len);
+            (bytes, etag)
+        }))
     }
 
     /// The object at a manifest name as stored: its bytes (a promoted base's trailer included), the nonce of the attempt that wrote it (`None`: a
@@ -1493,10 +1237,7 @@ impl ContentStore {
     pub async fn get_base_object(
         &self,
         name: &str,
-    ) -> Result<
-        Option<(Vec<u8>, Option<super::base_trailer::Nonce>, Option<String>)>,
-        ContentStoreError,
-    > {
+    ) -> Result<Option<(Vec<u8>, Option<super::base_trailer::Nonce>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let path = ObjectPath::from(key);
@@ -1520,34 +1261,19 @@ impl ContentStore {
 
     /// PUT a promoted base create-only: `manifest` and the attempt's trailer. `Landed` carries the ETag of this PUT (the version only this attempt may
     /// delete); `Refused` is the store's answer that an object is at the name; any other failure is `Ambiguous` (the PUT may have landed).
-    pub async fn create_base(
-        &self,
-        name: &str,
-        manifest: &[u8],
-        nonce: &super::base_trailer::Nonce,
-        source: &super::base_trailer::Source,
-    ) -> Result<BaseCreate, ContentStoreError> {
+    pub async fn create_base(&self, name: &str, manifest: &[u8], nonce: &super::base_trailer::Nonce, source: &super::base_trailer::Source) -> Result<BaseCreate, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce, source));
-        let opts =
-            match glidefs_kernels::manifest_publish::publish_mode(ManifestSeen::Absent.kind()) {
-                glidefs_kernels::manifest_publish::Mode::CreateOnly => {
-                    PutOptions::from(PutMode::Create)
-                }
-                _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
-            };
-        let result = self
-            .object_store
-            .put_opts(&ObjectPath::from(key), PutPayload::from(data), opts)
-            .await;
+        let opts = match glidefs_kernels::manifest_publish::publish_mode(ManifestSeen::Absent.kind()) {
+            glidefs_kernels::manifest_publish::Mode::CreateOnly => PutOptions::from(PutMode::Create),
+            _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
+        };
+        let result = self.object_store.put_opts(&ObjectPath::from(key), PutPayload::from(data), opts).await;
         self.record_s3_result(&result);
         match result {
             Ok(put) => Ok(BaseCreate::Landed(put.e_tag)),
-            Err(
-                object_store::Error::AlreadyExists { .. }
-                | object_store::Error::Precondition { .. },
-            ) => Ok(BaseCreate::Refused),
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(BaseCreate::Refused),
             Err(e) => {
                 warn!(name, error = %e, "base PUT ended without an answer: it may have landed");
                 Ok(BaseCreate::Ambiguous)
@@ -1557,32 +1283,16 @@ impl ContentStore {
 
     /// DELETE-if the base at `name` is the version `etag` names (the PUT this attempt made): `true` removed or already gone, `false` another
     /// version stands and is left. An error is ambiguous: the caller reads the base back.
-    pub async fn delete_base_if(
-        &self,
-        cd: &dyn crate::metastore::CondDelete,
-        name: &str,
-        guard: glidefs_kernels::promote_plan::Guard,
-        etag: &str,
-    ) -> Result<bool, ContentStoreError> {
+    pub async fn delete_base_if(&self, cd: &dyn crate::metastore::CondDelete, name: &str, guard: glidefs_kernels::promote_plan::Guard, etag: &str) -> Result<bool, ContentStoreError> {
         // Only the kernel's `IfEtag` guard is executable: an unguarded delete of "whatever is at the name" is refused (fail closed).
         if guard != glidefs_kernels::promote_plan::Guard::IfEtag {
-            return Err(ContentStoreError::ObjectStore(
-                object_store::Error::Generic {
-                    store: "conditional delete",
-                    source: "the plan named an unguarded delete".into(),
-                },
-            ));
+            return Err(ContentStoreError::ObjectStore(object_store::Error::Generic { store: "conditional delete", source: "the plan named an unguarded delete".into() }));
         }
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         cd.delete_if_match(&ObjectPath::from(key), etag)
             .await
-            .map_err(|e| {
-                ContentStoreError::ObjectStore(object_store::Error::Generic {
-                    store: "conditional delete",
-                    source: e.into(),
-                })
-            })
+            .map_err(|e| ContentStoreError::ObjectStore(object_store::Error::Generic { store: "conditional delete", source: e.into() }))
     }
 
     // ==================================================================    }
@@ -1594,17 +1304,12 @@ impl ContentStore {
     #[instrument(skip(self, data), fields(name = %name, sequence, size = data.len()))]
     pub async fn put_snapshot(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         sequence: u64,
         data: Vec<u8>,
     ) -> Result<PutAcked, ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_s3_key(name, inc, sequence)
-        );
+        let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence));
         let path = ObjectPath::from(key);
         // Decode before the bytes move into the PUT; the manifest is a StoreObject only once the store acknowledges.
         // visible: bytes that do not decode are still the caller's to store (a snapshot is opaque here); `None` only means the ack carries no
@@ -1621,18 +1326,10 @@ impl ContentStore {
             state = next;
             match action {
                 PutAction::PutCreate => {
-                    let result = self
-                        .object_store
-                        .put_opts(
-                            &path,
-                            PutPayload::from(data.clone()),
-                            PutOptions::from(PutMode::Create),
-                        )
-                        .await;
+                    let result =
+                        self.object_store.put_opts(&path, PutPayload::from(data.clone()), PutOptions::from(PutMode::Create)).await;
                     match &result {
-                        Err(object_store::Error::AlreadyExists { .. }) => {
-                            self.record_s3_result(&Ok(()))
-                        }
+                        Err(object_store::Error::AlreadyExists { .. }) => self.record_s3_result(&Ok(())),
                         r => self.record_s3_result(r),
                     }
                     event = match result {
@@ -1646,10 +1343,7 @@ impl ContentStore {
                 }
                 #[cfg(feature = "mut_s2_snapshot_overwrites")]
                 PutAction::PutOverwrite => {
-                    let result = self
-                        .object_store
-                        .put(&path, PutPayload::from(data.clone()))
-                        .await;
+                    let result = self.object_store.put(&path, PutPayload::from(data.clone())).await;
                     self.record_s3_result(&result);
                     acked_etag = Some(result?.e_tag);
                     event = PutEvent::Wrote;
@@ -1661,9 +1355,7 @@ impl ContentStore {
                         Ok(response) => {
                             existing_etag = response.meta.e_tag.clone();
                             let bytes = response.bytes().await?;
-                            PutEvent::Read {
-                                same: bytes.as_ref() == data.as_slice(),
-                            }
+                            PutEvent::Read { same: bytes.as_ref() == data.as_slice() }
                         }
                         Err(object_store::Error::NotFound { .. }) => PutEvent::Gone,
                         Err(e) => return Err(e.into()),
@@ -1672,24 +1364,15 @@ impl ContentStore {
                 PutAction::Ack => {
                     let etag = acked_etag.take().unwrap_or(existing_etag.take());
                     debug!(sequence, "snapshot manifest is published");
-                    let manifest = decoded.map(|vm| StoreObject {
-                        inner: Arc::new(vm),
-                        version: etag.clone(),
-                    });
+                    let manifest = decoded.map(|vm| StoreObject { inner: Arc::new(vm), version: etag.clone() });
                     return Ok(PutAcked { etag, manifest });
                 }
-                PutAction::Conflict => {
-                    return Err(ContentStoreError::SnapshotConflict(format!(
-                        "{name}@{sequence}"
-                    )));
-                }
+                PutAction::Conflict => return Err(ContentStoreError::SnapshotConflict(format!("{name}@{sequence}"))),
                 PutAction::Fail => {
-                    return Err(ContentStoreError::ObjectStore(
-                        object_store::Error::Generic {
-                            store: "snapshot_put",
-                            source: "unexpected event".into(),
-                        },
-                    ));
+                    return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                        store: "snapshot_put",
+                        source: "unexpected event".into(),
+                    }));
                 }
             }
         }
@@ -1698,36 +1381,24 @@ impl ContentStore {
     /// GET a versioned snapshot manifest as the object the store returned, with its ETag. None if not found.
     pub async fn get_snapshot_object(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         sequence: u64,
     ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_snapshot_versioned(name, inc, sequence).await? {
             Some((data, version)) => {
-                let vm = VolumeManifest::deserialize(&data)
-                    .map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject {
-                    inner: Arc::new(vm),
-                    version,
-                }))
+                let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
     }
 
     /// GET a volume or base manifest as the object the store returned, with its ETag. None if not found.
-    pub async fn get_manifest_object(
-        &self,
-        name: &str,
-    ) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
+    pub async fn get_manifest_object(&self, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, ContentStoreError> {
         match self.get_manifest(name).await? {
             Some((data, version)) => {
-                let vm = VolumeManifest::deserialize(&data)
-                    .map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-                Ok(Some(StoreObject {
-                    inner: Arc::new(vm),
-                    version,
-                }))
+                let vm = VolumeManifest::deserialize(&data).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+                Ok(Some(StoreObject { inner: Arc::new(vm), version }))
             }
             None => Ok(None),
         }
@@ -1735,17 +1406,10 @@ impl ContentStore {
 
     /// GET `key` (relative to the pool's base path) with `If-None-Match: etag` when `etag` is given: the store compares against its own ETag
     /// and answers 304 (no body) when it still holds that version. The revalidating read of `BaseCache` (DESIGN-v5.2 T5).
-    pub async fn get_if_none_match(
-        &self,
-        key: &str,
-        etag: Option<&str>,
-    ) -> Result<Conditional, ContentStoreError> {
+    pub async fn get_if_none_match(&self, key: &str, etag: Option<&str>) -> Result<Conditional, ContentStoreError> {
         self.check_circuit()?;
         let path = ObjectPath::from(format!("{}/{}", self.base_path, key));
-        let opts = object_store::GetOptions {
-            if_none_match: etag.map(str::to_owned),
-            ..Default::default()
-        };
+        let opts = object_store::GetOptions { if_none_match: etag.map(str::to_owned), ..Default::default() };
         let result = self.object_store.get_opts(&path, opts).await;
         match result {
             Err(object_store::Error::NotModified { .. }) => {
@@ -1782,49 +1446,30 @@ impl ContentStore {
     }
 
     /// HEAD a versioned snapshot manifest: the version the store holds now.
-    pub async fn head_snapshot_etag(
-        &self,
-        name: &str,
-        inc: u128,
-        sequence: u64,
-    ) -> Result<StoreHead, ContentStoreError> {
-        self.head_key(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_s3_key(name, inc, sequence)
-        ))
-        .await
+    pub async fn head_snapshot_etag(&self, name: &str, inc: u128, sequence: u64) -> Result<StoreHead, ContentStoreError> {
+        self.head_key(format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence))).await
     }
 
     /// Download a versioned snapshot manifest from S3. Returns None if not found.
     pub async fn get_snapshot(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         sequence: u64,
     ) -> Result<Option<Vec<u8>>, ContentStoreError> {
-        Ok(self
-            .get_snapshot_versioned(name, inc, sequence)
-            .await?
-            .map(|(bytes, _)| bytes))
+        Ok(self.get_snapshot_versioned(name, inc, sequence).await?.map(|(bytes, _)| bytes))
     }
 
     /// Download a versioned snapshot manifest and its ETag. None if not found.
     pub async fn get_snapshot_versioned(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         sequence: u64,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
         self.check_circuit()?;
         if !self.snapshot_visible(name, inc, sequence) {
             return Ok(None);
         }
-        let key = format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_s3_key(name, inc, sequence)
-        );
+        let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence));
         let path = ObjectPath::from(key);
         let result = self.object_store.get(&path).await;
         self.record_s3_result(&result);
@@ -1840,10 +1485,7 @@ impl ContentStore {
     }
 
     /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
-    pub async fn head_fork_source(
-        &self,
-        source: ForkSource<'_>,
-    ) -> Result<Option<Option<String>>, ContentStoreError> {
+    pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
         self.check_circuit()?;
         if let ForkSource::Snapshot(name, inc, sequence) = source {
             if !self.snapshot_visible(name, inc, sequence) {
@@ -1862,22 +1504,14 @@ impl ContentStore {
                 };
             }
             ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
-            ForkSource::Snapshot(name, inc, sequence) => format!(
-                "{}/{}",
-                self.base_path,
-                snapshot_s3_key(name, inc, sequence)
-            ),
+            ForkSource::Snapshot(name, inc, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence)),
         };
         let result = self.object_store.head(&ObjectPath::from(key)).await;
         self.record_s3_result(&result);
         match result {
             // A claim on a base name is no source (`get_manifest` answers "no base").
             Ok(meta) => match source {
-                ForkSource::Manifest(name)
-                    if super::base_trailer::is_claim_size(meta.size as usize) =>
-                {
-                    Ok(self.get_manifest(name).await?.map(|_| meta.e_tag))
-                }
+                ForkSource::Manifest(name) if super::base_trailer::is_claim_size(meta.size as usize) => Ok(self.get_manifest(name).await?.map(|_| meta.e_tag)),
                 _ => Ok(Some(meta.e_tag)),
             },
             Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -1891,20 +1525,13 @@ impl ContentStore {
         self.check_circuit()?;
         Ok(match self.heads()?.read(volume).await? {
             None => SourceHead::Absent,
-            Some(read) => SourceHead::Present {
-                inc: read.head().inc,
-                purging: read.head().life == crate::head::HeadLife::Purging,
-            },
+            Some(read) => SourceHead::Present { inc: read.head().inc, purging: read.head().life == crate::head::HeadLife::Purging },
         })
     }
 
     /// List snapshot sequence numbers for an export, sorted ascending.
     #[instrument(skip(self), fields(name = %name))]
-    pub async fn list_snapshots(
-        &self,
-        name: &str,
-        inc: u128,
-    ) -> Result<Vec<u64>, ContentStoreError> {
+    pub async fn list_snapshots(&self, name: &str, inc: u128) -> Result<Vec<u64>, ContentStoreError> {
         self.check_circuit()?;
         let prefix_str = format!("{}/{}", self.base_path, snapshot_prefix(name, inc));
         let prefix = ObjectPath::from(prefix_str);
@@ -1919,18 +1546,11 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            let Some(filename) = meta.location.filename() else {
-                continue;
-            };
+            let Some(filename) = meta.location.filename() else { continue };
             // The tombs are in the same listing as the snapshots (`s/{h}/{vol}/{inc}/{seq}.tomb`): a tombed snapshot is not listed.
-            if let Some(seq) = filename
-                .strip_suffix(".tomb")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
+            if let Some(seq) = filename.strip_suffix(".tomb").and_then(|s| s.parse::<u64>().ok()) {
                 tombed.insert(seq);
-            } else if let Ok(seq) = filename.parse::<u64>()
-                && self.snapshot_visible(name, inc, seq)
-            {
+            } else if let Ok(seq) = filename.parse::<u64>() && self.snapshot_visible(name, inc, seq) {
                 sequences.push(seq);
             }
         }
@@ -1947,21 +1567,13 @@ impl ContentStore {
     #[instrument(skip(self), fields(name = %name, owner = %owner, sequence))]
     pub async fn put_snapshot_owner(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         owner: &str,
         sequence: u64,
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owner_s3_key(name, inc, owner, sequence)
-        );
-        let result = self
-            .object_store
-            .put(&ObjectPath::from(key), PutPayload::default())
-            .await;
+        let key = format!("{}/{}", self.base_path, snapshot_owner_s3_key(name, inc, owner, sequence));
+        let result = self.object_store.put(&ObjectPath::from(key), PutPayload::default()).await;
         self.record_s3_result(&result);
         result?;
         Ok(())
@@ -1969,22 +1581,10 @@ impl ContentStore {
 
     /// Close an owner tag (idempotent): a cut under it that cut nothing is refused from now on.
     #[instrument(skip(self), fields(name = %name, owner = %owner))]
-    pub async fn put_owner_closed(
-        &self,
-        name: &str,
-        inc: u128,
-        owner: &str,
-    ) -> Result<(), ContentStoreError> {
+    pub async fn put_owner_closed(&self, name: &str, inc: u128, owner: &str) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owner_closed_s3_key(name, inc, owner)
-        );
-        let result = self
-            .object_store
-            .put(&ObjectPath::from(key), PutPayload::default())
-            .await;
+        let key = format!("{}/{}", self.base_path, snapshot_owner_closed_s3_key(name, inc, owner));
+        let result = self.object_store.put(&ObjectPath::from(key), PutPayload::default()).await;
         self.record_s3_result(&result);
         result?;
         Ok(())
@@ -1992,18 +1592,9 @@ impl ContentStore {
 
     /// Whether `owner` is closed.
     #[instrument(skip(self), fields(name = %name, owner = %owner))]
-    pub async fn owner_closed(
-        &self,
-        name: &str,
-        inc: u128,
-        owner: &str,
-    ) -> Result<bool, ContentStoreError> {
+    pub async fn owner_closed(&self, name: &str, inc: u128, owner: &str) -> Result<bool, ContentStoreError> {
         self.check_circuit()?;
-        let key = format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owner_closed_s3_key(name, inc, owner)
-        );
+        let key = format!("{}/{}", self.base_path, snapshot_owner_closed_s3_key(name, inc, owner));
         let result = self.object_store.head(&ObjectPath::from(key)).await;
         self.record_s3_result(&result);
         match result {
@@ -2016,18 +1607,9 @@ impl ContentStore {
     /// Remove the closed markers of an export that `glidefs_kernels::snapshot_owner::closed_marker_removable` says no cut can still meet
     /// (older than the request bound). Returns how many went.
     #[instrument(skip(self), fields(name = %name))]
-    pub async fn gc_closed_owners(
-        &self,
-        name: &str,
-        inc: u128,
-        bound_secs: u64,
-    ) -> Result<usize, ContentStoreError> {
+    pub async fn gc_closed_owners(&self, name: &str, inc: u128, bound_secs: u64) -> Result<usize, ContentStoreError> {
         self.check_circuit()?;
-        let prefix = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owners_prefix(name, inc)
-        ));
+        let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         let now = chrono::Utc::now();
         let mut due = Vec::new();
         let mut stream = self.object_store.list(Some(&prefix));
@@ -2061,17 +1643,12 @@ impl ContentStore {
     #[instrument(skip(self), fields(name = %name, owner = %owner))]
     pub async fn list_snapshots_owned(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         owner: &str,
     ) -> Result<Vec<u64>, ContentStoreError> {
         self.check_circuit()?;
         // Every marker of the export; `glidefs_kernels::snapshot_owner::owned_sequences` picks the owner's.
-        let prefix = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owners_prefix(name, inc)
-        ));
+        let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         let mut found: Vec<(String, u64)> = Vec::new();
         let mut stream = self.object_store.list(Some(&prefix));
         while let Some(result) = stream.next().await {
@@ -2097,13 +1674,9 @@ impl ContentStore {
         }
         let markers: Vec<glidefs_kernels::snapshot_owner::Marker<'_>> = found
             .iter()
-            .map(|(o, s)| glidefs_kernels::snapshot_owner::Marker {
-                owner: o.as_bytes(),
-                sequence: *s,
-            })
+            .map(|(o, s)| glidefs_kernels::snapshot_owner::Marker { owner: o.as_bytes(), sequence: *s })
             .collect();
-        let mut sequences =
-            glidefs_kernels::snapshot_owner::owned_sequences(&markers, owner.as_bytes());
+        let mut sequences = glidefs_kernels::snapshot_owner::owned_sequences(&markers, owner.as_bytes());
         sequences.sort_unstable();
         Ok(sequences)
     }
@@ -2111,45 +1684,23 @@ impl ContentStore {
     /// The tomb of one snapshot, `s/{h}/{vol}/{inc}/{seq}.tomb`, create-only (`cut_plan::Next::PutTomb`, snapshot delete): it says the snapshot is
     /// dead, so no list serves it and no fork reads it, and the collector (the only object deleter, D13) removes the object once it is persistent
     /// (`gc_pass`: object first, then the tomb). An existing tomb is success: the PUT is idempotent.
-    pub async fn put_snapshot_tomb(
-        &self,
-        name: &str,
-        inc: u128,
-        sequence: u64,
-    ) -> Result<(), ContentStoreError> {
+    pub async fn put_snapshot_tomb(&self, name: &str, inc: u128, sequence: u64) -> Result<(), ContentStoreError> {
         self.put_inc_tomb(name, inc, Some(sequence)).await
     }
 
     /// The snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (`cut_plan::Next::PutIx`), written once the snapshot landed and its cut was rechecked.
-    pub async fn put_snapshot_index(
-        &self,
-        db_path: &str,
-        entry: &crate::block::registry::SnapshotEntry,
-    ) -> Result<(), ContentStoreError> {
+    pub async fn put_snapshot_index(&self, db_path: &str, entry: &crate::block::registry::SnapshotEntry) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let path = crate::block::registry::snapshot_index_path(db_path, &entry.id).ok_or(
-            ContentStoreError::PurgeIncomplete(
-                "a snapshot index entry's id is not {volume}@{inc}@{sequence}",
-            ),
-        )?;
-        let json =
-            serde_json::to_vec(entry).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+        let path = crate::block::registry::snapshot_index_path(db_path, &entry.id)
+            .ok_or(ContentStoreError::PurgeIncomplete("a snapshot index entry's id is not {volume}@{inc}@{sequence}"))?;
+        let json = serde_json::to_vec(entry).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
         put_json_guarded(self.object_store.as_ref(), &path, json).await
     }
 
     /// Whether the snapshot's tomb is in the store (a HEAD): a tombed snapshot is gone to every reader.
-    pub async fn snapshot_tombed(
-        &self,
-        name: &str,
-        inc: u128,
-        sequence: u64,
-    ) -> Result<bool, ContentStoreError> {
+    pub async fn snapshot_tombed(&self, name: &str, inc: u128, sequence: u64) -> Result<bool, ContentStoreError> {
         self.check_circuit()?;
-        let path = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_tomb_s3_key(name, inc, sequence)
-        ));
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_tomb_s3_key(name, inc, sequence)));
         let result = self.object_store.head(&path).await;
         self.record_s3_result(&result);
         match result {
@@ -2164,16 +1715,11 @@ impl ContentStore {
     #[instrument(skip(self), fields(name = %name, sequence))]
     pub async fn delete_snapshot(
         &self,
-        name: &str,
-        inc: u128,
+        name: &str, inc: u128,
         sequence: u64,
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let prefix = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owners_prefix(name, inc)
-        ));
+        let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         // Every marker of the export as `{owner}/{sequence:020}`; `glidefs_kernels::snapshot_owner::markers_to_delete` picks the ones of this
         // sequence, whoever the owner (`mut_delete_keeps_markers`, `mut_delete_one_owner` turn its proof red).
         let mut found: Vec<(ObjectPath, String, u64)> = Vec::new();
@@ -2198,16 +1744,12 @@ impl ContentStore {
         }
         let listed: Vec<glidefs_kernels::snapshot_owner::Marker<'_>> = found
             .iter()
-            .map(|(_, o, s)| glidefs_kernels::snapshot_owner::Marker {
-                owner: o.as_bytes(),
-                sequence: *s,
-            })
+            .map(|(_, o, s)| glidefs_kernels::snapshot_owner::Marker { owner: o.as_bytes(), sequence: *s })
             .collect();
-        let markers: Vec<ObjectPath> =
-            glidefs_kernels::snapshot_owner::markers_to_delete(&listed, sequence)
-                .into_iter()
-                .map(|i| found[i].0.clone())
-                .collect();
+        let markers: Vec<ObjectPath> = glidefs_kernels::snapshot_owner::markers_to_delete(&listed, sequence)
+            .into_iter()
+            .map(|i| found[i].0.clone())
+            .collect();
         for marker in markers {
             match self.object_store.delete(&marker).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
@@ -2221,37 +1763,16 @@ impl ContentStore {
     /// dead, so no fork reads them and the collector (the only object deleter, D13) reclaims them. An existing tomb is success: the PUT is
     /// idempotent.
     #[instrument(skip(self), fields(name = %name))]
-    pub async fn put_inc_tomb(
-        &self,
-        name: &str,
-        inc: u128,
-        snapshot: Option<u64>,
-    ) -> Result<(), ContentStoreError> {
+    pub async fn put_inc_tomb(&self, name: &str, inc: u128, snapshot: Option<u64>) -> Result<(), ContentStoreError> {
         use glidefs_kernels::key_grammar::{Fam, KeyArgs};
         self.check_circuit()?;
         // The one tomb writer: the incarnation's (`snapshot` None) or one snapshot's (`put_snapshot_tomb`).
         let key = match snapshot {
-            None => super::pack_ref::rel_key(&KeyArgs {
-                fam: Fam::IncTomb,
-                h: super::pack_ref::vol_h(name),
-                vol: name.as_bytes(),
-                inc,
-                tok: 0,
-                seq: 0,
-                cid: 0,
-                x: b"",
-            }),
+            None => super::pack_ref::rel_key(&KeyArgs { fam: Fam::IncTomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: b"" }),
             Some(sequence) => snapshot_tomb_s3_key(name, inc, sequence),
         };
         let path = ObjectPath::from(format!("{}/{}", self.base_path, key));
-        let result = self
-            .object_store
-            .put_opts(
-                &path,
-                PutPayload::default(),
-                PutOptions::from(PutMode::Create),
-            )
-            .await;
+        let result = self.object_store.put_opts(&path, PutPayload::default(), PutOptions::from(PutMode::Create)).await;
         self.record_s3_result(&result);
         match result {
             Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
@@ -2268,14 +1789,8 @@ impl ContentStore {
     /// every failure folds into a `purge_tally`; only a clean pass is `Ok`, and a purge that left objects returns `PurgeIncomplete` for the
     /// retry to run again (`purge_plan`: `Obs::Err` restarts at admission).
     #[instrument(skip(self), fields(prefix = %prefix))]
-    pub async fn delete_all_snapshots(
-        &self,
-        db: &str,
-        prefix: &ObjectPath,
-    ) -> Result<(), ContentStoreError> {
-        use glidefs_kernels::purge_tally::{
-            Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step,
-        };
+    pub async fn delete_all_snapshots(&self, db: &str, prefix: &ObjectPath) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
         self.check_circuit()?;
         let mut tally = tally_empty();
         let mut stream = self.object_store.list(Some(prefix));
@@ -2288,27 +1803,14 @@ impl ContentStore {
                 }
                 // The grammar's verdict on the key: an owner marker or an index entry of one incarnation, nothing else (`key_grammar::purge_allowed_inc`).
                 // The typed target the delete takes is minted from the same verdict.
-                Ok(meta) => match glidefs_kernels::purge_gate::purge_gate_in(
-                    db,
-                    &self.base_path,
-                    meta.location.as_ref(),
-                )
-                .filter(|_| {
-                    glidefs_kernels::key_grammar::purge_allowed_inc(
-                        self.base_path.as_bytes(),
-                        db.as_bytes(),
-                        meta.location.as_ref().as_bytes(),
-                    )
-                }) {
+                Ok(meta) => match glidefs_kernels::purge_gate::purge_gate_in(db, &self.base_path, meta.location.as_ref())
+                    .filter(|_| glidefs_kernels::key_grammar::purge_allowed_inc(self.base_path.as_bytes(), db.as_bytes(), meta.location.as_ref().as_bytes()))
+                {
                     None => {
                         tracing::error!(key = %meta.location, "purge refused a key");
                         PurgeItem::Refused
                     }
-                    Some(target) => match self
-                        .object_store
-                        .delete(&ObjectPath::from(target.key()))
-                        .await
-                    {
+                    Some(target) => match self.object_store.delete(&ObjectPath::from(target.key())).await {
                         Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
                         Err(e) => {
                             tracing::warn!(key = %meta.location, error = %e, "failed to delete during purge");
@@ -2321,25 +1823,15 @@ impl ContentStore {
         }
         match purge_verdict(tally) {
             PurgeVerdict::Done => Ok(()),
-            PurgeVerdict::ListFailed => Err(ContentStoreError::PurgeIncomplete(
-                "a listing under the incarnation failed",
-            )),
-            PurgeVerdict::DeleteFailed => Err(ContentStoreError::PurgeIncomplete(
-                "a delete under the incarnation failed",
-            )),
-            PurgeVerdict::Refused => Err(ContentStoreError::PurgeIncomplete(
-                "the purge gate refused a key under the incarnation",
-            )),
+            PurgeVerdict::ListFailed => Err(ContentStoreError::PurgeIncomplete("a listing under the incarnation failed")),
+            PurgeVerdict::DeleteFailed => Err(ContentStoreError::PurgeIncomplete("a delete under the incarnation failed")),
+            PurgeVerdict::Refused => Err(ContentStoreError::PurgeIncomplete("the purge gate refused a key under the incarnation")),
         }
     }
 
     /// The owner markers of one incarnation: `so/{h}/{vol}/{inc}/` (`purge_plan::Next::DeleteSo`), for [`Self::delete_all_snapshots`].
     pub fn owner_markers_prefix(&self, name: &str, inc: u128) -> ObjectPath {
-        ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_owners_prefix(name, inc)
-        ))
+        ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)))
     }
 
     /// The snapshot index entries of one incarnation: `ix/{vol}/{inc}/` (`purge_plan::Next::DeleteIx`), for [`Self::delete_all_snapshots`].
@@ -2435,7 +1927,10 @@ impl ContentStore {
 
     /// List all .pack files for a given chunk index.
     #[allow(dead_code)]
-    pub async fn list_chunk_packs(&self, chunk_idx: u32) -> Result<Vec<String>, ContentStoreError> {
+    pub async fn list_chunk_packs(
+        &self,
+        chunk_idx: u32,
+    ) -> Result<Vec<String>, ContentStoreError> {
         self.check_circuit()?;
         let prefix_str = format!("{}/chunks/{:04}/", self.base_path, chunk_idx);
         let prefix = ObjectPath::from(prefix_str);
@@ -2449,9 +1944,7 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            if let Some(filename) = meta.location.filename()
-                && filename.ends_with(".pack")
-            {
+            if let Some(filename) = meta.location.filename() && filename.ends_with(".pack") {
                 names.push(filename.to_string());
             }
         }
@@ -2502,10 +1995,7 @@ impl ContentStore {
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.boot-set.meta", self.base_path, name);
-        let result = self
-            .object_store
-            .put(&ObjectPath::from(key), PutPayload::from(data))
-            .await;
+        let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
         Ok(())
@@ -2534,10 +2024,7 @@ impl ContentStore {
     pub async fn put_runspec(&self, name: &str, data: Vec<u8>) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/manifests/bases/{}.runspec", self.base_path, name);
-        let result = self
-            .object_store
-            .put(&ObjectPath::from(key), PutPayload::from(data))
-            .await;
+        let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
         self.record_s3_result(&result);
         result?;
         Ok(())
@@ -2626,11 +2113,7 @@ impl ContentStore {
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         let _permit = match &self.upload_semaphore {
-            Some(sem) => Some(
-                sem.acquire()
-                    .await
-                    .map_err(|_| ContentStoreError::SemaphoreClosed)?,
-            ),
+            Some(sem) => Some(sem.acquire().await.map_err(|_| ContentStoreError::SemaphoreClosed)?),
             None => None,
         };
         let key = format!(
@@ -2675,10 +2158,7 @@ impl ContentStore {
         let mut attempt = 0u32;
         loop {
             let id = fresh_pack_id(pack_id, attempt);
-            let path = ObjectPath::from(format!(
-                "{}/chunks/{:04}/{:016x}.pack",
-                self.base_path, chunk_idx, id
-            ));
+            let path = ObjectPath::from(format!("{}/chunks/{:04}/{:016x}.pack", self.base_path, chunk_idx, id));
             // The marker goes down BEFORE the first byte of the pack: from here until the manifest naming the pack is published, no
             // collector deletes it (`gc_liveness`). Whatever happens next, a failed upload removes it.
             let marker = self.put_marker(chunk_idx, id, owner).await?;
@@ -2718,25 +2198,12 @@ impl ContentStore {
                 match head_verdict(present, absent) {
                     HeadVerdict::Commit => break (entries, verdict),
                     HeadVerdict::Reupload => {
-                        warn!(
-                            chunk_idx,
-                            pack_id = id,
-                            absent,
-                            "pack deleted between its upload and its claims listing: uploading again"
-                        );
+                        warn!(chunk_idx, pack_id = id, absent, "pack deleted between its upload and its claims listing: uploading again");
                     }
                     HeadVerdict::GiveUp => {
-                        warn!(
-                            chunk_idx,
-                            pack_id = id,
-                            absent,
-                            "pack deleted after every upload: giving up"
-                        );
+                        warn!(chunk_idx, pack_id = id, absent, "pack deleted after every upload: giving up");
                         self.release_marker(marker).await;
-                        return Err(ContentStoreError::PackMissing {
-                            chunk_idx,
-                            pack_id: id,
-                        });
+                        return Err(ContentStoreError::PackMissing { chunk_idx, pack_id: id });
                     }
                 }
             };
@@ -2752,10 +2219,7 @@ impl ContentStore {
                 }
                 UploadVerdict::GiveUp => {
                     self.release_marker(marker).await;
-                    return Err(ContentStoreError::PackClaimed {
-                        chunk_idx,
-                        pack_id: id,
-                    });
+                    return Err(ContentStoreError::PackClaimed { chunk_idx, pack_id: id });
                 }
             }
         }
@@ -2773,13 +2237,9 @@ impl ContentStore {
         owner: &PublishOwner,
     ) -> Result<(PackRef, Vec<super::pack::PackIndexEntry>), ContentStoreError> {
         match name {
-            PackRef::Vol { .. } => {
-                Ok((name, self.put_volume_pack(name, &blocks, chunk_size).await?))
-            }
+            PackRef::Vol { .. } => Ok((name, self.put_volume_pack(name, &blocks, chunk_size).await?)),
             PackRef::Chunk(id) => {
-                let (id, entries) = self
-                    .stream_chunk_pack(chunk_idx, id, blocks, chunk_size, owner)
-                    .await?;
+                let (id, entries) = self.stream_chunk_pack(chunk_idx, id, blocks, chunk_size, owner).await?;
                 Ok((PackRef::Chunk(id), entries))
             }
         }
@@ -2799,18 +2259,12 @@ impl ContentStore {
     ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
         self.check_circuit()?;
         if !matches!(name, PackRef::Vol { .. }) {
-            return Err(ContentStoreError::ObjectStore(
-                object_store::Error::Generic {
-                    store: "pack-put",
-                    source: format!("{name}: a volume pack is named by a p/ ref").into(),
-                },
-            ));
+            return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                store: "pack-put",
+                source: format!("{name}: a volume pack is named by a p/ ref").into(),
+            }));
         }
-        debug_assert_eq!(
-            name.cid(),
-            super::pack::content_pack_id(blocks),
-            "the key's cid is the pack's content id"
-        );
+        debug_assert_eq!(name.cid(), super::pack::content_pack_id(blocks), "the key's cid is the pack's content id");
         let path = ObjectPath::from(name.key(&self.base_path, 0));
         self.upload_pack(blocks, chunk_size, &path).await
     }
@@ -2842,12 +2296,10 @@ impl ContentStore {
 
         if estimated_size < Self::MULTIPART_CUTOFF {
             // Small pack: assemble in memory, single PUT with PutMode::Create.
-            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> = blocks
-                .iter()
-                .map(|(h, co, b)| (*h, *co, b.to_vec()))
-                .collect();
-            let (pack_bytes, entries) = super::pack::assemble_pack(owned_blocks, chunk_size)
-                .map_err(|e| {
+            let owned_blocks: Vec<(super::block_map::Blake3Hash, u32, Vec<u8>)> =
+                blocks.iter().map(|(h, co, b)| (*h, *co, b.to_vec())).collect();
+            let (pack_bytes, entries) =
+                super::pack::assemble_pack(owned_blocks, chunk_size).map_err(|e| {
                     ContentStoreError::ObjectStore(object_store::Error::Generic {
                         store: "pack-assemble",
                         source: Box::new(e),
@@ -2869,13 +2321,10 @@ impl ContentStore {
             // another operation on the key (a collector's DELETE) overlaps it, and the client maps that to `AlreadyExists`. So it is verified
             // with a HEAD; `pack_put::after_exists` decides (stored only if present at the pack's size; absent: create again, bounded by
             // `attempts::Site::PackCreate`; anything else: an error, the pack is not reported stored).
-            use glidefs_kernels::pack_put::{Probe, Verdict, after_exists};
+            use glidefs_kernels::pack_put::{after_exists, Probe, Verdict};
             let mut failed = 0u32;
             loop {
-                let result = self
-                    .object_store
-                    .put_opts(path, payload.clone(), opts.clone())
-                    .await;
+                let result = self.object_store.put_opts(path, payload.clone(), opts.clone()).await;
                 match &result {
                     Ok(_) => {
                         self.record_s3_result(&result);
@@ -2886,9 +2335,7 @@ impl ContentStore {
                         failed += 1;
                         let head = self.object_store.head(path).await;
                         let probe = match &head {
-                            Ok(meta) => Probe::Present {
-                                size_matches: meta.size == size,
-                            },
+                            Ok(meta) => Probe::Present { size_matches: meta.size == size },
                             Err(object_store::Error::NotFound { .. }) => Probe::Absent,
                             Err(_) => Probe::Unknown,
                         };
@@ -2927,7 +2374,7 @@ impl ContentStore {
             // The completion is create-only (`If-None-Match: *`, CT 2.6): it can never replace an object. A key that already holds one answers
             // `AlreadyExists` from `finish` (after the upload was aborted); `pack_put::after_exists` decides, as for the small pack's PUT: stored
             // only if present at the pack's size, absent: stream it again (bounded by `attempts::Site::PackCreate`), anything else: an error.
-            use glidefs_kernels::pack_put::{Probe, Verdict, after_exists};
+            use glidefs_kernels::pack_put::{after_exists, Probe, Verdict};
             let size = estimated_size as u64;
             let mut failed = 0u32;
             let entries = loop {
@@ -2939,20 +2386,17 @@ impl ContentStore {
                 let upload = upload?;
 
                 let mut writer = BoundedMultipart::new(upload, self.upload_semaphore.clone());
-                let entries =
-                    match stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer).await {
-                        Ok(entries) => entries,
-                        Err(e) => {
-                            // The upload exists: abort it (awaited, so no part outlives this call) before the error leaves.
-                            writer.abort().await;
-                            return Err(ContentStoreError::ObjectStore(
-                                object_store::Error::Generic {
-                                    store: "pack-stream",
-                                    source: Box::new(e),
-                                },
-                            ));
-                        }
-                    };
+                let entries = match stream_pack_to_writer(blocks.to_vec(), chunk_size, &mut writer).await {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        // The upload exists: abort it (awaited, so no part outlives this call) before the error leaves.
+                        writer.abort().await;
+                        return Err(ContentStoreError::ObjectStore(object_store::Error::Generic {
+                            store: "pack-stream",
+                            source: Box::new(e),
+                        }));
+                    }
+                };
 
                 let finish_result = writer.finish().await;
                 match &finish_result {
@@ -2960,18 +2404,14 @@ impl ContentStore {
                         failed += 1;
                         let head = self.object_store.head(path).await;
                         let probe = match &head {
-                            Ok(meta) => Probe::Present {
-                                size_matches: meta.size == size,
-                            },
+                            Ok(meta) => Probe::Present { size_matches: meta.size == size },
                             Err(object_store::Error::NotFound { .. }) => Probe::Absent,
                             Err(_) => Probe::Unknown,
                         };
                         self.record_s3_result(&head);
                         match after_exists(probe, failed) {
                             Verdict::Stored => {
-                                debug!(
-                                    "chunk pack already exists at its size (dedup hit, multipart completion refused)"
-                                );
+                                debug!("chunk pack already exists at its size (dedup hit, multipart completion refused)");
                                 break entries;
                             }
                             Verdict::Create => {
@@ -3072,15 +2512,15 @@ impl ContentStore {
             ));
         }
         let trailer_start = data.len() - TRAILER_SIZE;
-        let block_count = u64::from(u16::from_le_bytes([
-            data[trailer_start],
-            data[trailer_start + 1],
-        ]));
-        let precise_suffix = block_count * PACK_INDEX_ENTRY_SIZE as u64 + TRAILER_SIZE as u64;
+        let block_count =
+            u64::from(u16::from_le_bytes([data[trailer_start], data[trailer_start + 1]]));
+        let precise_suffix =
+            block_count * PACK_INDEX_ENTRY_SIZE as u64 + TRAILER_SIZE as u64;
 
         debug!(
             block_count,
-            precise_suffix, "pack index exceeded initial suffix, fetching precise size"
+            precise_suffix,
+            "pack index exceeded initial suffix, fetching precise size"
         );
 
         let data = self.get_suffix_from_key(&key, precise_suffix).await?;
@@ -3096,20 +2536,13 @@ impl ContentStore {
     }
 
     fn pack_prefix(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> String {
-        format!(
-            "{}/chunks/{:04}/{:016x}.pack.",
-            self.base_path, chunk_idx, pack_id
-        )
+        format!("{}/chunks/{:04}/{:016x}.pack.", self.base_path, chunk_idx, pack_id)
     }
 
     /// A collector's claim on a pack key: `{pack}.pack.claim.{token}`, one key per collector token, so collectors never contend and no
     /// collector removes another's.
     fn claim_path(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
-        ObjectPath::from(format!(
-            "{}claim.{}",
-            self.pack_prefix(chunk_idx, pack_id),
-            token
-        ))
+        ObjectPath::from(format!("{}claim.{}", self.pack_prefix(chunk_idx, pack_id), token))
     }
 
     /// Delete the marker of an upload that did not go on to a publish. A delete the store did not confirm leaves the marker owed
@@ -3149,21 +2582,9 @@ impl ContentStore {
     }
 
     /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
-    async fn put_marker(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-        owner: &PublishOwner,
-    ) -> Result<ObjectPath, ContentStoreError> {
-        let path = ObjectPath::from(format!(
-            "{}{}.mk",
-            self.pack_prefix(chunk_idx, pack_id),
-            owner.token()
-        ));
-        let result = self
-            .object_store
-            .put(&path, PutPayload::from_static(b""))
-            .await;
+    async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
+        let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
+        let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
         self.record_s3_result(&result);
         if let Err(e) = result {
             // A PUT that errored may have landed (its response lost): the caller never learns the key, so nothing else would delete it, and a
@@ -3176,34 +2597,15 @@ impl ContentStore {
     }
 
     /// The claims standing on the key (any collector's, crashed or not): `Claimed` if there is one.
-    pub async fn claims_standing(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-    ) -> Result<Slot, ContentStoreError> {
-        Ok(if self.list_claims(chunk_idx, pack_id).await?.is_empty() {
-            Slot::Free
-        } else {
-            Slot::Claimed
-        })
+    pub async fn claims_standing(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Slot, ContentStoreError> {
+        Ok(if self.list_claims(chunk_idx, pack_id).await?.is_empty() { Slot::Free } else { Slot::Claimed })
     }
 
     /// The claims on a pack key: `(key, collector token)`.
-    pub async fn list_claims(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-    ) -> Result<Vec<(ObjectPath, u64)>, ContentStoreError> {
+    pub async fn list_claims(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, u64)>, ContentStoreError> {
         let prefix = format!("{}claim.", self.pack_prefix(chunk_idx, pack_id));
         let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
-        let mut stream = self.object_store.list_with_offset(
-            Some(&dir),
-            &ObjectPath::from(
-                self.pack_prefix(chunk_idx, pack_id)
-                    .trim_end_matches('.')
-                    .to_string(),
-            ),
-        );
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(self.pack_prefix(chunk_idx, pack_id).trim_end_matches('.').to_string()));
         let mut out = Vec::new();
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
@@ -3219,26 +2621,11 @@ impl ContentStore {
 
     /// The collector's own claim on the key. Always its own key, so it never loses to another collector. Create-if-absent ([`put_claim`]):
     /// a claim of another pass under the same token is refused ([`ContentStoreError::PackClaimStanding`]) and never touched.
-    pub async fn claim_pack(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-        token: u64,
-    ) -> Result<(), ContentStoreError> {
+    pub async fn claim_pack(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
         self.settle_takebacks().await;
         let path = self.claim_path(chunk_idx, pack_id, token);
-        let end = put_claim(
-            &self.object_store,
-            &path,
-            token,
-            if cfg!(feature = "mut_pack_claim_plain_put") {
-                PutMode::Overwrite
-            } else {
-                PutMode::Create
-            },
-        )
-        .await;
+        let end = put_claim(&self.object_store, &path, token, if cfg!(feature = "mut_pack_claim_plain_put") { PutMode::Overwrite } else { PutMode::Create }).await;
         match end {
             ClaimEnd::Held => {
                 self.record_s3_result(&Ok(()));
@@ -3246,11 +2633,7 @@ impl ContentStore {
             }
             ClaimEnd::Standing => {
                 self.record_s3_result(&Ok(()));
-                Err(ContentStoreError::PackClaimStanding {
-                    chunk_idx,
-                    pack_id,
-                    token,
-                })
+                Err(ContentStoreError::PackClaimStanding { chunk_idx, pack_id, token })
             }
             ClaimEnd::Failed(e) => {
                 let failed: Result<(), object_store::Error> = Err(e);
@@ -3266,14 +2649,8 @@ impl ContentStore {
     /// before the head's flush lock is released, so no root the epoch never covered outlives the lock. A delete the store does not confirm leaves the key
     /// owed (counted in `take_backs_failed`, logged at error, retried by `settle_takebacks`); [`Self::snapshot_owed`] says whether it still is.
     pub async fn take_back_snapshot(&self, name: &str, inc: u128, sequence: u64) -> bool {
-        let path = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_s3_key(name, inc, sequence)
-        ));
-        let owed = self
-            .delete_or_owe(&path, "snapshot whose copy epoch could not be moved")
-            .await;
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence)));
+        let owed = self.delete_or_owe(&path, "snapshot whose copy epoch could not be moved").await;
         if owed {
             TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3283,9 +2660,7 @@ impl ContentStore {
     /// [`Self::take_back_snapshot`] for a tag (`manifests/{tag}`): also a snapshot's tag whose source was deleted before the recheck.
     pub async fn take_back_tag(&self, tag: &str) -> bool {
         let path = ObjectPath::from(format!("{}/{}", self.base_path, manifest_s3_key(tag)));
-        let owed = self
-            .delete_or_owe(&path, "tag whose copy epoch could not be moved")
-            .await;
+        let owed = self.delete_or_owe(&path, "tag whose copy epoch could not be moved").await;
         if owed {
             TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3295,11 +2670,7 @@ impl ContentStore {
     /// Whether the snapshot's take-back delete is still owed after one more try: such a snapshot is not served (an owned-cut retry must not
     /// answer a cut the epoch never covered).
     pub async fn snapshot_owed(&self, name: &str, inc: u128, sequence: u64) -> bool {
-        let path = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_s3_key(name, inc, sequence)
-        ));
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence)));
         if !self.owed_takebacks.lock().contains(&path) {
             return false;
         }
@@ -3310,11 +2681,7 @@ impl ContentStore {
     /// Whether the snapshot may be listed, read for a fork or restored: not while a take-back of it is owed (`gc_hop::snapshot_visible`).
     /// Read-only and synchronous, so the listing and the fork's reads consult the same fence a cut's refusal sets.
     fn snapshot_visible(&self, name: &str, inc: u128, sequence: u64) -> bool {
-        let path = ObjectPath::from(format!(
-            "{}/{}",
-            self.base_path,
-            snapshot_s3_key(name, inc, sequence)
-        ));
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence)));
         let owed = self.owed_takebacks.lock().contains(&path);
         glidefs_kernels::gc_hop::snapshot_visible(owed)
     }
@@ -3323,8 +2690,7 @@ impl ContentStore {
     /// landing a cut and moving the epoch, which a new head (no manifest, so no root of its own) cannot have done. The kernel decides.
     pub fn opened_on_head(&self, existing: bool) {
         if glidefs_kernels::gc_hop::unfenced_on_open(existing) {
-            self.unfenced
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -3332,8 +2698,7 @@ impl ContentStore {
     /// the take-back.
     pub fn note_cut_bump(&self, bump_ok: bool) {
         if glidefs_kernels::gc_hop::unfenced_after_cut(bump_ok) {
-            self.unfenced
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.unfenced.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -3355,14 +2720,11 @@ impl ContentStore {
                 match publish_fence(owed, Some(bumped.is_ok())) {
                     Fence::Publish => {
                         if bumped.is_ok() {
-                            self.unfenced
-                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                            self.unfenced.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         Ok(())
                     }
-                    _ => Err(ContentStoreError::CopyUnfenced(
-                        bumped.err().map(|e| e.to_string()).unwrap_or_default(),
-                    )),
+                    _ => Err(ContentStoreError::CopyUnfenced(bumped.err().map(|e| e.to_string()).unwrap_or_default())),
                 }
             }
         }
@@ -3383,13 +2745,7 @@ impl ContentStore {
         self.check_circuit()?;
         // The epoch is a fence against the collector, written blind on purpose (no CAS): any write moves it, whichever copy lands last.
         let fence_token = glidefs_kernels::gc_hop::epoch_token(rand::random::<u64>());
-        let result = self
-            .object_store
-            .put(
-                &self.copy_epoch_path(),
-                PutPayload::from(fence_token.to_le_bytes().to_vec()),
-            )
-            .await;
+        let result = self.object_store.put(&self.copy_epoch_path(), PutPayload::from(fence_token.to_le_bytes().to_vec())).await;
         self.record_s3_result(&result);
         result?;
         Ok(())
@@ -3403,12 +2759,7 @@ impl ContentStore {
         match result {
             Ok(response) => {
                 let bytes = response.bytes().await?;
-                let raw: [u8; 8] = bytes.as_ref().try_into().map_err(|_| {
-                    ContentStoreError::Undecodable(format!(
-                        "copy.epoch is {} bytes, not 8",
-                        bytes.len()
-                    ))
-                })?;
+                let raw: [u8; 8] = bytes.as_ref().try_into().map_err(|_| ContentStoreError::Undecodable(format!("copy.epoch is {} bytes, not 8", bytes.len())))?;
                 Ok(u64::from_le_bytes(raw))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(0),
@@ -3418,12 +2769,7 @@ impl ContentStore {
 
     /// The claim key of a pass, for tests that arrange a standing claim.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn claim_path_for_test(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-        token: u64,
-    ) -> ObjectPath {
+    pub fn claim_path_for_test(&self, chunk_idx: u32, pack_id: super::pack::PackId, token: u64) -> ObjectPath {
         self.claim_path(chunk_idx, pack_id, token)
     }
 
@@ -3473,45 +2819,24 @@ impl ContentStore {
     /// ends in the pass's token and tokens are unique per pass, so every key built here is this pass's own: `gc_liveness::claim_removable`
     /// (owner == who) is the rule, and no read of the body is needed to know the owner. Per-key outcomes: a key the store did not confirm gone
     /// is in `failed` (and its error is logged at error); the caller counts it and the claim stays for good (the next pass has a new token).
-    pub async fn clear_own_claims(
-        &self,
-        keys: &[(u32, super::pack::PackId)],
-        token: u64,
-    ) -> BulkDelete {
-        let paths: Vec<ObjectPath> = keys
-            .iter()
-            .map(|&(c, p)| self.claim_path(c, p, token))
-            .collect();
+    pub async fn clear_own_claims(&self, keys: &[(u32, super::pack::PackId)], token: u64) -> BulkDelete {
+        let paths: Vec<ObjectPath> = keys.iter().map(|&(c, p)| self.claim_path(c, p, token)).collect();
         self.delete_bulk(keys, paths).await
     }
 
     /// Remove claims an EARLIER pass left, in bulk: `(chunk, pack, token)` of claims `gc_liveness::stale_claim_reapable` approved (the pack is
     /// gone and the claim's pass can no longer act). Idempotent (404 is done). A claim the store did not confirm gone is returned in `failed`
     /// (as its pack key) and logged at error by `delete_bulk`; it stays and the next pass judges it again.
-    pub async fn clear_stale_claims(
-        &self,
-        claims: &[(u32, super::pack::PackId, u64)],
-    ) -> BulkDelete {
-        let keys: Vec<(u32, super::pack::PackId)> =
-            claims.iter().map(|&(c, p, _)| (c, p)).collect();
-        let paths: Vec<ObjectPath> = claims
-            .iter()
-            .map(|&(c, p, t)| self.claim_path(c, p, t))
-            .collect();
+    pub async fn clear_stale_claims(&self, claims: &[(u32, super::pack::PackId, u64)]) -> BulkDelete {
+        let keys: Vec<(u32, super::pack::PackId)> = claims.iter().map(|&(c, p, _)| (c, p)).collect();
+        let paths: Vec<ObjectPath> = claims.iter().map(|&(c, p, t)| self.claim_path(c, p, t)).collect();
         self.delete_bulk(&keys, paths).await
     }
 
     /// Delete the packs a pass decided `Delete`, in bulk (S3 `DeleteObjects`, at most 1000 keys per request). `batch_keys` picks exactly the
     /// `Delete` decisions: no pack decided `Release` is ever sent. A pack already gone is gone (404 is done). Per-key outcomes: `failed` holds
     /// every key the store did not confirm gone (logged at error); the pack stays and the next pass reclaims it.
-    pub async fn delete_decided_packs(
-        &self,
-        decisions: &[(
-            u32,
-            super::pack::PackId,
-            glidefs_kernels::gc_liveness::FinalAction,
-        )],
-    ) -> BulkDelete {
+    pub async fn delete_decided_packs(&self, decisions: &[(u32, super::pack::PackId, glidefs_kernels::gc_liveness::FinalAction)]) -> BulkDelete {
         let keys = glidefs_kernels::gc_liveness::batch_keys(decisions);
         if keys.is_empty() {
             return BulkDelete::default();
@@ -3519,25 +2844,16 @@ impl ContentStore {
         if let Err(e) = self.check_circuit() {
             return BulkDelete::not_sent(&keys, &e.to_string());
         }
-        let paths: Vec<ObjectPath> = keys
-            .iter()
-            .map(|&(c, p)| ObjectPath::from(PackRef::Chunk(p).key(&self.base_path, c)))
-            .collect();
+        let paths: Vec<ObjectPath> =
+            keys.iter().map(|&(c, p)| ObjectPath::from(PackRef::Chunk(p).key(&self.base_path, c))).collect();
         self.delete_bulk(&keys, paths).await
     }
 
     /// One bulk delete of `paths` (`keys[i]` names `paths[i]`). A path is gone when the store returned it or answered 404; every other path is
     /// failed, whatever the stream's errors say about which key they belong to (a whole-request failure carries no key).
-    async fn delete_bulk(
-        &self,
-        keys: &[(u32, super::pack::PackId)],
-        paths: Vec<ObjectPath>,
-    ) -> BulkDelete {
+    async fn delete_bulk(&self, keys: &[(u32, super::pack::PackId)], paths: Vec<ObjectPath>) -> BulkDelete {
         let (gone, errors) = self.delete_paths(&paths).await;
-        let mut out = BulkDelete {
-            errors,
-            ..BulkDelete::default()
-        };
+        let mut out = BulkDelete { errors, ..BulkDelete::default() };
         for (&key, path) in keys.iter().zip(&paths) {
             if gone.contains(path.as_ref()) {
                 out.gone.push(key);
@@ -3552,10 +2868,7 @@ impl ContentStore {
     }
 
     /// The bulk request itself: the paths the store confirmed gone (returned, or 404) and the errors it answered with.
-    async fn delete_paths(
-        &self,
-        paths: &[ObjectPath],
-    ) -> (std::collections::HashSet<String>, Vec<String>) {
+    async fn delete_paths(&self, paths: &[ObjectPath]) -> (std::collections::HashSet<String>, Vec<String>) {
         let input = futures::stream::iter(paths.iter().map(|p| Ok(p.clone()))).boxed();
         let results: Vec<_> = self.object_store.delete_stream(input).collect().await;
         let mut gone = std::collections::HashSet::new();
@@ -3576,18 +2889,11 @@ impl ContentStore {
     }
 
     /// The markers standing on a pack: `(key, owner token)`.
-    pub async fn list_markers(
-        &self,
-        chunk_idx: u32,
-        pack_id: super::pack::PackId,
-    ) -> Result<Vec<(ObjectPath, String)>, ContentStoreError> {
+    pub async fn list_markers(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> Result<Vec<(ObjectPath, String)>, ContentStoreError> {
         let prefix = self.pack_prefix(chunk_idx, pack_id);
         let dir = ObjectPath::from(format!("{}/chunks/{:04}", self.base_path, chunk_idx));
         // The directory listing is sorted: start just before this pack's keys and stop at the first key past them.
-        let mut stream = self.object_store.list_with_offset(
-            Some(&dir),
-            &ObjectPath::from(prefix.trim_end_matches('.').to_string()),
-        );
+        let mut stream = self.object_store.list_with_offset(Some(&dir), &ObjectPath::from(prefix.trim_end_matches('.').to_string()));
         let mut out = Vec::new();
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
@@ -3613,28 +2919,16 @@ impl ContentStore {
             return Vec::new();
         }
         let (gone, errors) = self.delete_paths(markers).await;
-        let failed: Vec<ObjectPath> = markers
-            .iter()
-            .filter(|m| !gone.contains(m.as_ref()))
-            .cloned()
-            .collect();
+        let failed: Vec<ObjectPath> = markers.iter().filter(|m| !gone.contains(m.as_ref())).cloned().collect();
         if !failed.is_empty() {
-            tracing::error!(
-                failed = failed.len(),
-                of = markers.len(),
-                ?errors,
-                "a dead marker was not confirmed deleted"
-            );
+            tracing::error!(failed = failed.len(), of = markers.len(), ?errors, "a dead marker was not confirmed deleted");
         }
         failed
     }
 
     /// Take the markers of every upload so far, BEFORE the manifest that will name those packs is serialized.
     pub fn begin_publish(&self) -> PublishTicket {
-        PublishTicket {
-            keys: std::mem::take(&mut *self.pending_markers.lock()),
-            home: Arc::clone(&self.pending_markers),
-        }
+        PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock()), home: Arc::clone(&self.pending_markers) }
     }
 
     /// A manifest is in the store: remove the markers of the packs it names (`named`: every `(chunk, pack)` of the manifest as it was
@@ -3647,22 +2941,15 @@ impl ContentStore {
             return;
         }
         // Only a `chunks/` pack has a marker; a `p/` pack is kept by the slot rule, not by a marker (layout v5.1, s4).
-        let named: std::collections::HashSet<(u32, u64)> = named
-            .iter()
-            .filter_map(|&(c, r)| matches!(r, PackRef::Chunk(_)).then_some((c, r.cid())))
-            .collect();
+        let named: std::collections::HashSet<(u32, u64)> = named.iter().filter_map(|&(c, r)| matches!(r, PackRef::Chunk(_)).then_some((c, r.cid()))).collect();
         // `marker_release::should_delete`: only a marker whose pack the published manifest names is released by this publish.
-        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut ticket.keys)
-            .into_iter()
-            .partition(|(_, c, p)| marker_release::should_delete(named.contains(&(*c, *p))));
+        let (done, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut ticket.keys).into_iter().partition(|(_, c, p)| marker_release::should_delete(named.contains(&(*c, *p))));
         self.pending_markers.lock().extend(keep);
         // One bulk request (S3 multi-delete takes up to 1000 keys) for every marker this manifest releases.
         let keys = futures::stream::iter(done.iter().map(|(k, _, _)| Ok(k.clone()))).boxed();
         let results: Vec<_> = self.object_store.delete_stream(keys).collect().await;
-        let deleted: std::collections::HashSet<ObjectPath> = results
-            .iter()
-            .filter_map(|r| r.as_ref().ok().cloned())
-            .collect();
+        let deleted: std::collections::HashSet<ObjectPath> = results.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
         for e in results.iter().filter_map(|r| r.as_ref().err()) {
             // Counted per marker: one that stays pins its pack while this volume lives; the next publish retries it, a crash forgets it.
             crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, e);
@@ -3682,9 +2969,7 @@ impl ContentStore {
     /// returned (a marker that would not delete stays held and is counted: `failloud::Leak::PendingMarker`).
     pub async fn end_scratch(&self, db: &str, device_name: &str) -> Result<(), ContentStoreError> {
         // The kernel decides from the holder kind first; the release then takes what the store holds under its own lock.
-        let releases = glidefs_kernels::gc_liveness::scratch_end_releases(
-            glidefs_kernels::gc_liveness::holder_of(device_name.as_bytes()),
-        );
+        let releases = glidefs_kernels::gc_liveness::scratch_end_releases(glidefs_kernels::gc_liveness::holder_of(device_name.as_bytes()));
         // `delete_manifest` is fenced by `purge_gate`; the markers released are the ones this store put itself.
         let held = self.pending_markers.lock().len() + self.stranded_markers.lock().len();
         tracing::debug!(device_name, held, releases, "scratch end");
@@ -3703,11 +2988,7 @@ impl ContentStore {
         if let Some(e) = claim_err {
             return manifest.and(Err(e));
         }
-        let markers = if releases {
-            self.release_held_markers().await
-        } else {
-            Ok(())
-        };
+        let markers = if releases { self.release_held_markers().await } else { Ok(()) };
         manifest.and(markers)
     }
 
@@ -3719,10 +3000,7 @@ impl ContentStore {
         let owed = std::mem::take(&mut *self.stranded_markers.lock());
         OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let mut first_err = None;
-        let held = pending
-            .into_iter()
-            .map(|(k, c, p)| (k, Some((c, p))))
-            .chain(owed.into_iter().map(|k| (k, None)));
+        let held = pending.into_iter().map(|(k, c, p)| (k, Some((c, p)))).chain(owed.into_iter().map(|k| (k, None)));
         for (key, pending) in held {
             let (deleted, err) = match self.object_store.delete(&key).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => (MarkerDelete::Gone, None),
@@ -3730,11 +3008,7 @@ impl ContentStore {
             };
             if marker_fate(deleted) == MarkerFate::Owed {
                 if let Some(e) = &err {
-                    crate::failloud::record(
-                        crate::failloud::Leak::PendingMarker,
-                        &self.base_path,
-                        e,
-                    );
+                    crate::failloud::record(crate::failloud::Leak::PendingMarker, &self.base_path, e);
                 }
                 match pending {
                     Some((c, p)) => self.pending_markers.lock().push((key, c, p)),
@@ -3791,79 +3065,42 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for Faulty {
-        async fn put_opts(
-            &self,
-            location: &ObjectPath,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
             if self.refuse_updates && matches!(opts.mode, PutMode::Update(_)) {
-                let n = self
-                    .updates
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let n = self.updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 assert!(n < 50, "the publish does not give up: {n} refused PUTs");
-                return Err(object_store::Error::Precondition {
-                    path: location.to_string(),
-                    source: "raced".into(),
-                });
+                return Err(object_store::Error::Precondition { path: location.to_string(), source: "raced".into() });
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(
-            &self,
-            location: &ObjectPath,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &ObjectPath,
-            options: GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
             if self.refuse_deletes {
-                return Err(object_store::Error::Generic {
-                    store: "Faulty",
-                    source: "delete refused".into(),
-                });
+                return Err(object_store::Error::Generic { store: "Faulty", source: "delete refused".into() });
             }
             self.inner.delete(location).await
         }
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(from, to).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
     }
 
     fn faulty(refuse_updates: bool, refuse_deletes: bool) -> Arc<Faulty> {
-        Arc::new(Faulty {
-            inner: InMemory::new(),
-            refuse_updates,
-            refuse_deletes,
-            updates: Default::default(),
-        })
+        Arc::new(Faulty { inner: InMemory::new(), refuse_updates, refuse_deletes, updates: Default::default() })
     }
 
     /// `attempts::Site::ManifestRebase`: a publish whose conditional PUT is refused every time, against the writer's own token, rebases and
@@ -3873,39 +3110,20 @@ mod tests {
     async fn a_publish_that_is_always_raced_gives_up_after_its_bound() {
         use std::sync::atomic::Ordering;
         let store = faulty(true, false);
-        let cs = ContentStore::new_for_test(
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            "test/exports/p",
-        );
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         let mut held = VolumeManifest::new(1024 * 1024, 4096);
         held.generation = 4;
         held.lease_revision = 9;
         let token = glidefs_kernels::fence_kernel::compose_token(4, 9);
         // The store holds this writer's own earlier PUT (its response was lost): same token, other bytes.
-        cs.seed_manifest("v", held.serialize().unwrap())
-            .await
-            .unwrap();
+        cs.seed_manifest("v", held.serialize().unwrap()).await.unwrap();
         let seen = ManifestSeen::read(true, cs.get_manifest("v").await.unwrap().unwrap().1);
         let mut newer = held.clone();
         newer.append_pack(0, PackRef::Chunk(0xAB), None);
-        let err = cs
-            .publish_manifest("v", newer.serialize().unwrap(), &seen, token)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::ManifestRaced(_)),
-            "{err:?}"
-        );
-        assert_eq!(
-            store.updates.load(Ordering::SeqCst),
-            glidefs_kernels::attempts::bound(Site::ManifestRebase),
-            "PUTs before it gave up"
-        );
-        assert_eq!(
-            store.updates.load(Ordering::SeqCst),
-            3,
-            "the bound the loop had as a literal"
-        );
+        let err = cs.publish_manifest("v", newer.serialize().unwrap(), &seen, token).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ManifestRaced(_)), "{err:?}");
+        assert_eq!(store.updates.load(Ordering::SeqCst), glidefs_kernels::attempts::bound(Site::ManifestRebase), "PUTs before it gave up");
+        assert_eq!(store.updates.load(Ordering::SeqCst), 3, "the bound the loop had as a literal");
     }
 
     /// The metric's `cause` is the store's real refusal: a create-only 412 (re-wrapped by `object_store` as `AlreadyExists` over a `Precondition`) is
@@ -3913,34 +3131,12 @@ mod tests {
     #[test]
     fn a_refusal_is_classified_by_its_status() {
         use glidefs_kernels::manifest_publish::Refusal;
-        let pre = || object_store::Error::Precondition {
-            path: "m".into(),
-            source: "412".into(),
-        };
-        let wrapped = |inner: object_store::Error| object_store::Error::AlreadyExists {
-            path: "m".into(),
-            source: Box::new(inner),
-        };
+        let pre = || object_store::Error::Precondition { path: "m".into(), source: "412".into() };
+        let wrapped = |inner: object_store::Error| object_store::Error::AlreadyExists { path: "m".into(), source: Box::new(inner) };
         assert_eq!(refusal_of(&pre()), Refusal::KeyExisted);
-        assert_eq!(
-            refusal_of(&wrapped(pre())),
-            Refusal::KeyExisted,
-            "a create-only 412"
-        );
-        assert_eq!(
-            refusal_of(&wrapped(object_store::Error::NotModified {
-                path: "m".into(),
-                source: "304".into()
-            })),
-            Refusal::KeyExisted
-        );
-        assert_eq!(
-            refusal_of(&object_store::Error::AlreadyExists {
-                path: "m".into(),
-                source: "409".into()
-            }),
-            Refusal::CreateConflict
-        );
+        assert_eq!(refusal_of(&wrapped(pre())), Refusal::KeyExisted, "a create-only 412");
+        assert_eq!(refusal_of(&wrapped(object_store::Error::NotModified { path: "m".into(), source: "304".into() })), Refusal::KeyExisted);
+        assert_eq!(refusal_of(&object_store::Error::AlreadyExists { path: "m".into(), source: "409".into() }), Refusal::CreateConflict);
     }
 
     /// `marker_release`: a publish deletes only the markers of packs its manifest names, and a marker whose delete the store did not confirm
@@ -3950,66 +3146,31 @@ mod tests {
         async fn pack(cs: &ContentStore, id: u64) {
             use crate::block::block_map::{blake3_128, lz4_compress};
             let data = vec![7u8; 128 * 1024];
-            let blocks = vec![(
-                blake3_128(&data),
-                0u32,
-                bytes::Bytes::from(lz4_compress(&data)),
-            )];
-            cs.stream_chunk_pack(0, id, blocks, 128 * 1024, &PublishOwner::new("v", 1, 1))
-                .await
-                .unwrap();
+            let blocks = vec![(blake3_128(&data), 0u32, bytes::Bytes::from(lz4_compress(&data)))];
+            cs.stream_chunk_pack(0, id, blocks, 128 * 1024, &PublishOwner::new("v", 1, 1)).await.unwrap();
         }
         fn markers(store: &Faulty) -> usize {
-            futures::executor::block_on(
-                store
-                    .inner
-                    .list(None)
-                    .filter(|m| {
-                        futures::future::ready(
-                            m.as_ref()
-                                .is_ok_and(|m| m.location.as_ref().ends_with(".mk")),
-                        )
-                    })
-                    .count(),
-            )
+            futures::executor::block_on(store.inner.list(None).filter(|m| futures::future::ready(m.as_ref().is_ok_and(|m| m.location.as_ref().ends_with(".mk")))).count())
         }
         // A healthy store: the named pack's marker goes, the other's stays pending and in the store.
         let store = faulty(false, false);
-        let cs = ContentStore::new_for_test(
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            "test/exports/p",
-        );
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xa1).await;
         pack(&cs, 0xa2).await;
         assert_eq!(markers(&store), 2);
         let ticket = cs.begin_publish();
         cs.end_publish(ticket, &[(0, PackRef::Chunk(0xa1))]).await;
-        assert_eq!(
-            markers(&store),
-            1,
-            "only the named pack's marker is deleted"
-        );
-        assert_eq!(
-            cs.pending_markers.lock().len(),
-            1,
-            "the unnamed one is still pending"
-        );
+        assert_eq!(markers(&store), 1, "only the named pack's marker is deleted");
+        assert_eq!(cs.pending_markers.lock().len(), 1, "the unnamed one is still pending");
         assert_eq!(cs.pending_markers.lock()[0].2, 0xa2);
         // A store that refuses deletes: nothing is confirmed, so the named marker comes back too.
         let store = faulty(false, true);
-        let cs = ContentStore::new_for_test(
-            Arc::clone(&store) as Arc<dyn ObjectStore>,
-            "test/exports/p",
-        );
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xb1).await;
         let ticket = cs.begin_publish();
         cs.end_publish(ticket, &[(0, PackRef::Chunk(0xb1))]).await;
         assert_eq!(markers(&store), 1, "the marker was not deleted");
-        assert_eq!(
-            cs.pending_markers.lock().len(),
-            1,
-            "an unconfirmed delete leaves the marker pending"
-        );
+        assert_eq!(cs.pending_markers.lock().len(), 1, "an unconfirmed delete leaves the marker pending");
     }
 
     /// A store whose multipart uploads are the ledger's: the `ListMultipartUploads` a pack's failure ends are judged by.
@@ -4027,52 +3188,28 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for LedgerStore {
-        async fn put_opts(
-            &self,
-            l: &ObjectPath,
-            p: PutPayload,
-            o: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
             self.inner.put_opts(l, p, o).await
         }
-        async fn put_multipart_opts(
-            &self,
-            _l: &ObjectPath,
-            _o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, _l: &ObjectPath, _o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             Ok(self.ledger.create())
         }
-        async fn get_opts(
-            &self,
-            l: &ObjectPath,
-            o: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, l: &ObjectPath, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(l, o).await
         }
         async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(l).await
         }
-        fn list(
-            &self,
-            p: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(p)
         }
-        async fn list_with_delimiter(
-            &self,
-            p: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(p).await
         }
         async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(a, b).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            a: &ObjectPath,
-            b: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
     }
@@ -4095,80 +3232,46 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for ConflictingCreate {
-        async fn put_opts(
-            &self,
-            location: &ObjectPath,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
             use std::sync::atomic::Ordering::SeqCst;
             if location.as_ref().ends_with(".pack") && matches!(opts.mode, PutMode::Create) {
                 self.puts.fetch_add(1, SeqCst);
                 if self.conflicts.load(SeqCst) > 0 {
                     self.conflicts.fetch_sub(1, SeqCst);
-                    return Err(object_store::Error::AlreadyExists {
-                        path: location.to_string(),
-                        source: "409 ConditionalRequestConflict".into(),
-                    });
+                    return Err(object_store::Error::AlreadyExists { path: location.to_string(), source: "409 ConditionalRequestConflict".into() });
                 }
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(
-            &self,
-            location: &ObjectPath,
-            opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &ObjectPath,
-            options: GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> object_store::Result<object_store::GetResult> {
             if self.head_fails && options.head {
-                return Err(object_store::Error::Generic {
-                    store: "ConflictingCreate",
-                    source: "head refused".into(),
-                });
+                return Err(object_store::Error::Generic { store: "ConflictingCreate", source: "head refused".into() });
             }
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(location).await
         }
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(from, to).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
     }
 
     fn one_small_block() -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
         let data = vec![7u8; 4096];
-        vec![(
-            crate::block::block_map::blake3_128(&data),
-            0u32,
-            bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)),
-        )]
+        vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))]
     }
 
     /// `pack_put::after_exists` at `upload_pack`: a create-only PUT that answers `AlreadyExists` while the key is absent never reports the pack
@@ -4180,12 +3283,7 @@ mod tests {
         let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
         let blocks = one_small_block();
         let mk = |conflicts: u32, head_fails: bool| {
-            Arc::new(ConflictingCreate {
-                inner: InMemory::new(),
-                conflicts: conflicts.into(),
-                puts: 0.into(),
-                head_fails,
-            })
+            Arc::new(ConflictingCreate { inner: InMemory::new(), conflicts: conflicts.into(), puts: 0.into(), head_fails })
         };
         // Always conflicting: the key stays absent; the upload fails after exactly the bound's PUTs.
         let always = mk(u32::MAX, false);
@@ -4193,11 +3291,7 @@ mod tests {
         let r = cs.upload_pack(&blocks, 4096, &path).await;
         assert!(r.is_err(), "an absent pack was reported stored");
         assert!(always.inner.head(&path).await.is_err(), "nothing landed");
-        assert_eq!(
-            always.puts.load(SeqCst),
-            glidefs_kernels::attempts::bound(Site::PackCreate),
-            "creates before it gave up"
-        );
+        assert_eq!(always.puts.load(SeqCst), glidefs_kernels::attempts::bound(Site::PackCreate), "creates before it gave up");
         // One conflict, then the create lands: success, and the pack is in the store.
         let once = mk(1, false);
         let cs = ContentStore::new_for_test(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
@@ -4208,25 +3302,15 @@ mod tests {
         let blind = mk(u32::MAX, true);
         let cs = ContentStore::new_for_test(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
         assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err());
-        assert_eq!(
-            blind.puts.load(SeqCst),
-            1,
-            "an unverified conflict is not retried"
-        );
+        assert_eq!(blind.puts.load(SeqCst), 1, "an unverified conflict is not retried");
         // A pack already there at its size is a dedup hit (a re-upload of the same bytes).
         let dup = mk(0, false);
         let cs = ContentStore::new_for_test(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         // ...and one of another size is a conflict, not a hit.
-        dup.inner
-            .put(&path, PutPayload::from(vec![1u8; 3]))
-            .await
-            .unwrap();
-        assert!(
-            cs.upload_pack(&blocks, 4096, &path).await.is_err(),
-            "another object stands at the key"
-        );
+        dup.inner.put(&path, PutPayload::from(vec![1u8; 3])).await.unwrap();
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err(), "another object stands at the key");
     }
 
     /// CT 2.6 on the pack path, against a fake S3 that enforces `If-None-Match` on the completion: a pack over the multipart cutoff is created
@@ -4235,18 +3319,9 @@ mod tests {
     #[tokio::test]
     async fn the_multipart_completion_is_create_only_on_the_pack_path() {
         use crate::parse_object_store::slack_tests::fake_mp;
-        let fake = Arc::new(fake_mp::Fake {
-            enforces: true,
-            exists: Default::default(),
-            size: Default::default(),
-            staged: Default::default(),
-            asked: Default::default(),
-        });
+        let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), size: Default::default(), staged: Default::default(), asked: Default::default() });
         let addr = fake_mp::serve(Arc::clone(&fake)).await;
-        let cs = ContentStore::new_for_test(
-            Arc::new(fake_mp::store(addr)) as Arc<dyn ObjectStore>,
-            "db",
-        );
+        let cs = ContentStore::new_for_test(Arc::new(fake_mp::store(addr)) as Arc<dyn ObjectStore>, "db");
         let blocks: Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> = (0..48u32)
             .map(|i| {
                 let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
@@ -4258,74 +3333,32 @@ mod tests {
                         x as u8
                     })
                     .collect();
-                (
-                    crate::block::block_map::blake3_128(&data),
-                    i,
-                    bytes::Bytes::from(data),
-                )
+                (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
             })
             .collect();
         let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
-        let completions = || {
-            fake.asked
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(m, q, _)| m == "POST" && q.starts_with("uploadId"))
-                .cloned()
-                .collect::<Vec<(String, String, Option<String>)>>()
-        };
-        let aborts = || {
-            fake.asked
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(m, _, _)| m == "DELETE")
-                .count()
-        };
+        let completions = || fake.asked.lock().unwrap().iter().filter(|(m, q, _)| m == "POST" && q.starts_with("uploadId")).cloned().collect::<Vec<(String, String, Option<String>)>>();
+        let aborts = || fake.asked.lock().unwrap().iter().filter(|(m, _, _)| m == "DELETE").count();
 
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         let size = *fake.size.lock().unwrap();
-        assert!(
-            size > 5 * 1024 * 1024,
-            "the pack landed as a multipart object: {size}"
-        );
+        assert!(size > 5 * 1024 * 1024, "the pack landed as a multipart object: {size}");
         assert_eq!(aborts(), 0, "a completed upload is not aborted");
 
         // The same pack again: the key holds it at its size, so the refusal is a dedup hit; the refused upload is aborted.
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
-        assert_eq!(
-            *fake.size.lock().unwrap(),
-            size,
-            "the object was not replaced"
-        );
-        assert_eq!(
-            aborts(),
-            1,
-            "the refused upload was aborted (no orphaned parts)"
-        );
+        assert_eq!(*fake.size.lock().unwrap(), size, "the object was not replaced");
+        assert_eq!(aborts(), 1, "the refused upload was aborted (no orphaned parts)");
 
         // Another object at the key: an error, and it stays.
         *fake.size.lock().unwrap() = 7;
-        assert!(
-            cs.upload_pack(&blocks, 4096, &path).await.is_err(),
-            "another object stands at the key"
-        );
-        assert_eq!(
-            *fake.size.lock().unwrap(),
-            7,
-            "the other object was not replaced"
-        );
+        assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err(), "another object stands at the key");
+        assert_eq!(*fake.size.lock().unwrap(), 7, "the other object was not replaced");
         assert_eq!(aborts(), 2, "the failed upload was aborted");
 
         let completions = completions();
         assert_eq!(completions.len(), 3);
-        assert!(
-            completions
-                .iter()
-                .all(|(_, _, inm)| inm.as_deref() == Some("*")),
-            "every completion carried If-None-Match: *: {completions:?}"
-        );
+        assert!(completions.iter().all(|(_, _, inm)| inm.as_deref() == Some("*")), "every completion carried If-None-Match: *: {completions:?}");
     }
 
     /// A pack over the multipart cutoff whose part or `complete` fails leaves no upload open: `ListMultipartUploads` is empty afterwards.
@@ -4345,11 +3378,7 @@ mod tests {
                         x as u8
                     })
                     .collect();
-                (
-                    crate::block::block_map::blake3_128(&data),
-                    i,
-                    bytes::Bytes::from(data),
-                )
+                (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
             })
             .collect();
         let path = ObjectPath::from("db/chunks/0000/0000000000000001.pack");
@@ -4357,30 +3386,16 @@ mod tests {
             let ledger = Arc::new(Ledger::default());
             *ledger.fail_part.lock() = fail_part;
             ledger.fail_complete.store(fail_complete, SeqCst);
-            let store = ContentStore::new_for_test(
-                Arc::new(LedgerStore {
-                    inner: InMemory::new(),
-                    ledger: Arc::clone(&ledger),
-                }),
-                "db",
-            );
+            let store = ContentStore::new_for_test(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
             let r = store.upload_pack(&blocks, 131072, &path).await;
-            assert_eq!(
-                r.is_err(),
-                fail_part.is_some() || fail_complete,
-                "part {fail_part:?}, complete failing {fail_complete}"
-            );
+            assert_eq!(r.is_err(), fail_part.is_some() || fail_complete, "part {fail_part:?}, complete failing {fail_complete}");
             for _ in 0..200 {
                 if ledger.open() == 0 {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            assert_eq!(
-                ledger.open(),
-                0,
-                "part {fail_part:?}, complete failing {fail_complete}: no multipart upload may stay open"
-            );
+            assert_eq!(ledger.open(), 0, "part {fail_part:?}, complete failing {fail_complete}: no multipart upload may stay open");
         }
     }
 
@@ -4400,40 +3415,23 @@ mod tests {
                             x as u8
                         })
                         .collect();
-                    (
-                        crate::block::block_map::blake3_128(&data),
-                        i,
-                        bytes::Bytes::from(data),
-                    )
+                    (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
                 })
                 .collect()
         };
         for (n, multipart) in [(3u32, false), (48, true)] {
             let blocks = mk(n);
-            let estimated = crate::block::pack::PACK_HEADER_SIZE
-                + blocks.iter().map(|b| b.2.len()).sum::<usize>();
-            assert_eq!(
-                estimated >= ContentStore::MULTIPART_CUTOFF,
-                multipart,
-                "{n} blocks pick the path the test names"
-            );
-            let owned = blocks
-                .iter()
-                .map(|(h, o, b)| (*h, *o, b.to_vec()))
-                .collect();
-            let (expected, expected_entries) =
-                crate::block::pack::assemble_pack(owned, 131072).unwrap();
+            let estimated = crate::block::pack::PACK_HEADER_SIZE + blocks.iter().map(|b| b.2.len()).sum::<usize>();
+            assert_eq!(estimated >= ContentStore::MULTIPART_CUTOFF, multipart, "{n} blocks pick the path the test names");
+            let owned = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+            let (expected, expected_entries) = crate::block::pack::assemble_pack(owned, 131072).unwrap();
             let store = Arc::new(InMemory::new());
             let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "db");
             let path = ObjectPath::from("db/p/x");
             let entries = cs.upload_pack(&blocks, 131072, &path).await.unwrap();
             assert_eq!(entries, expected_entries);
             let got = store.get(&path).await.unwrap().bytes().await.unwrap();
-            assert_eq!(
-                got.as_ref(),
-                expected.as_slice(),
-                "{n} blocks (multipart: {multipart})"
-            );
+            assert_eq!(got.as_ref(), expected.as_slice(), "{n} blocks (multipart: {multipart})");
         }
     }
 
@@ -4444,64 +3442,24 @@ mod tests {
     async fn a_purge_leaves_every_pack_and_snapshot_in_the_store() {
         use futures::TryStreamExt;
         let object_store = Arc::new(InMemory::new());
-        let store = ContentStore::new_for_test(
-            Arc::clone(&object_store) as Arc<dyn ObjectStore>,
-            "db/exports/vol",
-        );
+        let store = ContentStore::new_for_test(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
         store.seed_manifest("vol", b"m".to_vec()).await.unwrap();
-        store
-            .put_snapshot("vol", 0x7e57u128, 7, b"s".to_vec())
-            .await
-            .unwrap();
-        store
-            .put_snapshot_owner("vol", 0x7e57u128, "cap-a", 7)
-            .await
-            .unwrap();
-        let list = || async {
-            object_store
-                .list(None)
-                .map_ok(|m| m.location.to_string())
-                .try_collect::<Vec<String>>()
-                .await
-                .unwrap()
-        };
+        store.put_snapshot("vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
+        store.put_snapshot_owner("vol", 0x7e57u128, "cap-a", 7).await.unwrap();
+        let list = || async { object_store.list(None).map_ok(|m| m.location.to_string()).try_collect::<Vec<String>>().await.unwrap() };
         let keys = list().await;
         let packs: Vec<&String> = keys.iter().filter(|k| k.ends_with(".pack")).collect();
         assert_eq!(packs.len(), 1);
-        assert!(
-            glidefs_kernels::purge_gate::purge_gate("db", packs[0]).is_none(),
-            "the gate must refuse a pack's key"
-        );
+        assert!(glidefs_kernels::purge_gate::purge_gate("db", packs[0]).is_none(), "the gate must refuse a pack's key");
         store.delete_manifest("db", "vol").await.unwrap();
-        store
-            .delete_all_snapshots("db", &store.owner_markers_prefix("vol", 0x7e57u128))
-            .await
-            .unwrap();
+        store.delete_all_snapshots("db", &store.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap();
         store.put_inc_tomb("vol", 0x7e57u128, None).await.unwrap();
         let after = list().await;
         assert!(after.contains(packs[0]), "the pack is left");
-        assert_eq!(
-            store
-                .get_snapshot("vol", 0x7e57u128, 7)
-                .await
-                .unwrap()
-                .unwrap(),
-            b"s",
-            "the snapshot object is left"
-        );
-        assert!(
-            store
-                .list_snapshots_owned("vol", 0x7e57u128, "cap-a")
-                .await
-                .unwrap()
-                .is_empty(),
-            "the owner markers of the incarnation are gone"
-        );
-        assert!(
-            after.len() > keys.len() - 2,
-            "only the manifest and the owner marker went; the tomb arrived"
-        );
+        assert_eq!(store.get_snapshot("vol", 0x7e57u128, 7).await.unwrap().unwrap(), b"s", "the snapshot object is left");
+        assert!(store.list_snapshots_owned("vol", 0x7e57u128, "cap-a").await.unwrap().is_empty(), "the owner markers of the incarnation are gone");
+        assert!(after.len() > keys.len() - 2, "only the manifest and the owner marker went; the tomb arrived");
     }
 
     /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and `purge_s3_state` reaches nothing else. A
@@ -4511,26 +3469,14 @@ mod tests {
         fn body<'a>(src: &'a str, head: &str) -> &'a str {
             let start = src.find(head).unwrap_or_else(|| panic!("no {head}"));
             let rest = &src[start..];
-            &rest[..rest
-                .find("\n    }\n")
-                .unwrap_or_else(|| panic!("no end of {head}"))]
+            &rest[..rest.find("\n    }\n").unwrap_or_else(|| panic!("no end of {head}"))]
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [
-            ".put_inc_tomb(",
-            ".delete_all_snapshots(",
-            ".delete_own_image_entry(",
-            ".delete_export_definition(",
-        ] {
+        for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
-        assert!(
-            !purge.contains("object_store")
-                && !purge.contains(".delete(")
-                && !purge.contains("chunk"),
-            "purge_s3_state reaches only the gated deleters"
-        );
+        assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
         let deleters = [
             body(store, "pub async fn delete_all_snapshots("),
@@ -4541,37 +3487,15 @@ mod tests {
             let deletes = d.matches(".delete(").count();
             let d = &d.replace("purge_gate::", "");
             let d = d.as_str();
-            assert_eq!(
-                d.matches("purge_gate").count(),
-                deletes,
-                "each delete has its gate: {d}"
-            );
-            assert!(
-                d.find("purge_gate").unwrap() < d.find(".delete(").unwrap(),
-                "the gate comes before the delete"
-            );
-            assert!(
-                d.matches("target.key()").count() >= deletes,
-                "a delete's path comes from the gate's target"
-            );
-            assert!(
-                !d.contains("delete(&meta.location)"),
-                "a delete takes the gate's target, not the listed location"
-            );
+            assert_eq!(d.matches("purge_gate").count(), deletes, "each delete has its gate: {d}");
+            assert!(d.find("purge_gate").unwrap() < d.find(".delete(").unwrap(), "the gate comes before the delete");
+            assert!(d.matches("target.key()").count() >= deletes, "a delete's path comes from the gate's target");
+            assert!(!d.contains("delete(&meta.location)"), "a delete takes the gate's target, not the listed location");
         }
         // `PurgeTarget` has one mint.
         let gate = include_str!("../../../kernels/src/purge_gate.rs");
-        assert_eq!(
-            gate.matches("PurgeTarget {").count(),
-            4,
-            "the struct, its impl and the two mints: purge_gate and purge_gate_in"
-        );
-        assert!(
-            !gate.contains("derive(")
-                || !gate[gate.find("pub struct PurgeTarget").unwrap() - 40
-                    ..gate.find("pub struct PurgeTarget").unwrap()]
-                    .contains("derive")
-        );
+        assert_eq!(gate.matches("PurgeTarget {").count(), 4, "the struct, its impl and the two mints: purge_gate and purge_gate_in");
+        assert!(!gate.contains("derive(") || !gate[gate.find("pub struct PurgeTarget").unwrap() - 40..gate.find("pub struct PurgeTarget").unwrap()].contains("derive"));
     }
 
     /// `snapshot_put` (theorem M): a published snapshot is never replaced. The same bytes again are an idempotent retry; other bytes are a
@@ -4579,35 +3503,12 @@ mod tests {
     #[tokio::test]
     async fn a_published_snapshot_is_never_replaced() {
         let store = test_store("test-bucket");
-        let first = store
-            .put_snapshot("vol", 0x7e57u128, 7, b"first".to_vec())
-            .await
-            .unwrap();
-        let again = store
-            .put_snapshot("vol", 0x7e57u128, 7, b"first".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(
-            first.etag, again.etag,
-            "an identical retry is acknowledged with the stored object's etag"
-        );
-        let other = store
-            .put_snapshot("vol", 0x7e57u128, 7, b"other".to_vec())
-            .await;
-        assert!(
-            matches!(other, Err(ContentStoreError::SnapshotConflict(_))),
-            "other bytes at a published key conflict: {:?}",
-            other.as_ref().err()
-        );
-        assert_eq!(
-            store
-                .get_snapshot("vol", 0x7e57u128, 7)
-                .await
-                .unwrap()
-                .unwrap(),
-            b"first",
-            "the published bytes are untouched"
-        );
+        let first = store.put_snapshot("vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
+        let again = store.put_snapshot("vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
+        assert_eq!(first.etag, again.etag, "an identical retry is acknowledged with the stored object's etag");
+        let other = store.put_snapshot("vol", 0x7e57u128, 7, b"other".to_vec()).await;
+        assert!(matches!(other, Err(ContentStoreError::SnapshotConflict(_))), "other bytes at a published key conflict: {:?}", other.as_ref().err());
+        assert_eq!(store.get_snapshot("vol", 0x7e57u128, 7).await.unwrap().unwrap(), b"first", "the published bytes are untouched");
     }
 
     #[tokio::test]
@@ -4667,7 +3568,10 @@ mod tests {
             .await
             .expect("get_manifest should not error for missing manifest");
 
-        assert!(result.is_none(), "missing manifest should return Ok(None)");
+        assert!(
+            result.is_none(),
+            "missing manifest should return Ok(None)"
+        );
     }
 
     #[tokio::test]
@@ -4682,40 +3586,25 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new_for_test(object_store, "test-bucket")
-            .with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Force the circuit breaker open by recording a failure
         cb.record_failure();
 
         // All operations should fail with CircuitOpen
         let err = store.get_manifest("test").await.unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::CircuitOpen),
-            "get_manifest should fail: {err}"
-        );
+        assert!(matches!(err, ContentStoreError::CircuitOpen), "get_manifest should fail: {err}");
 
         let err = store.seed_manifest("test", vec![1]).await.unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::CircuitOpen),
-            "put_manifest should fail: {err}"
-        );
+        assert!(matches!(err, ContentStoreError::CircuitOpen), "put_manifest should fail: {err}");
 
-        let err = store
-            .get_chunk_block(0, PackRef::Chunk(1234u64), 0, 10)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::CircuitOpen),
-            "get_chunk_block should fail: {err}"
-        );
+        let err = store.get_chunk_block(0, PackRef::Chunk(1234u64), 0, 10).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::CircuitOpen), "get_chunk_block should fail: {err}");
     }
 
     #[tokio::test]
     async fn test_circuit_breaker_records_success_on_ok() {
-        use crate::circuit_breaker::{
-            CircuitBreaker, CircuitBreakerConfig, CircuitState, FailurePolicy,
-        };
+        use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, FailurePolicy};
         use std::time::Duration;
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -4725,8 +3614,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new_for_test(object_store, "test-bucket")
-            .with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Successful operation should record success
         store.seed_manifest("test", vec![1, 2, 3]).await.unwrap();
@@ -4738,9 +3626,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_circuit_breaker_not_found_counts_as_success() {
-        use crate::circuit_breaker::{
-            CircuitBreaker, CircuitBreakerConfig, CircuitState, FailurePolicy,
-        };
+        use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState, FailurePolicy};
         use std::time::Duration;
 
         let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -4750,8 +3636,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new_for_test(object_store, "test-bucket")
-            .with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Getting a missing manifest returns Ok(None), not an error
         let result = store.get_manifest("nonexistent").await.unwrap();
@@ -4775,70 +3660,29 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let cs = ContentStore::new_for_test(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
-        cs.put_manifest("src", vm.serialize().unwrap(), None)
-            .await
-            .unwrap();
-        cs.put_snapshot("src", 0x7e57u128, 1, vm.serialize().unwrap())
-            .await
-            .unwrap();
-        for source in [
-            ForkSource::Manifest("src"),
-            ForkSource::Snapshot("src", 0x7e57u128, 1),
-        ] {
+        cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
+        cs.put_snapshot("src", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
+        for source in [ForkSource::Manifest("src"), ForkSource::Snapshot("src", 0x7e57u128, 1)] {
             let read = match source {
                 ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
-                ForkSource::Snapshot(n, i, q) => {
-                    cs.get_snapshot_object(n, i, q).await.unwrap().unwrap()
-                }
-                ForkSource::Head(_) => {
-                    unreachable!("this loop forks objects; a head source is the head register's")
-                }
+                ForkSource::Snapshot(n, i, q) => cs.get_snapshot_object(n, i, q).await.unwrap().unwrap(),
+                ForkSource::Head(_) => unreachable!("this loop forks objects; a head source is the head register's"),
             };
             let head = cs.head_fork_source(source).await.unwrap();
-            assert_eq!(
-                fork_source_verdict(read.version(), &head),
-                Verdict::Commit,
-                "{source:?} unchanged"
-            );
+            assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");
         }
         // The manifest is rewritten after the fork read it: the version differs.
         let read = cs.get_manifest_object("src").await.unwrap().unwrap();
         let mut changed = VolumeManifest::new(1024 * 1024, 4096);
         changed.append_pack(0, PackRef::Chunk(0xAB), None);
-        cs.put_manifest("src", changed.serialize().unwrap(), None)
-            .await
-            .unwrap();
-        let head = cs
-            .head_fork_source(ForkSource::Manifest("src"))
-            .await
-            .unwrap();
-        assert_eq!(
-            fork_source_verdict(read.version(), &head),
-            Verdict::Refuse(Why::SourceChanged),
-            "a rewritten source"
-        );
+        cs.put_manifest("src", changed.serialize().unwrap(), None).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Manifest("src")).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceChanged), "a rewritten source");
         // The snapshot is deleted after the fork read it: not found.
-        let read = cs
-            .get_snapshot_object("src", 0x7e57u128, 1)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .delete(&ObjectPath::from(format!(
-                "test/exports/p/{}",
-                snapshot_s3_key("src", 0x7e57u128, 1)
-            )))
-            .await
-            .unwrap();
-        let head = cs
-            .head_fork_source(ForkSource::Snapshot("src", 0x7e57u128, 1))
-            .await
-            .unwrap();
-        assert_eq!(
-            fork_source_verdict(read.version(), &head),
-            Verdict::Refuse(Why::SourceGone),
-            "a vanished source"
-        );
+        let read = cs.get_snapshot_object("src", 0x7e57u128, 1).await.unwrap().unwrap();
+        store.delete(&ObjectPath::from(format!("test/exports/p/{}", snapshot_s3_key("src", 0x7e57u128, 1)))).await.unwrap();
+        let head = cs.head_fork_source(ForkSource::Snapshot("src", 0x7e57u128, 1)).await.unwrap();
+        assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Refuse(Why::SourceGone), "a vanished source");
     }
 
     #[tokio::test]
@@ -4847,7 +3691,7 @@ mod tests {
         use crate::block::pack::PackIndexEntry;
 
         let store = test_store("test-bucket");
-        let pack_id: u64 = 0x0123_4567_89AB_CDEF;
+        let pack_id: u64 =0x0123_4567_89AB_CDEF;
         let chunk_size: u32 = 128 * 1024;
 
         // Build 3 blocks with distinct data, out-of-order chunk offsets.
@@ -4865,30 +3709,17 @@ mod tests {
 
         // Upload via the streaming production path.
         let entries: Vec<PackIndexEntry> = store
-            .stream_chunk_pack(
-                0,
-                pack_id,
-                blocks,
-                chunk_size,
-                &PublishOwner::new("t", 0, 0),
-            )
+            .stream_chunk_pack(0, pack_id, blocks, chunk_size, &PublishOwner::new("t", 0, 0))
             .await
             .expect("stream_chunk_pack should succeed")
             .1;
 
         assert_eq!(entries.len(), 3);
         // Entries must be sorted by chunk_offset (stream_pack_to_writer sorts).
-        assert!(
-            entries
-                .windows(2)
-                .all(|w| w[0].chunk_offset < w[1].chunk_offset)
-        );
+        assert!(entries.windows(2).all(|w| w[0].chunk_offset < w[1].chunk_offset));
 
         // Read back via suffix-based index parse (the S3 cold-read path).
-        let index_entries = store
-            .get_pack_index(0, PackRef::Chunk(pack_id))
-            .await
-            .unwrap();
+        let index_entries = store.get_pack_index(0, PackRef::Chunk(pack_id)).await.unwrap();
         assert_eq!(index_entries.len(), 3);
 
         // Verify each block decompresses to original data.
@@ -4897,8 +3728,8 @@ mod tests {
                 .get_chunk_block(0, PackRef::Chunk(pack_id), entry.offset, entry.comp_length)
                 .await
                 .unwrap();
-            let decompressed =
-                lz4_decompress(&compressed).expect("LZ4 decompression should succeed");
+            let decompressed = lz4_decompress(&compressed)
+                .expect("LZ4 decompression should succeed");
             let original = originals
                 .iter()
                 .find(|(co, _)| *co == entry.chunk_offset)
@@ -4914,7 +3745,7 @@ mod tests {
     #[tokio::test]
     async fn test_v4_chunk_pack_round_trip() {
         let store = test_store("test-bucket");
-        let pack_id: u64 = 0xDEADBEEF_CAFEBABE;
+        let pack_id: u64 =0xDEADBEEF_CAFEBABE;
         let data = b"fake pack data".to_vec();
 
         store
@@ -4984,13 +3815,7 @@ mod tests {
 
         // Upload via streaming path
         let entries = store
-            .stream_chunk_pack(
-                0,
-                pack_id,
-                blocks,
-                block_size,
-                &PublishOwner::new("t", 0, 0),
-            )
+            .stream_chunk_pack(0, pack_id, blocks, block_size, &PublishOwner::new("t", 0, 0))
             .await
             .expect("stream_chunk_pack should succeed with 2048 blocks")
             .1;
@@ -5043,29 +3868,13 @@ mod tests {
         let store = test_store("db");
         let theirs = manifest_at(1, 0);
         store.seed_manifest("vol", theirs.clone()).await.unwrap();
-        let err = store
-            .publish_manifest("vol", manifest_at(2, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::PreconditionFailed(_)),
-            "{err}"
-        );
-        assert_eq!(
-            stored(&store, "vol").await,
-            theirs,
-            "the object nobody read is untouched"
-        );
+        let err = store.publish_manifest("vol", manifest_at(2, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PreconditionFailed(_)), "{err}");
+        assert_eq!(stored(&store, "vol").await, theirs, "the object nobody read is untouched");
         // Where nothing is, the first put creates it and the writer then holds its version.
-        let seen = store
-            .publish_manifest("fresh", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap();
+        let seen = store.publish_manifest("fresh", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         assert!(matches!(seen, ManifestSeen::At(_)));
-        store
-            .publish_manifest("fresh", manifest_at(2, 0), &seen, 0)
-            .await
-            .unwrap();
+        store.publish_manifest("fresh", manifest_at(2, 0), &seen, 0).await.unwrap();
     }
 
     /// An object the backend gave no ETag for is refused (`mut_m5_today`).
@@ -5075,14 +3884,8 @@ mod tests {
         let theirs = manifest_at(1, 0);
         store.seed_manifest("vol", theirs.clone()).await.unwrap();
         assert_eq!(ManifestSeen::read(true, None), ManifestSeen::Unversioned);
-        let err = store
-            .publish_manifest("vol", manifest_at(2, 0), &ManifestSeen::Unversioned, 0)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::ManifestUnversioned(_)),
-            "{err}"
-        );
+        let err = store.publish_manifest("vol", manifest_at(2, 0), &ManifestSeen::Unversioned, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ManifestUnversioned(_)), "{err}");
         assert_eq!(stored(&store, "vol").await, theirs);
     }
 
@@ -5090,75 +3893,32 @@ mod tests {
     #[tokio::test]
     async fn a_lost_response_is_adopted_on_the_retry() {
         let store = test_store("db");
-        let seen = store
-            .publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap();
+        let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         let next = manifest_at(2, 0);
         // The PUT lands; the writer never sees the response and still holds `seen`.
-        store
-            .publish_manifest("vol", next.clone(), &seen, 0)
-            .await
-            .unwrap();
-        let adopted = store
-            .publish_manifest("vol", next.clone(), &seen, 0)
-            .await
-            .expect("the retry adopts its own landed PUT");
-        assert_eq!(
-            adopted,
-            store.head_manifest_seen("vol").await.unwrap(),
-            "the writer now holds the store's version"
-        );
-        store
-            .publish_manifest("vol", manifest_at(3, 0), &adopted, 0)
-            .await
-            .expect("and its next publish lands");
+        store.publish_manifest("vol", next.clone(), &seen, 0).await.unwrap();
+        let adopted = store.publish_manifest("vol", next.clone(), &seen, 0).await.expect("the retry adopts its own landed PUT");
+        assert_eq!(adopted, store.head_manifest_seen("vol").await.unwrap(), "the writer now holds the store's version");
+        store.publish_manifest("vol", manifest_at(3, 0), &adopted, 0).await.expect("and its next publish lands");
     }
 
     /// Another writer's version is a conflict, never adopted and never replaced (`mut_adopt_foreign`).
     #[tokio::test]
     async fn a_foreign_version_is_a_conflict_not_adopted() {
         let store = test_store("db/exports/pool");
-        let seen = store
-            .publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap();
+        let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         let theirs = manifest_at(1, 7);
-        store
-            .publish_manifest("vol", theirs.clone(), &seen, 0)
-            .await
-            .unwrap();
+        store.publish_manifest("vol", theirs.clone(), &seen, 0).await.unwrap();
         // Same token, other bytes: a conflict. A held token below theirs is fenced.
-        let err = store
-            .publish_manifest("vol", manifest_at(1, 8), &seen, 0)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::PreconditionFailed(_)),
-            "{err}"
-        );
+        let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, 0).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PreconditionFailed(_)), "{err}");
         let held = glidefs_kernels::fence_kernel::compose_token(1, 3);
-        let err = store
-            .publish_manifest("vol", manifest_at(1, 8), &seen, held)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ContentStoreError::ManifestFenced {
-                    generation: 1,
-                    lease_revision: 7
-                }
-            ),
-            "{err}"
-        );
+        let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, held).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::ManifestFenced { generation: 1, lease_revision: 7 }), "{err}");
         assert_eq!(stored(&store, "vol").await, theirs);
         // A purged object is gone, not recreated.
         store.delete_manifest("db", "vol").await.unwrap();
-        let err = store
-            .publish_manifest("vol", manifest_at(1, 8), &seen, 0)
-            .await
-            .unwrap_err();
+        let err = store.publish_manifest("vol", manifest_at(1, 8), &seen, 0).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::ManifestGone(_)), "{err}");
         assert!(store.get_manifest("vol").await.unwrap().is_none());
     }
@@ -5190,19 +3950,10 @@ mod tests {
             })
         }
         fn take(counter: &std::sync::atomic::AtomicU32) -> bool {
-            counter
-                .fetch_update(
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                    |n| n.checked_sub(1),
-                )
-                .is_ok()
+            counter.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok()
         }
         fn s3_503() -> object_store::Error {
-            object_store::Error::Generic {
-                store: "EffectThenErr",
-                source: "503 SlowDown".into(),
-            }
+            object_store::Error::Generic { store: "EffectThenErr", source: "503 SlowDown".into() }
         }
     }
 
@@ -5214,12 +3965,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for EffectThenErr {
-        async fn put_opts(
-            &self,
-            l: &ObjectPath,
-            p: PutPayload,
-            o: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
             if Self::take(&self.err_before) {
                 return Err(Self::s3_503());
             }
@@ -5233,18 +3979,10 @@ mod tests {
             }
             r
         }
-        async fn put_multipart_opts(
-            &self,
-            l: &ObjectPath,
-            o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(l, o).await
         }
-        async fn get_opts(
-            &self,
-            l: &ObjectPath,
-            o: GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
             if self.reads_down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Self::s3_503());
             }
@@ -5263,27 +4001,16 @@ mod tests {
             }
             r
         }
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(from, to).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
     }
@@ -5301,20 +4028,10 @@ mod tests {
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         let ours = manifest_at(1, 0);
-        let seen = store
-            .publish_manifest("vol", ours.clone(), &ManifestSeen::Absent, 0)
-            .await
-            .expect("the landed PUT is adopted, not reported failed");
+        let seen = store.publish_manifest("vol", ours.clone(), &ManifestSeen::Absent, 0).await.expect("the landed PUT is adopted, not reported failed");
         assert_eq!(stored(&store, "vol").await, ours);
-        assert_eq!(
-            seen,
-            store.head_manifest_seen("vol").await.unwrap(),
-            "the writer holds the store's version"
-        );
-        store
-            .publish_manifest("vol", manifest_at(2, 0), &seen, 0)
-            .await
-            .expect("and its next publish lands on it");
+        assert_eq!(seen, store.head_manifest_seen("vol").await.unwrap(), "the writer holds the store's version");
+        store.publish_manifest("vol", manifest_at(2, 0), &seen, 0).await.expect("and its next publish lands on it");
     }
 
     /// The same for an If-Match PUT (a flush, a seize): it landed, the 503 is the lost response.
@@ -5322,16 +4039,10 @@ mod tests {
     async fn a_conditional_put_that_landed_and_errored_is_owned() {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
-        let seen = store
-            .publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap();
+        let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         arm(&raw.effect_then_err);
         let next = manifest_at(2, 0);
-        let held = store
-            .publish_manifest("vol", next.clone(), &seen, 0)
-            .await
-            .expect("the landed PUT is adopted");
+        let held = store.publish_manifest("vol", next.clone(), &seen, 0).await.expect("the landed PUT is adopted");
         assert_eq!(stored(&store, "vol").await, next);
         assert_eq!(held, store.head_manifest_seen("vol").await.unwrap());
     }
@@ -5342,23 +4053,14 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let theirs = manifest_at(1, 7);
-        let seen = store
-            .publish_manifest("vol", theirs.clone(), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap();
+        let seen = store.publish_manifest("vol", theirs.clone(), &ManifestSeen::Absent, 0).await.unwrap();
         arm(&raw.err_before);
-        let err = store
-            .publish_manifest("vol", manifest_at(2, 0), &seen, 0)
-            .await
-            .unwrap_err();
+        let err = store.publish_manifest("vol", manifest_at(2, 0), &seen, 0).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::ObjectStore(_)), "{err}");
         assert_eq!(stored(&store, "vol").await, theirs);
         // Create-only: nothing there, the 503 left nothing there.
         arm(&raw.err_before);
-        store
-            .publish_manifest("fresh", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap_err();
+        store.publish_manifest("fresh", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
         assert!(store.get_manifest("fresh").await.unwrap().is_none());
     }
 
@@ -5368,20 +4070,12 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
-        raw.reads_down
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let err = store
-            .publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .unwrap_err();
+        raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
         assert!(matches!(err, ContentStoreError::ObjectStore(_)), "{err}");
         // The PUT did land: the retry reads its own bytes as a conflict and adopts them.
-        raw.reads_down
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        store
-            .publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0)
-            .await
-            .expect("the retry adopts its own landed PUT");
+        raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.expect("the retry adopts its own landed PUT");
     }
 
     /// A pending-publish marker whose PUT landed and answered 503 is taken back: the upload never learned the key, and a marker pins its pack for
@@ -5392,15 +4086,8 @@ mod tests {
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         let owner = PublishOwner::new("vol", 1, 1);
-        store
-            .stream_chunk_pack(0, 0xabc, vec![], 4096, &owner)
-            .await
-            .err()
-            .expect("503");
-        assert!(
-            store.list_markers(0, 0xabc).await.unwrap().is_empty(),
-            "no marker outlives the failed upload"
-        );
+        store.stream_chunk_pack(0, 0xabc, vec![], 4096, &owner).await.err().expect("503");
+        assert!(store.list_markers(0, 0xabc).await.unwrap().is_empty(), "no marker outlives the failed upload");
     }
 
     /// A collector's claim whose PUT landed and answered 503 is taken back: the collector treats it as no claim and never clears it, and a
@@ -5411,14 +4098,8 @@ mod tests {
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         store.claim_pack(0, 0xabc, 7).await.unwrap_err();
-        assert!(
-            store.list_claims(0, 0xabc).await.unwrap().is_empty(),
-            "no claim outlives the failed claim"
-        );
-        store
-            .claim_pack(0, 0xabc, 7)
-            .await
-            .expect("the retry claims");
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "no claim outlives the failed claim");
+        store.claim_pack(0, 0xabc, 7).await.expect("the retry claims");
     }
 
     /// A claim that already stands under the collector's token is refused, never overwritten and never taken back: it is another pass's.
@@ -5427,41 +4108,13 @@ mod tests {
     async fn a_pack_claim_that_already_stands_is_refused_and_left() {
         let store = test_store("db");
         let standing = store.claim_path(0, 0xabc, 7);
-        store
-            .object_store
-            .put(&standing, PutPayload::from(vec![9u8]))
-            .await
-            .unwrap();
+        store.object_store.put(&standing, PutPayload::from(vec![9u8])).await.unwrap();
         let err = store.claim_pack(0, 0xabc, 7).await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ContentStoreError::PackClaimStanding {
-                    chunk_idx: 0,
-                    pack_id: 0xabc,
-                    token: 7
-                }
-            ),
-            "{err:?}"
-        );
-        assert_eq!(
-            store.owed_takebacks(),
-            0,
-            "nothing is owed: the claim is not ours to delete"
-        );
-        let body = store
-            .object_store
-            .get(&standing)
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
+        assert!(matches!(err, ContentStoreError::PackClaimStanding { chunk_idx: 0, pack_id: 0xabc, token: 7 }), "{err:?}");
+        assert_eq!(store.owed_takebacks(), 0, "nothing is owed: the claim is not ours to delete");
+        let body = store.object_store.get(&standing).await.unwrap().bytes().await.unwrap();
         assert_eq!(body.as_ref(), &[9u8], "the standing claim is untouched");
-        store
-            .claim_pack(0, 0xabc, 8)
-            .await
-            .expect("another token claims the same key");
+        store.claim_pack(0, 0xabc, 8).await.expect("another token claims the same key");
     }
 
     /// A claim PUT that landed, answered 503 and was re-sent by the client (so the answer is "already exists") is the pass's own claim: held,
@@ -5472,39 +4125,18 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.landed_then_resent);
-        store
-            .claim_pack(0, 0xabc, 7)
-            .await
-            .expect("the claim landed: it is ours");
+        store.claim_pack(0, 0xabc, 7).await.expect("the claim landed: it is ours");
         assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1);
         assert_eq!(store.owed_takebacks(), 0);
-        assert!(
-            store
-                .clear_own_claims(&[(0, 0xabc)], 7)
-                .await
-                .failed
-                .is_empty()
-        );
-        assert!(
-            store.list_claims(0, 0xabc).await.unwrap().is_empty(),
-            "and removable: it does not leak"
-        );
+        assert!(store.clear_own_claims(&[(0, 0xabc)], 7).await.failed.is_empty());
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "and removable: it does not leak");
 
         arm(&raw.landed_then_resent);
-        raw.reads_down
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = store.claim_pack(0, 0xdef, 7).await.unwrap_err();
-        assert!(
-            matches!(err, ContentStoreError::PackClaimStanding { .. }),
-            "an unreadable body is refused: {err:?}"
-        );
-        raw.reads_down
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            store.list_claims(0, 0xdef).await.unwrap().len(),
-            1,
-            "and the claim is left alone"
-        );
+        assert!(matches!(err, ContentStoreError::PackClaimStanding { .. }), "an unreadable body is refused: {err:?}");
+        raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.list_claims(0, 0xdef).await.unwrap().len(), 1, "and the claim is left alone");
         assert_eq!(store.owed_takebacks(), 0);
     }
 
@@ -5517,10 +4149,7 @@ mod tests {
         store.opened_on_head(false);
         assert!(!store.is_unfenced(), "a new head owes a bump");
         store.opened_on_head(true);
-        assert!(
-            store.is_unfenced(),
-            "an existing head is trusted to have bumped"
-        );
+        assert!(store.is_unfenced(), "an existing head is trusted to have bumped");
     }
 
     /// A take-back whose DELETE fails too is owed, counted, and removed by the next call that reaches the store (mutant-free: asserts the
@@ -5531,34 +4160,20 @@ mod tests {
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let before = take_backs_failed();
         arm(&raw.effect_then_err);
-        raw.deletes_down
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
         store.claim_pack(0, 0xabc, 7).await.unwrap_err();
-        assert!(
-            take_backs_failed() > before,
-            "the failed take-back is counted"
-        );
+        assert!(take_backs_failed() > before, "the failed take-back is counted");
         assert_eq!(store.owed_takebacks(), 1, "and the key is owed");
-        assert_eq!(
-            store.list_claims(0, 0xabc).await.unwrap().len(),
-            1,
-            "it stands while the store cannot delete"
-        );
-        raw.deletes_down
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1, "it stands while the store cannot delete");
+        raw.deletes_down.store(false, std::sync::atomic::Ordering::SeqCst);
         store.settle_takebacks().await;
         assert_eq!(store.owed_takebacks(), 0);
-        assert!(
-            store.list_claims(0, 0xabc).await.unwrap().is_empty(),
-            "the owed key is removed"
-        );
+        assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "the owed key is removed");
         // The same through the next claim PUT, which settles first.
         arm(&raw.effect_then_err);
-        raw.deletes_down
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
         store.claim_pack(0, 0xdef, 7).await.unwrap_err();
-        raw.deletes_down
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        raw.deletes_down.store(false, std::sync::atomic::Ordering::SeqCst);
         store.claim_pack(0, 0x123, 7).await.unwrap();
         assert!(store.list_claims(0, 0xdef).await.unwrap().is_empty());
         assert_eq!(store.owed_takebacks(), 0);
@@ -5571,15 +4186,8 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
-        store
-            .put_snapshot("vol", 0x7e57u128, 7, b"cut".to_vec())
-            .await
-            .err()
-            .expect("503");
-        let acked = store
-            .put_snapshot("vol", 0x7e57u128, 7, b"cut".to_vec())
-            .await
-            .expect("the retry of a landed cut acks");
+        store.put_snapshot("vol", 0x7e57u128, 7, b"cut".to_vec()).await.err().expect("503");
+        let acked = store.put_snapshot("vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the retry of a landed cut acks");
         assert!(acked.etag.is_some());
     }
 
@@ -5590,29 +4198,14 @@ mod tests {
         let raw = EffectThenErr::new();
         let path = ObjectPath::from("db/exports/vol/export.json");
         arm(&raw.effect_then_err);
-        put_json_create(raw.as_ref(), &path, b"{}".to_vec())
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await,
-            Err(ContentStoreError::PreconditionFailed(_))
-        ));
+        put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await.unwrap_err();
+        assert!(matches!(put_json_create(raw.as_ref(), &path, b"{}".to_vec()).await, Err(ContentStoreError::PreconditionFailed(_))));
         arm(&raw.effect_then_err);
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec())
-            .await
-            .expect("a 5xx whose PUT landed is read back and adopted (`json_fate`)");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("a 5xx whose PUT landed is read back and adopted (`json_fate`)");
         arm(&raw.err_before);
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            &raw.get(&path).await.unwrap().bytes().await.unwrap()[..],
-            b"{\"a\":1}",
-            "a 5xx that did not land is an error and writes nothing"
-        );
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec())
-            .await
-            .expect("the guarded retry replaces the version it reads");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.unwrap_err();
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":1}", "a 5xx that did not land is an error and writes nothing");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.expect("the guarded retry replaces the version it reads");
     }
 
     /// A guarded PUT whose first attempt landed and whose client re-send answered `AlreadyExists` (create-only) or `Precondition` (If-Match) is
@@ -5622,56 +4215,27 @@ mod tests {
         let raw = EffectThenErr::new();
         let path = ObjectPath::from("db/exports/vol/export.json");
         arm(&raw.landed_then_resent);
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec())
-            .await
-            .expect("create landed, re-send got AlreadyExists");
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":1}".to_vec()).await.expect("create landed, re-send got AlreadyExists");
         arm(&raw.landed_then_resent);
-        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec())
-            .await
-            .expect("update landed, re-send got Precondition");
-        assert_eq!(
-            &raw.get(&path).await.unwrap().bytes().await.unwrap()[..],
-            b"{\"a\":2}"
-        );
+        put_json_guarded(raw.as_ref(), &path, b"{\"a\":2}".to_vec()).await.expect("update landed, re-send got Precondition");
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":2}");
     }
 
     /// A delete that took effect and answered 503 is done on the retry (404 is success), for every key a purge deletes.
     #[tokio::test]
     async fn a_delete_that_took_effect_and_errored_is_done_on_the_retry() {
         let raw = EffectThenErr::new();
-        let store =
-            ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.seed_manifest("vol", manifest_at(1, 0)).await.unwrap();
         arm(&raw.effect_then_err);
         store.delete_manifest("db", "vol").await.unwrap_err();
-        store
-            .delete_manifest("db", "vol")
-            .await
-            .expect("already gone is done");
-        store
-            .put_snapshot("vol", 0x7e57u128, 7, b"s".to_vec())
-            .await
-            .unwrap();
-        store
-            .put_snapshot_owner("vol", 0x7e57u128, "own", 7)
-            .await
-            .unwrap();
+        store.delete_manifest("db", "vol").await.expect("already gone is done");
+        store.put_snapshot("vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
+        store.put_snapshot_owner("vol", 0x7e57u128, "own", 7).await.unwrap();
         arm(&raw.effect_then_err);
-        store
-            .delete_snapshot("vol", 0x7e57u128, 7)
-            .await
-            .unwrap_err();
-        store
-            .delete_snapshot("vol", 0x7e57u128, 7)
-            .await
-            .expect("already gone is done");
-        assert!(
-            store
-                .list_snapshots_owned("vol", 0x7e57u128, "own")
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        store.delete_snapshot("vol", 0x7e57u128, 7).await.unwrap_err();
+        store.delete_snapshot("vol", 0x7e57u128, 7).await.expect("already gone is done");
+        assert!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap().is_empty());
     }
 
     /// OCI-8 (`mut_oci8_today`), the path every CLI bless takes: a base is published into a free name, the same content under another fence stamp
@@ -5680,35 +4244,11 @@ mod tests {
     async fn a_bless_publishes_a_base_without_replacing_another_writers() {
         use glidefs_kernels::promote_base::Promote;
         let store = test_store("db");
-        let (first, other) = (
-            manifest_at(1, 0),
-            VolumeManifest::new(2 << 20, 4096).serialize().unwrap(),
-        );
-        assert_eq!(
-            store
-                .publish_base("bases/x", first.clone())
-                .await
-                .unwrap()
-                .0,
-            Promote::Publish
-        );
-        assert_eq!(
-            store.publish_base("bases/x", other).await.unwrap().0,
-            Promote::Conflict
-        );
-        assert_eq!(
-            store.get_manifest("bases/x").await.unwrap().unwrap().0,
-            first,
-            "another writer's base was replaced"
-        );
-        assert_eq!(
-            store
-                .publish_base("bases/x", manifest_at(9, 3))
-                .await
-                .unwrap()
-                .0,
-            Promote::AlreadyThere
-        );
+        let (first, other) = (manifest_at(1, 0), VolumeManifest::new(2 << 20, 4096).serialize().unwrap());
+        assert_eq!(store.publish_base("bases/x", first.clone()).await.unwrap().0, Promote::Publish);
+        assert_eq!(store.publish_base("bases/x", other).await.unwrap().0, Promote::Conflict);
+        assert_eq!(store.get_manifest("bases/x").await.unwrap().unwrap().0, first, "another writer's base was replaced");
+        assert_eq!(store.publish_base("bases/x", manifest_at(9, 3)).await.unwrap().0, Promote::AlreadyThere);
     }
 
     /// A store whose PUT takes `delay` (tokio time: a paused clock advances through it) and then lands.
@@ -5726,53 +4266,29 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for SlowPut {
-        async fn put_opts(
-            &self,
-            l: &ObjectPath,
-            p: PutPayload,
-            o: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
             tokio::time::sleep(self.delay).await;
             self.inner.put_opts(l, p, o).await
         }
-        async fn put_multipart_opts(
-            &self,
-            l: &ObjectPath,
-            o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(l, o).await
         }
-        async fn get_opts(
-            &self,
-            l: &ObjectPath,
-            o: GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(l, o).await
         }
         async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(l).await
         }
-        fn list(
-            &self,
-            p: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(p)
         }
-        async fn list_with_delimiter(
-            &self,
-            p: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(p).await
         }
         async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(a, b).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            a: &ObjectPath,
-            b: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
     }
@@ -5790,33 +4306,14 @@ mod tests {
         let before = count(Leak::BlessExpired);
         let expired = ((now - ttl - 1) << 16) | 1;
         store.claim_base("bases/x", expired).await.unwrap();
-        let r = store
-            .publish_base_as("bases/x", manifest_at(1, 0), Some(expired))
-            .await;
-        assert!(
-            matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))),
-            "{r:?}"
-        );
-        assert!(
-            store.get_manifest("bases/x").await.unwrap().is_none(),
-            "an expired scratch wrote its base"
-        );
-        assert_eq!(
-            count(Leak::BlessExpired),
-            before + 1,
-            "the refusal is counted"
-        );
+        let r = store.publish_base_as("bases/x", manifest_at(1, 0), Some(expired)).await;
+        assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
+        assert!(store.get_manifest("bases/x").await.unwrap().is_none(), "an expired scratch wrote its base");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
         // A live one, on a name of its own, publishes over its claim.
         let live = ((now - 60_000) << 16) | 2;
         store.claim_base("bases/y", live).await.unwrap();
-        assert_eq!(
-            store
-                .publish_base_as("bases/y", manifest_at(1, 0), Some(live))
-                .await
-                .unwrap()
-                .0,
-            Promote::Publish
-        );
+        assert_eq!(store.publish_base_as("bases/y", manifest_at(1, 0), Some(live)).await.unwrap().0, Promote::Publish);
     }
 
     /// A publish PUT that has not ended within [`SCRATCH_PUBLISH_BUDGET`] (half the margin) is abandoned and reported, loudly and counted: it may
@@ -5827,42 +4324,15 @@ mod tests {
         use crate::failloud::{Leak, count};
         use glidefs_kernels::promote_base::Promote;
         let token = (crate::block::lease::now_ms() << 16) | 1;
-        let slow = ContentStore::new_for_test(
-            Arc::new(SlowPut {
-                inner: InMemory::new(),
-                delay: SCRATCH_PUBLISH_BUDGET * 2,
-            }),
-            "db",
-        );
+        let slow = ContentStore::new_for_test(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET * 2 }), "db");
         slow.claim_base("bases/x", token).await.unwrap();
         let before = count(Leak::BlessExpired);
-        let r = slow
-            .publish_base_as("bases/x", manifest_at(1, 0), Some(token))
-            .await;
-        assert!(
-            matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))),
-            "{r:?}"
-        );
-        assert_eq!(
-            count(Leak::BlessExpired),
-            before + 1,
-            "the abandoned publish is counted"
-        );
-        let fast = ContentStore::new_for_test(
-            Arc::new(SlowPut {
-                inner: InMemory::new(),
-                delay: SCRATCH_PUBLISH_BUDGET / 2,
-            }),
-            "db",
-        );
+        let r = slow.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await;
+        assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the abandoned publish is counted");
+        let fast = ContentStore::new_for_test(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET / 2 }), "db");
         fast.claim_base("bases/x", token).await.unwrap();
-        assert_eq!(
-            fast.publish_base_as("bases/x", manifest_at(1, 0), Some(token))
-                .await
-                .unwrap()
-                .0,
-            Promote::Publish
-        );
+        assert_eq!(fast.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await.unwrap().0, Promote::Publish);
     }
 
     /// A store that deletes `armed` just before a PUT of it lands: the collector's reap (a DELETE) that falls between a PUT being sent and arriving.
@@ -5880,56 +4350,32 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for ReapOnPut {
-        async fn put_opts(
-            &self,
-            l: &ObjectPath,
-            p: PutPayload,
-            o: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
             let reap = self.armed.lock().take_if(|a| a == l);
             if reap.is_some() {
                 self.inner.delete(l).await?;
             }
             self.inner.put_opts(l, p, o).await
         }
-        async fn put_multipart_opts(
-            &self,
-            l: &ObjectPath,
-            o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(l, o).await
         }
-        async fn get_opts(
-            &self,
-            l: &ObjectPath,
-            o: GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(l, o).await
         }
         async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(l).await
         }
-        fn list(
-            &self,
-            p: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(p)
         }
-        async fn list_with_delimiter(
-            &self,
-            p: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(p).await
         }
         async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(a, b).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            a: &ObjectPath,
-            b: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
     }
@@ -5941,41 +4387,19 @@ mod tests {
     async fn a_base_put_that_lands_after_the_claim_was_reaped_is_refused() {
         use crate::failloud::{Leak, count};
         let token = (crate::block::lease::now_ms() << 16) | 1;
-        let inner = Arc::new(ReapOnPut {
-            inner: InMemory::new(),
-            armed: parking_lot::Mutex::new(None),
-        });
+        let inner = Arc::new(ReapOnPut { inner: InMemory::new(), armed: parking_lot::Mutex::new(None) });
         let store = ContentStore::new_for_test(Arc::clone(&inner) as Arc<dyn ObjectStore>, "db");
         store.claim_base("bases/x", token).await.unwrap();
         *inner.armed.lock() = Some(ObjectPath::from("db/manifests/bases/x"));
         let before = count(Leak::BlessExpired);
-        let r = store
-            .publish_base_as("bases/x", manifest_at(1, 0), Some(token))
-            .await;
-        assert!(
-            matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))),
-            "{r:?}"
-        );
-        assert_eq!(
-            count(Leak::BlessExpired),
-            before + 1,
-            "the refusal is counted"
-        );
-        assert!(
-            store.get_manifest("bases/x").await.unwrap().is_none(),
-            "a PUT that arrived after the reap left a base"
-        );
+        let r = store.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await;
+        assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
+        assert!(store.get_manifest("bases/x").await.unwrap().is_none(), "a PUT that arrived after the reap left a base");
         // The name is free again: a rerun (a fresh token) claims it and publishes.
         let rerun = token + 1;
         store.claim_base("bases/x", rerun).await.unwrap();
-        assert_eq!(
-            store
-                .publish_base_as("bases/x", manifest_at(1, 0), Some(rerun))
-                .await
-                .unwrap()
-                .0,
-            glidefs_kernels::promote_base::Promote::Publish
-        );
+        assert_eq!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(rerun)).await.unwrap().0, glidefs_kernels::promote_base::Promote::Publish);
     }
 
     /// A scratch whose claim was reaped before it read the name writes nothing (`promote_base::Put::Refused`), and one whose claim another bless
@@ -5983,32 +4407,14 @@ mod tests {
     #[tokio::test]
     async fn a_scratch_without_its_claim_publishes_nothing() {
         let store = test_store("db");
-        let (a, b) = (
-            (crate::block::lease::now_ms() << 16) | 1,
-            (crate::block::lease::now_ms() << 16) | 2,
-        );
+        let (a, b) = ((crate::block::lease::now_ms() << 16) | 1, (crate::block::lease::now_ms() << 16) | 2);
         // No claim at all (reaped): refused.
-        assert!(matches!(
-            store
-                .publish_base_as("bases/x", manifest_at(1, 0), Some(a))
-                .await,
-            Err(ContentStoreError::ScratchMayNotPublish(..))
-        ));
+        assert!(matches!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(a)).await, Err(ContentStoreError::ScratchMayNotPublish(..))));
         assert!(store.get_manifest("bases/x").await.unwrap().is_none());
         // Another bless holds the name: the second is refused its claim, and a publish over it is a conflict.
         store.claim_base("bases/x", a).await.unwrap();
-        assert!(matches!(
-            store.claim_base("bases/x", b).await,
-            Err(ContentStoreError::BaseClaimed(_))
-        ));
-        assert_eq!(
-            store
-                .publish_base_as("bases/x", manifest_at(1, 0), Some(b))
-                .await
-                .unwrap()
-                .0,
-            glidefs_kernels::promote_base::Promote::Conflict
-        );
+        assert!(matches!(store.claim_base("bases/x", b).await, Err(ContentStoreError::BaseClaimed(_))));
+        assert_eq!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(b)).await.unwrap().0, glidefs_kernels::promote_base::Promote::Conflict);
         store.claim_base("bases/x", a).await.unwrap();
     }
 
@@ -6018,24 +4424,12 @@ mod tests {
     async fn a_claim_is_not_a_base_and_the_end_drops_only_its_own() {
         use glidefs_kernels::promote_base::Promote;
         let store = test_store("db");
-        let (a, b) = (
-            (crate::block::lease::now_ms() << 16) | 1,
-            (crate::block::lease::now_ms() << 16) | 2,
-        );
+        let (a, b) = ((crate::block::lease::now_ms() << 16) | 1, (crate::block::lease::now_ms() << 16) | 2);
         store.claim_base("bases/x", a).await.unwrap();
         assert!(store.get_manifest("bases/x").await.unwrap().is_none());
         assert!(store.get_base_object("bases/x").await.unwrap().is_none());
-        assert!(
-            !store.head_manifest("bases/x").await.unwrap(),
-            "a claimed name is no base"
-        );
-        assert!(
-            store
-                .head_fork_source(ForkSource::Manifest("bases/x"))
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(!store.head_manifest("bases/x").await.unwrap(), "a claimed name is no base");
+        assert!(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap().is_none());
         // Another token's drop leaves it; its own deletes it.
         store.drop_base_claim("bases/x", b).await.unwrap();
         assert!(store.get_bless_slot("bases/x").await.unwrap().is_some());
@@ -6044,25 +4438,11 @@ mod tests {
         store.drop_base_claim("bases/x", a).await.unwrap();
         // A published base is never dropped, and a rerun over it takes no claim.
         store.claim_base("bases/y", a).await.unwrap();
-        assert_eq!(
-            store
-                .publish_base_as("bases/y", manifest_at(1, 0), Some(a))
-                .await
-                .unwrap()
-                .0,
-            Promote::Publish
-        );
+        assert_eq!(store.publish_base_as("bases/y", manifest_at(1, 0), Some(a)).await.unwrap().0, Promote::Publish);
         store.drop_base_claim("bases/y", a).await.unwrap();
         assert!(store.get_manifest("bases/y").await.unwrap().is_some());
         store.claim_base("bases/y", b).await.unwrap();
-        assert_eq!(
-            store
-                .publish_base_as("bases/y", manifest_at(1, 0), Some(b))
-                .await
-                .unwrap()
-                .0,
-            Promote::AlreadyThere
-        );
+        assert_eq!(store.publish_base_as("bases/y", manifest_at(1, 0), Some(b)).await.unwrap().0, Promote::AlreadyThere);
         assert!(store.head_manifest("bases/y").await.unwrap());
     }
 
@@ -6074,10 +4454,7 @@ mod tests {
         let token = (crate::block::lease::now_ms() << 16) | 1;
         store.claim_base("bases/x", token).await.unwrap();
         store.end_scratch("db", "bless-oci-x").await.unwrap();
-        assert!(
-            store.get_bless_slot("bases/x").await.unwrap().is_none(),
-            "the claim outlived the scratch"
-        );
+        assert!(store.get_bless_slot("bases/x").await.unwrap().is_none(), "the claim outlived the scratch");
         store.end_scratch("db", "bless-oci-x").await.unwrap();
         // A store whose conditional DELETE fails cannot drop it: the end fails, loudly, with the marker still held.
         struct Down;
@@ -6090,16 +4467,9 @@ mod tests {
         let mut stuck = test_store("db/exports/p");
         stuck.cond_delete = Arc::new(Down);
         stuck.claim_base("bases/z", token).await.unwrap();
-        stuck
-            .pending_markers
-            .lock()
-            .push((ObjectPath::from("db/exports/p/chunks/0/m.mk"), 0, 1));
+        stuck.pending_markers.lock().push((ObjectPath::from("db/exports/p/chunks/0/m.mk"), 0, 1));
         assert!(stuck.end_scratch("db", "bless-oci-z").await.is_err());
-        assert_eq!(
-            stuck.pending_markers.lock().len(),
-            1,
-            "markers were released with the claim standing"
-        );
+        assert_eq!(stuck.pending_markers.lock().len(), 1, "markers were released with the claim standing");
         assert!(stuck.get_bless_slot("bases/z").await.unwrap().is_some());
     }
 
@@ -6109,8 +4479,8 @@ mod tests {
     #[tokio::test]
     async fn a_promoted_base_carries_its_attempts_nonce_and_is_deleted_only_at_its_version() {
         use crate::block::base_trailer::derived_nonce;
-        use crate::metastore::CondDelete;
         use glidefs_kernels::promote_plan::Guard;
+        use crate::metastore::CondDelete;
         struct Cd(Arc<dyn ObjectStore>);
         #[async_trait::async_trait]
         impl CondDelete for Cd {
@@ -6118,130 +4488,47 @@ mod tests {
                 match self.0.head(key).await {
                     Err(object_store::Error::NotFound { .. }) => Ok(true),
                     Err(e) => Err(e.to_string()),
-                    Ok(m) if m.e_tag.as_deref() == Some(etag) => self
-                        .0
-                        .delete(key)
-                        .await
-                        .map(|()| true)
-                        .map_err(|e| e.to_string()),
+                    Ok(m) if m.e_tag.as_deref() == Some(etag) => self.0.delete(key).await.map(|()| true).map_err(|e| e.to_string()),
                     Ok(_) => Ok(false),
                 }
             }
         }
         let store = test_store("db");
         let cd = Cd(Arc::clone(&store.object_store));
-        let src = || crate::block::base_trailer::Source {
-            vol: "vol".to_string(),
-            inc: 0x7e57,
-            seq: 1,
-        };
+        let src = || crate::block::base_trailer::Source { vol: "vol".to_string(), inc: 0x7e57, seq: 1 };
         let manifest = manifest_at(1, 0);
-        let (mine, theirs) = (
-            derived_nonce("p", "img", "a"),
-            derived_nonce("p", "img", "b"),
-        );
-        let BaseCreate::Landed(Some(etag)) = store
-            .create_base("bases/img", &manifest, &mine, &src())
-            .await
-            .unwrap()
-        else {
-            panic!("the PUT lands")
-        };
-        assert_eq!(
-            store
-                .create_base("bases/img", &manifest, &theirs, &src())
-                .await
-                .unwrap(),
-            BaseCreate::Refused,
-            "create-only"
-        );
-        assert_eq!(
-            store.get_manifest("bases/img").await.unwrap().unwrap().0,
-            manifest,
-            "decoders see no trailer"
-        );
-        VolumeManifest::deserialize(&store.get_manifest("bases/img").await.unwrap().unwrap().0)
-            .unwrap();
+        let (mine, theirs) = (derived_nonce("p", "img", "a"), derived_nonce("p", "img", "b"));
+        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine, &src()).await.unwrap() else { panic!("the PUT lands") };
+        assert_eq!(store.create_base("bases/img", &manifest, &theirs, &src()).await.unwrap(), BaseCreate::Refused, "create-only");
+        assert_eq!(store.get_manifest("bases/img").await.unwrap().unwrap().0, manifest, "decoders see no trailer");
+        VolumeManifest::deserialize(&store.get_manifest("bases/img").await.unwrap().unwrap().0).unwrap();
         let (raw, nonce, got) = store.get_base_object("bases/img").await.unwrap().unwrap();
-        assert_eq!(
-            (nonce, got.as_deref(), raw.len() > manifest.len()),
-            (Some(mine), Some(etag.as_str()), true)
-        );
-        assert!(
-            !store
-                .delete_base_if(&cd, "bases/img", Guard::IfEtag, "\"not-the-version\"")
-                .await
-                .unwrap(),
-            "another version: left"
-        );
+        assert_eq!((nonce, got.as_deref(), raw.len() > manifest.len()), (Some(mine), Some(etag.as_str()), true));
+        assert!(!store.delete_base_if(&cd, "bases/img", Guard::IfEtag, "\"not-the-version\"").await.unwrap(), "another version: left");
         assert!(store.head_manifest("bases/img").await.unwrap());
-        assert!(
-            store
-                .delete_base_if(&cd, "bases/img", Guard::IfEtag, &etag)
-                .await
-                .unwrap(),
-            "its own version: removed"
-        );
+        assert!(store.delete_base_if(&cd, "bases/img", Guard::IfEtag, &etag).await.unwrap(), "its own version: removed");
         assert!(!store.head_manifest("bases/img").await.unwrap());
-        assert!(
-            store
-                .delete_base_if(&cd, "bases/img", Guard::IfEtag, &etag)
-                .await
-                .unwrap(),
-            "already gone: Ok"
-        );
+        assert!(store.delete_base_if(&cd, "bases/img", Guard::IfEtag, &etag).await.unwrap(), "already gone: Ok");
     }
 
     #[tokio::test]
     async fn a_reblessed_base_changes_its_etag() {
         let store = test_store("db");
-        store
-            .replace_manifest("bases/x", manifest_at(1, 0))
-            .await
-            .unwrap();
+        store.replace_manifest("bases/x", manifest_at(1, 0)).await.unwrap();
         let first = store.get_manifest_object("bases/x").await.unwrap().unwrap();
         let seen = |head: Option<Option<String>>| fork_source_verdict(first.version(), &head);
-        assert_eq!(
-            seen(
-                store
-                    .head_fork_source(ForkSource::Manifest("bases/x"))
-                    .await
-                    .unwrap()
-            ),
-            glidefs_kernels::copy_verdict::Verdict::Commit
-        );
-        store
-            .replace_manifest("bases/x", manifest_at(2, 0))
-            .await
-            .unwrap();
-        assert_eq!(
-            seen(
-                store
-                    .head_fork_source(ForkSource::Manifest("bases/x"))
-                    .await
-                    .unwrap()
-            ),
-            glidefs_kernels::copy_verdict::Verdict::Refuse(
-                glidefs_kernels::copy_verdict::Why::SourceChanged
-            )
-        );
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Commit);
+        store.replace_manifest("bases/x", manifest_at(2, 0)).await.unwrap();
+        assert_eq!(seen(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap()), glidefs_kernels::copy_verdict::Verdict::Refuse(glidefs_kernels::copy_verdict::Why::SourceChanged));
     }
 
     /// A manifest the store cannot decode is never published (an empty marker set would release nothing and the bytes would be unreadable).
     #[tokio::test]
     async fn an_undecodable_manifest_is_refused_before_it_is_published() {
         let store = test_store("db/exports/vol");
-        let r = store
-            .replace_manifest_published("vol", b"not a manifest".to_vec())
-            .await;
-        assert!(
-            matches!(r, Err(ContentStoreError::Undecodable(_))),
-            "got {r:?}"
-        );
-        assert!(
-            !store.head_manifest("vol").await.unwrap(),
-            "nothing was written"
-        );
+        let r = store.replace_manifest_published("vol", b"not a manifest".to_vec()).await;
+        assert!(matches!(r, Err(ContentStoreError::Undecodable(_))), "got {r:?}");
+        assert!(!store.head_manifest("vol").await.unwrap(), "nothing was written");
     }
 
     /// A pending-publish marker that cannot be removed is counted and kept for the next publish, which removes it.
@@ -6250,48 +4537,25 @@ mod tests {
         use crate::block::block_map::{blake3_128, lz4_compress};
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new(".mk"));
-        let store =
-            ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
         let data = vec![7u8; 4096];
-        let blocks = vec![(
-            blake3_128(&data),
-            0u32,
-            bytes::Bytes::from(lz4_compress(&data)),
-        )];
-        let (pack, _) = store
-            .stream_chunk_pack(3, 0xab, blocks, 4096, &PublishOwner::new("t", 0, 0))
-            .await
-            .unwrap();
-        let marker_count = || {
-            futures::executor::block_on(async {
-                use futures::TryStreamExt;
-                let keys: Vec<_> = fail.inner.list(None).try_collect().await.unwrap();
-                keys.iter()
-                    .filter(|m| m.location.as_ref().ends_with(".mk"))
-                    .count()
-            })
-        };
+        let blocks = vec![(blake3_128(&data), 0u32, bytes::Bytes::from(lz4_compress(&data)))];
+        let (pack, _) = store.stream_chunk_pack(3, 0xab, blocks, 4096, &PublishOwner::new("t", 0, 0)).await.unwrap();
+        let marker_count = || futures::executor::block_on(async {
+            use futures::TryStreamExt;
+            let keys: Vec<_> = fail.inner.list(None).try_collect().await.unwrap();
+            keys.iter().filter(|m| m.location.as_ref().ends_with(".mk")).count()
+        });
         assert_eq!(marker_count(), 1, "the upload left its marker");
         let before = count(Leak::PendingMarker);
         let ticket = store.begin_publish();
-        store
-            .end_publish(ticket, &[(3, PackRef::Chunk(pack))])
-            .await;
-        assert!(
-            count(Leak::PendingMarker) > before,
-            "a failed marker delete is counted"
-        );
+        store.end_publish(ticket, &[(3, PackRef::Chunk(pack))]).await;
+        assert!(count(Leak::PendingMarker) > before, "a failed marker delete is counted");
         assert_eq!(marker_count(), 1, "and the marker stays");
         fail.heal();
         let ticket = store.begin_publish();
-        store
-            .end_publish(ticket, &[(3, PackRef::Chunk(pack))])
-            .await;
-        assert_eq!(
-            marker_count(),
-            0,
-            "the next publish naming the pack removes it"
-        );
+        store.end_publish(ticket, &[(3, PackRef::Chunk(pack))]).await;
+        assert_eq!(marker_count(), 0, "the next publish naming the pack removes it");
     }
 
     /// An object store that fails the next `fail_pack_puts` PUTs of a pack and the next `fail_mk_deletes` deletes of a marker.
@@ -6305,9 +4569,7 @@ mod tests {
     impl MarkerFaultStore {
         fn take(counter: &std::sync::atomic::AtomicU32) -> bool {
             use std::sync::atomic::Ordering::SeqCst;
-            counter
-                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                .is_ok()
+            counter.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok()
         }
     }
 
@@ -6319,64 +4581,34 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for MarkerFaultStore {
-        async fn put_opts(
-            &self,
-            location: &ObjectPath,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
             if location.as_ref().ends_with(".pack") && Self::take(&self.fail_pack_puts) {
-                return Err(object_store::Error::Generic {
-                    store: "MarkerFaultStore",
-                    source: Box::new(std::io::Error::other("503 SlowDown")),
-                });
+                return Err(object_store::Error::Generic { store: "MarkerFaultStore", source: Box::new(std::io::Error::other("503 SlowDown")) });
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(
-            &self,
-            location: &ObjectPath,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &ObjectPath,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &ObjectPath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
             if location.as_ref().ends_with(".mk") && Self::take(&self.fail_mk_deletes) {
-                return Err(object_store::Error::Generic {
-                    store: "MarkerFaultStore",
-                    source: Box::new(std::io::Error::other("500 InternalError")),
-                });
+                return Err(object_store::Error::Generic { store: "MarkerFaultStore", source: Box::new(std::io::Error::other("500 InternalError")) });
             }
             self.inner.delete(location).await
         }
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(from, to).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
     }
@@ -6387,62 +4619,29 @@ mod tests {
     #[tokio::test]
     async fn a_marker_whose_delete_failed_is_deleted_by_the_next_publish() {
         use futures::TryStreamExt;
-        let fault = Arc::new(MarkerFaultStore {
-            inner: InMemory::new(),
-            fail_pack_puts: 1.into(),
-            fail_mk_deletes: 1.into(),
-        });
-        let store = ContentStore::new_for_test(
-            Arc::clone(&fault) as Arc<dyn ObjectStore>,
-            "db/exports/vol",
-        );
+        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into() });
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         let chunk_size: u32 = 128 * 1024;
         let data = vec![7u8; chunk_size as usize];
-        let blocks = vec![(
-            crate::block::block_map::blake3_128(&data),
-            0u32,
-            bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)),
-        )];
+        let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
         let markers = |fault: &Arc<MarkerFaultStore>| {
             let fault = Arc::clone(fault);
             async move {
                 let all: Vec<_> = fault.inner.list(None).try_collect().await.unwrap();
-                all.into_iter()
-                    .filter(|m| m.location.as_ref().ends_with(".mk"))
-                    .count()
+                all.into_iter().filter(|m| m.location.as_ref().ends_with(".mk")).count()
             }
         };
 
-        let failed = store
-            .stream_chunk_pack(
-                0,
-                0xabc,
-                blocks,
-                chunk_size,
-                &PublishOwner::new("vol", 1, 1),
-            )
-            .await;
+        let failed = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await;
         assert!(failed.is_err(), "the pack PUT was refused");
-        assert_eq!(
-            markers(&fault).await,
-            1,
-            "the marker's delete failed: it stands"
-        );
-        assert_eq!(
-            store.stranded_marker_count(),
-            1,
-            "and it is owed, not forgotten"
-        );
+        assert_eq!(markers(&fault).await, 1, "the marker's delete failed: it stands");
+        assert_eq!(store.stranded_marker_count(), 1, "and it is owed, not forgotten");
         assert_eq!(owed_markers(), 1, "and the process gauge shows it");
 
         // The next publish (any manifest PUT) deletes it.
         let ticket = store.begin_publish();
         store.end_publish(ticket, &[]).await;
-        assert_eq!(
-            markers(&fault).await,
-            0,
-            "the owed marker is gone after the next publish: nothing is left to pin the pack"
-        );
+        assert_eq!(markers(&fault).await, 0, "the owed marker is gone after the next publish: nothing is left to pin the pack");
         assert_eq!(store.stranded_marker_count(), 0);
         assert_eq!(owed_markers(), 0, "and the gauge drains with it");
     }
@@ -6458,12 +4657,7 @@ mod tests {
     }
     impl JsonFault {
         fn new() -> Self {
-            Self {
-                inner: InMemory::new(),
-                racer: false.into(),
-                refuse: std::sync::Mutex::new(None),
-                body_reads: 0.into(),
-            }
+            Self { inner: InMemory::new(), racer: false.into(), refuse: std::sync::Mutex::new(None), body_reads: 0.into() }
         }
     }
     impl std::fmt::Display for JsonFault {
@@ -6473,64 +4667,37 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ObjectStore for JsonFault {
-        async fn put_opts(
-            &self,
-            l: &ObjectPath,
-            p: PutPayload,
-            o: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
             if let Some(e) = self.refuse.lock().unwrap().take() {
                 return Err(e);
             }
             if self.racer.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                self.inner
-                    .put(l, PutPayload::from_static(b"{\"theirs\":1}"))
-                    .await?;
+                self.inner.put(l, PutPayload::from_static(b"{\"theirs\":1}")).await?;
             }
             self.inner.put_opts(l, p, o).await
         }
-        async fn put_multipart_opts(
-            &self,
-            l: &ObjectPath,
-            o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(l, o).await
         }
-        async fn get_opts(
-            &self,
-            l: &ObjectPath,
-            o: GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
             if !o.head {
-                self.body_reads
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.body_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             self.inner.get_opts(l, o).await
         }
         async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(l).await
         }
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(from, to).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
     }
@@ -6559,17 +4726,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for CollectorBetweenPutAndList {
-        async fn put_opts(
-            &self,
-            location: &ObjectPath,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+        async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> object_store::Result<object_store::PutResult> {
             let r = self.inner.put_opts(location, payload, opts).await;
-            if r.is_ok()
-                && location.as_ref().ends_with(".pack")
-                && MarkerFaultStore::take(&self.deletes)
-            {
+            if r.is_ok() && location.as_ref().ends_with(".pack") && MarkerFaultStore::take(&self.deletes) {
                 self.inner.delete(location).await?;
                 let claim = self.claim.lock().take();
                 if let Some(claim) = claim {
@@ -6578,44 +4737,25 @@ mod tests {
             }
             r
         }
-        async fn put_multipart_opts(
-            &self,
-            location: &ObjectPath,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(&self, location: &ObjectPath, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(
-            &self,
-            location: &ObjectPath,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(&self, location: &ObjectPath, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(location).await
         }
-        fn list(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+        fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(
-            &self,
-            prefix: Option<&ObjectPath>,
-        ) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(from, to).await
         }
-        async fn copy_if_not_exists(
-            &self,
-            from: &ObjectPath,
-            to: &ObjectPath,
-        ) -> object_store::Result<()> {
+        async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(from, to).await
         }
     }
@@ -6628,20 +4768,11 @@ mod tests {
         let path = ObjectPath::from("db/exports/vol/export.json");
         raw.racer.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
-        assert!(
-            matches!(r, Err(ContentStoreError::PreconditionFailed(_))),
-            "create-only: {r:?}"
-        );
+        assert!(matches!(r, Err(ContentStoreError::PreconditionFailed(_))), "create-only: {r:?}");
         raw.racer.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = put_json_guarded(&raw, &path, b"{\"a\":2}".to_vec()).await;
-        assert!(
-            matches!(r, Err(ContentStoreError::PreconditionFailed(_))),
-            "if-match: {r:?}"
-        );
-        assert_eq!(
-            &raw.get(&path).await.unwrap().bytes().await.unwrap()[..],
-            b"{\"theirs\":1}"
-        );
+        assert!(matches!(r, Err(ContentStoreError::PreconditionFailed(_))), "if-match: {r:?}");
+        assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"theirs\":1}");
     }
 
     /// A create-only PUT refused while the key reads absent lost to a concurrent DELETE (S3's 409): reported as that, nothing written, not
@@ -6650,22 +4781,10 @@ mod tests {
     async fn a_create_refused_with_the_key_deleted_is_reported_deleted() {
         let raw = JsonFault::new();
         let path = ObjectPath::from("db/exports/vol/export.json");
-        *raw.refuse.lock().unwrap() = Some(object_store::Error::AlreadyExists {
-            path: path.to_string(),
-            source: "409 ConditionalRequestConflict".into(),
-        });
+        *raw.refuse.lock().unwrap() = Some(object_store::Error::AlreadyExists { path: path.to_string(), source: "409 ConditionalRequestConflict".into() });
         let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
-        assert!(
-            matches!(r, Err(ContentStoreError::DeletedDuringPut(_))),
-            "{r:?}"
-        );
-        assert!(
-            matches!(
-                raw.get(&path).await,
-                Err(object_store::Error::NotFound { .. })
-            ),
-            "the deleted key is not re-created"
-        );
+        assert!(matches!(r, Err(ContentStoreError::DeletedDuringPut(_))), "{r:?}");
+        assert!(matches!(raw.get(&path).await, Err(object_store::Error::NotFound { .. })), "the deleted key is not re-created");
     }
 
     /// A definite error (403) is returned as it is and the key is never read back (`mut_json_definite_rereads`).
@@ -6673,50 +4792,22 @@ mod tests {
     async fn a_definite_put_error_is_not_read_back() {
         let raw = JsonFault::new();
         let path = ObjectPath::from("db/exports/vol/export.json");
-        *raw.refuse.lock().unwrap() = Some(object_store::Error::PermissionDenied {
-            path: path.to_string(),
-            source: "403 AccessDenied".into(),
-        });
+        *raw.refuse.lock().unwrap() = Some(object_store::Error::PermissionDenied { path: path.to_string(), source: "403 AccessDenied".into() });
         let r = put_json_guarded(&raw, &path, b"{\"a\":1}".to_vec()).await;
-        assert!(
-            matches!(
-                r,
-                Err(ContentStoreError::ObjectStore(
-                    object_store::Error::PermissionDenied { .. }
-                ))
-            ),
-            "{r:?}"
-        );
+        assert!(matches!(r, Err(ContentStoreError::ObjectStore(object_store::Error::PermissionDenied { .. }))), "{r:?}");
         assert_eq!(raw.body_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     fn collector_store(deletes: u32) -> (Arc<CollectorBetweenPutAndList>, ContentStore) {
-        let fault = Arc::new(CollectorBetweenPutAndList {
-            inner: InMemory::new(),
-            deletes: deletes.into(),
-            claim: parking_lot::Mutex::new(None),
-        });
-        let store = ContentStore::new_for_test(
-            Arc::clone(&fault) as Arc<dyn ObjectStore>,
-            "db/exports/vol",
-        );
+        let fault = Arc::new(CollectorBetweenPutAndList { inner: InMemory::new(), deletes: deletes.into(), claim: parking_lot::Mutex::new(None) });
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         (fault, store)
     }
 
-    fn one_chunk() -> (
-        u32,
-        Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)>,
-    ) {
+    fn one_chunk() -> (u32, Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)>) {
         let chunk_size: u32 = 128 * 1024;
         let data = vec![9u8; chunk_size as usize];
-        (
-            chunk_size,
-            vec![(
-                crate::block::block_map::blake3_128(&data),
-                0u32,
-                bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)),
-            )],
-        )
+        (chunk_size, vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))])
     }
 
     /// The exact schedule (gc_liveness `WUp`, a collector's delete and claim drop, `WCheck` free, `WHead`): the writer uploads, a collector that
@@ -6729,33 +4820,11 @@ mod tests {
         let (chunk_size, blocks) = one_chunk();
         store.claim_pack(0, 0xabc, 7).await.unwrap();
         *fault.claim.lock() = Some(store.list_claims(0, 0xabc).await.unwrap().remove(0).0);
-        let (id, entries) = store
-            .stream_chunk_pack(
-                0,
-                0xabc,
-                blocks,
-                chunk_size,
-                &PublishOwner::new("vol", 1, 1),
-            )
-            .await
-            .unwrap();
+        let (id, entries) = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await.unwrap();
         assert_eq!(id, 0xabc, "no claim stood at the listing: the content id");
         assert!(!entries.is_empty());
-        assert!(
-            fault
-                .inner
-                .head(&ObjectPath::from(format!(
-                    "db/exports/vol/chunks/0000/{id:016x}.pack"
-                )))
-                .await
-                .is_ok(),
-            "the pack the entries name is stored"
-        );
-        assert_eq!(
-            store.list_markers(0, id).await.unwrap().len(),
-            1,
-            "the writer's marker stands until its manifest is published"
-        );
+        assert!(fault.inner.head(&ObjectPath::from(format!("db/exports/vol/chunks/0000/{id:016x}.pack"))).await.is_ok(), "the pack the entries name is stored");
+        assert_eq!(store.list_markers(0, id).await.unwrap().len(), 1, "the writer's marker stands until its manifest is published");
     }
 
     /// A collector that deletes the pack after every upload: the writer uploads `attempts::Site::PackReupload` times, then fails loud
@@ -6764,34 +4833,9 @@ mod tests {
     async fn a_pack_deleted_after_every_upload_fails_loud_and_leaves_no_marker() {
         let (fault, store) = collector_store(u32::MAX);
         let (chunk_size, blocks) = one_chunk();
-        let err = store
-            .stream_chunk_pack(
-                0,
-                0xabc,
-                blocks,
-                chunk_size,
-                &PublishOwner::new("vol", 1, 1),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ContentStoreError::PackMissing {
-                    chunk_idx: 0,
-                    pack_id: 0xabc
-                }
-            ),
-            "{err:?}"
-        );
-        assert!(
-            store.list_markers(0, 0xabc).await.unwrap().is_empty(),
-            "the marker is removed"
-        );
-        assert_eq!(
-            u32::MAX - fault.deletes.load(std::sync::atomic::Ordering::SeqCst),
-            glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::PackReupload),
-            "one upload per try"
-        );
+        let err = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await.unwrap_err();
+        assert!(matches!(err, ContentStoreError::PackMissing { chunk_idx: 0, pack_id: 0xabc }), "{err:?}");
+        assert!(store.list_markers(0, 0xabc).await.unwrap().is_empty(), "the marker is removed");
+        assert_eq!(u32::MAX - fault.deletes.load(std::sync::atomic::Ordering::SeqCst), glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::PackReupload), "one upload per try");
     }
 }

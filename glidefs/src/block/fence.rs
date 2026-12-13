@@ -25,10 +25,7 @@
 //! generation is refused whatever the revisions, and a token that caught up is
 //! admitted. instd's `recovery_kernel.rs` states the same lemmas over its twin.
 
-pub use glidefs_kernels::fence_kernel::{
-    Attach, Fence, PutMode, SyncStamp, adopt_seed, attach_fence, attach_install, attach_seize,
-    compose_token, fence_attach, fence_latch, sync_stamp,
-};
+pub use glidefs_kernels::fence_kernel::{Attach, Fence, PutMode, SyncStamp, adopt_seed, attach_fence, attach_install, attach_seize, compose_token, fence_attach, fence_latch, sync_stamp};
 
 #[cfg(test)]
 mod tests {
@@ -43,11 +40,7 @@ mod tests {
             for sr in POINTS {
                 for g in POINTS.into_iter().filter(|g| *g < sg) {
                     for r in POINTS {
-                        assert_eq!(
-                            fence_attach(sg, sr, g, r),
-                            Fence::Reject,
-                            "stored ({sg},{sr}) mine ({g},{r})"
-                        );
+                        assert_eq!(fence_attach(sg, sr, g, r), Fence::Reject, "stored ({sg},{sr}) mine ({g},{r})");
                     }
                 }
             }
@@ -63,11 +56,7 @@ mod tests {
                     for r in POINTS {
                         let up = g > sg || (g == sg && r >= sr);
                         let want = if up { Fence::Grant } else { Fence::Reject };
-                        assert_eq!(
-                            fence_attach(sg, sr, g, r),
-                            want,
-                            "stored ({sg},{sr}) mine ({g},{r})"
-                        );
+                        assert_eq!(fence_attach(sg, sr, g, r), want, "stored ({sg},{sr}) mine ({g},{r})");
                     }
                 }
             }
@@ -89,19 +78,11 @@ mod tests {
         let (f1, s1) = step(stored, lo);
         assert_eq!(f1, Fence::Grant);
         let (f2, s2) = step(s1, hi);
-        assert_eq!(
-            (f2, s2),
-            (Fence::Grant, hi),
-            "lower first, then higher: the higher holds"
-        );
+        assert_eq!((f2, s2), (Fence::Grant, hi), "lower first, then higher: the higher holds");
         let (g1, t1) = step(stored, hi);
         assert_eq!((g1, t1), (Fence::Grant, hi));
         let (g2, t2) = step(t1, lo);
-        assert_eq!(
-            (g2, t2),
-            (Fence::Reject, hi),
-            "higher first: the lower is refused and the holder stays"
-        );
+        assert_eq!((g2, t2), (Fence::Reject, hi), "higher first: the lower is refused and the holder stays");
     }
 
     /// An equal-token re-attach (and a `0/0` caller against an unfenced volume) is granted and stamps nothing.
@@ -125,38 +106,18 @@ mod tests {
                     for r in POINTS {
                         let up = g > sg || (g == sg && r >= sr);
                         match sync_stamp(sg, sr, g, r) {
-                            SyncStamp::Stamp {
-                                generation,
-                                lease_revision,
-                            } => {
-                                assert!(
-                                    up,
-                                    "stamped a lower token: stored ({sg},{sr}) held ({g},{r})"
-                                );
+                            SyncStamp::Stamp { generation, lease_revision } => {
+                                assert!(up, "stamped a lower token: stored ({sg},{sr}) held ({g},{r})");
                                 assert_eq!((generation, lease_revision), (g, r));
                             }
-                            SyncStamp::Fenced => assert!(
-                                !up,
-                                "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"
-                            ),
+                            SyncStamp::Fenced => assert!(!up, "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"),
                         }
                     }
                 }
             }
         }
-        assert_eq!(
-            sync_stamp(5, 3, 0, 0),
-            SyncStamp::Fenced,
-            "a restarted writer holding 0/0 against a stamped volume is refused"
-        );
-        assert_eq!(
-            sync_stamp(0, 0, 0, 0),
-            SyncStamp::Stamp {
-                generation: 0,
-                lease_revision: 0
-            },
-            "an unfenced volume syncs unfenced"
-        );
+        assert_eq!(sync_stamp(5, 3, 0, 0), SyncStamp::Fenced, "a restarted writer holding 0/0 against a stamped volume is refused");
+        assert_eq!(sync_stamp(0, 0, 0, 0), SyncStamp::Stamp { generation: 0, lease_revision: 0 }, "an unfenced volume syncs unfenced");
     }
 
     /// P.volume.glidefs-a-lost-race-writer-below-the-store-is-fenced (Verus: `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`):
@@ -168,19 +129,12 @@ mod tests {
                 for g in POINTS {
                     for r in POINTS {
                         let above = g > hg || (g == hg && r > hr);
-                        assert_eq!(
-                            fence_latch(hg, hr, g, r),
-                            above,
-                            "held ({hg},{hr}) store ({g},{r})"
-                        );
+                        assert_eq!(fence_latch(hg, hr, g, r), above, "held ({hg},{hr}) store ({g},{r})");
                     }
                 }
             }
         }
-        assert!(
-            fence_latch(0, 0, 5, 1),
-            "an unattached writer against a fenced volume latches"
-        );
+        assert!(fence_latch(0, 0, 5, 1), "an unattached writer against a fenced volume latches");
         assert!(!fence_latch(0, 0, 0, 0));
     }
 

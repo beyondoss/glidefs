@@ -202,10 +202,7 @@ mod tests {
         assert_eq!(det.record(0), None);
         assert_eq!(det.record(1), None);
         let boot_trigger = det.record(2);
-        assert!(
-            boot_trigger.is_some(),
-            "sequential boot should trigger readahead"
-        );
+        assert!(boot_trigger.is_some(), "sequential boot should trigger readahead");
 
         // Phase 2: Workload switches to random database I/O.
         // Each random access should NOT trigger readahead.

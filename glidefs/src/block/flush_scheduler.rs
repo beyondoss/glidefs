@@ -85,12 +85,7 @@ async fn flush_and_sync(
     let _flush_guard = cache.flush_lock().lock().await;
 
     match cache
-        .flush_packs(
-            content_store,
-            pack_index_cache,
-            volume_manifest,
-            Some(clean_cache),
-        )
+        .flush_packs(content_store, pack_index_cache, volume_manifest, Some(clean_cache))
         .await
     {
         Ok((stats, _seq_cutpoint)) => {
@@ -636,19 +631,14 @@ mod tests {
     /// next one that works truncates it.
     #[tokio::test]
     async fn a_failed_scheduler_checkpoint_is_counted() {
-        let (cache, _cs, _pic, _vm, _fn, _rx, _tx, metrics, _cc, _temp) =
-            test_scheduler_components().await;
+        let (cache, _cs, _pic, _vm, _fn, _rx, _tx, metrics, _cc, _temp) = test_scheduler_components().await;
         cache.write(0, &[1u8; 4096]).unwrap();
         cache.fail_directory_fsync(true);
         checkpoint_counted(&cache, &metrics, "test checkpoint").await;
         assert_eq!(metrics.snapshot().checkpoint_errors, 1);
         cache.fail_directory_fsync(false);
         checkpoint_counted(&cache, &metrics, "test checkpoint").await;
-        assert_eq!(
-            metrics.snapshot().checkpoint_errors,
-            1,
-            "a checkpoint that works is not an error"
-        );
+        assert_eq!(metrics.snapshot().checkpoint_errors, 1, "a checkpoint that works is not an error");
     }
 
     #[allow(clippy::type_complexity)]
@@ -684,9 +674,7 @@ mod tests {
 
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
-        cache
-            .hold_blank_head(&content_store, &volume_manifest)
-            .await;
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let flush_notify = Arc::new(Notify::new());
@@ -740,9 +728,7 @@ mod tests {
 
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
-        cache
-            .hold_blank_head(&content_store, &volume_manifest)
-            .await;
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let flush_notify = Arc::new(Notify::new());
@@ -763,18 +749,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_scheduler_shutdown() {
-        let (
-            cache,
-            content_store,
-            pack_index_cache,
-            volume_manifest,
-            flush_notify,
-            shutdown_rx,
-            shutdown_tx,
-            metrics,
-            clean_cache,
-            _temp,
-        ) = test_scheduler_components().await;
+        let (cache, content_store, pack_index_cache, volume_manifest, flush_notify, shutdown_rx, shutdown_tx, metrics, clean_cache, _temp) =
+            test_scheduler_components().await;
 
         let handle = tokio::spawn(async move {
             flush_scheduler(
@@ -824,7 +800,9 @@ mod tests {
         // Write DEFAULT_FLUSH_THRESHOLD dirty blocks
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xAA; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xAA; 128 * 1024])
+                .unwrap();
         }
         assert_eq!(
             cache_check.dirty_block_count(),
@@ -904,7 +882,9 @@ mod tests {
         // flush_notify.notify_one() — the scheduler must self-trigger.
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xCC; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xCC; 128 * 1024])
+                .unwrap();
         }
         assert_eq!(
             cache_check.dirty_block_count(),
@@ -924,7 +904,7 @@ mod tests {
                 metrics,
                 None,
                 DEFAULT_FLUSH_THRESHOLD, // auto-flush mode — startup must self-trigger
-                0,                       // compaction_cooldown (disabled in scheduler tests)
+                0, // compaction_cooldown (disabled in scheduler tests)
             )
             .await;
         });
@@ -977,7 +957,9 @@ mod tests {
         // Pre-populate dirty blocks just like the auto-flush regression test.
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xDD; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xDD; 128 * 1024])
+                .unwrap();
         }
         let expected_dirty = DEFAULT_FLUSH_THRESHOLD as u64;
         assert_eq!(cache_check.dirty_block_count(), expected_dirty);
@@ -1039,7 +1021,9 @@ mod tests {
         // Write enough dirty blocks to trigger flush
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xBB; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xBB; 128 * 1024])
+                .unwrap();
         }
 
         let handle = tokio::spawn(async move {
@@ -1127,7 +1111,9 @@ mod tests {
         // Write dirty blocks
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xCC; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xCC; 128 * 1024])
+                .unwrap();
         }
 
         let handle = tokio::spawn(async move {
@@ -1169,7 +1155,9 @@ mod tests {
         failing_s3.set_fail_puts(true);
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache_check.write(offset, &[0xDD; 128 * 1024]).unwrap();
+            cache_check
+                .write(offset, &[0xDD; 128 * 1024])
+                .unwrap();
         }
 
         flush_notify_clone.notify_one();
@@ -1209,7 +1197,9 @@ mod tests {
         // Write dirty blocks
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xEE; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xEE; 128 * 1024])
+                .unwrap();
         }
 
         let handle = tokio::spawn(async move {
@@ -1281,7 +1271,9 @@ mod tests {
         // Write DEFAULT_FLUSH_THRESHOLD dirty blocks.
         for i in 0..DEFAULT_FLUSH_THRESHOLD {
             let offset = i as u64 * 128 * 1024;
-            cache.write(offset, &[0xFF; 128 * 1024]).unwrap();
+            cache
+                .write(offset, &[0xFF; 128 * 1024])
+                .unwrap();
         }
         assert_eq!(
             cache_check.dirty_block_count(),

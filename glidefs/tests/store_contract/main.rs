@@ -3,10 +3,10 @@
 use glidefs::metastore::dynamo::DdbApi;
 mod backend;
 mod checker;
-mod ddb_tests;
 mod fault_store;
 mod live;
 mod mem_ddb;
+mod ddb_tests;
 mod meta_tests;
 mod spec;
 mod suite;

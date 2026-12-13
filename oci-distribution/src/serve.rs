@@ -36,17 +36,16 @@ fn empty() -> ResponseBody {
 
 /// Stream an S3 object as the response body.
 fn stream_from_s3(result: object_store::GetResult) -> ResponseBody {
-    let stream = result
-        .into_stream()
-        .map(|r| r.map(Frame::data).map_err(io::Error::other));
+    let stream = result.into_stream().map(|r| {
+        r.map(Frame::data)
+            .map_err(io::Error::other)
+    });
     BodyExt::boxed_unsync(StreamBody::new(stream))
 }
 
 /// Returns true if `s` is a valid lowercase sha256 hex digest (64 chars).
 fn is_valid_hex_sha256(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Build an OCI error response.

@@ -12,7 +12,10 @@ use tempfile::TempDir;
 use glidefs::block::cache::SimpleBlockCache;
 use glidefs::block::content_store::ContentStore;
 use glidefs::block::metrics::ExportMetrics;
-use glidefs::block::write_cache::{FlushStep, FlushSyncPoints, ReadStep, ReadSyncPoints};
+use glidefs::block::write_cache::{
+    FlushSyncPoints, FlushStep,
+    ReadSyncPoints, ReadStep,
+};
 
 use super::{BLOCK_SIZE, DEVICE_SIZE, SHARED_PACK_INDEX_CACHE};
 
@@ -42,8 +45,9 @@ async fn rf03_gated_read_syncing_during_compute() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle =
-        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
+    let flush_handle = tokio::spawn(async move {
+        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
+    });
 
     // Advance flush past CRC and rotation. Block is now SYNCING.
     flush_events.recv().await.unwrap(); // AfterCrcPrepass
@@ -59,9 +63,7 @@ async fn rf03_gated_read_syncing_during_compute() {
     let cc_r = Arc::clone(&cc);
     let m_r = Arc::new(ExportMetrics::new());
     let read_handle = tokio::spawn(async move {
-        cache_r
-            .read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r)
-            .await
+        cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
     });
 
     // Read hits locate_block state check — should see SYNCING.
@@ -111,8 +113,9 @@ async fn rf04_gated_read_recheck_during_eviction() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle =
-        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
+    let flush_handle = tokio::spawn(async move {
+        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
+    });
 
     flush_events.recv().await.unwrap(); // AfterCrcPrepass
     flush_proceed.send(()).unwrap();
@@ -131,9 +134,7 @@ async fn rf04_gated_read_recheck_during_eviction() {
     let cc_r = Arc::clone(&cc);
     let m_r = Arc::new(ExportMetrics::new());
     let read_handle = tokio::spawn(async move {
-        cache_r
-            .read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r)
-            .await
+        cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
     });
 
     // Read sees SYNCING at state check.
@@ -195,9 +196,7 @@ async fn rw01_gated_read_during_write_claim() {
     let cc_r = Arc::clone(&cc2);
     let m_r = Arc::new(ExportMetrics::new());
     let read_handle = tokio::spawn(async move {
-        cache_r
-            .read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r)
-            .await
+        cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
     });
 
     // Read hits state check — block is NP.
@@ -229,7 +228,8 @@ async fn rw01_gated_read_during_write_claim() {
 async fn rf02_read_after_rotation_completes() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, cc, m) = super::create_test_cache(&dir, "rf02", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, cc, m) =
+        super::create_test_cache(&dir, "rf02", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
 
@@ -255,7 +255,8 @@ async fn rf02_read_after_rotation_completes() {
 async fn rf08_s3_fetch_during_flush_cleanup() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, cc, m) = super::create_test_cache(&dir, "rf08", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, cc, m) =
+        super::create_test_cache(&dir, "rf08", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
@@ -297,8 +298,12 @@ async fn wf_write_blocked_during_rotation() {
     let vm_f = Arc::clone(&vm);
 
     let (write_result, flush_result) = tokio::join!(
-        tokio::task::spawn_blocking(move || { cache_w.write(0, &vec![0xBB; BLOCK_SIZE]) }),
-        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await }),
+        tokio::task::spawn_blocking(move || {
+            cache_w.write(0, &vec![0xBB; BLOCK_SIZE])
+        }),
+        tokio::spawn(async move {
+            cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
+        }),
     );
 
     write_result.unwrap().unwrap();
@@ -306,10 +311,7 @@ async fn wf_write_blocked_during_rotation() {
 
     // No deadlock, no panic. Block has 0xBB (write completed).
     let state = cache.block_state(0);
-    assert!(
-        state == 0 || state == 2,
-        "block is DIRTY or NP. got {state}"
-    );
+    assert!(state == 0 || state == 2, "block is DIRTY or NP. got {state}");
 }
 
 /// RW-03: Concurrent read + write to same DIRTY block — no crash or deadlock.
@@ -357,10 +359,7 @@ async fn ww08_double_cas_claim_impossible() {
     assert_eq!(cache.block_state(0), 0); // NP
     assert!(cache.try_claim_block(0), "first CAS should succeed");
     assert_eq!(cache.block_state(0), 1); // CLEAN
-    assert!(
-        !cache.try_claim_block(0),
-        "second CAS must fail — block already CLEAN"
-    );
+    assert!(!cache.try_claim_block(0), "second CAS must fail — block already CLEAN");
 }
 
 /// WF-10: Verify that F1 (CRC pre-pass) only targets DIRTY blocks, not CLEAN.
@@ -421,8 +420,9 @@ async fn sr_writer_cas_during_flush_rotation() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle =
-        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
+    let flush_handle = tokio::spawn(async move {
+        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
+    });
 
     // Advance flush past rotation.
     flush_events.recv().await.unwrap(); // AfterCrcPrepass
@@ -520,39 +520,25 @@ async fn state_transition_table_completeness() {
 
     // Valid: DIRTY→SYNCING again
     // (need to clean up flushing state first)
-    cache
-        .flush_to_s3(
-            &ContentStore::new_for_test(Arc::clone(&s3), "test"),
-            &Arc::clone(&*SHARED_PACK_INDEX_CACHE),
-            &Arc::new(parking_lot::RwLock::new(
-                glidefs::block::volume_manifest::VolumeManifest::new(
-                    DEVICE_SIZE,
-                    BLOCK_SIZE as u32,
-                ),
-            )),
-        )
-        .await
-        .unwrap();
+    cache.flush_to_s3(
+        &ContentStore::new_for_test(Arc::clone(&s3), "test"),
+        &Arc::clone(&*SHARED_PACK_INDEX_CACHE),
+        &Arc::new(parking_lot::RwLock::new(
+            glidefs::block::volume_manifest::VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
+        )),
+    ).await.unwrap();
 
     // After full flush: NP (evicted)
     // May need multiple cycles if promote re-dirtied
     for _ in 0..3 {
-        if cache.block_state(0) == 0 {
-            break;
-        }
-        cache
-            .flush_to_s3(
-                &ContentStore::new_for_test(Arc::clone(&s3), "test"),
-                &Arc::clone(&*SHARED_PACK_INDEX_CACHE),
-                &Arc::new(parking_lot::RwLock::new(
-                    glidefs::block::volume_manifest::VolumeManifest::new(
-                        DEVICE_SIZE,
-                        BLOCK_SIZE as u32,
-                    ),
-                )),
-            )
-            .await
-            .unwrap();
+        if cache.block_state(0) == 0 { break; }
+        cache.flush_to_s3(
+            &ContentStore::new_for_test(Arc::clone(&s3), "test"),
+            &Arc::clone(&*SHARED_PACK_INDEX_CACHE),
+            &Arc::new(parking_lot::RwLock::new(
+                glidefs::block::volume_manifest::VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
+            )),
+        ).await.unwrap();
     }
 
     // Valid: SYNCING→NP (eviction happened inside flush)
@@ -574,9 +560,7 @@ async fn wf07_promote_during_s3_upload() {
         super::create_test_cache(&dir, "wf07", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache
-        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
-        .unwrap();
+    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
 
     let (flush_sp, mut flush_events, flush_proceed) = FlushSyncPoints::new();
     cache.set_flush_sync(Arc::new(flush_sp));
@@ -585,8 +569,9 @@ async fn wf07_promote_during_s3_upload() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle =
-        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
+    let flush_handle = tokio::spawn(async move {
+        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
+    });
 
     // Advance flush to AfterCompute (compute done, about to upload).
     flush_events.recv().await.unwrap(); // AfterCrcPrepass
@@ -622,7 +607,8 @@ async fn wf07_promote_during_s3_upload() {
 async fn rf01_read_blocks_rotation() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, cc, m) = super::create_test_cache(&dir, "rf01", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, cc, m) =
+        super::create_test_cache(&dir, "rf01", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
 
@@ -644,17 +630,14 @@ async fn rf01_read_blocks_rotation() {
 
     let (read_result, flush_result) = tokio::join!(
         tokio::spawn(async move {
-            cache_r
-                .read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r)
-                .await
+            cache_r.read(0, BLOCK_SIZE, cc_r.as_ref(), &pic_r, &vm_r, &cs_r, &m_r).await
         }),
-        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await }),
+        tokio::spawn(async move {
+            cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
+        }),
     );
 
     let data = read_result.unwrap().unwrap();
-    assert!(
-        data.iter().all(|&b| b == 0xAA),
-        "read returned correct data"
-    );
+    assert!(data.iter().all(|&b| b == 0xAA), "read returned correct data");
     flush_result.unwrap().unwrap();
 }

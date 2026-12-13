@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use tracing::{debug, info, warn};
 
 /// Statically derive *and* runtime-capture the boot set, returning their union as
@@ -99,7 +99,7 @@ pub fn capture_boot_paths<R: Read + Seek>(
 
 /// `root` must be canonical (no symlinks, no `..`): [`confined`](glidefs_kernels::oci_layer::confined) compares it with the resolved parent.
 fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Result<()> {
-    use glidefs_kernels::oci_layer::{Kind, confined, layer_entry};
+    use glidefs_kernels::oci_layer::{confined, layer_entry, Kind};
     let root_bytes = root.as_os_str().as_bytes();
     for layer in layers.iter_mut() {
         layer.seek(SeekFrom::Start(0))?;
@@ -118,9 +118,7 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
                 Kind::Opaque | Kind::Whiteout => {
                     // The directory part below the root, resolved: a symlink a lower layer planted must not carry the removal outside.
                     let dir = Path::new(std::ffi::OsStr::from_bytes(&raw[l.dir_start..l.dir_end]));
-                    let Ok(parent) = std::fs::canonicalize(root.join(dir)) else {
-                        continue;
-                    };
+                    let Ok(parent) = std::fs::canonicalize(root.join(dir)) else { continue };
                     if !confined(root_bytes, parent.as_os_str().as_bytes()) {
                         warn!(entry = %String::from_utf8_lossy(&raw), "whiteout resolves outside the profile rootfs; skipped");
                         continue;
@@ -153,21 +151,12 @@ fn mount_points() -> Result<Vec<Vec<u8>>> {
     let info = std::fs::read("/proc/self/mountinfo").context("read /proc/self/mountinfo")?;
     let mut out = Vec::new();
     for line in info.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let Some(field) = line.split(|b| *b == b' ').nth(4) else {
-            continue;
-        };
+        let Some(field) = line.split(|b| *b == b' ').nth(4) else { continue };
         let mut m = Vec::with_capacity(field.len());
         let mut i = 0;
         while i < field.len() {
-            if field[i] == b'\\'
-                && i + 3 < field.len() + 0
-                && field[i + 1..i + 4]
-                    .iter()
-                    .all(|d| (b'0'..=b'7').contains(d))
-            {
-                m.push(
-                    (field[i + 1] - b'0') * 64 + (field[i + 2] - b'0') * 8 + (field[i + 3] - b'0'),
-                );
+            if field[i] == b'\\' && i + 3 < field.len() + 0 && field[i + 1..i + 4].iter().all(|d| (b'0'..=b'7').contains(d)) {
+                m.push((field[i + 1] - b'0') * 64 + (field[i + 2] - b'0') * 8 + (field[i + 3] - b'0'));
                 i += 4;
             } else {
                 m.push(field[i]);
@@ -186,10 +175,7 @@ fn remove_tree(t: &Path) -> Result<()> {
         t,
         mount_points,
         |m| {
-            let _ = Command::new("umount")
-                .arg("-l")
-                .arg(std::ffi::OsStr::from_bytes(m))
-                .status();
+            let _ = Command::new("umount").arg("-l").arg(std::ffi::OsStr::from_bytes(m)).status();
         },
         remove_any,
     )
@@ -215,11 +201,7 @@ fn remove_tree_with(
         }
         let mut below: Vec<&Vec<u8>> = mounts.iter().filter(|m| must_detach(tb, m)).collect();
         if below.len() >= last {
-            bail!(
-                "{} still has {} mount(s) at or below it after a detach pass",
-                t.display(),
-                below.len()
-            );
+            bail!("{} still has {} mount(s) at or below it after a detach pass", t.display(), below.len());
         }
         last = below.len();
         below.sort_by_key(|m| std::cmp::Reverse(m.len()));
@@ -277,8 +259,7 @@ fn run_and_trace(
         )
     };
     if fan < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("fanotify_init (need root + CONFIG_FANOTIFY)");
+        return Err(std::io::Error::last_os_error()).context("fanotify_init (need root + CONFIG_FANOTIFY)");
     }
     let fan = Fan(fan);
 
@@ -306,9 +287,7 @@ fn run_and_trace(
     // NOT captured (we only want image files), but the entrypoint needs them.
     for sub in ["proc", "dev", "sys"] {
         let dst = root.join(sub);
-        if std::fs::create_dir_all(&dst).is_ok()
-            && bind_mount(Path::new(&format!("/{sub}")), &dst).is_ok()
-        {
+        if std::fs::create_dir_all(&dst).is_ok() && bind_mount(Path::new(&format!("/{sub}")), &dst).is_ok() {
             mounts.0.push(dst);
         }
     }
@@ -317,26 +296,13 @@ fn run_and_trace(
     // forever — their startup reads ARE the boot set), inside the chroot.
     let secs = timeout.as_secs().max(1).to_string();
     let mut cmd = Command::new("unshare");
-    cmd.arg("--net")
-        .arg("timeout")
-        .arg("--signal=KILL")
-        .arg(&secs)
-        .arg("chroot")
-        .arg(root);
+    cmd.arg("--net").arg("timeout").arg("--signal=KILL").arg(&secs).arg("chroot").arg(root);
     if workdir.is_empty() || workdir == "/" {
         cmd.args(argv);
     } else {
         // chroot doesn't honor WorkingDir; emulate via a shell cd when set.
-        let joined = argv
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        cmd.args([
-            "/bin/sh",
-            "-c",
-            &format!("cd {} 2>/dev/null; exec {joined}", shell_quote(workdir)),
-        ]);
+        let joined = argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        cmd.args(["/bin/sh", "-c", &format!("cd {} 2>/dev/null; exec {joined}", shell_quote(workdir))]);
     }
     cmd.env_clear();
     let mut have_path = false;
@@ -349,18 +315,13 @@ fn run_and_trace(
         }
     }
     if !have_path {
-        cmd.env(
-            "PATH",
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        );
+        cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
     }
     cmd.env("HOME", "/root");
     cmd.env("LANG", "C");
 
     info!(?argv, timeout_s = %secs, "boot profiling: running entrypoint under fanotify");
-    let mut child = cmd
-        .spawn()
-        .context("spawn chroot workload (need unshare/timeout/chroot)")?;
+    let mut child = cmd.spawn().context("spawn chroot workload (need unshare/timeout/chroot)")?;
 
     // Drain events until the workload exits (or a safety deadline), then a final
     // sweep for anything queued right before exit.
@@ -398,17 +359,9 @@ fn run_and_trace(
 }
 
 fn bind_mount(src: &Path, dst: &Path) -> Result<()> {
-    let st = Command::new("mount")
-        .arg("--bind")
-        .arg(src)
-        .arg(dst)
-        .status()?;
+    let st = Command::new("mount").arg("--bind").arg(src).arg(dst).status()?;
     if !st.success() {
-        bail!(
-            "mount --bind {} {} failed: {st}",
-            src.display(),
-            dst.display()
-        );
+        bail!("mount --bind {} {} failed: {st}", src.display(), dst.display());
     }
     Ok(())
 }
@@ -473,11 +426,7 @@ mod tests {
             h.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
             h.set_entry_type(*ty);
             h.set_size(data.len() as u64);
-            h.set_mode(if *ty == tar::EntryType::Directory {
-                0o755
-            } else {
-                0o644
-            });
+            h.set_mode(if *ty == tar::EntryType::Directory { 0o755 } else { 0o644 });
             if let Some(l) = link {
                 h.set_link_name(l).unwrap();
             }
@@ -520,18 +469,9 @@ mod tests {
         ]);
         let mut layers = [lower, upper];
         extract_merged_rootfs(&mut layers, &root).unwrap();
-        assert!(
-            victim.join("file").exists(),
-            "a whiteout reached a host file"
-        );
-        assert!(
-            victim.join("sub/inner").exists(),
-            "a whiteout or an opaque marker reached a host directory"
-        );
-        assert!(
-            !root.join("etc/passwd").exists(),
-            "the well-formed whiteout removes the lower layer's file"
-        );
+        assert!(victim.join("file").exists(), "a whiteout reached a host file");
+        assert!(victim.join("sub/inner").exists(), "a whiteout or an opaque marker reached a host directory");
+        assert!(!root.join("etc/passwd").exists(), "the well-formed whiteout removes the lower layer's file");
         assert!(root.join("etc/shadow").exists());
     }
 
@@ -543,22 +483,14 @@ mod tests {
         let t = std::fs::canonicalize(tmp.path()).unwrap().join("root");
         std::fs::create_dir_all(&t).unwrap();
         let tb = t.to_str().unwrap().to_string();
-        let mounts = RefCell::new(vec![
-            format!("{tb}/proc").into_bytes(),
-            format!("{tb}/dev").into_bytes(),
-            b"/".to_vec(),
-        ]);
+        let mounts = RefCell::new(vec![format!("{tb}/proc").into_bytes(), format!("{tb}/dev").into_bytes(), b"/".to_vec()]);
         let removed = RefCell::new(0u32);
         remove_tree_with(
             &t,
             || Ok(mounts.borrow().clone()),
             |m| mounts.borrow_mut().retain(|x| x != m),
             |_| {
-                assert_eq!(
-                    mounts.borrow().len(),
-                    1,
-                    "removed with a mount still below it"
-                );
+                assert_eq!(mounts.borrow().len(), 1, "removed with a mount still below it");
                 *removed.borrow_mut() += 1;
                 Ok(())
             },
@@ -567,19 +499,9 @@ mod tests {
         assert_eq!(*removed.borrow(), 1);
 
         let stuck = vec![format!("{tb}/sys").into_bytes()];
-        let err = remove_tree_with(
-            &t,
-            || Ok(stuck.clone()),
-            |_| {},
-            |_| panic!("removed through a mount that would not detach"),
-        );
+        let err = remove_tree_with(&t, || Ok(stuck.clone()), |_| {}, |_| panic!("removed through a mount that would not detach"));
         assert!(err.is_err());
-        let unreadable = remove_tree_with(
-            &t,
-            || bail!("no mountinfo"),
-            |_| {},
-            |_| panic!("removed blind"),
-        );
+        let unreadable = remove_tree_with(&t, || bail!("no mountinfo"), |_| {}, |_| panic!("removed blind"));
         assert!(unreadable.is_err(), "an unreadable mount table refuses");
     }
 

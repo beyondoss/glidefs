@@ -11,13 +11,7 @@ fn a_write_takes_its_phases_in_order_and_nothing_else() {
         p = write_step(p, e).expect("the next phase is admitted");
     }
     assert_eq!(p, WPh::Idle);
-    let phases = [
-        WPh::Idle,
-        WPh::Promoted,
-        WPh::Written,
-        WPh::Counted,
-        WPh::Marked,
-    ];
+    let phases = [WPh::Idle, WPh::Promoted, WPh::Written, WPh::Counted, WPh::Marked];
     for (i, &ph) in phases.iter().enumerate() {
         for (j, &e) in order.iter().enumerate() {
             let admitted = write_step(ph, e).is_some();
@@ -41,11 +35,7 @@ fn only_a_successful_append_releases_an_obligation() {
     assert_eq!(obligation_after(0, ObEv::Enter), 1);
     assert_eq!(obligation_after(3, ObEv::Enter), 4);
     assert_eq!(obligation_after(3, ObEv::Settle { ok: true }), 2);
-    assert_eq!(
-        obligation_after(3, ObEv::Settle { ok: false }),
-        3,
-        "a failed append leaves its obligation"
-    );
+    assert_eq!(obligation_after(3, ObEv::Settle { ok: false }), 3, "a failed append leaves its obligation");
     assert_eq!(obligation_after(0, ObEv::Settle { ok: true }), 0);
     assert_eq!(obligation_after(usize::MAX, ObEv::Enter), usize::MAX);
 }

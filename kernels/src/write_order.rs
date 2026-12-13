@@ -36,12 +36,12 @@
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_x1_today` (a write that finds its block DIRTY never appends),
 //! `mut_x2_commit_before_data` (a mark is admitted before the data landed), `mut_x7_today` (a failed append's settle releases its obligation).
 
-#[cfg(verus_only)]
-use crate::durability::{Ckpt, checkpoint_spec};
-#[cfg(verus_only)]
-use crate::flush_kernel::step_spec;
 #[cfg_attr(not(verus_only), allow(unused_imports))]
 use crate::flush_kernel::{Event, Phase};
+#[cfg(verus_only)]
+use crate::flush_kernel::step_spec;
+#[cfg(verus_only)]
+use crate::durability::{Ckpt, checkpoint_spec};
 use vstd::prelude::*;
 
 verus! {

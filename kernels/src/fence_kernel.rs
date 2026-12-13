@@ -530,33 +530,18 @@ mod w_tests {
                     for r in POINTS {
                         let up = g > sg || (g == sg && r >= sr);
                         match sync_stamp(sg, sr, g, r) {
-                            SyncStamp::Stamp {
-                                generation,
-                                lease_revision,
-                            } => {
-                                assert!(
-                                    up,
-                                    "stamped a lower token: stored ({sg},{sr}) held ({g},{r})"
-                                );
+                            SyncStamp::Stamp { generation, lease_revision } => {
+                                assert!(up, "stamped a lower token: stored ({sg},{sr}) held ({g},{r})");
                                 assert_eq!((generation, lease_revision), (g, r));
                             }
-                            SyncStamp::Fenced => assert!(
-                                !up,
-                                "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"
-                            ),
+                            SyncStamp::Fenced => assert!(!up, "refused a caught-up token: stored ({sg},{sr}) held ({g},{r})"),
                         }
                     }
                 }
             }
         }
         assert_eq!(sync_stamp(5, 3, 0, 0), SyncStamp::Fenced);
-        assert_eq!(
-            sync_stamp(0, 0, 0, 0),
-            SyncStamp::Stamp {
-                generation: 0,
-                lease_revision: 0
-            }
-        );
+        assert_eq!(sync_stamp(0, 0, 0, 0), SyncStamp::Stamp { generation: 0, lease_revision: 0 });
     }
 
     /// `thm_a_writer_below_the_store_latches_when_it_observes`: the store's token strictly above the held one latches, a `0/0` holder included.
@@ -567,11 +552,7 @@ mod w_tests {
                 for g in POINTS {
                     for r in POINTS {
                         let above = g > hg || (g == hg && r > hr);
-                        assert_eq!(
-                            fence_latch(hg, hr, g, r),
-                            above,
-                            "held ({hg},{hr}) store ({g},{r})"
-                        );
+                        assert_eq!(fence_latch(hg, hr, g, r), above, "held ({hg},{hr}) store ({g},{r})");
                     }
                 }
             }
@@ -585,13 +566,7 @@ mod w_tests {
     fn a_seeded_writer_at_the_store_token_syncs() {
         for g in POINTS {
             for r in POINTS {
-                assert_eq!(
-                    sync_stamp(g, r, g, r),
-                    SyncStamp::Stamp {
-                        generation: g,
-                        lease_revision: r
-                    }
-                );
+                assert_eq!(sync_stamp(g, r, g, r), SyncStamp::Stamp { generation: g, lease_revision: r });
                 assert!(!fence_latch(g, r, g, r));
             }
         }
@@ -603,10 +578,7 @@ mod w_tests {
     fn an_attach_installs_its_token_only_after_its_stamp_won() {
         assert!(!attach_install(Fence::Grant, true, false), "the CAS lost");
         assert!(attach_install(Fence::Grant, true, true));
-        assert!(
-            attach_install(Fence::Grant, false, false),
-            "nothing to stamp"
-        );
+        assert!(attach_install(Fence::Grant, false, false), "nothing to stamp");
         assert!(!attach_install(Fence::Reject, true, true));
         assert!(!attach_install(Fence::Reject, false, false));
     }
@@ -617,16 +589,10 @@ mod w_tests {
         for g in POINTS {
             for r in POINTS {
                 assert!(adopt_seed(g, r, g, r));
-                assert!(
-                    !adopt_seed(g, r, g, r.wrapping_add(1)),
-                    "a token the store never saw"
-                );
+                assert!(!adopt_seed(g, r, g, r.wrapping_add(1)), "a token the store never saw");
                 assert!(!adopt_seed(g, r, g.wrapping_add(1), r));
             }
         }
-        assert!(
-            !adopt_seed(5, 3, 0, 0),
-            "a fenced predecessor's lower token"
-        );
+        assert!(!adopt_seed(5, 3, 0, 0), "a fenced predecessor's lower token");
     }
 }

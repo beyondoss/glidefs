@@ -61,17 +61,13 @@ impl RegistryClient {
                     .manifests
                     .iter()
                     .find(|entry| {
-                        entry
-                            .platform
-                            .as_ref()
-                            .is_some_and(|p| p.os == Os::Linux && p.architecture == Arch::Amd64)
+                        entry.platform.as_ref().is_some_and(|p| {
+                            p.os == Os::Linux && p.architecture == Arch::Amd64
+                        })
                     })
                     .ok_or(Error::NoPlatformMatch)?;
 
-                debug!(
-                    digest = platform_entry.digest,
-                    "resolved linux/amd64 from index"
-                );
+                debug!(digest = platform_entry.digest, "resolved linux/amd64 from index");
 
                 // Build a reference with the platform-specific digest.
                 let platform_ref = Reference::with_digest(
@@ -105,12 +101,7 @@ impl RegistryClient {
 
         let layers = image_manifest.layers.clone();
 
-        Ok(ResolvedImage::new(
-            image_manifest,
-            digest,
-            config_bytes,
-            layers,
-        ))
+        Ok(ResolvedImage::new(image_manifest, digest, config_bytes, layers))
     }
 
     /// Stream a layer blob from the registry.
@@ -171,9 +162,14 @@ impl RegistryClient {
         }
 
         use futures::StreamExt;
-        let mapped = stream.map(|r| r.map_err(oci_client::errors::OciDistributionError::IoError));
+        let mapped = stream.map(|r| {
+            r.map_err(oci_client::errors::OciDistributionError::IoError)
+        });
 
-        let url = self.client.push_blob_stream(image, mapped, digest).await?;
+        let url = self
+            .client
+            .push_blob_stream(image, mapped, digest)
+            .await?;
         debug!(digest, url, "pushed blob");
         Ok(digest.to_string())
     }
@@ -264,12 +260,10 @@ mod tests {
             .unwrap();
 
         let layer = &resolved.layers()[0];
-        let mut stream = std::pin::pin!(
-            client
-                .pull_layer(&image, layer, &Credentials::Anonymous)
-                .await
-                .unwrap()
-        );
+        let mut stream = std::pin::pin!(client
+            .pull_layer(&image, layer, &Credentials::Anonymous)
+            .await
+            .unwrap());
 
         let first_chunk = stream.next().await.unwrap().unwrap();
         // Gzip magic: 0x1f 0x8b

@@ -87,9 +87,7 @@ async fn test_trim_then_flush_to_s3() {
 
         // Save manifest
         let manifest_bytes = vm.read().serialize().unwrap();
-        cs.seed_manifest("trim-flush", manifest_bytes)
-            .await
-            .unwrap();
+        cs.seed_manifest("trim-flush", manifest_bytes).await.unwrap();
     }
 
     // Cold reader: must see zeros (tombstone overrides the earlier 0xBB pack)
@@ -125,7 +123,9 @@ async fn test_trim_fork_semantics() {
         let (cache, cs, pic, vm, _cc, _m) =
             super::create_test_cache(&parent_dir, "trim-fork-parent", Arc::clone(&s3)).await;
 
-        cache.write(0, &vec![0xCC; BLOCK_SIZE]).unwrap();
+        cache
+            .write(0, &vec![0xCC; BLOCK_SIZE])
+            .unwrap();
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
         let manifest_bytes = vm.read().serialize().unwrap();
@@ -239,10 +239,7 @@ async fn test_trim_crash_recovery() {
         let cache = cache.finish_recovery().await.unwrap();
 
         // Block should be dirty (TRIM was WAL'd)
-        assert!(
-            cache.dirty_block_count() >= 1,
-            "trimmed block should be dirty"
-        );
+        assert!(cache.dirty_block_count() >= 1, "trimmed block should be dirty");
 
         // Read local data — should be zeros
         let data = cache.read_local(0, BLOCK_SIZE).unwrap();
@@ -272,7 +269,10 @@ async fn test_trim_large_range() {
     for i in 0..num_blocks {
         let fill = (i % 251) as u8 + 1;
         cache
-            .write((i * BLOCK_SIZE) as u64, &vec![fill; BLOCK_SIZE])
+            .write(
+                (i * BLOCK_SIZE) as u64,
+                &vec![fill; BLOCK_SIZE],
+            )
             .unwrap();
     }
 
@@ -312,8 +312,5 @@ async fn test_trim_large_range() {
         "all {num_blocks} zero blocks should be deduped (tombstones)"
     );
     // No compressed block data should be uploaded (tombstones have comp_length=0)
-    assert_eq!(
-        stats.bytes_uploaded, 0,
-        "no block data should be uploaded for zero blocks"
-    );
+    assert_eq!(stats.bytes_uploaded, 0, "no block data should be uploaded for zero blocks");
 }

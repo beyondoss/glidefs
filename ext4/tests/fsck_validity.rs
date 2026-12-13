@@ -17,12 +17,7 @@ use ext4::writer::WriterOption;
 
 /// Locate `e2fsck` (often in /sbin, not on a service PATH). Returns None to skip.
 fn find_e2fsck() -> Option<PathBuf> {
-    for p in [
-        "/sbin/e2fsck",
-        "/usr/sbin/e2fsck",
-        "/usr/bin/e2fsck",
-        "/bin/e2fsck",
-    ] {
+    for p in ["/sbin/e2fsck", "/usr/sbin/e2fsck", "/usr/bin/e2fsck", "/bin/e2fsck"] {
         if std::path::Path::new(p).exists() {
             return Some(PathBuf::from(p));
         }
@@ -79,22 +74,12 @@ fn build_image(files: &[(String, usize)], align: Option<(u32, u32)>) -> Vec<u8> 
         WriterOption::Journal(1024),
     ];
     if let Some((a, m)) = align {
-        writer_options.push(WriterOption::AlignData {
-            align: a,
-            min_size: m,
-        });
+        writer_options.push(WriterOption::AlignData { align: a, min_size: m });
     }
-    let opts = ConvertOptions {
-        convert_backslash: false,
-        writer_options,
-    };
+    let opts = ConvertOptions { convert_backslash: false, writer_options };
     let mut img: Vec<u8> = Vec::new();
-    convert_tar_to_ext4(
-        std::io::Cursor::new(tar_bytes),
-        std::io::Cursor::new(&mut img),
-        &opts,
-    )
-    .unwrap();
+    convert_tar_to_ext4(std::io::Cursor::new(tar_bytes), std::io::Cursor::new(&mut img), &opts)
+        .unwrap();
     img
 }
 
@@ -116,10 +101,7 @@ fn e2fsck_clean(img: &[u8]) -> Result<(), String> {
     if output.status.code() == Some(0) {
         Ok(())
     } else {
-        let mut report = format!(
-            "e2fsck exit={:?} (nonzero = filesystem errors)\n",
-            output.status.code()
-        );
+        let mut report = format!("e2fsck exit={:?} (nonzero = filesystem errors)\n", output.status.code());
         report.push_str(&String::from_utf8_lossy(&output.stdout));
         // Trim the giant bitmap-difference dumps to keep failures readable.
         Err(report.lines().take(30).collect::<Vec<_>>().join("\n"))
@@ -130,8 +112,7 @@ fn e2fsck_clean(img: &[u8]) -> Result<(), String> {
 /// tree) and assert byte-exact equality with the known input — catches any
 /// logical-ordering bug introduced by fragmentation around reserved blocks.
 fn content_matches(img: &[u8], files: &[(String, usize)]) -> Result<(), String> {
-    let mut want: std::collections::HashMap<String, (u64, usize)> =
-        std::collections::HashMap::new();
+    let mut want: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
     for (i, (p, s)) in files.iter().enumerate() {
         want.insert(p.trim_start_matches('/').to_string(), (i as u64, *s));
     }
@@ -144,22 +125,14 @@ fn content_matches(img: &[u8], files: &[(String, usize)]) -> Result<(), String> 
             continue;
         }
         let path = e.path.trim_start_matches('/').to_string();
-        let Some(&(idx, size)) = want.get(&path) else {
-            continue;
-        };
-        let inode = reader
-            .read_inode(e.inode_number)
-            .map_err(|e| format!("{path}: inode: {e}"))?;
-        let got = reader
-            .read_data(&inode)
-            .map_err(|e| format!("{path}: read: {e}"))?;
+        let Some(&(idx, size)) = want.get(&path) else { continue };
+        let inode = reader.read_inode(e.inode_number).map_err(|e| format!("{path}: inode: {e}"))?;
+        let got = reader.read_data(&inode).map_err(|e| format!("{path}: read: {e}"))?;
         if got.len() != size {
             return Err(format!("{path}: size {} != {size}", got.len()));
         }
         if got != content(idx, size) {
-            return Err(format!(
-                "{path}: CONTENT MISMATCH (fragmentation reordered bytes)"
-            ));
+            return Err(format!("{path}: CONTENT MISMATCH (fragmentation reordered bytes)"));
         }
         checked += 1;
     }
@@ -249,12 +222,7 @@ fn content_survives_fragmentation() {
         ],
     };
     let mut img: Vec<u8> = Vec::new();
-    convert_tar_to_ext4(
-        std::io::Cursor::new(tar_bytes),
-        std::io::Cursor::new(&mut img),
-        &opts,
-    )
-    .unwrap();
+    convert_tar_to_ext4(std::io::Cursor::new(tar_bytes), std::io::Cursor::new(&mut img), &opts).unwrap();
 
     // Read every file back via the reader and compare to known input.
     let mut reader = ext4::reader::Reader::new(std::io::Cursor::new(&img)).unwrap();
@@ -265,16 +233,11 @@ fn content_survives_fragmentation() {
             continue;
         }
         let path = e.path.trim_start_matches('/').to_string();
-        let Some(want) = expected.get(&path) else {
-            continue;
-        };
+        let Some(want) = expected.get(&path) else { continue };
         let inode = reader.read_inode(e.inode_number).unwrap();
         let got = reader.read_data(&inode).unwrap();
         assert_eq!(got.len(), want.len(), "{path}: size mismatch");
-        assert!(
-            got == *want,
-            "{path}: CONTENT MISMATCH (fragmentation reordered bytes)"
-        );
+        assert!(got == *want, "{path}: CONTENT MISMATCH (fragmentation reordered bytes)");
         checked += 1;
     }
     assert_eq!(checked, specs.len(), "did not read back all files");
@@ -338,9 +301,8 @@ fn fsck_inode_table_straddles_boundary() {
     // N one-block files put data just below block 32768 while the inode table
     // (N/16 blocks) crosses it. Sweep a few counts so one reliably straddles.
     for n in [30_500usize, 31_000, 31_500] {
-        let files: Vec<(String, usize)> = (0..n)
-            .map(|i| (format!("d{}/f{i}.bin", i % 256), 4096))
-            .collect();
+        let files: Vec<(String, usize)> =
+            (0..n).map(|i| (format!("d{}/f{i}.bin", i % 256), 4096)).collect();
         for align in [None, Some((128 * 1024u32, 128 * 1024u32))] {
             let img = build_image(&files, align);
             if let Err(e) = e2fsck_clean(&img) {
@@ -462,10 +424,7 @@ fn kernel_mount_content() {
             match std::fs::read(mnt.path().join(path)) {
                 Ok(got) if got.len() == *size && got == content(i as u64, *size) => {}
                 Ok(got) => {
-                    err = Some(format!(
-                        "{path}: kernel read mismatch (len {} vs {size})",
-                        got.len()
-                    ));
+                    err = Some(format!("{path}: kernel read mismatch (len {} vs {size})", got.len()));
                     break;
                 }
                 Err(e) => {
@@ -475,10 +434,7 @@ fn kernel_mount_content() {
             }
         }
 
-        let _ = Command::new("sudo")
-            .args(["-n", "umount"])
-            .arg(mnt.path())
-            .status();
+        let _ = Command::new("sudo").args(["-n", "umount"]).arg(mnt.path()).status();
         if let Some(e) = err {
             panic!("kernel-mount content check failed (align={align:?}): {e}");
         }

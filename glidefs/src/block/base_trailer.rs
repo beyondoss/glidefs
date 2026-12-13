@@ -66,9 +66,7 @@ pub fn claim_token(bytes: &[u8]) -> Option<u64> {
     if bytes.len() != CLAIM_LEN || !bytes.starts_with(CLAIM_MAGIC) {
         return None;
     }
-    Some(u64::from_be_bytes(
-        bytes[CLAIM_MAGIC.len()..].try_into().ok()?,
-    ))
+    Some(u64::from_be_bytes(bytes[CLAIM_MAGIC.len()..].try_into().ok()?))
 }
 
 /// An object this size may be a claim: a HEAD that finds another size need not read the object.
@@ -103,23 +101,11 @@ pub fn split(bytes: &[u8]) -> (&[u8], Option<Trailer>) {
     if l < vol_len {
         return (bytes, None);
     }
-    let Ok(vol) = std::str::from_utf8(&bytes[l - vol_len..l]) else {
-        return (bytes, None);
-    };
+    let Ok(vol) = std::str::from_utf8(&bytes[l - vol_len..l]) else { return (bytes, None) };
     let nonce = u128::from_be_bytes(bytes[n..tail].try_into().expect("16 bytes"));
     let seq = u64::from_be_bytes(bytes[s..n].try_into().expect("8 bytes"));
     let inc = u128::from_be_bytes(bytes[i..s].try_into().expect("16 bytes"));
-    (
-        &bytes[..l - vol_len],
-        Some(Trailer {
-            nonce,
-            source: Source {
-                vol: vol.to_string(),
-                inc,
-                seq,
-            },
-        }),
-    )
+    (&bytes[..l - vol_len], Some(Trailer { nonce, source: Source { vol: vol.to_string(), inc, seq } }))
 }
 
 #[cfg(test)]
@@ -129,22 +115,9 @@ mod tests {
     #[test]
     fn the_trailer_round_trips_and_a_plain_manifest_has_none() {
         let n = derived_nonce("pool", "img", "r1");
-        let src = Source {
-            vol: "vm/1".to_string(),
-            inc: 0x7e57,
-            seq: 9,
-        };
+        let src = Source { vol: "vm/1".to_string(), inc: 0x7e57, seq: 9 };
         let with = attach(b"manifest-bytes", &n, &src);
-        assert_eq!(
-            split(&with),
-            (
-                &b"manifest-bytes"[..],
-                Some(Trailer {
-                    nonce: n,
-                    source: src
-                })
-            )
-        );
+        assert_eq!(split(&with), (&b"manifest-bytes"[..], Some(Trailer { nonce: n, source: src })));
         assert_eq!(split(b"manifest-bytes"), (&b"manifest-bytes"[..], None));
         assert_eq!(split(b""), (&b""[..], None));
     }
@@ -153,69 +126,20 @@ mod tests {
     #[test]
     fn the_trailer_names_the_snapshot_it_was_promoted_from() {
         let n = 5u128;
-        for src in [
-            Source {
-                vol: String::new(),
-                inc: 0,
-                seq: 0,
-            },
-            Source {
-                vol: "a".into(),
-                inc: u128::MAX,
-                seq: u64::MAX,
-            },
-            Source {
-                vol: "é".into(),
-                inc: 1,
-                seq: 2,
-            },
-        ] {
+        for src in [Source { vol: String::new(), inc: 0, seq: 0 }, Source { vol: "a".into(), inc: u128::MAX, seq: u64::MAX }, Source { vol: "é".into(), inc: 1, seq: 2 }] {
             let bytes = attach(b"m", &n, &src);
             let (m, t) = split(&bytes);
             assert_eq!(m, b"m");
             assert_eq!(t.expect("a trailer").source, src);
         }
-        assert_ne!(
-            attach(
-                b"m",
-                &n,
-                &Source {
-                    vol: "a".into(),
-                    inc: 1,
-                    seq: 1
-                }
-            ),
-            attach(
-                b"m",
-                &n,
-                &Source {
-                    vol: "a".into(),
-                    inc: 2,
-                    seq: 1
-                }
-            )
-        );
+        assert_ne!(attach(b"m", &n, &Source { vol: "a".into(), inc: 1, seq: 1 }), attach(b"m", &n, &Source { vol: "a".into(), inc: 2, seq: 1 }));
     }
 
     #[test]
     fn a_claim_round_trips_and_nothing_else_is_one() {
-        assert_eq!(
-            claim_token(&claim_bytes(0xAB_CDEF_0123)),
-            Some(0xAB_CDEF_0123)
-        );
+        assert_eq!(claim_token(&claim_bytes(0xAB_CDEF_0123)), Some(0xAB_CDEF_0123));
         assert_eq!(claim_token(b"GLCLAIM\x01"), None);
-        assert_eq!(
-            claim_token(&attach(
-                b"manifest-bytes",
-                &7,
-                &Source {
-                    vol: "a".into(),
-                    inc: 1,
-                    seq: 1
-                }
-            )),
-            None
-        );
+        assert_eq!(claim_token(&attach(b"manifest-bytes", &7, &Source { vol: "a".into(), inc: 1, seq: 1 })), None);
         assert_eq!(claim_token(&[0u8; CLAIM_LEN]), None);
         assert!(is_claim_size(claim_bytes(1).len()));
     }
@@ -225,10 +149,6 @@ mod tests {
         assert_eq!(derived_nonce("p", "n", "r"), derived_nonce("p", "n", "r"));
         assert_ne!(derived_nonce("p", "n", "r"), derived_nonce("p", "n", "s"));
         assert_ne!(derived_nonce("p", "n", "r"), derived_nonce("p", "m", "r"));
-        assert_ne!(
-            derived_nonce("ab", "c", "r"),
-            derived_nonce("a", "bc", "r"),
-            "parts are length-prefixed"
-        );
+        assert_ne!(derived_nonce("ab", "c", "r"), derived_nonce("a", "bc", "r"), "parts are length-prefixed");
     }
 }

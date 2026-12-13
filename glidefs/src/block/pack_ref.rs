@@ -25,20 +25,13 @@ pub struct PackSource {
     pub tok: u128,
 }
 
-static SOURCES: LazyLock<Mutex<HashSet<&'static PackSource>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static SOURCES: LazyLock<Mutex<HashSet<&'static PackSource>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 impl PackSource {
     /// The one allocation of this triple.
     pub fn intern(vol: &str, inc: u128, tok: u128) -> &'static PackSource {
-        let probe = PackSource {
-            vol: vol.into(),
-            inc,
-            tok,
-        };
-        let mut set = SOURCES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let probe = PackSource { vol: vol.into(), inc, tok };
+        let mut set = SOURCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(s) = set.get(&probe) {
             return s;
         }
@@ -60,21 +53,13 @@ pub enum PackRef {
     /// `chunks/{idx:04}/{id:016x}.pack`: a base or layer pack, pool-global and content addressed.
     Chunk(PackId),
     /// `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`.
-    Vol {
-        src: &'static PackSource,
-        seq: u64,
-        cid: PackId,
-    },
+    Vol { src: &'static PackSource, seq: u64, cid: PackId },
 }
 
 impl PackRef {
     #[must_use]
     pub fn vol(vol: &str, inc: u128, tok: u128, seq: u64, cid: PackId) -> Self {
-        Self::Vol {
-            src: PackSource::intern(vol, inc, tok),
-            seq,
-            cid,
-        }
+        Self::Vol { src: PackSource::intern(vol, inc, tok), seq, cid }
     }
 
     /// The content id: what a pack's bytes are named by.
@@ -92,36 +77,12 @@ impl PackRef {
         let args = match *self {
             Self::Chunk(id) => {
                 let x = format!("{chunk_idx:04}/{id:016x}.pack");
-                return key_text(
-                    pool,
-                    &KeyArgs {
-                        fam: Fam::Chunk,
-                        h: 0,
-                        vol: b"",
-                        inc: 0,
-                        tok: 0,
-                        seq: 0,
-                        cid: 0,
-                        x: x.as_bytes(),
-                    },
-                );
+                return key_text(pool, &KeyArgs { fam: Fam::Chunk, h: 0, vol: b"", inc: 0, tok: 0, seq: 0, cid: 0, x: x.as_bytes() });
             }
             Self::Vol { src, seq, cid } => (src, seq, cid),
         };
         let (src, seq, cid) = args;
-        key_text(
-            pool,
-            &KeyArgs {
-                fam: Fam::Pack,
-                h: vol_h(&src.vol),
-                vol: src.vol.as_bytes(),
-                inc: src.inc,
-                tok: src.tok,
-                seq,
-                cid,
-                x: b"",
-            },
-        )
+        key_text(pool, &KeyArgs { fam: Fam::Pack, h: vol_h(&src.vol), vol: src.vol.as_bytes(), inc: src.inc, tok: src.tok, seq, cid, x: b"" })
     }
 
     /// A 128-bit name of the pack for caches keyed by pack: the hash of its key text without the pool, so a `Chunk` id read for two chunks of one
@@ -158,19 +119,8 @@ impl PackSlot {
         let head_tok = self.tok;
         #[cfg(feature = "mut_pack_name_passes_held")]
         let head_tok = held;
-        let pred = HeadX {
-            vol: vol.as_bytes(),
-            inc: self.inc,
-            tok: head_tok,
-            published: self.published,
-        };
-        let k = PackX {
-            fam: Fam::Pack,
-            vol: vol.as_bytes(),
-            inc: self.inc,
-            tok: held,
-            seq,
-        };
+        let pred = HeadX { vol: vol.as_bytes(), inc: self.inc, tok: head_tok, published: self.published };
+        let k = PackX { fam: Fam::Pack, vol: vol.as_bytes(), inc: self.inc, tok: held, seq };
         may_name_exec(pred, held, k).then(|| PackRef::vol(vol, self.inc, held, seq, cid))
     }
 }
@@ -197,9 +147,7 @@ impl Ids {
 
     /// The ref `id` names. `id` came from this table, or the kernel invented one: that is a bug, never a silent default.
     pub fn refs(&self, ids: &[u64]) -> Vec<PackRef> {
-        ids.iter()
-            .map(|i| self.refs[usize::try_from(*i).expect("an id this table gave")])
-            .collect()
+        ids.iter().map(|i| self.refs[usize::try_from(*i).expect("an id this table gave")]).collect()
     }
 }
 
@@ -218,11 +166,7 @@ impl fmt::Display for PackRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Chunk(id) => write!(f, "chunks/{id:016x}"),
-            Self::Vol { src, seq, cid } => write!(
-                f,
-                "p/{}/{:032x}/{:032x}/{seq:020}.{cid:016x}",
-                src.vol, src.inc, src.tok
-            ),
+            Self::Vol { src, seq, cid } => write!(f, "p/{}/{:032x}/{:032x}/{seq:020}.{cid:016x}", src.vol, src.inc, src.tok),
         }
     }
 }
@@ -238,10 +182,7 @@ mod tests {
         let k = r.key("db/exports/p", 5);
         let p = parse(b"db/exports/p", b"db", k.as_bytes());
         assert!(matches!(p.fam, Fam::Pack), "{k}");
-        assert_eq!(
-            (p.inc, p.tok, p.seq, p.cid, p.h),
-            (7, 9, 3, 0xabc, vol_h("vm-1"))
-        );
+        assert_eq!((p.inc, p.tok, p.seq, p.cid, p.h), (7, 9, 3, 0xabc, vol_h("vm-1")));
         assert_eq!(r, PackRef::vol("vm-1", 7, 9, 3, 0xabc));
         assert_ne!(r, PackRef::vol("vm-1", 7, 10, 3, 0xabc));
     }
@@ -250,43 +191,21 @@ mod tests {
     /// nothing. `mut_pack_name_passes_held` passes the held token as the head's and goes red here.
     #[test]
     fn a_writer_whose_token_is_not_the_heads_names_nothing() {
-        let slot = PackSlot {
-            inc: 7,
-            published: 4,
-            tok: 9,
-        };
+        let slot = PackSlot { inc: 7, published: 4, tok: 9 };
         assert_eq!(slot.name("v", 9, 1), Some(PackRef::vol("v", 7, 9, 5, 1)));
-        assert_eq!(
-            slot.name("v", 8, 1),
-            None,
-            "held below the head's token: fenced"
-        );
-        assert_eq!(
-            slot.name("v", 10, 1),
-            None,
-            "held above the head's token: the seize has not landed"
-        );
+        assert_eq!(slot.name("v", 8, 1), None, "held below the head's token: fenced");
+        assert_eq!(slot.name("v", 10, 1), None, "held above the head's token: the seize has not landed");
     }
 
     #[test]
     fn a_chunk_ref_keeps_todays_key() {
-        assert_eq!(
-            PackRef::Chunk(0xabc).key("db/exports/p", 3),
-            "db/exports/p/chunks/0003/0000000000000abc.pack"
-        );
+        assert_eq!(PackRef::Chunk(0xabc).key("db/exports/p", 3), "db/exports/p/chunks/0003/0000000000000abc.pack");
     }
 
     #[test]
     fn cache_keys_differ_by_every_field() {
         let a = PackRef::vol("v", 1, 1, 1, 1);
-        for b in [
-            PackRef::vol("w", 1, 1, 1, 1),
-            PackRef::vol("v", 2, 1, 1, 1),
-            PackRef::vol("v", 1, 2, 1, 1),
-            PackRef::vol("v", 1, 1, 2, 1),
-            PackRef::vol("v", 1, 1, 1, 2),
-            PackRef::Chunk(1),
-        ] {
+        for b in [PackRef::vol("w", 1, 1, 1, 1), PackRef::vol("v", 2, 1, 1, 1), PackRef::vol("v", 1, 2, 1, 1), PackRef::vol("v", 1, 1, 2, 1), PackRef::vol("v", 1, 1, 1, 2), PackRef::Chunk(1)] {
             assert_ne!(a.cache_key(), b.cache_key());
         }
     }

@@ -1,7 +1,7 @@
 //! Liveness of the collector's re-LIST (Theorem H): a pass under forks is verified, never refused, as long as the forks that land during a
 //! round are at most half of what that round reads; when they are not, it gives up (nothing is deleted) and the model says so.
 //! The model drives the production kernels (`needs_reread`, `relist_next`): a mutant that changes them turns a property red.
-use glidefs_kernels::gc_hop::{MAX_RELIST_ROUNDS, RelistStep, needs_reread, relist_next};
+use glidefs_kernels::gc_hop::{needs_reread, relist_next, RelistStep, MAX_RELIST_ROUNDS};
 use stateright::{Checker, Model, Property};
 use std::collections::BTreeMap;
 
@@ -149,53 +149,30 @@ impl Model for M {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             // Safety on the kernels: a verified pass never left a manifest unread (red under `mut_hop_no_relist`, `mut_hop_relist_keys_only`).
-            Property::always("a verified pass left nothing unread", |_, s: &S| {
-                !s.verified_unread
-            }),
+            Property::always("a verified pass left nothing unread", |_, s: &S| !s.verified_unread),
             // Liveness: under the rate bound the pass is verified, never given up on.
-            Property::eventually("the pass is verified", |m: &M, s: &S| {
-                !m.bounded || s.phase == Phase::Done
-            }),
-            Property::always(
-                "the pass does not give up under the rate bound",
-                |m: &M, s: &S| !m.bounded || s.phase != Phase::GaveUp,
-            ),
+            Property::eventually("the pass is verified", |m: &M, s: &S| !m.bounded || s.phase == Phase::Done),
+            Property::always("the pass does not give up under the rate bound", |m: &M, s: &S| !m.bounded || s.phase != Phase::GaveUp),
         ]
     }
 }
 
 #[test]
 fn a_pass_under_bounded_forks_is_verified() {
-    M {
-        bounded: true,
-        forks: 6,
-    }
-    .checker()
-    .spawn_dfs()
-    .join()
-    .assert_properties();
+    M { bounded: true, forks: 6 }.checker().spawn_dfs().join().assert_properties();
 }
 
 /// Without the rate bound the liveness claim does not hold (the rounds can run out and the pass gives up, deleting nothing: see
 /// `a_pass_that_runs_out_of_rounds_gives_up`), but safety does: no verified pass left a manifest unread.
 #[test]
 fn an_unbounded_pass_is_still_never_verified_with_a_manifest_unread() {
-    let c = M {
-        bounded: false,
-        forks: 4,
-    }
-    .checker()
-    .spawn_dfs()
-    .join();
+    let c = M { bounded: false, forks: 4 }.checker().spawn_dfs().join();
     c.assert_no_discovery("a verified pass left nothing unread");
 }
 
 #[test]
 fn a_pass_that_runs_out_of_rounds_gives_up() {
-    assert_eq!(
-        relist_next(false, MAX_RELIST_ROUNDS - 1),
-        RelistStep::Reread
-    );
+    assert_eq!(relist_next(false, MAX_RELIST_ROUNDS - 1), RelistStep::Reread);
     assert_eq!(relist_next(false, MAX_RELIST_ROUNDS), RelistStep::GiveUp);
     assert_eq!(relist_next(true, MAX_RELIST_ROUNDS), RelistStep::Done);
 }

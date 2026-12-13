@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
@@ -86,12 +82,7 @@ impl WriteCache<Active> {
     /// signaling the caller to fall back to the full `read()` path.
     #[cfg_attr(not(all(target_os = "linux", feature = "ublk")), allow(dead_code))]
     #[inline]
-    pub fn try_pread_local(
-        &self,
-        offset: u64,
-        len: usize,
-        buf: &mut [u8],
-    ) -> Option<Result<usize, CacheError>> {
+    pub fn try_pread_local(&self, offset: u64, len: usize, buf: &mut [u8]) -> Option<Result<usize, CacheError>> {
         let block_size = self.inner.config.block_size as u64;
         let start_block = offset / block_size;
         let end_block = (offset + len as u64 - 1) / block_size;
@@ -113,7 +104,8 @@ impl WriteCache<Active> {
         if !(start_block..=end_block).all(|i| {
             #[allow(clippy::cast_possible_truncation)]
             let idx = i as usize; // usize >= u64 on 64-bit systems
-            self.inner.state_map.get(idx) == crate::block::block_map::SparseBlockState::DIRTY
+            self.inner.state_map.get(idx)
+                == crate::block::block_map::SparseBlockState::DIRTY
         }) {
             return None;
         }
@@ -141,10 +133,7 @@ impl WriteCache<Active> {
         }
 
         let mut buf = vec![0u8; len];
-        self.inner
-            .data_file
-            .read()
-            .read_exact_at(&mut buf, offset)?;
+        self.inner.data_file.read().read_exact_at(&mut buf, offset)?;
 
         Ok(Bytes::from(buf))
     }
@@ -255,7 +244,8 @@ impl WriteCache<Active> {
         (start_block..=end_block).all(|b| {
             #[allow(clippy::cast_possible_truncation)]
             let idx = b as usize;
-            self.inner.state_map.get(idx) == crate::block::block_map::SparseBlockState::DIRTY
+            self.inner.state_map.get(idx)
+                == crate::block::block_map::SparseBlockState::DIRTY
         })
     }
 
@@ -314,17 +304,9 @@ impl WriteCache<Active> {
         // fetch_coalesced have deep async call trees that inflate the
         // state machine.
         Box::pin(self.resolve_read_plan_cold(
-            offset,
-            len,
-            start_chunk,
-            end_chunk,
-            clean_cache,
-            pack_index_cache,
-            volume_manifest,
-            content_store,
-            metrics,
-        ))
-        .await
+            offset, len, start_chunk, end_chunk, clean_cache,
+            pack_index_cache, volume_manifest, content_store, metrics,
+        )).await
     }
 
     /// Cold path for resolve_read_plan: locate blocks and fetch from S3.
@@ -350,18 +332,18 @@ impl WriteCache<Active> {
         // All local reads go through pread (via locate_block → sync_read_local_block)
         // which uses the RwLock'd data_file — always the correct fd after rotation.
         let locate_futures: Vec<_> = (start_chunk..=end_chunk)
-            .map(|block_idx| async move {
-                let loc = self
-                    .locate_block(
+            .map(|block_idx| {
+                async move {
+                    let loc = self.locate_block(
                         block_idx as usize,
                         clean_cache,
                         pack_index_cache,
                         volume_manifest,
                         content_store,
                         Some(metrics),
-                    )
-                    .await?;
-                Ok::<_, CacheError>((block_idx, loc))
+                    ).await?;
+                    Ok::<_, CacheError>((block_idx, loc))
+                }
             })
             .collect();
         let located = futures::future::try_join_all(locate_futures).await?;
@@ -396,14 +378,7 @@ impl WriteCache<Active> {
                     pack_offset,
                     comp_length,
                 } => {
-                    fetch_entries.push((
-                        i,
-                        pack_id,
-                        chunk_idx,
-                        expected_hash,
-                        pack_offset,
-                        comp_length,
-                    ));
+                    fetch_entries.push((i, pack_id, chunk_idx, expected_hash, pack_offset, comp_length));
                 }
             }
         }
@@ -575,14 +550,7 @@ impl WriteCache<Active> {
                     pack_offset,
                     comp_length,
                 } => {
-                    fetch_entries.push((
-                        i,
-                        pack_id,
-                        chunk_idx,
-                        expected_hash,
-                        pack_offset,
-                        comp_length,
-                    ));
+                    fetch_entries.push((i, pack_id, chunk_idx, expected_hash, pack_offset, comp_length));
                 }
             }
         }
@@ -671,8 +639,11 @@ impl WriteCache<Active> {
             {
                 let sp = self.inner.read_sync.lock().clone();
                 if let Some(sp) = sp {
-                    sp.gate(super::inner::ReadStep::AfterStateCheck, block_index, state)
-                        .await;
+                    sp.gate(
+                        super::inner::ReadStep::AfterStateCheck,
+                        block_index,
+                        state,
+                    ).await;
                 }
             }
 
@@ -796,9 +767,7 @@ impl WriteCache<Active> {
                 }
             }
 
-            if resolved.is_none()
-                && let Some(e) = last_fetch_error
-            {
+            if resolved.is_none() && let Some(e) = last_fetch_error {
                 return Err(e.into());
             }
         }
@@ -810,9 +779,7 @@ impl WriteCache<Active> {
         let named = resolved.is_some();
         let comp = resolved.map_or(0, |(_, _, _, c)| c);
         let cached_data = match resolved {
-            Some((_, hash, _, c)) if c != 0 => {
-                super::super::cache::verified_hit(clean_cache, &hash).await
-            }
+            Some((_, hash, _, c)) if c != 0 => super::super::cache::verified_hit(clean_cache, &hash).await,
             _ => None,
         };
         match read_locate::cold_location(named, comp, cached_data.is_some()) {
@@ -820,17 +787,13 @@ impl WriteCache<Active> {
                 if let Some(m) = metrics {
                     m.record_cache_hit();
                 }
-                return Ok(BlockLocation::Cached(
-                    cached_data.expect("cold_location: Cached means the cache holds it"),
-                ));
+                return Ok(BlockLocation::Cached(cached_data.expect("cold_location: Cached means the cache holds it")));
             }
             read_locate::Cold::Zero => return Ok(BlockLocation::Zero),
             read_locate::Cold::Fetch => {}
         }
         let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {
-            return Err(CacheError::DecompressFailed(
-                "cold_location: Fetch means the index names the block".into(),
-            ));
+            return Err(CacheError::DecompressFailed("cold_location: Fetch means the index names the block".into()));
         };
 
         if let Some(m) = metrics {
@@ -869,15 +832,7 @@ impl WriteCache<Active> {
         metrics: Option<&super::super::metrics::ExportMetrics>,
     ) -> Result<Bytes, CacheError> {
         claim.advance(glidefs_kernels::preimage::MEv::Fetch)?;
-        self.resolve_block(
-            claim.block_idx(),
-            clean_cache,
-            pack_index_cache,
-            volume_manifest,
-            content_store,
-            metrics,
-        )
-        .await
+        self.resolve_block(claim.block_idx(), clean_cache, pack_index_cache, volume_manifest, content_store, metrics).await
     }
 
     /// Test-only: resolve a block with no claim, to probe what a read of a CLEAN or DIRTY block returns.
@@ -891,15 +846,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         metrics: Option<&super::super::metrics::ExportMetrics>,
     ) -> Result<Bytes, CacheError> {
-        self.resolve_block(
-            block_index,
-            clean_cache,
-            pack_index_cache,
-            volume_manifest,
-            content_store,
-            metrics,
-        )
-        .await
+        self.resolve_block(block_index, clean_cache, pack_index_cache, volume_manifest, content_store, metrics).await
     }
 
     async fn resolve_block(
@@ -961,14 +908,7 @@ impl WriteCache<Active> {
                 comp_length,
             } => {
                 let mut fetched = Self::fetch_with_window(
-                    &[(
-                        0,
-                        pack_id,
-                        chunk_idx,
-                        expected_hash,
-                        pack_offset,
-                        comp_length,
-                    )],
+                    &[(0, pack_id, chunk_idx, expected_hash, pack_offset, comp_length)],
                     content_store,
                     clean_cache,
                     pack_index_cache,
@@ -1007,21 +947,14 @@ impl WriteCache<Active> {
     ///
     /// `entries`: `(caller_index, pack_id, chunk_idx, expected_hash, pack_offset, comp_length)`.
     async fn fetch_with_window(
-        entries: &[(
-            usize,
-            PackRef,
-            u32,
-            crate::block::block_map::Blake3Hash,
-            u32,
-            u32,
-        )],
+        entries: &[(usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32)],
         content_store: &ContentStore,
         clean_cache: &dyn BlockCache,
         pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
         metrics: Option<&super::super::metrics::ExportMetrics>,
         window: u32,
     ) -> Result<HashMap<usize, Bytes>, CacheError> {
-        use crate::block::block_map::{Blake3Hash, blake3_128, decompress_block};
+        use crate::block::block_map::{blake3_128, decompress_block, Blake3Hash};
         // Pack bytes pulled per cold-miss GET. Production default is
         // `DEFAULT_READAHEAD_WINDOW_BYTES` (32 MiB); the boot-set replay harness
         // sweeps it via `WriteCache::set_readahead_window_bytes`. `window == 0`
@@ -1033,15 +966,12 @@ impl WriteCache<Active> {
         let mut leftover: Vec<(usize, PackRef, u32, Blake3Hash, u32, u32)> = Vec::new();
 
         // Group misses by pack.
-        let mut by_pack: HashMap<(u32, PackRef), Vec<(usize, Blake3Hash, u32, u32)>> =
-            HashMap::new();
+        let mut by_pack: HashMap<(u32, PackRef), Vec<(usize, Blake3Hash, u32, u32)>> = HashMap::new();
         for &(i, pack_id, chunk_idx, hash, pack_offset, comp_length) in entries {
-            by_pack.entry((chunk_idx, pack_id)).or_default().push((
-                i,
-                hash,
-                pack_offset,
-                comp_length,
-            ));
+            by_pack
+                .entry((chunk_idx, pack_id))
+                .or_default()
+                .push((i, hash, pack_offset, comp_length));
         }
 
         for ((chunk_idx, pack_id), reqs) in by_pack {
@@ -1184,14 +1114,7 @@ impl WriteCache<Active> {
     ///
     /// `entries`: Vec of (original_index, NeedsFetch fields)
     async fn fetch_coalesced(
-        entries: &[(
-            usize,
-            PackRef,
-            u32,
-            crate::block::block_map::Blake3Hash,
-            u32,
-            u32,
-        )],
+        entries: &[(usize, PackRef, u32, crate::block::block_map::Blake3Hash, u32, u32)],
         content_store: &ContentStore,
         clean_cache: &dyn BlockCache,
         metrics: Option<&super::super::metrics::ExportMetrics>,
@@ -1235,7 +1158,8 @@ impl WriteCache<Active> {
 
                 // Sparse or single block — fetch each block individually.
                 if blocks.len() == 1 || gap > total_data {
-                    let mut results: Vec<(usize, Bytes)> = Vec::with_capacity(blocks.len());
+                    let mut results: Vec<(usize, Bytes)> =
+                        Vec::with_capacity(blocks.len());
                     for (idx, expected_hash, offset, comp_len) in blocks {
                         let fetch_start = std::time::Instant::now();
                         let compressed = match cs
@@ -1485,11 +1409,7 @@ impl WriteCache<Active> {
         sorted.sort_unstable();
         sorted.dedup();
         if sorted.len() > MAX_WARM_BLOCKS {
-            warn!(
-                total = sorted.len(),
-                capped = MAX_WARM_BLOCKS,
-                "boot block list exceeds warm cap; truncating"
-            );
+            warn!(total = sorted.len(), capped = MAX_WARM_BLOCKS, "boot block list exceeds warm cap; truncating");
             sorted.truncate(MAX_WARM_BLOCKS);
         }
 
@@ -1555,40 +1475,19 @@ impl WriteCache<Active> {
                 pack_offset,
                 comp_length,
             } = self
-                .locate_block(
-                    block,
-                    clean_cache,
-                    pack_index_cache,
-                    volume_manifest,
-                    content_store,
-                    Some(metrics),
-                )
+                .locate_block(block, clean_cache, pack_index_cache, volume_manifest, content_store, Some(metrics))
                 .await?
             {
-                entries.push((
-                    k,
-                    pack_id,
-                    chunk_idx,
-                    expected_hash,
-                    pack_offset,
-                    comp_length,
-                ));
+                entries.push((k, pack_id, chunk_idx, expected_hash, pack_offset, comp_length));
             }
         }
         if !entries.is_empty() {
-            Self::fetch_with_window(
-                &entries,
-                content_store,
-                clean_cache,
-                pack_index_cache,
-                Some(metrics),
-                0,
-            )
-            .await?;
+            Self::fetch_with_window(&entries, content_store, clean_cache, pack_index_cache, Some(metrics), 0).await?;
         }
         Ok(())
     }
 }
+
 
 #[cfg(test)]
 mod read_locate_tests {
@@ -1599,26 +1498,13 @@ mod read_locate_tests {
     fn breaches(src: &str) -> Vec<String> {
         let mut b = Vec::new();
         let f = src.find("async fn locate_block(").unwrap_or(0);
-        let walk = src[f..]
-            .find("let named = resolved.is_some();")
-            .map(|i| f + i);
-        let Some(walk) = walk else {
-            return vec![
-                "the index walk's end is not marked by `let named = resolved.is_some();`".into(),
-            ];
-        };
-        let end = src[walk..]
-            .find("\n    }\n")
-            .map_or(src.len(), |i| walk + i);
+        let walk = src[f..].find("let named = resolved.is_some();").map(|i| f + i);
+        let Some(walk) = walk else { return vec!["the index walk's end is not marked by `let named = resolved.is_some();`".into()] };
+        let end = src[walk..].find("\n    }\n").map_or(src.len(), |i| walk + i);
         let tail = &src[walk..end];
-        let zeros: Vec<&str> = tail
-            .lines()
-            .filter(|l| l.contains("BlockLocation::Zero"))
-            .collect();
+        let zeros: Vec<&str> = tail.lines().filter(|l| l.contains("BlockLocation::Zero")).collect();
         if zeros.len() != 1 || !zeros[0].contains("read_locate::Cold::Zero =>") {
-            b.push(format!(
-                "past the index walk, a zero exit other than the kernel's Cold::Zero arm: {zeros:?}"
-            ));
+            b.push(format!("past the index walk, a zero exit other than the kernel's Cold::Zero arm: {zeros:?}"));
         }
         if !tail.contains("read_locate::cold_location(named, comp, cached_data.is_some())") {
             b.push("cold_location is not called with the index walk's result".into());
@@ -1634,19 +1520,9 @@ mod read_locate_tests {
     #[test]
     fn the_pin_sees_a_breach() {
         let extra = READ_RS.replacen("        let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {", "        if comp == 0 {\n            return Ok(BlockLocation::Zero);\n        }\n        let Some((pack_id, expected_hash, pack_offset, comp_length)) = resolved else {", 1);
-        assert!(
-            !breaches(&extra).is_empty(),
-            "a shell zero exit after the index walk"
-        );
-        let literal = READ_RS.replacen(
-            "read_locate::cold_location(named, comp, cached_data.is_some())",
-            "read_locate::cold_location(true, comp, cached_data.is_some())",
-            1,
-        );
-        assert!(
-            !breaches(&literal).is_empty(),
-            "a literal fed to the kernel"
-        );
+        assert!(!breaches(&extra).is_empty(), "a shell zero exit after the index walk");
+        let literal = READ_RS.replacen("read_locate::cold_location(named, comp, cached_data.is_some())", "read_locate::cold_location(true, comp, cached_data.is_some())", 1);
+        assert!(!breaches(&literal).is_empty(), "a literal fed to the kernel");
     }
 
     use crate::block::block_map::SparseBlockState;

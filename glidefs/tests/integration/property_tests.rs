@@ -344,12 +344,7 @@ async fn test_multi_batch_writes() {
     let s3 = Arc::new(object_store::memory::InMemory::new());
     let temp_dir = TempDir::new().unwrap();
     let (cache, content_store, pack_index_cache, volume_manifest, _clean_cache, _metrics) =
-        super::create_test_cache(
-            &temp_dir,
-            "proptest",
-            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
-        )
-        .await;
+        super::create_test_cache(&temp_dir, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
     // Write blocks across 3 batches
     let mut expected: HashMap<u64, Vec<u8>> = HashMap::new();
@@ -371,34 +366,18 @@ async fn test_multi_batch_writes() {
     }
 
     // Flush all
-    cache
-        .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
 
     // Verify from fresh cache
     drop(cache);
     let temp_dir2 = TempDir::new().unwrap();
     let (cache2, content_store2, pack_index_cache2, volume_manifest2, clean_cache2, metrics2) =
-        super::create_cold_reader(
-            &temp_dir2,
-            "proptest",
-            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
-        )
-        .await;
+        super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
     for (block_idx, data) in &expected {
         let offset = block_idx * BLOCK_SIZE as u64;
         let read_data = cache2
-            .read(
-                offset,
-                BLOCK_SIZE,
-                clean_cache2.as_ref(),
-                &pack_index_cache2,
-                &volume_manifest2,
-                &content_store2,
-                &metrics2,
-            )
+            .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
             .await
             .unwrap();
         assert_eq!(
@@ -416,12 +395,7 @@ async fn test_alternating_read_write() {
     let s3 = Arc::new(object_store::memory::InMemory::new());
     let temp_dir = TempDir::new().unwrap();
     let (cache, content_store, pack_index_cache, volume_manifest, clean_cache, metrics) =
-        super::create_test_cache(
-            &temp_dir,
-            "proptest",
-            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
-        )
-        .await;
+        super::create_test_cache(&temp_dir, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
     for i in 0..20 {
         let offset = (i % 5) * BLOCK_SIZE as u64;
@@ -433,25 +407,14 @@ async fn test_alternating_read_write() {
         } else {
             // Read (should get last written value or zeros)
             let _ = cache
-                .read(
-                    offset,
-                    BLOCK_SIZE,
-                    clean_cache.as_ref(),
-                    &pack_index_cache,
-                    &volume_manifest,
-                    &content_store,
-                    &metrics,
-                )
+                .read(offset, BLOCK_SIZE, clean_cache.as_ref(), &pack_index_cache, &volume_manifest, &content_store, &metrics)
                 .await
                 .unwrap();
         }
     }
 
     // Final verification
-    cache
-        .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
     assert_eq!(cache.dirty_block_count(), 0);
 }
 
@@ -461,12 +424,7 @@ async fn test_device_boundary() {
     let s3 = Arc::new(object_store::memory::InMemory::new());
     let temp_dir = TempDir::new().unwrap();
     let (cache, content_store, pack_index_cache, volume_manifest, _clean_cache, _metrics) =
-        super::create_test_cache(
-            &temp_dir,
-            "proptest",
-            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
-        )
-        .await;
+        super::create_test_cache(&temp_dir, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
     let last_block = (DEVICE_SIZE / BLOCK_SIZE as u64) - 1;
     let offset = last_block * BLOCK_SIZE as u64;
@@ -476,31 +434,15 @@ async fn test_device_boundary() {
     cache.write(offset, &data).unwrap();
 
     // Flush and verify
-    cache
-        .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
+    cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
 
     drop(cache);
     let temp_dir2 = TempDir::new().unwrap();
     let (cache2, content_store2, pack_index_cache2, volume_manifest2, clean_cache2, metrics2) =
-        super::create_cold_reader(
-            &temp_dir2,
-            "proptest",
-            Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
-        )
-        .await;
+        super::create_cold_reader(&temp_dir2, "proptest", Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>).await;
 
     let read_data = cache2
-        .read(
-            offset,
-            BLOCK_SIZE,
-            clean_cache2.as_ref(),
-            &pack_index_cache2,
-            &volume_manifest2,
-            &content_store2,
-            &metrics2,
-        )
+        .read(offset, BLOCK_SIZE, clean_cache2.as_ref(), &pack_index_cache2, &volume_manifest2, &content_store2, &metrics2)
         .await
         .unwrap();
     assert_eq!(read_data.as_ref(), &data[..]);

@@ -43,10 +43,7 @@ async fn main() {
     let a: Vec<String> = std::env::args().collect();
     let poll = a.get(1).map(String::as_str).unwrap_or("none");
     let conc: usize = a.get(2).and_then(|s| s.parse().ok()).unwrap_or(16);
-    let dir = a
-        .get(3)
-        .cloned()
-        .unwrap_or_else(|| "/tmp/cache_l2_poll".into());
+    let dir = a.get(3).cloned().unwrap_or_else(|| "/tmp/cache_l2_poll".into());
 
     let mut uring = UringIoEngineConfig::new();
     match poll {
@@ -106,9 +103,7 @@ async fn main() {
     let (u0, s0) = cpu_secs();
     let mut samples = Vec::with_capacity(UNITS);
     for _ in 0..UNITS {
-        let keys: Vec<Blake3Hash> = (0..conc)
-            .map(|_| hashes[rng.gen_range(0..hashes.len())])
-            .collect();
+        let keys: Vec<Blake3Hash> = (0..conc).map(|_| hashes[rng.gen_range(0..hashes.len())]).collect();
         let t = Instant::now();
         let loads = join_all(keys.iter().map(|k| cache.storage().load(k))).await;
         samples.push(t.elapsed());

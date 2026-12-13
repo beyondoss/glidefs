@@ -17,7 +17,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use glidefs::block::block_map::{COMPRESSION_RUNTIME_DEFAULT, compress_block, decompress_block};
+use glidefs::block::block_map::{compress_block, decompress_block, COMPRESSION_RUNTIME_DEFAULT};
 
 const BLOCK_LEN: usize = 131072; // 128 KiB — the production block size
 const OLD_ABORT_SIZE: usize = 2 * 1024 * 1024; // 2097152, the pre-fix allocation
@@ -71,9 +71,7 @@ fn main() {
             GUARD.store(false, Ordering::Relaxed);
             match r {
                 Err(e) => {
-                    eprintln!(
-                        "[child] decompress_block returned Err ({e}) under ENOMEM — no abort"
-                    );
+                    eprintln!("[child] decompress_block returned Err ({e}) under ENOMEM — no abort");
                     std::process::exit(0);
                 }
                 Ok(_) => {
@@ -111,11 +109,6 @@ fn main() {
         max < OLD_ABORT_SIZE,
         "decompress still makes a {OLD_ABORT_SIZE}-byte allocation — fix not effective",
     );
-    assert_eq!(
-        max, BLOCK_LEN,
-        "expected the buffer to be right-sized to the block"
-    );
-    eprintln!(
-        "PASS: decompress_block now allocates {BLOCK_LEN} (right-sized), not {OLD_ABORT_SIZE}"
-    );
+    assert_eq!(max, BLOCK_LEN, "expected the buffer to be right-sized to the block");
+    eprintln!("PASS: decompress_block now allocates {BLOCK_LEN} (right-sized), not {OLD_ABORT_SIZE}");
 }

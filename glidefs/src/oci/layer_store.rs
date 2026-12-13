@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! Content-addressed OCI **layer** storage — the heart of layer-surviving dedup.
 //!
 //! Instead of flattening an image's layers into one ext4 (where a shared base
@@ -25,14 +21,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use ext4::tar_convert::{ConvertOptions, convert_layer_to_ext4};
+use ext4::tar_convert::{convert_layer_to_ext4, ConvertOptions};
 use ext4::writer::WriterOption;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use serde::{Deserialize, Serialize};
 
 use crate::block::content_store::ContentStore;
-use crate::oci::ext4_store::{BLOCK_SIZE, deterministic_uuid, store_ext4_stream};
+use crate::oci::ext4_store::{deterministic_uuid, store_ext4_stream, BLOCK_SIZE};
 
 /// Manifest name for a stored layer (its sole VolumeManifest).
 const LAYER_MANIFEST_NAME: &str = "layer";
@@ -59,12 +55,7 @@ pub fn image_key(db_path: &str, name: &str) -> String {
 /// A layered bless's pending-publish marker on a layer it stores or reuses, standing from before the layer is used until the image
 /// descriptor naming it is written: `{db_path}/layer-pending/{hex}/{image}.mk`. The collector does not delete a layer with a marker.
 pub fn layer_marker_key(db_path: &str, digest: &str, image: &str) -> String {
-    format!(
-        "{}/layer-pending/{}/{}.mk",
-        db_path,
-        digest_hex(digest),
-        image
-    )
+    format!("{}/layer-pending/{}/{}.mk", db_path, digest_hex(digest), image)
 }
 
 /// A collector's claim on a layer: `{db_path}/layer-claims/{hex}/{token}`, one key per collector token; only its owner removes it.
@@ -74,28 +65,16 @@ pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
 
 /// Mark the layer for `image` (idempotent), then read the collector's claim: claimed, the marker is removed and the bless fails to be
 /// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
-pub async fn hold_layer_for_publish(
-    object_store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    digest: &str,
-    image: &str,
-) -> Result<()> {
+pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<()> {
     use futures::StreamExt;
-    use glidefs_kernels::gc_liveness::{Slot, UploadVerdict, upload_verdict};
+    use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
     if cfg!(feature = "mut_g14_today") {
         // Origin: a layer is reused with no marker and no look at a claim.
         return Ok(());
     }
     let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-    object_store
-        .put(&marker, PutPayload::from_static(b""))
-        .await
-        .context("put layer marker")?;
-    let claims_prefix = ObjectPath::from(format!(
-        "{}/layer-claims/{}",
-        db_path.trim_end_matches('/'),
-        digest_hex(digest)
-    ));
+    object_store.put(&marker, PutPayload::from_static(b"")).await.context("put layer marker")?;
+    let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
@@ -113,20 +92,13 @@ pub async fn hold_layer_for_publish(
                 crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
                 anyhow::anyhow!("could not remove the marker {marker}: {d}")
             })?;
-            anyhow::bail!(
-                "layer {digest} is claimed by a collector: retry the bless once it is gone"
-            )
+            anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
         }
     }
 }
 
 /// The image descriptor naming these layers is written: remove the markers.
-pub async fn release_layers(
-    object_store: &Arc<dyn ObjectStore>,
-    db_path: &str,
-    digests: &[String],
-    image: &str,
-) {
+pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
     for digest in digests {
         let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
         if let Err(e) = crate::failloud::gone(object_store.delete(&marker).await) {
@@ -194,11 +166,7 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     cond_delete: Arc<dyn crate::metastore::CondDelete>,
 ) -> Result<StoredLayer> {
     let base = layer_base_path(db_path, digest);
-    let content_store = Arc::new(ContentStore::new(
-        Arc::clone(object_store),
-        &base,
-        cond_delete,
-    ));
+    let content_store = Arc::new(ContentStore::new(Arc::clone(object_store), &base, cond_delete));
 
     // Idempotent skip: the layer is content-addressed, so an existing manifest
     // means the identical bytes are already stored.
@@ -230,10 +198,7 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
             WriterOption::Journal(1024), // 4 MiB journal — same as bless
             // Align large file payloads to the dedup block grid (the volume's
             // 128 KiB block size) so the same file dedups across layers/images.
-            WriterOption::AlignData {
-                align: BLOCK_SIZE,
-                min_size: BLOCK_SIZE,
-            },
+            WriterOption::AlignData { align: BLOCK_SIZE, min_size: BLOCK_SIZE },
         ],
     };
     let mut ext4_tmp = tempfile::tempfile().context("layer ext4 tempfile")?;
@@ -242,14 +207,8 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     ext4_tmp.seek(SeekFrom::Start(0))?;
 
     // Stream the ext4 into content-addressed packs + manifest under layers/{digest}.
-    let (volume_manifest, stats) = store_ext4_stream(
-        &content_store,
-        ext4_tmp,
-        device_size,
-        crate::block::block_map::COMPRESSION_BLESS,
-        &crate::block::content_store::PublishOwner::new(LAYER_MANIFEST_NAME, 0, 0),
-    )
-    .await?;
+    let (volume_manifest, stats) =
+        store_ext4_stream(&content_store, ext4_tmp, device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(LAYER_MANIFEST_NAME, 0, 0)).await?;
     content_store
         .replace_manifest_published(LAYER_MANIFEST_NAME, volume_manifest.serialize()?)
         .await
@@ -352,30 +311,18 @@ mod tests {
         let digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
         let tar = tar_with(&[("a.txt", b"hello"), ("b.txt", b"world")]);
 
-        let r1 = ensure_layer_stored(
-            &store,
-            db,
-            digest,
-            std::io::Cursor::new(tar.clone()),
-            crate::block::content_store::test_cond_delete(&store),
-        )
-        .await
-        .unwrap();
+        let r1 = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar.clone()), crate::block::content_store::test_cond_delete(&store))
+            .await
+            .unwrap();
         assert!(!r1.already_present);
         assert!(r1.stored_bytes > 0);
         let n1 = count_objects(&store, &layer_base_path(db, digest)).await;
         assert!(n1 >= 2, "expected manifest + ≥1 pack, got {n1}");
 
         // Re-store the same digest → idempotent skip, no new objects.
-        let r2 = ensure_layer_stored(
-            &store,
-            db,
-            digest,
-            std::io::Cursor::new(tar),
-            crate::block::content_store::test_cond_delete(&store),
-        )
-        .await
-        .unwrap();
+        let r2 = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar), crate::block::content_store::test_cond_delete(&store))
+            .await
+            .unwrap();
         assert!(r2.already_present);
         assert_eq!(r2.stored_bytes, 0);
         let n2 = count_objects(&store, &layer_base_path(db, digest)).await;
@@ -390,33 +337,18 @@ mod tests {
         let digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
         let tar = tar_with(&[("bin/sh", &[7u8; 200_000])]);
 
-        ensure_layer_stored(
-            &store,
-            db,
-            digest,
-            std::io::Cursor::new(tar.clone()),
-            crate::block::content_store::test_cond_delete(&store),
-        )
-        .await
-        .unwrap();
+        ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar.clone()), crate::block::content_store::test_cond_delete(&store))
+            .await
+            .unwrap();
         let after_first = count_objects(&store, &format!("{db}/layers/")).await;
 
         // A second image references the same layer digest: skipped, no growth.
-        let r = ensure_layer_stored(
-            &store,
-            db,
-            digest,
-            std::io::Cursor::new(tar),
-            crate::block::content_store::test_cond_delete(&store),
-        )
-        .await
-        .unwrap();
+        let r = ensure_layer_stored(&store, db, digest, std::io::Cursor::new(tar), crate::block::content_store::test_cond_delete(&store))
+            .await
+            .unwrap();
         assert!(r.already_present);
         let after_second = count_objects(&store, &format!("{db}/layers/")).await;
-        assert_eq!(
-            after_first, after_second,
-            "shared layer stored exactly once"
-        );
+        assert_eq!(after_first, after_second, "shared layer stored exactly once");
     }
 
     #[tokio::test]
@@ -435,16 +367,8 @@ mod tests {
             .unwrap()
             .expect("descriptor present");
         assert_eq!(got, d);
-        assert_eq!(
-            list_image_descriptors(&store, db).await.unwrap(),
-            vec!["img".to_string()]
-        );
-        assert!(
-            get_image_descriptor(&store, db, "missing")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(list_image_descriptors(&store, db).await.unwrap(), vec!["img".to_string()]);
+        assert!(get_image_descriptor(&store, db, "missing").await.unwrap().is_none());
     }
 
     /// A claim stands, so the marker must go; one that cannot be removed fails the hold (counted) and `release_layers` counts one it could not remove.
@@ -454,25 +378,13 @@ mod tests {
         let fail = Arc::new(DeleteFailing::new("layer-pending"));
         let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
         let digest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-        store
-            .put(
-                &ObjectPath::from(layer_claim_key("db", digest, 9)),
-                PutPayload::from_static(b""),
-            )
-            .await
-            .unwrap();
+        store.put(&ObjectPath::from(layer_claim_key("db", digest, 9)), PutPayload::from_static(b"")).await.unwrap();
         let before = count(Leak::OciMarker);
         let r = hold_layer_for_publish(&store, "db", digest, "img").await;
         assert!(r.is_err());
         let after_hold = count(Leak::OciMarker);
-        assert!(
-            after_hold > before,
-            "a stranded marker under a claim is counted"
-        );
+        assert!(after_hold > before, "a stranded marker under a claim is counted");
         release_layers(&store, "db", &[digest.to_string()], "img").await;
-        assert!(
-            count(Leak::OciMarker) > after_hold,
-            "a release that cannot remove a marker is counted"
-        );
+        assert!(count(Leak::OciMarker) > after_hold, "a release that cannot remove a marker is counted");
     }
 }

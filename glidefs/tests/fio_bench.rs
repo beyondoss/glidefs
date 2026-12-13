@@ -42,8 +42,7 @@ mod fio_bench {
             let force_user_copy = false;
             let cache_dir = TempDir::new().unwrap();
             let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-            let clean_cache: Arc<dyn BlockCache> =
-                Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+            let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
             let router = Arc::new(
                 ExportRouter::new(RouterConfig {
@@ -84,10 +83,7 @@ mod fio_bench {
                 kind: None,
                 ublk_queues: None,
             };
-            router
-                .create_export(config, false, None, None)
-                .await
-                .unwrap();
+            router.create_export(config, false, None, None).await.unwrap();
 
             let handler = router
                 .get_handler("bench")

@@ -1,40 +1,25 @@
 //! `gc_pass::Gc` (K9) against the three repros of `gc_hop_chain.rs`, on the v5.1 layout. Those tests pass while today's collector loses the pack
 //! (`bug_repro_*`); here the same scenarios run the new pass, and P1 (no pack a committed root names is missing) must hold in every schedule:
 //! the hop chain (V4-REVIEW s2), two evacuations through snapshots (instd's path), a cut in flight (CE-C).
-#![allow(
-    clippy::expect_used,
-    clippy::panic,
-    clippy::never_loop,
-    clippy::unwrap_used
-)]
+#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::harness::Act;
 use glidefs_models::v51;
 use stateright::{Checker, Model, Path};
 
 fn label(a: &Act) -> String {
     match a {
-        Act::Step(_, _, l) | Act::Land(_, _, _, l) | Act::Timeout(_, l) | Act::Drop(_, l) => {
-            l.clone()
-        }
+        Act::Step(_, _, l) | Act::Land(_, _, _, l) | Act::Timeout(_, l) | Act::Drop(_, l) => l.clone(),
         other => format!("{other:?}"),
     }
 }
 
 fn trace(p: Path<<v51::V51 as Model>::State, Act>) -> Vec<String> {
-    p.into_actions()
-        .iter()
-        .enumerate()
-        .map(|(i, a)| format!("{:>2}. {}", i + 1, label(a)))
-        .collect()
+    p.into_actions().iter().enumerate().map(|(i, a)| format!("{:>2}. {}", i + 1, label(a))).collect()
 }
 
 fn green(name: &str, m: v51::V51) {
     let c = m.checker().threads(8).spawn_bfs().join();
-    println!(
-        "{name}: {} unique states, {} generated",
-        c.unique_state_count(),
-        c.state_count()
-    );
+    println!("{name}: {} unique states, {} generated", c.unique_state_count(), c.state_count());
     for (prop, p) in c.discoveries() {
         panic!("{name}: {prop} is violated:\n{}", trace(p).join("\n"));
     }

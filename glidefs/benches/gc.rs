@@ -154,7 +154,8 @@ impl Result {
     /// AWS S3 Standard cost estimate per GC run.
     /// LIST: $0.005/1K, GET: $0.0004/1K, DELETE: free.
     fn cost_usd(&self) -> f64 {
-        (self.lists as f64 / 1_000.0) * 0.005 + (self.gets as f64 / 1_000.0) * 0.0004
+        (self.lists as f64 / 1_000.0) * 0.005
+            + (self.gets as f64 / 1_000.0) * 0.0004
     }
 }
 
@@ -163,7 +164,7 @@ impl Result {
 // ---------------------------------------------------------------------------
 
 const DEVICE_SIZE: u64 = 1024 * 1024 * 1024; // 1 GB
-const BLOCK_SIZE: u32 = 128 * 1024; // 128 KB
+const BLOCK_SIZE: u32 = 128 * 1024;           // 128 KB
 
 async fn run_scenario(scenario: &Scenario) -> Result {
     let store = Arc::new(CountingStore::new());
@@ -183,11 +184,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
             cs.put_chunk_pack(chunk_idx, pack_id, vec![42u8; 64])
                 .await
                 .unwrap();
-            vm.append_pack(
-                chunk_idx,
-                glidefs::block::pack_ref::PackRef::Chunk(pack_id),
-                None,
-            );
+            vm.append_pack(chunk_idx, glidefs::block::pack_ref::PackRef::Chunk(pack_id), None);
         }
         cs.seed_manifest(&export_name, vm.serialize().unwrap())
             .await
@@ -195,14 +192,9 @@ async fn run_scenario(scenario: &Scenario) -> Result {
 
         // Snapshots — each references all live packs.
         for snap_seq in 0..scenario.snapshots_per_export {
-            cs.put_snapshot(
-                &export_name,
-                0x7e57u128,
-                snap_seq as u64,
-                vm.serialize().unwrap(),
-            )
-            .await
-            .unwrap();
+            cs.put_snapshot(&export_name, 0x7e57u128, snap_seq as u64, vm.serialize().unwrap())
+                .await
+                .unwrap();
         }
 
         // Orphan packs — not referenced by any manifest or snapshot.
@@ -254,12 +246,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
         deleted,
     );
 
-    Result {
-        elapsed_ms,
-        lists,
-        gets,
-        deletes,
-    }
+    Result { elapsed_ms, lists, gets, deletes }
 }
 
 // ---------------------------------------------------------------------------
@@ -313,16 +300,8 @@ async fn main() {
     println!("{sep}");
     println!(
         "{:<8}  {:>7}  {:>9}  {:>8}  {:>9}  {:>7}  {:>7}  {:>8}  {:>10}  {:>11}",
-        "Scenario",
-        "Exports",
-        "Live/exp",
-        "Dead/exp",
-        "Snaps/exp",
-        "LIST",
-        "GET",
-        "DELETE",
-        "Time (ms)",
-        "Cost (USD)"
+        "Scenario", "Exports", "Live/exp", "Dead/exp", "Snaps/exp",
+        "LIST", "GET", "DELETE", "Time (ms)", "Cost (USD)"
     );
     println!("{sep}");
     for (s, r) in &results {
@@ -346,9 +325,7 @@ async fn main() {
     println!();
     println!("Per-export call formula:");
     println!("  LIST   = 3  (one each: manifests/ + chunks/ + snapshots/)");
-    println!(
-        "  GET    = N_manifests + N_snapshots  (all snapshots checked when orphans survive pass 2)"
-    );
+    println!("  GET    = N_manifests + N_snapshots  (all snapshots checked when orphans survive pass 2)");
     println!("  DELETE = N_dead_packs");
     println!();
 
@@ -385,30 +362,10 @@ async fn main() {
         dead_per: u64,
     }
     let projections = [
-        Projection {
-            exports: 1_000,
-            manifests_per: 1,
-            snapshots_per: 5,
-            dead_per: 10,
-        },
-        Projection {
-            exports: 10_000,
-            manifests_per: 1,
-            snapshots_per: 5,
-            dead_per: 10,
-        },
-        Projection {
-            exports: 100_000,
-            manifests_per: 1,
-            snapshots_per: 5,
-            dead_per: 10,
-        },
-        Projection {
-            exports: 1_000_000,
-            manifests_per: 1,
-            snapshots_per: 5,
-            dead_per: 10,
-        },
+        Projection { exports:      1_000, manifests_per: 1, snapshots_per: 5, dead_per: 10 },
+        Projection { exports:     10_000, manifests_per: 1, snapshots_per: 5, dead_per: 10 },
+        Projection { exports:    100_000, manifests_per: 1, snapshots_per: 5, dead_per: 10 },
+        Projection { exports:  1_000_000, manifests_per: 1, snapshots_per: 5, dead_per: 10 },
     ];
 
     // Per-prefix latency: 3 serial phases (manifests list+fetch, chunks list, snapshots list+fetch).
@@ -432,28 +389,22 @@ async fn main() {
     );
     println!("{sep2}");
     for p in &projections {
-        let lists = 3 * p.exports + (p.exports as f64 / 1000.0).ceil() as u64; // +discovery pages
-        let gets = (p.manifests_per + p.snapshots_per) * p.exports;
-        let dels = p.dead_per * p.exports;
-        let cost = (lists as f64 / 1_000.0) * 0.005 + (gets as f64 / 1_000.0) * 0.0004;
-        let pp_ms = per_prefix_latency_ms(p.manifests_per, p.snapshots_per);
-        let t16_s = (p.exports as f64 / 16.0).ceil() * pp_ms / 1_000.0;
+        let lists  = 3 * p.exports + (p.exports as f64 / 1000.0).ceil() as u64; // +discovery pages
+        let gets   = (p.manifests_per + p.snapshots_per) * p.exports;
+        let dels   = p.dead_per * p.exports;
+        let cost   = (lists as f64 / 1_000.0) * 0.005 + (gets as f64 / 1_000.0) * 0.0004;
+        let pp_ms  = per_prefix_latency_ms(p.manifests_per, p.snapshots_per);
+        let t16_s  = (p.exports as f64 / 16.0).ceil()  * pp_ms / 1_000.0;
         let t256_s = (p.exports as f64 / 256.0).ceil() * pp_ms / 1_000.0;
         let fmt_time = |secs: f64| -> String {
-            if secs < 60.0 {
-                format!("{:.0}s", secs)
-            } else if secs < 3600.0 {
-                format!("{:.1}min", secs / 60.0)
-            } else {
-                format!("{:.1}hr", secs / 3600.0)
-            }
+            if secs < 60.0       { format!("{:.0}s",       secs) }
+            else if secs < 3600.0 { format!("{:.1}min",    secs / 60.0) }
+            else                  { format!("{:.1}hr",     secs / 3600.0) }
         };
         println!(
             "{:<12}  {:>10}  {:>10}  {:>10}  {:>12}  {:>12}  {:>16}",
             format!("{}", p.exports),
-            lists,
-            gets,
-            dels,
+            lists, gets, dels,
             format!("${:.2}", cost),
             fmt_time(t16_s),
             fmt_time(t256_s),

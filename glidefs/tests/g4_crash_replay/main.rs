@@ -20,8 +20,8 @@ mod journal;
 #[cfg(feature = "g4-gate")]
 mod todo;
 
-use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
 use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
 use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
 use glidefs::config::ExportConfig;
 use glidefs::metastore::CondDelete;
@@ -42,11 +42,7 @@ struct StoreCondDelete(Arc<dyn ObjectStore>);
 
 #[async_trait::async_trait]
 impl CondDelete for StoreCondDelete {
-    async fn delete_if_match(
-        &self,
-        key: &object_store::path::Path,
-        etag: &str,
-    ) -> Result<bool, String> {
+    async fn delete_if_match(&self, key: &object_store::path::Path, etag: &str) -> Result<bool, String> {
         match self.0.head(key).await {
             Err(object_store::Error::NotFound { .. }) => Ok(true),
             Err(e) => Err(e.to_string()),
@@ -105,39 +101,19 @@ fn ensure(c: bool, what: impl FnOnce() -> String) -> Check {
 }
 
 async fn fill(r: &ExportRouter, name: &str, byte: u8) {
-    r.get_handler(name)
-        .await
-        .expect("handler")
-        .write(0, &vec![byte; LEN], false)
-        .await
-        .expect("write");
+    r.get_handler(name).await.expect("handler").write(0, &vec![byte; LEN], false).await.expect("write");
 }
 
 async fn reads(r: &ExportRouter, name: &str) -> Result<Vec<u8>, String> {
-    let h = r
-        .get_handler(name)
-        .await
-        .ok_or_else(|| format!("{name}: no handler"))?;
-    h.read(0, LEN as u32)
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| format!("{name}: read: {e:?}"))
+    let h = r.get_handler(name).await.ok_or_else(|| format!("{name}: no handler"))?;
+    h.read(0, LEN as u32).await.map(|b| b.to_vec()).map_err(|e| format!("{name}: read: {e:?}"))
 }
 
 /// A fork of the base serves the promoted bytes: the base is whole, not just present.
 async fn base_serves(r: &ExportRouter, child: &str, want: u8) -> Check {
-    r.create_export(
-        export(child, Some(VOL)),
-        false,
-        Some(&format!("bases/{BASE}")),
-        None,
-    )
-    .await
-    .map_err(|e| format!("fork of bases/{BASE}: {e}"))?;
+    r.create_export(export(child, Some(VOL)), false, Some(&format!("bases/{BASE}")), None).await.map_err(|e| format!("fork of bases/{BASE}: {e}"))?;
     let got = reads(r, child).await?;
-    ensure(got.iter().all(|b| *b == want), || {
-        format!("fork of bases/{BASE} reads other bytes than the promoted {want:#x}")
-    })
+    ensure(got.iter().all(|b| *b == want), || format!("fork of bases/{BASE} reads other bytes than the promoted {want:#x}"))
 }
 
 /// The v5.1 metadata operations that run through production code on this branch. Each is replayed at every journal prefix.
@@ -165,18 +141,7 @@ enum Op {
     Purge,
 }
 
-pub const OPS: [Op; 10] = [
-    Op::Promote,
-    Op::PromoteRefused,
-    Op::Cut,
-    Op::Tag,
-    Op::ForkOfBase,
-    Op::DeleteSnapshot,
-    Op::Attach,
-    Op::FlushCommit,
-    Op::Resize,
-    Op::Purge,
-];
+pub const OPS: [Op; 10] = [Op::Promote, Op::PromoteRefused, Op::Cut, Op::Tag, Op::ForkOfBase, Op::DeleteSnapshot, Op::Attach, Op::FlushCommit, Op::Resize, Op::Purge];
 
 struct Fixture {
     snap: u64,
@@ -184,27 +149,14 @@ struct Fixture {
 
 /// Everything before the recorded operation: the volume, 0xDD written, one snapshot cut, plus what the op needs already in place.
 async fn setup(op: Op, a: &ExportRouter) -> Fixture {
-    a.create_export(export(VOL, None), false, None, None)
-        .await
-        .expect("create");
+    a.create_export(export(VOL, None), false, None, None).await.expect("create");
     fill(a, VOL, OLD).await;
-    let snap = a
-        .snapshot_export(VOL, None)
-        .await
-        .expect("setup snapshot")
-        .sequence;
+    let snap = a.snapshot_export(VOL, None).await.expect("setup snapshot").sequence;
     match op {
         // The name is held by an index entry that is not this snapshot's base (a tag no longer writes one: #320, DESIGN-v5.2-delta E3).
-        Op::PromoteRefused => a
-            .save_image_entry(&glidefs::block::registry::ImageEntry::new(BASE, VOL, BASE))
-            .await
-            .expect("setup held entry"),
+        Op::PromoteRefused => a.save_image_entry(&glidefs::block::registry::ImageEntry::new(BASE, VOL, BASE)).await.expect("setup held entry"),
         Op::ForkOfBase => {
-            assert!(
-                a.promote_snapshot_to_base(VOL, snap, BASE, Some(REQ))
-                    .await
-                    .expect("setup promote")
-            );
+            assert!(a.promote_snapshot_to_base(VOL, snap, BASE, Some(REQ)).await.expect("setup promote"));
         }
         _ => {}
     }
@@ -215,73 +167,38 @@ async fn setup(op: Op, a: &ExportRouter) -> Fixture {
 async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
     match op {
         Op::Promote => {
-            let r = a
-                .promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ))
-                .await
-                .map_err(|e| format!("first promote: {e}"))?;
+            let r = a.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("first promote: {e}"))?;
             ensure(r, || "first promote answered 'already there'".into())
         }
         Op::PromoteRefused => {
-            let r = a
-                .promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ))
-                .await;
-            ensure(matches!(r, Err(RouterError::BaseConflict(_))), || {
-                format!("first promote of a held name: {r:?}")
-            })
+            let r = a.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await;
+            ensure(matches!(r, Err(RouterError::BaseConflict(_))), || format!("first promote of a held name: {r:?}"))
         }
         Op::Cut => {
             fill(a, VOL, NEW).await;
-            a.snapshot_export_owned(VOL, None, Some("cap1"))
-                .await
-                .map(|_| ())
-                .map_err(|e| format!("first cut: {e}"))
+            a.snapshot_export_owned(VOL, None, Some("cap1")).await.map(|_| ()).map_err(|e| format!("first cut: {e}"))
         }
         Op::Tag => {
             fill(a, VOL, NEW).await;
-            a.tag_export(VOL, "t1")
-                .await
-                .map_err(|e| format!("first tag: {e}"))
+            a.tag_export(VOL, "t1").await.map_err(|e| format!("first tag: {e}"))
         }
         Op::ForkOfBase => a
-            .create_export(
-                export("child", Some(VOL)),
-                false,
-                Some(&format!("bases/{BASE}")),
-                None,
-            )
+            .create_export(export("child", Some(VOL)), false, Some(&format!("bases/{BASE}")), None)
             .await
             .map_err(|e| format!("first fork: {e}")),
-        Op::DeleteSnapshot => a
-            .delete_export_snapshot(VOL, fx.snap)
-            .await
-            .map_err(|e| format!("first delete: {e}")),
+        Op::DeleteSnapshot => a.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("first delete: {e}")),
         Op::Attach => {
-            let f = a
-                .enforce_attach_fence(VOL, 2, 0, None)
-                .await
-                .map_err(|e| format!("first attach: {e}"))?;
-            ensure(f == glidefs::block::fence::Fence::Grant, || {
-                format!("first attach at (2,0): {f:?}")
-            })
+            let f = a.enforce_attach_fence(VOL, 2, 0, None).await.map_err(|e| format!("first attach: {e}"))?;
+            ensure(f == glidefs::block::fence::Fence::Grant, || format!("first attach at (2,0): {f:?}"))
         }
         Op::FlushCommit => {
             fill(a, VOL, NEW).await;
-            a.drain_export(VOL)
-                .await
-                .map_err(|e| format!("first flush: {e}"))
+            a.drain_export(VOL).await.map_err(|e| format!("first flush: {e}"))
         }
-        Op::Resize => a
-            .resize_export(VOL, 0.02)
-            .await
-            .map_err(|e| format!("first resize: {e}")),
+        Op::Resize => a.resize_export(VOL, 0.02).await.map_err(|e| format!("first resize: {e}")),
         Op::Purge => {
-            let i = a
-                .get_export_info(VOL)
-                .await
-                .ok_or("the volume is not attached")?;
-            a.purge_export(VOL, i.generation, i.lease_revision)
-                .await
-                .map_err(|e| format!("first purge: {e}"))
+            let i = a.get_export_info(VOL).await.ok_or("the volume is not attached")?;
+            a.purge_export(VOL, i.generation, i.lease_revision).await.map_err(|e| format!("first purge: {e}"))
         }
     }
 }
@@ -289,315 +206,122 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
 /// A purge's recovery has no volume to attach first: the head is `Live`, claimed or gone, and a redelivered purge (the same incarnation, the
 /// token the first run held) must end it. Whatever prefix the crash left, the head and the definition end absent and the name is creatable again.
 async fn recover_purge(b: &ExportRouter, store: &Arc<dyn ObjectStore>) -> Check {
-    let cs = glidefs::block::content_store::ContentStore::new_for_test(
-        Arc::clone(store),
-        &format!("test/exports/{VOL}"),
-    );
-    let live = cs
-        .heads()
-        .map_err(|e| e.to_string())?
-        .read(VOL)
-        .await
-        .map_err(|e| e.to_string())?
-        .is_some();
+    let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
+    let live = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_some();
     if live {
         // The purge is redelivered at the token the first run held ((1, 0): the volume's create).
-        b.purge_export(VOL, 1, 0)
-            .await
-            .map_err(|e| format!("retry purge: {e}"))?;
+        b.purge_export(VOL, 1, 0).await.map_err(|e| format!("retry purge: {e}"))?;
     }
-    ensure(
-        cs.heads()
-            .map_err(|e| e.to_string())?
-            .read(VOL)
-            .await
-            .map_err(|e| e.to_string())?
-            .is_none(),
-        || "the head stands after the purge".into(),
-    )?;
-    b.create_export(export(VOL, None), false, None, None)
-        .await
-        .map_err(|e| format!("create after the purge: {e}"))?;
+    ensure(cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_none(), || "the head stands after the purge".into())?;
+    b.create_export(export(VOL, None), false, None, None).await.map_err(|e| format!("create after the purge: {e}"))?;
     let got = reads(b, VOL).await?;
-    ensure(got.iter().all(|x| *x == 0), || {
-        "a volume created over a purged name reads the purged bytes".into()
-    })
+    ensure(got.iter().all(|x| *x == 0), || "a volume created over a purged name reads the purged bytes".into())
 }
 
 /// What a node that finds the store at prefix k must see, and the retry. `k == n` is the finished operation.
-async fn recover(
-    op: Op,
-    b: &ExportRouter,
-    store: &Arc<dyn ObjectStore>,
-    fx: &Fixture,
-    k: usize,
-    n: usize,
-) -> Check {
+async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fixture, k: usize, n: usize) -> Check {
     if matches!(op, Op::Purge) {
         return recover_purge(b, store).await;
     }
-    b.create_export(export(VOL, None), false, None, None)
-        .await
-        .map_err(|e| format!("attach: {e}"))?;
+    b.create_export(export(VOL, None), false, None, None).await.map_err(|e| format!("attach: {e}"))?;
     let before = reads(b, VOL).await?;
-    ensure(
-        before.iter().all(|x| *x == OLD) || before.iter().all(|x| *x == NEW),
-        || "the volume reads torn bytes after the crash".into(),
-    )?;
+    ensure(before.iter().all(|x| *x == OLD) || before.iter().all(|x| *x == NEW), || "the volume reads torn bytes after the crash".into())?;
     match op {
         Op::Promote => {
             // An entry never runs ahead of its base.
             if let Some(e) = b.load_image_entry(BASE).await.map_err(|e| e.to_string())? {
-                ensure(
-                    b.head_manifest(VOL, &format!("bases/{BASE}"))
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    || format!("index entry {e:?} names a base that is absent"),
-                )?;
+                ensure(b.head_manifest(VOL, &format!("bases/{BASE}")).await.map_err(|e| e.to_string())?, || format!("index entry {e:?} names a base that is absent"))?;
             }
-            let first = b
-                .promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ))
-                .await
-                .map_err(|e| format!("retry promote: {e}"))?;
+            let first = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("retry promote: {e}"))?;
             // `Ok(true)` is "newly promoted": a retry that only resumes an earlier run's base may answer either; the first run's own
             // answer (k == 0: nothing landed, k == n: everything landed) is fixed. What matters is the state below.
-            ensure(k != 0 || first, || {
-                "a retry from nothing answered 'already there'".into()
-            })?;
-            ensure(k != n || !first, || {
-                "a retry of a finished promote promoted again".into()
-            })?;
-            let e = b
-                .load_image_entry(BASE)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("no index entry after the retry")?;
-            ensure(e.manifest == format!("bases/{BASE}"), || {
-                format!("entry names {}", e.manifest)
-            })?;
+            ensure(k != 0 || first, || "a retry from nothing answered 'already there'".into())?;
+            ensure(k != n || !first, || "a retry of a finished promote promoted again".into())?;
+            let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("no index entry after the retry")?;
+            ensure(e.manifest == format!("bases/{BASE}"), || format!("entry names {}", e.manifest))?;
             base_serves(b, "kid", OLD).await?;
-            let again = b
-                .promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ))
-                .await
-                .map_err(|e| format!("second retry: {e}"))?;
+            let again = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await.map_err(|e| format!("second retry: {e}"))?;
             ensure(!again, || "a second retry promoted again".into())
         }
         Op::PromoteRefused => {
-            let r = b
-                .promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ))
-                .await;
-            ensure(matches!(r, Err(RouterError::BaseConflict(_))), || {
-                format!("retry of a held name: {r:?}")
-            })?;
-            ensure(
-                !b.head_manifest(VOL, &format!("bases/{BASE}"))
-                    .await
-                    .map_err(|e| e.to_string())?,
-                || "the refused promote left its base behind".into(),
-            )?;
-            let e = b
-                .load_image_entry(BASE)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("the holder's entry is gone")?;
-            ensure(e.manifest == BASE, || {
-                format!("the holder's entry now names {}", e.manifest)
-            })
+            let r = b.promote_snapshot_to_base(VOL, fx.snap, BASE, Some(REQ)).await;
+            ensure(matches!(r, Err(RouterError::BaseConflict(_))), || format!("retry of a held name: {r:?}"))?;
+            ensure(!b.head_manifest(VOL, &format!("bases/{BASE}")).await.map_err(|e| e.to_string())?, || "the refused promote left its base behind".into())?;
+            let e = b.load_image_entry(BASE).await.map_err(|e| e.to_string())?.ok_or("the holder's entry is gone")?;
+            ensure(e.manifest == BASE, || format!("the holder's entry now names {}", e.manifest))
         }
         Op::Cut => {
             // The owned listing includes a cut that crashed after its marker and before its manifest (by design: the caller can find and
             // delete it), so a listed sequence need not have a manifest yet. A listed sequence WITH a manifest is the first run's cut and the
             // retry answers it. One WITHOUT is burned: a cut's sequence is its W-cut commit's slot (#331, DESIGN-v5.2-delta E3), so the retry
             // commits its own slot, above every marker, and the orphan marker stays listed for the caller to delete.
-            let listed = b
-                .list_export_snapshots_owned(VOL, Some("cap1"))
-                .await
-                .map_err(|e| e.to_string())?;
-            let cs = glidefs::block::content_store::ContentStore::new_for_test(
-                Arc::clone(store),
-                &format!("test/exports/{VOL}"),
-            );
-            let inc = cs
-                .heads()
-                .map_err(|e| e.to_string())?
-                .read(VOL)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("no head")?
-                .head()
-                .inc;
-            let r = b
-                .snapshot_export_owned(VOL, None, Some("cap1"))
-                .await
-                .map_err(|e| format!("retry cut: {e}"))?;
+            let listed = b.list_export_snapshots_owned(VOL, Some("cap1")).await.map_err(|e| e.to_string())?;
+            let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let inc = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("no head")?.head().inc;
+            let r = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("retry cut: {e}"))?;
             let mut manifested = None;
             for s in &listed {
-                if cs
-                    .get_snapshot(VOL, inc, *s)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .is_some()
-                {
+                if cs.get_snapshot(VOL, inc, *s).await.map_err(|e| e.to_string())?.is_some() {
                     manifested = Some(manifested.map_or(*s, |m: u64| m.max(*s)));
                 }
             }
             match manifested {
-                Some(s) => ensure(r.sequence == s, || {
-                    format!(
-                        "retry cut {} but the first run's cut {s} stands",
-                        r.sequence
-                    )
-                })?,
-                None => ensure(listed.iter().all(|s| r.sequence > *s), || {
-                    format!(
-                        "retry cut {} reuses a burned marker slot in {listed:?}",
-                        r.sequence
-                    )
-                })?,
+                Some(s) => ensure(r.sequence == s, || format!("retry cut {} but the first run's cut {s} stands", r.sequence))?,
+                None => ensure(listed.iter().all(|s| r.sequence > *s), || format!("retry cut {} reuses a burned marker slot in {listed:?}", r.sequence))?,
             }
             // The unflushed 0xEE died with node A, so a retry with nothing dirty may answer the setup snapshot: never below it.
-            ensure(r.sequence >= fx.snap, || {
-                format!("cut {} below the setup snapshot {}", r.sequence, fx.snap)
-            })?;
-            let inc = cs
-                .heads()
-                .map_err(|e| e.to_string())?
-                .read(VOL)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("no head")?
-                .head()
-                .inc;
-            ensure(
-                cs.get_snapshot(VOL, inc, r.sequence)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .is_some(),
-                || format!("the answered cut {} has no manifest", r.sequence),
-            )?;
-            let again = b
-                .snapshot_export_owned(VOL, None, Some("cap1"))
-                .await
-                .map_err(|e| format!("second retry: {e}"))?;
-            ensure(again.sequence == r.sequence, || {
-                "a second retry cut again".into()
-            })
+            ensure(r.sequence >= fx.snap, || format!("cut {} below the setup snapshot {}", r.sequence, fx.snap))?;
+            let inc = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("no head")?.head().inc;
+            ensure(cs.get_snapshot(VOL, inc, r.sequence).await.map_err(|e| e.to_string())?.is_some(), || format!("the answered cut {} has no manifest", r.sequence))?;
+            let again = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("second retry: {e}"))?;
+            ensure(again.sequence == r.sequence, || "a second retry cut again".into())
         }
         Op::Tag => {
-            b.tag_export(VOL, "t1")
-                .await
-                .map_err(|e| format!("retry tag: {e}"))?;
+            b.tag_export(VOL, "t1").await.map_err(|e| format!("retry tag: {e}"))?;
             // A tag is a pointer (CT 3.5): an image-index entry naming the snapshot its cut landed, never a manifest copy.
-            let e = b
-                .load_image_entry("t1")
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("the tag's pointer is absent after the retry")?;
-            ensure(e.manifest.starts_with("snap/"), || {
-                format!("the tag names {}, not a snapshot", e.manifest)
-            })?;
-            ensure(
-                !b.head_manifest(VOL, "t1")
-                    .await
-                    .map_err(|e| e.to_string())?,
-                || "the tag left a manifest copy".into(),
-            )?;
-            b.tag_export(VOL, "t1")
-                .await
-                .map_err(|e| format!("second retry: {e}"))
+            let e = b.load_image_entry("t1").await.map_err(|e| e.to_string())?.ok_or("the tag's pointer is absent after the retry")?;
+            ensure(e.manifest.starts_with("snap/"), || format!("the tag names {}, not a snapshot", e.manifest))?;
+            ensure(!b.head_manifest(VOL, "t1").await.map_err(|e| e.to_string())?, || "the tag left a manifest copy".into())?;
+            b.tag_export(VOL, "t1").await.map_err(|e| format!("second retry: {e}"))
         }
         Op::ForkOfBase => {
-            if let Err(e) = b
-                .create_export(
-                    export("child", Some(VOL)),
-                    false,
-                    Some(&format!("bases/{BASE}")),
-                    None,
-                )
-                .await
-            {
+            if let Err(e) = b.create_export(export("child", Some(VOL)), false, Some(&format!("bases/{BASE}")), None).await {
                 return Err(format!("retry fork: {e}"));
             }
             let got = reads(b, "child").await?;
-            ensure(got.iter().all(|x| *x == OLD), || {
-                "the fork reads other bytes than the base".into()
-            })
+            ensure(got.iter().all(|x| *x == OLD), || "the fork reads other bytes than the base".into())
         }
         Op::Attach => {
             // The retry finds the head either untouched (it seizes) or already at (2,0) (it adopts): both grant, and the old holder is fenced.
             for round in 0..2 {
-                let f = b
-                    .enforce_attach_fence(VOL, 2, 0, None)
-                    .await
-                    .map_err(|e| format!("retry attach {round}: {e}"))?;
-                ensure(f == glidefs::block::fence::Fence::Grant, || {
-                    format!("retry attach {round} at (2,0): {f:?}")
-                })?;
+                let f = b.enforce_attach_fence(VOL, 2, 0, None).await.map_err(|e| format!("retry attach {round}: {e}"))?;
+                ensure(f == glidefs::block::fence::Fence::Grant, || format!("retry attach {round} at (2,0): {f:?}"))?;
             }
-            let old = b
-                .enforce_attach_fence(VOL, 1, 0, None)
-                .await
-                .map_err(|e| format!("stale attach: {e}"))?;
-            ensure(old == glidefs::block::fence::Fence::Reject, || {
-                format!("the stale holder (1,0) after a seize: {old:?}")
-            })
+            let old = b.enforce_attach_fence(VOL, 1, 0, None).await.map_err(|e| format!("stale attach: {e}"))?;
+            ensure(old == glidefs::block::fence::Fence::Reject, || format!("the stale holder (1,0) after a seize: {old:?}"))
         }
         Op::FlushCommit => {
             // A flush whose commit landed or not: the volume reads a whole write, and the retry commits it (idempotent on the head).
             fill(b, VOL, NEW).await;
-            b.drain_export(VOL)
-                .await
-                .map_err(|e| format!("retry flush: {e}"))?;
+            b.drain_export(VOL).await.map_err(|e| format!("retry flush: {e}"))?;
             let got = reads(b, VOL).await?;
-            ensure(got.iter().all(|x| *x == NEW), || {
-                "the retried write does not read back".into()
-            })?;
-            b.drain_export(VOL)
-                .await
-                .map_err(|e| format!("second retry flush: {e}"))
+            ensure(got.iter().all(|x| *x == NEW), || "the retried write does not read back".into())?;
+            b.drain_export(VOL).await.map_err(|e| format!("second retry flush: {e}"))
         }
         Op::Resize => {
-            b.resize_export(VOL, 0.02)
-                .await
-                .map_err(|e| format!("retry resize: {e}"))?;
-            let cs = glidefs::block::content_store::ContentStore::new_for_test(
-                Arc::clone(store),
-                &format!("test/exports/{VOL}"),
-            );
-            let r = cs
-                .heads()
-                .map_err(|e| e.to_string())?
-                .read(VOL)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or("the resized volume has no head")?;
-            let vm = glidefs::block::volume_manifest::VolumeManifest::deserialize(&r.body.manifest)
-                .map_err(|e| e.to_string())?;
-            ensure(vm.size == (0.02 * 1_073_741_824.0) as u64, || {
-                format!(
-                    "the head's manifest is {} bytes after the retried resize",
-                    vm.size
-                )
-            })?;
-            b.resize_export(VOL, 0.02)
-                .await
-                .map_err(|e| format!("second retry resize: {e}"))
+            b.resize_export(VOL, 0.02).await.map_err(|e| format!("retry resize: {e}"))?;
+            let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let r = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("the resized volume has no head")?;
+            let vm = glidefs::block::volume_manifest::VolumeManifest::deserialize(&r.body.manifest).map_err(|e| e.to_string())?;
+            ensure(vm.size == (0.02 * 1_073_741_824.0) as u64, || format!("the head's manifest is {} bytes after the retried resize", vm.size))?;
+            b.resize_export(VOL, 0.02).await.map_err(|e| format!("second retry resize: {e}"))
         }
         Op::Purge => unreachable!("handled above"),
         Op::DeleteSnapshot => {
-            b.delete_export_snapshot(VOL, fx.snap)
-                .await
-                .map_err(|e| format!("retry delete: {e}"))?;
-            let left = b
-                .list_export_snapshots(VOL)
-                .await
-                .map_err(|e| e.to_string())?;
-            ensure(!left.contains(&fx.snap), || {
-                "the snapshot is listed after its delete".into()
-            })?;
-            b.delete_export_snapshot(VOL, fx.snap)
-                .await
-                .map_err(|e| format!("second retry: {e}"))
+            b.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("retry delete: {e}"))?;
+            let left = b.list_export_snapshots(VOL).await.map_err(|e| e.to_string())?;
+            ensure(!left.contains(&fx.snap), || "the snapshot is listed after its delete".into())?;
+            b.delete_export_snapshot(VOL, fx.snap).await.map_err(|e| format!("second retry: {e}"))
         }
     }
 }
@@ -613,10 +337,7 @@ async fn replay(op: Op) -> usize {
         panic!("{op:?}: the uncrashed run failed: {e}");
     }
     let n = store.len().await;
-    assert!(
-        n > 0,
-        "{op:?}: the operation landed no mutation: nothing to replay"
-    );
+    assert!(n > 0, "{op:?}: the operation landed no mutation: nothing to replay");
     let trail = store.trail().await;
     let mut bad = Vec::new();
     for k in 0..=n {
@@ -625,21 +346,11 @@ async fn replay(op: Op) -> usize {
         let state: Arc<dyn ObjectStore> = state;
         let b = node(&dir_b, Arc::clone(&state)).await;
         if let Err(e) = recover(op, &b, &state, &fx, k, n).await {
-            let after = if k == 0 {
-                "before any mutation".to_string()
-            } else {
-                format!("after {}", trail[k - 1])
-            };
+            let after = if k == 0 { "before any mutation".to_string() } else { format!("after {}", trail[k - 1]) };
             bad.push(format!("  prefix {k}/{n} ({after}): {e}"));
         }
     }
-    assert!(
-        bad.is_empty(),
-        "{op:?}: {} of {} crash states failed:\n{}",
-        bad.len(),
-        n + 1,
-        bad.join("\n")
-    );
+    assert!(bad.is_empty(), "{op:?}: {} of {} crash states failed:\n{}", bad.len(), n + 1, bad.join("\n"));
     n + 1
 }
 

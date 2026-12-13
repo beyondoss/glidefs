@@ -19,12 +19,12 @@
 //! host others (DynamoDB comes after gate G4, D23; S3 Express is dropped, D17): a backend answers every call with a reply or `Ambiguous`. `tests/store_contract`
 //! runs the conformance suite on the production types; [`probe`] runs the clauses against the configured backend at startup.
 pub mod dynamo;
-#[cfg(test)]
-pub(crate) mod dynamo_tests;
 pub mod objects;
 pub mod probe;
 #[cfg(test)]
 mod s3_stub_tests;
+#[cfg(test)]
+pub(crate) mod dynamo_tests;
 
 pub use objects::{CondDelete, CreateOnlyMultipart};
 #[cfg(any(test, feature = "test-utils"))]
@@ -142,18 +142,11 @@ pub struct Scoped {
 
 impl Scoped {
     pub fn new(store: Arc<dyn MetaStore>, scope: &str) -> Self {
-        Self {
-            store,
-            scope: scope.trim_matches('/').to_string(),
-        }
+        Self { store, scope: scope.trim_matches('/').to_string() }
     }
 
     fn key(&self, key: &str) -> String {
-        if self.scope.is_empty() {
-            key.to_string()
-        } else {
-            format!("{}/{key}", self.scope)
-        }
+        if self.scope.is_empty() { key.to_string() } else { format!("{}/{key}", self.scope) }
     }
 }
 
@@ -172,21 +165,13 @@ impl MetaStore for Scoped {
         self.store.get(&self.key(key)).await
     }
     async fn list(&self, prefix: &str) -> Result<Vec<String>> {
-        let under = if prefix.is_empty() {
-            self.scope.clone()
-        } else {
-            self.key(prefix)
-        };
+        let under = if prefix.is_empty() { self.scope.clone() } else { self.key(prefix) };
         let keys = self.store.list(&under).await?;
         if self.scope.is_empty() {
             return Ok(keys);
         }
         keys.into_iter()
-            .map(|k| {
-                k.strip_prefix(&format!("{}/", self.scope))
-                    .map(str::to_string)
-                    .ok_or_else(|| Failure::Ambiguous(format!("{k} is not under {}", self.scope)))
-            })
+            .map(|k| k.strip_prefix(&format!("{}/", self.scope)).map(str::to_string).ok_or_else(|| Failure::Ambiguous(format!("{k} is not under {}", self.scope))))
             .collect()
     }
     fn backend(&self) -> &'static str {
@@ -209,29 +194,20 @@ fn parse_key(key: &str) -> Result<Path> {
         return Err(Failure::Refused("empty key".into()));
     }
     if key.starts_with('/') || key.ends_with('/') {
-        return Err(Failure::Refused(format!(
-            "key {key:?} starts or ends with '/'"
-        )));
+        return Err(Failure::Refused(format!("key {key:?} starts or ends with '/'")));
     }
     Path::parse(key).map_err(|e| Failure::Refused(format!("key {key:?}: {e}")))
 }
 
 /// A listing prefix: [`parse_key`], or empty (every key).
 fn parse_prefix(prefix: &str) -> Result<Path> {
-    if prefix.is_empty() {
-        Ok(Path::default())
-    } else {
-        parse_key(prefix)
-    }
+    if prefix.is_empty() { Ok(Path::default()) } else { parse_key(prefix) }
 }
 
 /// The bound check every backend runs before a write. Mutation `mut_metastore_cap_ignored`: no bound, so an oversized value reaches the store.
 fn check_value(max: usize, value: &Bytes) -> Result<()> {
     if value.len() > max && !cfg!(feature = "mut_metastore_cap_ignored") {
-        return Err(Failure::Refused(format!(
-            "value of {} bytes exceeds {max}",
-            value.len()
-        )));
+        return Err(Failure::Refused(format!("value of {} bytes exceeds {max}", value.len())));
     }
     Ok(())
 }
@@ -248,29 +224,17 @@ fn ambiguous(backend: &'static str, op: &str, why: impl std::fmt::Display) -> Fa
 /// `h/{4 hex}/{vol}` at the root of the metastore or under `exports/{pool}/`: a volume's head (`head.rs`).
 pub fn is_head_key(k: &str) -> bool {
     let seg: Vec<&str> = k.split('/').collect();
-    let at = |i: usize| {
-        seg.len() > i + 2
-            && seg[i] == "h"
-            && seg[i + 1].len() == 4
-            && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit())
-    };
+    let at = |i: usize| seg.len() > i + 2 && seg[i] == "h" && seg[i + 1].len() == 4 && seg[i + 1].bytes().all(|b| b.is_ascii_hexdigit());
     at(0) || (seg.len() > 2 && seg[0] == "exports" && (1..seg.len()).any(|i| at(i)))
 }
 
 /// The Prometheus text for the metastore counters.
 pub fn write_prometheus(out: &mut String) {
     use std::fmt::Write;
-    let _ = writeln!(
-        out,
-        "# HELP glidefs_metastore_ambiguous_total Metadata store calls that ended without saying whether they applied, by backend"
-    );
+    let _ = writeln!(out, "# HELP glidefs_metastore_ambiguous_total Metadata store calls that ended without saying whether they applied, by backend");
     let _ = writeln!(out, "# TYPE glidefs_metastore_ambiguous_total counter");
     for (i, b) in BACKENDS.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "glidefs_metastore_ambiguous_total{{backend=\"{b}\"}} {}",
-            AMBIGUOUS[i].load(Relaxed)
-        );
+        let _ = writeln!(out, "glidefs_metastore_ambiguous_total{{backend=\"{b}\"}} {}", AMBIGUOUS[i].load(Relaxed));
     }
     probe::write_prometheus(out);
     dynamo::write_prometheus(out);
@@ -285,11 +249,7 @@ pub enum MetaStoreConfig {
     S3,
     /// DynamoDB (the durable fallback, DESIGN-v5.1 s10): one table made by `scripts/ddb-table/up.sh`, keys under `pool`. The S3 side of the pairing
     /// sentinel lives in the storage URL's metastore, as for S3 Standard.
-    Dynamodb {
-        table: String,
-        pool: String,
-        region: Option<String>,
-    },
+    Dynamodb { table: String, pool: String, region: Option<String> },
 }
 
 /// Build the configured backend. `storage_url` and `options` are the storage section's (credentials, region, endpoint); S3 Standard lives
@@ -306,19 +266,12 @@ pub async fn open(
             let mut url = storage_url.clone();
             let path = format!("{}/metastore", url.path().trim_end_matches('/'));
             url.set_path(&path);
-            Ok(Arc::new(objects::ObjectMetaStore::s3(
-                &url,
-                options,
-                connect_timeout,
-                request_timeout,
-            )?))
+            Ok(Arc::new(objects::ObjectMetaStore::s3(&url, options, connect_timeout, request_timeout)?))
         }
         MetaStoreConfig::Dynamodb { .. } => {
             let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
             // The table's clauses and the pairing hold before anything is built on it: a restored or foreign table is refused here.
-            store
-                .connect(Duration::from_secs(1), Duration::from_secs(30))
-                .await?;
+            store.connect(Duration::from_secs(1), Duration::from_secs(30)).await?;
             Ok(Arc::new(store))
         }
     }
@@ -332,34 +285,14 @@ fn ddb_store(
     connect_timeout: Option<Duration>,
     request_timeout: Option<Duration>,
 ) -> anyhow::Result<dynamo::DdbMetaStore> {
-    let MetaStoreConfig::Dynamodb {
-        table,
-        pool,
-        region,
-    } = cfg
-    else {
-        anyhow::bail!(
-            "pairing is for `[metastore] backend = \"dynamodb\"`; this config uses S3 Standard, which has no pairing"
-        );
+    let MetaStoreConfig::Dynamodb { table, pool, region } = cfg else {
+        anyhow::bail!("pairing is for `[metastore] backend = \"dynamodb\"`; this config uses S3 Standard, which has no pairing");
     };
     let mut url = storage_url.clone();
     let path = format!("{}/metastore", url.path().trim_end_matches('/'));
     url.set_path(&path);
-    let s3 = Arc::new(objects::ObjectMetaStore::s3(
-        &url,
-        options.clone(),
-        connect_timeout,
-        request_timeout,
-    )?);
-    dynamo::DdbMetaStore::open(
-        table,
-        pool,
-        s3,
-        options,
-        region.clone(),
-        connect_timeout,
-        request_timeout,
-    )
+    let s3 = Arc::new(objects::ObjectMetaStore::s3(&url, options.clone(), connect_timeout, request_timeout)?);
+    dynamo::DdbMetaStore::open(table, pool, s3, options, region.clone(), connect_timeout, request_timeout)
 }
 
 /// `glidefs metastore pair`: the explicit, idempotent first pairing of the configured DynamoDB table with the storage URL's S3 metastore
@@ -374,10 +307,6 @@ pub async fn pair(
     repair: bool,
 ) -> anyhow::Result<()> {
     let store = ddb_store(cfg, storage_url, options, connect_timeout, request_timeout)?;
-    if repair {
-        store.repair().await?
-    } else {
-        store.pair().await?
-    }
+    if repair { store.repair().await? } else { store.pair().await? }
     Ok(())
 }

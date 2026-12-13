@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 //! Successor-side state machine for graceful daemon handoff.
 //!
 //! The successor is launched by the predecessor via `fork+exec` with
@@ -20,7 +16,7 @@
 //! 9. Continues SERVING — same code path as a cold-start daemon from
 //!    here on, just without the kernel device cold scan.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixDatagram;
@@ -67,7 +63,8 @@ pub async fn run_successor(
     coord: Arc<HandoffCoordinator>,
     timeouts: HandoffTimeouts,
 ) -> Result<TakeoverResult> {
-    let sock = connect_seqpacket(socket_path).context("connecting to handoff socket")?;
+    let sock = connect_seqpacket(socket_path)
+        .context("connecting to handoff socket")?;
 
     // Send HELLO.
     let hello = HandoffMessage::Hello {
@@ -85,14 +82,7 @@ pub async fn run_successor(
         .context("recv HELLO_ACK")?;
 
     let (negotiated_strategy_name, exports, predecessor_pid, listener_kinds) = match ack_msg {
-        HandoffMessage::HelloAck {
-            strategy,
-            exports,
-            predecessor_pid,
-            capabilities,
-            protocol_version,
-            listener_kinds,
-        } => {
+        HandoffMessage::HelloAck { strategy, exports, predecessor_pid, capabilities, protocol_version, listener_kinds } => {
             if protocol_version != PROTOCOL_VERSION {
                 return Err(anyhow!(
                     "protocol version mismatch: ours={PROTOCOL_VERSION} theirs={protocol_version}"
@@ -120,10 +110,7 @@ pub async fn run_successor(
                 count = listener_kinds.len(),
                 "handoff: inherited listener fds via SCM_RIGHTS"
             );
-            crate::handoff::listener_registry::InheritedFds::from_kinds_and_fds(
-                listener_kinds,
-                ack_fds,
-            )
+            crate::handoff::listener_registry::InheritedFds::from_kinds_and_fds(listener_kinds, ack_fds)
         }
     } else {
         crate::handoff::listener_registry::InheritedFds::default()
@@ -145,9 +132,7 @@ pub async fn run_successor(
     if !missing.is_empty() {
         send_one(
             &sock,
-            &HandoffMessage::Abort(AbortReason::ExportMismatch {
-                missing: missing.clone(),
-            }),
+            &HandoffMessage::Abort(AbortReason::ExportMismatch { missing: missing.clone() }),
         )
         .await
         .ok();
@@ -160,9 +145,7 @@ pub async fn run_successor(
     crate::handoff::fault::pause("s_pause_before_ready").await;
 
     // Send READY.
-    send_one(&sock, &HandoffMessage::Ready)
-        .await
-        .context("send READY")?;
+    send_one(&sock, &HandoffMessage::Ready).await.context("send READY")?;
     tracing::info!("handoff: READY sent, awaiting CUTOVER");
 
     #[cfg(feature = "test-fault-injection")]
@@ -237,7 +220,9 @@ fn connect_seqpacket(path: &Path) -> std::io::Result<UnixDatagram> {
     // SAFETY: plain syscall with constant arguments. The returned `fd` is a
     // raw owned descriptor that MUST reach exactly one fate: `close(fd)` on
     // every error path below, or transfer to `from_raw_fd` at the end.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK, 0) };
+    let fd = unsafe {
+        libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK, 0)
+    };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }

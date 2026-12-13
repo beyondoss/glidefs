@@ -1,8 +1,4 @@
-#![allow(
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_truncation
-)]
+#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::FileExt;
@@ -31,7 +27,8 @@ fn data_regions(fd: i32, start: u64, len: u64) -> Vec<(u64, u64)> {
             break;
         }
 
-        let hole_start = unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+        let hole_start =
+            unsafe { libc::lseek(fd, data_start as libc::off_t, libc::SEEK_HOLE) };
         if hole_start < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ENXIO) {
@@ -86,10 +83,7 @@ fn main() {
     file.write_all_at(&data2, 16384).unwrap();
 
     let regions = data_regions(fd, 0, block_size);
-    println!(
-        "Block 0 after 2nd 4KB write at offset 16384: regions={:?}",
-        regions
-    );
+    println!("Block 0 after 2nd 4KB write at offset 16384: regions={:?}", regions);
 
     // Check block 1 (no writes)
     let regions = data_regions(fd, block_size, block_size);
@@ -103,10 +97,7 @@ fn main() {
     // Check has_holes for block 0
     let data_start = unsafe { libc::lseek(fd, 0, libc::SEEK_DATA) };
     let hole_start = unsafe { libc::lseek(fd, 0, libc::SEEK_HOLE) };
-    println!(
-        "Block 0: SEEK_DATA from 0 = {}, SEEK_HOLE from 0 = {}",
-        data_start, hole_start
-    );
+    println!("Block 0: SEEK_DATA from 0 = {}, SEEK_HOLE from 0 = {}", data_start, hole_start);
 
     // Test: does sync_all() cause holes to become allocated?
     println!("\n--- Testing sync_all() impact on sparseness ---");
