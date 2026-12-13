@@ -265,9 +265,11 @@ async fn gc_cost_delete_path() {
                 }
             }
             store.reset();
+            // What production sends for one snapshot delete, less the index entry (the router's): the tomb PUT and the owner markers; the collector removes the object.
+            cs.put_snapshot_tomb("vol", 0x7e57u128, 1).await.unwrap();
             cs.delete_snapshot("vol", 0x7e57u128, 1).await.unwrap();
             println!(
-                "GCCOST-DEL delete_snapshot snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
+                "GCCOST-DEL delete_snapshot_tomb_and_markers snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
                 store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.detail()
             );
         }

@@ -57,7 +57,8 @@ use crate::fence_kernel;
 verus! {
 
 pub const TOK_MAX: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
-pub const FMT: u32 = 1;
+/// The release's one head fmt (DESIGN-v5.2-delta T0.2 b): a head of any other fmt is refused at decode (`mut_head_fmt_unchecked` accepts it).
+pub const FMT: u32 = 2;
 /// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, holder 16, class 1, crc 4.
 pub const WIRE_LEN: usize = 132;
 
@@ -533,7 +534,7 @@ pub open spec fn encode_spec(h: Head) -> Wire {
 /// What a node accepts: the exact encoded length (trailing bytes refused), a matching CRC, the current format, known tags, and `life`/`tok`
 /// coherent (`Purging` exactly when the token is `MAX`).
 pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
-    if !(len == WIRE_LEN as int || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN as int)) || !crc_ok || w.fmt != FMT || w.life_tag > 2
+    if !(len == WIRE_LEN as int || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN as int)) || !crc_ok || (w.fmt != FMT && !cfg!(feature = "mut_head_fmt_unchecked")) || w.life_tag > 2
         || w.indexed_tag > 1 || w.man_tag > 1 || w.class_tag > 2 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
         None
     } else {
@@ -1121,7 +1122,7 @@ pub fn decode(w: &Wire, len: usize, crc_ok: bool) -> (r: Option<Fresh>)
         r == opt_fresh(decode_spec(*w, len as int, crc_ok)),
 {
     let len_ok = len == WIRE_LEN || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN);
-    if !len_ok || !crc_ok || w.fmt != FMT || w.life_tag > 2 || w.indexed_tag > 1 || w.man_tag > 1 || w.class_tag > 2 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+    if !len_ok || !crc_ok || (w.fmt != FMT && !cfg!(feature = "mut_head_fmt_unchecked")) || w.life_tag > 2 || w.indexed_tag > 1 || w.man_tag > 1 || w.class_tag > 2 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
         None
     } else {
         Some(Fresh {

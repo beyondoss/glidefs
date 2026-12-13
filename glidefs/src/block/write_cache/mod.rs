@@ -114,6 +114,15 @@ pub struct FlushStats {
     pub rotation_blocked: bool,
 }
 
+/// The index entry a cut writes (`cut_plan::Next::PutIx`).
+#[derive(Debug, Clone)]
+pub struct CutIndex {
+    /// The database path the index lives under (`{db}/ix/...`).
+    pub db_path: String,
+    /// The entry a cut writes at its slot: `id`, `inc` and `sequence` are the cut's own and are filled in when it writes.
+    pub entry: crate::block::registry::SnapshotEntry,
+}
+
 /// Result of a snapshot operation.
 #[derive(Debug)]
 pub struct SnapshotResult {

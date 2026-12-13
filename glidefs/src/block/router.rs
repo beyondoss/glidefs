@@ -17,7 +17,7 @@ use crate::block::registry::{FromRef, ImageEntry, ResolvedSource, SnapshotEntry}
 use crate::block::metrics::{ExportMetrics, MetricsSnapshot};
 use crate::block::state::Active;
 use crate::block::volume_manifest::VolumeManifest;
-use crate::block::write_cache::{CacheError, SnapshotResult, WriteCache, WriteCacheConfig};
+use crate::block::write_cache::{CacheError, CutIndex, SnapshotResult, WriteCache, WriteCacheConfig};
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 use crate::config::ExportConfig;
 use crate::task::{self, spawn_supervised};
@@ -52,69 +52,17 @@ const NBD_DEVICE_MAP_FILE: &str = "nbd_devices.json";
 
 
 
-/// Publish the manifest `tag` of export `name`.
+/// Publish the live manifest under the export's own name (a tag equal to the name, which instd's detach sends: the volume's own manifest).
 ///
-/// A tag equal to the export's own name IS its live manifest key
-/// (`manifests/{name}`; instd tags a volume under its own id). That object is
-/// guarded by the cache's ETag (every sync is If-Match), so it is written the
-/// same way: under `flush_lock`, which every other ETag reader/writer holds
-/// (sync, drain, snapshot), so the read-ETag / PUT / store-ETag sequence cannot
-/// interleave with another PUT of this key. It publishes the CURRENT in-memory
-/// manifest rather than `bytes` (captured earlier, possibly before a flush
-/// that moved the manifest forward), so the tag can never roll the live
-/// manifest back.
-///
-/// Any other tag is a separate object nobody CASes: a COPY (`gc_hop`, Theorem H).
-/// * `from_snapshot: Some((bytes, sequence))` is a snapshot's manifest, just cut and not yet named to anyone. The tag is a copy of that
-///   snapshot, like a fork: once it has landed the snapshot is read again, and a snapshot deleted in between takes the tag back (a collector
-///   that did not read the tag would delete the packs the deleted snapshot named). A collector's re-LIST of the manifests finds the tag.
-/// * `None` is the live manifest: it is read and published under the export's `flush_lock`, as a cut is, so the head cannot drop a pack
-///   between the read and the landing, and the copy epoch moves before the lock is released. If it cannot move, the tag is taken back.
-async fn publish_tag(
+/// That object is guarded by the cache's ETag (every sync is If-Match), so it is written the same way: under `flush_lock`, which every other ETag
+/// reader/writer holds (sync, drain, snapshot), so the read-ETag / PUT / store-ETag sequence cannot interleave with another PUT of this key. It publishes
+/// the CURRENT in-memory manifest, so the tag can never roll the live manifest back. Any other tag is a pointer (`ExportRouter::point_tag_at`): no
+/// manifest is copied (CT 3.5/4.8).
+async fn publish_self_tag(
     cache: &WriteCache<Active>,
     content_store: &crate::block::content_store::ContentStore,
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
-    name: &str,
-    tag: &str,
-    from_snapshot: Option<(Vec<u8>, u128, u64)>,
 ) -> Result<(), RouterError> {
-    if tag != name {
-        if let Some((bytes, snap_inc, sequence)) = from_snapshot {
-            content_store.replace_manifest(tag, bytes).await?;
-            let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, snap_inc, sequence)).await {
-                Ok(head) => head,
-                Err(e) => {
-                    content_store.take_back_tag(tag).await;
-                    return Err(e.into());
-                }
-            };
-            // A snapshot is create-only and never rewritten: found is the version it read (`copy_verdict::copy_verdict`, `Phase::Recheck`).
-            let read = recheck.as_ref().and_then(|v| v.as_deref());
-            if crate::block::content_store::fork_source_verdict(read, &recheck) != glidefs_kernels::copy_verdict::Verdict::Commit {
-                content_store.take_back_tag(tag).await;
-                return Err(RouterError::Manifest(format!("snapshot {sequence} of '{name}' was deleted while it was being tagged '{tag}'")));
-            }
-            return Ok(());
-        }
-        // Mutant `mut_hop_cut_unlocked`: the head is read and the tag landed without its flush lock.
-        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(cache.flush_lock().lock().await) };
-        let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(e.to_string()))?;
-        // Mutant `mut_hop_bump_before_land`: the epoch moves before the tag lands.
-        if cfg!(feature = "mut_hop_bump_before_land") {
-            content_store.note_copy().await?;
-        }
-        content_store.replace_manifest(tag, bytes).await?;
-        if cfg!(feature = "mut_hop_bump_before_land") {
-            return Ok(());
-        }
-        let bumped = content_store.note_copy().await;
-        content_store.note_cut_bump(bumped.is_ok());
-        if let Err(e) = bumped {
-            content_store.take_back_tag(tag).await;
-            return Err(e.into());
-        }
-        return Ok(());
-    }
     let _flush_guard = cache.flush_lock().lock().await;
     cache.publish_live(content_store, volume_manifest).await?;
     Ok(())
@@ -1913,7 +1861,7 @@ impl ExportRouter {
                     last_err = Some(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
                     Obs::Err
                 }
-                P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc).await {
+                P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc, None).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(RouterError::ContentStore(e));
@@ -3311,9 +3259,26 @@ impl ExportRouter {
             return self.answer_owned_cut(&content_store, name, &pool, tag, Some(owner), sequence).await;
         }
 
+        if let Some(tag) = tag.filter(|t| *t != name) {
+            self.refuse_tag_of_export(name, &pool, tag).await?;
+        }
+        // The index entry the cut writes at its slot (`cut_plan::Next::PutIx`), built before the cut: a definition that cannot be read fails the cut
+        // before it writes anything, never leaves an entry without its lineage. `id`, `inc` and `sequence` are the cut's own, filled in when it writes.
+        let cut_index = CutIndex {
+            db_path: self.db_path.clone(),
+            entry: SnapshotEntry {
+                id: String::new(),
+                pool: pool.clone(),
+                volume: name.to_string(),
+                inc: 0,
+                sequence: 0,
+                label: tag.map(|t| t.to_string()),
+                parent: self.recorded_source(name, &pool).await?,
+            },
+        };
         info!("Taking snapshot of export '{}'...", name);
         let mut result: SnapshotResult = cache
-            .snapshot_owned(&content_store, &pack_index_cache, &volume_manifest, owner, started)
+            .snapshot_owned(&content_store, &pack_index_cache, &volume_manifest, owner, started, Some(&cut_index))
             .await
             .map_err(RouterError::Cache)?;
 
@@ -3327,60 +3292,21 @@ impl ExportRouter {
             name, result.sequence, result.stats.blocks_claimed, result.stats.packs_uploaded,
         );
 
-        // If a tag was provided, publish the manifest under that name too.
-        // Uses manifest_bytes captured under the flush lock inside snapshot()
-        // to ensure the tag is a consistent point-in-time snapshot.
-        if let Some(tag) = tag {
-            self.refuse_tag_of_export(name, &pool, tag).await?;
-            publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), self.export_inc(name)?, result.sequence))).await?;
-            // No index entry: a tag is not a create source (`resolve_source` refuses one), and a tag has no `index/images` entry of its own.
-            info!("Tagged snapshot of '{}' as '{}'", name, tag);
-        }
-
-        // Record the snapshot in the durable logical index so it is forkable by
-        // a stable id (`snapshot:<id>`) from any node — GlideFS owns the
-        // snapshot→location mapping, not the caller. Only index a snapshot whose
-        // versioned key was actually persisted.
         let inc = self.export_inc(name)?;
         let snapshot_id = crate::block::registry::snapshot_id(name, inc, result.sequence);
-        let mut indexed = false;
-        if result.snapshot_persisted {
-            // Lineage: the parent volume's own source, if any. A definition that cannot be read leaves the entry unwritten and the snapshot
-            // unreported (below), never an entry without its lineage; the caller retries.
-            match self.recorded_source(name, &pool).await {
-                Ok(parent) => {
-                    let entry = SnapshotEntry {
-                        id: snapshot_id.clone(),
-                        pool: pool.clone(),
-                        volume: name.to_string(),
-                        inc,
-                        sequence: result.sequence,
-                        label: tag.map(|t| t.to_string()),
-                        parent,
-                    };
-                    match self.save_snapshot_entry(&entry).await {
-                        Ok(()) => indexed = true,
-                        Err(e) => {
-                            // The snapshot is not reported persisted (below): `snapshot:<id>` resolves through this entry on every node, so a
-                            // snapshot without it cannot be forked anywhere. The caller retries; an owned retry answers this same sequence and
-                            // writes the entry again.
-                            warn!(
-                                export = %name,
-                                snapshot_id = %snapshot_id,
-                                error = %e,
-                                "failed to persist snapshot index entry; the snapshot is not reported persisted"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        export = %name,
-                        snapshot_id = %snapshot_id,
-                        error = %e,
-                        "could not read the volume's lineage; the snapshot index entry is not written and the snapshot is not reported persisted"
-                    );
-                }
+        // The cut wrote the snapshot's index entry itself (`cut_plan::Next::PutIx`, after its recheck): a snapshot that was reported persisted is
+        // indexed, and one that was not is neither.
+        let indexed = result.snapshot_persisted;
+
+        // A tag is a pointer to the snapshot this cut made (T2.2, CT 3.5/4.8): an image-index entry naming `{vol, inc, seq}`, written once the snapshot is
+        // indexed. No manifest is copied. A failed entry fails the call: the snapshot is cut and indexed, and a retry cuts a new one.
+        if let Some(tag) = tag {
+            if tag == name {
+                // The tag of the export's own name is its live manifest, not a pointer (a detach's tag).
+                publish_self_tag(&cache, &content_store, &volume_manifest).await?;
+            } else if result.snapshot_persisted {
+                self.point_tag_at(tag, &pool, name, inc, result.sequence).await?;
+                info!("Tagged snapshot of '{}' as '{}'", name, tag);
             }
         }
 
@@ -3391,7 +3317,8 @@ impl ExportRouter {
             // Persisted means obtainable from the store on any node: its manifest and its index entry are both there
             // (`snapshot_objects::thm_a_reported_snapshot_is_fetchable_in_every_run`).
             snapshot_persisted: glidefs_kernels::snapshot_objects::snapshot_reported(result.snapshot_persisted, indexed),
-            tag: tag.map(|t| t.to_string()),
+            // The tag names the snapshot only when one landed: a cut that was not persisted pointed nothing.
+            tag: tag.filter(|_| result.snapshot_persisted).map(|t| t.to_string()),
         })
     }
 
@@ -3405,27 +3332,22 @@ impl ExportRouter {
         Ok(())
     }
 
-    /// Publish the current VolumeManifest under a tag name (without re-flushing).
+    /// Tag the export's current state `tag`.
     ///
-    /// The tag is stored within the export's S3 namespace, so it can be used
-    /// as `manifest_name` when forking. Caller should snapshot first if they
-    /// want the tag to include all dirty data.
+    /// A tag equal to the export's own name is its live manifest, published without a cut (a detach's tag). Any other tag is a cut plus a pointer
+    /// (CT 3.5/4.8): the export is flushed and snapshotted (`cut_plan`, so the state the tag names is every write acked before the call), and the tag
+    /// is an image-index entry naming the snapshot `{vol, inc, seq}`. No manifest is copied. A retag moves the entry; a tag never replaces a base.
     pub async fn tag_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
         validate_export_name(tag)?;
-        // Clone the Arc'd content_store + serialize manifest under the
-        // shard guard; drop the guard before the .await on put_manifest.
+        // Clone the Arc'd handles under the shard guard; the guard is dropped before any .await.
         let (content_store, cache, volume_manifest, pool) = {
-            let entry = self
-                .exports
-                .get(name)
-                .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
+            let entry = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            let pool = s.pool.clone();
-            (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
+            (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), s.pool.clone())
         };
         self.refuse_tag_of_export(name, &pool, tag).await?;
-        // A tag is a manifest nobody CASes: only the volume's holder may name one. Mutant `mut_tag_unconditional` skips the question.
+        // A tag is named only by the volume's holder (a cut of a fenced holder is refused too). Mutant `mut_tag_unconditional` skips the question.
         if !cfg!(feature = "mut_tag_unconditional") {
             if let Some(handle) = cache.head_handle() {
                 let (g, l) = cache.held_token();
@@ -3439,11 +3361,24 @@ impl ExportRouter {
                 }
             }
         }
-        publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
-        // No index entry: a tag is a movable manifest and never a create source (`resolve_source`), so no `index/images/{tag}` is written
-        // (the entry of a detach's tag of the volume's own name was the "self-tag").
-        info!("Tagged export '{}' as '{}'", name, tag);
+        if tag == name {
+            publish_self_tag(&cache, &content_store, &volume_manifest).await?;
+            info!("Tagged export '{}' as '{}'", name, tag);
+            return Ok(());
+        }
+        let snap = self.snapshot_export(name, Some(tag)).await?;
+        if !snap.snapshot_persisted {
+            return Err(RouterError::Manifest(format!("tag '{tag}' of '{name}': the cut was not persisted; nothing was tagged")));
+        }
+        info!("Tagged export '{}' as '{}' (snapshot {})", name, tag, snap.snapshot_id);
         Ok(())
+    }
+
+    /// Write the tag's pointer: the image-index entry `index/images/{tag}.json` naming `{vol, inc, seq}` (`snap/{id}` as its manifest, kind Tag).
+    /// A new tag is create-only; a retag is a replace of the entry; a tag never replaces a base (`promote_plan::index_plan`: `BaseConflict`).
+    async fn point_tag_at(&self, tag: &str, pool: &str, vol: &str, inc: u128, sequence: u64) -> Result<(), RouterError> {
+        let id = crate::block::registry::snapshot_id(vol, inc, sequence);
+        self.index_image(tag, pool, &format!("snap/{id}")).await
     }
 
     /// Promote a frozen snapshot of an export to a base manifest.
@@ -3513,7 +3448,7 @@ impl ExportRouter {
                 Act::PutBase => {
                     // Create-only: a base another writer created since is not replaced. A refused or ambiguous PUT reads the base at the name
                     // (`ReadBase`); the kernel spends one of its `TRIES` per round and ends `Exhausted` when none is left.
-                    match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce).await.map_err(RouterError::ContentStore)? {
+                    match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce, &crate::block::base_trailer::Source { vol: name.to_string(), inc: self.export_inc(name)?, seq: sequence }).await.map_err(RouterError::ContentStore)? {
                         BaseCreate::Landed(etag) => {
                             base_etag = etag;
                             Ev::Put(PutOut::Landed)
@@ -4206,7 +4141,10 @@ impl ExportRouter {
         }
     }
 
-    /// Delete a specific snapshot for an export (idempotent).
+    /// Delete a specific snapshot for an export (idempotent): by tomb (DESIGN-v5.1 s7.2, CT 4.6). PUT the tomb `s/{h}/{vol}/{inc}/{seq}.tomb` first: from
+    /// then on no list serves the snapshot and no fork reads it. Then the index entry goes (`D/ix/{vol}/{inc}/{seq}`), then its owner markers. The
+    /// snapshot object is never deleted here: the collector is the only object deleter (D13), and removes it once its tomb is persistent
+    /// (`gc_pass`). Every step is idempotent, so a crash anywhere is finished by the retry; a failure is returned, and the caller retries the whole delete.
     pub async fn delete_export_snapshot(
         &self,
         name: &str,
@@ -4220,16 +4158,36 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
-        // The logical index entry written at snapshot time goes first, then the snapshot: an index entry exists only while its manifest does
-        // (a purge finds the entry through the manifest's listing). Idempotent: a missing entry is success, any other failure is returned so the
-        // caller retries the whole (idempotent) delete.
         let inc = self.export_inc(name)?;
-        let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, inc, sequence))?;
-        match self.object_store.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
+        // The order and what a failure does are `snapshot_delete::step`'s; this loop performs the request it names and feeds the reply back.
+        use glidefs_kernels::snapshot_delete::{Next, Obs, start, step};
+        let mut failure: Option<RouterError> = None;
+        let (mut del, mut next) = start();
+        loop {
+            let reply = match next {
+                Next::PutTomb => cs.put_snapshot_tomb(name, inc, sequence).await.map_err(RouterError::ContentStore),
+                Next::DeleteEntry => {
+                    let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, inc, sequence))?;
+                    match self.object_store.delete(&path).await {
+                        Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+                        Err(e) => Err(e.into()),
+                    }
+                }
+                Next::DeleteMarkers => cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore),
+                Next::Done => return Ok(()),
+                Next::Fail(f) => {
+                    return Err(failure.take().unwrap_or_else(|| RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}' ended without an answer ({f:?})"))));
+                }
+            };
+            let obs = match reply {
+                Ok(()) => Obs::Ok,
+                Err(e) => {
+                    failure = Some(e);
+                    Obs::Err
+                }
+            };
+            (del, next) = step(del, obs);
         }
-        cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore)
     }
 
     /// Get info for a single export.
@@ -8099,19 +8057,16 @@ mod tests {
         node_a.get_handler("source").await.unwrap().write(0, &data, false).await.unwrap();
 
         store.fail_index.store(true, Ordering::SeqCst);
-        let first = node_a.snapshot_export_owned("source", None, Some("cap-a")).await.unwrap();
-        assert!(!first.snapshot_persisted, "the index entry was not saved, so the snapshot is not reported persisted");
-        assert!(
-            matches!(node_b.resolve_source(&FromRef::Snapshot(first.snapshot_id.clone()), None).await, Err(RouterError::SourceNotFound(_))),
-            "the second node cannot resolve a snapshot with no index entry"
-        );
+        // The index entry is part of the cut (P7d, T2.2): its PUT failing past the bound tombs the snapshot and the cut fails loud, so a snapshot with
+        // no index entry is never reported and never a root.
+        let first = node_a.snapshot_export_owned("source", None, Some("cap-a")).await;
+        assert!(matches!(first, Err(RouterError::Cache(CacheError::CutRefused { .. }))), "{first:?}");
 
-        // The store recovers: the owner's retry answers the same cut and is now reported persisted.
+        // The store recovers: the owner's retry finds its marker's snapshot tombed (absent) and cuts anew, reported persisted.
         store.fail_index.store(false, Ordering::SeqCst);
         let retry = node_a.snapshot_export_owned("source", None, Some("cap-a")).await.unwrap();
-        assert_eq!(retry.sequence, first.sequence, "the retry answers the cut the first try made");
-        assert_eq!(retry.snapshot_id, first.snapshot_id);
         assert!(retry.snapshot_persisted, "the retry saved the index entry and is reported persisted");
+        let first = &retry;
 
         let src = node_b.resolve_source(&FromRef::Snapshot(retry.snapshot_id.clone()), None).await.unwrap();
         assert_eq!(src.snapshot_sequence, Some((node_a.export_inc("source").unwrap(), first.sequence)), "the second node resolves the snapshot from the store alone");
@@ -8216,11 +8171,9 @@ mod tests {
             cut.contains("snapshot_persisted: glidefs_kernels::snapshot_objects::snapshot_reported(result.snapshot_persisted, indexed)"),
             "the response's snapshot_persisted is the kernel's verdict"
         );
-        assert_eq!(cut.matches("indexed = true").count(), 1, "indexed is set once");
-        assert!(
-            cut.find("match self.save_snapshot_entry(&entry).await").unwrap() < cut.find("Ok(()) => indexed = true").unwrap(),
-            "indexed follows a successful save of the entry"
-        );
+        assert!(cut.contains("let indexed = result.snapshot_persisted;"), "indexed is the cut's own verdict: the index entry is part of the cut (P7d, T2.2)");
+        assert!(!cut.contains("save_snapshot_entry"), "the cut writes no second index entry after the recheck");
+        assert!(!cut.contains("publish_tag("), "a tag is a pointer to the snapshot, never a manifest copy (CT 3.5)");
 
         // The types are the proof that a fork reads only the store (`tests/store_object.rs`, compile-fail); these name where it is used.
         assert!(
@@ -8359,20 +8312,13 @@ mod tests {
         router.tag_export("vol1", "release-1").await.unwrap();
     }
 
-    /// P6a-1: a tag is never a create source and has no index entry. A tag (of the live manifest, of a snapshot, or the detach's tag of the
-    /// volume's own name) writes no `index/images/{tag}`; an entry a release before this one wrote for a tag is refused as a source.
+    /// A tag is never a create source (`resolve_source`): an entry a release before this one wrote for a tag is refused as one, and a base is a source.
     /// `mut_tag_source_accepted` forks from it.
     #[tokio::test]
     async fn a_tag_is_not_a_create_source() {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.create_export(test_export_config("src"), false, None, None).await.unwrap();
-        router.tag_export("src", "rel").await.unwrap();
-        router.tag_export("src", "src").await.unwrap();
-        router.snapshot_export("src", Some("rel2")).await.unwrap();
-        for t in ["rel", "src", "rel2"] {
-            assert!(router.load_image_entry(t).await.unwrap().is_none(), "a tag wrote an index entry: {t}");
-        }
         router.save_image_entry(&ImageEntry::new("old", "src", "old")).await.unwrap();
         let err = router.resolve_source(&FromRef::Image("old".into()), None).await.unwrap_err();
         assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
@@ -8547,18 +8493,72 @@ mod tests {
         assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
     }
 
-    /// A tag of the live manifest is a copy of a head: its read, its landing and its epoch bump are one hold of the flush lock, and the bump
-    /// follows the landing (`mut_hop_cut_unlocked`: the tag is read and landed without the lock; `mut_hop_bump_before_land`).
+    /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
+    /// `snap/{vol}@{inc}@{seq}` of kind Tag, and no `manifests/{tag}` is written. A retag moves the entry; a tag never replaces a base; a tag is still no create
+    /// source. Red under `mut_tag_source_accepted`, and `mut_image_kind_unchecked` for the entry's kind.
     #[tokio::test]
-    async fn a_live_tag_lands_then_moves_the_epoch_under_the_flush_lock() {
+    async fn a_tag_is_a_pointer_to_a_snapshot_not_a_manifest_copy() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
+        let inc = router.export_inc("src").unwrap();
         router.tag_export("src", "rel").await.unwrap();
-        let landed = store.position("/manifests/rel").expect("the tag landed");
-        let moved = store.position("/copy.epoch").expect("the tag moved the epoch");
-        assert!(landed < moved, "the epoch moved before the tag landed: {:?}", store.puts());
-        assert_eq!(store.held_at("/manifests/rel"), Some(true), "the tag landed without the flush lock");
-        assert_eq!(store.held_at("/copy.epoch"), Some(true), "the epoch moved without the flush lock");
+        let keys = store.keys().await;
+        assert!(!keys.iter().any(|k| k.contains("/manifests/rel")), "a tag copied a manifest: {keys:?}");
+        let first = router.load_image_entry("rel").await.unwrap().expect("the tag's pointer");
+        assert_eq!(first.kind, crate::block::registry::ImageKind::Tag);
+        let (vol, entry_inc, seq) = crate::block::registry::parse_snapshot_id(first.manifest.strip_prefix("snap/").expect("a pointer names a snapshot")).expect("a snapshot id");
+        assert_eq!((vol, entry_inc), ("src", inc));
+        assert!(router.load_snapshot_entry(&crate::block::registry::snapshot_id("src", inc, seq)).await.unwrap().is_some(), "the pointer names an indexed snapshot");
+        // A retag moves the entry to the newer cut.
+        router.tag_export("src", "rel").await.unwrap();
+        let second = router.load_image_entry("rel").await.unwrap().unwrap();
+        assert_ne!(second.manifest, first.manifest, "a retag moves the pointer");
+        // A snapshot cut with a tag points the same way, and the tag of the export's own name is no pointer (it is the live manifest).
+        let snap = router.snapshot_export("src", Some("rel2")).await.unwrap();
+        assert_eq!(router.load_image_entry("rel2").await.unwrap().unwrap().manifest, format!("snap/{}", snap.snapshot_id));
+        router.tag_export("src", "src").await.unwrap();
+        assert!(router.load_image_entry("src").await.unwrap().is_none(), "the self-tag writes no entry");
+        // A tag is no create source, and never replaces a base.
+        let err = router.resolve_source(&FromRef::Image("rel".into()), None).await.unwrap_err();
+        assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
+        router.save_image_entry(&ImageEntry::new("b", "src", "bases/b")).await.unwrap();
+        let err = router.tag_export("src", "b").await.unwrap_err();
+        assert!(matches!(err, RouterError::BaseConflict(_)), "{err}");
+        assert_eq!(router.load_image_entry("b").await.unwrap().unwrap().manifest, "bases/b", "the base's entry is untouched");
+    }
+
+    /// A snapshot delete is a tomb (DESIGN-v5.1 s7.2, CT 4.6): the tomb is PUT, the index entry and the owner markers go, and the snapshot object is NEVER
+    /// deleted (the collector removes it). The snapshot is gone to a list and to a fork, a second delete is success, and a delete that crashed after its tomb is
+    /// finished by the retry. Red under `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`, `mut_snapshot_delete_error_is_done`.
+    #[tokio::test]
+    async fn a_deleted_snapshot_is_tombed_and_its_object_stays() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let inc = router.export_inc("src").unwrap();
+        let owned = router.snapshot_export_owned("src", None, Some("o1")).await.unwrap();
+        let kept = router.snapshot_export("src", None).await.unwrap();
+        let object = crate::block::manifest::snapshot_s3_key("src", inc, owned.sequence);
+        store.log.lock().clear();
+
+        router.delete_export_snapshot("src", owned.sequence).await.unwrap();
+        let keys = store.keys().await;
+        assert!(keys.iter().any(|k| k.ends_with(&crate::block::manifest::snapshot_tomb_s3_key("src", inc, owned.sequence))), "the tomb is put: {keys:?}");
+        assert!(keys.iter().any(|k| k.ends_with(&object)), "the snapshot object stays for the collector");
+        assert!(!store.log.lock().iter().any(|l| l.starts_with("DELETE ") && l.ends_with(&object)), "a snapshot delete deleted the object: {:?}", store.log.lock());
+        assert!(router.load_snapshot_entry(&owned.snapshot_id).await.unwrap().is_none(), "the index entry is gone: no fork resolves the id");
+        assert!(!keys.iter().any(|k| k.contains("/so/") && k.contains(&format!("{:020}", owned.sequence))), "the owner markers are gone: {keys:?}");
+        let listed = router.list_export_snapshots("src").await.unwrap();
+        assert!(!listed.iter().any(|s| *s == owned.sequence) && listed.iter().any(|s| *s == kept.sequence), "a tombed snapshot is not listed: {listed:?}");
+        let tomb_at = store.position(&crate::block::manifest::snapshot_tomb_s3_key("src", inc, owned.sequence)).expect("the tomb PUT is logged");
+        let entry_at = store.position(&format!("/ix/src/{inc:032x}/{:020}", owned.sequence));
+        assert!(entry_at.is_none_or(|e| tomb_at < e), "the tomb comes before the entry's delete");
+
+        // Idempotent, and a delete that crashed after its tomb finishes.
+        router.delete_export_snapshot("src", owned.sequence).await.unwrap();
+        let cs = Arc::clone(&router.exports.get("src").unwrap().content_store);
+        cs.put_snapshot_tomb("src", inc, kept.sequence).await.unwrap();
+        router.delete_export_snapshot("src", kept.sequence).await.unwrap();
+        assert!(router.load_snapshot_entry(&kept.snapshot_id).await.unwrap().is_none(), "the retry cleared the entry the crashed delete left");
     }
 
     /// A cut whose epoch cannot move is not acknowledged and leaves nothing behind: the snapshot is taken back before the lock is released
@@ -8721,35 +8721,55 @@ mod tests {
         }
     }
 
-    /// A tag of the live manifest whose epoch cannot move is taken back: the call fails and no tag is left for a fork to name.
+    /// A tag is a cut: one whose epoch cannot move is not acknowledged, and no pointer is written, so no tag names it.
     #[tokio::test]
-    async fn a_live_tag_whose_epoch_cannot_move_is_taken_back() {
+    async fn a_tag_whose_cut_cannot_move_the_epoch_writes_no_pointer() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         store.fail_epoch.store(10, Ordering::SeqCst);
         assert!(router.tag_export("src", "rel").await.is_err());
-        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel")), "the unfenced tag is still in the store");
+        assert!(router.load_image_entry("rel").await.unwrap().is_none(), "the unfenced cut's tag is still in the index");
+        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel")), "no tag is a manifest");
     }
 
-    /// A snapshot's tag is a copy of the snapshot, rechecked like a fork: a snapshot deleted after the tag landed takes the tag back
-    /// (a collector that did not read the tag would delete the packs the deleted snapshot named).
+    /// The cut's recheck (`copy_verdict::cut_recheck`, T2.2 (5)): the head is read fresh after the snapshot lands, and a head that is gone refuses the cut. The
+    /// snapshot is tombed (`PUT s/.../{seq}.tomb`), never indexed, nothing is tagged, and the call is an error: no unindexed snapshot is acknowledged. Red under
+    /// `mut_cut_reports_without_recheck`, `mut_cut_plan_refused_cut_indexed`, `mut_cut_plan_index_without_recheck`.
     #[tokio::test]
-    async fn a_snapshots_tag_whose_snapshot_vanishes_is_taken_back() {
+    async fn a_cut_whose_head_vanished_before_the_recheck_is_tombed_and_not_indexed() {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
-        // A cut's sequence is its own W-cut's slot, and every cut takes the next one (CE-11), even with no write between: the tag's cut is the
-        // slot after the probe's, so its snapshot's key is known once the probe is cut.
+        // A cut's sequence is its own W-cut's slot, and every cut takes the next one (CE-11), even with no write between: the probe's cut is the
+        // slot before, so the next cut's snapshot key is known once the probe is cut.
         let probe = router.snapshot_export("src", None).await.unwrap();
-        let seq = probe.sequence + 1;
-        let victim = format!("test/exports/src/{}", crate::block::manifest::snapshot_s3_key("src", router.export_inc("src").unwrap(), seq));
-        *store.vanish_on_put.lock() = Some(("/manifests/rel2".to_string(), victim));
-        let tagged = router.snapshot_export("src", Some("rel2")).await;
-        // The second cut's snapshot is the one the tag's recheck reads.
-        match tagged {
-            Err(_) => {}
-            Ok(r) => assert_eq!(r.sequence, seq),
-        }
-        assert!(!store.keys().await.iter().any(|k| k.ends_with("/manifests/rel2")), "a tag of a vanished snapshot is still in the store");
+        let (inc, seq) = (router.export_inc("src").unwrap(), probe.sequence + 1);
+        let head = store.keys().await.into_iter().find(|k| k.ends_with(&crate::head::key_of("src"))).expect("the head is stored");
+        *store.vanish_on_put.lock() = Some((crate::block::manifest::snapshot_s3_key("src", inc, seq), head));
+        let err = router.snapshot_export("src", Some("rel2")).await.expect_err("a cut whose head is gone is not acknowledged");
+        assert!(err.to_string().contains("refused"), "{err}");
+        let keys = store.keys().await;
+        assert!(keys.iter().any(|k| k.ends_with(&crate::block::manifest::snapshot_tomb_s3_key("src", inc, seq))), "the refused snapshot is tombed: {keys:?}");
+        assert!(keys.iter().any(|k| k.ends_with(&crate::block::manifest::snapshot_s3_key("src", inc, seq))), "the object stays for the collector");
+        let id = crate::block::registry::snapshot_id("src", inc, seq);
+        assert!(router.load_snapshot_entry(&id).await.unwrap().is_none(), "a refused cut is never indexed");
+        assert!(router.load_image_entry("rel2").await.unwrap().is_none(), "nothing is tagged by a refused cut");
+    }
+
+    /// A cut writes its index entry after the snapshot and after the recheck of the head: the order is `snapshot PUT < index PUT`, and a cut that landed
+    /// is acknowledged persisted (`cut_plan::Next::PutIx`). Red under `mut_cut_plan_index_without_recheck`.
+    #[tokio::test]
+    async fn a_cut_indexes_its_snapshot_only_after_the_recheck() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = copy_setup(&temp).await;
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        assert!(snap.snapshot_persisted, "a landed, rechecked and indexed cut is persisted");
+        let (inc, seq) = (router.export_inc("src").unwrap(), snap.sequence);
+        let landed = store.position(&crate::block::manifest::snapshot_s3_key("src", inc, seq)).expect("the cut put its snapshot");
+        
+        let log_pos = store.log.lock().iter().position(|l| l.starts_with("PUT ") && l.contains("/ix/src/")).expect("the index PUT is logged");
+        assert!(landed < log_pos, "the index entry was put before the snapshot landed: {:?}", store.puts());
+        assert!(router.load_snapshot_entry(&snap.snapshot_id).await.unwrap().is_some(), "the entry the cut wrote is the one a fork resolves");
+        assert!(!store.keys().await.iter().any(|k| k.ends_with(".tomb")), "a cut that stands writes no tomb");
     }
 
     /// CE-7a: a promote to a name a tag's index entry holds is refused (409) and the entry still names the tag. Before `promote_plan::index_plan`,
@@ -8786,7 +8806,7 @@ mod tests {
         let bytes = cs.get_snapshot("composed", router.export_inc("composed").unwrap(), snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
         let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
-        assert!(matches!(cs.create_base("bases/held", &bytes, &theirs).await.unwrap(), BaseCreate::Landed(_)));
+        assert!(matches!(cs.create_base("bases/held", &bytes, &theirs, &crate::block::base_trailer::Source { vol: "src".into(), inc: 1, seq: 1 }).await.unwrap(), BaseCreate::Landed(_)));
 
         let held = router.promote_snapshot_to_base("composed", snap.sequence, "held", Some("my-request")).await;
         assert!(matches!(held, Err(RouterError::BaseConflict(_))), "{held:?}");

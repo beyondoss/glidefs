@@ -37,6 +37,15 @@ pub enum CacheError {
     #[error("the head's answer to the cut's commit is not a cut: nothing was written")]
     CutNotCommitted,
 
+    /// The head moved, was purged or is gone between the cut's commit and its recheck (or the entry could not be written): the snapshot is tombed and the cut is
+    /// not acknowledged; a retry cuts again (`cut_plan::Fail::CutRefused`).
+    #[error("cut {sequence} was refused: the head no longer names its commit; the snapshot is tombed")]
+    CutRefused { sequence: u64 },
+
+    /// The tomb of a refused cut's snapshot could not be written: the unindexed object stays and is counted (`cut_plan::Fail::TombOwed`).
+    #[error("cut {sequence} was refused and its snapshot could not be tombed")]
+    CutTombOwed { sequence: u64 },
+
     /// `cut_plan` met a reply it did not ask for, or a step after the cut ended: a bug, never a store state; nothing further was written.
     #[error("the cut plan met an unexpected reply: nothing further was written")]
     CutPlanProtocol,
