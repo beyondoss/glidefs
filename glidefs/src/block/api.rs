@@ -5088,25 +5088,26 @@ mod tests {
     /// held purge is R2 H1 W1 L2 D5. The cold node reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
+    /// Moved by #314 (a cut's seq is its W-cut's published): the cut is one PUT dearer (the W-cut commit) and a re-attach lists nothing (the seq seeding's two LISTs are deleted).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 3, 0, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0, 0)),
-        ("churn: reattach from the tag", (4, 1, 1, 2, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 5, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 3, 0, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0, 0)),
-        ("churn: reattach from the tag", (4, 1, 1, 2, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 5, 0)),
     ];
