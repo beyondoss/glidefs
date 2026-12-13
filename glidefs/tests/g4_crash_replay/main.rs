@@ -152,7 +152,8 @@ async fn setup(op: Op, a: &ExportRouter) -> Fixture {
     fill(a, VOL, OLD).await;
     let snap = a.snapshot_export(VOL, None).await.expect("setup snapshot").sequence;
     match op {
-        Op::PromoteRefused => a.tag_export(VOL, BASE).await.expect("setup tag"),
+        // The index name is held by a tag entry (a release before this one indexed tags; a tag no longer writes one).
+        Op::PromoteRefused => a.save_image_entry(&glidefs::block::registry::ImageEntry::new(BASE, VOL, BASE)).await.expect("setup tag entry"),
         Op::ForkOfBase => {
             assert!(a.promote_snapshot_to_base(VOL, snap, BASE, Some(REQ)).await.expect("setup promote"));
         }
@@ -259,14 +260,15 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             }
             // The unflushed 0xEE died with node A, so a retry with nothing dirty may answer the setup snapshot: never below it.
             ensure(r.sequence >= fx.snap, || format!("cut {} below the setup snapshot {}", r.sequence, fx.snap))?;
-            ensure(cs.get_snapshot(VOL, 0x7e57u128, r.sequence).await.map_err(|e| e.to_string())?.is_some(), || format!("the answered cut {} has no manifest", r.sequence))?;
+            let inc = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("no head")?.head().inc;
+            ensure(cs.get_snapshot(VOL, inc, r.sequence).await.map_err(|e| e.to_string())?.is_some(), || format!("the answered cut {} has no manifest", r.sequence))?;
             let again = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("second retry: {e}"))?;
             ensure(again.sequence == r.sequence, || "a second retry cut again".into())
         }
         Op::Tag => {
             b.tag_export(VOL, "t1").await.map_err(|e| format!("retry tag: {e}"))?;
-            let e = b.load_image_entry("t1").await.map_err(|e| e.to_string())?.ok_or("no entry for the tag after the retry")?;
-            ensure(b.head_manifest(&e.pool, &e.manifest).await.map_err(|e| e.to_string())?, || format!("tag entry {e:?} names an absent manifest"))?;
+            // A tag writes no index entry (it is a movable manifest, never a create source): the retry's proof is the manifest it publishes.
+            ensure(b.head_manifest(VOL, "t1").await.map_err(|e| e.to_string())?, || "the tag's manifest is absent after the retry".into())?;
             b.tag_export(VOL, "t1").await.map_err(|e| format!("second retry: {e}"))
         }
         Op::ForkOfBase => {
