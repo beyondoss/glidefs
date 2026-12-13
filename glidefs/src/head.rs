@@ -744,6 +744,14 @@ impl HeadHandle {
     pub async fn commit(&self, req: Commit) -> Result<Committed> {
         let mut st = self.st.lock().await;
         self.settle(&mut st, req.held).await?;
+        let cid = content_id(&req.manifest);
+        // T7.2: a commit the kernel says would change nothing but `ver` and `published` (not a cut, the manifest `V_own` stores, the token it holds) is
+        // not written: `V_own` already names every block the manifest names, and answers the commit. A foreign write since is learned at the next
+        // real commit, as today.
+        if !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
+            let h = st.v_own.head();
+            return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok });
+        }
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
         // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
@@ -753,7 +761,7 @@ impl HeadHandle {
             let ev = OwnedEvent::Commit {
                 inc,
                 held: req.held,
-                manifest: Manifest::Inline(content_id(&man.manifest)),
+                manifest: Manifest::Inline(cid),
                 content_stored: true,
                 cut: req.cut,
                 keys: req.keys.clone(),

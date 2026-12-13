@@ -194,3 +194,9 @@ failloud	glidefs/src/block/router.rs	finish_late_register	log_only	1	ok	-	visibl
 
 effect	glidefs/src/block/content_store.rs	delete_all_snapshots	store_delete	1	gap	GFSB-2	every key passes purge_gate_in and the purge_tally/purge_verdict kernels fold every list, delete and refusal: only an all-clear tally is Ok, else PurgeIncomplete is returned and the retry runs it again
 failloud	glidefs/src/block/content_store.rs	delete_all_snapshots	log_only	1	ok	-	visible: error PurgeIncomplete returned to the caller: the logged failure is also a PurgeItem::ListFailed in the purge_tally, and purge_verdict makes the whole purge Err
+failloud	glidefs/src/cli/gc/pass.rs	get_head	ok_discard	1	ok	-	visible: error `.ok()` is a UTF-8 check of a volume name, not an effect: a bad name is `GetErr` and the pass has no verdict
+failloud	glidefs/src/cli/gc/pass.rs	get_object	log_only	2	ok	-	visible: error GetErr/NotFound go to the kernel, which ends the pass with no verdict (counted pass_no_verdict, the run exits non-zero)
+failloud	glidefs/src/cli/gc/pass.rs	head	log_only	1	ok	-	visible: error a failed HEAD is `GetErr`: the kernel ends the pass with no verdict (counted pass_no_verdict, the run exits non-zero)
+failloud	glidefs/src/cli/gc/pass.rs	path	ok_discard	1	ok	-	visible: error `.ok()` is a UTF-8 check of a key: a bad key is `GetErr`, the pass has no verdict
+failloud	glidefs/src/cli/gc/pass.rs	put_create	log_only	1	ok	-	visible: error a PUT that is neither applied nor existing is `Refused`/`Ambiguous` to the kernel, which re-reads or ends with no verdict
+failloud	glidefs/src/cli/gc/pass.rs	send_delete	log_only	1	ok	-	visible: error a failed DELETE is returned in `failed`: the kernel counts it (pass_deletes_failed) and keeps the key for the next run
