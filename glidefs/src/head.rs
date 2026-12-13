@@ -397,6 +397,8 @@ struct State {
 pub struct Committed {
     /// The head's `published` after the commit: the slot of this commit.
     pub published: u64,
+    /// The head's `cut_hw` after the commit: a cut's W-cut leaves it at or above its slot (`cut_plan` refuses a commit that did not).
+    pub cut_hw: u64,
     pub ver: u64,
     /// The token the head holds now (the sync decides `tok'`).
     pub tok: u128,
@@ -737,6 +739,14 @@ impl HeadHandle {
     pub async fn commit(&self, req: Commit) -> Result<Committed> {
         let mut st = self.st.lock().await;
         self.settle(&mut st, req.held).await?;
+        let cid = content_id(&req.manifest);
+        // T7.2: a commit the kernel says would change nothing but `ver` and `published` (not a cut, the manifest `V_own` stores, the token it holds) is
+        // not written: `V_own` already names every block the manifest names, and answers the commit. A foreign write since is learned at the next
+        // real commit, as today.
+        if !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
+            let h = st.v_own.head();
+            return Ok(Committed { published: h.published, ver: h.ver, tok: h.tok });
+        }
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
         // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
@@ -746,7 +756,7 @@ impl HeadHandle {
             let ev = OwnedEvent::Commit {
                 inc,
                 held: req.held,
-                manifest: Manifest::Inline(content_id(&man.manifest)),
+                manifest: Manifest::Inline(cid),
                 content_stored: true,
                 cut: req.cut,
                 keys: req.keys.clone(),
@@ -765,7 +775,7 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     let ver = o.head().ver;
                     let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
-                    let done = Committed { published: o.head().published, ver, tok: o.head().tok };
+                    let done = Committed { published: o.head().published, cut_hw: o.head().cut_hw, ver, tok: o.head().tok };
                     st.v_own = o;
                     st.etag = etag;
                     st.body = man;
@@ -788,7 +798,7 @@ impl HeadHandle {
                             }
                             if v.conflict == Conflict::Adopt {
                                 // The stored bytes are ours: the commit landed.
-                                return Ok(Committed { published: f.head().published, ver: f.head().ver, tok: f.head().tok });
+                                return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok });
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {

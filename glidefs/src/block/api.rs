@@ -2723,6 +2723,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
+        // A DIRTY writer owes its blocks, so its drain must hear that it was fenced (a clean one owes nothing and is answered 200:
+        // `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`, T7.2).
+        node_a.get_handler("vol1").await.unwrap().write(0, &[0xEE; 4096], false).await.unwrap();
 
         // Node B (the new owner) takes the volume at generation 6.
         let temp_b = TempDir::new().unwrap();
@@ -2753,20 +2756,45 @@ mod tests {
             );
         }
 
-        // The retained delete drops the export without looping on the drain.
-        let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            request(&node_a, Method::DELETE, "/api/exports/vol1", None),
-        )
-        .await
-        .expect("a superseded export must be released promptly, not retried");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+        // (A dirty fenced export is not released by the retained delete: it owes its blocks, `detach_kernel::remaining_after_drain(Fenced, dirty, ..)`.
+        // The release of a CLEAN one is `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`.)
 
         // The old owner never wrote: the new owner's manifest is byte-identical
         // and it still serves the volume.
         let owner_after = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
         assert_eq!(owner_after, owner_before);
+        let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
+    }
+
+    /// T7.2 (L6): a CLEAN superseded export owes nothing, so its drain commits nothing and cannot learn it was fenced: 200, twice, writing nothing
+    /// (the new owner's head is byte-identical), and the retained delete releases it. The next attach on that node meets the fence (409).
+    #[tokio::test]
+    async fn test_clean_drain_of_superseded_export_is_ok_and_writes_nothing() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let cs = crate::block::content_store::ContentStore::new(Arc::clone(&shared), "test/exports/vol1");
+        let owner_before = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
+
+        for _ in 0..2 {
+            let resp = request(&node_a, Method::POST, "/api/exports/vol1/drain", None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "a clean drain owes nothing and writes nothing");
+        }
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+        assert_eq!(cs.heads().unwrap().read("vol1").await.unwrap().unwrap(), owner_before, "the old owner never wrote");
+
+        // The next attach on the old owner's node meets the fence.
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "the attach is fenced");
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
     }
@@ -4784,6 +4812,15 @@ mod tests {
         fn position(&self, verb: &str, needle: &str) -> Option<usize> {
             self.seen.lock().unwrap().iter().position(|(v, k)| *v == verb && k.contains(needle))
         }
+        /// Take the boot-prefetch's requests out of the log and count them: the prefetch is a background task of the create (the
+        /// `.boot-set` sidecar GET; this base has no chunks, so no index GETs), awaited by `settle_boot_prefetch` before this is called, so
+        /// it never lands in another op's window.
+        fn take_boot_prefetch(&self) -> Reqs {
+            let mut seen = self.seen.lock().unwrap();
+            let n = seen.iter().filter(|(v, k)| *v == "GET" && k.ends_with(".boot-set")).count();
+            seen.retain(|(v, k)| !(*v == "GET" && k.ends_with(".boot-set")));
+            (n, 0, 0, 0, 0, 0)
+        }
         fn total(&self, verb: &str) -> usize {
             self.seen.lock().unwrap().iter().filter(|(v, _)| *v == verb).count()
         }
@@ -5393,11 +5430,11 @@ mod tests {
         assert_eq!(router.fork_stale_cache_retries(), 1, "a plain fork is not a retry");
     }
 
-    /// Requests of one op, as (GET, HEAD, PUT, LIST, DELETE).
-    type Reqs = (usize, usize, usize, usize, usize);
+    /// Requests of one op, as (GET, HEAD, PUT, LIST, DELETE, COPY).
+    type Reqs = (usize, usize, usize, usize, usize, usize);
 
     fn reqs_of(store: &CountingStore) -> Reqs {
-        (store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST"), store.total("DELETE"))
+        (store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST"), store.total("DELETE"), store.total("COPY"))
     }
 
     /// T8.3 request budget: the S3 requests of each op of a sandbox's life, driven through the HTTP API in the order instd sends them
@@ -5406,10 +5443,15 @@ mod tests {
     /// gate-design.py is the gate that refuses a `<=` here). The numbers below are what layout-v51 does TODAY (DESIGN-v5.2-delta T-COUNTS,
     /// "today" column); every PR that changes a request count changes a number here, deliberately, and says why.
     ///
+    /// The boot-prefetch of a create / re-attach is a background task: the test awaits it (`settle_boot_prefetch`) and counts its requests as their own
+    /// line, so no count depends on timing. COPY is its own class (0 everywhere today): a PUT turned into a COPY changes a number.
+    ///
     /// X (T7.6, the unattributed request of the measured AWS cycle) is NOT in these numbers and not in any hermetic run: it is a request
     /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
+    /// T7 (commit_needed + one drain) moved three numbers to 0 PUTs: a clean detach writes nothing (the drain, the tag and the delete's head writes are elided
+    /// commits; the tag's image-index entry went with P6a-1).
     /// P6a-1 moved two numbers: a detach's tag writes no `index/images/{tag}` entry (GET 1 -> 0, PUT 2 -> 1), and the held purge has no such entry
     /// to delete (DELETE 5 -> 4).
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
@@ -5424,29 +5466,33 @@ mod tests {
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
     const BUDGET_WARM: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 4, 0, 0)),
-        ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (0, 0, 1, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
-        ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 4)),
+        ("create from a base", (3, 1, 3, 0, 0, 0)),
+        ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
+        ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: tag", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 0, 0, 0)),
+        ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 4, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 4, 0, 0)),
-        ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (0, 0, 1, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
-        ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 4)),
+        ("create from a base", (3, 1, 3, 0, 0, 0)),
+        ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
+        ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: tag", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
+        ("churn: reattach from the tag", (4, 1, 1, 0, 0, 0)),
+        ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 4, 0)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
     /// (drain, tag, retaining delete), the churn's re-attach from its tag, and the purge while held.
     async fn drive_sandbox_life(router: &Arc<ExportRouter>, store: &CountingStore, vol: &str) -> Vec<(&'static str, Reqs)> {
         let mut out = Vec::new();
-        let mut op = |label: &'static str, store: &CountingStore| {
+        let op = |out: &mut Vec<(&'static str, Reqs)>, label: &'static str, store: &CountingStore| {
             out.push((label, reqs_of(store)));
             store.reset();
         };
@@ -5454,26 +5500,32 @@ mod tests {
         let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
         let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(from)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "create {vol}:\n{}", store.table());
-        op("create from a base", store);
+        router.settle_boot_prefetch(vol).await;
+        let prefetch = store.take_boot_prefetch();
+        op(&mut out, "create from a base", store);
+        out.push(("create: boot prefetch", prefetch));
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/snapshot"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "cut {vol}:\n{}", store.table());
-        op("cut, nothing dirty", store);
+        op(&mut out, "cut, nothing dirty", store);
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/drain"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "drain {vol}:\n{}", store.table());
-        op("detach clean: drain", store);
+        op(&mut out, "detach clean: drain", store);
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}"}}"#))).await;
         assert_eq!(resp.status(), StatusCode::OK, "tag {vol}:\n{}", store.table());
-        op("detach clean: tag", store);
+        op(&mut out, "detach clean: tag", store);
         let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "retaining delete {vol}:\n{}", store.table());
-        op("detach clean: retaining delete", store);
+        op(&mut out, "detach clean: retaining delete", store);
         let again = format!(r#"{{"size_gb": 0.01, "from": "image:{vol}", "generation": 2, "lease_revision": 1}}"#);
         let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(&again)).await;
         assert_eq!(resp.status(), StatusCode::CREATED, "reattach {vol}:\n{}", store.table());
-        op("churn: reattach from the tag", store);
+        router.settle_boot_prefetch(vol).await;
+        let prefetch = store.take_boot_prefetch();
+        op(&mut out, "churn: reattach from the tag", store);
+        out.push(("churn: boot prefetch", prefetch));
         let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}?purge=true&generation=2&lease_revision=1"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "purge {vol}:\n{}", store.table());
-        op("purge, held on this node", store);
+        op(&mut out, "purge, held on this node", store);
         out
     }
 
@@ -5484,7 +5536,7 @@ mod tests {
         for (i, (label, g)) in got.iter().enumerate() {
             let (wl, w) = want[i];
             assert_eq!(*label, wl, "{name}: the budget table and the drive are in the same order");
-            table.push_str(&format!("  {label:<34} GET {} HEAD {} PUT {} LIST {} DELETE {}   (budget {w:?})\n", g.0, g.1, g.2, g.3, g.4));
+            table.push_str(&format!("  {label:<34} GET {} HEAD {} PUT {} LIST {} DELETE {} COPY {}   (budget {w:?})\n", g.0, g.1, g.2, g.3, g.4, g.5));
             if *g != w {
                 bad.push(format!("{label}: got {g:?}, budget {w:?}"));
             }

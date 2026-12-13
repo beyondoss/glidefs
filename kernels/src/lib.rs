@@ -10,6 +10,7 @@ pub mod claim_kernel;
 pub mod compaction_kernel;
 pub mod completion_kernel;
 pub mod cut_hold;
+pub mod cut_plan;
 pub mod cut_publish;
 pub mod detach_handoff;
 pub mod device_map_kernel;
