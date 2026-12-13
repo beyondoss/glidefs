@@ -292,10 +292,10 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     assert_eq!(report.dead_found(), 0, "orphan pack should be live via snapshot");
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", super::head_inc(&cs, "vm1").await, snap_seq).await.unwrap();
+    super::delete_snapshot_and_object(&cs, &s3, "vm1", super::head_inc(&cs, "vm1").await, snap_seq).await;
 
     // Delete again — must be idempotent
-    cs.delete_snapshot("vm1", super::head_inc(&cs, "vm1").await, snap_seq).await.unwrap();
+    super::delete_snapshot_and_object(&cs, &s3, "vm1", super::head_inc(&cs, "vm1").await, snap_seq).await;
 
     // GC should now find the orphan pack as dead (no manifest references it)
     let report2 = reconcile_prefix_for_test(&cs, &mut gc_state, Duration::ZERO, 1000, false)
@@ -904,7 +904,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
     );
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", super::head_inc(&cs, "vm1").await, snap.sequence).await.unwrap();
+    super::delete_snapshot_and_object(&cs, &s3, "vm1", super::head_inc(&cs, "vm1").await, snap.sequence).await;
 
     // GC again: now old packs are dead (no manifest references them).
     // With content-addressed pack IDs, compacting [A, B] where B has the
@@ -2236,6 +2236,8 @@ async fn test_snapshot_gc_race() {
 
     // Start GC and delete the snapshot concurrently
     let cs_delete = ContentStore::new_for_test(Arc::clone(&s3), "test");
+    let s3_delete = Arc::clone(&s3);
+    let inc = super::head_inc(&cs_delete, "vm1").await;
     let cs_gc = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     let mut gc_state = new_gc_state_for_test();
@@ -2244,10 +2246,8 @@ async fn test_snapshot_gc_race() {
     let delete_handle = tokio::spawn(async move {
         // Small yield to let GC start its scan
         tokio::task::yield_now().await;
-        cs_delete
-            .delete_snapshot("vm1", super::head_inc(&cs, "vm1").await, snap.sequence)
-            .await
-            .unwrap();
+        super::delete_snapshot_and_object(&cs_delete, &s3_delete, "vm1", inc, snap.sequence)
+            .await;
     });
 
     let gc_handle = tokio::spawn(async move {

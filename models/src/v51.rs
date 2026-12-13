@@ -16,6 +16,7 @@ use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store, PURGING};
 use glidefs_kernels::cut_plan as cp;
+use glidefs_kernels::snapshot_delete as sd;
 use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
 use glidefs_kernels::gc_liveness::creating_head_reapable;
 use glidefs_kernels::ddb_meta::{Form, HeadNow, Spill as SpillVerdict, after_404, manifest_form};
@@ -496,7 +497,8 @@ impl Cutter {
             (Cpc::Cut { .. }, Reply::PutOk { .. }) => {
                 // The head applied the commit: `published` is its slot and the commit set `cut_hw` to it (`head_kernel::thm_every_cut_has_its_own_commit`).
                 let (_, published, _) = self.commit.expect("a cut commit");
-                let (plan, next) = cp::step(self.plan, cp::Obs::Committed { published: u64::from(published), cut_hw: u64::from(published) }, true);
+                let obs = cp::Obs::Committed { published: u64::from(published), cut_hw: u64::from(published) };
+                let (plan, next) = cp::step(self.plan, obs, true);
                 match next {
                     cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
                     _ => Cutter { plan, ..self.at(Cpc::Done) },
@@ -506,7 +508,8 @@ impl Cutter {
             (Cpc::Put, Reply::PutOk { .. }) => {
                 let (plan, next) = cp::step(self.plan, cp::Obs::Put, true);
                 match next {
-                    cp::Next::Done { persisted: true, .. } => Cutter { plan, ..self.at(Cpc::Recheck) },
+                    // The snapshot landed: `cut_plan` asks for the fresh head (`copy_verdict::cut_recheck` decides inside it).
+                    cp::Next::Recheck => Cutter { plan, ..self.at(Cpc::Recheck) },
                     _ => Cutter { plan, ..self.at(Cpc::Done) },
                 }
             }
@@ -530,10 +533,14 @@ impl Cutter {
                     },
                     _ => CutHead::Absent,
                 };
+                // `copy_verdict::cut_recheck` judges the fresh head against the cut's commit; `cut_plan` acts on it: the index entry (the cut
+                // stands) or the tomb (the cut is refused).
                 let commit = CutCommit { inc: u128::from(inc0), published: u64::from(published0), man: u128::from(packs0), ver: 0 };
-                match cv::cut_recheck(commit, head) {
-                    Verdict::Commit => Cutter { ok: true, ..self.at(Cpc::Done) },
-                    Verdict::Refuse(_) => self.at(Cpc::Tomb),
+                let (plan, next) = cp::step(self.plan, cp::Obs::Rechecked(cv::cut_recheck(commit, head)), true);
+                match next {
+                    cp::Next::PutIx { .. } => Cutter { plan, ok: true, ..self.at(Cpc::Done) },
+                    cp::Next::PutTomb { .. } => Cutter { plan, ..self.at(Cpc::Tomb) },
+                    other => unreachable!("a recheck is answered by an index entry or a tomb: {other:?}"),
                 }
             }
             (Cpc::Tomb, _) => self.at(Cpc::Done),
@@ -957,6 +964,46 @@ impl SpillReader {
     }
 }
 
+// -----------------------------------------------------------------------------------------------------------------------------------
+// Deleter: a snapshot delete by tomb (`snapshot_delete`, `ExportRouter::delete_export_snapshot`)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// A delete of the snapshot a cut returned. `snapshot_delete::step` decides every request: the tomb PUT is the one the store model holds (the index
+/// entry and the owner markers are keys outside it, so the model answers their deletes itself); no request deletes the snapshot object.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Deleter {
+    after: Option<usize>,
+    snap: u8,
+    seq: u8,
+    del: sd::Del,
+    next: sd::Next,
+}
+
+impl Deleter {
+    pub fn new(snap: u8) -> Role {
+        let (del, next) = sd::start();
+        Role::Deleter(Deleter { after: None, snap, seq: 0, del, next })
+    }
+    fn moves(&self) -> Vec<Move<Deleter>> {
+        match self.next {
+            sd::Next::PutTomb => vec![Move::call(Site::V51DeleteTomb, Op::Put { key: Key::tomb_at(self.snap, self.seq), body: Body::Tomb, cond: Cond::Create }, self.clone())],
+            _ => vec![],
+        }
+    }
+    /// Any answer to the tomb PUT is `Ok`: a tomb already there (a refused cut's, or an earlier delete's) is success.
+    fn on_reply(&self, _reply: &Reply) -> Deleter {
+        let (mut del, mut next) = sd::step(self.del, sd::Obs::Ok);
+        // The entry and the markers are not in the store model: their deletes answer `Ok`.
+        while matches!(next, sd::Next::DeleteEntry | sd::Next::DeleteMarkers) {
+            (del, next) = sd::step(del, sd::Obs::Ok);
+        }
+        Deleter { del, next, ..self.clone() }
+    }
+    fn deleted(&self) -> bool {
+        matches!(self.next, sd::Next::Done)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // The actor type of the v5.1 world
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -972,6 +1019,7 @@ pub enum Role {
     Reaper(Reaper),
     Spiller(Spiller),
     SpillReader(SpillReader),
+    Deleter(Deleter),
 }
 
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
@@ -1005,6 +1053,7 @@ impl Role {
             Role::Reaper(a) => a.after = Some(slot),
             Role::Spiller(a) => a.after = Some(slot),
             Role::SpillReader(a) => a.after = Some(slot),
+            Role::Deleter(a) => a.after = Some(slot),
             Role::Collector(_) => {}
         }
         self
@@ -1023,6 +1072,7 @@ impl Actor for Role {
             Role::Reaper(a) => lift(a.moves(), Role::Reaper),
             Role::Spiller(a) => lift(a.moves(), Role::Spiller),
             Role::SpillReader(a) => lift(a.moves(), Role::SpillReader),
+            Role::Deleter(a) => lift(a.moves(), Role::Deleter),
         }
     }
 
@@ -1058,6 +1108,7 @@ impl Actor for Role {
                 let r = a.on_reply(reply);
                 Reacted { to: Role::SpillReader(r.to), note: r.note }
             }
+            Role::Deleter(a) => Role::Deleter(a.on_reply(reply)).into(),
         }
     }
 
@@ -1079,6 +1130,8 @@ impl Actor for Role {
                 Rdc::Reread(_) => Role::SpillReader(a.on_reply(&Reply::Deleted).to),
                 _ => Role::SpillReader(SpillReader { pc: Rdc::Head, ..a.clone() }),
             },
+            // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
+            Role::Deleter(a) => Role::Deleter(a.clone()),
         }
     }
 
@@ -1094,6 +1147,8 @@ impl Actor for Role {
             Role::Reaper(a) => Role::Reaper(Reaper { pc: Rpc::Get, ..a.clone() }),
             Role::Spiller(a) => Role::Spiller(Spiller { pc: Spc::Get, ..a.clone() }),
             Role::SpillReader(a) => Role::SpillReader(SpillReader { pc: Rdc::Head, tried: 0, ..a.clone() }),
+            // A tomb PUT that may or may not have landed: the delete is retried whole, and an existing tomb is success.
+            Role::Deleter(a) => Role::Deleter(a.clone()),
         }
     }
 
@@ -1108,6 +1163,7 @@ impl Actor for Role {
             Role::Reaper(a) => format!("reap(v{}, age {} ms)", a.vol, a.age_ms),
             Role::Spiller(a) => format!("spiller(v{}, {} B)", a.vol, a.len),
             Role::SpillReader(a) => format!("spill-reader(v{})", a.vol),
+            Role::Deleter(a) => format!("delete(s{})", a.snap),
         }
     }
 
@@ -1132,6 +1188,7 @@ impl Actor for Role {
             Role::Reaper(a) => a.after,
             Role::Spiller(a) => a.after,
             Role::SpillReader(a) => a.after,
+            Role::Deleter(a) => a.after,
             Role::Collector(_) => None,
         }
     }
@@ -1173,6 +1230,7 @@ impl Actor for Role {
         match (self, src) {
             // The fork names the snapshot id its cut returned.
             (Role::Forker(f), Role::Cutter(c)) if f.snap == c.vol && c.ok => Role::Forker(Forker { seq: c.seq(), ..f.clone() }),
+            (Role::Deleter(d), Role::Cutter(c)) if d.snap == c.vol && c.ok => Role::Deleter(Deleter { seq: c.seq(), ..d.clone() }),
             _ => self.clone(),
         }
     }
@@ -1234,6 +1292,20 @@ pub fn evacuation_chain(only_p1: bool) -> V51 {
         Cutter::new(2).after(2),         // 4: cut C -> S2
         Forker::new(2, 3).after(4),      // 5: fork S2 -> D
         Purger::new(2).after(5),         // 6: purge C
+    ];
+    scenario(store, actors, bounds(only_p1))
+}
+
+/// A snapshot deleted (tombed: `snapshot_delete`) while a fork of it runs and the volume's guest drops the pack, with the collector passing: the fork
+/// reads the tomb on its first read or its recheck, a child that committed holds its packs, and the tombed snapshot is no root (P1 holds in every order).
+pub fn delete_races_a_fork(only_p1: bool) -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1),               // 1: cut V1 -> S1
+        Forker::new(1, 2).after(1),   // 2: fork S1 -> V2
+        Deleter::new(1).after(1),     // 3: delete S1 (tomb)
+        Writer::new(1, bit(0)),       // 4: V1's guest drops P0
     ];
     scenario(store, actors, bounds(only_p1))
 }

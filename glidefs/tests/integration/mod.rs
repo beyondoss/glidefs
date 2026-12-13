@@ -211,3 +211,12 @@ pub async fn create_cold_reader(
         metrics,
     )
 }
+
+/// What a snapshot delete and the collector's removal of its object leave: the snapshot's tomb, no object, no owner markers. Production deletes
+/// only the tomb and the markers (`ExportRouter::delete_export_snapshot`); the collector removes the object (`gc_pass`).
+pub async fn delete_snapshot_and_object(cs: &ContentStore, s3: &Arc<dyn ObjectStore>, name: &str, inc: u128, sequence: u64) {
+    cs.put_snapshot_tomb(name, inc, sequence).await.unwrap();
+    let key = glidefs::block::manifest::snapshot_s3_key(name, inc, sequence);
+    s3.delete(&object_store::path::Path::from(format!("test/{key}"))).await.unwrap();
+    cs.delete_snapshot(name, inc, sequence).await.unwrap();
+}

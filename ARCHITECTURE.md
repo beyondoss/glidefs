@@ -507,11 +507,14 @@ ExportRouter::snapshot_export()
 WriteCache::snapshot()
     ├── 1. flush_dirty_inner()          flush all dirty blocks → S3 packs
     ├── 2. HeadHandle::commit()         replace the version held of the head h/{h}/{name} (current state)
-    ├── 3. put_snapshot()               write snapshots/{name}/{seq:020}  ← best-effort
-    └── 4. checkpoint()                 persist block_states + max_seq, truncate WAL if nothing was dirtied meanwhile
+    ├── 3. put_snapshot()               write s/{h}/{vol}/{inc}/{seq}
+    ├── 4. recheck                      fresh head GET + `copy_verdict::cut_recheck` (`cut_plan::Next::Recheck`)
+    │       ├── Commit  → PUT D/ix/{vol}/{inc}/{seq}  (the cut is reported persisted)
+    │       └── Refuse  → PUT s/.../{seq}.tomb, the cut fails (`CutRefused`)
+    └── 5. checkpoint()                 persist block_states + max_seq, truncate WAL if nothing was dirtied meanwhile
 ```
 
-Step 3 is best-effort. If the versioned snapshot upload fails, the base manifest (step 2) is already consistent.
+The index entry is part of the cut and follows its recheck; a snapshot with no entry is never reported. A failed index PUT (past its bound) tombs the snapshot like a refusal.
 
 ### GC and Snapshot Packs
 
@@ -1327,3 +1330,15 @@ This also means snapshot retention is the orchestrator's responsibility: each ve
 Snapshot objects are inc-keyed: `s/{h}/{vol}/{inc}/{seq}` (manifest), `so/{h}/{vol}/{inc}/{owner}/{seq|closed}` (owner markers) and `D/ix/{vol}/{inc}/{seq}` (index entry), all built by `key_grammar::build` (`manifest.rs`, `registry::snapshot_index_path`). A snapshot id is `{vol}@{inc:032x}@{seq}`; `SnapshotEntry` carries `inc`, and a fork from a snapshot names `(inc, seq)`. A re-created name therefore never meets the old incarnation's objects.
 
 `ExportRouter::purge_s3_state` performs the requests `purge_plan::step` names and decides nothing else. A head with `cut_hw == 0 && !indexed` is purged by ONE conditional DELETE of the head at the version read (no claim, no LIST, no image GET, no inc tomb); `purge_plan::admit_from` admits a held version or a read the same way. Otherwise: claim, inc tomb `s/{h}/{vol}/{inc}.purged` (create-only), LIST+delete `ix/{vol}/{inc}/`, LIST+delete `so/{h}/{vol}/{inc}/` (each key through `purge_gate_in`, i.e. `key_grammar::purge_allowed_inc`), the image entry when indexed, the head LAST. A purge deletes no snapshot object and no pack (D13): the collector is the only deleter (it skips `.purged`/`.tomb` markers when scanning `s/`). Until gc_pass honours the tomb, dead snapshots keep their packs alive (a leak, never a loss).
+
+## Snapshot delete and tags (P7d, DESIGN-v5.2-delta T2.2, CT 3.5/4.6/4.8)
+
+**Delete by tomb.** `ExportRouter::delete_export_snapshot` performs the requests `snapshot_delete::step` names, in its order: PUT `s/{h}/{vol}/{inc}/{seq}.tomb` (create-only), DELETE the index entry `D/ix/...`, DELETE the owner markers. It never deletes the snapshot object: the collector is the only object deleter (D13) and removes it, object first and then its tomb, once the tomb is persistent (`gc_pass`). A tombed snapshot is absent to `list_snapshots`, to the owner's retry (`owned_cut_view`) and to a fork (`head_fork_source` also HEADs the tomb). The kernel's order is proved (Verus) and the four `mut_snapshot_delete_*` mutants break it.
+
+**Tags are pointers.** A tag naming another volume's snapshot is `cut + image-index entry`: `tag_export(name, tag)` cuts a snapshot (`snapshot_export(name, Some(tag))`) and, once it is persisted, `point_tag_at` writes `images/{tag}` with kind `tag` and manifest `snap/{snapshot_id}` through `index_image` (`promote_plan::index_plan`: create-only, an entry never changes kind, a base is never replaced). No manifest is copied. A tag is resolvable by name and never a create source (`resolve_source`). A tag whose snapshot is later tombed or purged dangles until it is retagged. A tag equal to the volume's own name stays the live-manifest publish (`publish_self_tag`).
+
+**Base trailer.** A base object ends with `source{vol, inc, seq}` and the attempt nonce (`base_trailer`, magic `GLBASE\0\2`): the snapshot it was promoted from.
+
+**Head fmt.** `head_kernel::FMT` is 2, this release's only fmt: `decode` refuses any other (`mut_head_fmt_unchecked`), `HeadHandle::decode` logs it as a legacy head and counts `glidefs_head_fmt_refused_total{fmt}`.
+
+S3 requests, before to after (n = 1, in-memory store, `request_budget`): a cut with nothing dirty GET 1 to 2 (the recheck's head GET); a tag of a cut volume was one manifest copy and an epoch move, now a cut plus the pointer: GET 4, HEAD 1, PUT 5; a snapshot delete was a manifest DELETE plus marker deletes, now PUT 1 (tomb), LIST 1 (markers), DELETE 1 (index entry) and no object DELETE; a fork from a snapshot HEAD 1 to 2 (the tomb).

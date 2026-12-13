@@ -18,6 +18,12 @@ pub fn snapshot_s3_key(name: &str, inc: u128, sequence: u64) -> String {
     super::pack_ref::rel_key(&KeyArgs { fam: Fam::Snap, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: b"" })
 }
 
+/// The tomb of a snapshot: `s/{h}/{vol}/{inc}/{seq}.tomb` (`key_grammar::Fam::Tomb`).
+pub fn snapshot_tomb_s3_key(name: &str, inc: u128, sequence: u64) -> String {
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Tomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: b"" })
+}
+
 /// The prefix every snapshot of one incarnation lists under: `s/{h}/{vol}/{inc}/`.
 pub fn snapshot_prefix(name: &str, inc: u128) -> String {
     let k = snapshot_s3_key(name, inc, 1);

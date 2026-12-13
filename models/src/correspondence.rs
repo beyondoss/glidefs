@@ -78,6 +78,7 @@ pub enum Site {
     V51CutCommit,
     V51CutSnapshotPut,
     V51CutTomb,
+    V51DeleteTomb,
     V51ForkSnapshotGet,
     V51ForkTombGet,
     V51ForkHeadGet,
@@ -187,6 +188,7 @@ pub fn info(s: Site) -> SiteInfo {
         V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step`", CP, "pub fn step("),
         V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)`", CP, "pub fn step("),
         V51CutTomb => s!("v5.1 cut: a refused recheck tombs the snapshot", CV, "if ver == c.ver { Verdict::Commit } else { Verdict::Refuse(Why::CutHeadMoved) }"),
+        V51DeleteTomb => s!("v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it)", RT, "cs.put_snapshot_tomb(name, inc, sequence)"),
         V51ForkSnapshotGet => s!("v5.1 fork: the source snapshot, first read and recheck (version compared)", CV, "pub fn sameness"),
         V51ForkTombGet => s!("v5.1 fork: the source snapshot's tomb, first read and recheck", CV, "pub struct SourceRead"),
         V51ForkHeadGet => s!("v5.1 fork: the source volume's head, then its incarnation tomb when absent", CV, "pub enum Head"),
@@ -217,7 +219,7 @@ pub const ALL: &[Site] = &{
         WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrBaseClaimPut, WrBlessSlotGet, WrBlessPut, WrMarkerConfirm,
         WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
         V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
-        V51CutSnapshotPut, V51CutTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
+        V51CutSnapshotPut, V51CutTomb, V51DeleteTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]
 };
