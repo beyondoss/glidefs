@@ -235,7 +235,7 @@ mut_mp_abort_never_gives_up	-	kernels	-
 mut_mp_completing_not_aborted	-	kernels	-
 mut_mp_failed_abort_is_done	-	kernels	-
 mut_mp_open_not_aborted	-	kernels	-
-mut_multipart_probe_unconditional	-	glidefs:the_multipart_completion_is_create_only	-
+mut_multipart_unconditional	-	glidefs:the_multipart_completion_is_create_only	-
 mut_n10_ignores_replay_seq	claimed	kernels	GATES-1
 mut_n10_keeps_copy_on_fetch_error	-	kernels	-
 mut_n3_install_before_cas	claimed	kernels	GATES-1
