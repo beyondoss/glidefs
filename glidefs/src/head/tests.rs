@@ -132,6 +132,19 @@ fn commit(m: &str, held: u128) -> Commit {
     Commit { manifest: b(m), held, cut: false, keys: vec![] }
 }
 
+/// The head's key is `key_grammar`'s `P/h/{h}/{vol}` (s1): it parses back as a head of that volume, and is the key this store always used.
+#[test]
+fn a_head_key_is_the_grammars_and_parses_back() {
+    use glidefs_kernels::key_grammar::{Fam, parse};
+    let rel = key_of("vol1");
+    let h = blake3::hash(b"vol1");
+    assert_eq!(rel, format!("h/{:02x}{:02x}/vol1", h.as_bytes()[0], h.as_bytes()[1]));
+    let full = format!("db/exports/p/{rel}");
+    let p = parse(b"db/exports/p", b"db", full.as_bytes());
+    assert!(matches!(p.fam, Fam::Head), "{full}");
+    assert_eq!(p.vol_of(full.as_bytes()), b"vol1");
+}
+
 #[test]
 fn the_codec_round_trips_and_refuses_a_foreign_body() {
     let h = Head {
@@ -261,6 +274,25 @@ async fn a_dead_peers_last_commit_is_slot_lost_once_then_a_second_is_a_live_peer
     drop(dead);
     r.attach("vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
     assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
+}
+
+/// A live second writer at the same token halts at its second foreign commit, LOUDLY: the metric `glidefs_same_token_live_peer_total{volume}` counts it
+/// and the exposition carries it (the alert pages on it). Red under `mut_live_peer_silent` (the kernel ends a live peer as a quiet `Halt`).
+#[tokio::test]
+async fn a_live_peer_halts_loudly_and_is_counted_per_volume() {
+    let (r, _) = reg();
+    let a = created(&r, "livepeer-vol", 10).await;
+    let dead = r.attach("livepeer-vol", 10).await.unwrap();
+    dead.commit(commit("peer1", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine", 10)).await, Err(Error::SlotLost(_))));
+    a.commit(commit("peer1+mine", 10)).await.unwrap();
+    assert_eq!(live_peer_count("livepeer-vol"), 0, "a slot lost is not a live peer");
+    r.attach("livepeer-vol", 10).await.unwrap().commit(commit("peer2", 10)).await.unwrap();
+    assert!(matches!(a.commit(commit("mine2", 10)).await, Err(Error::LivePeer)));
+    assert_eq!(live_peer_count("livepeer-vol"), 1);
+    let mut out = String::new();
+    write_prometheus(&mut out);
+    assert!(out.contains("glidefs_same_token_live_peer_total{volume=\"livepeer-vol\"} 1"), "{out}");
 }
 
 #[tokio::test]
