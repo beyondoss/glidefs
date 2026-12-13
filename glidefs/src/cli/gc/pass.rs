@@ -11,10 +11,13 @@
 //!   read: the `s/` LIST is answered `ListErr`, so the pass has no verdict and deletes nothing (counted: `legacy_snapshots_refused`). The check is
 //!   made at the `s/` LIST, after every head was read (CE-D3), so a snapshot cut after the heads were read is seen. It goes with the old `snapshots/`
 //!   key family (W4, T3.2).
+//! * DELETE is one `delete_stream` per `Next::Delete` (one bulk request per 1000 keys); GETs of `s/` and `manifests/` objects are skipped when the LIST ETag is the memo's (`Memo`).
 //! * `--dry-run` answers every data DELETE as done without sending it; the pass's own records are still created and deleted (they are the
 //!   collector's bookkeeping, not data), and the `--max-deletes` budget caps the keys a DELETE actually sends (the rest are reported as failed:
 //!   a leak until the next run, never a loss).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
@@ -35,8 +38,10 @@ use crate::head::{Error as HeadError, HeadRegister};
 /// deletes. The pass that deletes is the last.
 pub(super) const PASSES_PER_RUN: usize = 2;
 
-/// `DELETE`s in flight at once within one bulk delete.
-const DELETE_CONCURRENCY: usize = 16;
+/// What the last pass of this run read of each `s/` and `manifests/` object, by the ETag its LIST showed: a LIST ETag equal to the memo's skips the
+/// GET (the decode is a function of the object's bytes and key alone). It lives for one run of one pool (the passes of one `Gc`); an entry whose key
+/// the next LIST did not show is dropped. Heads are not memoed: the register's listing carries no version.
+pub(super) type Memo = Mutex<HashMap<Vec<u8>, (String, Dec)>>;
 
 /// Who is collecting: the configured id (stable across restarts, s5.1), this process's boot nonce, and the operator's quarantine (s5.4).
 pub(super) struct Collector {
@@ -82,17 +87,22 @@ pub(super) async fn collect(
         }
     };
     let db = base.rsplit_once("/exports/").map_or(base.as_str(), |(d, _)| d).to_string();
-    let mut gc = Gc::new(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
     // s5.2: until M3 is green with the one-pass feature, a pack goes only in a pass whose predecessor (this run's first, or an earlier one of this
-    // process) was complete and found it dead too.
-    gc.margin = !cfg!(feature = "mut_gc_pass_margin_off");
+    // process) was complete and found it dead too: `Gc::new` has that margin on and nothing here can turn it off.
+    #[cfg(not(feature = "mut_gc_pass_margin_off"))]
+    let mut gc = Gc::new(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
+    #[cfg(feature = "mut_gc_pass_margin_off")]
+    let mut gc = Gc::new_one_pass(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
     let quarantine: Vec<Vec<u8>> = col.quarantine.iter().filter(|k| k.starts_with(&format!("{base}/"))).map(|k| k.as_bytes().to_vec()).collect();
     let mut buckets = 4096usize;
+    let memo = Memo::default();
     // A DynamoDB pool: the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
     let ddb = cs.meta().is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
     for n in 1..=PASSES_PER_RUN {
-        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default() };
+        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default() };
         let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets, ddb).await;
+        // Only what this pass listed can be answered from the memo in the next.
+        memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
         stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
         match end {
@@ -137,6 +147,8 @@ pub(super) async fn run_pass(gc: &mut Gc, io: &Io<'_>, quarantine: Vec<Vec<u8>>,
 pub(super) struct Counts {
     pub budget_denied: AtomicUsize,
     pub legacy_snapshots: AtomicUsize,
+    /// GETs of an `s/` or `manifests/` object the memo answered (its LIST ETag was the memo's).
+    pub memo_hits: AtomicUsize,
 }
 
 /// The one pool's store access for a pass.
@@ -147,6 +159,9 @@ pub(super) struct Io<'a> {
     pub dry_run: bool,
     pub budget: &'a AtomicUsize,
     pub counts: Counts,
+    pub memo: &'a Memo,
+    /// The ETag each `s/` and `manifests/` key's LIST showed in this pass (`None`: the store gave none, so the key is always read).
+    pub listed: Mutex<HashMap<Vec<u8>, Option<String>>>,
 }
 
 fn path(key: &[u8]) -> Option<ObjectPath> {
@@ -166,7 +181,7 @@ impl Io<'_> {
     /// Exactly the one request `next` names.
     pub(super) async fn perform(&self, next: Next) -> Obs {
         match next {
-            Next::PutCreate { key } => self.put_create(key).await,
+            n @ Next::PutCreate { .. } => self.put_create(n).await,
             Next::List { prefix, continuation } => {
                 // Every listing is one page: the stream is drained, and a stream error is the whole listing's error (never a short answer).
                 debug_assert!(continuation.is_none(), "a one-page listing has no continuation");
@@ -175,7 +190,7 @@ impl Io<'_> {
             Next::Get { key } => self.get(key).await,
             Next::Head { key } => self.head(key).await,
             Next::PairCheck => self.pair_check().await,
-            n @ Next::Delete { .. } => self.send_delete(n).await,
+            Next::Delete { kind, keys } => self.delete(kind, keys).await,
             Next::Done { .. } | Next::NoVerdict { .. } => unreachable!("the loop ends at Done and NoVerdict"),
         }
     }
@@ -192,7 +207,8 @@ impl Io<'_> {
     }
 
     /// The pass record: its body is its own key, so a re-GET after an ambiguous PUT can tell it is ours.
-    async fn put_create(&self, key: Vec<u8>) -> glidefs_kernels::gc_pass::Obs {
+    async fn put_create(&self, next: Next) -> Obs {
+        let Next::PutCreate { key } = next else { unreachable!("put_create is called with the kernel's PutCreate") };
         let Some(p) = path(&key) else { return Obs::Put { key, end: PutEnd::Err } };
         let end = match self.cs.object_store().put_opts(&p, PutPayload::from(key.clone()), PutOptions::from(PutMode::Create)).await {
             Ok(_) => PutEnd::Applied,
@@ -242,7 +258,11 @@ impl Io<'_> {
             let mut it = self.cs.object_store().list(Some(&p));
             while let Some(m) = it.next().await {
                 match m {
-                    Ok(m) => out.push(Listed { key: m.location.to_string().into_bytes() }),
+                    Ok(m) => {
+                        let key = m.location.to_string().into_bytes();
+                        self.listed.lock().unwrap().insert(key.clone(), m.e_tag);
+                        out.push(Listed { key });
+                    }
                     Err(e) => {
                         warn!(prefix = %p, error = %e, "a listing failed");
                         if cfg!(feature = "mut_gc_pass_list_error_is_empty") {
@@ -284,35 +304,54 @@ impl Io<'_> {
         let r = parse(self.base.as_bytes(), db.as_bytes(), &key);
         match r.fam {
             Fam::Head => self.get_head(key, r.vol.a, r.vol.b).await,
-            Fam::GcPass => self.get_object(key, |k: &[u8], b: &[u8]| if b == k { Dec::Record } else { Dec::Undecodable }).await,
+            Fam::GcPass => self.get_object(key, false, |k: &[u8], b: &[u8]| if b == k { Dec::Record } else { Dec::Undecodable }).await,
             Fam::Snap => {
                 let base = self.base.to_string();
-                self.get_object(key, move |_, b| manifest_dec(b, &base, |names| Dec::Snap { names })).await
+                self.get_object(key, true, move |_, b| manifest_dec(b, &base, |names| Dec::Snap { names })).await
             }
             Fam::Manifest => {
                 let base = self.base.to_string();
                 let sidecar = key.strip_prefix(format!("{}/manifests/", self.base).as_bytes()).is_some_and(glidefs_kernels::manifest_names::manifest_sidecar);
                 // A sidecar (`.boot-set`, `.hot-set`, ...) is no manifest: it names no pack.
-                self.get_object(key, move |_, b| if sidecar || cfg!(feature = "mut_gc_pass_base_unread") { Dec::Base { names: Vec::new() } } else { manifest_dec(b, &base, |names| Dec::Base { names }) }).await
+                self.get_object(key, true, move |_, b| if sidecar || cfg!(feature = "mut_gc_pass_base_unread") { Dec::Base { names: Vec::new() } } else { manifest_dec(b, &base, |names| Dec::Base { names }) }).await
             }
             // Only the families the kernel reads are asked for; anything else is a protocol error the kernel answers with no verdict.
             _ => Obs::GetErr { key },
         }
     }
 
-    async fn get_object(&self, key: Vec<u8>, dec: impl FnOnce(&[u8], &[u8]) -> Dec) -> Obs {
+    /// GET `key` and decode it. `memoed`: the decode is kept under the object's ETag, and a later LIST that shows the same ETag is answered from it.
+    async fn get_object(&self, key: Vec<u8>, memoed: bool, dec: impl FnOnce(&[u8], &[u8]) -> Dec) -> Obs {
         let Some(p) = path(&key) else { return Obs::GetErr { key } };
+        if memoed && !cfg!(feature = "mut_gc_pass_memo_off") {
+            let listed = self.listed.lock().unwrap().get(&key).cloned().flatten();
+            if let Some(e) = listed {
+                if let Some((me, d)) = self.memo.lock().unwrap().get(&key) {
+                    if *me == e || cfg!(feature = "mut_gc_pass_memo_ignores_change") {
+                        self.counts.memo_hits.fetch_add(1, Ordering::Relaxed);
+                        return Obs::Got { key, dec: d.clone() };
+                    }
+                }
+            }
+        }
         match self.cs.object_store().get(&p).await {
-            Ok(r) => match r.bytes().await {
-                Ok(b) => {
-                    let dec = dec(&key, &b);
-                    Obs::Got { key, dec }
+            Ok(r) => {
+                // The ETag of the bytes read (not the LIST's): a changed object is never filed under its old ETag.
+                let etag = r.meta.e_tag.clone();
+                match r.bytes().await {
+                    Ok(b) => {
+                        let dec = dec(&key, &b);
+                        if let (true, Some(e)) = (memoed, etag) {
+                            self.memo.lock().unwrap().insert(key.clone(), (e, dec.clone()));
+                        }
+                        Obs::Got { key, dec }
+                    }
+                    Err(e) => {
+                        warn!(key = %p, error = %e, "a GET's body could not be read");
+                        Obs::GetErr { key }
+                    }
                 }
-                Err(e) => {
-                    warn!(key = %p, error = %e, "a GET's body could not be read");
-                    Obs::GetErr { key }
-                }
-            },
+            }
             Err(object_store::Error::NotFound { .. }) => Obs::NotFound { key },
             Err(e) => {
                 warn!(key = %p, error = %e, "a GET failed");
@@ -345,9 +384,7 @@ impl Io<'_> {
         }
     }
 
-    async fn send_delete(&self, decided: glidefs_kernels::gc_pass::Next) -> Obs {
-        // The kernel's decided output: the keys it licensed from this pass's reads and its own-record recheck. This performer decides nothing.
-        let Next::Delete { kind, keys } = decided else { unreachable!("only a Delete is sent here") };
+    async fn delete(&self, kind: DelKind, keys: Vec<Vec<u8>>) -> Obs {
         let data = !matches!(kind, DelKind::Stale | DelKind::Record);
         let mut failed: Vec<Vec<u8>> = Vec::new();
         let mut send: Vec<Vec<u8>> = Vec::new();
@@ -363,24 +400,26 @@ impl Io<'_> {
             info!(kind = ?kind, keys = send.len(), "dry run: not deleted");
             return Obs::Deleted { failed };
         }
-        let store = self.cs.object_store();
-        let mut results = futures::stream::iter(send)
-            .map(|k| async move {
-                let ok = match path(&k) {
-                    Some(p) => match store.delete(&p).await {
-                        Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
-                        Err(e) => {
-                            warn!(key = %p, error = %e, "a DELETE failed");
-                            false
-                        }
-                    },
-                    None => false,
-                };
-                (k, ok)
-            })
-            .buffer_unordered(DELETE_CONCURRENCY);
-        while let Some((k, ok)) = results.next().await {
-            if !ok {
+        // One bulk request per 1000 keys (S3 `DeleteObjects`; the kernel sends at most 1000 per `Next::Delete`). A key is gone when the store returned
+        // it or answered 404; every other key is failed, whatever the stream's errors say about which key they belong to.
+        let paths: Vec<Option<ObjectPath>> = send.iter().map(|k| path(k)).collect();
+        let input = futures::stream::iter(paths.iter().flatten().map(|p| Ok(p.clone()))).boxed();
+        let mut gone: HashSet<String> = HashSet::new();
+        let mut results = self.cs.object_store().delete_stream(input);
+        while let Some(r) = results.next().await {
+            match r {
+                Ok(p) => {
+                    gone.insert(p.to_string());
+                }
+                Err(object_store::Error::NotFound { path, .. }) => {
+                    gone.insert(path);
+                }
+                Err(e) => warn!(error = %e, "a bulk DELETE answered an error"),
+            }
+        }
+        drop(results);
+        for (k, p) in send.into_iter().zip(paths) {
+            if !p.is_some_and(|p| gone.contains(p.as_ref())) {
                 failed.push(k);
             }
         }
