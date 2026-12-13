@@ -1,0 +1,23 @@
+rule_files:
+  - glidefs-failloud.rules.yml
+evaluation_interval: 1m
+tests:
+  # The first event creates the series at 1 and nothing ever raises it again: the alert still fires.
+  - interval: 1m
+    input_series:
+      - series: 'glidefs_same_token_live_peer_total{instance="n1",volume="v1"}'
+        values: '_ _ 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: GlidefsSameTokenLivePeer
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: GlidefsSameTokenLivePeer
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              instance: n1
+              volume: v1
+            exp_annotations:
+              summary: "glidefs n1: volume v1 has a second live writer at the same token; this one halted"
+              runbook: "Two processes attached the volume at one token (both 0/0, or a restart while the old process still runs). The halted writer kept its dirty blocks on its SSD and refuses guest writes. Find the other writer (the volume's placement) and stop one; re-attach the survivor. Nothing is merged and nothing is lost."
