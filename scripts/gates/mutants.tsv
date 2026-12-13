@@ -228,6 +228,7 @@ mut_metastore_other_is_rejected	y	kernels	-
 mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5xx_is_ambiguous	-
 mut_ddb_eventual_read	-	glidefs:the_dynamodb_requests_are_consistent_reads	-
 mut_create_ungated	-	glidefs:a_create_on_a_restored_table_is_refused_with_no_write	-
+mut_pass_margin_ignored	y	kernels	-
 mut_resolve_ungated	-	glidefs:a_resolve_on_a_restored_table_is_refused_with_no_write	-
 mut_ddb_list_stops_at_first_page	-	glidefs:a_dynamodb_list_follows_every_page	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
@@ -371,6 +372,7 @@ mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	glidefs:the_s3_delete_signs_if_match	-
 mut_tag_fork_skips_recheck	y	kernels	-
 mut_tag_replaces_base_entry	y	kernels	-
+mut_tag_source_accepted	-	glidefs:a_tag_is_not_a_create_source	-
 mut_takeback_forgotten	-	glidefs:a_failed_take_back_is_owed_counted_and_removed_on_retry	-
 mut_teardown_closes_before_delete	y	kernels	-
 mut_teardown_deletes_unstopped	-	kernels	-
