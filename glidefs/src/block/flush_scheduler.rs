@@ -663,7 +663,7 @@ mod tests {
         };
 
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new(s3, "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(s3, "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size(),
@@ -717,7 +717,7 @@ mod tests {
             block_size: 128 * 1024,
         };
 
-        let content_store = Arc::new(ContentStore::new(s3, "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(s3, "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size(),

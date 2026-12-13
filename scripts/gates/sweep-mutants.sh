@@ -6,6 +6,7 @@
 #   --changed <base>  only rows whose cfg-site file, Cargo.toml row or registry row changed vs <base> (the PR gate); default: every row
 #   --only <regex>    only mutants matching it
 # A glidefs row's filter is passed per variant (@TF=, an env var model-run-aws.sh appends to the test args); a glidefs variant is `--lib` only.
+# A models: leg builds glidefs-models with the mutant (models/Cargo.toml forwards it to the kernels) and filters the same way.
 # Needs MODEL_RUN_AWS (default ~/.cache/tmp/model-run-aws.sh) and MR_LAUNCH_TREE (a beyond tree that has proof/aws/up.sh).
 set -euo pipefail
 wt=$(cd "${1:?usage: sweep-mutants.sh <worktree> [--changed base] [--only re] [--name label]}" && pwd); shift
@@ -20,16 +21,18 @@ rows = [l.rstrip("\n").split("\t") for l in open(f"{wt}/scripts/gates/mutants.ts
 want = None
 if base:
     diff = subprocess.check_output(["git", "-C", wt, "diff", "--name-only", f"{base}...HEAD"]).decode().split()
-    full = subprocess.check_output(["git", "-C", wt, "diff", f"{base}...HEAD", "--", "kernels/Cargo.toml", "glidefs/Cargo.toml", "scripts/gates/mutants.tsv"]).decode()
+    full = subprocess.check_output(["git", "-C", wt, "diff", f"{base}...HEAD", "--", "kernels/Cargo.toml", "glidefs/Cargo.toml", "models/Cargo.toml", "scripts/gates/mutants.tsv"]).decode()
     sites = {}
     for f in subprocess.check_output(["git", "-C", wt, "ls-files", "*.rs"]).decode().split():
         for m in re.finditer(r'feature\s*=\s*"(mut_\w+)"', open(f"{wt}/{f}", errors="replace").read()): sites.setdefault(m.group(1), set()).add(f)
     want = {r[0] for r in rows if (sites.get(r[0], set()) & set(diff)) or r[0] in full}
 for r in rows:
-    if r[2] not in ("-", "verus-only") and re.search(only, r[0]) and (want is None or r[0] in want): print("\t".join(r[:3]))
+    if r[2] not in ("-", "verus-only") and re.search(only, r[0]) and (want is None or r[0] in want):
+        # A row's rust column is one leg or several joined by `+`: one selected line per leg.
+        for leg in r[2].split("+"): print("\t".join([r[0], r[1], leg]))
 PY
-nk=$(awk -F'\t' '$3=="kernels"' "$sel" | wc -l); ng=$(awk -F'\t' '$3 ~ /^glidefs:/' "$sel" | wc -l)
-echo "sweep: $nk kernels mutants, $ng glidefs mutants"; rc=0
+nk=$(awk -F'\t' '$3=="kernels"' "$sel" | wc -l); ng=$(awk -F'\t' '$3 ~ /^glidefs:/' "$sel" | wc -l); nm=$(awk -F'\t' '$3 ~ /^models:/' "$sel" | wc -l)
+echo "sweep: $nk kernels mutants, $ng glidefs mutants, $nm model mutants"; rc=0
 if [ "$nk" -gt 0 ]; then
   args=(--variant ""); while IFS=$'\t' read -r m _ _; do args+=(--expect-red "$m"); done < <(awk -F'\t' '$3=="kernels"' "$sel")
   "$MR" --worktree "$wt" --name "$name-k" --type "$type" "${args[@]}" -- -p glidefs-kernels -- || rc=1
@@ -37,6 +40,10 @@ fi
 if [ "$ng" -gt 0 ]; then
   args=(); while IFS=$'\t' read -r m _ r; do args+=(--expect-red "$m@TF=${r#glidefs:}"); done < <(awk -F'\t' '$3 ~ /^glidefs:/' "$sel")
   "$MR" --worktree "$wt" --name "$name-g" --type "$type" --features test-utils "${args[@]}" -- -p glidefs --lib -- --test-threads=8 || rc=1
+fi
+if [ "$nm" -gt 0 ]; then
+  args=(); while IFS=$'\t' read -r m _ r; do args+=(--expect-red "$m@TF=${r#models:}"); done < <(awk -F'\t' '$3 ~ /^models:/' "$sel")
+  "$MR" --worktree "$wt" --name "$name-m" --type "$type" "${args[@]}" -- -p glidefs-models -- --test-threads=1 || rc=1
 fi
 [ $rc = 0 ] && echo "sweep-mutants OK: every registered mutant went red" || echo "SWEEP-MUTANTS-RED: a mutant stayed green (see the BAD lines)"
 exit $rc

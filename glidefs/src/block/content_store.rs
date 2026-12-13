@@ -54,11 +54,16 @@ pub enum ContentStoreError {
     #[error("manifest '{0}' no longer exists: not republishing a deleted volume")]
     ManifestGone(String),
 
-    /// A bless scratch may no longer publish its base: its token passed `SCRATCH_MARKER_TTL_MS` before the PUT (`scratch_marker_expired`), or the PUT
-    /// did not end within [`SCRATCH_PUBLISH_BUDGET`] (it may still land: the bless is told to run again, and a rerun is idempotent). The collector may
-    /// reclaim the scratch's markers `REAP_MARGIN_MS` after the TTL, so a publish that could land later than that is never started.
+    /// A bless scratch may no longer publish its base: its token passed `SCRATCH_MARKER_TTL_MS` before the PUT (`scratch_marker_expired`), the PUT
+    /// did not end within [`SCRATCH_PUBLISH_BUDGET`] (it may still land: the bless is told to run again, and a rerun is idempotent), or its claim on the
+    /// name is gone (the collector reaped it, `promote_base::Put::Refused`, or the store refused the `If-Match` PUT). A PUT that outlives the claim is
+    /// refused by the store (`If-Match` on the claim), whenever it lands: the checks and the budget bound how long a bless works, not what lands.
     #[error("bless scratch of '{0}' may not publish its base: {1}")]
     ScratchMayNotPublish(String, &'static str),
+
+    /// A bless could not take the name `{0}`: another bless's claim holds it (`promote_base::Claim::Taken`).
+    #[error("base name '{0}' is held by another bless's claim (it is reaped once that bless is dead, or `glidefs gc --abandon-bless`)")]
+    BaseClaimed(String),
 
     /// Every attempt to rebase onto the writer's own newer version was refused again (`manifest_publish::Resolution::Rebase`): something
     /// keeps replacing the manifest under this writer's own token. Not a conflict with another holder: the writer retries.
@@ -152,9 +157,40 @@ impl ManifestSeen {
 const MAX_PACK_ID_ATTEMPTS: u32 = 8;
 
 /// How long a bless scratch's publish PUT may run: half of `REAP_MARGIN_MS`. The check that lets the PUT start (`scratch_may_publish`) passes only
-/// while the token is under `SCRATCH_MARKER_TTL_MS`, the collector reclaims the scratch's markers `REAP_MARGIN_MS` after that, so a PUT that ends
-/// (or is abandoned) within half the margin of the check cannot land after the reclaim.
+/// while the token is under `SCRATCH_MARKER_TTL_MS`; the budget keeps the bless from waiting on a PUT past the margin and reports it loudly. It does
+/// not cancel the request: a dropped future leaves the PUT in flight, and one that lands after the collector reaped the scratch's claim is refused by
+/// the store (`If-Match` on the claim, `promote_base::bless_put`), so what the PUT names is never a deleted pack.
 const SCRATCH_PUBLISH_BUDGET: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::gc_liveness::REAP_MARGIN_MS / 2);
+
+/// A base's content for comparison: its fence stamp (generation and lease, which a bless takes) is not content.
+fn base_content(bytes: &[u8]) -> Vec<u8> {
+    match VolumeManifest::deserialize(bytes) {
+        Ok(mut vm) => {
+            vm.generation = 0;
+            vm.lease_revision = 0;
+            vm.serialize().unwrap_or_else(|_| bytes.to_vec())
+        }
+        Err(_) => bytes.to_vec(),
+    }
+}
+
+/// What a name holds, as `promote_base::Slot`: a claim (`base_trailer::claim_token`), or a base, `same` as `ours` by `bless_verdict`.
+fn slot_of(read: &Option<(Vec<u8>, Option<String>)>, ours: &[u8]) -> glidefs_kernels::promote_base::Slot {
+    use glidefs_kernels::promote_base::{Promote, Slot, bless_verdict};
+    match read {
+        None => Slot::Free,
+        Some((bytes, _)) => match super::base_trailer::claim_token(bytes) {
+            Some(token) => Slot::Claimed(token),
+            None => Slot::Base { same: bless_verdict(Some(&base_content(bytes)), &base_content(ours)) == Promote::AlreadyThere },
+        },
+    }
+}
+
+/// A scratch's claim on its name is gone: counted (`bless_expired`), and the bless fails visibly.
+fn claim_gone(name: &str, why: &'static str) -> ContentStoreError {
+    crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+    ContentStoreError::ScratchMayNotPublish(name.to_string(), why)
+}
 
 /// The kernel's `scratch_marker_expired` for a bless scratch's token at `now_ms`, as the error a publish returns (counted: `failloud` `bless_expired`).
 fn scratch_may_publish(name: &str, token: u64, now_ms: u64) -> Result<(), ContentStoreError> {
@@ -563,6 +599,9 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// The store's conditional DELETE (S3's `If-Match` DELETE): the pool's head register (`heads`) and a base claim (`drop_base_claim`) need it. Every
+    /// constructor passes one: a store without it is refused where it is built, not at its first use.
+    cond_delete: Arc<dyn crate::metastore::CondDelete>,
     /// The pool's view of the daemon's metadata store (`heads`): the one store opened at startup (S3 Standard or DynamoDB), scoped to this pool.
     /// Production sets it with `with_metastore`; a store without one cannot make a head register (`NoMetastore`). Tests get an object-store
     /// stand-in under the pool prefix.
@@ -570,6 +609,8 @@ pub struct ContentStore {
     /// This head owes the copy epoch a bump (`gc_hop::unfenced_after_cut`, `unfenced_on_open`): a root it landed may not be covered. Its next
     /// manifest publish moves the epoch first, and publishes nothing if it cannot, so the head cannot drop a pack that root names.
     unfenced: Arc<std::sync::atomic::AtomicBool>,
+    /// The base names this store's bless holds a claim on (`claim_base`), with its scratch token: dropped by `end_scratch` before the markers go.
+    scratch_claims: Arc<parking_lot::Mutex<Vec<(String, u64)>>>,
 }
 
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
@@ -635,8 +676,16 @@ pub fn is_manifest_sidecar(relative: &str) -> bool {
     glidefs_kernels::manifest_names::manifest_sidecar(relative.as_bytes())
 }
 
+/// The stand-in conditional DELETE over `object_store` that tests pass to [`ContentStore::new`].
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_cond_delete(object_store: &Arc<dyn ObjectStore>) -> Arc<dyn crate::metastore::CondDelete> {
+    Arc::new(crate::metastore::StoreCondDelete(Arc::clone(object_store)))
+}
+
 impl ContentStore {
-    pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
+    /// A store over `object_store` at `base_path`. `cond_delete` is the store's own conditional DELETE (`parse_object_store::s3_conditional_delete`):
+    /// the daemon, the collector and every CLI pass S3's, a test passes [`test_cond_delete`]. There is one constructor and no default.
+    pub fn new(object_store: Arc<dyn ObjectStore>, base_path: &str, cond_delete: Arc<dyn crate::metastore::CondDelete>) -> Self {
         Self {
             object_store: Arc::clone(&object_store),
             base_path: base_path.trim_end_matches('/').to_string(),
@@ -646,6 +695,7 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            cond_delete,
             #[cfg(any(test, feature = "test-utils"))]
             meta: Some(Arc::new(crate::metastore::objects::ObjectMetaStore::new(
                 Arc::clone(&object_store),
@@ -655,7 +705,15 @@ impl ContentStore {
             #[cfg(not(any(test, feature = "test-utils")))]
             meta: None,
             unfenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scratch_claims: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
+    }
+
+    /// [`ContentStore::new`] with the test stand-in conditional DELETE (HEAD, compare, DELETE: not atomic, which is why only tests build it).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn new_for_test(object_store: Arc<dyn ObjectStore>, base_path: &str) -> Self {
+        let cd = test_cond_delete(&object_store);
+        Self::new(object_store, base_path, cd)
     }
 
     /// The daemon's metadata store, which this pool's heads live in (`ExportRouter::with_metastore`). The pool's keys sit under its scope: the
@@ -805,7 +863,7 @@ impl ContentStore {
                     return Ok(ManifestSeen::read(true, put.e_tag));
                 }
                 Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
-                    let (store, store_etag, store_token) = match self.get_manifest(name).await? {
+                    let (store, store_etag, store_token) = match self.get_bless_slot(name).await? {
                         Some((bytes, etag)) => {
                             let token = VolumeManifest::deserialize(&bytes)
                                 .map(|vm| glidefs_kernels::fence_kernel::compose_token(vm.generation, vm.lease_revision))
@@ -862,7 +920,7 @@ impl ContentStore {
                     // Neither success nor a refusal (503, timeout, reset): the PUT may have taken effect with its response lost. The store's
                     // bytes decide (`on_ambiguous`): a landed PUT is the writer's (it holds the store's version and the caller owns the object);
                     // any other outcome, or a re-read that fails too, surfaces the original error.
-                    match self.get_manifest(name).await {
+                    match self.get_bless_slot(name).await {
                         Ok(read) => {
                             let (bytes, etag) = match read {
                                 Some((bytes, etag)) => (Some(bytes), etag),
@@ -901,70 +959,164 @@ impl ContentStore {
         self.publish_base_as(name, data, None).await
     }
 
-    /// [`Self::publish_base`] for a bless scratch whose token is `scratch_token` (`now_ms << 16 | n`, taken once, never renewed). The collector
-    /// reclaims the scratch's markers (so the packs the base names may go) `REAP_MARGIN_MS` after the token is `SCRATCH_MARKER_TTL_MS` old
-    /// (`marker_reclaimable_at`). The caller's `bless_may_publish` runs before this reads the existing base; here the kernel's
-    /// `scratch_marker_expired` is asked again immediately before the PUT, and the PUT (with its fence read, conflict re-reads and retries) runs
-    /// under [`SCRATCH_PUBLISH_BUDGET`], half the margin: a publish that has not ended by then is abandoned, loudly, so no PUT is begun that can
-    /// still be in flight when the margin is spent. `None`: a base with no scratch (`bless` of a plain image): no token to expire.
+    /// [`Self::publish_base`] for a bless scratch whose token is `scratch_token` (`now_ms << 16 | n`, taken once, never renewed), which holds a claim on
+    /// the name ([`Self::claim_base`]). `promote_base::bless_put` decides from what the name holds: a scratch publishes `If-Match` on its own claim and
+    /// nothing else, so a PUT that lands after the collector reaped the claim (before it reclaimed the scratch's markers and deleted the packs this base
+    /// names) is refused by the store, whenever it lands. The caller's `bless_may_publish` runs before this reads the name; here the kernel's
+    /// `scratch_marker_expired` is asked again immediately before the PUT, and the PUT (with its conflict re-reads and retries) runs under
+    /// [`SCRATCH_PUBLISH_BUDGET`]: a publish that has not ended by then is abandoned, loudly (it may still land, and then it is valid: its claim stood).
+    /// `None`: a base with no scratch (`bless` of a plain image): no claim, a create-only PUT into a free name.
     pub async fn publish_base_as(
         &self,
         name: &str,
         data: Vec<u8>,
         scratch_token: Option<u64>,
     ) -> Result<(glidefs_kernels::promote_base::Promote, Option<String>), ContentStoreError> {
-        use glidefs_kernels::promote_base::{Promote, bless_verdict};
-        fn content(bytes: &[u8]) -> Vec<u8> {
-            match VolumeManifest::deserialize(bytes) {
-                Ok(mut vm) => {
-                    vm.generation = 0;
-                    vm.lease_revision = 0;
-                    vm.serialize().unwrap_or_else(|_| bytes.to_vec())
+        use glidefs_kernels::promote_base::{Promote, Put, bless_put};
+        let existing = self.get_bless_slot(name).await?;
+        let slot = slot_of(&existing, &data);
+        let etag = existing.and_then(|(_, etag)| etag);
+        let seen = match bless_put(slot, scratch_token) {
+            Put::AlreadyThere => return Ok((Promote::AlreadyThere, etag)),
+            Put::Conflict => return Ok((Promote::Conflict, None)),
+            // The claim is gone: the collector reaped it (the scratch's markers may be reclaimed, its packs deleted). Nothing is written.
+            Put::Refused => return Err(claim_gone(name, "its claim on the name is gone: the collector reaped it; run it again")),
+            Put::CreateOnly => Some(ManifestSeen::Absent),
+            Put::IfMatchClaim => Some(ManifestSeen::read(true, etag)),
+            // Mutant `mut_bless_put_plain`: the PUT is not conditional on the claim.
+            Put::Overwrite => None,
+        };
+        let ticket = self.begin_publish();
+        let named = named_packs(&data)?;
+        let published = match (scratch_token, seen) {
+            (None, Some(seen)) => self.publish_manifest(name, data, &seen, 0).await,
+            (Some(token), seen) => {
+                if !cfg!(feature = "mut_bless_publish_ungated") {
+                    scratch_may_publish(name, token, crate::block::lease::now_ms())?;
                 }
-                Err(_) => bytes.to_vec(),
+                let put = async {
+                    match seen {
+                        Some(seen) => self.publish_manifest(name, data, &seen, 0).await,
+                        None => self.put_plain(name, data).await,
+                    }
+                };
+                let landed = if cfg!(feature = "mut_bless_publish_unbounded") {
+                    put.await
+                } else {
+                    match tokio::time::timeout(SCRATCH_PUBLISH_BUDGET, put).await {
+                        Ok(r) => r,
+                        Err(_) => {
+                            let why = "its PUT did not end within half the reap margin: it may still land, so the bless is not reported published; run it again";
+                            crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
+                            return Err(ContentStoreError::ScratchMayNotPublish(name.to_string(), why));
+                        }
+                    }
+                };
+                match landed {
+                    // The `If-Match` on the claim failed: the claim was deleted (404) or replaced (412). Nothing was written.
+                    Err(ContentStoreError::PreconditionFailed(_) | ContentStoreError::ManifestGone(_) | ContentStoreError::ObjectStore(object_store::Error::NotFound { .. })) => {
+                        return Err(claim_gone(name, "the store refused its PUT: its claim on the name is gone; run it again"));
+                    }
+                    other => other,
+                }
             }
+            (None, None) => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
+        };
+        match published {
+            Ok(done) => {
+                self.end_publish(ticket, &named).await;
+                Ok((Promote::Publish, done.etag().map(str::to_string)))
+            }
+            Err(ContentStoreError::PreconditionFailed(_)) => Ok((Promote::Conflict, None)),
+            Err(e) => Err(e),
         }
-        let existing = self.get_manifest(name).await?;
-        let existing_content = existing.as_ref().map(|(b, _)| content(b));
-        match bless_verdict(existing_content.as_deref(), &content(&data)) {
-            Promote::Conflict => Ok((Promote::Conflict, None)),
-            Promote::AlreadyThere => Ok((Promote::AlreadyThere, existing.and_then(|(_, etag)| etag))),
-            Promote::Publish => {
-                let seen = match &existing {
-                    Some((_, etag)) => ManifestSeen::read(true, etag.clone()),
-                    None => ManifestSeen::Absent,
-                };
-                let ticket = self.begin_publish();
-                let named = named_packs(&data)?;
-                let published = match scratch_token {
-                    None => self.publish_manifest(name, data, &seen, 0).await,
-                    Some(token) => {
-                        if !cfg!(feature = "mut_bless_publish_ungated") {
-                            scratch_may_publish(name, token, crate::block::lease::now_ms())?;
-                        }
-                        let put = self.publish_manifest(name, data, &seen, 0);
-                        if cfg!(feature = "mut_bless_publish_unbounded") {
-                            put.await
-                        } else {
-                            match tokio::time::timeout(SCRATCH_PUBLISH_BUDGET, put).await {
-                                Ok(r) => r,
-                                Err(_) => {
-                                    let why = "its PUT did not end within half the reap margin: it may still land, so the bless is not reported published; run it again";
-                                    crate::failloud::record(crate::failloud::Leak::BlessExpired, name, &why);
-                                    return Err(ContentStoreError::ScratchMayNotPublish(name.to_string(), why));
-                                }
-                            }
-                        }
-                    }
-                };
-                match published {
-                    Ok(done) => {
-                        self.end_publish(ticket, &named).await;
-                        Ok((Promote::Publish, done.etag().map(str::to_string)))
-                    }
-                    Err(ContentStoreError::PreconditionFailed(_)) => Ok((Promote::Conflict, None)),
-                    Err(e) => Err(e),
+    }
+
+    /// The mutant's publish (`mut_bless_put_plain`): a PUT over whatever is at the name. Nothing else calls it.
+    async fn put_plain(&self, name: &str, data: Vec<u8>) -> Result<ManifestSeen, ContentStoreError> {
+        #[cfg(any(test, feature = "test-utils"))]
+        {
+            let etag = self.seed_manifest(name, data).await?;
+            Ok(ManifestSeen::read(true, etag))
+        }
+        #[cfg(not(any(test, feature = "test-utils")))]
+        {
+            let _ = data;
+            Err(ContentStoreError::ManifestUnversioned(name.to_string()))
+        }
+    }
+
+    /// What `manifests/{name}` holds as a bless sees it: a base's manifest (its trailer taken off) or a bless's claim (`base_trailer::claim_bytes`), and
+    /// the object's ETag. Every other reader goes through [`Self::get_manifest`], which answers "no base" for a claim.
+    #[allow(clippy::type_complexity)]
+    pub async fn get_bless_slot(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>)>, ContentStoreError> {
+        self.check_circuit()?;
+        let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
+        let result = self.object_store.get(&ObjectPath::from(key)).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(response) => {
+                let etag = response.meta.e_tag.clone();
+                let mut bytes = response.bytes().await?.to_vec();
+                if super::base_trailer::claim_token(&bytes).is_none() {
+                    let len = super::base_trailer::split(&bytes).0.len();
+                    bytes.truncate(len);
                 }
+                Ok(Some((bytes, etag)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// A scratch bless takes its base name before it uploads anything: a claim (`base_trailer::claim_bytes(token)`), create-only, into a free name
+    /// (`promote_base::claim_verdict`). A name held by another bless's claim is [`ContentStoreError::BaseClaimed`]; a base needs no claim (a rerun of a
+    /// published bless is a no-op); the bless's own claim (a retry whose answer was lost) is already there. [`Self::end_scratch`] drops it; the collector reaps it once the bless is dead
+    /// (`gc_liveness::claim_reapable`) and before it reclaims the scratch's markers. Idempotent.
+    pub async fn claim_base(&self, name: &str, token: u64) -> Result<(), ContentStoreError> {
+        use glidefs_kernels::promote_base::{Claim, claim_verdict};
+        let existing = self.get_bless_slot(name).await?;
+        match claim_verdict(slot_of(&existing, &[]), token) {
+            Claim::Taken => return Err(ContentStoreError::BaseClaimed(name.to_string())),
+            // A base stands: this bless can never write the name, so it needs no claim (its publish is `AlreadyThere` or `Conflict`).
+            Claim::Settled => return Ok(()),
+            Claim::Resume => {}
+            Claim::Create => match self.publish_manifest(name, super::base_trailer::claim_bytes(token), &ManifestSeen::Absent, 0).await {
+                Ok(_) => {}
+                Err(ContentStoreError::PreconditionFailed(_)) => return Err(ContentStoreError::BaseClaimed(name.to_string())),
+                Err(e) => return Err(e),
+            },
+        }
+        let mut claims = self.scratch_claims.lock();
+        if !claims.iter().any(|(n, t)| n == name && *t == token) {
+            claims.push((name.to_string(), token));
+        }
+        Ok(())
+    }
+
+    /// Delete the claim of scratch `token` on `name`, `If-Match` on the version read (`promote_base::reap_verdict`): a base, another bless's claim or
+    /// no object is left as it is. Idempotent. The bless's own end and the collector's reap-before-reclaim both call it: only after it returns `Ok` may
+    /// the scratch's markers go, because a PUT of the base that lands later is then refused by the store. A version that changes under the delete (the
+    /// base landed, or another bless took the name) is read again; rounds are bounded (`ManifestRaced`).
+    pub async fn drop_base_claim(&self, name: &str, token: u64) -> Result<bool, ContentStoreError> {
+        use glidefs_kernels::promote_base::{Reap, reap_verdict};
+        let cd = Arc::clone(&self.cond_delete);
+        let mut tries = 0u32;
+        loop {
+            let existing = self.get_bless_slot(name).await?;
+            match reap_verdict(slot_of(&existing, &[]), token) {
+                Reap::Leave => return Ok(false),
+                Reap::Delete => {
+                    let etag = existing.and_then(|(_, etag)| etag).ok_or_else(|| ContentStoreError::ManifestUnversioned(name.to_string()))?;
+                    if self.delete_base_if(cd.as_ref(), name, glidefs_kernels::promote_plan::Guard::IfEtag, &etag).await? {
+                        return Ok(true);
+                    }
+                }
+            }
+            // The version changed under the delete: read it again, a bounded number of times (the kernel's, as a manifest rebase is).
+            tries += 1;
+            if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                return Err(ContentStoreError::ManifestRaced(name.to_string()));
             }
         }
     }
@@ -1044,6 +1196,8 @@ impl ContentStore {
         let result = self.object_store.head(&path).await;
         self.record_s3_result(&result);
         match result {
+            // An object the size of a claim may be one (a bless that holds the name has published no base): read it to tell.
+            Ok(meta) if super::base_trailer::is_claim_size(meta.size as usize) => Ok(self.get_manifest(name).await?.is_some()),
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(e.into()),
@@ -1082,6 +1236,10 @@ impl ContentStore {
             Ok(response) => {
                 let etag = response.meta.e_tag.clone();
                 let bytes = response.bytes().await?.to_vec();
+                // A bless's claim is not a base: no reader sees one (`promote_base::Slot::Claimed`).
+                if super::base_trailer::claim_token(&bytes).is_some() {
+                    return Ok(None);
+                }
                 let nonce = super::base_trailer::split(&bytes).1;
                 Ok(Some((bytes, nonce, etag)))
             }
@@ -1334,7 +1492,11 @@ impl ContentStore {
         let result = self.object_store.head(&ObjectPath::from(key)).await;
         self.record_s3_result(&result);
         match result {
-            Ok(meta) => Ok(Some(meta.e_tag)),
+            // A claim on a base name is no source (`get_manifest` answers "no base").
+            Ok(meta) => match source {
+                ForkSource::Manifest(name) if super::base_trailer::is_claim_size(meta.size as usize) => Ok(self.get_manifest(name).await?.map(|_| meta.e_tag)),
+                _ => Ok(Some(meta.e_tag)),
+            },
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -2818,6 +2980,20 @@ impl ContentStore {
         let held = self.pending_markers.lock().len() + self.stranded_markers.lock().len();
         tracing::debug!(device_name, held, releases, "scratch end");
         let manifest = self.delete_manifest(db, device_name).await;
+        // The claim goes BEFORE the markers: a base PUT that lands after the markers are gone (an abandoned one still in flight) must be refused,
+        // and it is refused only once the claim it is `If-Match` on is deleted. A claim that cannot be dropped keeps the markers (fail closed, counted).
+        let claims: Vec<(String, u64)> = std::mem::take(&mut *self.scratch_claims.lock());
+        let mut claim_err = None;
+        for (name, token) in claims {
+            if let Err(e) = self.drop_base_claim(&name, token).await {
+                crate::failloud::record(crate::failloud::Leak::PendingMarker, &name, &e);
+                self.scratch_claims.lock().push((name, token));
+                claim_err.get_or_insert(e);
+            }
+        }
+        if let Some(e) = claim_err {
+            return manifest.and(Err(e));
+        }
         let markers = if releases { self.release_held_markers().await } else { Ok(()) };
         manifest.and(markers)
     }
@@ -2875,7 +3051,7 @@ mod tests {
 
     fn test_store(base_path: &str) -> ContentStore {
         let object_store = Arc::new(InMemory::new());
-        ContentStore::new(object_store, base_path)
+        ContentStore::new_for_test(object_store, base_path)
     }
 
     /// An in-memory store that refuses every conditional PUT (a writer that is always raced) and/or every DELETE, counting both.
@@ -2940,7 +3116,7 @@ mod tests {
     async fn a_publish_that_is_always_raced_gives_up_after_its_bound() {
         use std::sync::atomic::Ordering;
         let store = faulty(true, false);
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         let mut held = VolumeManifest::new(1024 * 1024, 4096);
         held.generation = 4;
         held.lease_revision = 9;
@@ -2984,7 +3160,7 @@ mod tests {
         }
         // A healthy store: the named pack's marker goes, the other's stays pending and in the store.
         let store = faulty(false, false);
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xa1).await;
         pack(&cs, 0xa2).await;
         assert_eq!(markers(&store), 2);
@@ -2995,7 +3171,7 @@ mod tests {
         assert_eq!(cs.pending_markers.lock()[0].2, 0xa2);
         // A store that refuses deletes: nothing is confirmed, so the named marker comes back too.
         let store = faulty(false, true);
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
         pack(&cs, 0xb1).await;
         let ticket = cs.begin_publish();
         cs.end_publish(ticket, &[(0, PackRef::Chunk(0xb1))]).await;
@@ -3117,25 +3293,25 @@ mod tests {
         };
         // Always conflicting: the key stays absent; the upload fails after exactly the bound's PUTs.
         let always = mk(u32::MAX, false);
-        let cs = ContentStore::new(Arc::clone(&always) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&always) as Arc<dyn ObjectStore>, "db");
         let r = cs.upload_pack(&blocks, 4096, &path).await;
         assert!(r.is_err(), "an absent pack was reported stored");
         assert!(always.inner.head(&path).await.is_err(), "nothing landed");
         assert_eq!(always.puts.load(SeqCst), glidefs_kernels::attempts::bound(Site::PackCreate), "creates before it gave up");
         // One conflict, then the create lands: success, and the pack is in the store.
         let once = mk(1, false);
-        let cs = ContentStore::new(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&once) as Arc<dyn ObjectStore>, "db");
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         assert!(once.inner.head(&path).await.is_ok(), "the pack landed");
         assert_eq!(once.puts.load(SeqCst), 2);
         // The HEAD cannot answer: no proof, an error.
         let blind = mk(u32::MAX, true);
-        let cs = ContentStore::new(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&blind) as Arc<dyn ObjectStore>, "db");
         assert!(cs.upload_pack(&blocks, 4096, &path).await.is_err());
         assert_eq!(blind.puts.load(SeqCst), 1, "an unverified conflict is not retried");
         // A pack already there at its size is a dedup hit (a re-upload of the same bytes).
         let dup = mk(0, false);
-        let cs = ContentStore::new(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::clone(&dup) as Arc<dyn ObjectStore>, "db");
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         cs.upload_pack(&blocks, 4096, &path).await.unwrap();
         // ...and one of another size is a conflict, not a hit.
@@ -3151,7 +3327,7 @@ mod tests {
         use crate::parse_object_store::slack_tests::fake_mp;
         let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), size: Default::default(), staged: Default::default(), asked: Default::default() });
         let addr = fake_mp::serve(Arc::clone(&fake)).await;
-        let cs = ContentStore::new(Arc::new(fake_mp::store(addr)) as Arc<dyn ObjectStore>, "db");
+        let cs = ContentStore::new_for_test(Arc::new(fake_mp::store(addr)) as Arc<dyn ObjectStore>, "db");
         let blocks: Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> = (0..48u32)
             .map(|i| {
                 let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
@@ -3216,7 +3392,7 @@ mod tests {
             let ledger = Arc::new(Ledger::default());
             *ledger.fail_part.lock() = fail_part;
             ledger.fail_complete.store(fail_complete, SeqCst);
-            let store = ContentStore::new(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
+            let store = ContentStore::new_for_test(Arc::new(LedgerStore { inner: InMemory::new(), ledger: Arc::clone(&ledger) }), "db");
             let r = store.upload_pack(&blocks, 131072, &path).await;
             assert_eq!(r.is_err(), fail_part.is_some() || fail_complete, "part {fail_part:?}, complete failing {fail_complete}");
             for _ in 0..200 {
@@ -3256,7 +3432,7 @@ mod tests {
             let owned = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
             let (expected, expected_entries) = crate::block::pack::assemble_pack(owned, 131072).unwrap();
             let store = Arc::new(InMemory::new());
-            let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "db");
+            let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "db");
             let path = ObjectPath::from("db/p/x");
             let entries = cs.upload_pack(&blocks, 131072, &path).await.unwrap();
             assert_eq!(entries, expected_entries);
@@ -3271,7 +3447,7 @@ mod tests {
     async fn a_purge_leaves_every_pack_in_the_store() {
         use futures::TryStreamExt;
         let object_store = Arc::new(InMemory::new());
-        let store = ContentStore::new(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
         store.seed_manifest("vol", b"m".to_vec()).await.unwrap();
         store.put_snapshot("vol", 7, b"s".to_vec()).await.unwrap();
@@ -3410,7 +3586,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Force the circuit breaker open by recording a failure
         cb.record_failure();
@@ -3438,7 +3614,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Successful operation should record success
         store.seed_manifest("test", vec![1, 2, 3]).await.unwrap();
@@ -3460,7 +3636,7 @@ mod tests {
             half_open_permits: 1,
         }));
 
-        let store = ContentStore::new(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
+        let store = ContentStore::new_for_test(object_store, "test-bucket").with_circuit_breaker(Arc::clone(&cb));
 
         // Getting a missing manifest returns Ok(None), not an error
         let result = store.get_manifest("nonexistent").await.unwrap();
@@ -3482,7 +3658,7 @@ mod tests {
     async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
         use glidefs_kernels::copy_verdict::{Verdict, Why};
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cs = ContentStore::new(Arc::clone(&store), "test/exports/p");
+        let cs = ContentStore::new_for_test(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
         cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
         cs.put_snapshot("src", 1, vm.serialize().unwrap()).await.unwrap();
@@ -3849,7 +4025,7 @@ mod tests {
     #[tokio::test]
     async fn a_create_only_put_that_landed_and_errored_is_owned() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         let ours = manifest_at(1, 0);
         let seen = store.publish_manifest("vol", ours.clone(), &ManifestSeen::Absent, 0).await.expect("the landed PUT is adopted, not reported failed");
@@ -3862,7 +4038,7 @@ mod tests {
     #[tokio::test]
     async fn a_conditional_put_that_landed_and_errored_is_owned() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let seen = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap();
         arm(&raw.effect_then_err);
         let next = manifest_at(2, 0);
@@ -3875,7 +4051,7 @@ mod tests {
     #[tokio::test]
     async fn a_put_that_errored_before_it_landed_stays_an_error() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let theirs = manifest_at(1, 7);
         let seen = store.publish_manifest("vol", theirs.clone(), &ManifestSeen::Absent, 0).await.unwrap();
         arm(&raw.err_before);
@@ -3892,7 +4068,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_store_after_a_503_surfaces_the_error() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
         let err = store.publish_manifest("vol", manifest_at(1, 0), &ManifestSeen::Absent, 0).await.unwrap_err();
@@ -3907,7 +4083,7 @@ mod tests {
     #[tokio::test]
     async fn a_marker_put_that_landed_and_errored_is_taken_back() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         let owner = PublishOwner::new("vol", 1, 1);
         store.stream_chunk_pack(0, 0xabc, vec![], 4096, &owner).await.err().expect("503");
@@ -3919,7 +4095,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_put_that_landed_and_errored_is_taken_back() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         store.claim_pack(0, 0xabc, 7).await.unwrap_err();
         assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "no claim outlives the failed claim");
@@ -3947,7 +4123,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_that_landed_under_a_retried_put_is_held() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.landed_then_resent);
         store.claim_pack(0, 0xabc, 7).await.expect("the claim landed: it is ours");
         assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1);
@@ -3969,7 +4145,7 @@ mod tests {
     #[tokio::test]
     async fn a_head_opened_new_owes_no_bump_and_one_opened_existing_does() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         store.opened_on_head(false);
         assert!(!store.is_unfenced(), "a new head owes a bump");
         store.opened_on_head(true);
@@ -3981,7 +4157,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_take_back_is_owed_counted_and_removed_on_retry() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let before = take_backs_failed();
         arm(&raw.effect_then_err);
         raw.deletes_down.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4008,7 +4184,7 @@ mod tests {
     #[tokio::test]
     async fn a_snapshot_put_that_landed_and_errored_is_an_idempotent_retry() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
         store.put_snapshot("vol", 7, b"cut".to_vec()).await.err().expect("503");
         let acked = store.put_snapshot("vol", 7, b"cut".to_vec()).await.expect("the retry of a landed cut acks");
@@ -4049,7 +4225,7 @@ mod tests {
     #[tokio::test]
     async fn a_delete_that_took_effect_and_errored_is_done_on_the_retry() {
         let raw = EffectThenErr::new();
-        let store = ContentStore::new(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.seed_manifest("vol", manifest_at(1, 0)).await.unwrap();
         arm(&raw.effect_then_err);
         store.delete_manifest("db", "vol").await.unwrap_err();
@@ -4128,12 +4304,15 @@ mod tests {
         let store = test_store("db");
         let before = count(Leak::BlessExpired);
         let expired = ((now - ttl - 1) << 16) | 1;
+        store.claim_base("bases/x", expired).await.unwrap();
         let r = store.publish_base_as("bases/x", manifest_at(1, 0), Some(expired)).await;
         assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
         assert!(store.get_manifest("bases/x").await.unwrap().is_none(), "an expired scratch wrote its base");
         assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
-        let live = ((now - 60_000) << 16) | 1;
-        assert_eq!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(live)).await.unwrap().0, Promote::Publish);
+        // A live one, on a name of its own, publishes over its claim.
+        let live = ((now - 60_000) << 16) | 2;
+        store.claim_base("bases/y", live).await.unwrap();
+        assert_eq!(store.publish_base_as("bases/y", manifest_at(1, 0), Some(live)).await.unwrap().0, Promote::Publish);
     }
 
     /// A publish PUT that has not ended within [`SCRATCH_PUBLISH_BUDGET`] (half the margin) is abandoned and reported, loudly and counted: it may
@@ -4144,13 +4323,153 @@ mod tests {
         use crate::failloud::{Leak, count};
         use glidefs_kernels::promote_base::Promote;
         let token = (crate::block::lease::now_ms() << 16) | 1;
-        let slow = ContentStore::new(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET * 2 }), "db");
+        let slow = ContentStore::new_for_test(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET * 2 }), "db");
+        slow.claim_base("bases/x", token).await.unwrap();
         let before = count(Leak::BlessExpired);
         let r = slow.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await;
         assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
         assert_eq!(count(Leak::BlessExpired), before + 1, "the abandoned publish is counted");
-        let fast = ContentStore::new(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET / 2 }), "db");
+        let fast = ContentStore::new_for_test(Arc::new(SlowPut { inner: InMemory::new(), delay: SCRATCH_PUBLISH_BUDGET / 2 }), "db");
+        fast.claim_base("bases/x", token).await.unwrap();
         assert_eq!(fast.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await.unwrap().0, Promote::Publish);
+    }
+
+    /// A store that deletes `armed` just before a PUT of it lands: the collector's reap (a DELETE) that falls between a PUT being sent and arriving.
+    #[derive(Debug)]
+    struct ReapOnPut {
+        inner: InMemory,
+        armed: parking_lot::Mutex<Option<ObjectPath>>,
+    }
+
+    impl std::fmt::Display for ReapOnPut {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "ReapOnPut")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for ReapOnPut {
+        async fn put_opts(&self, l: &ObjectPath, p: PutPayload, o: PutOptions) -> object_store::Result<object_store::PutResult> {
+            let reap = self.armed.lock().take_if(|a| a == l);
+            if reap.is_some() {
+                self.inner.delete(l).await?;
+            }
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &ObjectPath, o: PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &ObjectPath, o: GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// The counterexample of the #304 model, closed: a bless's base PUT is sent while its claim stands and arrives after the collector reaped the
+    /// claim (and, in the model, deleted the pack). The store refuses it (`If-Match` on the claim), so no base names the pack: the publish fails loudly
+    /// (counted) and the name holds no base. Red under `mut_bless_put_plain` (the PUT is unconditional and lands).
+    #[tokio::test]
+    async fn a_base_put_that_lands_after_the_claim_was_reaped_is_refused() {
+        use crate::failloud::{Leak, count};
+        let token = (crate::block::lease::now_ms() << 16) | 1;
+        let inner = Arc::new(ReapOnPut { inner: InMemory::new(), armed: parking_lot::Mutex::new(None) });
+        let store = ContentStore::new_for_test(Arc::clone(&inner) as Arc<dyn ObjectStore>, "db");
+        store.claim_base("bases/x", token).await.unwrap();
+        *inner.armed.lock() = Some(ObjectPath::from("db/manifests/bases/x"));
+        let before = count(Leak::BlessExpired);
+        let r = store.publish_base_as("bases/x", manifest_at(1, 0), Some(token)).await;
+        assert!(matches!(r, Err(ContentStoreError::ScratchMayNotPublish(..))), "{r:?}");
+        assert_eq!(count(Leak::BlessExpired), before + 1, "the refusal is counted");
+        assert!(store.get_manifest("bases/x").await.unwrap().is_none(), "a PUT that arrived after the reap left a base");
+        // The name is free again: a rerun (a fresh token) claims it and publishes.
+        let rerun = token + 1;
+        store.claim_base("bases/x", rerun).await.unwrap();
+        assert_eq!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(rerun)).await.unwrap().0, glidefs_kernels::promote_base::Promote::Publish);
+    }
+
+    /// A scratch whose claim was reaped before it read the name writes nothing (`promote_base::Put::Refused`), and one whose claim another bless
+    /// replaced is a conflict, never a replacement.
+    #[tokio::test]
+    async fn a_scratch_without_its_claim_publishes_nothing() {
+        let store = test_store("db");
+        let (a, b) = ((crate::block::lease::now_ms() << 16) | 1, (crate::block::lease::now_ms() << 16) | 2);
+        // No claim at all (reaped): refused.
+        assert!(matches!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(a)).await, Err(ContentStoreError::ScratchMayNotPublish(..))));
+        assert!(store.get_manifest("bases/x").await.unwrap().is_none());
+        // Another bless holds the name: the second is refused its claim, and a publish over it is a conflict.
+        store.claim_base("bases/x", a).await.unwrap();
+        assert!(matches!(store.claim_base("bases/x", b).await, Err(ContentStoreError::BaseClaimed(_))));
+        assert_eq!(store.publish_base_as("bases/x", manifest_at(1, 0), Some(b)).await.unwrap().0, glidefs_kernels::promote_base::Promote::Conflict);
+        store.claim_base("bases/x", a).await.unwrap();
+    }
+
+    /// A claim is no base to any reader (`get_manifest`, `get_base_object`, the HEADs), a base needs no claim, and the bless's own end deletes its
+    /// claim and only its own (`reap_verdict`): a base published over it stays.
+    #[tokio::test]
+    async fn a_claim_is_not_a_base_and_the_end_drops_only_its_own() {
+        use glidefs_kernels::promote_base::Promote;
+        let store = test_store("db");
+        let (a, b) = ((crate::block::lease::now_ms() << 16) | 1, (crate::block::lease::now_ms() << 16) | 2);
+        store.claim_base("bases/x", a).await.unwrap();
+        assert!(store.get_manifest("bases/x").await.unwrap().is_none());
+        assert!(store.get_base_object("bases/x").await.unwrap().is_none());
+        assert!(!store.head_manifest("bases/x").await.unwrap(), "a claimed name is no base");
+        assert!(store.head_fork_source(ForkSource::Manifest("bases/x")).await.unwrap().is_none());
+        // Another token's drop leaves it; its own deletes it.
+        store.drop_base_claim("bases/x", b).await.unwrap();
+        assert!(store.get_bless_slot("bases/x").await.unwrap().is_some());
+        store.drop_base_claim("bases/x", a).await.unwrap();
+        assert!(store.get_bless_slot("bases/x").await.unwrap().is_none());
+        store.drop_base_claim("bases/x", a).await.unwrap();
+        // A published base is never dropped, and a rerun over it takes no claim.
+        store.claim_base("bases/y", a).await.unwrap();
+        assert_eq!(store.publish_base_as("bases/y", manifest_at(1, 0), Some(a)).await.unwrap().0, Promote::Publish);
+        store.drop_base_claim("bases/y", a).await.unwrap();
+        assert!(store.get_manifest("bases/y").await.unwrap().is_some());
+        store.claim_base("bases/y", b).await.unwrap();
+        assert_eq!(store.publish_base_as("bases/y", manifest_at(1, 0), Some(b)).await.unwrap().0, Promote::AlreadyThere);
+        assert!(store.head_manifest("bases/y").await.unwrap());
+    }
+
+    /// `end_scratch` drops the claim BEFORE it releases the markers: a PUT abandoned and still in flight would otherwise land over a claim whose
+    /// packs the collector may now delete. A claim that cannot be dropped keeps the markers.
+    #[tokio::test]
+    async fn end_scratch_drops_the_claim_before_the_markers() {
+        let store = test_store("db/exports/p");
+        let token = (crate::block::lease::now_ms() << 16) | 1;
+        store.claim_base("bases/x", token).await.unwrap();
+        store.end_scratch("db", "bless-oci-x").await.unwrap();
+        assert!(store.get_bless_slot("bases/x").await.unwrap().is_none(), "the claim outlived the scratch");
+        store.end_scratch("db", "bless-oci-x").await.unwrap();
+        // A store whose conditional DELETE fails cannot drop it: the end fails, loudly, with the marker still held.
+        struct Down;
+        #[async_trait::async_trait]
+        impl crate::metastore::CondDelete for Down {
+            async fn delete_if_match(&self, _: &ObjectPath, _: &str) -> Result<bool, String> {
+                Err("store down".into())
+            }
+        }
+        let mut stuck = test_store("db/exports/p");
+        stuck.cond_delete = Arc::new(Down);
+        stuck.claim_base("bases/z", token).await.unwrap();
+        stuck.pending_markers.lock().push((ObjectPath::from("db/exports/p/chunks/0/m.mk"), 0, 1));
+        assert!(stuck.end_scratch("db", "bless-oci-z").await.is_err());
+        assert_eq!(stuck.pending_markers.lock().len(), 1, "markers were released with the claim standing");
+        assert!(stuck.get_bless_slot("bases/z").await.unwrap().is_some());
     }
 
     /// The store's ETag moves when a base is blessed again, so a fork that copied a cached entry finds its source changed (`fork_source_verdict`).
@@ -4216,7 +4535,7 @@ mod tests {
         use crate::block::block_map::{blake3_128, lz4_compress};
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new(".mk"));
-        let store = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/vol");
         let data = vec![7u8; 4096];
         let blocks = vec![(blake3_128(&data), 0u32, bytes::Bytes::from(lz4_compress(&data)))];
         let (pack, _) = store.stream_chunk_pack(3, 0xab, blocks, 4096, &PublishOwner::new("t", 0, 0)).await.unwrap();
@@ -4299,7 +4618,7 @@ mod tests {
     async fn a_marker_whose_delete_failed_is_deleted_by_the_next_publish() {
         use futures::TryStreamExt;
         let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into() });
-        let store = ContentStore::new(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         let chunk_size: u32 = 128 * 1024;
         let data = vec![7u8; chunk_size as usize];
         let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
@@ -4479,7 +4798,7 @@ mod tests {
 
     fn collector_store(deletes: u32) -> (Arc<CollectorBetweenPutAndList>, ContentStore) {
         let fault = Arc::new(CollectorBetweenPutAndList { inner: InMemory::new(), deletes: deletes.into(), claim: parking_lot::Mutex::new(None) });
-        let store = ContentStore::new(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         (fault, store)
     }
 

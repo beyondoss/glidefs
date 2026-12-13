@@ -290,7 +290,7 @@ async fn test_flush_concurrent_with_pressure_flush() {
     router.drain_export("vm1").await.unwrap();
 
     // Verify via cold reader — router stores at "test/exports/vm1"
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
         .get_manifest("vm1")
         .await
@@ -498,7 +498,7 @@ async fn test_manifest_consistency_after_partial_drain() {
         // Flush will fail on the first pack upload (simulates crash mid-drain)
         let crash_s3 = Arc::new(CrashingObjectStore::new(0));
         let content_store =
-            ContentStore::new(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
+            ContentStore::new_for_test(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
@@ -526,7 +526,7 @@ async fn test_manifest_consistency_after_partial_drain() {
         );
 
         // Flush to working S3
-        let content_store = ContentStore::new(Arc::clone(&s3_good), "test");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3_good), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,

@@ -2679,7 +2679,7 @@ mod tests {
             .unwrap();
         // A real fork persists its manifest at creation (a forked volume with
         // no manifest is refused as LineageLost); seed the one this fork has.
-        let cs = crate::block::content_store::ContentStore::new(
+        let cs = crate::block::content_store::ContentStore::new_for_test(
             Arc::clone(&shared),
             "test/exports/custompool",
         );
@@ -2746,7 +2746,7 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
 
-        let cs = crate::block::content_store::ContentStore::new(
+        let cs = crate::block::content_store::ContentStore::new_for_test(
             Arc::clone(&shared),
             "test/exports/vol1",
         );
@@ -2787,7 +2787,7 @@ mod tests {
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        let cs = crate::block::content_store::ContentStore::new(Arc::clone(&shared), "test/exports/vol1");
+        let cs = crate::block::content_store::ContentStore::new_for_test(Arc::clone(&shared), "test/exports/vol1");
         let owner_before = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
 
         for _ in 0..2 {
@@ -5532,7 +5532,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let head = crate::head::key_of("blank1");
         assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the head is one create-only PUT:\n{}", store.table());
-        let cs = crate::block::content_store::ContentStore::new(store.clone() as Arc<dyn object_store::ObjectStore>, "test/exports/blank1");
+        let cs = crate::block::content_store::ContentStore::new_for_test(store.clone() as Arc<dyn object_store::ObjectStore>, "test/exports/blank1");
         let read = cs.heads().unwrap().read("blank1").await.unwrap().expect("the head exists");
         assert_eq!(read.head().life, crate::head::HeadLife::Live, "a blank create is born Live");
     }

@@ -77,12 +77,19 @@ async fn main() -> anyhow::Result<()> {
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
     let db_path = path_from_url.to_string();
+    let cond_delete = glidefs::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
 
     // Layered images are stored as N content-addressed ext4 layer blobs, served
     // via overlayfs over per-layer block devices. Profile that faithfully.
     if std::env::var("GLIDEFS_PROFILE_LAYERED").as_deref() == Ok("1") {
         return profile_layered(
             Arc::clone(&object_store),
+            Arc::clone(&cond_delete),
             &db_path,
             name,
             &run_cmd,
@@ -93,7 +100,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // ---- load the blessed manifest ----
     let manifest_key = format!("bases/{name}");
@@ -199,6 +206,7 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(feature = "ublk")]
 async fn profile_layered(
     object_store: std::sync::Arc<dyn object_store::ObjectStore>,
+    cond_delete: std::sync::Arc<dyn glidefs::metastore::CondDelete>,
     db_path: &str,
     name: &str,
     run_cmd: &[String],
@@ -247,7 +255,7 @@ async fn profile_layered(
 
     for (i, digest) in desc.layers.iter().enumerate() {
         let base = layer_base_path(db_path, digest);
-        let cs = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+        let cs = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
         let (data, _e) = cs
             .get_manifest("layer")
             .await?

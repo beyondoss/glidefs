@@ -206,7 +206,7 @@ async fn drive(op: Op, a: &ExportRouter, fx: &Fixture) -> Check {
 /// A purge's recovery has no volume to attach first: the head is `Live`, claimed or gone, and a redelivered purge (the same incarnation, the
 /// token the first run held) must end it. Whatever prefix the crash left, the head and the definition end absent and the name is creatable again.
 async fn recover_purge(b: &ExportRouter, store: &Arc<dyn ObjectStore>) -> Check {
-    let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+    let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
     let live = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.is_some();
     if live {
         // The purge is redelivered at the token the first run held ((1, 0): the volume's create).
@@ -256,7 +256,7 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             // retry answers it. One WITHOUT is burned: a cut's sequence is its W-cut commit's slot (#331, DESIGN-v5.2-delta E3), so the retry
             // commits its own slot, above every marker, and the orphan marker stays listed for the caller to delete.
             let listed = b.list_export_snapshots_owned(VOL, Some("cap1")).await.map_err(|e| e.to_string())?;
-            let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
             let r = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("retry cut: {e}"))?;
             let mut manifested = None;
             for s in &listed {
@@ -307,7 +307,7 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
         }
         Op::Resize => {
             b.resize_export(VOL, 0.02).await.map_err(|e| format!("retry resize: {e}"))?;
-            let cs = glidefs::block::content_store::ContentStore::new(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
             let r = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("the resized volume has no head")?;
             let vm = glidefs::block::volume_manifest::VolumeManifest::deserialize(&r.body.manifest).map_err(|e| e.to_string())?;
             ensure(vm.size == (0.02 * 1_073_741_824.0) as u64, || format!("the head's manifest is {} bytes after the retried resize", vm.size))?;
