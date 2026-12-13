@@ -12,3 +12,13 @@ groups:
         annotations:
           summary: "glidefs {{ $labels.instance }}: {{ $labels.kind }} left behind by a failed effect"
           runbook: "kind=scratch_manifest: delete manifests/bless-*-<name> (the log line names it) or run the bless again. pending_marker/oci_marker: the key is in the log; a marker pins its pack or blob until it is deleted or its holder is gone. sidecar: run the bless again. pack_index_cache: check the cache disk. probe_object: nothing pins it; remove .glidefs_compatibility_test_* objects. host_mount: a sandbox host mount did not detach (the log line names the dir): umount -l it, then remove the directory. head_commit_lost: a volume head commit did not land and the head did not move (the store refused or dropped the PUT); the flush retries with backoff, check the object store."
+      # Two live writers hold one volume at the same token (DESIGN-v5.1 s4.3, F1): the second one's commit halted instead of merging.
+      - alert: GlidefsSameTokenLivePeer
+        # The series appears at 1 on the first event and the halted writer never commits again, so the raw counter (not increase()) is the signal.
+        expr: glidefs_same_token_live_peer_total > 0
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "glidefs {{ $labels.instance }}: volume {{ $labels.volume }} has a second live writer at the same token; this one halted"
+          runbook: "Two processes attached the volume at one token (both 0/0, or a restart while the old process still runs). The halted writer kept its dirty blocks on its SSD and refuses guest writes. Find the other writer (the volume's placement) and stop one; re-attach the survivor. Nothing is merged and nothing is lost."

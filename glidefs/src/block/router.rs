@@ -296,6 +296,10 @@ pub enum RouterError {
     #[error("Source not found: {0}")]
     SourceNotFound(String),
 
+    /// A fork's source volume has a head that is not `Live`: its create has not acknowledged it. The fork reads only an acknowledged head (503).
+    #[error("fork source '{0}' is still completing its head; retry the request")]
+    SourceNotLive(String),
+
     /// The manifest of a volume the index lists is not in the store (`get_manifest` answered `None`). The same text as
     /// `Manifest`'s, a typed variant: the API answers it `404 manifest_missing:` so a client never reads the text.
     #[error("Manifest error: manifest '{0}' not found")]
@@ -498,6 +502,40 @@ enum Detaching {
 }
 
 /// What `claim_for_create` took.
+/// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
+/// once that is acknowledged (`attach_kernel::attach_fate`). Holds the name in `going_live` until dropped.
+pub struct PendingLive {
+    handle: Arc<crate::head::HeadHandle>,
+    /// Milliseconds the create-only head PUT and the source recheck took (the `Live` PUT is timed by the caller, beside its io).
+    pub head_create_ms: u64,
+    pub recheck_ms: u64,
+    _hold: LiveHold,
+}
+
+impl PendingLive {
+    /// `W-live`: `Creating -> Live`. The one PUT the create's recheck gates.
+    pub async fn go_live(&self) -> Result<(), RouterError> {
+        self.handle.live().await.map_err(|e| RouterError::ContentStore(e.into()))
+    }
+
+    /// The head's handle, to run [`Self::go_live`] without borrowing the whole value.
+    pub fn handle(&self) -> Arc<crate::head::HeadHandle> {
+        Arc::clone(&self.handle)
+    }
+}
+
+/// RAII membership of a name in `going_live`: the name leaves when the create's attach ends (acknowledged, unwound, or dropped).
+struct LiveHold {
+    set: Arc<dashmap::DashSet<String>>,
+    name: String,
+}
+
+impl Drop for LiveHold {
+    fn drop(&mut self) {
+        self.set.remove(&self.name);
+    }
+}
+
 enum Creating {
     /// The name is held `Closing` (until the mark drops); `None` only when no claim is made (a mutant).
     Held(Option<ClosingMark>),
@@ -511,6 +549,14 @@ enum Creating {
 struct CreateGate {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
+}
+
+/// A PUT held between its read of the map and its read of the going-live hold, for tests that interleave a create with it.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Default)]
+pub struct LookupGate {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
 }
 
 /// What `claim_export` took.
@@ -766,6 +812,11 @@ pub struct ExportRouter {
     unsaved_failures: AtomicU64,
     /// Forks whose rollback could not remove the child's manifest (`glidefs_fork_rollback_failures_total`).
     fork_rollback_failures: AtomicU64,
+    /// Creates whose `Creating -> Live` PUT, run beside the attach's local io, failed: the attach was unwound (`glidefs_create_live_failures_total`).
+    unlive_creates: AtomicU64,
+    /// Names whose fork head is `Creating` while its `Live` PUT runs beside the attach's io: a re-PUT of the name is told to retry, never handed the
+    /// export (`LiveHold`).
+    going_live: Arc<dashmap::DashSet<String>>,
     /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
     unindexed_bases: AtomicU64,
     /// The store's conditional DELETE (S3 `If-Match`): a refused promote removes the base its own PUT wrote with it, and with nothing else. `None`
@@ -777,6 +828,9 @@ pub struct ExportRouter {
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
     create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
+    /// Test seam: a create's PUT stops after its read of the map, before it reads the going-live hold, until released (`after_map_lookup`).
+    #[cfg(any(test, feature = "test-utils"))]
+    lookup_gate: parking_lot::Mutex<Option<Arc<LookupGate>>>,
     /// Failed-create unwinds that left a kernel device or an owed teardown behind (`glidefs_cleanup_failures_total`).
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
@@ -1188,11 +1242,15 @@ impl ExportRouter {
             fork_stale_cache_retries: AtomicU64::new(0),
             unsaved_failures: AtomicU64::new(0),
             fork_rollback_failures: AtomicU64::new(0),
+            unlive_creates: AtomicU64::new(0),
+            going_live: Arc::new(dashmap::DashSet::new()),
             unindexed_bases: AtomicU64::new(0),
             cond_delete,
             meta: None,
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
+            #[cfg(any(test, feature = "test-utils"))]
+            lookup_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
             pressure_flush_timeouts: AtomicU64::new(0),
@@ -2091,6 +2149,42 @@ impl ExportRouter {
         self.fork_rollback_failures.load(Ordering::Relaxed)
     }
 
+    /// Creates whose head `Live` PUT failed beside the attach's io (`glidefs_create_live_failures_total`).
+    pub fn unlive_creates(&self) -> u64 {
+        self.unlive_creates.load(Ordering::Relaxed)
+    }
+
+    /// Count a failed `Creating -> Live` PUT of a create that was unwound for it.
+    pub fn count_create_live_failure(&self) {
+        self.unlive_creates.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Test seam between the PUT's read of the map and its read of the hold: stops there while a test holds `lookup_gate`. Compiled to nothing
+    /// without `test-utils`; with it and no gate set, it returns at once.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn after_map_lookup(&self) {
+        let gate = self.lookup_gate.lock().clone();
+        if let Some(g) = gate {
+            g.reached.notify_one();
+            g.release.notified().await;
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-utils")))]
+    #[inline(always)]
+    pub async fn after_map_lookup(&self) {}
+
+    /// Hold (`Some`) or clear (`None`) the lookup gate.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_lookup_gate(&self, gate: Option<Arc<LookupGate>>) {
+        *self.lookup_gate.lock() = gate;
+    }
+
+    /// The name's fork head is `Creating`, its `Live` PUT not yet acknowledged: a re-PUT must not be answered with the export.
+    pub fn is_going_live(&self, name: &str) -> bool {
+        self.going_live.contains(name)
+    }
+
     /// A fork failed with `cause` after it sent `sent` as the child's manifest (or tried to): remove what the fork wrote, and nothing else.
     /// The name is re-read and compared with the bytes sent (`object_owner::child_rollback`): a PUT that landed and answered with an error is
     /// the fork's and goes, a create-only PUT that was refused leaves another writer's volume at the name and it stays, a read that failed
@@ -2171,8 +2265,14 @@ impl ExportRouter {
     }
 
     /// A volume's manifest as its head holds it, with the head's version (what a fork's recheck compares). `None`: no head.
-    async fn read_head_manifest(&self, cs: &ContentStore, name: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
+    async fn read_head_manifest(&self, cs: &ContentStore, name: &str, child: &str) -> Result<Option<StoreObject<Arc<VolumeManifest>>>, RouterError> {
         let Some(read) = cs.heads()?.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? else { return Ok(None) };
+        // A fork copies only an acknowledged head: a `Creating` one is a create whose `Live` PUT has not landed (or never will). The read that
+        // takes the manifest is the check, so no window lies between a check and the read.
+        // (A volume attaching its own `Creating` head, `child == name`, takes it as it is: completing it is the create kernel's.)
+        if name != child && read.head().life == crate::head::HeadLife::Creating && !cfg!(feature = "mut_fork_copies_creating_source") {
+            return Err(RouterError::SourceNotLive(name.to_string()));
+        }
         let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
         Ok(Some(StoreObject::new(Arc::new(vm), Some(read.etag))))
     }
@@ -2215,15 +2315,41 @@ impl ExportRouter {
         snapshot_sequence: Option<u64>,
         attempt: Option<&UnsavedAttempt>,
     ) -> Result<(), RouterError> {
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, attempt, false).await.map(|_| ())
+    }
+
+    /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
+    /// `Creating`, and the caller must make it `Live` before it answers success (`attach_kernel`: a kept export is live) or unwind it. Order of
+    /// store transitions is unchanged: `Creating` PUT, source recheck, `Live` PUT.
+    pub async fn create_export_deferred(
+        &self,
+        config: ExportConfig,
+        readonly: bool,
+        manifest_name: Option<&str>,
+        snapshot_sequence: Option<u64>,
+        attempt: Option<&UnsavedAttempt>,
+    ) -> Result<Option<PendingLive>, RouterError> {
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, attempt, true).await
+    }
+
+    async fn create_export_with(
+        &self,
+        config: ExportConfig,
+        readonly: bool,
+        manifest_name: Option<&str>,
+        snapshot_sequence: Option<u64>,
+        attempt: Option<&UnsavedAttempt>,
+        defer_live: bool,
+    ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
         // A fork copies a source manifest served from `manifest_cache` with no HEAD of its own: the recheck after the child is PUT is the
         // check (`fork_source_verdict`), so a stale entry costs one rolled-back child and one retry that reads the store, never a
         // fork of a source that is not the one in the store. The failed attempt evicted the entry; a second `ForkSourceChanged` is real.
-        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp).await {
+        match self.create_export_once(config.clone(), readonly, manifest_name, snapshot_sequence, stamp, defer_live).await {
             Err(RouterError::ForkSourceChanged { cached: true, name, source_name }) => {
                 self.fork_stale_cache_retries.fetch_add(1, Ordering::Relaxed);
                 warn!(export = %name, source = %source_name, "fork's cached source was stale at the recheck: child rolled back, entry evicted, retrying against the store");
-                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp).await
+                self.create_export_once(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live).await
             }
             r => r,
         }
@@ -2236,8 +2362,10 @@ impl ExportRouter {
         manifest_name: Option<&str>,
         snapshot_sequence: Option<u64>,
         stamp: Option<(u64, u64, u128)>,
-    ) -> Result<(), RouterError> {
+        defer_live: bool,
+    ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
+        let mut pending: Option<PendingLive> = None;
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         let orig_s3_prefix = config.s3_prefix.clone();
         validate_export_name(&name)?;
@@ -2261,7 +2389,7 @@ impl ExportRouter {
         // bound, not a hard regulator — acceptable.
         if self.exports.contains_key(&name) {
             info!("Export '{}' already exists, skipping creation", name);
-            return Ok(());
+            return Ok(None);
         }
         if self.exports.len() >= self.max_exports {
             return Err(RouterError::ExportLimitReached {
@@ -2275,7 +2403,7 @@ impl ExportRouter {
         let _creating = match self.claim_for_create(&name)? {
             Creating::Serving => {
                 info!("Export '{}' already exists, skipping creation", name);
-                return Ok(());
+                return Ok(None);
             }
             held => held,
         };
@@ -2342,6 +2470,15 @@ impl ExportRouter {
             if manifest_name != name.as_str() {
                 self.settle_owed_child(&content_store, &name).await?;
             }
+            // A snapshot is read through the volume it was cut from: that volume's head must be acknowledged (`Live`), as a fork of the volume
+            // itself requires (`read_head_manifest`). No head: the snapshot outlives its volume, which a fork may still read.
+            if snapshot_sequence.is_some() && manifest_name != name.as_str()
+                && let Some(read) = content_store.heads()?.read(manifest_name).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                && read.head().life == crate::head::HeadLife::Creating
+                && !cfg!(feature = "mut_fork_copies_creating_snapshot_source")
+            {
+                return Err(RouterError::SourceNotLive(manifest_name.to_string()));
+            }
             let mut source_cache_key: Option<String> = None;
             let mut source_is_tag = false;
             let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
@@ -2400,7 +2537,7 @@ impl ExportRouter {
             } else {
                 // A volume's own manifest is its head's (DESIGN-v5.1 s2): always read fresh, never cached. A name with no head is a tag,
                 // whose manifest is a `manifests/{tag}` object (a tag is a frozen copy, not a volume).
-                match self.read_head_manifest(&content_store, manifest_name).await? {
+                match self.read_head_manifest(&content_store, manifest_name, &name).await? {
                     Some(fetched) => fetched,
                     None => match content_store.get_manifest_object(manifest_name).await {
                         Ok(Some(fetched)) => {
@@ -2478,6 +2615,7 @@ impl ExportRouter {
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
+                let t_head = Instant::now();
                 let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
@@ -2498,6 +2636,9 @@ impl ExportRouter {
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
                     Err(e) => return Err(self.rollback_unanswered_create(&content_store, &name, &def, RouterError::ContentStore(e.into())).await),
                 };
+                let head_create_ms = t_head.elapsed().as_millis() as u64;
+                let mut recheck_ms = 0u64;
+                let handle = Arc::new(handle);
                 let (child, _) = handle.current().await;
                 // The collector scans the snapshots, then the heads: a child head in the store before its source goes is seen by the head scan.
                 // The fork goes live only if its source is still found at the version it read; else the child is deleted and the fork fails
@@ -2508,10 +2649,12 @@ impl ExportRouter {
                         None if is_base || source_is_tag => ForkSource::Manifest(manifest_name),
                         None => ForkSource::Head(manifest_name),
                     };
+                    let t_recheck = Instant::now();
                     let recheck = match content_store.head_fork_source(fork_source).await {
                         Ok(head) => head,
                         Err(e) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
                     };
+                    recheck_ms = t_recheck.elapsed().as_millis() as u64;
                     let cached = manifest_cache_hit == Some(true);
                     // A source served from the cache is kept only if the store still holds the version cached (`cache_verdict`).
                     // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
@@ -2531,11 +2674,17 @@ impl ExportRouter {
                         let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string(), cached };
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, changed).await);
                     }
-                    if let Err(e) = handle.live().await {
+                    if defer_live {
+                        // The recheck passed. The head stays `Creating` here: the caller runs `Live` beside its local io and answers success only
+                        // after it is acknowledged. The name is held out of a re-PUT's reach from before the export is visible (`LiveHold`).
+                        self.going_live.insert(name.clone());
+                        pending = Some(PendingLive { handle: Arc::clone(&handle), head_create_ms, recheck_ms, _hold: LiveHold { set: Arc::clone(&self.going_live), name: name.clone() } });
+                    } else if let Err(e) = handle.live().await {
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, RouterError::ContentStore(e.into())).await);
                     }
                 }
-                cache.set_head(Arc::new(handle)).await;
+                // `Live` moves neither `inc`, `published` nor `tok`, which is all `set_head` reads, so a deferred head is set before it.
+                cache.set_head(handle).await;
             } else {
                 // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the head it holds with a copy that names the
                 // same packs: the writer attaches at its own token and commits the copy (the size it grew to) as its next commit.
@@ -2883,7 +3032,7 @@ impl ExportRouter {
                     name
                 );
                 state.flush_handle.abort();
-                return Ok(());
+                return Ok(pending);
             }
             Entry::Vacant(slot) => {
                 slot.insert(state);
@@ -2912,7 +3061,7 @@ impl ExportRouter {
             "create_export timing"
         );
 
-        Ok(())
+        Ok(pending)
     }
 
     /// Snapshot an export: flush dirty blocks to S3 and upload a manifest.
@@ -5261,11 +5410,19 @@ impl ExportRouter {
     ///
     /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
     pub async fn unwind_failed_create(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
+        self.unwind_failed_create_with(name, transport, attempt, false).await
+    }
+
+    /// [`Self::unwind_failed_create`] for an attach that saved the volume's definition itself (`saved_here`: create-only, after reading the name
+    /// undefined, so it is this attempt's own) beside a head that never went `Live`: the definition is not a reason to keep the volume (`unwind_purge`
+    /// keeps one defined since the attach began), the purge deletes it with the rest, and a retry of the name creates afresh instead of
+    /// re-attaching a head still `Creating`.
+    pub async fn unwind_failed_create_with(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>, saved_here: bool) -> Result<(), RouterError> {
         use glidefs_kernels::object_owner::Owed;
         self.cleanup_failed_create(name, transport).await;
         match attempt {
             Some(a) => {
-                let settled = self.decide_unsaved(&a.intent).await;
+                let settled = self.decide_unsaved(&a.intent, saved_here).await;
                 self.book(Self::unwind_cleanup(&a.intent), if settled.is_err() { Owed::Failed } else { Owed::Settled });
                 settled
             }
@@ -5328,7 +5485,7 @@ impl ExportRouter {
                 let done = if c.purge {
                     self.purge_export(&c.name, c.generation, c.lease_revision).await
                 } else {
-                    self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }).await
+                    self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }, false).await
                 };
                 match done {
                     Ok(()) => Owed::Settled,
@@ -5402,11 +5559,11 @@ impl ExportRouter {
 
     /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
     /// purge is claimed with the attempt's identity, then [`Self::finish_unsaved`] re-reads the definition and applies the kernel's verdict.
-    async fn decide_unsaved(&self, i: &UnsavedIntent) -> Result<(), RouterError> {
+    async fn decide_unsaved(&self, i: &UnsavedIntent, saved_here: bool) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::Know;
         use glidefs_kernels::export_lifecycle::Mutation;
         let cs = self.unsaved_store(&i.pool);
-        let admitted = if matches!(self.export_defined(&i.name).await, Ok(false)) {
+        let admitted = if saved_here || matches!(self.export_defined(&i.name).await, Ok(false)) {
             match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce)).await {
                 Ok(()) => Know::Yes,
                 Err(RouterError::Fenced { .. }) => Know::No,
@@ -5415,7 +5572,7 @@ impl ExportRouter {
         } else {
             Know::Unknown
         };
-        self.finish_unsaved(i, &cs, admitted).await
+        self.finish_unsaved(i, &cs, admitted, saved_here).await
     }
 
     /// Apply the kernel's verdict for an unsaved create's store state, and settle its intent. `Delete` runs `purge_s3_state` then removes the
@@ -5426,12 +5583,16 @@ impl ExportRouter {
     /// record with an If-Match PUT, and every writer of that key is conditional (`publish_mode`; nothing is a plain overwrite), so after the
     /// claim no attach is granted (`thm_no_attach_after_a_purge_claim`), no definition is saved by one, and the DELETE removes our own record.
     /// A writer that read the manifest before the claim fails its If-Match; one that seized first changed the nonce and the claim refused.
-    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know) -> Result<(), RouterError> {
+    async fn finish_unsaved(&self, i: &UnsavedIntent, cs: &ContentStore, fence_claim: glidefs_kernels::attach_kernel::Know, saved_here: bool) -> Result<(), RouterError> {
         use glidefs_kernels::attach_kernel::{Know, Purge, unwind_purge};
-        let defined_now = match self.export_defined(&i.name).await {
-            Ok(true) => Know::Yes,
-            Ok(false) => Know::No,
-            Err(_) => Know::Unknown,
+        let defined_now = if saved_here {
+            Know::No
+        } else {
+            match self.export_defined(&i.name).await {
+                Ok(true) => Know::Yes,
+                Ok(false) => Know::No,
+                Err(_) => Know::Unknown,
+            }
         };
         match unwind_purge(false, defined_now, fence_claim) {
             Purge::Delete => {
@@ -5523,6 +5684,11 @@ impl ExportRouter {
     }
 
     /// An attach was interrupted with no runtime to unwind it: counted, never silent; the purge of the name deletes what it wrote.
+    /// A registered block device an interrupted attach left behind, with no runtime to remove it on (`glidefs_cleanup_failures_total`).
+    pub fn count_device_left(&self, name: &str) {
+        self.fail_cleanup(name, "the block device of an interrupted attach was left registered (no runtime to remove it on)");
+    }
+
     pub fn count_skipped_unwind(&self, name: &str, attempt: Option<&UnsavedAttempt>) {
         self.unsaved_failures.fetch_add(1, Ordering::Relaxed);
         if let Some(a) = attempt {
@@ -10667,6 +10833,28 @@ mod tests {
         let failed = router.create_export(fork_child_config(), false, Some("src"), None).await;
         assert!(matches!(failed, Err(RouterError::ContentStore(_))), "the HEAD's error is the fork's: {failed:?}");
         assert_eq!(store.keys().await, before, "a failed fork left objects in the store");
+    }
+
+    /// A deferred fork leaves its child head `Creating` in the store, in the map, and its name held (`is_going_live`) until the caller makes it
+    /// `Live`: the caller's `Live` PUT is the one transition the recheck gates, run later and exactly once. Dropping the pending releases the name.
+    #[tokio::test]
+    async fn a_deferred_fork_holds_its_name_until_live_is_acknowledged() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, _before) = fork_fault_setup(&temp).await;
+        let stored_life = || async {
+            let bytes = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
+            crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
+        };
+
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), None, None).await.unwrap().expect("a fork into a new name is deferred");
+        assert!(router.is_going_live("child"), "the name is held from before the export is visible");
+        assert!(router.get_handler("child").await.is_some(), "the export is in the map");
+        assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");
+        pending.go_live().await.expect("the Live PUT");
+        assert_eq!(stored_life().await, crate::head::HeadLife::Live);
+        assert!(router.is_going_live("child"), "released by the attach's end, not by the PUT");
+        drop(pending);
+        assert!(!router.is_going_live("child"));
     }
 
     /// The same end when the source went away before the recheck (`ForkSourceChanged`): the child goes.

@@ -49,3 +49,10 @@ fn a_single_evacuation_loses_no_pack() {
 fn controls_a_pass_with_no_chain_loses_no_pack() {
     green("no chain", v51::control_no_chain());
 }
+
+/// The Add path with a lost slot (`manifest_publish::restage_plan`, called by the model's adder as production calls it in `restage_after_slot_lost`):
+/// a commit that names a new pack races another commit of the head; whichever order, no pack a head names is missing and no acked pack is lost.
+#[test]
+fn a_lost_slot_restages_and_loses_no_pack() {
+    green("slot lost", v51::slot_lost(false));
+}
