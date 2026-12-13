@@ -5493,7 +5493,7 @@ mod tests {
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     ///
-    /// P7d adds two ops: "tag: a cut and a pointer" (CT 3.5: a tag is a cut, 1 PUT more for the image-index pointer, never a manifest copy) and "snapshot delete: tomb"
+    /// P7d adds two ops: "tag: a cut and a pointer" (CT 3.5: a tag is a cut, 1 PUT more for the image-index pointer, never a manifest copy; GET 6 = the tag-of-export refusal and the fence check of #336, the cut's head and recheck, the image entry) and "snapshot delete: tomb"
     /// (CT 4.6: PUT the tomb, DELETE the index entry, LIST the owner markers; no object DELETE, the collector removes the object). "cut, nothing dirty" is GET 2 (was 1):
     /// the `cut_recheck` re-reads the head (T2.2).
     ///
@@ -5506,7 +5506,7 @@ mod tests {
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
-        ("tag: a cut and a pointer", (4, 1, 5, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
@@ -5519,7 +5519,7 @@ mod tests {
         ("create from a base", (3, 1, 3, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
-        ("tag: a cut and a pointer", (4, 1, 5, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),

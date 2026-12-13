@@ -2493,7 +2493,8 @@ impl WriteCache<Active> {
     ) -> Result<SnapshotResult, CacheError> {
         // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
-        let _flush_guard = self.inner.flush_lock.lock().await;
+        // Mutant `mut_hop_cut_unlocked`: the cut reads and lands without the head's flush lock.
+        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(self.inner.flush_lock.lock().await) };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
