@@ -262,8 +262,8 @@ mut_any_error_is_unsupported = ["glidefs-kernels/mut_any_error_is_unsupported"]
 mut_async_delete_counts_as_deleted = ["glidefs-kernels/mut_async_delete_counts_as_deleted"]
 mut_reissue_delete_on_retry = ["glidefs-kernels/mut_reissue_delete_on_retry"]
 mut_sweep_ignores_version = []
-# The probe's multipart completion carries no If-None-Match, so it is unconditional (C1-mp on the wire): glidefs `parse_object_store::tests::the_multipart_completion_is_create_only`.
-mut_multipart_probe_unconditional = []
+# The multipart completion (every pack >= 5 MiB, and the store probe) carries no If-None-Match, so it is unconditional (C1-mp on the wire, CT 2.6): glidefs `parse_object_store::tests::the_multipart_completion_is_create_only` and `block::content_store::tests::the_multipart_completion_is_create_only_on_the_pack_path`.
+mut_multipart_unconditional = []
 mut_backoff_unbounded = ["glidefs-kernels/mut_backoff_unbounded"]
 mut_any_error_is_gone = ["glidefs-kernels/mut_any_error_is_gone"]
 mut_queues_unbounded = ["glidefs-kernels/mut_queues_unbounded"]
