@@ -5088,6 +5088,8 @@ mod tests {
     /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
+    /// P6a-1 moved two numbers: a detach's tag writes no `index/images/{tag}` entry (GET 1 -> 0, PUT 2 -> 1), and the held purge has no such entry
+    /// to delete (DELETE 5 -> 4).
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
     /// Measured on layout-v51 e538b334 (n = 1: the in-memory store is deterministic). Against T-COUNTS "today": a clean detach is 7 PUTs here (drain 1, tag
     /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H1 W3 (the head twice and `export.json`), and the
@@ -5098,19 +5100,19 @@ mod tests {
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: tag", (0, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 5)),
+        ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (1, 0, 2, 0, 0)),
+        ("detach clean: tag", (0, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 2, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 5)),
+        ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
