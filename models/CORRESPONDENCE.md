@@ -16,14 +16,14 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:2016` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1111` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1115` |
-| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:4878` |
+| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:4872` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
 | `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:1962` |
 | `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:1971` |
 | `GcMarkerDefGet` | collector: read the holder volume's definition (HEAD; model: GET) | `glidefs/src/cli/gc.rs:2002` |
 | `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable) | `glidefs/src/cli/gc.rs:2016` |
 | `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1514` |
-| `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2603` |
+| `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2576` |
 | `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1527` |
 | `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1598` |
 | `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1615` |
@@ -32,24 +32,24 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcEpochGet` | collector: read the copy epoch (before the second scan's first LIST, and again after its last read) | `glidefs/src/cli/gc.rs:1562` |
 | `GcRelistList` | collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows) | `glidefs/src/cli/gc.rs:1869` |
 | `GcReread` | collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread) | `glidefs/src/cli/gc.rs:1897` |
-| `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:2164` |
-| `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:2327` |
-| `WrPackProbe` | writer: "already exists": HEAD the key, then pack_put::after_exists decides (stored, create again, fail) | `glidefs/src/block/content_store.rs:2343` |
-| `WrMultipartStart` | writer: a large pack starts a multipart upload (nothing visible) | `glidefs/src/block/content_store.rs:2376` |
-| `WrMultipartComplete` | writer: the multipart completion is the step that makes the pack appear | `glidefs/src/block/content_store.rs:2394` |
-| `WrClaimsList` | writer: LIST the claims standing on the pack key | `glidefs/src/block/content_store.rs:2179` |
-| `WrUploadVerdict` | writer: proceed, fresh id or give up (gc_liveness::upload_verdict) | `glidefs/src/block/content_store.rs:2186` |
-| `WrPackHead` | writer: HEAD the pack after the claims listing; gc_liveness::head_verdict decides (commit, upload again, give up) | `glidefs/src/block/content_store.rs:2198` |
-| `WrMarkerRelease` | writer: DELETE its marker (a failed upload, a claimed key) | `glidefs/src/block/content_store.rs:2513` |
+| `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:2137` |
+| `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:2300` |
+| `WrPackProbe` | writer: "already exists": HEAD the key, then pack_put::after_exists decides (stored, create again, fail) | `glidefs/src/block/content_store.rs:2316` |
+| `WrMultipartStart` | writer: a large pack starts a multipart upload (nothing visible) | `glidefs/src/block/content_store.rs:2349` |
+| `WrMultipartComplete` | writer: the multipart completion is the step that makes the pack appear | `glidefs/src/block/content_store.rs:2367` |
+| `WrClaimsList` | writer: LIST the claims standing on the pack key | `glidefs/src/block/content_store.rs:2152` |
+| `WrUploadVerdict` | writer: proceed, fresh id or give up (gc_liveness::upload_verdict) | `glidefs/src/block/content_store.rs:2159` |
+| `WrPackHead` | writer: HEAD the pack after the claims listing; gc_liveness::head_verdict decides (commit, upload again, give up) | `glidefs/src/block/content_store.rs:2171` |
+| `WrMarkerRelease` | writer: DELETE its marker (a failed upload, a claimed key) | `glidefs/src/block/content_store.rs:2486` |
 | `WrManifestGet` | writer: GET the head manifest it last wrote or adopted (model: the stored head) | `glidefs/src/block/content_store.rs:1215` |
 | `WrManifestPut` | writer: PUT the manifest naming the pack, If-Match the version read | `glidefs/src/block/content_store.rs:1151` |
 | `WrBaseClaimPut` | bless: PUT its claim on the base name, create-only, before it uploads anything (promote_base::claim_verdict) | `glidefs/src/block/content_store.rs:1088` |
 | `WrBlessSlotGet` | bless: GET what the base name holds (a claim or a base) before the publish; promote_base::bless_put decides | `glidefs/src/block/content_store.rs:1056` |
 | `WrBlessPut` | bless: PUT the base If-Match the claim it holds (promote_base::Put::IfMatchClaim); the store refuses it once the claim is deleted | `glidefs/src/block/content_store.rs:989` |
-| `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2892` |
+| `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2865` |
 | `WrFenced` | writer: a manifest stamped by a newer holder fences this writer out (axiom E-fence) | `kernels/src/gc_liveness.rs:13` |
-| `WrJobDone` | writer: a flush that was not acked is abandoned; the next one starts afresh | `glidefs/src/block/content_store.rs:2148` |
-| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2330` |
+| `WrJobDone` | writer: a flush that was not acked is abandoned; the next one starts afresh | `glidefs/src/block/content_store.rs:2121` |
+| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2353` |
 | `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2653` |
 | `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2625` |
 | `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2659` |
@@ -57,9 +57,9 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2203` |
 | `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:1298` |
 | `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:1298` |
-| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2472` |
-| `CutEpochPut` | cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token) | `glidefs/src/block/content_store.rs:2705` |
-| `CutTakeBack` | cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged | `glidefs/src/block/content_store.rs:2612` |
+| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2495` |
+| `CutEpochPut` | cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token) | `glidefs/src/block/content_store.rs:2678` |
+| `CutTakeBack` | cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged | `glidefs/src/block/content_store.rs:2585` |
 | `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1900` |
 | `PurgeSnapshot` | purge: DELETE a snapshot manifest at once | `glidefs/src/block/router.rs:1881` |
 | `PurgeDef` | purge: DELETE the export definition, last (the retry handle) | `glidefs/src/block/router.rs:1895` |
@@ -67,13 +67,13 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:644` |
 | `V51Get` | v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`) | `kernels/src/gc_pass.rs:652` |
 | `V51Delete` | v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE) | `kernels/src/gc_pass.rs:1897` |
-| `V51WriterGet` | v5.1 writer: GET the head it commits over (Owned head) | `kernels/src/head_kernel.rs:1876` |
-| `V51WriterCommit` | v5.1 writer: the head CAS that drops packs (published + 1) | `kernels/src/head_kernel.rs:1876` |
-| `V51AdderGet` | v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost) | `glidefs/src/block/write_cache/flush.rs:693` |
-| `V51AdderPackPut` | v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes) | `glidefs/src/block/content_store.rs:2254` |
-| `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:638` |
+| `V51WriterGet` | v5.1 writer: GET the head it commits over (Owned head) | `kernels/src/head_kernel.rs:1915` |
+| `V51WriterCommit` | v5.1 writer: the head CAS that drops packs (published + 1) | `kernels/src/head_kernel.rs:1915` |
+| `V51AdderGet` | v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost) | `glidefs/src/block/write_cache/flush.rs:716` |
+| `V51AdderPackPut` | v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes) | `glidefs/src/block/content_store.rs:2227` |
+| `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:661` |
 | `V51CutHead` | v5.1 cut: GET the head (W-cut's predecessor, then the recheck read) | `kernels/src/copy_verdict.rs:309` |
-| `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published` | `kernels/src/head_kernel.rs:1876` |
+| `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published` | `kernels/src/head_kernel.rs:1915` |
 | `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs | `kernels/src/copy_verdict.rs:275` |
 | `V51CutTomb` | v5.1 cut: a refused recheck tombs the snapshot | `kernels/src/copy_verdict.rs:309` |
 | `V51ForkSnapshotGet` | v5.1 fork: the source snapshot, first read and recheck (version compared) | `kernels/src/copy_verdict.rs:258` |
