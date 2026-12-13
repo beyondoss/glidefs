@@ -5259,7 +5259,9 @@ mod tests {
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     ///
     /// T4.1 (export.json deleted) moved three numbers, one per row of S3-BUDGET: create from a base lost the name's `export.json` GET (404) and its
-    /// create-only PUT (4,1,3,0,0 -> 3,1,2,0,0: the head twice, no definition), and the held purge lost the `export.json` DELETE (D5 -> D4).
+    /// create-only PUT (4,1,3,0,0 -> 3,1,2,0,0: the head twice, no definition), and the held purge lost the `export.json` DELETE (D5 -> D4). The churn's re-attach is now what instd sends, `intent=attach` with the record `{pool, inc}`
+    /// (a create-from-the-tag onto its own head is `name_exists`): it reads the head and one more object and writes nothing (was a create: 4,1,1), and with no
+    /// create-from-tag there is no `index/images/{vol}` entry for the purge to delete (D4 -> D3). Those two are the op's change, not T4.1's.
     ///
     /// Re-pinned after #308/#314 (the base went red at 337d7c5c): "cut, nothing dirty" is PUT 4 because #314's W-cut (`commit_cut`, CE-11) commits
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
@@ -5271,8 +5273,8 @@ mod tests {
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (0, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
-        ("churn: reattach from the tag", (3, 1, 1, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 4)),
+        ("churn: reattach from the tag", (2, 0, 0, 0, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 3)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (3, 1, 2, 0, 0)),
@@ -5280,8 +5282,8 @@ mod tests {
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (0, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
-        ("churn: reattach from the tag", (3, 1, 1, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 4)),
+        ("churn: reattach from the tag", (2, 0, 0, 0, 0)),
+        ("purge, held on this node", (2, 1, 1, 2, 3)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
