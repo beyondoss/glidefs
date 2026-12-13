@@ -4750,12 +4750,12 @@ mod tests {
 
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
     /// Measured on layout-v51 e538b334 (n = 1: the in-memory store is deterministic). Against T-COUNTS "today": a clean detach is 7 PUTs here (drain 1, tag
-    /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H1 W3 (the head twice and `export.json`), and the
+    /// 2, retaining delete 4: the four head writes of T7.1 are the delete's), create from a base is R4 H0 W2 since P4a (born Live: the head once, no recheck HEAD, and `export.json`; the manifest GET is P3's revalidating read, so R4 stays), and the
     /// held purge is R2 H1 W1 L2 D5. The cold node reads the same objects as the warm one: this store has no latency to hide a cache behind, so a cache
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
+        ("create from a base", (4, 0, 2, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0)),
@@ -4764,7 +4764,7 @@ mod tests {
         ("purge, held on this node", (2, 1, 1, 2, 5)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
+        ("create from a base", (4, 0, 2, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0)),
