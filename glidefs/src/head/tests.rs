@@ -160,7 +160,7 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
         indexed: true,
         manifest: Manifest::Inline(content_id(b"m")),
     };
-    let body = Body { def: b("d"), manifest: b("m") };
+    let body = Body { def: b("d"), manifest: b("m"), ..Default::default() };
     let bytes = encode(&h, &body);
     let (f, got) = decode("k", &bytes).unwrap();
     assert_eq!((*f.head(), got), (h, body.clone()));
@@ -565,4 +565,252 @@ async fn a_resume_never_adopts_a_live_head() {
     let a = created(&r, "resume-live", 10).await;
     let inc = a.current().await.0.inc;
     assert!(r.resume_claim("resume-live", inc).await.unwrap().is_none());
+}
+
+// ---- the spill: a DynamoDB manifest over 8 KB is an `m/` object (row 1.22), and an `m/` that answers 404 is `after_404` (row 5.9) ----
+
+mod spill {
+    use super::*;
+    use crate::metastore::MemMetaStore;
+    use futures::future::BoxFuture;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult};
+
+    const POOL: &str = "db/exports/pool";
+
+    /// An in-memory data store whose PUTs can fail and whose first GET of an `m/` can run a step first (a commit and a collection that land between
+    /// the reader's head read and its GET).
+    #[derive(Default)]
+    struct Spy {
+        inner: InMemory,
+        fail_put: Mutex<bool>,
+        puts: Mutex<Vec<String>>,
+        gets: Mutex<Vec<String>>,
+        before_get: tokio::sync::Mutex<Option<BoxFuture<'static, ()>>>,
+    }
+
+    impl std::fmt::Display for Spy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Spy")
+        }
+    }
+    impl std::fmt::Debug for Spy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Spy")
+        }
+    }
+
+    #[async_trait]
+    impl object_store::ObjectStore for Spy {
+        async fn put_opts(&self, l: &object_store::path::Path, p: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
+            if *self.fail_put.lock().unwrap() {
+                return Err(object_store::Error::Generic { store: "Spy", source: "put refused".into() });
+            }
+            self.puts.lock().unwrap().push(l.to_string());
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &object_store::path::Path, o: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &object_store::path::Path, o: GetOptions) -> object_store::Result<GetResult> {
+            self.gets.lock().unwrap().push(l.to_string());
+            if let Some(step) = self.before_get.lock().await.take() {
+                step.await;
+            }
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&object_store::path::Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    fn ddb() -> (HeadRegister, Arc<Spy>) {
+        let spy = Arc::new(Spy::default());
+        (HeadRegister::new(Arc::new(MemMetaStore::default())).with_objects(spy.clone(), POOL), spy)
+    }
+
+    /// A manifest of `n` bytes: `n` is the only thing the register looks at.
+    fn manifest(n: usize, fill: u8) -> Bytes {
+        Bytes::from(vec![fill; n])
+    }
+
+    async fn make(r: &HeadRegister, name: &str, tok: u128, m: Bytes) -> HeadHandle {
+        match r.create(name, tok, Life::Live, b("def0"), m).await.unwrap() {
+            Created::Created(h) => h,
+            _ => panic!("create"),
+        }
+    }
+
+    fn m_keys(spy: &Spy) -> Vec<String> {
+        spy.puts.lock().unwrap().iter().filter(|k| k.contains("/m/")).cloned().collect()
+    }
+
+    /// A DynamoDB head holds a manifest up to 8 KB inline and spills a larger one to `m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`, PUT before the head that names it
+    /// (the head object holds the key, not the manifest). A read returns the manifest either way; a raw read leaves the spill unread. Red under
+    /// `mut_ddb_inline_unbounded` (a 20 KB manifest stays inline: no `m/` PUT).
+    #[tokio::test]
+    async fn a_large_manifest_on_ddb_spills_before_the_head_names_it() {
+        let (r, spy) = ddb();
+        let small = manifest(8192, 1);
+        let h = make(&r, "vol", 10, small.clone()).await;
+        assert!(m_keys(&spy).is_empty(), "8 KB is inline: no m/");
+        let big = manifest(20_000, 2);
+        let c = h.commit(Commit { manifest: big.clone(), held: 10, cut: false, keys: vec![] }).await.unwrap();
+        let ms = m_keys(&spy);
+        assert_eq!(ms.len(), 1, "one m/ PUT for the commit over 8 KB");
+        let (head, body) = h.current().await;
+        let inc = head.inc;
+        assert_eq!(ms[0], format!("{POOL}/m/{:04x}/vol/{inc:032x}/{:032x}/{:020}.{:016x}", crate::block::pack_ref::vol_h("vol"), 10u128, c.published, (content_id(&big) >> 64) as u64), "the m/ key is the grammar's");
+        assert_eq!(body.manifest, big);
+        assert!(matches!(head.manifest, Manifest::Spill(id) if id == content_id(&big)));
+        // The head object holds the key, no manifest bytes: it is far below 400 KB however large the volume.
+        let raw = r.read_raw("vol").await.unwrap().unwrap();
+        assert!(raw.body.manifest.is_empty() && raw.body.spill.as_ref() == ms[0].as_bytes());
+        assert_eq!(HeadRegister::spill_key(&raw).as_deref(), Some(ms[0].as_str()));
+        let full = r.read("vol").await.unwrap().unwrap();
+        assert_eq!(full.body.manifest, big, "a read returns the manifest");
+        // A wake on another node: attach reads the `m/` and holds the bytes; a seize keeps naming the same `m/` though the token moves.
+        let w = r.attach("vol", 11).await.unwrap();
+        assert_eq!(w.current().await.1.manifest, big);
+        assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, big, "a seize does not move the m/ the head names");
+        // And back under 8 KB: inline again.
+        w.commit(Commit { manifest: small.clone(), held: 11, cut: false, keys: vec![] }).await.unwrap();
+        assert_eq!(m_keys(&spy).len(), 1, "no m/ for the small commit");
+        assert!(matches!(r.read_raw("vol").await.unwrap().unwrap().head().manifest, Manifest::Inline(_)));
+        assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, small);
+    }
+
+    /// A create over 8 KB PUTs its `m/` before the head (a head never names a missing `m/`), and a create whose `m/` PUT fails leaves no head.
+    #[tokio::test]
+    async fn a_create_puts_its_m_before_the_head_and_a_failed_put_leaves_no_head() {
+        let (r, spy) = ddb();
+        *spy.fail_put.lock().unwrap() = true;
+        let e = r.create("vol", 10, Life::Live, b("def0"), manifest(9000, 3)).await.err().expect("the PUT failed");
+        assert!(matches!(e, Error::Store(Failure::Ambiguous(_))), "{e:?}");
+        assert!(r.read_raw("vol").await.unwrap().is_none(), "no head names the missing m/");
+        *spy.fail_put.lock().unwrap() = false;
+        let h = make(&r, "vol", 10, manifest(9000, 3)).await;
+        assert_eq!(m_keys(&spy).len(), 1);
+        assert_eq!(h.current().await.1.manifest, manifest(9000, 3));
+        assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, manifest(9000, 3));
+    }
+
+    /// A commit whose `m/` PUT fails writes no head: the head stays at its version, naming the `m/` it named.
+    #[tokio::test]
+    async fn a_commit_whose_m_put_fails_leaves_the_head_where_it_was() {
+        let (r, spy) = ddb();
+        let h = make(&r, "vol", 10, manifest(10, 1)).await;
+        let before = r.read_raw("vol").await.unwrap().unwrap();
+        *spy.fail_put.lock().unwrap() = true;
+        assert!(h.commit(Commit { manifest: manifest(9000, 2), held: 10, cut: false, keys: vec![] }).await.is_err());
+        let after = r.read_raw("vol").await.unwrap().unwrap();
+        assert_eq!((after.head().ver, after.etag), (before.head().ver, before.etag), "the head did not move");
+    }
+
+    /// A commit that loses its CAS leaves an orphan `m/`: nothing names it (the collector deletes it like a pack), and the retried commit PUTs the
+    /// same key again without error.
+    #[tokio::test]
+    async fn a_lost_cas_leaves_an_orphan_m_and_a_redo_is_the_same_key() {
+        let (r, spy) = ddb();
+        let a = make(&r, "vol", 10, manifest(10, 1)).await;
+        let b2 = r.attach("vol", 10).await.unwrap();
+        b2.commit(Commit { manifest: manifest(9000, 5), held: 10, cut: false, keys: vec![] }).await.unwrap();
+        let e = a.commit(Commit { manifest: manifest(9000, 6), held: 10, cut: false, keys: vec![] }).await.err().expect("the first foreign commit on a's version is a lost slot");
+        assert!(matches!(e, Error::SlotLost(_)), "{e:?}");
+        let orphan = m_keys(&spy);
+        assert_eq!(orphan.len(), 2, "both PUT their m/");
+        let named = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+        assert_eq!(orphan.iter().filter(|k| **k != named).count(), 1, "one m/ is named by no head");
+        // The slot-lost commit handed back the stored head WITH its manifest (read from its m/), to re-stage on.
+        if let Error::SlotLost(read) = e {
+            assert_eq!(read.body.manifest, manifest(9000, 5));
+        }
+    }
+
+    /// An `m/` the head names that answers 404 and that the CURRENT head still names is lost: `Error::LineageLost`, never a blank volume
+    /// (`ddb_meta::after_404`). Red under `mut_m404_is_lineage_lost` in the kernel (the verdict is the kernel's).
+    #[tokio::test]
+    async fn an_m_that_is_gone_under_the_current_head_is_lineage_lost() {
+        let (r, spy) = ddb();
+        make(&r, "vol", 10, manifest(9000, 1)).await;
+        let m = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+        spy.inner.delete(&object_store::path::Path::from(m)).await.unwrap();
+        assert!(matches!(r.read("vol").await, Err(Error::LineageLost)));
+        assert!(matches!(r.attach("vol", 11).await.err(), Some(Error::LineageLost)));
+        assert!(r.read_raw("vol").await.unwrap().is_some(), "the head itself is readable: the collector reads the m/ as its own step");
+    }
+
+    /// An `m/` that answers 404 because the head moved on (a commit and the collection of the old `m/` landed between the reader's head read and its
+    /// GET) is not lost: the head is read again and the new `m/` is followed (`after_404`: `NamesOther`, `Reread`).
+    #[tokio::test]
+    async fn a_head_that_moved_to_another_m_is_followed_not_lost() {
+        let (r, spy) = ddb();
+        let h = Arc::new(make(&r, "vol", 10, manifest(9000, 1)).await);
+        let old = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+        let step = {
+            let (h, spy) = (h.clone(), spy.clone());
+            async move {
+                h.commit(Commit { manifest: manifest(9000, 2), held: 10, cut: false, keys: vec![] }).await.unwrap();
+                spy.inner.delete(&object_store::path::Path::from(old)).await.unwrap();
+            }
+        };
+        *spy.before_get.lock().await = Some(Box::pin(step));
+        let read = r.read("vol").await.unwrap().unwrap();
+        assert_eq!(read.body.manifest, manifest(9000, 2), "the reader followed the head to the m/ it names now");
+    }
+
+    /// A head that is purged between the read and the GET is no head (`after_404`: `Purged`), not an error and not a loss.
+    #[tokio::test]
+    async fn a_head_purged_under_a_spill_read_is_absent() {
+        let (r, spy) = ddb();
+        let h = make(&r, "vol", 10, manifest(9000, 1)).await;
+        let inc = h.current().await.0.inc;
+        let m = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+        let step = {
+            let (r, spy) = (r.clone(), spy.clone());
+            async move {
+                spy.inner.delete(&object_store::path::Path::from(m)).await.unwrap();
+                let c = r.claim("vol", inc).await.unwrap();
+                assert!(r.delete_claimed(&c, inc, 0).await.unwrap());
+            }
+        };
+        *spy.before_get.lock().await = Some(Box::pin(step));
+        assert!(r.read("vol").await.unwrap().is_none());
+    }
+
+    /// An `m/` that is not the manifest the head names (a corrupt or foreign object at the key) is `Corrupt`, never served.
+    #[tokio::test]
+    async fn an_m_that_is_not_the_named_manifest_is_corrupt() {
+        let (r, spy) = ddb();
+        make(&r, "vol", 10, manifest(9000, 1)).await;
+        let m = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+        spy.inner.put(&object_store::path::Path::from(m), manifest(9000, 9).into()).await.unwrap();
+        assert!(matches!(r.read("vol").await, Err(Error::Corrupt { .. })));
+    }
+
+    /// S3 never spills: a manifest of any size is inline, and a register with no data store refuses a spill rather than naming one.
+    #[tokio::test]
+    async fn s3_never_spills_and_a_register_without_a_data_store_refuses_a_spill() {
+        let (s3, _) = reg();
+        let h = created(&s3, "big", 10).await;
+        h.commit(Commit { manifest: manifest(100_000, 1), held: 10, cut: false, keys: vec![] }).await.unwrap();
+        assert!(matches!(s3.read_raw("big").await.unwrap().unwrap().head().manifest, Manifest::Inline(_)));
+        let bare = HeadRegister::new(Arc::new(MemMetaStore::default()));
+        let e = bare.create("v", 10, Life::Live, b("d"), manifest(9000, 1)).await.err().expect("refused");
+        assert!(matches!(e, Error::Store(Failure::Refused(_))), "{e:?}");
+        assert!(bare.read_raw("v").await.unwrap().is_none(), "nothing was written");
+    }
 }

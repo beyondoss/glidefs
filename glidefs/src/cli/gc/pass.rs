@@ -309,6 +309,12 @@ impl Io<'_> {
                 let base = self.base.to_string();
                 self.get_object(key, true, move |_, b| manifest_dec(b, &base, |names| Dec::Snap { names })).await
             }
+            // A DynamoDB head's spilled manifest: its names are roots. Never memoed (it is read only through the head that names it, and a pass
+            // that lists no ETag for it must still read it).
+            Fam::Spill => {
+                let base = self.base.to_string();
+                self.get_object(key, false, move |_, b| manifest_dec(b, &base, |names| Dec::Spill { names })).await
+            }
             Fam::Manifest => {
                 let base = self.base.to_string();
                 let sidecar = key.strip_prefix(format!("{}/manifests/", self.base).as_bytes()).is_some_and(glidefs_kernels::manifest_names::manifest_sidecar);
@@ -363,8 +369,15 @@ impl Io<'_> {
     /// A head through the register (S3 Standard or DynamoDB): its numbers and every `p/` key its manifest names.
     async fn get_head(&self, key: Vec<u8>, a: usize, b: usize) -> Obs {
         let Some(vol) = key.get(a..b).and_then(|v| std::str::from_utf8(v).ok()).map(str::to_string) else { return Obs::GetErr { key } };
-        match self.heads.read(&vol).await {
+        // The head as stored: a spilled head's `m/` is the kernel's next step (`Dec::Head.spill`, then `Fam::Spill`), so a 404 re-reads the head as
+        // a `gc_pass` step (s9.2, `ddb_meta::after_404`), never in a side loop here.
+        match self.heads.read_raw(&vol).await {
             Ok(None) => Obs::NotFound { key },
+            Ok(Some(r)) if HeadRegister::spill_key(&r).is_some() => {
+                let h = r.head();
+                let rec = HeadRec { inc: h.inc, tok: h.tok, published: h.published };
+                Obs::Got { key, dec: Dec::Head { rec, names: Vec::new(), spill: HeadRegister::spill_key(&r).map(String::into_bytes) } }
+            }
             Ok(Some(r)) => {
                 let h = r.head();
                 let rec = HeadRec { inc: h.inc, tok: h.tok, published: h.published };
