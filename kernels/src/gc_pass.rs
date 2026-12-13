@@ -73,6 +73,8 @@ pub enum PutEnd {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Listed {
     pub key: Vec<u8>,
+    /// The object's size in bytes, as the LIST answered it (0 where a store gives none): the pending-unnamed metric's bytes (s4.6).
+    pub size: u64,
 }
 
 /// What the store answered (or the operator's start).
@@ -145,6 +147,11 @@ pub struct Report {
     pub delete_failed: usize,
     /// Snapshots persistently tombed whose removal waits for an open pass record to end.
     pub snapshots_waiting: usize,
+    /// Packs and spills no root names that this pass did not select for deletion (pending under their holder's slot, held by quarantine, or waiting
+    /// out the margin): the `glidefs_gc_pending_unnamed_packs` count (s4.6, row 2.8). Candidates, not deletions.
+    pub pending_unnamed: usize,
+    /// Their sizes summed (saturating): `glidefs_gc_pending_unnamed_pack_bytes`.
+    pub pending_unnamed_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -234,6 +241,8 @@ pub struct Gc {
     pub cont_prefix: Vec<u8>,
     pub stale: Vec<Vec<u8>>,
     pub cands: Vec<Vec<u8>>,
+    /// `cands[i]`'s size (the LIST's), one for one.
+    pub cand_bytes: Vec<u64>,
     pub head_keys: Vec<Vec<u8>>,
     pub snap_keys: Vec<Vec<u8>>,
     pub tomb_keys: Vec<Vec<u8>>,
@@ -336,6 +345,47 @@ fn sat(a: usize, b: usize) -> (r: usize)
     ensures r >= a || r == usize::MAX,
 {
     if a > usize::MAX - b { usize::MAX } else { a + b }
+}
+
+// ---- the pending-unnamed gauge (s4.6, row 2.8) ----
+
+/// Whether a run's `glidefs_gc_pending_unnamed_packs` and `..._pack_bytes` are a number to report: some pool's pass had a verdict, and none had none or was
+/// refused by the total-wipe guard. A pool without a verdict has no count (its `Report` was never made), so a sum over the others would read as the whole.
+#[cfg(not(feature = "mut_gauge_reported_without_a_verdict"))]
+pub open spec fn gauge_reported_spec(passes_done: usize, no_verdict: usize, wipe_refused: usize) -> bool {
+    passes_done > 0 && no_verdict == 0 && wipe_refused == 0
+}
+
+#[cfg(feature = "mut_gauge_reported_without_a_verdict")]
+pub open spec fn gauge_reported_spec(passes_done: usize, no_verdict: usize, wipe_refused: usize) -> bool {
+    passes_done > 0
+}
+
+pub fn gauge_reported(passes_done: usize, no_verdict: usize, wipe_refused: usize) -> (r: bool)
+    ensures r == gauge_reported_spec(passes_done, no_verdict, wipe_refused),
+{
+    #[cfg(not(feature = "mut_gauge_reported_without_a_verdict"))]
+    { passes_done > 0 && no_verdict == 0 && wipe_refused == 0 }
+    #[cfg(feature = "mut_gauge_reported_without_a_verdict")]
+    { passes_done > 0 }
+}
+
+/// A gauge is never reported while a pool's pass had no verdict or was refused.
+pub proof fn thm_a_gauge_is_never_reported_for_a_pool_without_a_verdict(passes_done: usize, no_verdict: usize, wipe_refused: usize)
+    ensures
+        gauge_reported_spec(passes_done, no_verdict, wipe_refused) ==> no_verdict == 0 && wipe_refused == 0 && passes_done > 0,
+{
+}
+
+/// Liveness partner: a run in which every pool's last pass had a verdict reports its gauge (the metric is not withheld for ever).
+pub proof fn lemma_a_run_with_a_verdict_everywhere_reports(passes_done: usize, no_verdict: usize, wipe_refused: usize)
+    requires
+        passes_done > 0,
+        no_verdict == 0,
+        wipe_refused == 0,
+    ensures
+        gauge_reported_spec(passes_done, no_verdict, wipe_refused),
+{
 }
 
 fn bytes(s: &[u8]) -> (r: Vec<u8>)
@@ -531,6 +581,7 @@ impl Gc {
         &&& self.a_gen.wf()
         &&& self.prev.wf()
         &&& self.dead_now.wf()
+        &&& self.cand_bytes@.len() == self.cands@.len()
         &&& (self.ph is ListRec ==> self.rec_checked)
         &&& (self.ph is Gc ==> self.del_inv())
     }
@@ -617,6 +668,7 @@ impl Gc {
             cont_prefix: Vec::new(),
             stale: Vec::new(),
             cands: Vec::new(),
+            cand_bytes: Vec::new(),
             head_keys: Vec::new(),
             snap_keys: Vec::new(),
             tomb_keys: Vec::new(),
@@ -649,6 +701,8 @@ impl Gc {
                 inc_tombs_removed: 0,
                 delete_failed: 0,
                 snapshots_waiting: 0,
+                pending_unnamed: 0,
+                pending_unnamed_bytes: 0,
             },
             a_gen: KeyMap::new(1),
             a_gens: Vec::new(),
@@ -736,6 +790,7 @@ impl Gc {
         self.rec_checked = false;
         self.stale = Vec::new();
         self.cands = Vec::new();
+        self.cand_bytes = Vec::new();
         self.head_keys = Vec::new();
         self.snap_keys = Vec::new();
         self.tomb_keys = Vec::new();
@@ -769,6 +824,8 @@ impl Gc {
             inc_tombs_removed: 0,
             delete_failed: 0,
             snapshots_waiting: 0,
+            pending_unnamed: 0,
+            pending_unnamed_bytes: 0,
         };
     }
 
@@ -887,9 +944,25 @@ impl Gc {
 
     /// Accepts a page of the LIST in flight: the keys of family `fam` are returned (others are none of this phase's business); `None` on a page
     /// that is not the answer to the request.
+    /// The sizes of a page's keys, in the page's order.
+    fn page_sizes(keys: &Vec<Listed>) -> (r: Vec<u64>)
+        ensures r.len() == keys.len(),
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < keys.len()
+            invariant i <= keys.len(), out.len() == i,
+            decreases keys.len() - i,
+        {
+            out.push(keys[i].size);
+            i += 1;
+        }
+        out
+    }
+
     fn page_keys(&mut self, prefix: &[u8], keys: Vec<Listed>) -> (r: Option<Vec<Vec<u8>>>)
         requires old(self).wf(), !(old(self).ph is Gc),
-        ensures final(self).wf(), final(self).ph == old(self).ph,
+        ensures final(self).wf(), final(self).ph == old(self).ph, r is Some ==> r->Some_0.len() == keys.len(),
     {
         if !same(prefix, self.cont_prefix.as_slice()) {
             return None;
@@ -897,7 +970,7 @@ impl Gc {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut i: usize = 0;
         while i < keys.len()
-            invariant i <= keys.len(), self.wf(), !(self.ph is Gc),
+            invariant i <= keys.len(), self.wf(), !(self.ph is Gc), out.len() == i, self.ph == old(self).ph,
             decreases keys.len() - i,
         {
             out.push(bytes(keys[i].key.as_slice()));
@@ -1028,10 +1101,11 @@ impl Gc {
     {
         match obs {
             Obs::Page { prefix, keys, next } => {
+                let sizes = Gc::page_sizes(&keys);
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc), sizes.len() == ks.len(),
                     decreases ks.len() - i,
                 {
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), ks[i].as_slice());
@@ -1042,6 +1116,7 @@ impl Gc {
                     };
                     if cand {
                         self.cands.push(bytes(ks[i].as_slice()));
+                        self.cand_bytes.push(sizes[i]);
                     }
                     i += 1;
                 }
@@ -1598,6 +1673,8 @@ impl Gc {
     {
         let ghost g0 = *self;
         self.del_packs = Vec::new();
+        let mut pend: usize = 0;
+        let mut pend_bytes: u64 = 0;
         let mut i: usize = 0;
         while i < self.cands.len()
             invariant
@@ -1633,10 +1710,17 @@ impl Gc {
                     }
                     let kb = bytes(k);
                     self.del_packs.push(kb);
+                } else if !named {
+                    // Unnamed by every root, yet not deleted by this pass: pending (s4.6).
+                    pend = sat(pend, 1);
+                    let sz = self.cand_bytes[i];
+                    pend_bytes = if pend_bytes > u64::MAX - sz { u64::MAX } else { pend_bytes + sz };
                 }
             }
             i += 1;
         }
+        self.report.pending_unnamed = pend;
+        self.report.pending_unnamed_bytes = pend_bytes;
     }
 
     /// Snapshots (s9.4), orphan tombs and incarnation tombs; the delete stages begin.

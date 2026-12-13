@@ -132,8 +132,9 @@ impl Collector {
 
     fn finish(&self, n: &Next) -> Option<String> {
         match n {
-            Next::Done { report } => Some(format!("done {report:?}")),
-            Next::NoVerdict { reason } => Some(format!("no verdict {reason:?}")),
+            // The run's pending-unnamed gauge is reported only for a pass that had a verdict (`gc_pass::gauge_reported`, s4.6).
+            Next::Done { report } => Some(format!("done gauge={} {report:?}", gp::gauge_reported(1, 0, 0))),
+            Next::NoVerdict { reason } => Some(format!("no verdict gauge={} {reason:?}", gp::gauge_reported(0, 1, 0))),
             _ => None,
         }
     }
@@ -206,7 +207,7 @@ impl Collector {
                 let Some(Next::List { prefix, .. }) = &self.next else { unreachable!("a LIST page answers a LIST") };
                 let mut c = self.feed(Obs::Page {
                     prefix: prefix.clone(),
-                    keys: keys.iter().map(|k| Listed { key: real(k) }).collect(),
+                    keys: keys.iter().map(|k| Listed { key: real(k), size: 0 }).collect(),
                     next: next.as_ref().map(|_| vec![1u8]),
                 });
                 c.tok = next.clone();

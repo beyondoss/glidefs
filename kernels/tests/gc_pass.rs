@@ -78,7 +78,7 @@ fn pass(gc: &mut Gc, st: &mut Store, quarantine: Vec<Vec<u8>>, pool_drained: boo
                 if st.list_err.as_deref() == Some(prefix.as_slice()) {
                     Obs::ListErr { prefix: prefix.clone() }
                 } else {
-                    let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone() }).collect();
+                    let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0 }).collect();
                     Obs::Page { prefix: prefix.clone(), keys, next: None }
                 }
             }
@@ -291,7 +291,7 @@ fn answer(n: &Next, mut st: Store) -> (Obs, Store) {
             Obs::Put { key: key.clone(), end: PutEnd::Applied }
         }
         Next::List { prefix, .. } => {
-            let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone() }).collect();
+            let keys = st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0 }).collect();
             Obs::Page { prefix: prefix.clone(), keys, next: None }
         }
         Next::Get { key } | Next::Head { key } => match st.m.get(key) {
@@ -358,4 +358,14 @@ fn a_pack_named_in_the_second_pass_stays_though_it_was_dead_in_the_first() {
     st.m.insert(head(b"1"), Obj::Head { published: 5, names: vec![pack(b"1", 1)] });
     assert!(matches!(pass(&mut gc, &mut st, vec![], false), Next::Done { .. }));
     assert!(!st.gone(&pack(b"1", 1)));
+}
+
+/// Row 2.8: the pending-unnamed gauge is a number to report only when every pool's last pass had a verdict. Red under `mut_gauge_reported_without_a_verdict`.
+#[test]
+fn a_gauge_is_reported_only_when_every_pool_had_a_verdict() {
+    use glidefs_kernels::gc_pass::gauge_reported;
+    assert!(gauge_reported(2, 0, 0), "every pool had a verdict");
+    assert!(!gauge_reported(2, 1, 0), "a pool's pass had no verdict: the sum of the others is not the whole");
+    assert!(!gauge_reported(2, 0, 1), "a pool the total-wipe guard refused");
+    assert!(!gauge_reported(0, 0, 0), "no pass ran");
 }

@@ -505,3 +505,90 @@ async fn packs_are_deleted_in_bulk_requests_of_at_most_a_thousand() {
     assert_eq!(sizes, vec![500, 1000, 1000], "ceil(2500 / 1000) requests");
     assert_eq!(log.iter().filter(|e| e.starts_with("DELETE ") && e.contains("/p/")).count(), 0, "no per-key DELETE of a pack");
 }
+
+/// A DynamoDB pool: the daemon's metadata store is the in-memory table, the pool's objects are the in-memory object store.
+async fn ddb_world() -> World {
+    let store = Arc::new(Store::default());
+    let api = Arc::new(mem_ddb::MemDdb::clean(9));
+    let sentinel = World::s3_register(&store, "sentinel");
+    let ddb = Arc::new(crate::metastore::dynamo::DdbMetaStore::with_api(api, "t", "pool", sentinel));
+    ddb.pair().await.unwrap();
+    World::with_register(store, ddb)
+}
+
+/// A manifest of `n` packs of volume `src`, big enough to spill (over 8 KB).
+fn big_manifest(n: u64) -> Vec<u8> {
+    let names: Vec<PackRef> = (1..=n).map(|s| vol_pack("src", s)).collect();
+    let bytes = manifest_naming(&names);
+    assert!(bytes.len() > glidefs_kernels::ddb_meta::INLINE_MAX as usize, "{} bytes is not a spill", bytes.len());
+    bytes
+}
+
+fn spill_key_of(vol: &str, inc: u128, seq: u64) -> String {
+    String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Spill, h: vol_h(vol), vol: vol.as_bytes(), inc, tok: 1, seq, cid: 0xabc, x: b"" })).unwrap()
+}
+
+/// Row 1.22 through the collector: the packs a DynamoDB head names only through its spilled manifest stay, the `m/` the head names stays (a root, named at
+/// once), and what nothing names (an orphan pack, an orphan `m/` of a lost CAS) is deleted by the same rule. Red under `mut_dead_ignores_named` and
+/// `mut_gc_pass_base_unread`-style loss of the spill root (the performer answering the `m/` GET as naming nothing).
+#[tokio::test]
+async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
+    let w = ddb_world().await;
+    let named = w.pack(vol_pack("src", 3)).await;
+    let orphan = w.pack(vol_pack("orphan", 1)).await;
+    let orphan_m = spill_key_of("orphan", 7, 1);
+    w.put(&orphan_m, manifest_naming(&[vol_pack("src", 3)])).await;
+    w.head("child", &[]).await;
+    // The head's spill: a commit over 8 KB names an `m/`.
+    let heads = w.cs.heads().unwrap();
+    let read = heads.read("child").await.unwrap().unwrap();
+    let h = heads.attach("child", crate::block::fence::compose_token(1, 0)).await.unwrap();
+    assert_eq!(read.head().life, crate::head::HeadLife::Live);
+    h.commit(crate::head::Commit { manifest: big_manifest(2000).into(), held: crate::block::fence::compose_token(1, 0), cut: false, keys: vec![] }).await.unwrap();
+    let m = crate::head::HeadRegister::spill_key(&heads.read_raw("child").await.unwrap().unwrap()).expect("the head names an m/");
+    assert!(w.present(&m).await);
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
+    assert!(w.present(&named).await, "the spilled manifest names it");
+    assert!(w.present(&m).await, "the m/ the head names is a root");
+    assert!(!w.present(&orphan).await, "nothing names it");
+    assert!(!w.present(&orphan_m).await, "an m/ no head names is collected like a pack");
+}
+
+/// Row 5.9 through the collector: an `m/` the head still names that answers 404 is `after_404`'s Lost: the pass has no verdict and deletes nothing
+/// (s5.4). Red under `mut_m404_is_lineage_lost` in the kernel and `mut_dead_ignores_named`.
+#[tokio::test]
+async fn an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing() {
+    let w = ddb_world().await;
+    let orphan = w.pack(vol_pack("orphan", 1)).await;
+    w.head("child", &[]).await;
+    let heads = w.cs.heads().unwrap();
+    let h = heads.attach("child", crate::block::fence::compose_token(1, 0)).await.unwrap();
+    h.commit(crate::head::Commit { manifest: big_manifest(2000).into(), held: crate::block::fence::compose_token(1, 0), cut: false, keys: vec![] }).await.unwrap();
+    let m = crate::head::HeadRegister::spill_key(&heads.read_raw("child").await.unwrap().unwrap()).unwrap();
+    w.store.inner.delete(&ObjectPath::from(m.as_str())).await.unwrap();
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (0, 1), "the head names a spill nothing can read");
+    assert!(w.present(&orphan).await, "nothing is deleted");
+    assert!(w.records().await.is_empty());
+}
+
+/// Row 2.8: the pass counts the packs no root names that it did not delete (a pack at the slot after its head's `published` is pending under its holder),
+/// with their sizes, and not the ones it deleted or the ones a root names.
+#[tokio::test]
+async fn the_pass_counts_what_is_unnamed_and_pending() {
+    let w = World::new();
+    let named = vol_pack("src", 5);
+    w.pack(named).await;
+    w.pack(vol_pack("orphan", 1)).await;
+    w.head("child", &[named]).await;
+    let heads = w.cs.heads().unwrap();
+    let inc = heads.read("child").await.unwrap().unwrap().head().inc;
+    // A flush's pack the head does not name yet: slot published + 1 of the head's own incarnation and token.
+    let pending = PackRef::vol("child", inc, crate::block::fence::compose_token(1, 0), 1, 0xc1d);
+    w.put(&pending.key(BASE, 0), vec![7u8; 123]).await;
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
+    assert!(w.present(&pending.key(BASE, 0)).await, "pending under its holder: kept");
+    assert_eq!((stats.pass_pending_unnamed, stats.pass_pending_unnamed_bytes), (1, 123), "only the pending pack, with its size: the named pack and the deleted orphan are not pending");
+}

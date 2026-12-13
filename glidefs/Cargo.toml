@@ -359,6 +359,7 @@ mut_ddb_probe_skips_ttl = ["glidefs-kernels/mut_ddb_probe_skips_ttl"]
 mut_ddb_probe_skips_protection = ["glidefs-kernels/mut_ddb_probe_skips_protection"]
 mut_m404_is_lineage_lost = ["glidefs-kernels/mut_m404_is_lineage_lost"]
 mut_ddb_inline_unbounded = ["glidefs-kernels/mut_ddb_inline_unbounded"]
+mut_gauge_reported_without_a_verdict = ["glidefs-kernels/mut_gauge_reported_without_a_verdict"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
 mut_ddb_eventual_read = []

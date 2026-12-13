@@ -90,6 +90,7 @@ mut_d_gc_end_forgets_ok	-	kernels	-
 mut_d_gc_end_keeps_running	-	kernels	-
 mut_d_gc_running_covers	-	kernels	-
 mut_d_gc_start_while_running	-	kernels	-
+mut_ddb_inline_unbounded	y	kernels	-
 mut_dead_ignores_named	y	kernels	-
 mut_del_before_removed	-	kernels	-
 mut_del_mode_ignores_support	y	kernels	-
@@ -160,6 +161,7 @@ mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
 mut_g3_manifests_first	-	kernels	-
 mut_g3_no_recheck	y	kernels	-
 mut_g4_skip_unreadable	-	kernels	-
+mut_gauge_reported_without_a_verdict	y	kernels	-
 mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_claim	-
 mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_claim_plain_put	-	glidefs:test_gc_refuses_a_claim_that_already_stands_under_its_token	-

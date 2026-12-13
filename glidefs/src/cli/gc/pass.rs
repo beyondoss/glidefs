@@ -116,6 +116,9 @@ pub(super) async fn collect(
                 stats.pass_tombs_removed += r.tombs_removed + r.inc_tombs_removed;
                 stats.pass_deletes_failed += r.delete_failed;
                 stats.pass_snapshots_waiting += r.snapshots_waiting;
+                // A gauge of the pool's last completed pass, not a total over passes.
+                stats.pass_pending_unnamed = r.pending_unnamed;
+                stats.pass_pending_unnamed_bytes = r.pending_unnamed_bytes;
                 buckets = (r.candidates / 8).max(4096);
             }
             End::NoVerdict(why) => {
@@ -231,7 +234,7 @@ impl Io<'_> {
             match self.heads.names().await {
                 Ok(names) => names
                     .iter()
-                    .map(|n| Listed { key: head_key(self.base, n) })
+                    .map(|n| Listed { key: head_key(self.base, n), size: 0 })
                     .collect::<Vec<_>>(),
                 Err(e) => {
                     warn!(error = %e, "the heads could not be listed");
@@ -261,7 +264,7 @@ impl Io<'_> {
                     Ok(m) => {
                         let key = m.location.to_string().into_bytes();
                         self.listed.lock().unwrap().insert(key.clone(), m.e_tag);
-                        out.push(Listed { key });
+                        out.push(Listed { key, size: m.size });
                     }
                     Err(e) => {
                         warn!(prefix = %p, error = %e, "a listing failed");
