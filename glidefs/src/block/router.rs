@@ -819,6 +819,8 @@ pub struct ExportRouter {
     /// The purge claims this process made (`W-claim`, the head `Purging`): the purge's own version, which its last step deletes
     /// (`purge_s3_state`). A purge in another process, or after a restart, resumes the claim from the head (`HeadRegister::resume_claim`).
     purge_claims: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Claim>>,
+    /// A conditional purge's one read of a head with nothing to clean: `purge_head` deletes on it (`HeadRegister::delete_clean_at`), never re-reading.
+    purge_clean_reads: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Read>>,
     /// Cleanups of failed creates and purges that could not finish after the store's retries, by name: owed, replayed by [`Self::settle_owed`]
     /// until the store accepts them, shown as `glidefs_owed_cleanups`, and kept in `owed_journal` so a restart resumes them.
     owed: parking_lot::Mutex<HashMap<String, crate::block::owed::Entry>>,
@@ -1213,6 +1215,7 @@ impl ExportRouter {
             local_file_remove_failures: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            purge_clean_reads: parking_lot::Mutex::new(std::collections::HashMap::new()),
             owed: parking_lot::Mutex::new(owed.into_iter().map(|c| (c.key(), Self::new_entry(c))).collect()),
             owed_journal,
             owed_journal_failures: AtomicU64::new(unreadable.len() as u64),
@@ -1877,6 +1880,15 @@ impl ExportRouter {
     async fn purge_head(&self, cs: &ContentStore, name: &str) -> Result<(), RouterError> {
         let heads = cs.heads()?;
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
+        // A conditional purge's own read: delete on it, never re-read. A refusal or a head that moved is `ExpectMismatch` (nothing was written).
+        let clean_read = self.purge_clean_reads.lock().remove(name);
+        if let (Some(on), false) = (clean_read, cfg!(feature = "mut_expect_path_rereads")) {
+            return match heads.delete_clean_at(name, &on, on.head().inc, on.head().tok).await {
+                Ok(true) => Ok(()),
+                Ok(false) | Err(crate::head::Error::Refused(_)) => Err(RouterError::ExpectMismatch(name.to_string())),
+                Err(e) => Err(map_err(e)),
+            };
+        }
         let owed = self.purge_claims.lock().remove(name);
         let claim = match owed {
             Some(c) => Some(c),
@@ -3479,6 +3491,11 @@ impl ExportRouter {
 
     /// Build a ContentStore for an arbitrary prefix, reusing the router's
     /// shared S3 infra (circuit breaker + transfer semaphores).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn content_store_for_test(&self, pool: &str) -> Arc<ContentStore> {
+        self.content_store_for_prefix(pool)
+    }
+
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
         let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone())
@@ -4996,6 +5013,11 @@ impl ExportRouter {
                     // deletes it clean. An absent head has nothing to stamp.
                     let heads = cs.heads()?;
                     let Some(read) = held.read else { return Ok(()) };
+                    // A conditional purge of a head with nothing to clean: the purge deletes on THIS read (`delete_clean_at`), so none is claimed.
+                    if expect.is_some() && read.head().cut_hw == 0 && !read.head().indexed && read.head().life == crate::head::HeadLife::Live {
+                        self.purge_clean_reads.lock().insert(name.to_string(), read);
+                        return Ok(());
+                    }
                     match heads.claim_at(name, read).await {
                         Ok(claim) => {
                             self.purge_claims.lock().insert(name.to_string(), claim);

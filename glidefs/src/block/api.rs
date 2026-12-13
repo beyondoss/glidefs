@@ -2924,6 +2924,28 @@ mod tests {
         assert!(router.head_incarnation("vol1", &pool).await.unwrap().is_some(), "the head stands");
     }
 
+    /// A conditional purge of a clean head takes ONE GET of it and deletes on that read (`delete_clean_at`): `mut_expect_path_rereads` reads
+    /// again (`delete_clean`), `mut_purge_ignores_expect` ignores the version. The same purge at the head's own `{ver, inc}` lands.
+    #[tokio::test]
+    async fn a_conditional_purge_reads_the_head_once_and_deletes_on_that_read() {
+        let store = Arc::new(PutFailingStore::new());
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let info = body_json(request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let (pool, inc) = (info["pool"].as_str().unwrap().to_string(), info["inc"].as_str().unwrap().to_string());
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK, "detached: not attached here");
+        let heads = router.content_store_for_test(&pool).heads().unwrap();
+        let ver = heads.read("vol1").await.unwrap().unwrap().head().ver;
+        let wrong = request_raw(&router, Method::DELETE, &format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver={}&expect_inc={inc}", ver + 1), None).await;
+        assert_eq!(wrong.status(), StatusCode::CONFLICT);
+        assert!(heads.read("vol1").await.unwrap().is_some(), "a mismatch leaves the head");
+        store.head_gets.store(0, std::sync::atomic::Ordering::SeqCst);
+        let ok = request_raw(&router, Method::DELETE, &format!("/api/exports/vol1?pool={pool}&inc={inc}&purge=true&expect_ver={ver}&expect_inc={inc}"), None).await;
+        assert_eq!(ok.status(), StatusCode::OK, "{:?}", body_json(ok).await);
+        assert_eq!(store.head_gets.load(std::sync::atomic::Ordering::SeqCst), 1, "one GET of the head, then the delete on that read");
+        assert!(heads.read("vol1").await.unwrap().is_none());
+    }
+
     /// Forking from a logical source that doesn't exist → 404.
     #[tokio::test]
     async fn test_create_from_unknown_image_returns_404() {
@@ -2990,6 +3012,8 @@ mod tests {
         fail_definition_puts: std::sync::atomic::AtomicU32,
         /// The next this-many DELETEs of the volume `vol1`'s head fail.
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
+        /// GETs of any volume head (`.../h/{4 hex}/{name}`) served: a conditional purge reads the head once.
+        head_gets: std::sync::atomic::AtomicU32,
     }
 
     impl PutFailingStore {
@@ -2999,6 +3023,7 @@ mod tests {
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
                 fail_definition_puts: std::sync::atomic::AtomicU32::new(0),
                 fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
+                head_gets: std::sync::atomic::AtomicU32::new(0),
             }
         }
 
@@ -3064,6 +3089,9 @@ mod tests {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if !options.head && location.as_ref().contains("/h/") {
+                self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             self.inner.get_opts(location, options).await
         }
 

@@ -540,6 +540,14 @@ impl HeadRegister {
         self.delete_at(&key_of(name), &r.etag, expected_inc).await
     }
 
+    /// [`Self::delete_clean`] on the read the caller decided on (`on`): no GET. `hk::delete_fresh` on `on.fresh`, then the delete on `on.etag`, so a head that
+    /// moved since is `Ok(false)` with nothing written (a conditional purge, `expect`).
+    pub async fn delete_clean_at(&self, name: &str, on: &Read, expected_inc: u128, held: u128) -> Result<bool> {
+        check_name(name)?;
+        hk::delete_fresh(&on.fresh, expected_inc, held).map_err(Error::Refused)?;
+        self.delete_at(&key_of(name), &on.etag, expected_inc).await
+    }
+
     /// The collector's delete of a stale `Creating` head: the head at `name` must still be the one the collector judged (the same incarnation and
     /// version, `Creating`), and the delete is conditional on that version, so a create that went `Live` since, or a name created anew, is left.
     /// `Ok(false)`: not the head judged, or another version stands.

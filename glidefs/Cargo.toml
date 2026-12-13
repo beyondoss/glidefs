@@ -176,6 +176,8 @@ mut_serial_resolve = []
 mut_map_ignores_inc = []
 # A conditional purge (`expect_ver`) ignores the version: `a_purge_on_a_stale_read_is_409_and_leaves_the_head` must fail.
 mut_purge_ignores_expect = []
+# A conditional purge of a clean head re-reads it (`delete_clean`, not `delete_clean_at`): `a_conditional_purge_reads_the_head_once_and_deletes_on_that_read` must fail.
+mut_expect_path_rereads = []
 mut_unwind_ignores_identity = []
 mut_unwind_keeps_manifest = ["glidefs-kernels/mut_unwind_keeps_manifest"]
 mut_purge_manifest_first = ["glidefs-kernels/mut_purge_manifest_first"]
