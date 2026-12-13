@@ -1468,33 +1468,6 @@ impl ContentStore {
         Ok(sequences)
     }
 
-    /// Every sequence the export has cut: each snapshot manifest and each owner marker (a cut that crashed before its manifest still took its
-    /// sequence). A restarted or relocated export seeds its write counter above all of them (`glidefs_kernels::seq_counter::seeded_value`).
-    pub async fn cut_sequences(&self, name: &str) -> Result<Vec<u64>, ContentStoreError> {
-        let mut cuts = self.list_snapshots(name).await?;
-        self.check_circuit()?;
-        let prefix = ObjectPath::from(format!("{}/snapshot-owners/{}/", self.base_path, name));
-        let mut stream = self.object_store.list(Some(&prefix));
-        while let Some(result) = stream.next().await {
-            let meta = match result {
-                Ok(m) => m,
-                Err(e) => {
-                    self.record_s3_list_error(&e);
-                    return Err(e.into());
-                }
-            };
-            if let Some(rel) = meta.location.prefix_match(&prefix) {
-                let parts: Vec<_> = rel.collect();
-                if let [_owner, filename] = parts.as_slice()
-                    && let Ok(seq) = filename.as_ref().parse::<u64>()
-                {
-                    cuts.push(seq);
-                }
-            }
-        }
-        Ok(cuts)
-    }
-
     /// Delete a versioned snapshot manifest from S3 (idempotent), then every owner marker of that sequence.
     /// Manifest first: a crash between the two leaves a marker with no manifest, which the owner still lists
     /// and a retry clears; the other order would leave a manifest nothing lists.
@@ -3138,6 +3111,42 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             assert_eq!(ledger.open(), 0, "part {fail_part:?}, complete failing {fail_complete}: no multipart upload may stay open");
+        }
+    }
+
+    /// s3.3 through the production upload: a pack over the multipart cutoff and one under it land as the bytes `assemble_pack` makes of
+    /// the same blocks, so a key's bytes do not depend on which path wrote it.
+    #[tokio::test]
+    async fn upload_pack_writes_the_assembled_bytes_on_both_paths() {
+        let mk = |n: u32| -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+            (0..n)
+                .map(|i| {
+                    let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
+                    let data: Vec<u8> = (0..128 * 1024)
+                        .map(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            x as u8
+                        })
+                        .collect();
+                    (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
+                })
+                .collect()
+        };
+        for (n, multipart) in [(3u32, false), (48, true)] {
+            let blocks = mk(n);
+            let estimated = crate::block::pack::PACK_HEADER_SIZE + blocks.iter().map(|b| b.2.len()).sum::<usize>();
+            assert_eq!(estimated >= ContentStore::MULTIPART_CUTOFF, multipart, "{n} blocks pick the path the test names");
+            let owned = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+            let (expected, expected_entries) = crate::block::pack::assemble_pack(owned, 131072).unwrap();
+            let store = Arc::new(InMemory::new());
+            let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "db");
+            let path = ObjectPath::from("db/p/x");
+            let entries = cs.upload_pack(&blocks, 131072, &path).await.unwrap();
+            assert_eq!(entries, expected_entries);
+            let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(got.as_ref(), expected.as_slice(), "{n} blocks (multipart: {multipart})");
         }
     }
 
