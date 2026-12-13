@@ -195,6 +195,31 @@ impl MetaStore for ObjectMetaStore {
         Ok(keys)
     }
 
+    /// One LIST page for `h/` and one per pool of `exports/` (the pools are one delimiter LIST): an existence test, never a scan. At most
+    /// 1 + ceil(pools / 1000) + pools requests, each stopped after its first key.
+    async fn any_head(&self) -> Result<bool> {
+        let any = |under: Path| async move {
+            let mut s = self.store.list(Some(&under));
+            match s.next().await {
+                None => Ok(false),
+                Some(Ok(_)) => Ok(true),
+                Some(Err(e)) => Err(ambiguous("object", "list", e)),
+            }
+        };
+        let join = |parts: &[&str]| -> Path { self.base.parts().chain(parts.iter().map(|p| object_store::path::PathPart::from(*p))).collect() };
+        if any(join(&["h"])).await? {
+            return Ok(true);
+        }
+        let pools = self.store.list_with_delimiter(Some(&join(&["exports"]))).await.map_err(|e| ambiguous("object", "list", e))?;
+        for pool in pools.common_prefixes {
+            let Some(name) = pool.filename() else { continue };
+            if any(join(&["exports", name, "h"])).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn backend(&self) -> &'static str {
         "object"
     }
