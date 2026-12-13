@@ -388,6 +388,8 @@ struct State {
 pub struct Committed {
     /// The head's `published` after the commit: the slot of this commit.
     pub published: u64,
+    /// The head's `cut_hw` after the commit: a cut's W-cut leaves it at or above its slot (`cut_plan` refuses a commit that did not).
+    pub cut_hw: u64,
     pub ver: u64,
     /// The token the head holds now (the sync decides `tok'`).
     pub tok: u128,
@@ -748,7 +750,7 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     let ver = o.head().ver;
                     let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
-                    let done = Committed { published: o.head().published, ver, tok: o.head().tok };
+                    let done = Committed { published: o.head().published, cut_hw: o.head().cut_hw, ver, tok: o.head().tok };
                     st.v_own = o;
                     st.etag = etag;
                     st.body = man;
@@ -771,7 +773,7 @@ impl HeadHandle {
                             }
                             if v.conflict == Conflict::Adopt {
                                 // The stored bytes are ours: the commit landed.
-                                return Ok(Committed { published: f.head().published, ver: f.head().ver, tok: f.head().tok });
+                                return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok });
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
