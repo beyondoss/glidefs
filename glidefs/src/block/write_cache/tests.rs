@@ -631,7 +631,7 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     head.tok = crate::block::fence::compose_token(4, 0);
     head.ver += 1;
     head.manifest = glidefs_kernels::head_kernel::Manifest::Inline(crate::head::content_id(&theirs_bytes));
-    let body = crate::head::Body { def: r.body.def.clone(), manifest: theirs_bytes.clone() };
+    let body = crate::head::Body { def: r.body.def.clone(), manifest: theirs_bytes.clone(), ..Default::default() };
     let key = crate::head::key_of("test");
     let ms = crate::metastore::objects::ObjectMetaStore::new(
         Arc::clone(h.content_store.object_store()),

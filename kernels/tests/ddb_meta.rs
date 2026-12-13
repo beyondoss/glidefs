@@ -147,6 +147,18 @@ fn a_moving_head_is_not_lineage_lost() {
 }
 
 #[test]
+fn a_ddb_manifest_over_8_kb_spills_and_s3_never_does() {
+    use glidefs_kernels::ddb_meta::{Form, INLINE_MAX, manifest_form};
+    assert_eq!(manifest_form(true, 0), Form::Inline);
+    assert_eq!(manifest_form(true, INLINE_MAX), Form::Inline);
+    assert_eq!(manifest_form(true, INLINE_MAX + 1), Form::Spill);
+    assert_eq!(manifest_form(true, 1_100_000), Form::Spill);
+    for len in [0, INLINE_MAX + 1, 1_100_000] {
+        assert_eq!(manifest_form(false, len), Form::Inline, "S3 holds every manifest inline");
+    }
+}
+
+#[test]
 fn the_item_is_never_written_before_the_s3_copy() {
     let ours = Rec::Is(pair(ID, Backend::Ddb));
     for item in [Rec::Absent, ours, Rec::Unreadable, Rec::Is(pair(ID + 1, Backend::Ddb))] {

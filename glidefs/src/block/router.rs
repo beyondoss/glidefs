@@ -470,6 +470,17 @@ enum Detaching {
 }
 
 /// What `claim_for_create` took.
+/// One row of `GET /api/heads`: a head and who holds it.
+#[derive(Debug, Clone)]
+pub struct HeldHead {
+    pub name: String,
+    pub ver: u64,
+    pub life: crate::head::HeadLife,
+    pub holder: u128,
+    pub class: crate::head::HeadClass,
+    pub written: bool,
+}
+
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
 /// once that is acknowledged (`attach_kernel::attach_fate`). Holds the name in `going_live` until dropped.
 pub struct PendingLive {
@@ -2745,9 +2756,13 @@ impl ExportRouter {
             // error, corruption), we MUST fail rather than start with an empty manifest: the first commit would then replace the real one and
             // lose every block reference.
             let heads = content_store.heads()?;
-            let stored = heads.read(&name).await.map_err(|e| RouterError::Manifest(format!(
-                "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
-            )))?;
+            let stored = heads.read(&name).await.map_err(|e| match e {
+                // The head names an `m/` that is gone (s9.6): the disk's block map is lost. Never start blank.
+                crate::head::Error::LineageLost => RouterError::LineageLost { name: name.clone(), source_ref: config.source.clone().unwrap_or_default() },
+                e => RouterError::Manifest(format!(
+                    "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
+                )),
+            })?;
             seen_inc = stored.as_ref().map(|r| r.head().inc);
             let stored_vm = match &stored {
                 Some(read) => {
@@ -3608,6 +3623,22 @@ impl ExportRouter {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn content_store_for_test(&self, pool: &str) -> Arc<ContentStore> {
         self.content_store_for_prefix(pool)
+    }
+
+    /// Every head in `pool` whose holder is `node` (the high half of `head.holder`): the listing of the head store plus one GET per head (T4.14
+    /// r17), no index. A head that vanishes between the listing and its read is skipped (it was purged: not held). A store failure is an error.
+    pub async fn heads_held_by(&self, pool: &str, node: u64) -> Result<Vec<HeldHead>, RouterError> {
+        let heads = self.content_store_for_prefix(pool).heads().map_err(|e| RouterError::Manifest(format!("head store: {e}")))?;
+        let map = |e: crate::head::Error| RouterError::Manifest(format!("head store: {e}"));
+        let mut out = Vec::new();
+        for name in heads.names().await.map_err(map)? {
+            let Some(r) = heads.read(&name).await.map_err(map)? else { continue };
+            let h = r.head();
+            if (h.holder >> 64) as u64 == node {
+                out.push(HeldHead { name, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: h.cut_hw > 0 || h.indexed });
+            }
+        }
+        Ok(out)
     }
 
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {

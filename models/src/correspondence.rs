@@ -69,6 +69,10 @@ pub enum Site {
     V51Delete,
     V51WriterGet,
     V51WriterCommit,
+    V51SpillPut,
+    V51SpillGet,
+    V51SpillReread,
+    V51PairCheck,
     V51AdderGet,
     V51AdderPackPut,
     V51AdderCommit,
@@ -106,6 +110,7 @@ const LS: &str = "glidefs/src/block/lease.rs";
 const GL: &str = "kernels/src/gc_liveness.rs";
 const GP: &str = "kernels/src/gc_pass.rs";
 const HK: &str = "kernels/src/head_kernel.rs";
+const HD: &str = "glidefs/src/head.rs";
 const CV: &str = "kernels/src/copy_verdict.rs";
 const CP: &str = "kernels/src/cut_plan.rs";
 const FL: &str = "glidefs/src/block/write_cache/flush.rs";
@@ -174,6 +179,10 @@ pub fn info(s: Site) -> SiteInfo {
         V51Get => s!("v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`)", GP, "Next::Get { key }"),
         V51Delete => s!("v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE)", GP, "Next::Delete { kind: DelKind::Pack, keys }"),
         V51WriterGet => s!("v5.1 writer: GET the head it commits over (Owned head)", HK, "pub async fn attach<S: HeadStore>"),
+        V51SpillPut => s!("v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key)", HD, "self.spills.write_m(&at, &req.manifest).await?;"),
+        V51SpillGet => s!("v5.1 DynamoDB wake: GET the `m/` the head names (a 404 is `after_404`)", HD, "match objects.get(&ObjectPath::from(key.as_str())).await {"),
+        V51SpillReread => s!("v5.1 DynamoDB wake: the head read again after the `m/` answered 404; `ddb_meta::after_404` decides (Lost only if it still names the `m/`)", HD, "match after_404(now, tried) {"),
+        V51PairCheck => s!("v5.1 DynamoDB collector: the pairing check at the start of every pass (gc_pass `Next::PairCheck`)", GP, "Next::PairCheck"),
         V51WriterCommit => s!("v5.1 writer: the head CAS that drops packs (published + 1)", HK, "pub fn step_owned<P: OwnedPred>"),
         V51AdderGet => s!("v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost)", FL, "let restage = restage_plan(&stored_keys, &local);"),
         V51AdderPackPut => s!("v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes)", CS, "pub async fn put_volume_pack("),
@@ -213,7 +222,7 @@ pub const ALL: &[Site] = &{
         GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrBaseClaimPut, WrBlessSlotGet, WrBlessPut, WrMarkerConfirm,
         WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
-        PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
+        PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
         V51CutSnapshotPut, V51CutTomb, V51DeleteTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]
