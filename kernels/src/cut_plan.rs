@@ -18,9 +18,14 @@
 //! (`PutIx`, then `Done { persisted: true }`: only an indexed snapshot is reported); Refuse, or a head that cannot be read -> the tomb (`PutTomb`) and a
 //! loud `Fail::CutRefused`. An entry that cannot be written in its tries is tombed likewise; a tomb that cannot be written is `Fail::TombOwed`.
 //!
+//! A snapshot PUT that is given up on (its tries ran out, or an owned cut expired after one failed) may still land later: the request is abandoned, not
+//! cancelled. It is closed by a tomb of its slot first (`Abandon`, `AbandonExpired`): a snapshot under a tomb is no root (`gc_pass`) and is hidden from list
+//! and fork, so the collector may drop the packs it names. Only the landed tomb ends the cut (`Done { persisted: false }`, or `Fail::Expired`); a tomb that
+//! cannot be written in its tries is `Fail::TombOwed`, counted and alerted ([`thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends`]).
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/cut_plan.rs` calls the real kernel red):
 //! `mut_cut_plan_snapshot_before_cut_commit`, `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`,
-//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
+//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`, `mut_cut_plan_gives_up_untombed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
 //! `mut_cut_plan_expires_early`, `mut_cut_plan_gives_up_at_once`.
 
 use crate::attempts::{next_try, Next as Retry, Site};
@@ -57,6 +62,11 @@ pub enum Phase {
     Index,
     /// The tomb PUT is in flight (the recheck refused, or the entry could not be written).
     Tomb,
+    /// The snapshot PUT was given up on (its tries ran out) and its tomb is in flight: the abandoned request may still land, and a snapshot under
+    /// a tomb is no root and is hidden, so the collector may drop the packs it names. Ends `Done { persisted: false }`.
+    Abandon,
+    /// The same, for an owned cut that expired after a failed snapshot PUT. Ends `Fail::Expired`.
+    AbandonExpired,
     Ended,
 }
 
@@ -236,11 +246,15 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
             let failed = bumped(c.failed);
             match retry_spec(failed) {
                 Retry::Again => if !ok {
-                    (ended(c), Next::Fail(Fail::Expired))
+                    (Cut { phase: Phase::AbandonExpired, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
                 } else {
                     (Cut { failed, ..c }, Next::PutSnapshot { slot: c.slot })
                 },
-                Retry::GiveUp => (ended(c), Next::Done { slot: c.slot, persisted: false }),
+                Retry::GiveUp => if cfg!(feature = "mut_cut_plan_gives_up_untombed") {
+                    (ended(c), Next::Done { slot: c.slot, persisted: false })
+                } else {
+                    (Cut { phase: Phase::Abandon, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+                },
             }
         },
         (Phase::Snapshot, Obs::Unfenced { owed }) => if owed && !cfg!(feature = "mut_cut_plan_unfenced_is_persisted") {
@@ -286,6 +300,16 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
         (Phase::Tomb, Obs::Put) => (ended(c), Next::Fail(Fail::CutRefused)),
         // A take-back is not bound by the request's age: it is retried to its tries, then owed loudly.
         (Phase::Tomb, Obs::Err) => {
+            let failed = bumped(c.failed);
+            match retry_spec(failed) {
+                Retry::Again => (Cut { failed, ..c }, Next::PutTomb { slot: c.slot }),
+                Retry::GiveUp => (ended(c), Next::Fail(Fail::TombOwed)),
+            }
+        },
+        // An abandoned snapshot PUT is closed by its tomb: the request may still land, hidden and no root. The tomb is retried to its tries, then owed loudly.
+        (Phase::Abandon, Obs::Put) => (ended(c), Next::Done { slot: c.slot, persisted: false }),
+        (Phase::AbandonExpired, Obs::Put) => (ended(c), Next::Fail(Fail::Expired)),
+        (Phase::Abandon, Obs::Err) | (Phase::AbandonExpired, Obs::Err) => {
             let failed = bumped(c.failed);
             match retry_spec(failed) {
                 Retry::Again => (Cut { failed, ..c }, Next::PutTomb { slot: c.slot }),
@@ -367,12 +391,14 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
             };
             if again {
                 if !ok {
-                    (ended_exec(c), Next::Fail(Fail::Expired))
+                    (Cut { phase: Phase::AbandonExpired, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
                 } else {
                     (Cut { failed, ..c }, Next::PutSnapshot { slot: c.slot })
                 }
-            } else {
+            } else if cfg!(feature = "mut_cut_plan_gives_up_untombed") {
                 (ended_exec(c), Next::Done { slot: c.slot, persisted: false })
+            } else {
+                (Cut { phase: Phase::Abandon, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
             }
         },
         (Phase::Snapshot, Obs::Unfenced { owed }) => if owed && !cfg!(feature = "mut_cut_plan_unfenced_is_persisted") {
@@ -424,6 +450,15 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
                 Retry::GiveUp => (ended_exec(c), Next::Fail(Fail::TombOwed)),
             }
         },
+        (Phase::Abandon, Obs::Put) => (ended_exec(c), Next::Done { slot: c.slot, persisted: false }),
+        (Phase::AbandonExpired, Obs::Put) => (ended_exec(c), Next::Fail(Fail::Expired)),
+        (Phase::Abandon, Obs::Err) | (Phase::AbandonExpired, Obs::Err) => {
+            let failed = if c.failed < u32::MAX { c.failed + 1 } else { c.failed };
+            match (if cfg!(feature = "mut_cut_plan_retries_forever") { Retry::Again } else if cfg!(feature = "mut_cut_plan_gives_up_at_once") { Retry::GiveUp } else { next_try(Site::CutSnapshotPut, failed, true) }) {
+                Retry::Again => (Cut { failed, ..c }, Next::PutTomb { slot: c.slot }),
+                Retry::GiveUp => (ended_exec(c), Next::Fail(Fail::TombOwed)),
+            }
+        },
         _ => (ended_exec(c), Next::Fail(Fail::Protocol)),
     }
 }
@@ -434,7 +469,7 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
 
 /// A cut in a phase that has put, or may put, an object holds the commit that licenses it.
 pub open spec fn inv(c: Cut) -> bool {
-    (c.phase is Marker || c.phase is Snapshot || c.phase is Recheck || c.phase is Index || c.phase is Tomb) ==> (c.slot >= 1 && c.hw >= c.slot)
+    (c.phase is Marker || c.phase is Snapshot || c.phase is Recheck || c.phase is Index || c.phase is Tomb || c.phase is Abandon || c.phase is AbandonExpired) ==> (c.slot >= 1 && c.hw >= c.slot)
 }
 
 /// Safety: no marker and no snapshot is ever emitted before the cut's own W-cut was applied with `cut_hw >= slot >= 1`, and a step keeps that.
@@ -515,6 +550,8 @@ pub open spec fn rank(c: Cut) -> int {
         Phase::Recheck => 600,
         Phase::Index => 500 + (put_bound() as int - c.failed as int),
         Phase::Tomb => 300 + (put_bound() as int - c.failed as int),
+        Phase::Abandon => 300 + (put_bound() as int - c.failed as int),
+        Phase::AbandonExpired => 300 + (put_bound() as int - c.failed as int),
         Phase::Ended => 0,
     }
 }
@@ -551,6 +588,7 @@ pub proof fn lemma_a_cut_commit_proceeds(c: Cut, published: u64, cut_hw: u64, ma
 /// Partner of `Expired`: a request inside the bound never ends as expired, and an unowned cut never does.
 pub proof fn lemma_an_unexpired_cut_is_never_expired(c: Cut, o: Obs, may_write: bool)
     requires
+        !(c.phase is AbandonExpired), // reached only from an expired write
         may_write || !c.req.owned,
     ensures
         step_spec(c, o, may_write).1 != Next::Fail(Fail::Expired),
@@ -625,6 +663,54 @@ pub proof fn lemma_a_tomb_put_retries_until_its_bound(c: Cut, may_write: bool)
         c.failed + 1 < put_bound(),
     ensures
         step_spec(c, Obs::Err, may_write).1 == (Next::PutTomb { slot: c.slot }),
+{
+}
+
+/// Safety (the late landing): a snapshot PUT is never given up on, nor left behind by an expired cut, without its tomb first. The step that gives up
+/// asks for the tomb of the slot, and only that tomb landing ends the cut (`Done { persisted: false }`, or `Fail::Expired` for an expired cut); a tomb
+/// that cannot be written is `Fail::TombOwed`, loud. So no cut ends having abandoned a snapshot PUT that may still land and is not tombed: whatever lands
+/// later is hidden and no root, and the packs it names may be collected.
+pub proof fn thm_a_given_up_snapshot_put_is_tombed_before_the_cut_ends(c: Cut, may_write: bool)
+    requires
+        c.phase is Snapshot,
+        c.failed + 1 >= put_bound(),
+        may_write || !c.req.owned,
+    ensures
+        step_spec(c, Obs::Err, may_write).1 == (Next::PutTomb { slot: c.slot }),
+        step_spec(step_spec(c, Obs::Err, may_write).0, Obs::Put, may_write).1 == (Next::Done { slot: c.slot, persisted: false }),
+{
+}
+
+/// The same for an owned cut past its bound: a failed snapshot PUT is tombed, and the cut then ends expired.
+pub proof fn thm_an_expired_cut_tombs_its_failed_snapshot_put(c: Cut)
+    requires
+        c.phase is Snapshot,
+        c.req.owned,
+        c.failed + 1 < put_bound(),
+    ensures
+        step_spec(c, Obs::Err, false).1 == (Next::PutTomb { slot: c.slot }),
+        step_spec(step_spec(c, Obs::Err, false).0, Obs::Put, false).1 == Next::Fail(Fail::Expired),
+{
+}
+
+/// Every step that ends a snapshot PUT's tries or the cut's right to write, from the PUT in flight, asks for a tomb, never `Done` or `Fail` at once.
+pub proof fn thm_no_failed_snapshot_put_ends_the_cut_untombed(c: Cut, may_write: bool)
+    requires
+        c.phase is Snapshot,
+    ensures
+        !(step_spec(c, Obs::Err, may_write).1 is Done),
+        step_spec(c, Obs::Err, may_write).1 != Next::Fail(Fail::Expired),
+{
+}
+
+/// Partner (liveness): the tomb of an abandoned PUT is retried to its bound, and one that lands ends the cut.
+pub proof fn lemma_an_abandon_tomb_retries_until_its_bound(c: Cut, may_write: bool)
+    requires
+        c.phase is Abandon,
+        c.failed + 1 < put_bound(),
+    ensures
+        step_spec(c, Obs::Err, may_write).1 == (Next::PutTomb { slot: c.slot }),
+        step_spec(c, Obs::Put, may_write).1 == (Next::Done { slot: c.slot, persisted: false }),
 {
 }
 

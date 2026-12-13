@@ -513,14 +513,12 @@ impl Cutter {
                     _ => Cutter { plan, ..self.at(Cpc::Done) },
                 }
             }
-            (Cpc::Put, _) => {
-                // A refused create-only PUT: `cut_plan` sends it again until its bound, then reports the snapshot not persisted.
-                let (plan, next) = cp::step(self.plan, cp::Obs::Err, true);
-                match next {
-                    cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
-                    _ => Cutter { plan, ..self.at(Cpc::Done) },
-                }
-            }
+            // A refused create-only PUT: `cut_plan` sends it again until its bound, then tombs the slot (the abandoned PUT may still land).
+            (Cpc::Put, _) => self.after_err(),
+            // A tomb that landed, or that was already there, ends the cut as the plan says (`Fail::CutRefused` after a refused recheck, `Done` after a
+            // given-up PUT); any other answer is a failed try.
+            (Cpc::Tomb, Reply::PutOk { .. } | Reply::Refused) => Cutter { plan: cp::step(self.plan, cp::Obs::Put, true).0, ..self.at(Cpc::Done) },
+            (Cpc::Tomb, _) => self.after_err(),
             (Cpc::Recheck, r) => {
                 let (inc0, published0, packs0) = self.commit.expect("a cut commit");
                 let head = match r {
@@ -545,6 +543,23 @@ impl Cutter {
             }
             (Cpc::Tomb, _) => self.at(Cpc::Done),
             (Cpc::Done, _) => self.clone(),
+        }
+    }
+    /// A call of the cut that failed or whose answer was lost (a timeout leaves the request in flight, so it may still land): the plan's next move.
+    fn after_err(&self) -> Cutter {
+        let (plan, next) = cp::step(self.plan, cp::Obs::Err, true);
+        match next {
+            cp::Next::PutSnapshot { .. } => Cutter { plan, ..self.at(Cpc::Put) },
+            cp::Next::PutTomb { .. } => Cutter { plan, ..self.at(Cpc::Tomb) },
+            cp::Next::Recheck => Cutter { plan, ..self.at(Cpc::Recheck) },
+            _ => Cutter { plan, ..self.at(Cpc::Done) },
+        }
+    }
+    /// The answer of the cut's call was lost: the plan takes it as a failed try (a W-cut or a PUT that may have landed is not undone).
+    fn on_ambiguous(&self) -> Cutter {
+        match self.pc {
+            Cpc::Get | Cpc::Done => self.at(Cpc::Done),
+            Cpc::Cut { .. } | Cpc::Put | Cpc::Recheck | Cpc::Tomb => self.after_err(),
         }
     }
 }
@@ -1119,7 +1134,7 @@ impl Actor for Role {
             // committed, so nothing is owed to it).
             Role::Writer(a) => Role::Writer(Writer { pc: Wpc::Get, ..a.clone() }),
             Role::Adder(a) => Role::Adder(Adder { pc: Apc::Get, ..a.clone() }),
-            Role::Cutter(a) => Role::Cutter(Cutter { pc: Cpc::Done, ..a.clone() }),
+            Role::Cutter(a) => Role::Cutter(a.on_ambiguous()),
             Role::Forker(a) => Role::Forker(Forker { pc: Fpc::Done, ..a.clone() }),
             Role::Purger(a) => Role::Purger(a.restarted()),
             // An unanswered delete is read again next pass: the reaper reads the head afresh.
@@ -1234,13 +1249,6 @@ impl Actor for Role {
             _ => self.clone(),
         }
     }
-
-    fn committed_snapshot(&self) -> Option<(u8, u8)> {
-        match self {
-            Role::Cutter(a) if a.ok => Some((a.vol, a.seq())),
-            _ => None,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1322,6 +1330,16 @@ pub fn cut_in_flight(only_p1: bool) -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![Collector::new(1), Cutter::new(1), Writer::new(1, bit(0))];
     scenario(store, actors, bounds(only_p1))
+}
+
+/// A cut whose snapshot PUT is given up on (every try times out, `attempts::Site::CutSnapshotPut` = 3) while the volume's guest drops the pack and the
+/// collector passes: the abandoned requests stay in flight and one may land at any time, after the collector deleted the pack. `cut_plan` tombs the slot
+/// before it ends the cut (`Phase::Abandon`), and the tomb hides whatever lands, so no root names the missing pack (P1). Red under
+/// `mut_cut_plan_gives_up_untombed`.
+pub fn late_cut_put() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    let actors = vec![Collector::new(1), Cutter::new(1), Writer::new(1, bit(0))];
+    scenario(store, actors, Bounds { kills: 0, timeouts: 3, page: 2, liveness: false, only_p1: true })
 }
 
 /// A writer that drops the pack and a fork of a snapshot cut before: no chain.

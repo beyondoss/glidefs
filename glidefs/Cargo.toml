@@ -562,6 +562,7 @@ mut_cut_plan_unfenced_is_persisted = ["glidefs-kernels/mut_cut_plan_unfenced_is_
 mut_cut_plan_refuses_a_cut_commit = ["glidefs-kernels/mut_cut_plan_refuses_a_cut_commit"]
 mut_cut_plan_expires_early = ["glidefs-kernels/mut_cut_plan_expires_early"]
 mut_cut_plan_gives_up_at_once = ["glidefs-kernels/mut_cut_plan_gives_up_at_once"]
+mut_cut_plan_gives_up_untombed = ["glidefs-kernels/mut_cut_plan_gives_up_untombed"]
 mut_cut_plan_recheck_tombs_a_clean_cut = ["glidefs-kernels/mut_cut_plan_recheck_tombs_a_clean_cut"]
 mut_snapshot_delete_ix_before_tomb = ["glidefs-kernels/mut_snapshot_delete_ix_before_tomb"]
 mut_snapshot_delete_markers_before_ix = ["glidefs-kernels/mut_snapshot_delete_markers_before_ix"]

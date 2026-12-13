@@ -45,6 +45,14 @@ fn a_single_evacuation_loses_no_pack() {
     green("one evacuation", v51::evacuation(true));
 }
 
+/// DESIGN-v5.2-delta T2.2: a cut whose snapshot PUT times out and is given up on may still land later, after the collector judged the pack it names
+/// unreferenced and deleted it. `cut_plan` tombs the slot before it gives the cut up, so what lands is hidden (no root, and an owned retry does not answer
+/// it): no pack a landed snapshot names is collected (P1) with the PUT's three tries all timing out. Red under `glidefs-kernels/mut_cut_plan_gives_up_untombed`.
+#[test]
+fn a_cut_put_that_lands_after_the_cut_gave_up_loses_no_pack() {
+    green("late cut put", v51::late_cut_put());
+}
+
 #[test]
 fn controls_a_pass_with_no_chain_loses_no_pack() {
     green("no chain", v51::control_no_chain());
