@@ -5215,7 +5215,7 @@ mod tests {
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
     const BUDGET_WARM: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
+        ("create from a base", (3, 0, 2, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (0, 0, 1, 0, 0)),
@@ -5224,7 +5224,7 @@ mod tests {
         ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
+        ("create from a base", (3, 0, 2, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (0, 0, 1, 0, 0)),
