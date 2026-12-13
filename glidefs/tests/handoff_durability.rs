@@ -313,6 +313,9 @@ impl MinioFixture {
             "creating bucket {}",
             Self::BUCKET
         );
+        // MinIO ignores `If-Match` on DELETE (checked against RELEASE.2026-12-10), and the daemon refuses to start on a store that does
+        // (storage layout v5.2, clause C3). The daemons talk to MinIO through a proxy that gives its DELETE the clause.
+        fixture.endpoint = cond_delete_proxy::spawn(&fixture.endpoint)?;
         Ok(fixture)
     }
 
@@ -323,6 +326,123 @@ impl MinioFixture {
             bucket = Self::BUCKET,
             endpoint = self.endpoint
         )
+    }
+}
+
+/// A proxy in front of MinIO that enforces `If-Match` on DELETE (clause C3): the DELETE goes through only when the object's ETag is the one
+/// named, else 412 and the object stays. Every other request is forwarded as it came (the client's SigV4 signature covers its own `Host`,
+/// which is kept). The check is a HEAD then a DELETE, not one atomic step: enough for a fixture with one writer per key, which is all the
+/// handoff tests have. It runs on its own thread and runtime, so a test that blocks its own runtime does not stall the daemons.
+mod cond_delete_proxy {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    const KEY: &str = "minioadmin";
+    const SECRET: &str = "minioadmin";
+
+    struct Upstream {
+        base: String,
+        client: reqwest::Client,
+    }
+
+    /// Serve on a free loopback port; the returned URL is the proxy's.
+    pub fn spawn(upstream: &str) -> anyhow::Result<String> {
+        let up = Arc::new(Upstream { base: upstream.trim_end_matches('/').to_string(), client: reqwest::Client::new() });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        std::thread::Builder::new().name("cond-delete-proxy".into()).spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("proxy runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("proxy listener");
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else { continue };
+                    let up = Arc::clone(&up);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req| handle(Arc::clone(&up), req));
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
+                    });
+                }
+            });
+        })?;
+        Ok(format!("http://{addr}"))
+    }
+
+    fn reply(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+        Response::builder().status(status).body(Full::new(Bytes::from_static(body.as_bytes()))).expect("response")
+    }
+
+    async fn handle(up: Arc<Upstream>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+        Ok(forward(&up, req).await.unwrap_or_else(|e| {
+            eprintln!("cond-delete-proxy: {e}");
+            reply(StatusCode::BAD_GATEWAY, "proxy error")
+        }))
+    }
+
+    /// The ETag of `path`, by a HEAD signed with the fixture's credentials; `None` when the object is absent.
+    async fn etag_of(up: &Upstream, path_and_query: &str) -> anyhow::Result<Option<String>> {
+        let url = format!("{}{}", up.base, path_and_query);
+        let mut head = object_store::client::HttpRequest::new(object_store::client::HttpRequestBody::empty());
+        *head.method_mut() = http::Method::HEAD;
+        *head.uri_mut() = url.parse()?;
+        let cred = object_store::aws::AwsCredential { key_id: KEY.into(), secret_key: SECRET.into(), token: None };
+        object_store::aws::AwsAuthorizer::new(&cred, "s3", "us-east-1").authorize(&mut head, None);
+        let mut rb = up.client.head(&url);
+        for (k, v) in head.headers() {
+            rb = rb.header(k, v);
+        }
+        let resp = rb.send().await?;
+        match resp.status() {
+            s if s == StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(resp.headers().get(http::header::ETAG).and_then(|v| v.to_str().ok()).map(|v| v.trim_matches('"').to_string())),
+            s => anyhow::bail!("HEAD {path_and_query}: {s}"),
+        }
+    }
+
+    async fn forward(up: &Upstream, req: Request<Incoming>) -> anyhow::Result<Response<Full<Bytes>>> {
+        let (parts, body) = req.into_parts();
+        let body = body.collect().await?.to_bytes();
+        let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+        if parts.method == http::Method::DELETE
+            && let Some(want) = parts.headers.get(http::header::IF_MATCH).and_then(|v| v.to_str().ok())
+        {
+            let want = want.trim_matches('"');
+            if let Some(have) = etag_of(up, &path_and_query).await?
+                && have != want
+            {
+                return Ok(reply(StatusCode::PRECONDITION_FAILED, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>"));
+            }
+        }
+        let mut rb = up.client.request(parts.method.clone(), format!("{}{}", up.base, path_and_query));
+        for (k, v) in &parts.headers {
+            if k == http::header::CONNECTION || k == http::header::TRANSFER_ENCODING || k == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            rb = rb.header(k, v);
+        }
+        let resp = rb.body(body).send().await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await?;
+        let mut out = Response::builder().status(status);
+        for (k, v) in &headers {
+            if k == http::header::CONNECTION || k == http::header::TRANSFER_ENCODING || k == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            out = out.header(k, v);
+        }
+        // A HEAD's body is empty but its Content-Length is the object's: hyper sets it from the body, so a HEAD keeps the header only through this one.
+        if parts.method == http::Method::HEAD
+            && let Some(len) = headers.get(http::header::CONTENT_LENGTH)
+        {
+            out = out.header(http::header::CONTENT_LENGTH, len);
+        }
+        Ok(out.body(Full::new(bytes))?)
     }
 }
 

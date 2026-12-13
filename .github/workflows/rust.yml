@@ -585,13 +585,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prove the kernels
         run: scripts/verify-kernels.sh
-      # The mutants a Verus proof must go red under are the registry's `y` rows (scripts/gates/mutants.tsv), never a list written here
-      # (gate-mutants.py CI-HAND-LIST). The Rust-test half of each mutant is scripts/gates/sweep-mutants.sh, on AWS before a PR lands.
-      - name: Each Verus-swept mutation goes red
-        run: |
-          awk -F'\t' '!/^#/ && $2=="y" {print $1}' scripts/gates/mutants.tsv | while read -r f; do
-            if scripts/verify-kernels.sh --features "$f"; then echo "mutation $f verified: the proof is vacuous"; exit 1; fi
-          done
       - uses: dtolnay/rust-toolchain@stable
       - name: Kernel tests
         run: cargo test -p glidefs-kernels
+
+  # The mutants a Verus proof must go red under are the registry's `y` rows (scripts/gates/mutants.tsv), never a list written here
+  # (gate-mutants.py CI-HAND-LIST). One verification per mutant, so the rows are dealt out over shards (row N goes to shard N mod 8) to keep the
+  # wall time down; every row is checked by exactly one shard. The Rust-test half of each mutant is scripts/gates/sweep-mutants.sh, on AWS before a PR lands.
+  verus-mutants:
+    name: Verus mutants (shard ${{ matrix.shard }} of 8)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Each Verus-swept mutation goes red
+        run: |
+          awk -F'\t' -v shard=${{ matrix.shard }} '!/^#/ && $2=="y" { if (n++ % 8 == shard) print $1 }' scripts/gates/mutants.tsv | while read -r f; do
+            if scripts/verify-kernels.sh --features "$f"; then echo "mutation $f verified: the proof is vacuous"; exit 1; fi
+          done
