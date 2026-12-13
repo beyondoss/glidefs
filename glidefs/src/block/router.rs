@@ -7306,6 +7306,29 @@ mod tests {
         assert_eq!(names, vec!["local-a".to_string(), "local-b".to_string()]);
     }
 
+    /// Boot recovers a mapped export from the pool this node recorded for it (`{name}.pool`) and the head there, and only from them: a mapped
+    /// name with no pool record recovers nothing (counted by its warning, never guessed to live in the pool of its own name), and the
+    /// record of another pool is read at that pool (red under `mut_boot_guesses_pool`).
+    #[tokio::test]
+    async fn a_device_with_no_pool_record_recovers_nothing_and_never_guesses_the_pool() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        let mut custom = test_export_config("in-pool");
+        custom.s3_prefix = Some("poolx".to_string());
+        router.create_export(custom, false, None, None).await.unwrap();
+        router.create_export(test_export_config("by-name"), false, None, None).await.unwrap();
+        std::fs::write(temp_dir.path().join("ublk_devices.json"), r#"{"in-pool":1,"by-name":2}"#).unwrap();
+
+        let mut names: Vec<_> = router.discover_local_exports().await.unwrap().configs.into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["by-name", "in-pool"], "the pool records name the heads");
+
+        // The record of `by-name` is lost: its head stands in the pool of its own name, which no record says.
+        std::fs::remove_file(temp_dir.path().join("by-name.pool")).unwrap();
+        let names: Vec<_> = router.discover_local_exports().await.unwrap().configs.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["in-pool"], "a pool is never guessed from the name");
+    }
+
     /// A restart finds what the maps recorded: both device maps written by the atomic writer (`device_map::write_file`, the ublk and the
     /// nbd manager's), with a temporary file a crashed write left beside them, recover exactly their exports.
     #[tokio::test]

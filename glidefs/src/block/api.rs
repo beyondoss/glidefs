@@ -2536,6 +2536,74 @@ mod tests {
         assert!(!keys.iter().any(|k| k.ends_with("export.json")), "no export.json exists: {keys:?}");
     }
 
+    /// A create PUT that finds its own head on another node (its reply was lost, or it is redelivered) adopts it: the same `{pool, inc}`, 200,
+    /// and no second head (T4.2). A create of another definition under the name is `409 name_exists:`, never adopted
+    /// (red under `mut_create_retry_adopts_other`).
+    #[tokio::test]
+    async fn a_create_onto_another_definition_is_name_exists_and_its_own_is_adopted() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (ta, tb) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&ta, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&tb, Arc::clone(&shared)).await;
+        let first = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = body_json(first).await;
+        assert_eq!(request(&node_a, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+
+        // The retry lands on another node: its own head, adopted.
+        let retry = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert!(retry.status().is_success(), "{}", retry.status());
+        let retry = body_json(retry).await;
+        assert_eq!((&retry["pool"], &retry["inc"]), (&first["pool"], &first["inc"]), "the adopt answers the head's own record");
+        assert_eq!(request(&node_b, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+
+        // Another definition under the same name is another volume.
+        let other = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.02}"#)).await;
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+        assert!(body_json(other).await["error"].as_str().unwrap().starts_with("name_exists:"));
+        assert!(node_a.get_export_info("vol1").await.is_none(), "a refused create attaches nothing");
+    }
+
+    /// A create onto its own head while a purge claims it waits: `503` with `Retry-After`, nothing written (T4.2; red under `mut_create_adopts_purging`).
+    #[tokio::test]
+    async fn a_create_onto_a_purging_head_is_retry_later() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (ta, tb) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&ta, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&tb, Arc::clone(&shared)).await;
+        let first = body_json(request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        assert_eq!(request(&node_a, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+        let cs = crate::block::content_store::ContentStore::new(Arc::clone(&shared), "test/exports/vol1");
+        let inc = parse_inc(first["inc"].as_str().unwrap()).unwrap();
+        cs.heads().unwrap().claim("vol1", inc).await.unwrap();
+
+        let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()), Some("1"));
+        assert!(body_json(resp).await["error"].as_str().unwrap().starts_with("retry_later:"));
+        assert!(node_b.get_export_info("vol1").await.is_none());
+    }
+
+    /// A volume source (`from=volume:V`) is the caller's record of V: its `{from_pool, from_inc}`. The head at another incarnation is not the
+    /// source (`404 source_not_found:`), and a request with no record is `400` (red under `mut_volume_source_ignores_inc`).
+    #[tokio::test]
+    async fn a_volume_source_at_another_incarnation_is_not_found() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let src = body_json(request(&router, Method::PUT, "/api/exports/src", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let (pool, inc) = (src["pool"].as_str().unwrap().to_string(), src["inc"].as_str().unwrap().to_string());
+        let body = r#"{"size_gb": 0.01, "from": "volume:src"}"#;
+        let none = request(&router, Method::PUT, "/api/exports/child0", Some(body)).await;
+        assert_eq!(none.status(), StatusCode::BAD_REQUEST, "a volume source carries its record");
+        let other = inc_hex(parse_inc(&inc).unwrap() ^ 1);
+        let stale = request(&router, Method::PUT, &format!("/api/exports/child1?from_pool={pool}&from_inc={other}"), Some(body)).await;
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        assert!(router.get_export_info("child1").await.is_none());
+        let ok = request(&router, Method::PUT, &format!("/api/exports/child2?from_pool={pool}&from_inc={inc}"), Some(body)).await;
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        assert_eq!(body_json(ok).await["pool"], pool.as_str(), "the fork lives in its source's pool");
+    }
+
     /// An evacuated source's release: node A's export is superseded by node B's
     /// newer fence token. A drain answers a typed 409 `superseded:` (not a 500),
     /// the retained delete releases the export promptly instead of retrying a
