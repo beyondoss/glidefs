@@ -5,7 +5,8 @@
 
 /// Generate S3 key for a manifest: "manifests/{name}"
 pub fn manifest_s3_key(name: &str) -> String {
-    format!("manifests/{name}")
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Manifest, h: 0, vol: b"", inc: 0, tok: 0, seq: 0, cid: 0, x: name.as_bytes() })
 }
 
 /// Generate S3 key for a versioned snapshot: "snapshots/{name}/{sequence:020}"
@@ -76,6 +77,17 @@ mod tests {
     #[test]
     fn test_manifest_s3_key() {
         assert_eq!(manifest_s3_key("my-vm"), "manifests/my-vm");
+        assert_eq!(manifest_s3_key("bases/b1.boot-set"), "manifests/bases/b1.boot-set");
+    }
+
+    /// A manifest key is the key `key_grammar` parses back to its family and name.
+    #[test]
+    fn a_manifest_key_parses_back_through_the_grammar() {
+        use glidefs_kernels::key_grammar::{Fam, parse};
+        let k = format!("db/{}", manifest_s3_key("my-vm"));
+        let p = parse(b"db", b"db", k.as_bytes());
+        assert!(matches!(p.fam, Fam::Manifest), "{k}");
+        assert_eq!(p.x_of(k.as_bytes()), b"my-vm");
     }
 
     #[test]
