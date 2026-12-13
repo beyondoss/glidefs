@@ -9,6 +9,8 @@
 //!   ever names it again.
 //! * P5 monotone counters: a key's etags only grow, and the versions the store has issued never fall.
 //! * P6 a `Creating` head younger than the reap margin is never deleted by the reaper (`Note::Reaped`): a create in flight is not reaped.
+//! * P7 no two cuts of one volume name the same snapshot seq; P8 a cut's seq is above every earlier cut's of its volume, across relocations and
+//!   crashed cuts (`Note::Cut`, the cut's seq is `head_kernel::cut_slot`).
 //! * L1 (liveness hook, `Bounds::liveness`): along every run that ends, no stored pack is left that nothing names, holds or marks.
 use crate::store::{Body, Op, PackSet, Reply, Store};
 use std::collections::BTreeSet;
@@ -17,6 +19,8 @@ pub const P3: u8 = 1;
 pub const P4: u8 = 2;
 pub const P5: u8 = 4;
 pub const P6: u8 = 8;
+pub const P7: u8 = 16;
+pub const P8: u8 = 32;
 
 /// What an actor tells the recorder after an acknowledged step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -29,6 +33,8 @@ pub enum Note {
     Purged { vol: u8 },
     /// The reaper deleted a `Creating` head whose age it judged to be `age_ms`.
     Reaped { age_ms: u64 },
+    /// A cut of `vol` committed its W-cut and named its snapshot `seq` (`head_kernel::cut_slot`).
+    Cut { vol: u8, seq: u8 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -36,6 +42,8 @@ pub struct Recorder {
     pub violations: u8,
     acked: BTreeSet<(u8, u8)>,
     dead_seen: PackSet,
+    /// Every `(volume, seq)` a cut named, deleted snapshots included.
+    cuts: BTreeSet<(u8, u8)>,
 }
 
 impl Recorder {
@@ -53,6 +61,14 @@ impl Recorder {
             Note::Acked { vol, packs } => self.acked.extend((0..16u8).filter(|p| packs >> p & 1 == 1).map(|p| (vol, p))),
             Note::Dropped { vol, packs } => self.acked.retain(|(v, p)| !(*v == vol && packs >> p & 1 == 1)),
             Note::Purged { vol } => self.acked.retain(|(v, _)| *v != vol),
+            Note::Cut { vol, seq } => {
+                if self.cuts.iter().any(|&(v, s)| v == vol && s == seq) {
+                    self.violations |= P7;
+                } else if self.cuts.iter().any(|&(v, s)| v == vol && s > seq) {
+                    self.violations |= P8;
+                }
+                self.cuts.insert((vol, seq));
+            }
             Note::Reaped { age_ms } => {
                 if age_ms < glidefs_kernels::gc_liveness::CREATING_REAP_MS {
                     self.violations |= P6;

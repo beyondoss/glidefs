@@ -82,12 +82,12 @@ async fn drop_scratch_manifest<T>(content_store: &ContentStore, db_path: &str, d
     crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, device_name)
 }
 
-/// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
+/// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`) or one that reads as a key family: the router's rule (`validate_export_name`).
 fn check_base_name(name: &str) -> Result<()> {
-    if !glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+    if !glidefs_kernels::key_grammar::vol_name_admitted(name.as_bytes()) {
         anyhow::bail!(
             "invalid base name {name:?}: 1-128 letters, digits, '-', '_' or '.', starting with a letter or digit, \
-             not ending in .boot-set, .boot-set.meta, .runspec or .hot-set"
+             not ending in .boot-set, .boot-set.meta, .runspec or .hot-set, not a key family's name"
         );
     }
     Ok(())
@@ -924,6 +924,19 @@ mod tests {
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
     use object_store::ObjectStore;
+
+    /// A base name the router refuses is refused by the CLI bless (one rule, `key_grammar::vol_name_admitted`).
+    #[test]
+    fn a_name_the_router_refuses_is_refused_by_cli_bless() {
+        for name in ["h", "p", "manifests", "ix", "gc.pass", "x.boot-set", "bless-oci-x", "", "a/b", ".a"] {
+            assert!(crate::block::router::validate_export_name(name).is_err(), "{name}: the router refuses it");
+            assert!(check_base_name(name).is_err(), "{name}: CLI bless must refuse it too");
+        }
+        for name in ["alpine", "ubuntu-22.04", "ixx", "base_1"] {
+            assert!(crate::block::router::validate_export_name(name).is_ok(), "{name}");
+            assert!(check_base_name(name).is_ok(), "{name}");
+        }
+    }
 
     #[test]
     fn deterministic_uuid_is_stable_and_content_addressed() {
