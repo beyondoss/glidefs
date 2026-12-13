@@ -206,6 +206,7 @@ mut_json_deleted_is_conflict	y	kernels	-
 mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_keymap_insert_drops	y	kernels	-
+mut_image_kind_unchecked	-	glidefs:an_image_entry_of_the_wrong_kind_is_refused	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
@@ -372,6 +373,7 @@ mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	glidefs:the_s3_delete_signs_if_match	-
 mut_tag_fork_skips_recheck	y	kernels	-
 mut_tag_replaces_base_entry	y	kernels	-
+mut_tag_source_accepted	-	glidefs:a_tag_is_not_a_create_source	-
 mut_takeback_forgotten	-	glidefs:a_failed_take_back_is_owed_counted_and_removed_on_retry	-
 mut_teardown_closes_before_delete	y	kernels	-
 mut_teardown_deletes_unstopped	-	kernels	-

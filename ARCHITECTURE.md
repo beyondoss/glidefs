@@ -174,7 +174,7 @@ Each pack is self-describing — the block index is a footer (trailer → index 
 | Snapshot | An explicit, versioned copy of an export's VolumeManifest stored at a stable S3 key. Never overwritten by background syncs. Pinned in S3 until explicitly deleted. | Not the same as a background `sync_manifest` — background syncs update `manifests/{name}` and do NOT create versioned snapshot keys |
 | Fork | A new export whose VolumeManifest is copied from a parent's. The fork starts with an empty local SparseStateMap; unwritten blocks resolve through VolumeManifest → PackIndexCache → S3. | Not a full copy — parent pack files are never duplicated |
 | Snapshot Sequence | A monotonic counter (`u64`) that increments on every flush. | Not a timestamp — purely an ordering counter |
-| Manifest Tag | A named alias for a VolumeManifest, stored at `manifests/{tag}`. Forkable by name. | Not a snapshot sequence — not versioned; overwriting updates the pointer. A tag equal to the export's own name is its live manifest: it is replaced If-Match on the version the writer holds and the cache holds the ETag the store returns |
+| Manifest Tag | A named alias for a VolumeManifest, stored at `manifests/{tag}`. NOT a create source and has no `index/images` entry: `from: image:<n>` resolves only a base (`bases/` manifest; any other entry is refused 400, `resolve_source`), so a retried create meets the manifest it first met. | Not a snapshot sequence — not versioned; overwriting updates the pointer. A tag equal to the export's own name is its live manifest: it is replaced If-Match on the version the writer holds and the cache holds the ETag the store returns |
 | File Rotation | After flush, blocks are evicted (SYNCING→NOT_PRESENT) and the flushing file is deleted. Local SSD is a bounded write-back buffer. Reads for evicted blocks go through CleanCache → S3. | Not optional — this is the only storage mode. CLEAN state exists only transiently during migration from older metadata |
 
 ## S3 Object Layout
@@ -920,7 +920,7 @@ basis for dead-node recovery: kill the node holding a mapping, the bytes stay ad
 | Index | Key | S3 location | Resolves a… | Written by |
 |-------|-----|-------------|-------------|------------|
 | **Volume** | volume name | `{db_path}/exports/{name}/export.json` | `volume:<name>` → `(pool, manifests/{name})` | every create/fork/re-attach (`save_export`) |
-| **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})` | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::put_image_entry`) |
+| **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})`; the entry stores its `kind` (`base` or `tag`, CT 3.12) and a read or write of an entry whose kind is not its manifest's (`bases/` prefix) is refused (`ImageEntry::check`); an entry with no `kind` is not read | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::put_image_entry`) |
 | **Snapshot** | `{volume}@{seq}` | `{db_path}/index/snapshots/{id}.json` | `snapshot:<id>` → `(pool, volume, sequence)` | `snapshot_export` (`save_snapshot_entry`) |
 
 A create/fork request carries a logical `from` ref (`FromRef`, `block/registry.rs`); the
