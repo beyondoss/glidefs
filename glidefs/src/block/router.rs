@@ -5,7 +5,7 @@
 //! Supports dynamic export creation/removal for microVM scale-to-zero and live migration.
 
 use crate::block::cache::BlockCache;
-use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, cached_source_serves, get_json_object};
+use crate::block::content_store::{ContentStore, ForkSource, StoreObject, fork_entry, fork_manifest, fork_source_read, fork_source_verdict, SourceHead, cached_source_serves, get_json_object};
 use glidefs_kernels::attempts::{backoff_after, bound, next_try, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
 use glidefs_kernels::copy_verdict::Verdict as CopyVerdict;
 use crate::block::content_store::BaseCreate;
@@ -1791,6 +1791,7 @@ impl ExportRouter {
 
     /// Persist an image-index entry (idempotent).
     pub async fn save_image_entry(&self, entry: &ImageEntry) -> Result<(), RouterError> {
+        entry.check().map_err(RouterError::Manifest)?;
         let path = self.index_image_path(&entry.name);
         let json = serde_json::to_vec(entry)?;
         crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
@@ -1804,7 +1805,9 @@ impl ExportRouter {
         match self.object_store.get(&path).await {
             Ok(result) => {
                 let data = result.bytes().await?;
-                Ok(Some(serde_json::from_slice(&data)?))
+                let entry: ImageEntry = serde_json::from_slice(&data)?;
+                entry.check().map_err(RouterError::Manifest)?;
+                Ok(Some(entry))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -2772,9 +2775,17 @@ impl ExportRouter {
                         None => ForkSource::Head(manifest_name),
                     };
                     let t_recheck = Instant::now();
-                    let recheck = match content_store.head_fork_source(fork_source).await {
-                        Ok(head) => head,
-                        Err(e) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
+                    // A snapshot's source is read as it is NOW: its object (a HEAD) and its volume's head (a GET), together. Nothing is assumed of
+                    // either (`fork_source_read`); a read that fails fails the fork and the child is rolled back.
+                    let (recheck, source_head) = if snapshot_sequence.is_some() {
+                        let (o, h) = tokio::join!(content_store.head_fork_source(fork_source), content_store.read_source_head(manifest_name));
+                        (o, h.map(Some))
+                    } else {
+                        (content_store.head_fork_source(fork_source).await, Ok(None))
+                    };
+                    let (recheck, source_head) = match (recheck, source_head) {
+                        (Ok(o), Ok(h)) => (o, h),
+                        (Err(e), _) | (_, Err(e)) => return Err(self.rollback_fork_child(&content_store, &name, child.inc, e.into()).await),
                     };
                     recheck_ms = t_recheck.elapsed().as_millis() as u64;
                     let cached = manifest_cache_hit == Some(true);
@@ -2782,7 +2793,7 @@ impl ExportRouter {
                     // A fork of a snapshot decides through the create kernel's recheck step (the child is `Created`, its recheck is the
                     // fresh read `fork_source_read`); a fork of a manifest through `copy_verdict` directly.
                     let refused = if snapshot_sequence.is_some() {
-                        let read = fork_source_read(source_version.as_deref(), &recheck);
+                        let read = fork_source_read(source_version.as_deref(), &recheck, source_head.unwrap_or(SourceHead::Absent));
                         let (_, act) = create_kernel::step(create_kernel::Req::Snapshot, create_kernel::Ph::Created { w: create_kernel::Witness::None }, create_kernel::Ev::Recheck(read));
                         act != create_kernel::Act::GoLive
                     } else {
@@ -3530,7 +3541,8 @@ impl ExportRouter {
         // The version of the base this attempt wrote (the PUT's ETag, or the one read back with our nonce): the only version the rollback deletes.
         let mut base_etag: Option<String> = None;
         let mut pre_existing = false;
-        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present)));
+        let source_head = content_store.read_source_head(name).await.map_err(RouterError::ContentStore)?;
+        let (mut ph, mut act) = step(start(), Ev::Source(fork_source_read(version.as_deref(), &present, source_head)));
         let outcome = loop {
             let ev = match act {
                 Act::Done(o) => break o,
@@ -3567,8 +3579,9 @@ impl ExportRouter {
                     }
                 }
                 Act::ReadSource => {
-                    let now = content_store.head_fork_source(ForkSource::Snapshot(name, sequence)).await.map_err(RouterError::ContentStore)?;
-                    Ev::Recheck(fork_source_read(version.as_deref(), &now))
+                    let (now, head) = tokio::join!(content_store.head_fork_source(ForkSource::Snapshot(name, sequence)), content_store.read_source_head(name));
+                    let (now, head) = (now.map_err(RouterError::ContentStore)?, head.map_err(RouterError::ContentStore)?);
+                    Ev::Recheck(fork_source_read(version.as_deref(), &now, head))
                 }
                 Act::IndexCas => {
                     match self.index_image(base_name, &pool, &manifest_name).await {
@@ -3635,20 +3648,20 @@ impl ExportRouter {
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
     async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
         use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
-        let entry = ImageEntry {
-            name: name.to_string(),
-            pool: pool.to_string(),
-            manifest: manifest.to_string(),
-        };
+        let entry = ImageEntry::new(name, pool, manifest);
         // The entry never changes kind and a base entry is never replaced (`promote_plan::index_plan`): a base promoted or blessed under a name a tag's
         // entry holds is refused, not written over it.
-        let kind_of = |m: &str| if m.starts_with("bases/") { Kind::Base } else { Kind::Tag };
+        // The existing entry's kind is the one it stores (CT 3.12), not one read off its manifest name.
+        let kind_of = |k: crate::block::registry::ImageKind| match k {
+            crate::block::registry::ImageKind::Base => Kind::Base,
+            crate::block::registry::ImageKind::Tag => Kind::Tag,
+        };
         let existing = self.load_image_entry(name).await?;
         let (ek, same) = match &existing {
             None => (None, false),
-            Some(e) => (Some(kind_of(&e.manifest)), e.pool == pool && e.manifest == manifest),
+            Some(e) => (Some(kind_of(e.kind)), e.pool == pool && e.manifest == manifest),
         };
-        let saved = match index_plan(kind_of(manifest), same, ek) {
+        let saved = match index_plan(kind_of(entry.kind), same, ek) {
             IxPlan::Same => Ok(()),
             IxPlan::Refuse => Err(RouterError::BaseConflict(name.to_string())),
             IxPlan::Create => {
@@ -8560,10 +8573,10 @@ mod tests {
         for t in ["rel", "src", "rel2"] {
             assert!(router.load_image_entry(t).await.unwrap().is_none(), "a tag wrote an index entry: {t}");
         }
-        router.save_image_entry(&ImageEntry { name: "old".into(), pool: "src".into(), manifest: "old".into() }).await.unwrap();
+        router.save_image_entry(&ImageEntry::new("old", "src", "old")).await.unwrap();
         let err = router.resolve_source(&FromRef::Image("old".into())).await.unwrap_err();
         assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
-        router.save_image_entry(&ImageEntry { name: "b".into(), pool: "src".into(), manifest: "bases/b".into() }).await.unwrap();
+        router.save_image_entry(&ImageEntry::new("b", "src", "bases/b")).await.unwrap();
         assert!(router.resolve_source(&FromRef::Image("b".into())).await.is_ok(), "a base is a source");
     }
 
@@ -8967,7 +8980,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         let before = router.load_image_entry("img").await.unwrap().unwrap();
         assert_eq!(before.manifest, "img", "the tag's entry names the tag");
 
@@ -9014,7 +9027,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         assert!(matches!(router.promote_snapshot_to_base("composed", snap.sequence, "img", Some("r")).await, Err(RouterError::BaseConflict(_))));
         assert_eq!(router.unindexed_bases(), 1);
         assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays, counted");
@@ -9030,7 +9043,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
+        router.save_image_entry(&ImageEntry::new("img", "composed", "img")).await.unwrap(); // a tag entry a release before this one indexed
         assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img", None).await.is_err());
         assert_eq!(router.unindexed_bases(), 0, "the rollback removed the base");
         assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base was deleted");
@@ -11066,6 +11079,28 @@ mod tests {
         let mut expected = before.clone();
         expected.remove(&src_head_key());
         assert_eq!(store.keys().await, expected, "a failed fork left its child in the store");
+    }
+
+    /// A fork of a snapshot reads its source's head (CT 3.3): a source whose head is `Purging` is refused (`ForkSourceChanged`) and the child goes, where
+    /// the fabricated read (a live head of the source's incarnation, whatever the store held) committed it. A live head forks as before. Red under
+    /// `mut_fork_source_read_fabricated`.
+    #[tokio::test]
+    async fn a_fork_of_a_purging_source_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_on(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        let snap = router.snapshot_export("src", None).await.unwrap();
+        let live = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child-live") }, false, Some("src"), Some(snap.sequence)).await;
+        assert!(live.is_ok(), "a live source forks: {live:?}");
+
+        let content_store = Arc::clone(&router.exports.get("src").unwrap().value().content_store);
+        let heads = content_store.heads().unwrap();
+        let inc = heads.read("src").await.unwrap().unwrap().head().inc;
+        heads.claim("src", inc).await.unwrap();
+        let refused = router.create_export(ExportConfig { s3_prefix: Some("src".to_string()), ..test_export_config("child-purging") }, false, Some("src"), Some(snap.sequence)).await;
+        assert!(matches!(refused, Err(RouterError::ForkSourceChanged { .. })), "a Purging source is not forked: {refused:?}");
+        assert!(heads.read("child-purging").await.unwrap().is_none(), "the refused fork's child head is rolled back");
     }
 
     /// The pass never replays a cleanup against a name that is live in this process (a re-attached volume is its owner's): the entry leaves the
