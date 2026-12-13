@@ -1016,16 +1016,15 @@ pub fn slot_lost(only_p1: bool) -> V51 {
     scenario(store, actors, bounds(only_p1))
 }
 
-/// A volume cut on one node, written to, then cut again by the node a relocation moved it to (the new holder's WAL counter restarts at 1, below every
-/// slot the first node's cut took). Each snapshot is named by its W-cut's published (`head_kernel::cut_slot`): no two cuts share a seq (P7) and the
-/// second is above the first (P8); red under `mut_cut_names_by_wal_counter`. The attach itself is not a step here: its only effect on a cut is the
-/// fresh counter, which `Cutter::on_wal` sets.
+/// A volume cut on one node and then by the node a relocation moved it to: the new holder's WAL counter restarts at 1, below the first cut's. Each
+/// snapshot is named by its W-cut's published (`head_kernel::cut_slot`): no two cuts share a seq (P7) and each is above the last (P8); red under
+/// `mut_cut_names_by_wal_counter`. The attach itself is not a step here: its only effect on a cut is the fresh counter, which `Cutter::on_wal` sets.
+/// No writer runs: an unlocked writer racing a cut is `cut_in_flight`'s scenario.
 pub fn relocated_cut() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
-        Cutter::on_wal(1, 5),          // 0: the old holder's cut
-        Writer::new(1, bit(0)),        // 1: a commit moves the head on
-        Cutter::on_wal(1, 1),          // 2: the new holder's cut, its counter restarted
+        Cutter::on_wal(1, 5), // 0: the old holder's cut
+        Cutter::on_wal(1, 1), // 1: the new holder's cut, its counter restarted
     ];
     scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: false })
 }
