@@ -187,6 +187,25 @@ impl From<ExportInfo> for ExportInfoResponse {
     }
 }
 
+/// `GET /api/heads`: the heads a holder holds.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeadsResponse {
+    pub heads: Vec<HeadRow>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HeadRow {
+    pub name: String,
+    pub ver: u64,
+    /// `creating | live | purging`.
+    pub life: String,
+    /// `<node_id>:<incarnation>`, decimal u64s (as the PUT's `holder`).
+    pub holder: String,
+    pub class: String,
+    /// Something was committed, cut or indexed under it.
+    pub written: bool,
+}
+
 /// Response for list exports.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListExportsResponse {
@@ -1078,6 +1097,41 @@ where
     }
 
     let response = match (method.clone(), path_parts.as_slice()) {
+        // GET /api/heads?pool=&node= - the heads of a pool that `node` (a u64 node id) holds. One LIST of the pool's head store and one GET per
+        // head, no index (T4.14 r17). Reads only; a store failure is 503 `retry_later`, never a short answer.
+        (Method::GET, ["api", "heads"]) => {
+            let q = record_query(&uri);
+            let node = form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).find(|(k, _)| k == "node").and_then(|(_, v)| v.parse::<u64>().ok());
+            match (q.pool.as_deref().filter(|p| valid_pool(p)), node) {
+                (None, _) => error_response(StatusCode::BAD_REQUEST, "missing_pool: GET /api/heads takes ?pool=<pool>&node=<node_id>"),
+                (_, None) => error_response(StatusCode::BAD_REQUEST, "missing_node: GET /api/heads takes ?pool=<pool>&node=<node_id> (decimal u64)"),
+                (Some(pool), Some(node)) => match router.heads_held_by(pool, node).await {
+                    Ok(rows) => json_response(
+                        StatusCode::OK,
+                        &HeadsResponse {
+                            heads: rows
+                                .into_iter()
+                                .map(|h| HeadRow {
+                                    name: h.name,
+                                    ver: h.ver,
+                                    life: format!("{:?}", h.life).to_lowercase(),
+                                    holder: format!("{}:{}", (h.holder >> 64) as u64, h.holder as u64),
+                                    class: match h.class {
+                                        crate::head::HeadClass::Instance => "instance",
+                                        crate::head::HeadClass::DataVolume => "data_volume",
+                                        crate::head::HeadClass::NodeScoped => "node_scoped",
+                                    }
+                                    .to_string(),
+                                    written: h.written,
+                                })
+                                .collect(),
+                        },
+                    ),
+                    Err(e) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("retry_later: {e}")),
+                },
+            }
+        }
+
         // GET /api/exports - List all exports
         (Method::GET, ["api", "exports"]) => {
             let exports = router.list_exports().await;
@@ -1472,7 +1526,7 @@ where
                     StatusCode::BAD_REQUEST,
                     "snapshot sequence must be a valid u64",
                 ),
-                Ok(sequence) => match router.snapshot_stored_bytes(name, record.as_ref().map_or(name, |r| r.0.as_str()), sequence).await {
+                Ok(sequence) => match router.snapshot_stored_bytes(name, record.as_ref().map_or(name, |r| r.0.as_str()), record.as_ref().map_or(0, |r| r.1), sequence).await {
                     Ok(stored_bytes) => json_response(
                         StatusCode::OK,
                         &SnapshotInfoResponse { name: name.to_string(), sequence, stored_bytes },
@@ -3275,6 +3329,26 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
+    /// `GET /api/heads?pool=&node=` lists exactly the heads that node holds, with their holder and class; a missing pool or node is 400.
+    #[tokio::test]
+    async fn the_heads_route_lists_the_heads_a_node_holds() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let a = body_json(request_raw(&router, Method::PUT, "/api/exports/va?intent=create&pool=shared&holder=1:7&class=instance", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let b = body_json(request_raw(&router, Method::PUT, "/api/exports/vb?intent=create&pool=shared&holder=2:9&class=node_scoped", Some(r#"{"size_gb": 0.01}"#)).await).await;
+        let pool = a["pool"].as_str().unwrap().to_string();
+        assert_eq!(b["pool"].as_str().unwrap(), pool, "the two volumes share the default pool");
+        let got = body_json(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}&node=1"), None).await).await;
+        let rows = got["heads"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{got}");
+        assert_eq!((rows[0]["name"].as_str(), rows[0]["holder"].as_str(), rows[0]["class"].as_str()), (Some("va"), Some("1:7"), Some("instance")));
+        assert_eq!(rows[0]["written"], false);
+        let got = body_json(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}&node=2"), None).await).await;
+        assert_eq!(got["heads"][0]["class"], "node_scoped");
+        assert_eq!(request_raw(&router, Method::GET, "/api/heads?node=1", None).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}"), None).await.status(), StatusCode::BAD_REQUEST);
+    }
+
     /// Wraps `InMemory` and fails `put_opts` when armed. Used to simulate
     /// the S3 outage that makes `save_export` return `Err` mid-PUT.
     struct PutFailingStore {
@@ -3476,8 +3550,12 @@ mod tests {
         assert!(router.unsaved_unwind_failures() >= 1, "the failure is counted");
         store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst); // the outage ends
 
-        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
-        assert!(resp.status().is_success(), "{}", resp.status());
+        // The create's token: a head the unwind could not delete is unclaimed (an uncut head takes no claim) and holds the creator's token, so a
+        // tokenless purge is fenced as it is for any held volume; the owed sweep and instd purge with the token.
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
+        let status = resp.status();
+        let body = http_body_util::BodyExt::collect(resp.into_body()).await.map(|b| b.to_bytes()).unwrap_or_default();
+        assert!(status.is_success(), "{status} {}", String::from_utf8_lossy(&body));
         assert!(keys(&store).await.is_empty(), "the purge left objects: {:?}", keys(&store).await);
     }
 
@@ -4005,7 +4083,7 @@ mod tests {
         let keys: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         // A pack the zombie uploaded before its publish was refused is garbage by the slot rule (no root names it, its incarnation has no head):
         // a purge deletes no pack (D13) and the `p/` collector reclaims it. Every other key family of the volume stays gone.
-        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && !k.contains("/p/") && k.contains("vol1")).collect();
+        let named: Vec<&String> = keys.iter().filter(|k| !k.contains("/chunks/") && !k.contains("/p/") && !k.ends_with(".purged") && k.contains("vol1")).collect();
         assert!(named.is_empty(), "no key of the purged volume is re-created: {named:?}");
         assert!(purger.read_definition("vol1", "vol1").await.unwrap().is_none());
     }
@@ -4884,15 +4962,15 @@ mod tests {
         store.reset();
         let resp = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
         assert!(resp.status().is_success(), "re-sent fork: {}", resp.status());
-        assert_eq!(store.count("GET", "index/snapshots/"), 1, "{}", store.table());
+        assert_eq!(store.count("GET", "/ix/"), 1, "{}", store.table());
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/fork1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         eprintln!("== PURGE requests ==\n{}", store.table());
         eprintln!("PURGE totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
-        // A purge lists its own two per-name prefixes (owner markers, snapshots) and never the shared `index/snapshots/` prefix.
-        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
-        assert_eq!(store.total("LIST"), 2, "{}", store.table());
+        // A never-snapshotted fork's purge takes `purge_plan`'s fast path: no LIST at all (it listed its two per-name prefixes before).
+        assert_eq!(store.count("LIST", "/ix/"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "{}", store.table());
     }
 
     /// P6a-1: a create from an index entry that names a tag is refused 400 and writes nothing.
@@ -5063,7 +5141,7 @@ mod tests {
             ublk_queues: None,
         };
         let pending = router
-            .create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None)
+            .create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None)
             .await
             .unwrap()
             .expect("a fork into a new name is deferred");
@@ -5101,7 +5179,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
         let inc = inc_hex(router.head_incarnation("vol1", "base").await.unwrap().expect("the held head"));
         let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
         let resp = request(&router, Method::PUT, &format!("/api/exports/child?intent=create&holder=1:1&class=instance&from_pool=base&from_inc={inc}"), Some(body)).await;
@@ -5112,7 +5190,7 @@ mod tests {
         let child = |n: &str| crate::config::ExportConfig { name: n.to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None };
         let e = router.create_export(child("direct"), false, Some("vol1"), None).await.unwrap_err();
         assert!(matches!(e, RouterError::SourceNotLive(_)), "volume source: {e}");
-        let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some(1)).await.unwrap_err();
+        let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some((0x7e57u128, 1))).await.unwrap_err();
         assert!(matches!(e, RouterError::SourceNotLive(_)), "snapshot of the volume: {e}");
         assert!(router.get_export_info("direct").await.is_none() && router.get_export_info("direct-snap").await.is_none());
         // Released with the head still `Creating`: the source is still refused (no hold needed). Acknowledged `Live`: the fork is answered.
@@ -5143,7 +5221,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
         for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
@@ -5170,7 +5248,7 @@ mod tests {
         router.set_lookup_gate(Some(Arc::clone(&gate)));
         let put = {
             let router = Arc::clone(&router);
-            let from = format!("snapshot:base@{}", snap.sequence);
+            let from = format!("snapshot:{}", snap.snapshot_id);
             tokio::spawn(async move {
                 let put_req: CreateVolumeRequest = serde_json::from_str(r#"{"size_gb": 0.01}"#).unwrap();
                 let from_ref = FromRef::parse(Some(&from)).unwrap();
@@ -5192,7 +5270,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
         gate.release.notify_one();
         assert_eq!(put.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE, "the export is in the map with its head Creating");
         drop(pending);
@@ -5223,7 +5301,7 @@ mod tests {
                 kind: None,
                 ublk_queues: None,
             };
-            let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+            let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
             let guard = AttachGuard::new(&router, "vol1", "nbd", false, None, Some(pending));
             (router, guard)
         });
@@ -5404,10 +5482,11 @@ mod tests {
         let store = Arc::new(CountingStore::default());
         let router = create_test_router_with_store(&temp, store.clone()).await;
         use object_store::ObjectStore as _;
-        let entry = crate::block::registry::SnapshotEntry { id: "evil@1".into(), pool: "golden".into(), volume: "bases/ubuntu".into(), sequence: 1, label: None, parent: None };
-        store.inner.put(&crate::block::registry::snapshot_index_path("test", "evil@1"), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+        let evil = crate::block::registry::snapshot_id("evil", 1, 1); // an id cannot carry a slash: the entry names the base
+        let entry = crate::block::registry::SnapshotEntry { id: evil.clone(), pool: "golden".into(), volume: "bases/ubuntu".into(), inc: 1, sequence: 1, label: None, parent: None };
+        store.inner.put(&crate::block::registry::snapshot_index_path("test", &evil).unwrap(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
         store.reset();
-        let resp = request(&router, Method::PUT, "/api/exports/vm2", Some(r#"{"size_gb": 0.01, "from": "snapshot:evil@1"}"#)).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vm2", Some(&format!(r#"{{"size_gb": 0.01, "from": "snapshot:{evil}"}}"#))).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(store.total("PUT"), 0, "a refused fork writes nothing:\n{}", store.table());
     }
@@ -5503,7 +5582,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 3, 0)),
+        ("purge, held on this node", (2, 1, 2, 2, 3, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
@@ -5514,7 +5593,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 1, 2, 3, 0)),
+        ("purge, held on this node", (2, 1, 2, 2, 3, 0)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
@@ -5624,10 +5703,10 @@ mod tests {
         eprintln!("BENCH fork PUT n=60 {rtt}ms/request: p50 {:.1} ms p95 {:.1} ms", ms[29], ms[56]);
     }
 
-    /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
-    /// `mut_purge_manifest_first` swaps the two and turns this red.
+    /// A purge deletes no snapshot object (D13): after a cut and a purge the snapshot's object is still in the store, its index entry is gone,
+    /// and the incarnation tomb says the snapshots are dead. `mut_purge_deletes_snapshot_object` (the gate) turns the gate red.
     #[tokio::test]
-    async fn a_purge_deletes_a_snapshots_index_entry_before_its_manifest() {
+    async fn a_purge_deletes_no_snapshot_object_and_puts_the_inc_tomb() {
         let temp = TempDir::new().unwrap();
         let store = Arc::new(CountingStore::default());
         let router = create_test_router_with_store(&temp, store.clone()).await;
@@ -5635,16 +5714,32 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        // The cut's sequence is its W-cut's slot: read it off the snapshot's id.
-        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        let id = body["snapshot_id"].as_str().unwrap().to_string();
-        let seq: u64 = id.rsplit('@').next().unwrap().parse().unwrap();
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let entry = store.position("DELETE", &format!("index/snapshots/vol@{seq}.json")).unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
-        let manifest = store.position("DELETE", &format!("snapshots/vol/{seq:020}")).unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
-        assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
-        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
+        use futures::TryStreamExt;
+        let keys: Vec<String> = object_store::ObjectStore::list(store.as_ref(), None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        assert!(keys.iter().any(|k| k.contains("/s/") && !k.ends_with(".purged")), "the snapshot object stays for the collector: {keys:?}");
+        assert!(keys.iter().any(|k| k.ends_with(".purged")), "the incarnation tomb: {keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("/ix/")), "the index entry went: {keys:?}");
+        assert_eq!(store.count("DELETE", "/s/"), 0, "{}", store.table());
+    }
+
+    /// A never-snapshotted volume's purge is one conditional DELETE of its head: no claim PUT, no LIST, no inc tomb
+    /// (`mut_fast_path_claims` makes it claim first and turns this red).
+    #[tokio::test]
+    async fn a_never_snapshotted_volumes_purge_is_one_delete() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(store.total("PUT"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "{}", store.table());
+        assert_eq!(store.count("DELETE", "/h/"), 1, "{}", store.table());
+        assert_eq!(store.count("DELETE", ".purged"), 0, "{}", store.table());
     }
 }

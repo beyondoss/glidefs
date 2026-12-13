@@ -547,24 +547,24 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
 
     let (cold, _keep) = fresh_index_cache().await;
     assert_eq!(
-        snapshot_stored_bytes(&cs, &cold, "sb-snap", snap).await.unwrap(),
+        snapshot_stored_bytes(&cs, &cold, "sb-snap", 0x7e57u128, snap).await.unwrap(),
         Some(5 * BS as u64),
         "the snapshot keeps its own figure"
     );
 
     // A snapshot manifest written before counts existed: computed from the indexes.
-    let data = cs.get_snapshot("sb-snap", snap).await.unwrap().unwrap();
+    let data = cs.get_snapshot("sb-snap", 0x7e57u128, snap).await.unwrap().unwrap();
     let mut legacy = VolumeManifest::deserialize(&data).unwrap();
     for e in legacy.chunks.values_mut() {
         e.live_blocks = None;
     }
-    cs.put_snapshot("sb-snap", 777, legacy.serialize().unwrap()).await.unwrap();
+    cs.put_snapshot("sb-snap", 0x7e57u128, 777, legacy.serialize().unwrap()).await.unwrap();
     let (cold2, _keep2) = fresh_index_cache().await;
-    assert_eq!(snapshot_stored_bytes(&cs, &cold2, "sb-snap", 777).await.unwrap(), Some(5 * BS as u64));
+    assert_eq!(snapshot_stored_bytes(&cs, &cold2, "sb-snap", 0x7e57u128, 777).await.unwrap(), Some(5 * BS as u64));
 
     // Absent snapshot.
     assert!(matches!(
-        snapshot_stored_bytes(&cs, &cold2, "sb-snap", 12345).await,
+        snapshot_stored_bytes(&cs, &cold2, "sb-snap", 0x7e57u128, 12345).await,
         Err(SnapshotSizeError::NotFound)
     ));
 
@@ -572,5 +572,5 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
     let packs = legacy.chunks[&0].packs.clone();
     s3.delete(&pack_key(0, packs[0])).await.unwrap();
     let (cold3, _keep3) = fresh_index_cache().await;
-    assert_eq!(snapshot_stored_bytes(&cs, &cold3, "sb-snap", 777).await.unwrap(), None);
+    assert_eq!(snapshot_stored_bytes(&cs, &cold3, "sb-snap", 0x7e57u128, 777).await.unwrap(), None);
 }

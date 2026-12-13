@@ -192,7 +192,7 @@ async fn run_scenario(scenario: &Scenario) -> Result {
 
         // Snapshots — each references all live packs.
         for snap_seq in 0..scenario.snapshots_per_export {
-            cs.put_snapshot(&export_name, snap_seq as u64, vm.serialize().unwrap())
+            cs.put_snapshot(&export_name, 0x7e57u128, snap_seq as u64, vm.serialize().unwrap())
                 .await
                 .unwrap();
         }

@@ -128,10 +128,11 @@ pub async fn snapshot_stored_bytes(
     content_store: &ContentStore,
     pack_index_cache: &Arc<PackIndexCache>,
     name: &str,
+    inc: u128,
     sequence: u64,
 ) -> Result<Option<u64>, SnapshotSizeError> {
     let data = content_store
-        .get_snapshot(name, sequence)
+        .get_snapshot(name, inc, sequence)
         .await?
         .ok_or(SnapshotSizeError::NotFound)?;
     let vm = VolumeManifest::deserialize(&data).map_err(|e| SnapshotSizeError::Corrupt(e.to_string()))?;

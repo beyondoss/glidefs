@@ -90,6 +90,17 @@ pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
     if allowed { Some(PurgeTarget { key: key.to_string() }) } else { None }
 }
 
+/// [`purge_gate`] for the objects of one incarnation a purge lists (`ExportRouter::purge_s3_state`, `purge_plan::Next::DeleteIx`/`DeleteSo`): the
+/// owner markers `{base}/so/{h}/{vol}/{inc}/...` (`base` is the store's `{db}/exports/{pool}`) and the index entries `{db}/ix/{vol}/{inc}/{seq}`,
+/// as `key_grammar::purge_allowed_inc` reads them. A snapshot object, a pack or a head is refused here as in [`purge_gate`].
+pub fn purge_gate_in(db: &str, base: &str, key: &str) -> Option<PurgeTarget> {
+    if crate::key_grammar::purge_allowed_inc(base.as_bytes(), db.as_bytes(), key.as_bytes()) {
+        Some(PurgeTarget { key: key.to_string() })
+    } else {
+        None
+    }
+}
+
 /// Runs `f` on `key` as the grammar reads it: a bucket-root store's (empty `db`) unslashed key gains the leading `/` the grammar's `{db}/exports/`
 /// carries. The one place that normalization lives; [`purge_gate`] and [`purge_refusal`] both go through it.
 fn with_grammar_key<R>(db: &str, key: &str, f: impl FnOnce(&[u8]) -> R) -> R {

@@ -10,7 +10,6 @@ bound	glidefs/src/oci/boot_set.rs	resolve_real	for_bound	1	gap	UNREVIEWED	found 
 bound	glidefs/src/oci/sandbox/cgroup.rs	drop	for_bound	1	ok	-	visible: metric the 50 x 20ms wait for the cgroup to empty ends in fail_cgroup("remove"): a cgroup that stayed is counted and logged as leaked
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd_async	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..2 {
-effect	glidefs/src/block/content_store.rs	delete_all_snapshots	store_delete	5	gap	GFSB-2	every key passes purge_gate (a purge deletes no pack) and the purge_tally/purge_verdict kernels fold every list, delete and refusal: only an all-clear tally is Ok, else PurgeIncomplete is returned and the retry runs it again
 effect	glidefs/src/block/content_store.rs	delete_manifest	store_delete	1	gap	GAPS:A1	known: 12-11 audit A1 (GAPS.md)
 effect	glidefs/src/block/content_store.rs	delete_paths	store_delete	1	gap	GFSB-2	private bulk primitive with two callers, each fed a kernel decision in cli/gc.rs: delete_bulk (packs: gc_liveness::batch_keys of delete_decision; own claims: claim_fate == Clear + claim_removable; stale claims: stale_claim_reapable) and delete_reclaimable_markers (marker_reclaimable); NotFound is done, any other error lands in `failed` and is logged at error, the key stays for the next pass
 effect	glidefs/src/block/content_store.rs	delete_snapshot	store_delete	2	gap	GFSB-2	the manifest goes first, then the owner markers snapshot_owner::markers_to_delete names for that sequence (mut_delete_keeps_markers, mut_delete_one_owner); a crash between them leaves a marker the owner still lists and a retry clears; NotFound is done, any other error is returned to the router
@@ -30,7 +29,6 @@ effect	glidefs/src/block/nbd/mod.rs	shutdown	fs_remove	1	gap	UNREVIEWED	found by
 effect	glidefs/src/block/pack.rs	stream_pack_to_writer	store_put	1	gap	GAPS:A12	known: 12-11 audit A12 (GAPS.md)
 effect	glidefs/src/block/router.rs	delete_export_snapshot	store_delete	2	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&path).await {
 effect	glidefs/src/block/router.rs	delete_own_image_entry	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&Path::from(target.key())).await {
-effect	glidefs/src/block/router.rs	delete_snapshot_index_entries	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&Path::from(target.key())).await {
 effect	glidefs/src/block/router.rs	readiness_check	fs_remove	1	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
 effect	glidefs/src/block/router.rs	readiness_check	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: tokio::fs::write(&probe, b"ok").await.is_ok()
 effect	glidefs/src/block/router.rs	remove_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: purge_result = self.purge_s3_state(name, pool, cs).await;
@@ -78,7 +76,6 @@ effect	glidefs/ublk-core/src/ctrl.rs	remove_file_if_present	fs_remove	1	gap	UNRE
 failloud	glidefs/src/block/api.rs	start	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = http1::Builder::new()
 failloud	glidefs/src/block/cache.rs	close#2	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = self.inner.close().await {
 failloud	glidefs/src/block/cache.rs	get#1	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => {
-failloud	glidefs/src/block/content_store.rs	delete_all_snapshots	log_only	1	ok	-	visible: error PurgeIncomplete returned to the caller: the logged failure is also a PurgeItem::ListFailed in the purge_tally, and purge_verdict makes the whole purge Err
 failloud	glidefs/src/block/foyer_engine.rs	build_preferring_uring	log_only	1	gap	UNREVIEWED	found by the gate, not yet read: Err(e) => tracing::warn!(
 failloud	glidefs/src/block/foyer_engine.rs	o_direct_supported	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: .is_ok();
 failloud	glidefs/src/block/foyer_engine.rs	o_direct_supported	let_discard	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(&probe);
@@ -94,7 +91,7 @@ failloud	glidefs/src/block/router.rs	drain_all	log_only	1	ok	-	visible: error th
 failloud	glidefs/src/block/router.rs	fence_export_set	ok_discard	1	ok	-	visible: error a fence that timed out is None: the handoff aborts with AbortReason (predecessor.rs) and the predecessor keeps serving; nothing is held
 failloud	glidefs/src/block/router.rs	forget_export	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/router.rs	prefetch_chunk_metas	log_only	1	ok	-	visible: error a pack index that could not be fetched is not counted in the returned total and logged WARN; the first read of that chunk fetches it on demand, no data or state changes
-failloud	glidefs/src/block/router.rs	purge_s3_state	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cs.delete_manifest(&self.db_path, name).await {
+
 failloud	glidefs/src/block/router.rs	readiness_check	is_ok_bool	3	ok	-	visible: error the probe's failure is the answer: cache_writable or s3_reachable is false in ReadinessStatus and /health/ready answers 503 (api.rs); nothing is retried or hidden
 failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	ok	-	visible: error a failed final manifest sync is final_sync_ok=false, which detach::leaves_the_map refuses: the export stays in the map and the call returns DrainIncomplete (the retry drains it again)
 failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	ok	-	visible: error a snapshot index entry that could not be written is snapshot_persisted=false in the response (snapshot_objects::snapshot_reported), so the caller retries; the owned retry rewrites the entry
@@ -196,6 +193,8 @@ failloud	glidefs/src/cli/gc.rs	reap_stale_base_claims_at	log_only	2	ok	-	visible
 failloud	glidefs/src/block/router.rs	finish_late_register	log_only	1	ok	-	visible: metric UNREGISTER_FAILURES counts the failed delete of a late register's device and the error log names it; the name is released either way
 effect	glidefs/src/block/router.rs	purge_absent_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: the purge of a name with no export in this process (T4.1: its two deletes are now purge_s3_state's)
 effect	glidefs/src/block/router.rs	purge_s3_state	store_delete	2	gap	GAPS:A1	known: 12-11 audit A1 (GAPS.md); purge_head and the snapshots, no export.json delete since T4.1
+effect	glidefs/src/block/content_store.rs	delete_all_snapshots	store_delete	1	gap	GFSB-2	every key passes purge_gate_in and the purge_tally/purge_verdict kernels fold every list, delete and refusal: only an all-clear tally is Ok, else PurgeIncomplete is returned and the retry runs it again
+failloud	glidefs/src/block/content_store.rs	delete_all_snapshots	log_only	1	ok	-	visible: error PurgeIncomplete returned to the caller: the logged failure is also a PurgeItem::ListFailed in the purge_tally, and purge_verdict makes the whole purge Err
 failloud	glidefs/src/cli/gc/pass.rs	get_head	ok_discard	1	ok	-	visible: error the head's read failure is the kernel's GetErr observation: the pass has no verdict, deletes nothing, counts pass_no_verdict and logs REFUSED at error
 failloud	glidefs/src/cli/gc/pass.rs	get_object	log_only	1	ok	-	visible: error a failed GET is the kernel's GetErr observation: the pass has no verdict, deletes nothing, counts pass_no_verdict and logs REFUSED at error
 failloud	glidefs/src/cli/gc/pass.rs	head	log_only	1	ok	-	visible: error a failed HEAD is the kernel's GetErr observation: the pass has no verdict, deletes nothing, counts pass_no_verdict and logs REFUSED at error

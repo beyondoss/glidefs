@@ -65,12 +65,12 @@ async fn test_snapshot_persists_versioned_key() {
     let result = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     // Snapshot sequence should be listed
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(snapshots, vec![result.sequence]);
 
     // Snapshot bytes should deserialize to a valid volume manifest
     let data = cs
-        .get_snapshot("vm1", result.sequence)
+        .get_snapshot("vm1", 0x7e57u128, result.sequence)
         .await
         .unwrap()
         .expect("snapshot should exist");
@@ -96,7 +96,7 @@ async fn test_multiple_snapshots_accumulate() {
     write_blocks(&cache, 4, 2, 3, cc.as_ref());
     let r3 = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(snapshots, vec![r1.sequence, r2.sequence, r3.sequence]);
 }
 
@@ -115,7 +115,7 @@ async fn test_sync_manifest_does_not_create_snapshots() {
     cache.sync_manifest(&cs, &volume_manifest).await.unwrap();
 
     // No snapshot should be created by sync_manifest
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert!(snapshots.is_empty(), "sync_manifest should not create snapshot keys");
 }
 
@@ -190,7 +190,7 @@ async fn test_fork_from_snapshot() {
         ublk_queues: None,
     };
     router
-        .create_export(fork_config, false, Some("vm1"), Some(snap1.sequence))
+        .create_export(fork_config, false, Some("vm1"), Some((0x7e57u128, snap1.sequence)))
         .await
         .unwrap();
 
@@ -233,7 +233,7 @@ async fn test_gc_respects_snapshot_packs() {
 
     // Verify the snapshot's chunk packs are still live
     let snapshot_data = cs
-        .get_snapshot("vm1", snap.sequence)
+        .get_snapshot("vm1", 0x7e57u128, snap.sequence)
         .await
         .unwrap()
         .expect("snapshot should still exist");
@@ -282,7 +282,7 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     let mut snap_vm = volume_manifest.read().clone();
     snap_vm.append_pack(0, glidefs::block::pack_ref::PackRef::Chunk(orphan_pack_id), None);
     let snap_seq = 1u64;
-    cs.put_snapshot("vm1", snap_seq, snap_vm.serialize().unwrap())
+    cs.put_snapshot("vm1", 0x7e57u128, snap_seq, snap_vm.serialize().unwrap())
         .await
         .unwrap();
 
@@ -294,10 +294,10 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     assert_eq!(report.dead_found(), 0, "orphan pack should be live via snapshot");
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", snap_seq).await.unwrap();
+    cs.delete_snapshot("vm1", 0x7e57u128, snap_seq).await.unwrap();
 
     // Delete again — must be idempotent
-    cs.delete_snapshot("vm1", snap_seq).await.unwrap();
+    cs.delete_snapshot("vm1", 0x7e57u128, snap_seq).await.unwrap();
 
     // GC should now find the orphan pack as dead (no manifest references it)
     let report2 = reconcile_prefix_for_test(&cs, &mut gc_state, Duration::ZERO, 1000, false)
@@ -363,13 +363,13 @@ async fn test_purge_export_deletes_snapshots() {
 
     // Verify snapshot exists
     let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
-    assert!(!cs.list_snapshots("vm1").await.unwrap().is_empty());
+    assert!(!cs.list_snapshots("vm1", 0x7e57u128).await.unwrap().is_empty());
 
     // Remove with purge
     router.purge_export("vm1", 0, 0).await.unwrap();
 
     // Snapshots should be gone
-    assert!(cs.list_snapshots("vm1").await.unwrap().is_empty());
+    assert!(cs.list_snapshots("vm1", 0x7e57u128).await.unwrap().is_empty());
 }
 
 /// Purging an export deletes its `index/snapshots/{name}@*` entries (and only
@@ -574,12 +574,12 @@ async fn test_snapshot_empty_export() {
     // Snapshot immediately — no writes. Sequence may be 0 (no flushes yet).
     let result = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(snapshots, vec![result.sequence]);
 
     // Snapshot manifest should be valid (empty volume manifest)
     let data = cs
-        .get_snapshot("vm1", result.sequence)
+        .get_snapshot("vm1", 0x7e57u128, result.sequence)
         .await
         .unwrap()
         .expect("snapshot should exist");
@@ -637,14 +637,14 @@ async fn test_remove_without_purge_preserves_snapshots() {
     router.snapshot_export("vm1", None).await.unwrap();
 
     let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
-    assert_eq!(cs.list_snapshots("vm1").await.unwrap().len(), 1);
+    assert_eq!(cs.list_snapshots("vm1", 0x7e57u128).await.unwrap().len(), 1);
 
     // Remove WITHOUT purge
     router.detach_export("vm1").await.unwrap();
 
     // Snapshots should still be in S3
     assert_eq!(
-        cs.list_snapshots("vm1").await.unwrap().len(),
+        cs.list_snapshots("vm1", 0x7e57u128).await.unwrap().len(),
         1,
         "non-purge remove should preserve snapshots in S3"
     );
@@ -894,7 +894,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
     );
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", snap.sequence).await.unwrap();
+    cs.delete_snapshot("vm1", 0x7e57u128, snap.sequence).await.unwrap();
 
     // GC again: now old packs are dead (no manifest references them).
     // With content-addressed pack IDs, compacting [A, B] where B has the
@@ -942,13 +942,13 @@ async fn test_snapshot_idempotent_when_no_writes() {
     );
 
     // Only one entry in the list (same S3 key, overwritten idempotently).
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0], r1.sequence);
 
     // Manifest is still valid and has the same chunk content.
     let data = cs
-        .get_snapshot("vm1", r1.sequence)
+        .get_snapshot("vm1", 0x7e57u128, r1.sequence)
         .await
         .unwrap()
         .expect("snapshot should exist");
@@ -1314,7 +1314,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_queues: None,
     };
     router
-        .create_export(fork_config, false, Some("vm1"), Some(snap1.sequence))
+        .create_export(fork_config, false, Some("vm1"), Some((0x7e57u128, snap1.sequence)))
         .await
         .unwrap();
 
@@ -1347,7 +1347,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_queues: None,
     };
     router
-        .create_export(fork2_config, false, Some("vm1"), Some(_snap2.sequence))
+        .create_export(fork2_config, false, Some("vm1"), Some((0x7e57u128, _snap2.sequence)))
         .await
         .unwrap();
 
@@ -2062,7 +2062,7 @@ async fn test_fork_from_snapshot_during_active_writes() {
         ublk_queues: None,
     };
     router
-        .create_export(fork_config, false, Some("vm1"), Some(snap.sequence))
+        .create_export(fork_config, false, Some("vm1"), Some((0x7e57u128, snap.sequence)))
         .await
         .unwrap();
 
@@ -2239,7 +2239,7 @@ async fn test_snapshot_gc_race() {
         // Small yield to let GC start its scan
         tokio::task::yield_now().await;
         cs_delete
-            .delete_snapshot("vm1", snap.sequence)
+            .delete_snapshot("vm1", 0x7e57u128, snap.sequence)
             .await
             .unwrap();
     });
@@ -2316,7 +2316,7 @@ async fn test_snapshot_manifest_growth() {
     }
 
     // All snapshots should be listed
-    let listed = cs.list_snapshots("vm1").await.unwrap();
+    let listed = cs.list_snapshots("vm1", 0x7e57u128).await.unwrap();
     assert_eq!(
         listed.len(),
         sequences.len(),
@@ -2327,7 +2327,7 @@ async fn test_snapshot_manifest_growth() {
     let mut total_manifest_bytes = 0u64;
     for &seq in &sequences {
         let data = cs
-            .get_snapshot("vm1", seq)
+            .get_snapshot("vm1", 0x7e57u128, seq)
             .await
             .unwrap()
             .expect("snapshot should exist");
@@ -2356,7 +2356,7 @@ async fn test_snapshot_manifest_growth() {
     let max_snapshot_size = current_size * 3;
     for &seq in &sequences {
         let data = cs
-            .get_snapshot("vm1", seq)
+            .get_snapshot("vm1", 0x7e57u128, seq)
             .await
             .unwrap()
             .expect("snapshot should exist");

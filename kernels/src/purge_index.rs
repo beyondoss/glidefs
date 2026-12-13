@@ -190,7 +190,7 @@ pub open spec fn first_step() -> Step { Step::DeleteManifest }
 #[cfg(feature = "mut_purge_manifest_first")]
 pub open spec fn second_step() -> Step { Step::DeleteEntry }
 
-/// The two deletes a purge of a listed sequence issues, in order: `delete_all_snapshots` runs exactly these.
+/// The two deletes a purge of a listed sequence issues, in order: the order a sequence's entry and manifest go in (a purge no longer issues them: D13).
 #[cfg(not(feature = "mut_purge_manifest_first"))]
 pub fn purge_steps() -> (r: (Step, Step))
     ensures
