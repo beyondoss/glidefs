@@ -279,7 +279,7 @@ async fn bless_fork_block_integrity() {
     }
 
     // --- Phase 2: Bless image to S3 (same pipeline as cli::bless::run_bless) ---
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&ctx.object_store),
         &format!("{}/exports/{}", db_path, base_prefix),
     );
@@ -411,7 +411,7 @@ async fn bless_fork_write_integrity() {
         expected_hashes.push(blake3_hash(&image[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]));
     }
 
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&ctx.object_store),
         &format!("{}/exports/{}", db_path, base_prefix),
     );
@@ -556,7 +556,7 @@ async fn bless_duplicate_block_integrity() {
         .collect();
 
     // Bless
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&ctx.object_store),
         &format!("{}/exports/{}", db_path, base_prefix),
     );

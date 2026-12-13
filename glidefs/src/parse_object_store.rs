@@ -333,6 +333,24 @@ where
     s3_conditional_delete_on(url, options, connect_timeout, request_timeout, SharedHttp::default())
 }
 
+/// [`s3_conditional_delete`] for a caller that cannot run without one (the collector, every CLI that builds a `ContentStore`): a store with none is
+/// refused here, where the caller is built, not at the first delete.
+pub fn required_cond_delete<I, K, V>(
+    url: &Url,
+    options: I,
+    connect_timeout: Option<Duration>,
+    request_timeout: Option<Duration>,
+) -> Result<Arc<dyn crate::metastore::CondDelete>, object_store::Error>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<str>,
+    V: Into<String>,
+{
+    let d = s3_conditional_delete(url, options, connect_timeout, request_timeout)?
+        .ok_or_else(|| object_store::Error::Generic { store: "S3", source: "this store has no conditional DELETE: GlideFS needs S3's `If-Match` DELETE".into() })?;
+    Ok(Arc::new(d))
+}
+
 /// [`s3_conditional_delete`] sending over the HTTP client `http` holds (see [`SharedHttp`]).
 pub fn s3_conditional_delete_on<I, K, V>(
     url: &Url,
@@ -1236,6 +1254,16 @@ pub(crate) mod slack_tests {
 
     /// Against real S3 (`BEYOND_S3_TEST_BUCKET`, ambient AWS credentials; a live test outside the gate, run with `-- --ignored`): a delete at a
     /// stale ETag is refused and leaves the object, and at the current one removes it.
+    /// A store with no conditional DELETE is refused where its caller is built (the daemon, the collector, every CLI), not at its first delete.
+    #[test]
+    fn a_store_with_no_conditional_delete_is_refused_at_construction() {
+        for u in ["memory:///", "file:///tmp/glidefs-no-such-store"] {
+            let url: Url = u.parse().unwrap();
+            let err = required_cond_delete(&url, std::iter::empty::<(String, String)>(), None, None).err().expect("a store with no conditional DELETE is refused");
+            assert!(err.to_string().contains("no conditional DELETE"), "{u}: {err}");
+        }
+    }
+
     #[tokio::test]
     #[ignore = "live: needs a real S3 bucket (BEYOND_S3_TEST_BUCKET)"]
     async fn if_match_delete_against_real_s3() {
