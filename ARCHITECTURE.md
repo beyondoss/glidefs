@@ -435,6 +435,7 @@ router.create_export(config, fork_from="parent-vm")
     ├── WriteCache::open_fresh_active(config)      ← empty SparseStateMap (all NotPresent)
     ├── HeadRegister::create("fork-vm", tok, Creating, def, manifest)   ← create-only PUT h/{h}/fork-vm
     ├── source recheck (copy_verdict)              ← the source is still the version the fork read, else roll the child back
+    │       (a snapshot fork reads the source volume's head in the same step: a Purging head refuses, no head is a wiped volume's snapshot, never assumed live: `copy_verdict::fork_source_read`; +1 GET, no PUT/COPY)
     └── HeadHandle::live()                         ← Creating → Live (one conditional PUT)
     │
     ▼

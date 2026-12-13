@@ -34,13 +34,26 @@ fn a_recheck_refuses_a_changed_or_gone_source() {
 /// recheck refuses; the same version commits.
 #[test]
 fn a_fork_source_without_an_etag_refuses() {
-    use glidefs_kernels::copy_verdict::fork_source_read;
+    use glidefs_kernels::copy_verdict::{SourceHead, fork_source_read};
+    let live = SourceHead::Present { inc: 7, purging: false };
     let v = |r| copy_verdict(Via::Snapshot, Phase::Recheck, r);
-    assert_eq!(v(fork_source_read(Some("v1"), &Some(None))), Verdict::Refuse(Why::SourceChanged));
-    assert_eq!(v(fork_source_read(None, &Some(Some("v1".into())))), Verdict::Refuse(Why::SourceChanged));
-    assert_eq!(v(fork_source_read(Some("v1"), &Some(Some("v2".into())))), Verdict::Refuse(Why::SourceChanged));
-    assert_eq!(v(fork_source_read(Some("v1"), &None)), Verdict::Refuse(Why::SourceGone));
-    assert_eq!(v(fork_source_read(Some("v1"), &Some(Some("v1".into())))), Verdict::Commit);
+    assert_eq!(v(fork_source_read(Some("v1"), &Some(None), live)), Verdict::Refuse(Why::SourceChanged));
+    assert_eq!(v(fork_source_read(None, &Some(Some("v1".into())), live)), Verdict::Refuse(Why::SourceChanged));
+    assert_eq!(v(fork_source_read(Some("v1"), &Some(Some("v2".into())), live)), Verdict::Refuse(Why::SourceChanged));
+    assert_eq!(v(fork_source_read(Some("v1"), &None, live)), Verdict::Refuse(Why::SourceGone));
+    assert_eq!(v(fork_source_read(Some("v1"), &Some(Some("v1".into())), live)), Verdict::Commit);
+}
+
+/// `mut_fork_source_read_fabricated`: the source's head is read, not assumed. A Purging head refuses the fork (its packs are being deleted); another
+/// reading of the same head commits; a wiped volume's snapshot (no head) is forkable (CE-9). The mutant ignores the head reply and commits all three.
+#[test]
+fn a_fork_source_read_carries_the_heads_reply() {
+    use glidefs_kernels::copy_verdict::{SourceHead, fork_source_read};
+    let same = Some(Some("v1".to_string()));
+    let v = |h| copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(Some("v1"), &same, h));
+    assert_eq!(v(SourceHead::Present { inc: 7, purging: true }), Verdict::Refuse(Why::HeadPurging));
+    assert_eq!(v(SourceHead::Present { inc: 7, purging: false }), Verdict::Commit);
+    assert_eq!(v(SourceHead::Absent), Verdict::Commit);
 }
 
 /// `mut_promote_no_recheck`: a promote's recheck refuses a snapshot that was removed after the base PUT.
