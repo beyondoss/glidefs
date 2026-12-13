@@ -171,7 +171,7 @@ impl Io<'_> {
             Next::Get { key } => self.get(key).await,
             Next::Head { key } => self.head(key).await,
             Next::PairCheck => unreachable!("the DynamoDB pairing check is answered by the DynamoDB pass (Obs::StartDdb is never sent here)"),
-            n @ Next::Delete { .. } => self.send_delete(n).await,
+            Next::Delete { kind, keys } => self.send_delete(kind, keys).await,
             Next::Done { .. } | Next::NoVerdict { .. } => unreachable!("the loop ends at Done and NoVerdict"),
         }
     }
@@ -330,9 +330,7 @@ impl Io<'_> {
         }
     }
 
-    async fn send_delete(&self, decided: glidefs_kernels::gc_pass::Next) -> Obs {
-        // The kernel's decided output: the keys it licensed from this pass's reads and its own-record recheck. This performer decides nothing.
-        let Next::Delete { kind, keys } = decided else { unreachable!("only a Delete is sent here") };
+    async fn send_delete(&self, kind: DelKind, keys: Vec<Vec<u8>>) -> Obs {
         let data = !matches!(kind, DelKind::Stale | DelKind::Record);
         let mut failed: Vec<Vec<u8>> = Vec::new();
         let mut send: Vec<Vec<u8>> = Vec::new();
