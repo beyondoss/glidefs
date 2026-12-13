@@ -557,6 +557,7 @@ jobs:
           bash scripts/gates/test-gate-unsafe.sh
           bash scripts/gates/test-gate-design.sh
           bash scripts/gates/test-gate-design.sh --mutants
+          bash scripts/gates/test-gate-correspondence.sh
       - name: Site ratchet (effects, fail-loud, give-up bounds)
         run: python3 scripts/gates/gate-sites.py . "${BASE_REF:-origin/main}"
         env:
@@ -569,6 +570,8 @@ jobs:
         run: python3 scripts/gates/gate-design.py . "${BASE_REF:-origin/main}"
         env:
           BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+      - name: Model correspondence (every model transition has one row, one production line)
+        run: python3 scripts/gates/gate-correspondence.py .
       - name: Unsafe audit (every unsafe site carries a SAFETY comment)
         run: python3 scripts/gates/gate-unsafe.py . "${BASE_REF:-origin/main}"
         env:

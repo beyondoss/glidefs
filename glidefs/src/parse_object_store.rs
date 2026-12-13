@@ -255,12 +255,18 @@ where
         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
         ObjectStoreScheme::Memory => Box::new(InMemory::new()),
         ObjectStoreScheme::AmazonS3 => {
-            let builder = aws_builder(url, options, client_options, http);
-            Box::new(match retry {
-                Some(r) => builder.with_retry(r),
-                None => builder,
-            }
-            .build()?)
+            let builder = aws_builder(url, options, client_options, http.clone());
+            let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
+            let store = Arc::new(
+                match retry {
+                    Some(r) => builder.with_retry(r),
+                    None => builder,
+                }
+                .build()?,
+            );
+            // `build` has asked the connector for the client: the store's own, now shared.
+            let client = http.client().ok_or_else(|| object_store::Error::Generic { store: "S3", source: "the store built no HTTP client".into() })?;
+            Box::new(S3CreateOnly::new(store, region, client))
         }
         ObjectStoreScheme::GoogleCloudStorage => {
             let builder = options.into_iter().fold(
@@ -391,7 +397,7 @@ pub fn conditional_delete_timeouts() -> u64 {
 /// move here later). The object's URL is the one the store itself would sign (its endpoint, bucket and addressing style, asked of
 /// `Signer::signed_url` with the query dropped), the request is signed with the credentials the store holds (`AwsAuthorizer`, the signer its
 /// own requests go through) and sent over reqwest. `Ok(false)` is a 412, a newer writer: the object is left to them; a 404 is gone.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct S3Delete {
     store: Arc<object_store::aws::AmazonS3>,
     region: String,
@@ -504,53 +510,174 @@ impl S3Delete {
         Ok((parts.status.as_u16(), parts.headers, text))
     }
 
+    /// Start a multipart upload of `key` whose completion is create-only (clause C1-mp, DESIGN-v5.1 s3.4): the one multipart path of the
+    /// daemon, which the packs and the store probe both go through (`object_store`'s own completion is unconditional, aws/mod.rs:441).
+    pub async fn begin_create_only(&self, key: &Path) -> object_store::Result<S3CreateOnlyUpload> {
+        let generic = |e: String| object_store::Error::Generic { store: "S3", source: e.into() };
+        let (status, _, xml) = self.send(http::Method::POST, key, &[("uploads", "")], &[], bytes::Bytes::new()).await.map_err(generic)?;
+        if status != 200 {
+            return Err(generic(format!("CreateMultipartUpload returned {status}")));
+        }
+        let upload_id = xml_tag(&xml, "UploadId").ok_or_else(|| generic("CreateMultipartUpload answered no UploadId".to_string()))?;
+        Ok(S3CreateOnlyUpload { ops: self.clone(), key: key.clone(), upload_id, next: 0, etags: Default::default() })
+    }
+
     /// Create `key` with `body` as a one-part multipart upload completed with `If-None-Match: *` (clause C1-mp): `Ok(true)` created, `Ok(false)`
     /// the key holds an object (412, or a 200 whose body is `PreconditionFailed`) and the upload is aborted. A store that rejects the request
     /// itself (`returned 501`) or fails in any other way is `Err`, and the upload is aborted too (a failed abort is counted, never swallowed).
     pub async fn complete_create_only(&self, key: &Path, body: bytes::Bytes) -> Result<bool, String> {
-        let (status, _, xml) = self.send(http::Method::POST, key, &[("uploads", "")], &[], bytes::Bytes::new()).await?;
-        if status != 200 {
-            return Err(format!("CreateMultipartUpload returned {status}"));
-        }
-        let upload_id = xml_tag(&xml, "UploadId").ok_or_else(|| "CreateMultipartUpload answered no UploadId".to_string())?;
-        let outcome = self.upload_and_complete(key, &upload_id, body).await;
-        if !matches!(outcome, Ok(true)) {
-            if let Err(e) = self.abort(key, &upload_id).await {
-                crate::failloud::record(crate::failloud::Leak::ProbeObject, key.as_ref(), &e);
-            }
+        use object_store::MultipartUpload;
+        let mut upload = self.begin_create_only(key).await.map_err(|e| e.to_string())?;
+        let outcome = match upload.put_part(object_store::PutPayload::from(body)).await {
+            Ok(()) => upload.complete().await.map(|_| true),
+            Err(e) => Err(e),
+        };
+        let outcome = match outcome {
+            Ok(created) => return Ok(created),
+            Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = upload.abort().await {
+            crate::failloud::record(crate::failloud::Leak::ProbeObject, key.as_ref(), &e.to_string());
         }
         outcome
     }
+}
 
-    async fn upload_and_complete(&self, key: &Path, upload_id: &str, body: bytes::Bytes) -> Result<bool, String> {
-        let (status, headers, _) =
-            self.send(http::Method::PUT, key, &[("partNumber", "1"), ("uploadId", upload_id)], &[], body).await?;
-        if status != 200 {
-            return Err(format!("UploadPart returned {status}"));
+/// One create-only multipart upload on S3 (see [`S3Delete::begin_create_only`]): parts are PUT as they come, and `complete` sends
+/// `If-None-Match: *`, so the completion can never replace an object. A key that holds an object answers `AlreadyExists` (412, or a 200 whose
+/// body is `PreconditionFailed`) and the upload stays open for the caller's `abort`; any other answer is `Generic`. No call retries: a part
+/// that fails fails the upload (the caller aborts it and fails the flush loudly).
+pub struct S3CreateOnlyUpload {
+    ops: S3Delete,
+    key: Path,
+    upload_id: String,
+    next: usize,
+    etags: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+}
+
+fn s3_err(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> object_store::Error {
+    object_store::Error::Generic { store: "S3", source: e.into() }
+}
+
+#[async_trait::async_trait]
+impl object_store::MultipartUpload for S3CreateOnlyUpload {
+    fn put_part(&mut self, data: object_store::PutPayload) -> object_store::UploadPart {
+        let idx = self.next;
+        self.next += 1;
+        self.etags.lock().unwrap().push(None);
+        let (ops, key, id, etags) = (self.ops.clone(), self.key.clone(), self.upload_id.clone(), Arc::clone(&self.etags));
+        Box::pin(async move {
+            let part = (idx + 1).to_string();
+            let (status, headers, _) =
+                ops.send(http::Method::PUT, &key, &[("partNumber", &part), ("uploadId", &id)], &[], bytes::Bytes::from(data)).await.map_err(s3_err)?;
+            if status != 200 {
+                return Err(s3_err(format!("UploadPart returned {status}")));
+            }
+            let etag = headers.get(http::header::ETAG).ok_or_else(|| s3_err("UploadPart answered no ETag"))?.to_str().map_err(|_| s3_err("UploadPart answered an ETag that is not text"))?;
+            etags.lock().unwrap()[idx] = Some(etag.to_string());
+            Ok(())
+        })
+    }
+
+    async fn complete(&mut self) -> object_store::Result<object_store::PutResult> {
+        let mut body = String::from("<CompleteMultipartUpload>");
+        for (i, etag) in self.etags.lock().unwrap().iter().enumerate() {
+            let etag = etag.as_ref().ok_or_else(|| s3_err(format!("part {} never landed", i + 1)))?;
+            body.push_str(&format!("<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>", i + 1));
         }
-        let etag = headers.get(http::header::ETAG).ok_or("UploadPart answered no ETag")?.to_str().map_err(|_| "UploadPart answered an ETag that is not text")?.to_string();
-        let complete = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
-        // Mutation: the completion is unconditional, as the packs' is today.
-        let cond: &[(&'static str, &str)] = if cfg!(feature = "mut_multipart_probe_unconditional") { &[] } else { &[("if-none-match", "*")] };
-        let (status, _, xml) = self.send(http::Method::POST, key, &[("uploadId", upload_id)], cond, complete.into()).await?;
+        body.push_str("</CompleteMultipartUpload>");
+        // Mutation: the completion is unconditional, as the packs' was.
+        let cond: &[(&'static str, &str)] = if cfg!(feature = "mut_multipart_unconditional") { &[] } else { &[("if-none-match", "*")] };
+        let (status, _, xml) = self.ops.send(http::Method::POST, &self.key, &[("uploadId", &self.upload_id)], cond, body.into()).await.map_err(s3_err)?;
+        let exists = || object_store::Error::AlreadyExists { path: self.key.to_string(), source: "CompleteMultipartUpload: the key holds an object (412)".into() };
         match status {
-            412 => Ok(false),
+            412 => Err(exists()),
             // CompleteMultipartUpload may answer 200 and carry the failure in the body.
             200 => match xml_tag(&xml, "Code").as_deref() {
-                None => Ok(true),
-                Some("PreconditionFailed") => Ok(false),
-                Some("NotImplemented") => Err("CompleteMultipartUpload returned 501".into()),
-                Some(code) => Err(format!("CompleteMultipartUpload answered {code}")),
+                None => Ok(object_store::PutResult { e_tag: xml_tag(&xml, "ETag"), version: None }),
+                Some("PreconditionFailed") => Err(exists()),
+                Some("NotImplemented") => Err(s3_err("CompleteMultipartUpload returned 501")),
+                Some(code) => Err(s3_err(format!("CompleteMultipartUpload answered {code}"))),
             },
-            s => Err(format!("CompleteMultipartUpload returned {s}")),
+            s => Err(s3_err(format!("CompleteMultipartUpload returned {s}"))),
         }
     }
 
-    async fn abort(&self, key: &Path, upload_id: &str) -> Result<(), String> {
-        match self.send(http::Method::DELETE, key, &[("uploadId", upload_id)], &[], bytes::Bytes::new()).await? {
-            (204 | 404, _, _) => Ok(()),
-            (s, _, _) => Err(format!("AbortMultipartUpload returned {s}")),
+    async fn abort(&mut self) -> object_store::Result<()> {
+        match self.ops.send(http::Method::DELETE, &self.key, &[("uploadId", &self.upload_id)], &[], bytes::Bytes::new()).await.map_err(s3_err)? {
+            (204, _, _) => Ok(()),
+            (404, _, _) => Err(object_store::Error::NotFound { path: self.key.to_string(), source: "the upload is gone".into() }),
+            (s, _, _) => Err(s3_err(format!("AbortMultipartUpload returned {s}"))),
         }
+    }
+}
+
+impl std::fmt::Debug for S3CreateOnlyUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "S3CreateOnlyUpload({}, {})", self.key, self.upload_id)
+    }
+}
+
+/// The S3 store every GlideFS reader and writer holds: `object_store`'s own `AmazonS3`, except that `put_multipart_opts` starts a create-only
+/// upload ([`S3CreateOnlyUpload`]). `object_store`'s multipart completion is unconditional (aws/mod.rs:441, no mode in `PutMultipartOptions`),
+/// so a pack completed through it could replace an object: there is no unconditional multipart path left to take.
+#[derive(Debug)]
+pub struct S3CreateOnly {
+    inner: Arc<object_store::aws::AmazonS3>,
+    ops: S3Delete,
+}
+
+impl S3CreateOnly {
+    pub fn new(inner: Arc<object_store::aws::AmazonS3>, region: Option<String>, http: HttpClient) -> Self {
+        let ops = S3Delete::new(Arc::clone(&inner), region, http);
+        Self { inner, ops }
+    }
+}
+
+impl std::fmt::Display for S3CreateOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for S3CreateOnly {
+    async fn put_opts(&self, l: &Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(l, p, o).await
+    }
+    async fn put_multipart_opts(&self, l: &Path, _o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        Ok(Box::new(self.ops.begin_create_only(l).await?))
+    }
+    async fn get_opts(&self, l: &Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(l, o).await
+    }
+    async fn get_ranges(&self, l: &Path, r: &[std::ops::Range<u64>]) -> object_store::Result<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(l, r).await
+    }
+    async fn delete(&self, l: &Path) -> object_store::Result<()> {
+        self.inner.delete(l).await
+    }
+    fn delete_stream<'a>(
+        &'a self,
+        locations: futures::stream::BoxStream<'a, object_store::Result<Path>>,
+    ) -> futures::stream::BoxStream<'a, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    fn list_with_offset(&self, prefix: Option<&Path>, offset: &Path) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
     }
 }
 
@@ -715,7 +842,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod slack_tests {
+pub(crate) mod slack_tests {
     use super::*;
 
     fn parse(request_timeout_secs: u64) -> Result<(), object_store::Error> {
@@ -982,13 +1109,32 @@ mod slack_tests {
 
     /// A fake S3 for the multipart protocol on one key: `POST ?uploads` answers an upload id, `PUT ?partNumber` an ETag, `POST ?uploadId`
     /// completes (412 when `enforces` and the key holds an object; always 200 when not), `DELETE ?uploadId` aborts. Records every request.
-    mod fake_mp {
+    pub(crate) mod fake_mp {
         use std::sync::{Arc, Mutex};
         pub struct Fake {
             pub enforces: bool,
             pub exists: Mutex<bool>,
+            /// The size of the object the key holds (the bytes of the parts its completion took); HEAD answers it.
+            pub size: Mutex<u64>,
+            /// The bytes of the parts uploaded and not yet completed.
+            pub staged: Mutex<u64>,
             /// (method, query, if-none-match) of every request.
             pub asked: Mutex<Vec<(String, String, Option<String>)>>,
+        }
+        /// The S3 store GlideFS builds, pointed at the fake.
+        pub fn store(addr: std::net::SocketAddr) -> super::super::S3CreateOnly {
+            let http = super::super::SharedHttp::default();
+            let store = object_store::aws::AmazonS3Builder::new()
+                .with_region("eu-west-1")
+                .with_bucket_name("bk")
+                .with_endpoint(format!("http://{addr}"))
+                .with_client_options(object_store::ClientOptions::default().with_allow_http(true).with_timeout(std::time::Duration::from_secs(30)))
+                .with_http_connector(http.clone())
+                .with_access_key_id("AKIDEXAMPLE")
+                .with_secret_access_key("secret")
+                .build()
+                .unwrap();
+            super::super::S3CreateOnly::new(Arc::new(store), Some("eu-west-1".into()), http.client().expect("the store built a client"))
         }
         pub async fn serve(fake: Arc<Fake>) -> std::net::SocketAddr {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1004,17 +1150,35 @@ mod slack_tests {
                                 let method = req.method().to_string();
                                 let query = req.uri().query().unwrap_or("").to_string();
                                 let inm = req.headers().get("if-none-match").map(|v| v.to_str().unwrap().to_string());
+                                let body = http_body_util::BodyExt::collect(req.into_body()).await.map(|b| b.to_bytes().len() as u64).unwrap_or(0);
                                 fake.asked.lock().unwrap().push((method.clone(), query.clone(), inm.clone()));
                                 let resp = hyper::Response::builder();
                                 let (resp, body) = match (method.as_str(), query.as_str()) {
                                     ("POST", "uploads=") => (resp.status(200), "<InitiateMultipartUploadResult><UploadId>up1</UploadId></InitiateMultipartUploadResult>"),
-                                    ("PUT", q) if q.contains("partNumber=1") => (resp.status(200).header("etag", "\"part1\""), ""),
+                                    ("PUT", q) if q.contains("partNumber=") => {
+                                        *fake.staged.lock().unwrap() += body;
+                                        (resp.status(200).header("etag", "\"part\""), "")
+                                    }
+                                    ("HEAD", _) => {
+                                        if *fake.exists.lock().unwrap() {
+                                            (
+                                                resp.status(200)
+                                                    .header("content-length", fake.size.lock().unwrap().to_string())
+                                                    .header("etag", "\"obj\"")
+                                                    .header("last-modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+                                                "",
+                                            )
+                                        } else {
+                                            (resp.status(404), "")
+                                        }
+                                    }
                                     ("POST", _) => {
                                         let mut exists = fake.exists.lock().unwrap();
                                         if fake.enforces && inm.as_deref() == Some("*") && *exists {
                                             (resp.status(412), "")
                                         } else {
                                             *exists = true;
+                                            *fake.size.lock().unwrap() = std::mem::take(&mut *fake.staged.lock().unwrap());
                                             (resp.status(200), "<CompleteMultipartUploadResult><ETag>\"obj\"</ETag></CompleteMultipartUploadResult>")
                                         }
                                     }
@@ -1035,10 +1199,10 @@ mod slack_tests {
     }
 
     /// C1-mp on the wire: the completion carries `If-None-Match: *`; over an absent key it creates the object, over a present one it is
-    /// refused (412) and the upload aborted. Red under `mut_multipart_probe_unconditional`, which sends the completion without the header.
+    /// refused (412) and the upload aborted. Red under `mut_multipart_unconditional`, which sends the completion without the header.
     #[tokio::test]
     async fn the_multipart_completion_is_create_only() {
-        let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), asked: Default::default() });
+        let fake = Arc::new(fake_mp::Fake { enforces: true, exists: Default::default(), size: Default::default(), staged: Default::default(), asked: Default::default() });
         let addr = fake_mp::serve(Arc::clone(&fake)).await;
         let d = s3_at(&format!("http://{addr}"));
         let key = Path::from("probe/mp");
