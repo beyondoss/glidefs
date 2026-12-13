@@ -2250,7 +2250,7 @@ impl ExportRouter {
         // A fork copies only an acknowledged head: a `Creating` one is a create whose `Live` PUT has not landed (or never will). The read that
         // takes the manifest is the check, so no window lies between a check and the read.
         // (A volume attaching its own `Creating` head, `child == name`, takes it as it is: completing it is the create kernel's.)
-        if name != child && read.head().life == crate::head::HeadLife::Creating {
+        if name != child && read.head().life == crate::head::HeadLife::Creating && !cfg!(feature = "mut_fork_copies_creating_source") {
             return Err(RouterError::SourceNotLive(name.to_string()));
         }
         let vm = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
@@ -2455,6 +2455,7 @@ impl ExportRouter {
             if snapshot_sequence.is_some() && manifest_name != name.as_str()
                 && let Some(read) = content_store.heads()?.read(manifest_name).await.map_err(|e| RouterError::ContentStore(e.into()))?
                 && read.head().life == crate::head::HeadLife::Creating
+                && !cfg!(feature = "mut_fork_copies_creating_snapshot_source")
             {
                 return Err(RouterError::SourceNotLive(manifest_name.to_string()));
             }
