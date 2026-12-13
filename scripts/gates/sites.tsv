@@ -195,4 +195,3 @@ failloud	glidefs/src/cli/gc.rs	reap_stale_creating_heads_at	log_only	2	ok	-	visi
 failloud	glidefs/src/block/router.rs	finish_late_register	log_only	1	ok	-	visible: metric UNREGISTER_FAILURES counts the failed delete of a late register's device and the error log names it; the name is released either way
 effect	glidefs/src/block/router.rs	purge_absent_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: the purge of a name with no export in this process (T4.1: its two deletes are now purge_s3_state's)
 effect	glidefs/src/block/router.rs	purge_s3_state	store_delete	2	gap	GAPS:A1	known: 12-11 audit A1 (GAPS.md); purge_head and the snapshots, no export.json delete since T4.1
-effect	glidefs/src/block/router.rs	write_local_pool	fs_rename	1	ok	-	tmp+fsync+rename replace of a node-owned file with the error returned to the caller (create aborts before the export is visible), then the directory fsync

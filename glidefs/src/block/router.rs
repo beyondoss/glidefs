@@ -2076,11 +2076,12 @@ impl ExportRouter {
             if matches!(std::fs::read_to_string(&final_path), Ok(p) if p == pool) {
                 return Ok(());
             }
-            let tmp = dir.join(format!("{name}.pool.tmp"));
-            let mut f = std::fs::File::create(&tmp)?;
+            // A tmp file in the same directory, synced, then renamed over the record (`persist`): a reader sees the old record or the new one,
+            // never a torn file. The directory sync follows, so a granted create has its record on disk.
+            let mut f = tempfile::Builder::new().prefix(&format!("{name}.")).suffix(".pool.tmp").tempfile_in(&dir)?;
             f.write_all(pool.as_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &final_path)?;
+            f.as_file().sync_all()?;
+            f.persist(&final_path).map_err(|e| e.error)?;
             std::fs::File::open(&dir)?.sync_all()
         })
         .await
