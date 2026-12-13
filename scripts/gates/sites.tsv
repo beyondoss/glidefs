@@ -200,9 +200,3 @@ failloud	glidefs/src/cli/gc/pass.rs	get_object	log_only	1	ok	-	visible: error a 
 failloud	glidefs/src/cli/gc/pass.rs	head	log_only	1	ok	-	visible: error a failed HEAD is the kernel's GetErr observation: the pass has no verdict, deletes nothing, counts pass_no_verdict and logs REFUSED at error
 failloud	glidefs/src/cli/gc/pass.rs	path	ok_discard	1	ok	-	visible: error a key that is not UTF-8 is answered GetErr/failed by every caller: no verdict or the key stays, counted by pass_no_verdict or delete_failed
 failloud	glidefs/src/cli/gc/pass.rs	put_create	log_only	1	ok	-	visible: error an ambiguous create-only PUT is the kernel's PutEnd::Ambiguous: it reads the record back and begins only if it is there, else no verdict (counted, logged at error)
-effect	glidefs/src/cli/gc.rs	write_metrics_file	fs_remove	2	ok	-	removes the run's own stale metrics file or its own tmp file; a failure other than NotFound fails the run
-effect	glidefs/src/cli/gc.rs	write_metrics_file	fs_rename	1	ok	-	atomic publish of the metrics textfile: tmp in the same directory then rename; a failure fails the run
-effect	glidefs/src/head.rs	commit	store_put	1	ok	-	the m/ PUT is create-only and precedes the head CAS that names it; kernel manifest_form decided it; an orphan m/ is collected by gc_pass
-effect	glidefs/src/head.rs	create	store_put	1	ok	-	the m/ PUT is create-only and precedes the head write that names it; kernel manifest_form decided it; an orphan m/ is collected by gc_pass
-effect	glidefs/src/head.rs	put	store_put	1	ok	-	Spills::put: create-only PUT of one m/ (the same key is the same bytes); AlreadyExists is a redo, any other error is Store(Ambiguous)
-failloud	glidefs/src/cli/gc.rs	write_metrics_file	let_discard	1	ok	-	best-effort removal of the run's own tmp file after the write error, which is itself returned as the run's error

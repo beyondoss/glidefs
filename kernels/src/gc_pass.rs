@@ -370,6 +370,21 @@ pub fn gauge_reported(passes_done: usize, no_verdict: usize, wipe_refused: usize
     { passes_done > 0 }
 }
 
+/// The two numbers of a gauge a run reports: what the writer of the metrics file is handed, so it writes exactly what the kernel licensed.
+pub struct Gauge {
+    pub packs: usize,
+    pub bytes: u64,
+}
+
+/// The gauge of a run, or none: `Some` iff [`gauge_reported`], carrying the counts as given.
+pub fn gauge(passes_done: usize, no_verdict: usize, wipe_refused: usize, packs: usize, bytes: u64) -> (g: Option<Gauge>)
+    ensures
+        (g is Some) == gauge_reported_spec(passes_done, no_verdict, wipe_refused),
+        g is Some ==> g->Some_0.packs == packs && g->Some_0.bytes == bytes,
+{
+    if gauge_reported(passes_done, no_verdict, wipe_refused) { Some(Gauge { packs, bytes }) } else { None }
+}
+
 /// A gauge is never reported while a pool's pass had no verdict or was refused.
 pub proof fn thm_a_gauge_is_never_reported_for_a_pool_without_a_verdict(passes_done: usize, no_verdict: usize, wipe_refused: usize)
     ensures

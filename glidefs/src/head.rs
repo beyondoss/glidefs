@@ -407,8 +407,12 @@ impl Spills {
     }
 
     /// PUT the `m/` create-only, before the head that names it is written. An `m/` already there is the same key, so the same slot and content (a redo
-    /// after an ambiguous PUT or a lost CAS): left as is. Any other answer is an error and nothing names the object.
-    async fn put(&self, key: &str, manifest: &Bytes) -> Result<()> {
+    /// after an ambiguous PUT or a lost CAS): left as is. Any other answer is an error and nothing names the object. Only a manifest the kernel says
+    /// spills is written (`manifest_form`): a caller that asks for any other is refused with nothing written.
+    async fn write_m(&self, key: &str, manifest: &Bytes) -> Result<()> {
+        if glidefs_kernels::ddb_meta::manifest_form(self.store.backend() == crate::metastore::dynamo::BACKEND, manifest.len() as u64) != Form::Spill {
+            return Err(Error::Corrupt { key: key.to_string(), why: "an m/ for a manifest that does not spill" });
+        }
         let (objects, _) = self.objects.as_ref().ok_or_else(|| Error::Store(Failure::Refused("no data store for the m/".into())))?;
         match objects.put_opts(&ObjectPath::from(key), PutPayload::from(manifest.clone()), PutOptions::from(PutMode::Create)).await {
             Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
@@ -603,7 +607,7 @@ impl HeadRegister {
         let mut spill = Bytes::new();
         if matches!(named, Manifest::Spill(_)) {
             let at = self.spills.mint(&key, c.head(), cid)?;
-            self.spills.put(&at, &manifest).await?;
+            self.spills.write_m(&at, &manifest).await?;
             spill = Bytes::from(at.into_bytes());
         }
         let body = Body { def, manifest, spill };
@@ -927,7 +931,7 @@ impl HeadHandle {
                 // The `m/` first, then the head that names it: a head never names a missing `m/`. A failed PUT is an error and nothing is named; a CAS
                 // that then loses leaves an orphan `m/` the collector deletes like a pack.
                 let at = self.spills.mint(&self.key, c.head(), cid)?;
-                self.spills.put(&at, &req.manifest).await?;
+                self.spills.write_m(&at, &req.manifest).await?;
                 man.spill = Bytes::from(at.into_bytes());
             }
             let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], man.clone());

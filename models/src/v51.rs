@@ -144,9 +144,9 @@ impl Collector {
 
     fn finish(&self, n: &Next) -> Option<String> {
         match n {
-            // The run's pending-unnamed gauge is reported only for a pass that had a verdict (`gc_pass::gauge_reported`, s4.6).
-            Next::Done { report } => Some(format!("done gauge={} {report:?}", gp::gauge_reported(1, 0, 0))),
-            Next::NoVerdict { reason } => Some(format!("no verdict gauge={} {reason:?}", gp::gauge_reported(0, 1, 0))),
+            // The run's pending-unnamed gauge is reported only for a pass that had a verdict (`gc_pass::gauge`, s4.6).
+            Next::Done { report } => Some(format!("done gauge={} {report:?}", gp::gauge(1, 0, 0, 0, 0).is_some())),
+            Next::NoVerdict { reason } => Some(format!("no verdict gauge={} {reason:?}", gp::gauge(0, 1, 0, 0, 0).is_some())),
             _ => None,
         }
     }
