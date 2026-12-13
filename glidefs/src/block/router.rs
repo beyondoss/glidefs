@@ -5544,7 +5544,7 @@ impl ExportRouter {
     pub(crate) async fn settle_boot_prefetch(&self, name: &str) {
         let handle = self.exports.get_mut(name).and_then(|mut e| e.prefetch_handle.take());
         if let Some(h) = handle {
-            let _ = h.await;
+            h.await.expect("boot prefetch joined").expect("boot prefetch did not panic");
         }
     }
 
