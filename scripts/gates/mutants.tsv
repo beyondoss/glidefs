@@ -206,7 +206,7 @@ mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
 mut_list_ignores_owner	y	kernels	-
-mut_live_peer_silent	y	kernels	-
+mut_live_peer_silent	y	glidefs:a_live_peer_halts_loudly_and_is_counted_per_volume	-
 mut_local_remove_forgiven	y	glidefs:a_purge_with_an_unremovable_local_file_fails_and_the_retry_completes	-
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_m1_today	-	kernels	-
@@ -327,8 +327,8 @@ mut_report_without_index	claimed	glidefs:test_a_snapshot_is_obtainable_on_a_seco
 mut_reserve_grants_a_taken_name	y	kernels	-
 mut_reserve_overcommits	y	kernels	-
 mut_resize_raises_token	y	kernels	head_kernel
-mut_restage_everything	y	kernels	-
-mut_restage_skips_syncing	y	kernels	-
+mut_restage_everything	y	glidefs:a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names	-
+mut_restage_skips_syncing	y	glidefs:a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot	-
 mut_restart_forgets_token	-	glidefs:test_a_restarted_writer_recovers_its_token_and_flushes	-
 mut_retry_answers_bare_marker	y	kernels	-
 mut_retry_answers_lowest	y	kernels	-
@@ -354,7 +354,7 @@ mut_shutdown_devices_swallows	y	glidefs:a_failed_device_shutdown_is_returned	-
 mut_skip_post_claim_head	y	glidefs:a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again	-
 mut_slot_lost_abandons	y	kernels	head_kernel
 mut_slot_lost_ignores_v_own	y	kernels	head_kernel
-mut_slot_lost_keeps_old_keys	y	kernels	-
+mut_slot_lost_keeps_old_keys	y	glidefs:a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot	-
 mut_slot_lost_unbounded	y	kernels	-
 mut_snapshot_refuses_identical	claimed	kernels	GATES-1
 mut_snapshot_removed_while_record_open	y	kernels	-
@@ -429,6 +429,10 @@ mut_ddb_table_missing_is_absent	y	kernels	-
 mut_ddb_limit_ignores_key	y	kernels	-
 mut_pair_ignores_table_identity	y	kernels	-
 mut_pair_ignores_backend	y	kernels	-
+mut_pair_completes_foreign	y	kernels	-
+mut_pair_item_first	y	kernels	-
+mut_repair_over_s3_heads	y	kernels	-
+mut_start_ignores_s3_heads	y	kernels	-
 mut_gate_reuses_stale_validation	y	kernels	-
 mut_ddb_probe_skips_ttl	y	kernels	-
 mut_ddb_probe_skips_protection	y	kernels	-
