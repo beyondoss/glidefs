@@ -133,8 +133,8 @@ fn live_peer_count(vol: &str) -> u64 {
 
 /// `h/{h}/{vol}` (s1): `{h}` is 4 hex of blake3(vol), the random-first component.
 pub fn key_of(name: &str) -> String {
-    let h = blake3::hash(name.as_bytes());
-    format!("h/{:02x}{:02x}/{name}", h.as_bytes()[0], h.as_bytes()[1])
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    crate::block::pack_ref::rel_key(&KeyArgs { fam: Fam::Head, h: crate::block::pack_ref::vol_h(name), vol: name.as_bytes(), inc: 0, tok: 0, seq: 0, cid: 0, x: b"" })
 }
 
 fn check_name(name: &str) -> Result<()> {

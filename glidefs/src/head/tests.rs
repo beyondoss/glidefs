@@ -132,6 +132,19 @@ fn commit(m: &str, held: u128) -> Commit {
     Commit { manifest: b(m), held, cut: false, keys: vec![] }
 }
 
+/// The head's key is `key_grammar`'s `P/h/{h}/{vol}` (s1): it parses back as a head of that volume, and is the key this store always used.
+#[test]
+fn a_head_key_is_the_grammars_and_parses_back() {
+    use glidefs_kernels::key_grammar::{Fam, parse};
+    let rel = key_of("vol1");
+    let h = blake3::hash(b"vol1");
+    assert_eq!(rel, format!("h/{:02x}{:02x}/vol1", h.as_bytes()[0], h.as_bytes()[1]));
+    let full = format!("db/exports/p/{rel}");
+    let p = parse(b"db/exports/p", b"db", full.as_bytes());
+    assert!(matches!(p.fam, Fam::Head), "{full}");
+    assert_eq!(p.vol_of(full.as_bytes()), b"vol1");
+}
+
 #[test]
 fn the_codec_round_trips_and_refuses_a_foreign_body() {
     let h = Head {
@@ -394,7 +407,8 @@ async fn an_ambiguous_delete_is_read_again_and_decided() {
 /// The sites in `src` (the production half of a source file: everything before its `#[cfg(test)]` module) whose enclosing `fn` mints an `Owned` from a read:
 /// a call of `adopt(` (the one wrapper over `head_kernel::attach`, `Owned::from_attach`), or of the kernel's `attach` / `from_attach` itself.
 fn mint_sites(src: &str) -> Vec<String> {
-    let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+    // The test module, not the first `#[cfg(test)]` item: a test-only helper above the code must not hide it.
+    let prod = src.split("#[cfg(test)]\nmod ").next().unwrap_or(src);
     // `use glidefs_kernels::head_kernel::attach;` (or inside a braced list) makes a bare `attach(` the kernel's mint.
     let direct = prod.lines().any(|l| {
         let l = l.trim_start();
@@ -427,6 +441,7 @@ fn mint_sites(src: &str) -> Vec<String> {
 #[test]
 fn owned_is_minted_only_at_the_designed_sites() {
     let mut elsewhere = Vec::new();
+    let mut scanned = 0;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stack = vec![root.clone()];
     while let Some(d) = stack.pop() {
@@ -436,16 +451,21 @@ fn owned_is_minted_only_at_the_designed_sites() {
                 stack.push(p);
             } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "head.rs") && !p.ends_with("tests.rs") {
                 let src = std::fs::read_to_string(&p).unwrap();
+                scanned += 1;
                 if !mint_sites(&src).is_empty() {
                     elsewhere.push(p.strip_prefix(&root).unwrap().display().to_string());
                 }
             }
         }
     }
+    assert!(scanned > 20, "the walk read {scanned} source files under {}: it no longer finds the code", root.display());
     assert!(elsewhere.is_empty(), "a mint site outside head.rs: {elsewhere:?}");
     // The walk sees a direct import of the kernel's `attach` too (`use ...head_kernel::attach;` then `attach(&store)`): a bare call is a mint.
     assert_eq!(mint_sites("use glidefs_kernels::head_kernel::attach;\nasync fn sneaky2() { let o = attach(&s).await; }"), ["sneaky2"]);
-    let mut here = mint_sites(include_str!("../head.rs"));
+    let head_rs = include_str!("../head.rs");
+    assert!(head_rs.contains("#[cfg(test)]\nmod tests"), "head.rs's test module marker moved: the walk would read test code as production");
+    let mut here = mint_sites(head_rs);
+    assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
     here.sort();
     assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
 }

@@ -5734,6 +5734,106 @@ async fn a_flush_names_its_pack_at_the_next_slot_of_the_held_token() {
     }
 }
 
+/// A dead same-token predecessor's one last commit lands after this writer attached (`SlotLost`, s4.3): this writer's pack sits at a slot the
+/// head has passed, so the flush fails as `SlotLost` (not as a fence: the writer is not halted), the in-memory manifest is rebuilt from the
+/// stored head, the blocks are re-staged, and the next flush names its pack at the slot after the predecessor's and commits. No acknowledged
+/// write of either writer is lost: the stored manifest names the predecessor's pack and this writer's.
+#[tokio::test]
+async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    let peer = h.rival(0, 0).await;
+    let inc = h.stored_head().await.head().inc;
+    // The predecessor's last flush: its pack (one block, 100) at slot 1 of the shared token, stored and named by its commit.
+    let their_data = vec![0x77u8; 4096];
+    let their_blocks = vec![(crate::block::block_map::blake3_128(&their_data), 100u32, Bytes::from(crate::block::block_map::lz4_compress(&their_data)))];
+    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&their_blocks));
+    h.content_store.put_volume_pack(theirs, &their_blocks, 4096).await.unwrap();
+    let mut m = h.manifest();
+    m.append_pack(0, theirs, None);
+    let (head, _) = peer.current().await;
+    let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
+    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    // This writer's flush: its pack is named at slot 1, which the head has passed.
+    h.cache.write(4096, b"mine").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::SlotLost { restage }) => assert_eq!(restage, vec![1], "the one block this pass claimed (block 1) is re-staged: its pack is unnamed by the stored head"),
+        other => panic!("expected SlotLost, got {other:?}"),
+    }
+    assert_eq!(h.stored_head().await.head().published, 1, "nothing of this pass was published");
+    assert_eq!(h.manifest().chunks[&0].packs, vec![theirs], "the manifest is the stored head's: the predecessor's pack, none of this pass's");
+    assert_eq!(h.cache.dirty_block_count(), 1, "the block is given back to the flush");
+    // Eviction needs a head that names the block's data: the stored head names none of this writer's packs, so the block is still on the SSD.
+    assert_eq!(h.cache.inner.state_map.get(1), SparseBlockState::DIRTY, "an unnamed block is never evicted");
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "and still readable");
+    // The next flush names its pack at slot 2 and commits.
+    h.flush().await;
+    let stored = h.stored_head().await;
+    assert_eq!(stored.head().published, 2);
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 2);
+    assert_eq!(packs[0], theirs);
+    let PackRef::Vol { seq, .. } = packs[1] else { panic!("a volume pack: {}", packs[1]) };
+    assert_eq!(seq, 2, "the slot after the predecessor's commit");
+    assert_eq!(crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest).unwrap().chunks[&0].packs, packs);
+    assert_eq!(h.cache.dirty_block_count(), 0);
+    assert_eq!(h.cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT, "evicted only once the committed head names its pack");
+    assert!(h.content_store.head_chunk_pack(0, packs[1]).await.unwrap(), "and that pack is stored");
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+    assert_eq!(h.read(100 * 4096, 4096).await.as_ref(), their_data.as_slice(), "the predecessor's acknowledged write is kept");
+}
+
+/// A block the stored head already names (the predecessor flushed the same bytes at the same slot: one key) is durable: `restage_plan` does not
+/// re-stage it (`mut_restage_everything` does), the failed pass gives back nothing, and the next pass settles the block without losing it.
+#[tokio::test]
+async fn a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    h.cache.set_compression_level(1);
+    let peer = h.rival(0, 0).await;
+    let inc = h.stored_head().await.head().inc;
+    let mut data = vec![0u8; 4096];
+    data[..4].copy_from_slice(b"mine");
+    let blocks = vec![(crate::block::block_map::blake3_128(&data), 1u32, Bytes::from(crate::block::block_map::compress_block(&data, 1)))];
+    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&blocks));
+    h.content_store.put_volume_pack(theirs, &blocks, 4096).await.unwrap();
+    let mut m = h.manifest();
+    m.append_pack(0, theirs, None);
+    let (head, _) = peer.current().await;
+    let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
+    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    h.cache.write(4096, b"mine").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::SlotLost { restage }) => assert!(restage.is_empty(), "the stored head names this block's pack: {restage:?}"),
+        other => panic!("expected SlotLost, got {other:?}"),
+    }
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+    h.flush().await;
+    assert_eq!(h.cache.dirty_block_count(), 0);
+    assert_eq!(h.cache.syncing_block_count(), 0, "the next pass settled the block");
+    assert_eq!(h.manifest().chunks[&0].packs, vec![theirs]);
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+}
+
+/// A `SlotLost` whose stored manifest cannot be read: the head handle adopted it, the manifest was not rebuilt, so the pass fails as
+/// `SlotLostUnreadable` (never retried in place against the old manifest), the writer is fenced, and nothing more is committed.
+#[tokio::test]
+async fn a_slot_lost_with_an_unreadable_stored_manifest_fences_and_commits_nothing() {
+    let h = V2Harness::new().await;
+    let peer = h.rival(0, 0).await;
+    let (head, _) = peer.current().await;
+    peer.commit(crate::head::Commit { manifest: Bytes::from_static(b"not a manifest"), held: 0, cut: false, keys: vec![] }).await.unwrap();
+    let _ = head;
+    let before = h.stored_head().await.head().ver;
+    h.cache.write(4096, b"mine").unwrap();
+    let unreadable_before = crate::block::content_store::slot_lost_unreadable();
+    assert!(matches!(h.try_flush().await, Err(CacheError::SlotLostUnreadable(_))));
+    assert!(crate::block::content_store::slot_lost_unreadable() > unreadable_before, "the unreadable manifest is counted");
+    assert!(h.cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire), "the writer is fenced");
+    assert_eq!(h.stored_head().await.head().ver, before, "nothing was committed on the old manifest");
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "the write is still on the SSD");
+}
+
 /// With no V_own to name a pack under, a flush uploads nothing and says so.
 #[tokio::test]
 async fn a_flush_without_a_pack_slot_fails_loudly_and_uploads_nothing() {
@@ -5848,4 +5948,13 @@ async fn a_flush_of_n_chunks_is_n_pack_puts_and_one_head_cas() {
     assert_eq!((packs, heads, puts.len()), (N, 1, N + 1), "N pack PUTs and one head CAS, nothing else: {puts:?}");
     assert_eq!(store.deletes.load(Ordering::Relaxed), deletes_before, "no marker or claim to delete: {puts:?}");
     assert_eq!(h.stored_head().await.head().published, 1);
+}
+
+/// A slot-lost failure is never retried in place by the publish loop, whichever arm would otherwise catch it.
+#[test]
+fn a_slot_lost_publish_error_never_retries_in_place() {
+    use super::flush::publish_error_retries_in_place as retries;
+    assert!(!retries(&CacheError::SlotLost { restage: vec![1] }));
+    assert!(!retries(&CacheError::SlotLostUnreadable("x".into())));
+    assert!(retries(&CacheError::NoPackSlot));
 }

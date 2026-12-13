@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 
 use glidefs_kernels::head_kernel::{
     Cas, Checked, Conflict, FMT, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Refusal, Reread, TOK_MAX, WIRE_LEN, Written,
-    attach as adopt_read, create, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
+    attach as adopt_read, create, cut_slot, decode, delete_fresh, delete_owned, encode, fence_token, is_pending, on_conflict, reread, step_fresh, step_owned, write,
 };
 
 const VOL: u128 = 1;
@@ -227,6 +227,18 @@ fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
         let g = *ok(step_fresh(&fresh(&h), &e)).head();
         assert_eq!((g.published, g.manifest, g.cut_hw), (h.published, h.manifest, h.cut_hw), "{e:?}");
     }
+}
+
+/// T2.2a: a cut is named by its commit's `published`, whatever the WAL counter reads; red under `mut_cut_names_by_wal_counter`.
+#[test]
+fn a_cuts_slot_is_its_commits_published_not_the_wal_counter() {
+    let cut = |h: &Head| OwnedEvent::Commit { inc: h.inc, held: 10, manifest: h.manifest, content_stored: true, cut: true, keys: vec![] };
+    let h = Head { cut_hw: 2, ..head() };
+    let g = *ok(step_owned(&attach(&h), &cut(&h))).head();
+    for wal in [0, 1, g.published, u64::MAX] {
+        assert_eq!(cut_slot(g.published, wal), g.published, "wal {wal}");
+    }
+    assert!(g.published > h.cut_hw);
 }
 
 #[test]

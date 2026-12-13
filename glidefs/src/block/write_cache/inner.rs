@@ -731,6 +731,9 @@ pub(crate) struct CacheInner {
     /// V_own's incarnation and last slot: where this flush's packs are named (`PackSlot`). `None` until the owner of V_own sets it
     /// (`WriteCache::set_pack_slot`): a flush with no slot fails loudly and uploads nothing.
     pub(crate) pack_slot: Mutex<Option<crate::block::pack_ref::PackSlot>>,
+    /// The pack (`PackRef::cache_key`) each block of a pass was last uploaded in and no commit of this writer has named yet: the `key` of
+    /// `manifest_publish::LocalBlock` when a `SlotLost` asks `restage_plan` which blocks to upload again. Cleared when a commit lands.
+    pub(crate) staged_keys: Mutex<std::collections::HashMap<usize, u128>>,
 
     /// This cache writes a base image (bless, OCI import): its packs are `chunks/` packs (`PackRef::Chunk`), not a volume's `p/` packs
     /// (layout v5.1 s1: "base/layer packs ... bless/OCI only"). Set by `WriteCache::write_base_packs`.
