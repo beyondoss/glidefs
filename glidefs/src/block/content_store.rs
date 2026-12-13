@@ -3131,14 +3131,14 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".put_inc_tomb(", ".delete_index_entries(", ".delete_owner_markers(", ".delete_own_image_entry(", ".delete_export_definition("] {
+        for call in [".put_inc_tomb(", ".delete_index_entries(", ".delete_owner_markers(", ".delete_image_key(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
         let deleters = [
             body(store, "pub async fn delete_listed("),
-            body(router, "async fn delete_own_image_entry("),
+            body(router, "async fn delete_image_key("),
             body(router, "async fn delete_export_definition("),
         ];
         for d in deleters {
