@@ -3518,6 +3518,7 @@ pub open spec fn purge_inc_scope(f: Fam) -> bool {
 }
 
 /// `true` exactly when the grammar reads `key` (under the pool prefix `p` or the database prefix `d`) as an owner marker or an index entry.
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn purge_allowed_inc(p: &[u8], d: &[u8], key: &[u8]) -> (r: bool)
     ensures r == purge_inc_scope(key_of(p@, d@, key@).fam),
 {

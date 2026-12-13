@@ -292,6 +292,7 @@ fn ended_exec(c: Cut) -> (r: Cut)
     Cut { phase: Phase::Ended, ..c }
 }
 
+#[allow(unused_parens)] // verus! code: the form the proof needs
 pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
     ensures
         r == step_spec(c, o, may_write),

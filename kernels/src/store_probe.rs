@@ -219,6 +219,7 @@ pub open spec fn reads_back_spec(s: ProbeState) -> bool {
     s is NeedCreate || s is NeedStale || s is NeedMatch
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn reads_back(s: ProbeState) -> (r: bool)
     ensures
         r == reads_back_spec(s),

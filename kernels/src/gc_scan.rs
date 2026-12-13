@@ -348,6 +348,7 @@ pub open spec fn record_begins_spec(end: PutEnd, back: ReadBack) -> bool {
     end == PutEnd::Applied || (end == PutEnd::Ambiguous && back == ReadBack::Found)
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn record_begins(end: PutEnd, back: ReadBack) -> (r: bool)
     ensures
         r == record_begins_spec(end, back),
@@ -368,6 +369,7 @@ pub open spec fn record_stands_spec(back: ReadBack) -> bool {
     back == ReadBack::Found
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn record_stands(back: ReadBack) -> (r: bool)
     ensures
         r == record_stands_spec(back),

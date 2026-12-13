@@ -54,13 +54,11 @@ fn pass(gc: &mut Gc, st: &mut Store) -> Next {
             Next::List { prefix, .. } => Obs::Page { prefix: prefix.clone(), keys: st.m.keys().filter(|k| k.starts_with(prefix)).map(|k| Listed { key: k.clone(), size: 0 }).collect(), next: None },
             Next::Get { key } | Next::Head { key } => {
                 let is_rec = key.starts_with(&[P, b"/gc.pass/"].concat());
-                if !st.m.contains_key(key) && key.starts_with(&[P, b"/m/"].concat()) {
-                    if let Some(next) = st.moves.pop_front() {
-                        if let Some(Obj::Head { spill, .. }) = st.m.get_mut(&head()) {
+                if !st.m.contains_key(key) && key.starts_with(&[P, b"/m/"].concat())
+                    && let Some(next) = st.moves.pop_front()
+                        && let Some(Obj::Head { spill, .. }) = st.m.get_mut(&head()) {
                             *spill = next;
                         }
-                    }
-                }
                 match st.m.get(key) {
                     None => Obs::NotFound { key: key.clone() },
                     Some(Obj::Head { published, names, spill }) => Obs::Got { key: key.clone(), dec: Dec::Head { rec: HeadRec { inc: 1, tok: 1, published: *published }, names: names.clone(), spill: spill.clone() } },

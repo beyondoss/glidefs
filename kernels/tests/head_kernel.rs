@@ -145,7 +145,8 @@ fn a_commit_naming_a_passed_other_token_or_foreign_slot_is_refused() {
 fn a_superseded_holder_is_fenced_on_every_holder_write() {
     let h = head();
     assert_eq!(step_owned(&attach(&h), &commit(&h, 9, vec![])), Err(Refusal::Fenced));
-    for e in [FreshEvent::Resize { inc: INC, held: 9, def: 5 }] {
+    {
+        let e = FreshEvent::Resize { inc: INC, held: 9, def: 5 };
         assert_eq!(step_fresh(&fresh(&h), &e), Err(Refusal::Fenced), "{e:?}");
     }
 }

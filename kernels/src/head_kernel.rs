@@ -717,6 +717,7 @@ pub fn class_eq(a: Class, b: Class) -> (r: bool)
     }
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 fn life_eq(a: Life, b: Life) -> (r: bool)
     ensures
         r == (a == b),
@@ -915,6 +916,7 @@ fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>
     }
 }
 
+#[allow(clippy::if_same_then_else)] // verus! code: the form the proof needs
 fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
     ensures
         r == step_fresh_spec(*pred, *ev),
@@ -1012,6 +1014,7 @@ pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
 }
 
 /// The create. The incarnation is `draw`, minted here; `caller_inc` is never read.
+#[allow(clippy::too_many_arguments)] // verus! code: the form the proof needs
 pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class) -> (r: Result<Checked, Refusal>)
     ensures
         r == create_spec(vol, draw, caller_inc, tok, life, def, manifest, holder, class),
@@ -1392,6 +1395,7 @@ pub open spec fn cut_slot_spec(committed_published: u64, wal: u64) -> u64 {
 
 /// What every object a cut names (owner marker, snapshot, ...) is keyed by: the commit's `published`, whatever the WAL counter reads.
 #[cfg(not(feature = "mut_cut_names_by_wal_counter"))]
+#[allow(unused_variables)] // verus! code: the form the proof needs
 pub fn cut_slot(committed_published: u64, wal: u64) -> (r: u64)
     ensures
         r == cut_slot_spec(committed_published, wal),

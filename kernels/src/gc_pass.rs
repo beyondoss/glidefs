@@ -436,6 +436,7 @@ fn pre(p: &[u8], seg: &[u8]) -> (r: Vec<u8>)
 }
 
 /// `v[i..min(i + 1000, len)]`, cloned.
+#[allow(clippy::ptr_arg)] // verus! code: the form the proof needs
 fn chunk(v: &Vec<Vec<u8>>, i: usize) -> (r: Vec<Vec<u8>>)
     requires i < v.len(),
     ensures
@@ -731,6 +732,7 @@ impl Gc {
     }
 
     /// The pass has no verdict: the own record goes (if one may exist), then `NoVerdict`. Never a delete of data.
+    #[allow(clippy::vec_init_then_push)] // verus! code: the form the proof needs
     fn no_verdict(&mut self, r: Reason) -> (n: Next)
         requires old(self).wf(),
         ensures final(self).wf(), final(self).licensed(&n),
@@ -960,6 +962,7 @@ impl Gc {
     /// Accepts a page of the LIST in flight: the keys of family `fam` are returned (others are none of this phase's business); `None` on a page
     /// that is not the answer to the request.
     /// The sizes of a page's keys, in the page's order.
+    #[allow(clippy::ptr_arg)] // verus! code: the form the proof needs
     fn page_sizes(keys: &Vec<Listed>) -> (r: Vec<u64>)
         ensures r.len() == keys.len(),
     {
@@ -994,6 +997,7 @@ impl Gc {
         Some(out)
     }
 
+    #[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
     fn on_stale_list(&mut self, obs: Obs) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures final(self).wf(),
@@ -1046,6 +1050,7 @@ impl Gc {
         }
     }
 
+    #[allow(clippy::len_zero)] // verus! code: the form the proof needs
     fn on_stale_del(&mut self, obs: Obs, i: usize) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures final(self).wf(),
@@ -1110,6 +1115,7 @@ impl Gc {
         self.list_first(prefix)
     }
 
+    #[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
     fn on_list0(&mut self, obs: Obs, which: u8) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures final(self).wf(),
@@ -1157,6 +1163,7 @@ impl Gc {
         }
     }
 
+    #[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
     fn on_list1(&mut self, obs: Obs) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures final(self).wf(),
@@ -1494,6 +1501,7 @@ impl Gc {
         }
     }
 
+    #[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
     fn on_list3(&mut self, obs: Obs) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures final(self).wf(),
@@ -1575,6 +1583,7 @@ impl Gc {
     }
 
     /// Phase 4: the own record stands (F5), then the open records are listed.
+    #[allow(clippy::collapsible_match)] // verus! code: the form the proof needs
     fn on_own_get(&mut self, obs: Obs) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures final(self).wf(),
@@ -1677,6 +1686,7 @@ impl Gc {
     }
 
     /// Packs and spills: dead over the names this pass read and the heads it read, and not held by an operator quarantine.
+    #[allow(clippy::manual_map)] // verus! code: the form the proof needs
     fn decide_packs(&mut self)
         requires old(self).wf(), !(old(self).ph is Gc),
         ensures
@@ -1758,6 +1768,7 @@ impl Gc {
     }
 
     /// The snapshots to remove now (persistent, and no record open when first seen so is open still) and the ones to watch.
+    #[allow(clippy::manual_map)] // verus! code: the form the proof needs
     fn snap_pass(&mut self)
         requires old(self).wf(), !(old(self).ph is Gc), old(self).del_snaps@.len() == 0,
         ensures
@@ -1994,6 +2005,8 @@ impl Gc {
     }
 
     /// The snapshots whose object the store confirmed gone (their tombs may follow).
+    #[allow(unused_variables)] // verus! code: the form the proof needs
+    #[allow(clippy::ptr_arg)] // verus! code: the form the proof needs
     fn note_gone(&mut self, failed: &Vec<Vec<u8>>)
         requires old(self).wf(), old(self).ph is Gc,
         ensures final(self).wf(), final(self).ph == old(self).ph,
@@ -2043,6 +2056,7 @@ impl Gc {
     }
 
     /// The next bulk delete of the current stage, or the next stage, or the end of the pass.
+    #[allow(clippy::vec_init_then_push)] // verus! code: the form the proof needs
     fn gc_next(&mut self) -> (n: Next)
         requires old(self).wf(), old(self).ph is Gc,
         ensures final(self).wf(), final(self).licensed(&n),
@@ -2123,6 +2137,7 @@ impl Gc {
         self.no_verdict(Reason::Protocol)
     }
 
+    #[allow(clippy::implicit_saturating_sub)] // verus! code: the form the proof needs
     fn on_deleted(&mut self, obs: Obs, st: u8) -> (n: Next)
         requires old(self).wf(), old(self).ph is Gc,
         ensures final(self).wf(), final(self).licensed(&n),
@@ -2190,6 +2205,7 @@ pub fn step(gc: &mut Gc, obs: Obs) -> (n: Next)
 }
 
 /// A copy of a list of keys.
+#[allow(clippy::ptr_arg)] // verus! code: the form the proof needs
 fn bytes_vec(v: &Vec<Vec<u8>>) -> (r: Vec<Vec<u8>>)
     ensures r.len() == v.len(), forall|a: int| 0 <= a < r.len() ==> #[trigger] r@[a]@ == v@[a]@,
 {

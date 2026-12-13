@@ -351,10 +351,11 @@ jobs:
           sudo udevadm control --reload-rules
       - name: Report kernel version
         run: uname -r
-      - name: zc_glidefs (${{ matrix.transport }})
-        run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,test-utils --test zc_glidefs -- --nocapture
+      # The unprivileged build goes first: a sudo cargo that runs first creates target/ owned by root, and the next plain cargo cannot write target/debug.
       - name: ublk reserve/register/commit (router, ${{ matrix.transport }})
         run: cargo test -p glidefs --features ublk,test-utils --lib ublk_reserve_
+      - name: zc_glidefs (${{ matrix.transport }})
+        run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,test-utils --test zc_glidefs -- --nocapture
       - name: Kernel logs (on failure)
         if: failure()
         run: sudo dmesg --color=never | tail -200

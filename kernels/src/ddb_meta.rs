@@ -133,6 +133,7 @@ pub open spec fn answer_spec(c: Call, r: Resp) -> Answer {
     }
 }
 
+#[allow(unused_variables)] // verus! code: the form the proof needs
 pub fn answer(c: Call, r: Resp) -> (a: Answer)
     ensures
         a == answer_spec(c, r),
@@ -283,6 +284,7 @@ fn is_ddb(b: Backend) -> (r: bool)
     }
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 fn is_absent(r: Rec) -> (b: bool)
     ensures
         b == (r is Absent),
@@ -293,6 +295,7 @@ fn is_absent(r: Rec) -> (b: bool)
     }
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 fn ttl_unknown(t: Ttl) -> (b: bool)
     ensures
         b == (t is Unknown),
@@ -303,6 +306,7 @@ fn ttl_unknown(t: Ttl) -> (b: bool)
     }
 }
 
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 fn ttl_enabled(t: Ttl) -> (b: bool)
     ensures
         b == (t is Enabled),

@@ -90,6 +90,7 @@ pub open spec fn write_plan_spec(op: Op, entry: Option<Entry>) -> Plan {
     }
 }
 
+#[allow(unused_variables)] // verus! code: the form the proof needs
 pub fn write_plan(op: Op, entry: Option<Entry>) -> (p: Plan)
     ensures
         p == write_plan_spec(op, entry),
@@ -173,6 +174,7 @@ pub open spec fn abandon_plan_spec(entry: Entry, why: Why) -> Reap {
     }
 }
 
+#[allow(unused_variables)] // verus! code: the form the proof needs
 pub fn abandon_plan(entry: Entry, why: Why) -> (r: Reap)
     ensures
         r == abandon_plan_spec(entry, why),
@@ -193,6 +195,8 @@ pub open spec fn serves_fork_spec(entry: Option<Entry>) -> bool {
     }
 }
 
+#[allow(unused_variables)] // verus! code: the form the proof needs
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn serves_fork(entry: Option<Entry>) -> (b: bool)
     ensures
         b == serves_fork_spec(entry),

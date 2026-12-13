@@ -114,6 +114,7 @@ pub open spec fn step_spec(d: Del, o: Obs) -> (Del, Next) {
     }
 }
 
+#[allow(clippy::if_same_then_else)] // verus! code: the form the proof needs
 pub fn step(d: Del, o: Obs) -> (r: (Del, Next))
     ensures
         r == step_spec(d, o),
