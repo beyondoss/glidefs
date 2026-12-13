@@ -294,10 +294,10 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     assert_eq!(report.dead_found(), 0, "orphan pack should be live via snapshot");
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", 0x7e57u128, snap_seq).await.unwrap();
+    cs.delete_snapshot_and_object_for_test("vm1", 0x7e57u128, snap_seq).await.unwrap();
 
     // Delete again — must be idempotent
-    cs.delete_snapshot("vm1", 0x7e57u128, snap_seq).await.unwrap();
+    cs.delete_snapshot_and_object_for_test("vm1", 0x7e57u128, snap_seq).await.unwrap();
 
     // GC should now find the orphan pack as dead (no manifest references it)
     let report2 = reconcile_prefix_for_test(&cs, &mut gc_state, Duration::ZERO, 1000, false)
@@ -895,7 +895,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
     );
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", 0x7e57u128, snap.sequence).await.unwrap();
+    cs.delete_snapshot_and_object_for_test("vm1", 0x7e57u128, snap.sequence).await.unwrap();
 
     // GC again: now old packs are dead (no manifest references them).
     // With content-addressed pack IDs, compacting [A, B] where B has the
@@ -2240,7 +2240,7 @@ async fn test_snapshot_gc_race() {
         // Small yield to let GC start its scan
         tokio::task::yield_now().await;
         cs_delete
-            .delete_snapshot("vm1", 0x7e57u128, snap.sequence)
+            .delete_snapshot_and_object_for_test("vm1", 0x7e57u128, snap.sequence)
             .await
             .unwrap();
     });

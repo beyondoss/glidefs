@@ -13,16 +13,21 @@
 //! * Every refusal has a liveness partner ([`lemma_a_cut_ends`], [`lemma_a_cut_commit_proceeds`], [`lemma_an_unexpired_cut_is_never_expired`],
 //!   [`lemma_a_snapshot_put_retries_until_its_bound`]).
 //!
-//! The recheck, the index entry and the tomb of T2.2 (5)-(6) land with the key layout (P7b); keys and purge are unchanged here.
+//! After the snapshot lands (T2.2 (5)-(6)): the fresh head is read (`Recheck`) and `copy_verdict::cut_recheck` decides: Commit -> the index entry
+//! (`PutIx`, then `Done { persisted: true }`: only an indexed snapshot is reported); Refuse, or a head that cannot be read -> the tomb (`PutTomb`) and a
+//! loud `Fail::CutRefused`. An entry that cannot be written in its tries is tombed likewise; a tomb that cannot be written is `Fail::TombOwed`.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/cut_plan.rs` calls the real kernel red):
 //! `mut_cut_plan_snapshot_before_cut_commit`, `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`,
-//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`; liveness partners `mut_cut_plan_refuses_a_cut_commit`,
+//! `mut_cut_plan_retries_forever`, `mut_cut_plan_unfenced_is_persisted`, `mut_cut_plan_index_without_recheck`, `mut_cut_plan_refused_cut_indexed`; liveness partners `mut_cut_plan_recheck_tombs_a_clean_cut`, `mut_cut_plan_refuses_a_cut_commit`,
 //! `mut_cut_plan_expires_early`, `mut_cut_plan_gives_up_at_once`.
 
 use crate::attempts::{next_try, Next as Retry, Site};
 #[cfg(verus_only)]
 use crate::attempts::next_spec;
+use crate::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict};
+#[cfg(verus_only)]
+use crate::copy_verdict::cut_spec;
 use crate::head_kernel::cut_slot;
 #[cfg(verus_only)]
 use crate::head_kernel::cut_slot_spec;
@@ -47,6 +52,12 @@ pub enum Phase {
     Marker,
     /// The snapshot PUT is in flight.
     Snapshot,
+    /// The fresh head read (`copy_verdict::cut_recheck`) is in flight.
+    Recheck,
+    /// The index entry PUT is in flight (the recheck committed).
+    Index,
+    /// The tomb PUT is in flight (the recheck refused, or the entry could not be written).
+    Tomb,
     Ended,
 }
 
@@ -60,8 +71,10 @@ pub struct Cut {
     pub slot: u64,
     /// The `cut_hw` the applied W-cut commit left in the head. Valid from `Marker` on.
     pub hw: u64,
-    /// Snapshot PUTs that failed so far.
+    /// Snapshot PUTs that failed so far (the tries of the object in flight: the snapshot, then the entry or the tomb).
     pub failed: u32,
+    /// What the W-cut left in the head: the recheck compares the fresh head with it. Valid from `Marker` on.
+    pub commit: CutCommit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +91,10 @@ pub enum Fail {
     Expired,
     /// The snapshot PUT was refused, and the take-back of it is owed (`gc_hop`): the cut is not acknowledged.
     Unfenced,
+    /// The recheck refused (the head moved, was purged or is gone) or the index entry could not be written; the snapshot is tombed and the cut is not acknowledged.
+    CutRefused,
+    /// The tomb of a refused snapshot could not be written: the unindexed snapshot object stays, counted.
+    TombOwed,
     /// A reply the machine did not ask for.
     Protocol,
     /// A step after the cut ended.
@@ -95,7 +112,13 @@ pub enum Next {
     PutMarker { slot: u64 },
     /// PUT the snapshot for `slot`, create-only. Reply `Put`, `Err` or `Unfenced`.
     PutSnapshot { slot: u64 },
-    /// The cut is over: `persisted` says whether the snapshot is in the store.
+    /// GET the head, fresh, for `copy_verdict::cut_recheck`. Reply `Head` or `Err`.
+    Recheck,
+    /// PUT the index entry `D/ix/{vol}/{inc}/{slot}` (the recheck committed). Reply `Put` or `Err`.
+    PutIx { slot: u64 },
+    /// PUT the tomb `s/{h}/{vol}/{inc}/{slot}.tomb` (the recheck refused). Reply `Put` or `Err`.
+    PutTomb { slot: u64 },
+    /// The cut is over: `persisted` says whether the snapshot is in the store and indexed.
     Done { slot: u64, persisted: bool },
     /// The cut ends loudly (an error to the caller).
     Fail(Fail),
@@ -106,7 +129,9 @@ pub enum Obs {
     /// The flush finished clean; `wal` is the WAL counter its last pass rotated at.
     Flushed { wal: u64 },
     /// The head applied the W-cut: its `published` and `cut_hw` after the commit.
-    Committed { published: u64, cut_hw: u64 },
+    Committed { published: u64, cut_hw: u64, inc: u128, man: u128, ver: u64 },
+    /// The fresh head the recheck read (`Absent`: the head is gone).
+    Head(CutHead),
     /// The PUT landed.
     Put,
     /// The step failed (the store refused or did not answer, or the commit was not applied).
@@ -120,8 +145,12 @@ pub open spec fn put_bound() -> u32 {
     crate::attempts::bound_spec(Site::CutSnapshotPut)
 }
 
+pub open spec fn no_commit() -> CutCommit {
+    CutCommit { inc: 0, published: 0, man: 0, ver: 0 }
+}
+
 pub open spec fn start_spec(req: Req) -> Cut {
-    Cut { req, phase: Phase::Flush, wal: 0, slot: 0, hw: 0, failed: 0 }
+    Cut { req, phase: Phase::Flush, wal: 0, slot: 0, hw: 0, failed: 0, commit: no_commit() }
 }
 
 pub fn start(req: Req) -> (r: (Cut, Next))
@@ -129,7 +158,7 @@ pub fn start(req: Req) -> (r: (Cut, Next))
         r.0 == start_spec(req),
         r.1 == Next::Flush,
 {
-    (Cut { req, phase: Phase::Flush, wal: 0, slot: 0, hw: 0, failed: 0 }, Next::Flush)
+    (Cut { req, phase: Phase::Flush, wal: 0, slot: 0, hw: 0, failed: 0, commit: CutCommit { inc: 0, published: 0, man: 0, ver: 0 } }, Next::Flush)
 }
 
 pub open spec fn ended(c: Cut) -> Cut {
@@ -185,16 +214,16 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
             (Cut { phase: Phase::Commit, wal, ..c }, Next::Commit)
         },
         (Phase::Flush, Obs::Err) => (ended(c), Next::Fail(Fail::Flush)),
-        (Phase::Commit, Obs::Committed { published, cut_hw }) => {
+        (Phase::Commit, Obs::Committed { published, cut_hw, inc, man, ver }) => {
             let slot = slot_of(published, c.wal);
             if !commit_is_ours(slot, cut_hw) {
                 (ended(c), Next::Fail(Fail::NotACut))
             } else if !ok {
                 (ended(c), Next::Fail(Fail::Expired))
             } else if c.req.owned {
-                (Cut { phase: Phase::Marker, slot, hw: cut_hw, failed: 0, ..c }, Next::PutMarker { slot })
+                (Cut { phase: Phase::Marker, slot, hw: cut_hw, failed: 0, commit: CutCommit { inc, published, man, ver }, ..c }, Next::PutMarker { slot })
             } else {
-                (Cut { phase: Phase::Snapshot, slot, hw: cut_hw, failed: 0, ..c }, Next::PutSnapshot { slot })
+                (Cut { phase: Phase::Snapshot, slot, hw: cut_hw, failed: 0, commit: CutCommit { inc, published, man, ver }, ..c }, Next::PutSnapshot { slot })
             }
         },
         (Phase::Commit, Obs::Err) => (ended(c), Next::Fail(Fail::Commit)),
@@ -204,7 +233,11 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
             (Cut { phase: Phase::Snapshot, failed: 0, ..c }, Next::PutSnapshot { slot: c.slot })
         },
         (Phase::Marker, Obs::Err) => (ended(c), Next::Fail(Fail::Marker)),
-        (Phase::Snapshot, Obs::Put) => (ended(c), Next::Done { slot: c.slot, persisted: true }),
+        (Phase::Snapshot, Obs::Put) => if cfg!(feature = "mut_cut_plan_index_without_recheck") {
+            (Cut { phase: Phase::Index, failed: 0, ..c }, Next::PutIx { slot: c.slot })
+        } else {
+            (Cut { phase: Phase::Recheck, failed: 0, ..c }, Next::Recheck)
+        },
         (Phase::Snapshot, Obs::Err) => {
             let failed = bumped(c.failed);
             match retry_spec(failed) {
@@ -222,6 +255,48 @@ pub open spec fn step_spec(c: Cut, o: Obs, may_write: bool) -> (Cut, Next) {
             (ended(c), Next::Done { slot: c.slot, persisted: true })
         } else {
             (ended(c), Next::Done { slot: c.slot, persisted: false })
+        },
+        (Phase::Recheck, Obs::Head(h)) => {
+            let committed = if cfg!(feature = "mut_cut_plan_refused_cut_indexed") {
+                true
+            } else if cfg!(feature = "mut_cut_plan_recheck_tombs_a_clean_cut") {
+                false
+            } else {
+                cut_spec(CutCommit { published: c.slot, ..c.commit }, h) == Verdict::Commit
+            };
+            if committed {
+                if !ok {
+                    (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+                } else {
+                    (Cut { phase: Phase::Index, failed: 0, ..c }, Next::PutIx { slot: c.slot })
+                }
+            } else {
+                (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+            }
+        },
+        // A head that cannot be read proves nothing: the snapshot is tombed (fail closed).
+        (Phase::Recheck, Obs::Err) => (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot }),
+        (Phase::Index, Obs::Put) => (ended(c), Next::Done { slot: c.slot, persisted: true }),
+        // An entry that cannot be written in its tries is taken back: the snapshot is tombed, the cut is not acknowledged.
+        (Phase::Index, Obs::Err) => {
+            let failed = bumped(c.failed);
+            match retry_spec(failed) {
+                Retry::Again => if !ok {
+                    (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+                } else {
+                    (Cut { failed, ..c }, Next::PutIx { slot: c.slot })
+                },
+                Retry::GiveUp => (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot }),
+            }
+        },
+        (Phase::Tomb, Obs::Put) => (ended(c), Next::Fail(Fail::CutRefused)),
+        // A take-back is not bound by the request's age: it is retried to its tries, then owed loudly.
+        (Phase::Tomb, Obs::Err) => {
+            let failed = bumped(c.failed);
+            match retry_spec(failed) {
+                Retry::Again => (Cut { failed, ..c }, Next::PutTomb { slot: c.slot }),
+                Retry::GiveUp => (ended(c), Next::Fail(Fail::TombOwed)),
+            }
         },
         _ => (ended(c), Next::Fail(Fail::Protocol)),
     }
@@ -253,7 +328,7 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
             (Cut { phase: Phase::Commit, wal, ..c }, Next::Commit)
         },
         (Phase::Flush, Obs::Err) => (ended_exec(c), Next::Fail(Fail::Flush)),
-        (Phase::Commit, Obs::Committed { published, cut_hw }) => {
+        (Phase::Commit, Obs::Committed { published, cut_hw, inc, man, ver }) => {
             let slot = if cfg!(feature = "mut_cut_plan_slot_is_wal") { c.wal } else { cut_slot(published, c.wal) };
             let ours = if cfg!(feature = "mut_cut_plan_accepts_a_non_cut_commit") {
                 true
@@ -267,9 +342,9 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
             } else if !ok {
                 (ended_exec(c), Next::Fail(Fail::Expired))
             } else if c.req.owned {
-                (Cut { phase: Phase::Marker, slot, hw: cut_hw, failed: 0, ..c }, Next::PutMarker { slot })
+                (Cut { phase: Phase::Marker, slot, hw: cut_hw, failed: 0, commit: CutCommit { inc, published, man, ver }, ..c }, Next::PutMarker { slot })
             } else {
-                (Cut { phase: Phase::Snapshot, slot, hw: cut_hw, failed: 0, ..c }, Next::PutSnapshot { slot })
+                (Cut { phase: Phase::Snapshot, slot, hw: cut_hw, failed: 0, commit: CutCommit { inc, published, man, ver }, ..c }, Next::PutSnapshot { slot })
             }
         },
         (Phase::Commit, Obs::Err) => (ended_exec(c), Next::Fail(Fail::Commit)),
@@ -279,7 +354,11 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
             (Cut { phase: Phase::Snapshot, failed: 0, ..c }, Next::PutSnapshot { slot: c.slot })
         },
         (Phase::Marker, Obs::Err) => (ended_exec(c), Next::Fail(Fail::Marker)),
-        (Phase::Snapshot, Obs::Put) => (ended_exec(c), Next::Done { slot: c.slot, persisted: true }),
+        (Phase::Snapshot, Obs::Put) => if cfg!(feature = "mut_cut_plan_index_without_recheck") {
+            (Cut { phase: Phase::Index, failed: 0, ..c }, Next::PutIx { slot: c.slot })
+        } else {
+            (Cut { phase: Phase::Recheck, failed: 0, ..c }, Next::Recheck)
+        },
         (Phase::Snapshot, Obs::Err) => {
             let failed = if c.failed < u32::MAX { c.failed + 1 } else { c.failed };
             let again = if cfg!(feature = "mut_cut_plan_retries_forever") {
@@ -309,6 +388,48 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
         } else {
             (ended_exec(c), Next::Done { slot: c.slot, persisted: false })
         },
+        (Phase::Recheck, Obs::Head(h)) => {
+            let committed = if cfg!(feature = "mut_cut_plan_refused_cut_indexed") {
+                true
+            } else if cfg!(feature = "mut_cut_plan_recheck_tombs_a_clean_cut") {
+                false
+            } else {
+                matches!(cut_recheck(CutCommit { published: c.slot, ..c.commit }, h), Verdict::Commit)
+            };
+            if committed {
+                if !ok {
+                    (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+                } else {
+                    (Cut { phase: Phase::Index, failed: 0, ..c }, Next::PutIx { slot: c.slot })
+                }
+            } else {
+                (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+            }
+        },
+        // A head that cannot be read proves nothing: the snapshot is tombed (fail closed).
+        (Phase::Recheck, Obs::Err) => (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot }),
+        (Phase::Index, Obs::Put) => (ended_exec(c), Next::Done { slot: c.slot, persisted: true }),
+        // An entry that cannot be written in its tries is taken back: the snapshot is tombed, the cut is not acknowledged.
+        (Phase::Index, Obs::Err) => {
+            let failed = if c.failed < u32::MAX { c.failed + 1 } else { c.failed };
+            match (if cfg!(feature = "mut_cut_plan_retries_forever") { Retry::Again } else if cfg!(feature = "mut_cut_plan_gives_up_at_once") { Retry::GiveUp } else { next_try(Site::CutSnapshotPut, failed, true) }) {
+                Retry::Again => if !ok {
+                    (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot })
+                } else {
+                    (Cut { failed, ..c }, Next::PutIx { slot: c.slot })
+                },
+                Retry::GiveUp => (Cut { phase: Phase::Tomb, failed: 0, ..c }, Next::PutTomb { slot: c.slot }),
+            }
+        },
+        (Phase::Tomb, Obs::Put) => (ended_exec(c), Next::Fail(Fail::CutRefused)),
+        // A take-back is not bound by the request's age: it is retried to its tries, then owed loudly.
+        (Phase::Tomb, Obs::Err) => {
+            let failed = if c.failed < u32::MAX { c.failed + 1 } else { c.failed };
+            match (if cfg!(feature = "mut_cut_plan_retries_forever") { Retry::Again } else if cfg!(feature = "mut_cut_plan_gives_up_at_once") { Retry::GiveUp } else { next_try(Site::CutSnapshotPut, failed, true) }) {
+                Retry::Again => (Cut { failed, ..c }, Next::PutTomb { slot: c.slot }),
+                Retry::GiveUp => (ended_exec(c), Next::Fail(Fail::TombOwed)),
+            }
+        },
         _ => (ended_exec(c), Next::Fail(Fail::Protocol)),
     }
 }
@@ -319,7 +440,7 @@ pub fn step(c: Cut, o: Obs, may_write: bool) -> (r: (Cut, Next))
 
 /// A cut in a phase that has put, or may put, an object holds the commit that licenses it.
 pub open spec fn inv(c: Cut) -> bool {
-    (c.phase is Marker || c.phase is Snapshot) ==> (c.slot >= 1 && c.hw >= c.slot)
+    (c.phase is Marker || c.phase is Snapshot || c.phase is Recheck || c.phase is Index || c.phase is Tomb) ==> (c.slot >= 1 && c.hw >= c.slot)
 }
 
 /// Safety: no marker and no snapshot is ever emitted before the cut's own W-cut was applied with `cut_hw >= slot >= 1`, and a step keeps that.
@@ -354,13 +475,13 @@ pub proof fn thm_every_cut_has_its_own_commit(c: Cut, o: Obs, may_write: bool)
 }
 
 /// T2.2a: the slot a cut names is its commit's `published`, whatever the WAL counter reads, and sits at or below the head's `cut_hw`.
-pub proof fn thm_a_cuts_slot_is_its_commits_published(c: Cut, published: u64, cut_hw: u64, may_write: bool)
+pub proof fn thm_a_cuts_slot_is_its_commits_published(c: Cut, published: u64, cut_hw: u64, inc: u128, man: u128, ver: u64, may_write: bool)
     requires
         c.phase is Commit,
     ensures
-        (step_spec(c, Obs::Committed { published, cut_hw }, may_write).1 is PutMarker
-            || step_spec(c, Obs::Committed { published, cut_hw }, may_write).1 is PutSnapshot) ==> (
-            step_spec(c, Obs::Committed { published, cut_hw }, may_write).0.slot == published && published >= 1 && cut_hw >= published),
+        (step_spec(c, Obs::Committed { published, cut_hw, inc, man, ver }, may_write).1 is PutMarker
+            || step_spec(c, Obs::Committed { published, cut_hw, inc, man, ver }, may_write).1 is PutSnapshot) ==> (
+            step_spec(c, Obs::Committed { published, cut_hw, inc, man, ver }, may_write).0.slot == published && published >= 1 && cut_hw >= published),
 {
 }
 
@@ -383,10 +504,10 @@ pub proof fn thm_an_owed_take_back_is_never_reported_persisted(c: Cut, may_write
 {
 }
 
-/// `persisted` is true only for a snapshot PUT that landed.
+/// `persisted` is true only for an index entry PUT that landed (after the snapshot's, and the recheck's commit).
 pub proof fn thm_persisted_only_after_the_snapshot_lands(c: Cut, o: Obs, may_write: bool)
     ensures
-        (step_spec(c, o, may_write).1 is Done && step_spec(c, o, may_write).1->Done_persisted) ==> (c.phase is Snapshot && o is Put),
+        (step_spec(c, o, may_write).1 is Done && step_spec(c, o, may_write).1->Done_persisted) ==> (c.phase is Index && o is Put),
 {
 }
 
@@ -397,6 +518,9 @@ pub open spec fn rank(c: Cut) -> int {
         Phase::Commit => 900,
         Phase::Marker => 800,
         Phase::Snapshot => 700 + (put_bound() as int - c.failed as int),
+        Phase::Recheck => 600,
+        Phase::Index => 500 + (put_bound() as int - c.failed as int),
+        Phase::Tomb => 300 + (put_bound() as int - c.failed as int),
         Phase::Ended => 0,
     }
 }
@@ -415,14 +539,14 @@ pub proof fn lemma_a_cut_ends(c: Cut, o: Obs, may_write: bool)
 
 /// Partner of `NotACut`: the commit of a cut (its `published >= 1`, its `cut_hw` at least that) proceeds to the first object, whatever the WAL counter reads,
 /// as long as the request may write.
-pub proof fn lemma_a_cut_commit_proceeds(c: Cut, published: u64, cut_hw: u64, may_write: bool)
+pub proof fn lemma_a_cut_commit_proceeds(c: Cut, published: u64, cut_hw: u64, inc: u128, man: u128, ver: u64, may_write: bool)
     requires
         c.phase is Commit,
         published >= 1,
         cut_hw >= published,
         may_write,
     ensures
-        step_spec(c, Obs::Committed { published, cut_hw }, may_write).1 == (if c.req.owned {
+        step_spec(c, Obs::Committed { published, cut_hw, inc, man, ver }, may_write).1 == (if c.req.owned {
             Next::PutMarker { slot: published }
         } else {
             Next::PutSnapshot { slot: published }
@@ -439,7 +563,7 @@ pub proof fn lemma_an_unexpired_cut_is_never_expired(c: Cut, o: Obs, may_write: 
 {
 }
 
-/// Partner of the give-up: a snapshot PUT that failed fewer times than its bound is sent again; one that landed is reported persisted.
+/// Partner of the give-up: a snapshot PUT that failed fewer times than its bound is sent again; one that landed is rechecked.
 pub proof fn lemma_a_snapshot_put_retries_until_its_bound(c: Cut, may_write: bool)
     requires
         c.phase is Snapshot,
@@ -447,7 +571,67 @@ pub proof fn lemma_a_snapshot_put_retries_until_its_bound(c: Cut, may_write: boo
         may_write || !c.req.owned,
     ensures
         step_spec(c, Obs::Err, may_write).1 == (Next::PutSnapshot { slot: c.slot }),
-        step_spec(c, Obs::Put, may_write).1 == (Next::Done { slot: c.slot, persisted: true }),
+        step_spec(c, Obs::Put, may_write).1 == (Next::Recheck),
+{
+}
+
+/// The recheck is the only way to an index entry: a `PutIx` is emitted only from the recheck that committed (`copy_verdict::cut_recheck`: the head is the
+/// cut's incarnation, not Purging, with the cut's published and manifest) or from its own retry, and the entry carries the cut's slot, which the commit licensed.
+pub proof fn thm_an_index_entry_follows_a_committing_recheck(c: Cut, o: Obs, may_write: bool)
+    requires
+        inv(c),
+    ensures
+        step_spec(c, o, may_write).1 is PutIx ==> (
+            step_spec(c, o, may_write).1->PutIx_slot == c.slot
+                && c.slot >= 1
+                && c.hw >= c.slot
+                && ((c.phase is Recheck && o is Head && cut_spec(CutCommit { published: c.slot, ..c.commit }, o->Head_0) == Verdict::Commit)
+                    || (c.phase is Index && o is Err))),
+{
+}
+
+/// A refused recheck, or a head that could not be read, tombs the snapshot and acknowledges nothing: the cut ends in an error (`CutRefused`) after the tomb lands.
+pub proof fn thm_a_refused_recheck_tombs_and_fails(c: Cut, h: CutHead, may_write: bool)
+    requires
+        c.phase is Recheck,
+        cut_spec(CutCommit { published: c.slot, ..c.commit }, h) != Verdict::Commit,
+    ensures
+        step_spec(c, Obs::Head(h), may_write).1 == (Next::PutTomb { slot: c.slot }),
+        step_spec(step_spec(c, Obs::Head(h), may_write).0, Obs::Put, may_write).1 == Next::Fail(Fail::CutRefused),
+        step_spec(c, Obs::Err, may_write).1 == (Next::PutTomb { slot: c.slot }),
+{
+}
+
+/// Partner of the refusal: a head that still names the cut's commit (same incarnation, not Purging, the cut's published and manifest) is indexed, as long as
+/// the request may write; and the entry that lands is reported persisted.
+pub proof fn lemma_a_head_that_still_names_the_cut_is_indexed(c: Cut, h: CutHead, may_write: bool)
+    requires
+        c.phase is Recheck,
+        cut_spec(CutCommit { published: c.slot, ..c.commit }, h) == Verdict::Commit,
+        may_write || !c.req.owned,
+    ensures
+        step_spec(c, Obs::Head(h), may_write).1 == (Next::PutIx { slot: c.slot }),
+        step_spec(step_spec(c, Obs::Head(h), may_write).0, Obs::Put, may_write).1 == (Next::Done { slot: c.slot, persisted: true }),
+{
+}
+
+/// Partner of the entry's give-up: an entry PUT that failed fewer times than its bound is sent again; a tomb PUT likewise, and one that landed ends the cut.
+pub proof fn lemma_an_index_put_retries_until_its_bound(c: Cut, may_write: bool)
+    requires
+        c.phase is Index,
+        c.failed + 1 < put_bound(),
+        may_write || !c.req.owned,
+    ensures
+        step_spec(c, Obs::Err, may_write).1 == (Next::PutIx { slot: c.slot }),
+{
+}
+
+pub proof fn lemma_a_tomb_put_retries_until_its_bound(c: Cut, may_write: bool)
+    requires
+        c.phase is Tomb,
+        c.failed + 1 < put_bound(),
+    ensures
+        step_spec(c, Obs::Err, may_write).1 == (Next::PutTomb { slot: c.slot }),
 {
 }
 

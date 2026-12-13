@@ -2951,7 +2951,7 @@ mod tests {
         // The source is purged: its manifest goes and its owner markers; its snapshot objects stay (D13: the collector is the only deleter),
         // so the packs they name stay too.
         content_store.delete_manifest("test", "source").await.unwrap();
-        content_store.delete_all_snapshots("test", &content_store.owner_markers_prefix("source", 0x7e57u128)).await.unwrap();
+        content_store.purge_incarnation_keys("test", &content_store.owner_markers_prefix("source", 0x7e57u128)).await.unwrap();
 
         let mut state = new_gc_state_for_test();
         for _ in 0..2 {

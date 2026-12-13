@@ -247,7 +247,7 @@ async fn gc_cost_delete_path() {
         store.reset();
         let t0 = tokio::time::Instant::now();
         cs.delete_manifest("db", "vol").await.unwrap();
-        cs.delete_all_snapshots("db", &cs.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap(); // a purge deletes no snapshot object or pack (D13)
+        cs.purge_incarnation_keys("db", &cs.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap(); // a purge deletes no snapshot object or pack (D13)
         let s = t0.elapsed().as_secs_f64();
         println!(
             "GCCOST-DEL purge snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {s:.2}s | {}",
@@ -265,9 +265,9 @@ async fn gc_cost_delete_path() {
                 }
             }
             store.reset();
-            cs.delete_snapshot("vol", 0x7e57u128, 1).await.unwrap();
+            cs.delete_snapshot_and_object_for_test("vol", 0x7e57u128, 1).await.unwrap();
             println!(
-                "GCCOST-DEL delete_snapshot snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
+                "GCCOST-DEL delete_snapshot_and_object snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
                 store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.detail()
             );
         }

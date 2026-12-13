@@ -3224,7 +3224,7 @@ pub open spec fn foreign_shape(sg: Seq<Seq<u8>>) -> bool {
     false
 }
 
-/// `t` is the owner markers' directory, which `delete_all_snapshots` clears.
+/// `t` is the owner markers' directory, which `purge_incarnation_keys` clears.
 #[cfg(not(feature = "mut_purge_shape_omits_owners"))]
 pub open spec fn owner_tree(t: Seq<u8>) -> bool {
     t =~= word_snapshot_owners()
@@ -3254,7 +3254,7 @@ pub open spec fn base_tree(t: Seq<u8>) -> bool {
 /// * `exports/{pool}/manifests/{name}` (`ContentStore::delete_manifest`),
 /// * `exports/{pool}/manifests/bases/{name}` (a refused promote's own base: `ExportRouter::settle_child` -> `ContentStore::delete_manifest`, router.rs
 ///   `Act::Delete`; the literal word `bases`, then exactly one non-empty segment),
-/// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`delete_all_snapshots`),
+/// * `exports/{pool}/snapshots/{name}/{seq}` and `exports/{pool}/snapshot-owners/{name}/{owner}[/{closed}]` (`purge_incarnation_keys`),
 /// * `exports/{name}/export.json` (`delete_export_definition`),
 /// * `index/images/{name}.json` (`delete_own_image_entry`) and `index/snapshots/{name}@{seq}.json` (`delete_snapshot_index_entries`, the gc sweep).
 /// Packs, spills, chunks, snapshot objects, heads and every key the grammar does not know are none of these.

@@ -1,5 +1,5 @@
 //! Which snapshot index entries a disk's purge deletes, and the order that leaves none behind. Pure, proven with Verus
-//! (`scripts/verify-kernels.sh`), called by `ContentStore::delete_all_snapshots` and `ExportRouter::delete_export_snapshot`.
+//! (`scripts/verify-kernels.sh`), called by `ContentStore::purge_incarnation_keys` and `ExportRouter::delete_export_snapshot`.
 //!
 //! A snapshot has two store objects: its manifest `snapshots/{name}/{seq}` and its index entry `index/snapshots/{name}@{seq}.json`. A cut
 //! writes the manifest, then the entry. A purge used to LIST the shared `index/snapshots/` prefix for a disk's entries (one LIST per delete,

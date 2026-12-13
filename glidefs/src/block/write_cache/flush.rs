@@ -2475,7 +2475,7 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<SnapshotResult, CacheError> {
-        self.snapshot_owned(content_store, pack_index_cache, volume_manifest, None, std::time::Instant::now()).await
+        self.snapshot_owned(content_store, pack_index_cache, volume_manifest, None, std::time::Instant::now(), None).await
     }
 
     /// [`Self::snapshot`] for an owner: when `owner` is set, its marker for the cut sequence is written before the
@@ -2489,6 +2489,7 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         owner: Option<&str>,
         started: std::time::Instant,
+        index: Option<&super::CutIndex>,
     ) -> Result<SnapshotResult, CacheError> {
         // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
@@ -2532,6 +2533,7 @@ impl WriteCache<Active> {
         // removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
         // (`glidefs_kernels::snapshot_owner::a_removed_closed_marker_has_no_late_cut_to_stop`).
         use glidefs_kernels::cut_plan::{start, step, Fail, Next, Obs, Req};
+        use glidefs_kernels::copy_verdict::CutHead;
         let mut stats = FlushStats::default();
         let mut manifest_bytes = Vec::new();
         let mut manifest_etag = None;
@@ -2563,11 +2565,16 @@ impl WriteCache<Active> {
                     Ok((published, cut_hw)) => match serialized(volume_manifest) {
                         Ok(bytes) => {
                             manifest_bytes = bytes;
-                            manifest_etag = match self.head_handle() {
-                                Some(h) => Some(h.etag().await),
-                                None => None,
+                            // What the W-cut left in the head: the recheck compares the fresh head with it (`copy_verdict::cut_recheck`).
+                            let (inc, man, ver) = match self.head_handle() {
+                                Some(h) => {
+                                    manifest_etag = Some(h.etag().await);
+                                    let (head, _) = h.current().await;
+                                    (head.inc, crate::head::manifest_id(&head.manifest), head.ver)
+                                }
+                                None => (0, 0, 0),
                             };
-                            Obs::Committed { published, cut_hw }
+                            Obs::Committed { published, cut_hw, inc, man, ver }
                         }
                         Err(e) => {
                             error = Some(e.into());
@@ -2617,6 +2624,56 @@ impl WriteCache<Active> {
                         }
                     }
                 }
+                Next::Recheck => {
+                    // A fresh GET of the head, after the snapshot landed: the cut is acknowledged only if the head still names its commit.
+                    let read = match self.head_handle() {
+                        Some(h) => h.read_stored().await.map_err(|e| e.to_string()),
+                        None => Err("no head handle".to_string()),
+                    };
+                    match read {
+                        Ok(r) => Obs::Head(match r {
+                            None => CutHead::Absent,
+                            Some(r) => CutHead::Present {
+                                inc: r.head().inc,
+                                purging: r.head().life == crate::head::HeadLife::Purging,
+                                published: r.head().published,
+                                man: crate::head::manifest_id(&r.head().manifest),
+                                ver: r.head().ver,
+                            },
+                        }),
+                        Err(e) => {
+                            warn!(error = %e, "the cut's recheck could not read the head: the snapshot is tombed");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::PutIx { slot } => {
+                    // A cache with no index to write (a test's direct cut) has nothing to put: the router always passes its entry.
+                    let put = match index {
+                        Some(ix) => self.put_cut_index(&hold, content_store, ix, slot).await,
+                        None => Ok(()),
+                    };
+                    match put {
+                        Ok(()) => Obs::Put,
+                        Err(e) => {
+                            warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to persist the snapshot's index entry");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::PutTomb { slot } => {
+                    // A take-back is not bound by the request's age; a failed one is sent again after a doubling wait, as the snapshot PUT is.
+                    if cut.failed > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
+                    }
+                    match content_store.put_snapshot_tomb(&self.inner.export_name, self.snap_inc()?, slot).await {
+                        Ok(()) => Obs::Put,
+                        Err(e) => {
+                            warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to tomb a refused snapshot");
+                            Obs::Err
+                        }
+                    }
+                }
                 Next::Done { slot, persisted } => {
                     if !persisted {
                         acked_manifest = None;
@@ -2640,6 +2697,12 @@ impl WriteCache<Active> {
                         Fail::Expired => CacheError::OwnedCutExpired,
                         Fail::Unfenced => CacheError::CutUnfenced { sequence: cut.slot },
                         Fail::NotACut => CacheError::CutNotCommitted,
+                        Fail::CutRefused => CacheError::CutRefused { sequence: cut.slot },
+                        Fail::TombOwed => {
+                            crate::block::content_store::note_tombs_owed();
+                            tracing::error!(sequence = cut.slot, "a refused cut's snapshot could not be tombed: it stays, unindexed");
+                            CacheError::CutTombOwed { sequence: cut.slot }
+                        }
                         Fail::Flush | Fail::Commit | Fail::Marker | Fail::Protocol | Fail::Ended => CacheError::CutPlanProtocol,
                     }));
                 }
@@ -2681,7 +2744,9 @@ impl WriteCache<Active> {
         let mut owned = Vec::new();
         for sequence in content_store.list_snapshots_owned(name, self.snap_inc()?, owner).await? {
             // Existence, not visibility: a refused cut whose take-back is owed has a manifest the retry must not answer (`snapshot_owed`).
-            owned.push((sequence, content_store.head_snapshot_etag(name, self.snap_inc()?, sequence).await? != crate::block::content_store::StoreHead::Absent));
+            // A tombed snapshot (a cut the recheck refused) is not one the owner cut: the retry cuts again above its slot.
+            let there = content_store.head_snapshot_etag(name, self.snap_inc()?, sequence).await? != crate::block::content_store::StoreHead::Absent;
+            owned.push((sequence, there && !content_store.snapshot_tombed(name, self.snap_inc()?, sequence).await?));
         }
         Ok(owned)
     }
@@ -2695,6 +2760,23 @@ impl WriteCache<Active> {
         sequence: u64,
     ) -> Result<(), CacheError> {
         content_store.put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
+        Ok(())
+    }
+
+    /// A cut's index entry write (`D/ix/{vol}/{inc}/{seq}`): after the snapshot and the recheck that committed it, with the cut's hold of the flush lock.
+    async fn put_cut_index(
+        &self,
+        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        content_store: &ContentStore,
+        index: &super::CutIndex,
+        sequence: u64,
+    ) -> Result<(), CacheError> {
+        let inc = self.snap_inc()?;
+        let mut entry = index.entry.clone();
+        entry.id = crate::block::registry::snapshot_id(&self.inner.export_name, inc, sequence);
+        entry.inc = inc;
+        entry.sequence = sequence;
+        content_store.put_snapshot_index(&index.db_path, &entry).await?;
         Ok(())
     }
 

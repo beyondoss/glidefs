@@ -105,6 +105,13 @@ pub fn content_id(bytes: &[u8]) -> u128 {
     u128::from_be_bytes(blake3::hash(bytes).as_bytes()[..16].try_into().expect("16 bytes"))
 }
 
+/// The id of the manifest a head names (`Inline` or `Spill`): the `man` of a cut's commit and of its recheck's read.
+pub fn manifest_id(m: &glidefs_kernels::head_kernel::Manifest) -> u128 {
+    match m {
+        glidefs_kernels::head_kernel::Manifest::Inline(id) | glidefs_kernels::head_kernel::Manifest::Spill(id) => *id,
+    }
+}
+
 /// The kernel's volume id: the 128-bit blake3 of the name.
 pub fn vol_id(name: &str) -> u128 {
     content_id(name.as_bytes())
@@ -690,6 +697,16 @@ impl HeadHandle {
     pub async fn current(&self) -> (Head, Body) {
         let st = self.st.lock().await;
         (*st.v_own.head(), st.body.clone())
+    }
+
+    /// The stored head, read fresh (a GET; `None`: it is gone). Not `V_own`: what a cut's recheck compares with its own commit
+    /// (`copy_verdict::cut_recheck`).
+    pub async fn read_stored(&self) -> Result<Option<Read>> {
+        let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+        match io.read().await? {
+            None => Ok(None),
+            Some(f) => Ok(Some(io.last_read(&f)?)),
+        }
     }
 
     /// The version token of the head this writer holds (`V_own`).

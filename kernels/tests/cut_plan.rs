@@ -3,6 +3,19 @@
 //! `mut_cut_plan_unfenced_is_persisted`, and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
 //! `mut_cut_plan_gives_up_at_once`.
 use glidefs_kernels::cut_plan::{start, step, Cut, Fail, Next, Obs, Req};
+use glidefs_kernels::copy_verdict::CutHead;
+
+const INC: u128 = 7;
+const MAN: u128 = 11;
+
+/// The head a recheck reads when nothing moved since the cut's commit at `published`.
+fn head(published: u64) -> CutHead {
+    CutHead::Present { inc: INC, purging: false, published, man: MAN, ver: 3 }
+}
+
+fn committed_obs(published: u64, cut_hw: u64) -> Obs {
+    Obs::Committed { published, cut_hw, inc: INC, man: MAN, ver: 2 }
+}
 
 const OWNED: Req = Req { owned: true };
 const PLAIN: Req = Req { owned: false };
@@ -13,7 +26,7 @@ fn committed(req: Req, wal: u64, published: u64, cut_hw: u64, may_write: bool) -
     assert_eq!(n, Next::Flush, "a cut flushes first");
     let (c, n) = step(c, Obs::Flushed { wal }, may_write);
     assert_eq!(n, Next::Commit, "the W-cut follows the flush, always: no object is put before it");
-    step(c, Obs::Committed { published, cut_hw }, may_write)
+    step(c, committed_obs(published, cut_hw), may_write)
 }
 
 #[test]
@@ -34,7 +47,7 @@ fn an_owned_cut_puts_its_marker_then_its_snapshot_at_the_commits_slot() {
     let (c, n) = step(c, Obs::Put, true);
     assert_eq!(n, Next::PutSnapshot { slot: 9 });
     let (_, n) = step(c, Obs::Put, true);
-    assert_eq!(n, Next::Done { slot: 9, persisted: true });
+    assert_eq!(n, Next::Recheck, "a landed snapshot is rechecked before it is indexed (red: mut_cut_plan_index_without_recheck)");
 }
 
 #[test]
@@ -42,7 +55,7 @@ fn an_unowned_cut_puts_no_marker() {
     let (c, n) = committed(PLAIN, 3, 4, 4, true);
     assert_eq!(n, Next::PutSnapshot { slot: 4 });
     let (_, n) = step(c, Obs::Put, true);
-    assert_eq!(n, Next::Done { slot: 4, persisted: true });
+    assert_eq!(n, Next::Recheck);
 }
 
 #[test]
@@ -133,7 +146,7 @@ fn a_snapshot_put_that_lands_after_failures_is_persisted() {
     let (c, _) = committed(PLAIN, 1, 2, 2, true);
     let (c, n) = step(c, Obs::Err, true);
     assert_eq!(n, Next::PutSnapshot { slot: 2 }, "one failure: sent again");
-    assert_eq!(step(c, Obs::Put, true).1, Next::Done { slot: 2, persisted: true });
+    assert_eq!(step(c, Obs::Put, true).1, Next::Recheck);
 }
 
 #[test]
@@ -148,4 +161,78 @@ fn a_refused_cut_with_its_take_back_owed_is_an_error_and_one_taken_back_is_not_p
 fn a_reply_the_machine_did_not_ask_for_ends_the_cut() {
     let (c, _) = start(PLAIN);
     assert_eq!(step(c, Obs::Put, true).1, Next::Fail(Fail::Protocol));
+}
+
+/// A plain cut driven to its snapshot PUT and past it: the state that waits for the recheck's head.
+fn rechecking() -> Cut {
+    let (c, _) = committed(PLAIN, 1, 2, 2, true);
+    let (c, n) = step(c, Obs::Put, true);
+    assert_eq!(n, Next::Recheck);
+    c
+}
+
+#[test]
+fn a_head_that_still_names_the_cut_is_indexed_and_the_indexed_cut_is_persisted() {
+    // Partner of the refusal below (red: mut_cut_plan_recheck_tombs_a_clean_cut).
+    for req in [OWNED, PLAIN] {
+        let (mut c, mut n) = committed(req, 1, 2, 2, true);
+        if req.owned {
+            (c, n) = step(c, Obs::Put, true);
+        }
+        assert_eq!(n, Next::PutSnapshot { slot: 2 });
+        let (c, n) = step(c, Obs::Put, true);
+        assert_eq!(n, Next::Recheck);
+        let (c, n) = step(c, Obs::Head(head(2)), true);
+        assert_eq!(n, Next::PutIx { slot: 2 });
+        assert_eq!(step(c, Obs::Put, true).1, Next::Done { slot: 2, persisted: true });
+    }
+}
+
+#[test]
+fn a_head_that_moved_gone_or_purging_tombs_the_snapshot_and_fails_the_cut() {
+    // red: mut_cut_plan_refused_cut_indexed, mut_cut_plan_index_without_recheck
+    let moved = [
+        head(3),
+        CutHead::Present { inc: INC, purging: false, published: 2, man: MAN + 1, ver: 3 },
+        CutHead::Present { inc: INC + 1, purging: false, published: 2, man: MAN, ver: 3 },
+        CutHead::Present { inc: INC, purging: true, published: 2, man: MAN, ver: 3 },
+        CutHead::Absent,
+    ];
+    for h in moved {
+        let (c, n) = step(rechecking(), Obs::Head(h), true);
+        assert_eq!(n, Next::PutTomb { slot: 2 }, "{h:?}");
+        assert_eq!(step(c, Obs::Put, true).1, Next::Fail(Fail::CutRefused), "{h:?}");
+    }
+    // A head that cannot be read proves nothing: tombed too.
+    assert_eq!(step(rechecking(), Obs::Err, true).1, Next::PutTomb { slot: 2 });
+}
+
+#[test]
+fn a_promote_flag_that_moves_the_head_version_does_not_refuse_the_cut() {
+    let h = CutHead::Present { inc: INC, purging: false, published: 2, man: MAN, ver: 99 };
+    assert_eq!(step(rechecking(), Obs::Head(h), true).1, Next::PutIx { slot: 2 });
+}
+
+#[test]
+fn an_index_put_that_keeps_failing_is_tried_its_bound_then_tombed() {
+    let (mut c, mut n) = step(rechecking(), Obs::Head(head(2)), true);
+    let mut puts = 0;
+    while matches!(n, Next::PutIx { .. }) && puts < 20 {
+        puts += 1;
+        (c, n) = step(c, Obs::Err, true);
+    }
+    assert_eq!(puts, 3);
+    assert_eq!(n, Next::PutTomb { slot: 2 }, "an entry that cannot land takes its snapshot back");
+}
+
+#[test]
+fn a_tomb_that_cannot_be_written_is_owed_loudly_after_its_bound() {
+    let (mut c, mut n) = step(rechecking(), Obs::Err, true);
+    let mut puts = 0;
+    while matches!(n, Next::PutTomb { .. }) && puts < 20 {
+        puts += 1;
+        (c, n) = step(c, Obs::Err, true);
+    }
+    assert_eq!(puts, 3);
+    assert_eq!(n, Next::Fail(Fail::TombOwed));
 }
