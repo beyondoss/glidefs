@@ -450,7 +450,7 @@ pub struct ExportConfig {
     pub source: Option<String>,
 
     /// What the export is, as its creator declared it: `Some(DataVolume)` for a volume a caller created as a data volume (instd's
-    /// `VolumeManager`). Recorded in the definition (`export.json`) and answered by `GET /api/resolve/{name}`, so a caller that deletes data
+    /// `VolumeManager`). Recorded in the definition (`head.def`) and answered by `GET /api/exports/{name}`, so a caller that deletes data
     /// volumes by name (instd's `datavolume:` delete) can refuse an export that is not one. Sticky: a re-attach keeps it
     /// (`ExportKind::on_reattach`). `None`: undeclared (an instance's disk, a snapshot fork, a base).
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -1026,7 +1026,7 @@ mod tests {
     use std::env;
     use tempfile::NamedTempFile;
 
-    /// An export's ublk queues are part of its definition: written to `export.json`, read back for the device a restart registers, and
+    /// An export's ublk queues are part of its definition: written to the head's definition, read back for the device a restart registers, and
     /// absent (not `null`) for an export that names none, so a definition written before the field existed reads as the server's default.
     #[test]
     fn an_exports_ublk_queues_survive_its_definition() {

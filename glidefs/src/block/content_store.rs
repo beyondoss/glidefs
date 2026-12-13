@@ -3418,7 +3418,7 @@ mod tests {
     }
 
     /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and `purge_s3_state` reaches nothing else. A
-    /// delete without its gate, a sixth step in `purge_s3_state` or a direct store call there turns this red.
+    /// delete without its gate, an extra step in `purge_s3_state` or a direct store call there turns this red.
     #[test]
     fn purge_gate_structure() {
         fn body<'a>(src: &'a str, head: &str) -> &'a str {
@@ -3428,7 +3428,7 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
+        for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
@@ -3436,7 +3436,6 @@ mod tests {
         let deleters = [
             body(store, "pub async fn delete_all_snapshots("),
             body(router, "async fn delete_own_image_entry("),
-            body(router, "async fn delete_export_definition("),
         ];
         for d in deleters {
             let deletes = d.matches(".delete(").count();
@@ -4147,7 +4146,7 @@ mod tests {
     }
 
     /// A definition or index PUT that landed and answered 503: the retry replaces its own version (HEAD then If-Match) and a create-only retry
-    /// is a PreconditionFailed the caller turns into the guarded save (`save_new_export`), never a lost definition.
+    /// is a PreconditionFailed the caller reads and decides (an index entry), never a lost write.
     #[tokio::test]
     async fn a_json_put_that_landed_and_errored_is_retried_cleanly() {
         let raw = EffectThenErr::new();

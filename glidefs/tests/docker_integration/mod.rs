@@ -799,24 +799,6 @@ impl TestServer {
         self.register_ublk_device(name).await;
     }
 
-    /// Persist an export definition to S3 (for discovery by other servers).
-    pub async fn save_export(&self, name: &str, size_gb: f64) {
-        let config = ExportConfig {
-            name: name.to_string(),
-            size_gb,
-            s3_prefix: None,
-            block_size: None,
-            flush_threshold: None,
-            flush_mode: None,
-            transport: None,
-            compaction_cooldown: None,
-            source: None,
-            kind: None,
-            ublk_queues: None,
-        };
-        self.router.save_export(&config).await.unwrap();
-    }
-
     /// Restore an export from its S3 manifest (after drain/restart).
     pub async fn restore_export(&self, name: &str, size_gb: f64) {
         let config = ExportConfig {

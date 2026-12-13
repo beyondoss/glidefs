@@ -219,9 +219,17 @@ mut_gc_total_wipe_unguarded = []
 mut_delete_ignores_snapshots = ["glidefs-kernels/mut_delete_ignores_snapshots"]
 mut_index_skips_listed = ["glidefs-kernels/mut_index_skips_listed"]
 mut_index_off_by_one = ["glidefs-kernels/mut_index_off_by_one"]
-mut_serial_resolve = []
 # A map route admits a request whose inc is not the export's: `a_stale_record_is_409_on_every_route` must fail.
 mut_map_ignores_inc = []
+# A volume source (`from=volume:V`) is read at the caller's `from_pool` but not checked against `from_inc`: `a_volume_source_at_another_incarnation_is_not_found`.
+mut_volume_source_ignores_inc = []
+# (`mut_create_retry_adopts_other`, forwarded below, is the kernel's: a create onto another definition is adopted; `a_create_onto_another_definition_is_name_exists` must fail.)
+# A create that meets its own head while a purge claims it adopts it (not `retry_later`): `a_create_onto_a_purging_head_is_retry_later`.
+mut_create_adopts_purging = []
+# A create adopts a head of its definition whatever holder stands on it (T4.2: only its own retry is adopted).
+mut_create_adopts_other_holder = []
+# Boot recovers an export with no local pool record from the pool named like the export: `a_device_with_no_pool_record_is_withheld_not_guessed`.
+mut_boot_guesses_pool = []
 mut_attach_skips_holder_change = ["glidefs-kernels/mut_attach_skips_holder_change"]
 # The name-route gate is skipped (a route answers with no pool, as if the name mapped to one): `every_name_route_refuses_a_missing_pool` must fail.
 mut_gate_skips_pool = []

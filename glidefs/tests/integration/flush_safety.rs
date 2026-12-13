@@ -655,86 +655,6 @@ async fn test_promote_export_not_found() {
 }
 
 // ---------------------------------------------------------------------------
-// save_export failure: export works locally but is invisible to other nodes
-// ---------------------------------------------------------------------------
-
-/// If S3 is unavailable when save_export is called, the export runs fine
-/// locally but won't be discoverable by other nodes via discover_exports.
-///
-/// This is a data loss vector: the export's packs exist in S3 after flush,
-/// but no export.json points at them. On node failure, the export vanishes.
-#[tokio::test]
-async fn test_save_export_failure_makes_export_undiscoverable() {
-    let s3 = Arc::new(FailingObjectStore::new());
-    let dir = TempDir::new().unwrap();
-    let config = test_export_config("vm1");
-
-    let router = Arc::new(
-        ExportRouter::new(create_router_config(Arc::clone(&s3) as _, &dir))
-            .await
-            .unwrap(),
-    );
-
-    // Create export — works because create_export doesn't save config to S3
-    router
-        .create_export(config.clone(), false, None, None)
-        .await
-        .unwrap();
-
-    // Write data and drain to S3 (packs + manifest land in S3)
-    let handler = router.get_handler("vm1").await.unwrap();
-    for i in 0..5 {
-        handler
-            .write(
-                i as u64 * BLOCK_SIZE as u64,
-                &vec![(i + 1) as u8; BLOCK_SIZE],
-                false,
-            )
-            .await
-            .unwrap();
-    }
-    router.drain_export("vm1").await.unwrap();
-
-    // Now fail S3 and attempt save_export — should fail
-    s3.set_fail_puts(true);
-    let save_result = router.save_export(&config).await;
-    assert!(save_result.is_err(), "save_export should fail when S3 is down");
-    s3.set_fail_puts(false);
-
-    // Simulate a new node: fresh router discovers exports from S3.
-    // Since save_export failed, export.json is missing — discover_exports
-    // should NOT find "vm1".
-    let dir2 = TempDir::new().unwrap();
-    let router2 = ExportRouter::new(create_router_config(Arc::clone(&s3) as _, &dir2))
-        .await
-        .unwrap();
-    let discovered = router2.discover_exports().await.unwrap();
-    assert!(
-        discovered.is_empty(),
-        "export should be undiscoverable without export.json, got: {:?}",
-        discovered.iter().map(|c| &c.name).collect::<Vec<_>>()
-    );
-
-    // But the manifest and packs ARE in S3 — the data exists, just no pointer.
-    let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test/exports/vm1");
-    let manifest = cs.volume_manifest("vm1").await.expect("should succeed");
-    assert!(
-        manifest.is_some(),
-        "manifest should exist in S3 even though export.json is missing"
-    );
-
-    // Fix: save_export with S3 working makes the export discoverable again
-    router.save_export(&config).await.unwrap();
-    let discovered = router2.discover_exports().await.unwrap();
-    assert_eq!(
-        discovered.len(),
-        1,
-        "export should be discoverable after successful save_export"
-    );
-    assert_eq!(discovered[0].name, "vm1");
-}
-
-// ---------------------------------------------------------------------------
 // drain failure: dirty blocks remain readable and retryable
 // ---------------------------------------------------------------------------
 
@@ -1056,7 +976,6 @@ async fn test_readahead_prefetches_next_pack_index() {
 
     // Drain to S3
     router.drain_export("vm1").await.unwrap();
-    router.save_export(&config).await.unwrap();
     drop(router);
 
     // Cold start: new router, fresh cache dir, no pack indices cached
@@ -1083,14 +1002,8 @@ async fn test_readahead_prefetches_next_pack_index() {
         .unwrap(),
     );
 
-    let discovered = router2.discover_exports().await.unwrap();
-    assert_eq!(discovered.len(), 1);
-    for ec in discovered {
-        router2
-            .create_export(ec, false, None, None)
-            .await
-            .unwrap();
-    }
+    let ec = router2.read_definition("vm1", "vm1").await.unwrap().expect("the head holds the definition");
+    router2.create_export(ec, false, None, None).await.unwrap();
 
     let handler2 = router2.get_handler("vm1").await.unwrap();
 

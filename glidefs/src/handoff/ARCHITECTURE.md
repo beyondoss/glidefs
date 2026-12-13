@@ -131,10 +131,10 @@ The successor builds its router from the node's device maps, then sends HELLO, a
 
 So the export set is fenced, once, at the one moment that decides it:
 
-- `ExportRouter::lifecycle` is a `RwLock`. `PUT` (create/attach/resize) and `DELETE` hold it shared for their whole run, so an export is created with its `export.json` persisted and its device registered, or not at all.
+- `ExportRouter::lifecycle` is a `RwLock`. `PUT` (create/attach/resize) and `DELETE` hold it shared for their whole run, so an export is created with its head (which holds its definition) written and its device registered, or not at all.
 - On HELLO the predecessor takes it exclusive (`fence_export_set`, 30 s; if a create or remove is stuck longer, the handoff aborts and the predecessor serves on). It then re-applies the Warming phase to every cache (exports created since the handoff began missed it, and a checkpoint there would truncate the WAL the successor is about to open), and takes the snapshot. The snapshot is now final.
 - The fence is held until the predecessor aborts or revives (released) or exits (never released, so a request queued behind it cannot run once the successor serves; its client sees a reset and retries against the successor).
-- The successor makes its router equal the snapshot (`HandoffCoordinator::adopt_snapshot`) before it sends READY: a listed export it did not warm is warmed from its `export.json`; a warmed export that is not listed is forgotten without writing anything (its local files are deleted too if `export.json` is gone, which means a purge); an export listed at a different size (resized) is forgotten and warmed again. Only an export it cannot warm at all is an `ExportMismatch`.
+- The successor makes its router equal the snapshot (`HandoffCoordinator::adopt_snapshot`) before it sends READY: a listed export it did not warm is warmed from its head, read at the pool the predecessor lists (`ExportSnapshot.pool`); a warmed export that is not listed is forgotten without writing anything (its local files are deleted too if `export.json` is gone, which means a purge); an export listed at a different size (resized) is forgotten and warmed again. Only an export it cannot warm at all is an `ExportMismatch`.
 
 Why every crash point is safe. All the successor's work is in its own memory plus WAL/cache files it opens exactly as warming already does; nothing it does before PREDS_DEAD changes durable state, so a successor crash or abort leaves the predecessor serving (the fence is dropped with the abort). A predecessor crash drops the fence with the process and cold-start recovery runs as before. The window between the snapshot and the freeze needs nothing new: no export can appear or go, and writes to the listed exports are covered by the freeze and `replay_wal_tail` as before. Cost: a create or remove that arrives between HELLO and the end of the handoff waits for it (successor reconcile plus freeze plus cutover, normally a second or two), instead of running. No kernel models this transition, so there is nothing to add to a proof; the end-to-end tests below are the proof.
 
@@ -242,7 +242,7 @@ STARTED (--handoff-from <socket>)
    │     recv Abort ────────────────────► exit with error
    │
    ├── adopt_snapshot(): router := exactly the listed exports
-   │     listed, not warmed ─────────────► warm from export.json
+   │     listed, not warmed ─────────────► warm from its head (at the listed pool)
    │     warmed, not listed ─────────────► forget (write nothing)
    │     resized ────────────────────────► forget, warm again
    │     cannot warm one ────────────────► send Abort(ExportMismatch); exit
@@ -355,7 +355,7 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | Successor binary not found or fails to exec | `spawn_successor` returns Err; predecessor logs and stays SERVING; freeze cleared | No handoff; operator retries after fixing binary path |
 | Successor times out connecting | accept timeout fires; `Aborted{timeout}`; freeze cleared | Predecessor stays SERVING; stale socket removed on next attempt |
 | Version mismatch (old P / new S or vice versa) | P sends Abort(VersionMismatch), returns Aborted; freeze cleared | No handoff; operator must align versions |
-| S cannot warm an export P lists (export.json unreadable) | S sends Abort(ExportMismatch); P returns Aborted; freeze cleared | No handoff; fix the export's definition |
+| S cannot warm an export P lists (head unreadable) | S sends Abort(ExportMismatch); P returns Aborted; freeze cleared | No handoff; fix the export's definition |
 | Export created or removed while S warms | Not a failure: P fences the export set at HELLO and S adopts the snapshot | None |
 | S crashes during WARMING (before READY) | P hits READY timeout; Aborted; freeze cleared | Predecessor stays SERVING uninterrupted |
 | S sends Abort(WarmingFailed) | P receives Abort, returns Aborted; freeze cleared | Predecessor stays SERVING; inspect successor logs |

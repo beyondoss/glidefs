@@ -27,7 +27,7 @@ use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::config::ExportConfig;
 
 
-/// An in-memory store whose `export.json` PUT takes `delay`: the step between `create_export` and the
+/// An in-memory store whose head PUTs (`Creating`, then `Live`) take `delay`: the step between `create_export` and the
 /// end of the create, where hyper drops the handler when the client's connection closes.
 #[derive(Debug)]
 struct SlowIndexStore {
@@ -44,7 +44,7 @@ impl std::fmt::Display for SlowIndexStore {
 #[async_trait]
 impl ObjectStore for SlowIndexStore {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> StoreResult<PutResult> {
-        if location.as_ref().ends_with("export.json") {
+        if location.as_ref().contains("/h/") {
             tokio::time::sleep(self.delay).await;
         }
         self.inner.put_opts(location, payload, opts).await
@@ -105,8 +105,8 @@ fn put(name: &str) -> Request<Full<Bytes>> {
 }
 
 /// The client goes away right after sending the PUT: the handler future is polled once, then
-/// dropped, as hyper does when the connection closes. The create must still finish: the export's
-/// definition reaches S3, which is the step the dropped request used to skip.
+/// dropped, as hyper does when the connection closes. The create must still finish: the export's head
+/// (its only record, definition included) reaches S3.
 #[tokio::test]
 async fn a_put_whose_client_goes_away_still_completes() {
     let s3 = Arc::new(SlowIndexStore { inner: InMemory::new(), delay: Duration::from_millis(300) });
@@ -121,7 +121,7 @@ async fn a_put_whose_client_goes_away_still_completes() {
     let _ = futures::poll!(fut.as_mut());
     drop(fut);
 
-    let key = Path::from("test/exports/ghost/export.json");
+    let key = Path::from(format!("test/exports/ghost/{}", glidefs::head::key_of("ghost")));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         if s3.head(&key).await.is_ok() {
@@ -129,7 +129,7 @@ async fn a_put_whose_client_goes_away_still_completes() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the export was left half-created: export.json never reached S3 after the client dropped the PUT"
+            "the export was left half-created: its head never reached S3 after the client dropped the PUT"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

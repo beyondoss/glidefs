@@ -422,7 +422,6 @@ async fn test_purge_deletes_snapshot_index_entries() {
     };
     for name in ["vm1", "vm10", "vm2"] {
         router.create_export(cfg(name), false, None, None).await.unwrap();
-        router.save_export(&cfg(name)).await.unwrap();
         for seed in [0xA1u8, 0xB2] {
             // A flush between snapshots gives each its own sequence.
             let handler = router.get_handler(name).await.unwrap();

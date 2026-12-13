@@ -27,7 +27,6 @@ effect	glidefs/src/block/foyer_engine.rs	o_direct_supported	fs_remove	1	ok	-	rem
 effect	glidefs/src/block/nbd/mod.rs	add_device	fs_write	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = std::fs::write(&path, value) {
 effect	glidefs/src/block/nbd/mod.rs	shutdown	fs_remove	1	gap	UNREVIEWED	found by the gate, not yet read: let _ = std::fs::remove_file(cache_dir.join(DEVICE_MAP_FILE));
 effect	glidefs/src/block/pack.rs	stream_pack_to_writer	store_put	1	gap	GAPS:A12	known: 12-11 audit A12 (GAPS.md)
-effect	glidefs/src/block/router.rs	delete_export_definition	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&Path::from(target.key())).await {
 effect	glidefs/src/block/router.rs	delete_export_snapshot	store_delete	2	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&path).await {
 effect	glidefs/src/block/router.rs	delete_own_image_entry	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: match self.object_store.delete(&Path::from(target.key())).await {
 effect	glidefs/src/block/router.rs	readiness_check	fs_remove	1	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
@@ -169,7 +168,6 @@ failloud	glidefs/src/oci/sandbox/namespaces.rs	setup_rootfs	ok_discard	1	gap	UNR
 failloud	glidefs/ublk-core/src/ctrl.rs	dump	is_ok_bool	2	gap	UNREVIEWED	found by the gate, not yet read: if ctrl.read_dev_info().is_err() {
 failloud	glidefs/ublk-core/src/ctrl.rs	dump_json	is_ok_bool	1	gap	UNREVIEWED	found by the gate, not yet read: if file.read_to_string(&mut json_str).is_err() {
 failloud	glidefs/ublk-core/src/zc.rs	send	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-effect	glidefs/src/block/router.rs	purge_absent_export	store_delete	2	gap	GAPS:B9	known: 12-11 audit B9 (GAPS.md); the purge of a name with no export in this process, now two deletes
 effect	glidefs/src/block/ublk/device_map.rs	load	fs_rename	1	gap	UNREVIEWED	sets a corrupt device map aside (.corrupt) and fails startup if it cannot; kernel load_verdict decides, no lock; not yet reviewed
 effect	glidefs/src/block/ublk/device_map.rs	remove_stray_tmps	fs_remove	1	gap	UNREVIEWED	startup removes stray <map>.<pid>.<n>.tmp files of a crashed run; not yet reviewed
 effect	glidefs/src/block/ublk/device_map.rs	write_file	fs_remove	1	gap	GAPS:A20	removes this write's own tmp file when the write failed; same fn as the A20 write
@@ -193,6 +191,7 @@ failloud	glidefs/src/cli/gc.rs	reap_stale_creating_heads_at	log_only	2	ok	-	visi
 failloud	glidefs/src/cli/gc.rs	markers_block	log_only	1	ok	-	visible: metric base_claims_failed (GC report); a dead bless's claim that cannot be deleted keeps its marker and so its pack, and the next pass retries
 failloud	glidefs/src/cli/gc.rs	reap_stale_base_claims_at	log_only	2	ok	-	visible: the failure is counted (base_claims_failed, in the GC report); the claim stays, its bless's name stays held and the next pass retries it
 failloud	glidefs/src/block/router.rs	finish_late_register	log_only	1	ok	-	visible: metric UNREGISTER_FAILURES counts the failed delete of a late register's device and the error log names it; the name is released either way
+effect	glidefs/src/block/router.rs	purge_absent_export	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: the purge of a name with no export in this process (T4.1: its two deletes are now purge_s3_state's)
 effect	glidefs/src/block/content_store.rs	delete_all_snapshots	store_delete	1	gap	GFSB-2	every key passes purge_gate_in and the purge_tally/purge_verdict kernels fold every list, delete and refusal: only an all-clear tally is Ok, else PurgeIncomplete is returned and the retry runs it again
 failloud	glidefs/src/block/content_store.rs	delete_all_snapshots	log_only	1	ok	-	visible: error PurgeIncomplete returned to the caller: the logged failure is also a PurgeItem::ListFailed in the purge_tally, and purge_verdict makes the whole purge Err
 failloud	glidefs/src/cli/gc/pass.rs	get_head	ok_discard	1	ok	-	visible: error the head's read failure is the kernel's GetErr observation: the pass has no verdict, deletes nothing, counts pass_no_verdict and logs REFUSED at error
