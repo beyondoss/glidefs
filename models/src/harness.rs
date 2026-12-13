@@ -98,8 +98,13 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn cuts_snapshots(&self) -> bool {
         false
     }
-    fn committed_snapshot(&self) -> Option<u8> {
+    /// The snapshot `(volume, seq)` whose cut this actor has committed.
+    fn committed_snapshot(&self) -> Option<(u8, u8)> {
         None
+    }
+    /// This actor as it starts once `src` (the actor in its `needs()` slot) has committed: a fork names the snapshot id the cut returned.
+    fn sees(&self, _src: &Self) -> Self {
+        self.clone()
     }
     /// The volume whose flush lock this actor holds in its current state (a flush that commits a manifest, a cut, a live tag). The lock is
     /// in-process: a killed actor holds none.
@@ -210,11 +215,20 @@ impl<A: Actor> World<A> {
             .filter(|(k, _)| {
                 k.class != Class::Snapshot
                     || !cuts
-                        || (self.slots.iter().any(|s| s.actor.committed_snapshot() == Some(k.a))
-                            && self.store.get(&crate::store::Key::tomb(k.a)).is_none()
+                        || (self.slots.iter().any(|s| s.actor.committed_snapshot() == Some((k.a, k.b)))
+                            && self.store.get(&crate::store::Key::tomb_at(k.a, k.b)).is_none()
                             && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
             })
             .fold(0, |acc, (_, o)| acc | o.body.names())
+    }
+
+    /// Slot `i`'s actor as it moves: one that needs another's commit sees what that commit returned.
+    pub fn view(&self, i: usize) -> A {
+        let a = &self.slots[i].actor;
+        match a.needs() {
+            Some(j) if self.slots[j].actor.committed() => a.sees(&self.slots[j].actor),
+            _ => a.clone(),
+        }
     }
 
     fn settle(&mut self, before: &Store) {
@@ -281,11 +295,12 @@ impl<A: Actor> Model for GcModel<A> {
                         !w.slots.iter().enumerate().any(|(j, o)| j != i && o.phase != Phase::Dead && o.actor.holds_lock() == Some(v))
                     });
                     let ready = free && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
-                    for m in 0..s.actor.moves().len() {
+                    let actor = w.view(i);
+                    for m in 0..actor.moves().len() {
                         if !ready {
                             break;
                         }
-                        if let Some((_, label)) = chain(&s.actor, m) {
+                        if let Some((_, label)) = chain(&actor, m) {
                             out.push(Act::Step(i, m, format!("{}: {}", s.actor.name(), label)));
                         }
                     }
@@ -333,7 +348,7 @@ impl<A: Actor> Model for GcModel<A> {
         let before = w.store.clone();
         match act {
             Act::Step(i, m, _) => {
-                let (mv, _) = chain(&n.slots[i].actor, m)?;
+                let (mv, _) = chain(&w.view(i), m)?;
                 match mv {
                     Move::Local { to, .. } => n.slots[i].actor = to,
                     Move::Call { op, to, .. } => {
@@ -421,10 +436,12 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P4 a dead pack stays dead", |_, w: &World<A>| w.rec.violations & crate::recorder::P4 == 0),
             Property::always("P5 counters are monotone", |_, w: &World<A>| w.rec.violations & crate::recorder::P5 == 0),
             Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
+            Property::always("P7 no two cuts of one volume share a seq", |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0),
+            Property::always("P8 a cut's seq is above every earlier cut's of its volume", |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0),
         ];
         if self.bounds.only_p1 {
             // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
-            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6"));
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8"));
         }
         if self.bounds.liveness {
             p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));
