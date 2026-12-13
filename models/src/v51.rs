@@ -142,7 +142,7 @@ impl Collector {
     fn fresh(boot: u128, quarantine: Vec<Vec<u8>>, pool_drained: bool, ddb: bool) -> Collector {
         let mut gc = gp::Gc::new_one_pass(P, D, COLLECTOR, boot);
         let start = if ddb { Obs::StartDdb { quarantine: quarantine.clone(), pool_drained, buckets: 4 } } else { Obs::Start { quarantine: quarantine.clone(), pool_drained, buckets: 4 } };
-        let next = gc.step(start);
+        let next = gp::step(&mut gc, start);
         Collector { gc, boot, next: Some(next), tok: None, del: None, verdict: None, deleted: vec![], pool_drained, ddb, quarantine }
     }
 
@@ -157,7 +157,7 @@ impl Collector {
 
     fn feed(&self, obs: Obs) -> Collector {
         let mut c = self.clone();
-        let n = c.gc.step(obs);
+        let n = gp::step(&mut c.gc, obs);
         c.verdict = self.finish(&n);
         c.next = if c.verdict.is_some() { None } else { Some(n) };
         c.tok = None;
@@ -191,7 +191,7 @@ impl Collector {
             // The table is the paired one (a restore under the same name is the unpaired scenario, not modelled here).
             Next::PairCheck => vec![Move::local(Site::V51PairCheck, "pairing check: paired".to_string(), {
                 let mut c = self.clone();
-                c.next = Some(c.gc.step(Obs::PairVerdict { v: glidefs_kernels::ddb_meta::PairVerdict::Paired }));
+                c.next = Some(gp::step(&mut c.gc, Obs::PairVerdict { v: glidefs_kernels::ddb_meta::PairVerdict::Paired }));
                 c
             })],
             Next::Done { .. } | Next::NoVerdict { .. } => vec![],

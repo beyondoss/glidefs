@@ -1800,7 +1800,7 @@ impl Gc {
             tomb.extend_from_slice(l_tomb().as_slice());
             let by_tomb = self.tomb_set.contains(tomb.as_slice());
             let by_inc = k.len() >= 21 && self.inc_set.contains(vstd::slice::slice_subrange(k, 0, k.len() - 21));
-            if by_tomb || by_inc {
+            if by_tomb || by_inc || cfg!(feature = "mut_snapshot_removed_untombed") {
                 proof {
                     assert(tomb@ == k@ + tomb_lit());
                     assert(self.persistent(k@));
@@ -2176,6 +2176,17 @@ impl Gc {
             _ => self.no_verdict(Reason::Protocol),
         }
     }
+}
+
+/// The collector's one entry for production and the models (s9.4, row 5.6): feed the store's answer (or `Start`), get the next request. A snapshot
+/// object is named for removal only in `snap_pass`, and only when `persistent` (its tomb or its incarnation's tomb is in this pass's `s/` listing)
+/// and no record open when it was first seen so is open now (`snap_ok`, the `A(S)` rule); its tomb follows the object (`tomb_ok`). Until its tomb
+/// exists a snapshot's objects are live: `snap_pass` never reaches the untombed ones.
+pub fn step(gc: &mut Gc, obs: Obs) -> (n: Next)
+    requires old(gc).wf(),
+    ensures final(gc).wf(),
+{
+    gc.step(obs)
 }
 
 /// A copy of a list of keys.

@@ -218,10 +218,14 @@ fn a_tombed_snapshot_goes_only_after_every_record_open_at_first_sight_has_ended(
     st.m.insert(snap(b"1"), Obj::Snap { names: vec![] });
     st.m.insert(tomb(b"1"), Obj::Plain);
     st.m.insert(other_rec(), Obj::Plain);
+    // Volume 2's snapshot has no tomb and no incarnation tomb: its objects are live, in every pass, whatever the records (`mut_snapshot_removed_untombed`).
+    st.m.insert(head(b"2"), Obj::Head { published: 5, names: vec![] });
+    st.m.insert(snap(b"2"), Obj::Snap { names: vec![] });
     let mut gc = fresh();
     for i in 0..3 {
         let n = pass(&mut gc, &mut st, vec![], false);
         assert!(matches!(n, Next::Done { .. }), "{n:?}");
+        assert!(!st.gone(&snap(b"2")), "pass {i}: no tomb exists: the snapshot is live");
         assert!(!st.gone(&snap(b"1")), "pass {i}: the other collector's record is open: the snapshot stays");
         assert!(!st.gone(&tomb(b"1")), "pass {i}: the tomb stays while the object is listed");
     }
@@ -229,6 +233,7 @@ fn a_tombed_snapshot_goes_only_after_every_record_open_at_first_sight_has_ended(
     let n = pass(&mut gc, &mut st, vec![], false);
     assert!(matches!(n, Next::Done { .. }), "{n:?}");
     assert!(st.gone(&snap(b"1")), "no record of first sight is open: removed");
+    assert!(!st.gone(&snap(b"2")), "the untombed snapshot is still live after the tombed one went");
     assert!(st.gone(&tomb(b"1")), "the tomb follows the object in the same pass");
     let order: Vec<_> = st.deleted.iter().filter(|k| **k == snap(b"1") || **k == tomb(b"1")).cloned().collect();
     assert_eq!(order, vec![snap(b"1"), tomb(b"1")], "object first, then tomb");
