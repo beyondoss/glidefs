@@ -11038,11 +11038,11 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn ublk_reserve_a_panicking_register_is_a_failed_register() {
             let temp = TempDir::new().unwrap();
-            let router = router_with_export(&temp, "p").await;
+            let router = router_with_export(&temp, "pv").await;
             let fault = router.ublk_server.lock().await.register_fault();
             fault.mode.store(2, Relaxed);
             fault.gate.add_permits(1);
-            let err = router.register_device("p", "ublk").await.unwrap_err();
+            let err = router.register_device("pv", "ublk").await.unwrap_err();
             assert!(err.to_string().contains("panicked"), "{err}");
             assert_eq!(pending(&router).await, 0, "the reservation is released");
             assert_eq!(router.ublk_server.lock().await.queues_held(), 0);
@@ -11051,13 +11051,13 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn ublk_reserve_the_server_is_swapped_only_when_idle() {
             let temp = TempDir::new().unwrap();
-            let router = router_with_export(&temp, "s").await;
+            let router = router_with_export(&temp, "sv").await;
             // Idle: swapped at once.
             drop(router.replace_ublk_server_idle(crate::block::ublk::UblkServer::new()).await.expect("idle swap"));
             let fault = router.ublk_server.lock().await.register_fault();
             fault.mode.store(1, Relaxed);
             let r1 = Arc::clone(&router);
-            let add = tokio::spawn(async move { r1.register_device("s", "ublk").await });
+            let add = tokio::spawn(async move { r1.register_device("sv", "ublk").await });
             until(|| router.ublk_server.try_lock().map(|u| u.pending_count() == 1).unwrap_or(false)).await;
 
             // A swap with a register running waits, and fails loudly at its deadline.
