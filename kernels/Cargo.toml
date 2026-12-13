@@ -395,6 +395,10 @@ mut_ddb_probe_skips_ttl = []
 mut_ddb_probe_skips_protection = []
 # An m/ 404 is LineageLost without the head re-read (CE-J): Verus red on `ddb_meta::thm_a_missing_spill_is_lost_only_if_the_current_head_names_it`; kernels test `a_moving_head_is_not_lineage_lost`.
 mut_m404_is_lineage_lost = []
+# A DynamoDB head holds every manifest inline, however large (row 1.22): Verus red on `ddb_meta::thm_a_ddb_head_spills_what_inline_cannot_hold`; kernels test `a_ddb_manifest_over_8_kb_spills_and_s3_never_does`; glidefs `a_large_manifest_on_ddb_spills_before_the_head_names_it`.
+mut_ddb_inline_unbounded = []
+# A run reports its pending-unnamed gauge although a pool's pass had no verdict (a partial sum read as the whole; row 2.8): Verus red on `gc_pass::thm_a_gauge_is_never_reported_for_a_pool_without_a_verdict`; kernels test `a_gauge_is_reported_only_when_every_pool_had_a_verdict`; glidefs `a_run_without_a_verdict_reports_no_pending_gauge`.
+mut_gauge_reported_without_a_verdict = []
 # A matching update that landed (its re-send was rejected) reads as a rejection: Verus red on `store_probe::thm_a_landed_update_whose_response_was_lost_passes`; kernels test `a_landed_matching_update_passes`; glidefs `a_matching_update_that_landed_and_was_resent_passes`.
 mut_probe_landed_match_rejected = []
 # A create-only or stale write the store applied reads as a rejection (a store that applies every write and answers 412 passes): Verus red on `store_probe::thm_an_applied_create_or_stale_write_is_unsupported`; kernels test `a_store_that_applies_a_rejected_write_is_unsupported`; glidefs `a_store_that_applies_every_write_and_answers_412_is_unsupported`.

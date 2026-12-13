@@ -1,2 +1,3 @@
 Next	Gc::step	the kernel's answer to the last reply: the one request the pass may make, so a fn that takes it performs what the kernel chose
 DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the performer deletes exactly the keys the kernel licensed for it
+Gauge	gc_pass::gauge	the kernel hands the metrics-file writer the counts to write, and only when every pool's pass had a verdict

@@ -17,10 +17,17 @@
 //! # Encoding
 //!
 //! `wire (115 B: the kernel's fields, big-endian, CRC32C last) | def_len u32 | def | manifest`. The kernel's `def` and `Inline` manifest are the
-//! 128-bit blake3 of those bytes, so the decoder refuses a body that is not the one the head names. S3 heads are always inline (s2); a spill is
-//! refused as corrupt until the DynamoDB phase.
+//! 128-bit blake3 of those bytes, so the decoder refuses a body that is not the one the head names. S3 heads are always inline (s2). A DynamoDB
+//! head holds a manifest inline up to `ddb_meta::INLINE_MAX` (8 KB, the kernel's `manifest_form`) and otherwise names a `Spill`: the object has no manifest
+//! bytes and the manifest is the `m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` object the head's own fields name (`tok`, `published`, the high 64 bits of
+//! the id). Order (never a head naming a missing `m/`): the `m/` is PUT create-only, then the head CAS names it; a lost CAS leaves an orphan `m/`
+//! that `gc_pass` collects like a pack. A read of a spilled head ([`HeadRegister::read`]) GETs the `m/` and checks it against the id; a 404
+//! is `ddb_meta::after_404` (s9.6): the head is read again, and the spill is [`Error::LineageLost`] only if the current head still names it.
+//! [`HeadRegister::read_raw`] leaves the spill unread: the collector reads it as a `gc_pass` step of its own.
 use crate::metastore::{self, Failure, MetaStore};
 use bytes::{BufMut, Bytes, BytesMut};
+use glidefs_kernels::ddb_meta::{Form, HeadNow, Spill, after_404, manifest_form};
+use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, path::Path as ObjectPath};
 use glidefs_kernels::attempts::{Next, Site, next_try};
 use glidefs_kernels::fence_kernel::{Fence, attach_seize};
 use glidefs_kernels::head_kernel::{self as hk, Cas, Checked, Conflict, Fresh, FreshEvent, Head, HeadStore, Life, Manifest, Owned, OwnedEvent, PackKey, Reread, WIRE_LEN, Written};
@@ -59,15 +66,22 @@ pub enum Error {
     Raced,
     #[error("a head already exists")]
     Exists,
+    /// The `m/` the current head names is gone (`ddb_meta::after_404`: re-read, still named): the manifest is lost. Fail closed; never serve blank.
+    #[error("lineage lost: the head names an m/ that is gone")]
+    LineageLost,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// What a head carries besides the kernel's scalars: the definition (`ExportConfig` bytes) and the inline GLVM manifest.
+/// What a head carries besides the kernel's scalars: the definition (`ExportConfig` bytes) and the GLVM manifest (inline, or named by `spill`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Body {
     pub def: Bytes,
     pub manifest: Bytes,
+    /// The key of the `m/` object a spilled head names (UTF-8); empty for an inline head. A head object of a spill holds this where an inline head
+    /// holds its manifest, so the key (its `tok` and slot are the commit's, not the head's now: a seize moves `tok`) survives every write that is not a
+    /// commit. `manifest` is the manifest once the spill is read ([`Spills::resolve`]); a raw read leaves it empty.
+    pub spill: Bytes,
 }
 
 /// A decoded head read: the kernel's [`Fresh`], its body and the version token.
@@ -179,11 +193,13 @@ fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
 
 /// The object for `h` and `body`. `h.def` and `h.manifest` must be the ids of `body` (a step's output with the body that goes with it).
 pub fn encode(h: &Head, body: &Body) -> Bytes {
-    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + body.def.len() + body.manifest.len());
+    // A head that names a spill carries the key of its `m/` where an inline head carries the manifest: the manifest is the `m/` object's.
+    let manifest: &[u8] = if matches!(h.manifest, Manifest::Spill(_)) { &body.spill } else { &body.manifest };
+    let mut b = BytesMut::with_capacity(WIRE_LEN + 4 + body.def.len() + manifest.len());
     b.extend_from_slice(&put_wire(h));
     b.put_u32(body.def.len() as u32);
     b.extend_from_slice(&body.def);
-    b.extend_from_slice(&body.manifest);
+    b.extend_from_slice(manifest);
     b.freeze()
 }
 
@@ -221,15 +237,23 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
     if rest.len() < 4 + def_len {
         return Err(bad("definition runs past the object"));
     }
-    let body = Body { def: bytes.slice(WIRE_LEN + 4..WIRE_LEN + 4 + def_len), manifest: bytes.slice(WIRE_LEN + 4 + def_len..) };
-    if content_id(&body.def) != fresh.head().def {
+    let tail = bytes.slice(WIRE_LEN + 4 + def_len..);
+    let def = bytes.slice(WIRE_LEN + 4..WIRE_LEN + 4 + def_len);
+    if content_id(&def) != fresh.head().def {
         return Err(bad("definition is not the one the head names"));
     }
-    match fresh.head().manifest {
-        Manifest::Inline(id) if id == content_id(&body.manifest) => {}
+    let body = match fresh.head().manifest {
+        Manifest::Inline(id) if id == content_id(&tail) => Body { def, manifest: tail, spill: Bytes::new() },
         Manifest::Inline(_) => return Err(bad("manifest is not the one the head names")),
-        Manifest::Spill(_) => return Err(bad("a spilled manifest on an S3 head")),
-    }
+        // The tail of a spilled head is the key of its `m/`, which must end in the id it names (`.{cid}`, the id's high 64 bits).
+        Manifest::Spill(id) => {
+            let named = std::str::from_utf8(&tail).is_ok_and(|k| k.ends_with(&format!(".{:016x}", (id >> 64) as u64)));
+            if !named {
+                return Err(bad("a spilled head's key is not the m/ its id names"));
+            }
+            Body { def, manifest: Bytes::new(), spill: tail }
+        }
+    };
     Ok((fresh, body))
 }
 
@@ -349,11 +373,119 @@ pub fn new_pack_keys<'a>(vol: &str, head: &Head, refs: impl Iterator<Item = &'a 
     keys
 }
 
+// ---- the manifest's spill (DynamoDB, s2, s9.6) ----
+
+/// The 128-bit id a head's manifest names, inline or spilled.
+fn named_id(m: &Manifest) -> u128 {
+    match *m {
+        Manifest::Inline(id) | Manifest::Spill(id) => id,
+    }
+}
+
+/// Where a head's manifest lives besides the head: the pool's data store (the `m/` objects sit beside the packs) and the metadata store (the re-read of
+/// the head after a 404). One per [`HeadRegister`], cloned into each [`HeadHandle`].
+#[derive(Clone)]
+struct Spills {
+    store: Arc<dyn MetaStore>,
+    /// The pool's data store and its prefix (`P`). `None`: a register with no data store, which can only hold inline manifests.
+    objects: Option<(Arc<dyn ObjectStore>, String)>,
+}
+
+impl Spills {
+    /// The form of a manifest of `len` bytes here: the kernel's `manifest_form` over this backend.
+    fn form(&self, len: usize) -> Form {
+        manifest_form(self.store.backend() == crate::metastore::dynamo::BACKEND, len as u64)
+    }
+
+    /// `P/m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` of the spill a commit of `h` (the head the commit writes: its token, its slot) names, `cid` the high 64 bits of
+    /// the manifest's id. `head_key` is the head's key.
+    fn mint(&self, head_key: &str, h: &Head, id: u128) -> Result<String> {
+        let (_, pool) = self.objects.as_ref().ok_or_else(|| Error::Store(Failure::Refused("a spilled manifest needs the pool's data store, and this register has none".into())))?;
+        let vol = head_key.rsplit('/').next().unwrap_or(head_key);
+        use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+        Ok(crate::block::pack_ref::key_text(pool, &KeyArgs { fam: Fam::Spill, h: crate::block::pack_ref::vol_h(vol), vol: vol.as_bytes(), inc: h.inc, tok: h.tok, seq: h.published, cid: (id >> 64) as u64, x: b"" }))
+    }
+
+    /// PUT the `m/` create-only, before the head that names it is written. An `m/` already there is the same key, so the same slot and content (a redo
+    /// after an ambiguous PUT or a lost CAS): left as is. Any other answer is an error and nothing names the object. Only a manifest the kernel says
+    /// spills is written (`manifest_form`): a caller that asks for any other is refused with nothing written.
+    async fn write_m(&self, key: &str, manifest: &Bytes) -> Result<()> {
+        if glidefs_kernels::ddb_meta::manifest_form(self.store.backend() == crate::metastore::dynamo::BACKEND, manifest.len() as u64) != Form::Spill {
+            return Err(Error::Corrupt { key: key.to_string(), why: "an m/ for a manifest that does not spill" });
+        }
+        let (objects, _) = self.objects.as_ref().ok_or_else(|| Error::Store(Failure::Refused("no data store for the m/".into())))?;
+        match objects.put_opts(&ObjectPath::from(key), PutPayload::from(manifest.clone()), PutOptions::from(PutMode::Create)).await {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => Ok(()),
+            Err(e) => Err(Error::Store(Failure::Ambiguous(format!("PUT {key}: {e}")))),
+        }
+    }
+
+    /// The manifest bytes of a head read: the read itself when its manifest is inline or already resolved, else the `m/` it names, GET and checked
+    /// against the id. An `m/` that answers 404 is `ddb_meta::after_404` (s9.6): the head is read again; LOST only if the current head still names
+    /// it ([`Error::LineageLost`]), followed if it names another (bounded), unavailable (an ambiguous store error) when the re-reads run out or fail,
+    /// and [`Error::NotFound`] when the head is gone (purged).
+    async fn resolve(&self, head_key: &str, read: Read) -> Result<Read> {
+        let mut r = read;
+        let mut tried = 0u32;
+        loop {
+            let h = *r.head();
+            let Manifest::Spill(id) = h.manifest else { return Ok(r) };
+            if self.store.backend() != crate::metastore::dynamo::BACKEND {
+                return Err(Error::Corrupt { key: head_key.to_string(), why: "a spilled manifest on an S3 head" });
+            }
+            if !r.body.manifest.is_empty() && content_id(&r.body.manifest) == id {
+                return Ok(r);
+            }
+            let Some((objects, _)) = self.objects.as_ref() else {
+                return Err(Error::Store(Failure::Refused("a spilled head needs the pool's data store, and this register has none".into())));
+            };
+            let key = String::from_utf8(r.body.spill.to_vec()).map_err(|_| Error::Corrupt { key: head_key.to_string(), why: "a spilled head's key is not text" })?;
+            match objects.get(&ObjectPath::from(key.as_str())).await {
+                Ok(got) => {
+                    let bytes = got.bytes().await.map_err(|e| Error::Store(Failure::Ambiguous(format!("GET {key}: {e}"))))?;
+                    if content_id(&bytes) != id {
+                        return Err(Error::Corrupt { key, why: "the m/ is not the manifest the head names" });
+                    }
+                    r.body.manifest = bytes;
+                    return Ok(r);
+                }
+                Err(object_store::Error::NotFound { .. }) => {
+                    let io = Io::new(&*self.store, head_key, vec![], Body::default());
+                    let (now, next) = match io.read().await {
+                        Ok(None) => (HeadNow::Absent, None),
+                        Ok(Some(f)) => {
+                            let again = io.last_read(&f)?;
+                            let now = match again.head().manifest {
+                                Manifest::Spill(_) if again.body.spill.as_ref() == key.as_bytes() => HeadNow::NamesSame,
+                                Manifest::Spill(_) => HeadNow::NamesOther,
+                                Manifest::Inline(_) => HeadNow::Inline,
+                            };
+                            (now, Some(again))
+                        }
+                        Err(_) => (HeadNow::Err, None),
+                    };
+                    match after_404(now, tried) {
+                        Spill::Lost => return Err(Error::LineageLost),
+                        Spill::Purged => return Err(Error::NotFound),
+                        Spill::Retry => return Err(Error::Store(Failure::Ambiguous(format!("the m/ {key} answered 404 and the head did not settle: unavailable, not lost")))),
+                        Spill::Reread => {
+                            tried += 1;
+                            r = next.ok_or(Error::Corrupt { key: head_key.to_string(), why: "a re-read the kernel asked for was not made" })?;
+                        }
+                    }
+                }
+                Err(e) => return Err(Error::Store(Failure::Ambiguous(format!("GET {key}: {e}")))),
+            }
+        }
+    }
+}
+
 // ---- the register ----
 
 #[derive(Clone)]
 pub struct HeadRegister {
     store: Arc<dyn MetaStore>,
+    spills: Spills,
 }
 
 /// What [`HeadRegister::create`] answered.
@@ -369,6 +501,7 @@ pub enum Created {
 /// A writer's hold on a head: `V_own` and `V_a` (s2.3) and the etag and body of `V_own`. Commits through one handle are serialized.
 pub struct HeadHandle {
     store: Arc<dyn MetaStore>,
+    spills: Spills,
     key: String,
     st: tokio::sync::Mutex<State>,
 }
@@ -405,7 +538,13 @@ pub struct Commit {
 
 impl HeadRegister {
     pub fn new(store: Arc<dyn MetaStore>) -> Self {
-        Self { store }
+        Self { spills: Spills { store: store.clone(), objects: None }, store }
+    }
+
+    /// The pool's data store and prefix, where a spilled manifest's `m/` object lives (beside the packs). A DynamoDB register needs it; S3 never spills.
+    pub fn with_objects(mut self, objects: Arc<dyn ObjectStore>, pool: &str) -> Self {
+        self.spills.objects = Some((objects, pool.trim_end_matches('/').to_string()));
+        self
     }
 
     /// The name of every volume that has a head here, in no order (`list` is complete, C8: a failed listing is an error, never a short answer).
@@ -414,8 +553,20 @@ impl HeadRegister {
         Ok(keys.iter().filter_map(|k| k.rsplit_once('/').map(|(_, name)| name.to_string())).collect())
     }
 
-    /// The head of `name`, or `None`.
+    /// The head of `name`, or `None`, with its manifest: a spilled one is read from its `m/` ([`Spills::resolve`], s9.6: [`Error::LineageLost`] only if
+    /// the current head still names an `m/` that is gone).
     pub async fn read(&self, name: &str) -> Result<Option<Read>> {
+        let Some(r) = self.read_raw(name).await? else { return Ok(None) };
+        match self.spills.resolve(&key_of(name), r).await {
+            Ok(r) => Ok(Some(r)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The head of `name`, or `None`, as stored: a spilled head's `body.manifest` is empty and its `m/` is unread. The collector's read (`gc_pass`
+    /// reads the `m/` as a step of its own, s9.2).
+    pub async fn read_raw(&self, name: &str) -> Result<Option<Read>> {
         check_name(name)?;
         let key = key_of(name);
         let io = Io::new(&*self.store, &key, vec![], Body::default());
@@ -425,8 +576,16 @@ impl HeadRegister {
         }
     }
 
+    /// The key of the `m/` a raw head names (`None`: inline).
+    pub fn spill_key(r: &Read) -> Option<String> {
+        match r.head().manifest {
+            Manifest::Inline(_) => None,
+            Manifest::Spill(_) => Some(String::from_utf8_lossy(&r.body.spill).into_owned()),
+        }
+    }
+
     fn handle(&self, key: String, v_own: Owned, v_a: Owned, etag: String, body: Body) -> HeadHandle {
-        HeadHandle { store: self.store.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, unresolved: None }) }
+        HeadHandle { store: self.store.clone(), spills: self.spills.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, unresolved: None }) }
     }
 
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
@@ -438,8 +597,20 @@ impl HeadRegister {
         }
         let key = key_of(name);
         let draw = rand::random::<u128>();
-        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), Manifest::Inline(content_id(&manifest))).map_err(Error::Refused)?;
-        let body = Body { def, manifest };
+        let cid = content_id(&manifest);
+        // The kernel's form: a DynamoDB manifest over 8 KB is a spill, PUT before the head that names it.
+        let named = match self.spills.form(manifest.len()) {
+            Form::Inline => Manifest::Inline(cid),
+            Form::Spill => Manifest::Spill(cid),
+        };
+        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), named).map_err(Error::Refused)?;
+        let mut spill = Bytes::new();
+        if matches!(named, Manifest::Spill(_)) {
+            let at = self.spills.mint(&key, c.head(), cid)?;
+            self.spills.write_m(&at, &manifest).await?;
+            spill = Bytes::from(at.into_bytes());
+        }
+        let body = Body { def, manifest, spill };
         let io = Io::new(&*self.store, &key, vec![], body.clone());
         match hk::write(&io, &c).await? {
             Written::Landed(o) => {
@@ -447,7 +618,7 @@ impl HeadRegister {
                 let v_a = adopt(&fresh_of(o.head())).await;
                 Ok(Created::Created(self.handle(key, o, v_a, etag, body)))
             }
-            Written::Refused(Some(f)) => Ok(Created::Exists(Box::new(io.last_read(&f)?))),
+            Written::Refused(Some(f)) => Ok(Created::Exists(Box::new(self.spills.resolve(&key, io.last_read(&f)?).await?))),
             Written::Refused(None) => Ok(Created::DeletedConcurrently),
         }
     }
@@ -477,6 +648,8 @@ impl HeadRegister {
                     (f, r)
                 }
             };
+            // The handle holds the manifest bytes (`current`): a spilled one is read now, as a wake on another node reads it (s9.6).
+            let r = self.spills.resolve(&key, r).await?;
             let stored = *f.head();
             // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token writes nothing), or grant and seize.
             let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, (held >> 64) as u64, held as u64, true);
@@ -676,9 +849,11 @@ impl HeadHandle {
         if let Some(f) = io.read().await? {
             let r = io.last_read(&f)?;
             let inc = st.v_own.head().inc;
-            if f.head().inc == inc && r.body.manifest == sent {
+            if f.head().inc == inc && named_id(&f.head().manifest) == content_id(&sent) {
                 let v = hk::on_conflict(&Some(f), true, inc, held, &st.v_own, &st.v_a);
                 if let Some(o) = v.adopted {
+                    // The bytes are the ones this writer sent, so a spilled head needs no read of its `m/`.
+                    let r = Read { body: Body { manifest: sent, ..r.body.clone() }, ..r };
                     Self::adopted(st, o, &r);
                 }
             }
@@ -735,16 +910,30 @@ impl HeadHandle {
         // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
         let mut moved = false;
         loop {
-            let man = Body { def: st.body.def.clone(), manifest: req.manifest.clone() };
+            // The kernel's form: a DynamoDB manifest over 8 KB is a spill.
+            let form = self.spills.form(req.manifest.len());
             let ev = OwnedEvent::Commit {
                 inc,
                 held: req.held,
-                manifest: Manifest::Inline(cid),
+                manifest: match form {
+                    Form::Inline => Manifest::Inline(cid),
+                    Form::Spill => Manifest::Spill(cid),
+                },
+                // A spill's `content_stored` is made true below, before any CAS: the step is pure (it writes nothing), and it is what names the slot and
+                // token the `m/` key carries.
                 content_stored: true,
                 cut: req.cut,
                 keys: req.keys.clone(),
             };
             let c = hk::step_owned(&st.v_own, &ev).map_err(Error::Refused)?;
+            let mut man = Body { def: st.body.def.clone(), manifest: req.manifest.clone(), spill: Bytes::new() };
+            if form == Form::Spill {
+                // The `m/` first, then the head that names it: a head never names a missing `m/`. A failed PUT is an error and nothing is named; a CAS
+                // that then loses leaves an orphan `m/` the collector deletes like a pack.
+                let at = self.spills.mint(&self.key, c.head(), cid)?;
+                self.spills.write_m(&at, &req.manifest).await?;
+                man.spill = Bytes::from(at.into_bytes());
+            }
             let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], man.clone());
             let written = match hk::write(&io, &c).await {
                 Ok(w) => w,
@@ -773,7 +962,8 @@ impl HeadHandle {
                         Conflict::LivePeer => return Err(live_peer_halt(&self.key)),
                         Conflict::Adopt | Conflict::Rebase | Conflict::SlotLost => {
                             let (Some(f), Some(o)) = (stored, v.adopted) else { return Err(Error::Gone) };
-                            let r = io.last_read(&f)?;
+                            // The adopted body carries the manifest bytes: a spilled foreign head is read from its `m/` (s9.6).
+                            let r = self.spills.resolve(&self.key, io.last_read(&f)?).await?;
                             moved |= f.head().ver != st.v_own.head().ver;
                             Self::adopted(&mut st, o, &r);
                             if v.conflict == Conflict::SlotLost {
@@ -812,7 +1002,7 @@ impl HeadHandle {
             let r = io.last_read(&f)?;
             let inc = st.v_own.head().inc;
             let c = hk::step_fresh(&f, &FreshEvent::Resize { inc, held, def: content_id(&def) }).map_err(Error::Refused)?;
-            let body = Body { def: def.clone(), manifest: r.body.manifest.clone() };
+            let body = Body { def: def.clone(), ..r.body.clone() };
             let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
