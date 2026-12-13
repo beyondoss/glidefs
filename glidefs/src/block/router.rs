@@ -2687,9 +2687,27 @@ impl ExportRouter {
                     let tok = stamp.map_or(held, |(g, l, _)| crate::block::fence::compose_token(g, l));
                     let bytes = vm.serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                     let def = def_bytes(&config);
-                    match heads.create(&name, tok, crate::head::HeadLife::Live, def, bytes.into()).await {
+                    // `create_kernel::step` decides how the head is born, as for a fork: a blank create needs no recheck, so it is born `Live`.
+                    let (_, born) = create_kernel::step(create_kernel::Req::Blank, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
+                    let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_blank_bypasses_step") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
+                    match heads.create(&name, tok, born_life, def.clone(), bytes.into()).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
-                        Ok(crate::head::Created::Exists(_)) => return Err(RouterError::ContentStore(crate::head::Error::Exists.into())),
+                        // A head stands: it is this create's own (a retry whose first put landed) only when it records this definition and is not
+                        // being purged (`create_kernel::retry_of`); anything else is another writer's volume.
+                        Ok(crate::head::Created::Exists(read)) => {
+                            let life = match read.head().life {
+                                crate::head::HeadLife::Creating => create_kernel::HLife::Creating,
+                                crate::head::HeadLife::Live => create_kernel::HLife::Live,
+                                crate::head::HeadLife::Purging => create_kernel::HLife::Purging,
+                            };
+                            if create_kernel::retry_of(life, read.body.def == def) != create_kernel::Retry::Own {
+                                return Err(RouterError::ContentStore(crate::head::Error::Exists.into()));
+                            }
+                            let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
+                            vm = stored;
+                            let handle = content_store.attach_head(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                            cache.set_head(Arc::new(handle)).await;
+                        }
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                         Err(e) => return Err(RouterError::ContentStore(e.into())),
                     }
