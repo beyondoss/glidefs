@@ -5373,9 +5373,9 @@ mod tests {
         assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the child head is one PUT:\n{}", store.table());
         assert_eq!(store.count("HEAD", "manifests/bases/ubuntu"), 0, "a base fork rechecks nothing:\n{}", store.table());
         assert_eq!(store.total("HEAD"), 0, "{}", store.table());
-        // Pin the whole fork: the head is ONE PUT (was a Creating PUT then a Live CAS PUT), plus the definition's: 2 PUTs, 0 HEAD, 0 LIST. The
-        // GETs are the name's `export.json`, the index entry, the base manifest and the boot-set, each a conditional read of the base cache.
-        assert_eq!((store.total("HEAD"), store.total("PUT"), store.total("LIST")), (0, 2, 0), "a base fork is two PUTs (head, definition):\n{}", store.table());
+        // Pin the whole fork: the head is ONE PUT (was a Creating PUT then a Live CAS PUT) and it carries the definition (T4.1: no `export.json` PUT): 1 PUT,
+        // 0 HEAD, 0 LIST. The GETs are the index entry, the base manifest and the boot-set, each a conditional read of the base cache.
+        assert_eq!((store.total("HEAD"), store.total("PUT"), store.total("LIST")), (0, 1, 0), "a base fork is one PUT (the head, which holds the definition):\n{}", store.table());
         let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
