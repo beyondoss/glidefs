@@ -2498,6 +2498,9 @@ impl WriteCache<Active> {
             let closed = content_store.owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
             match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
+                    // A snapshot with no index entry never passed its recheck (its cut gave up and the PUT landed late, or the cut crashed before the entry):
+                    // it is answered only if the recheck commits now, else it is tombed and this retry cuts again above its slot (`cut_plan::retry_plan`).
+                    if self.retry_answers(&hold, content_store, index, sequence).await? {
                     return Ok(SnapshotResult {
                         manifest_etag: None,
                         sequence,
@@ -2508,6 +2511,7 @@ impl WriteCache<Active> {
                         already_cut: true,
                     });
                 }
+}
                 glidefs_kernels::snapshot_owner::CutDecision::Refuse => {
                     return Err(CacheError::OwnerClosed(owner.to_string()));
                 }
@@ -2730,6 +2734,54 @@ impl WriteCache<Active> {
             owned.push((sequence, there && !content_store.snapshot_tombed(name, self.snap_inc()?, sequence).await?));
         }
         Ok(owned)
+    }
+
+    /// Whether an owned retry answers the snapshot an earlier cut left at `sequence`: `cut_plan::retry_plan` over its index entry and, with none, the recheck of its
+    /// manifest against the fresh head (`copy_verdict::cut_recheck`, as the cut's own). A refused snapshot is tombed (the retry then cuts again); a head or a
+    /// manifest that cannot be read fails the retry loudly, nothing answered.
+    async fn retry_answers(
+        &self,
+        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        content_store: &ContentStore,
+        index: Option<&super::CutIndex>,
+        sequence: u64,
+    ) -> Result<bool, CacheError> {
+        use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict};
+        use glidefs_kernels::cut_plan::{retry_plan, Retry2};
+        let name = &self.inner.export_name;
+        let inc = self.snap_inc()?;
+        let indexed = match index {
+            Some(ix) => content_store.snapshot_indexed(&ix.db_path, &crate::block::registry::snapshot_id(name, inc, sequence)).await?,
+            None => false,
+        };
+        let verdict = if indexed {
+            Verdict::Commit
+        } else {
+            let bytes = content_store.get_snapshot(name, inc, sequence).await?.ok_or(CacheError::CutPlanProtocol)?;
+            let handle = self.head_handle().ok_or(CacheError::NoHead)?;
+            let read = handle.read_stored().await.map_err(|e| {
+                tracing::error!(sequence, error = %e, "an owned retry could not read the head to recheck the snapshot it would answer");
+                CacheError::Io(std::io::Error::other(e.to_string()))
+            })?;
+            let head = match read {
+                None => CutHead::Absent,
+                Some(r) => CutHead::Present {
+                    inc: r.head().inc,
+                    purging: r.head().life == crate::head::HeadLife::Purging,
+                    published: r.head().published,
+                    man: crate::head::manifest_id(&r.head().manifest),
+                    ver: r.head().ver,
+                },
+            };
+            cut_recheck(CutCommit { inc, published: sequence, man: crate::head::content_id(&bytes), ver: 0 }, head)
+        };
+        match retry_plan(indexed, verdict) {
+            Retry2::Answer => Ok(true),
+            Retry2::TombAndCut => {
+                content_store.put_snapshot_tomb(name, inc, sequence).await?;
+                Ok(false)
+            }
+        }
     }
 
     /// A cut's marker write: the only caller of `ContentStore::put_snapshot_owner`, and only with the cut's hold of the flush lock.

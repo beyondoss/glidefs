@@ -7968,6 +7968,20 @@ mod tests {
         for seq in [3u64, 9, 5] {
             cs.put_snapshot_owner("high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
             cs.put_snapshot("high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
+            // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
+            let inc = router.export_inc("high-vol").unwrap();
+            router
+                .save_snapshot_entry(&crate::block::registry::SnapshotEntry {
+                    id: crate::block::registry::snapshot_id("high-vol", inc, seq),
+                    pool: test_export_config("high-vol").s3_prefix().to_string(),
+                    volume: "high-vol".to_string(),
+                    inc,
+                    sequence: seq,
+                    label: None,
+                    parent: None,
+                })
+                .await
+                .unwrap();
         }
         let answer = router.snapshot_export_owned("high-vol", None, Some("cap-a")).await.unwrap();
         assert_eq!(answer.sequence, 9);

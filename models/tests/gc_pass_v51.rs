@@ -45,6 +45,23 @@ fn a_single_evacuation_loses_no_pack() {
     green("one evacuation", v51::evacuation(true));
 }
 
+/// DESIGN-v5.2-delta T2.2: a cut whose snapshot PUT times out three times is given up on (it tombs its slot first, `cut_plan::Phase::Abandon`), and the
+/// abandoned requests are still in flight. The collector may remove that tomb (an orphan: `gc_pass::tomb_f`) and one request then land unhidden, after the
+/// collector deleted the pack the head dropped. The owned retry answers a snapshot with no index entry only after its recheck committed (`cut_plan::retry_plan`,
+/// `cut_recheck`), and the head has moved: it tombs the snapshot and cuts again, so no root names the missing pack (P1). Red under
+/// `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
+#[test]
+fn a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_no_pack() {
+    green("late cut put", v51::late_cut_put());
+}
+
+/// The same retry after a cut that crashed (was killed) between its snapshot PUT and its index entry: the snapshot is there, untombed, with no entry, and the
+/// head has moved on. Without the recheck the retry would answer it. Red under `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
+#[test]
+fn a_cut_that_crashed_before_its_index_entry_loses_no_pack() {
+    green("crash before index", v51::crash_before_index());
+}
+
 #[test]
 fn controls_a_pass_with_no_chain_loses_no_pack() {
     green("no chain", v51::control_no_chain());
