@@ -1666,7 +1666,7 @@ async fn reconcile_chunk_packs(
         unsettled.extend(deleted.failed.iter().copied());
     }
     // The pass is over: its record goes, so it no longer defers a snapshot's removal. One that cannot be deleted stays (counted, logged at error):
-    // the next process start of this collector id reaps it (`gc_pass::Ph::StaleList`), and until then snapshot objects wait, never packs.
+    // the store retries it (`end_pass_record`), the next process start of this collector id reaps it (`gc_pass::Ph::StaleList`) at the latest, and until then snapshot objects wait, never packs.
     if let Some(r) = record.take() {
         if !r.end(content_store).await {
             stats.chunks_record_undeleted += 1;
@@ -1874,15 +1874,10 @@ impl PassRecord {
         glidefs_kernels::gc_scan::record_stands(Self::read_back(content_store.object_store(), &self.path).await)
     }
 
-    /// Delete the record (idempotent: a record already gone is success). `false`: it could not be deleted.
+    /// Delete the record (idempotent: a record already gone is success). `false`: the store did not confirm it gone: it is owed, counted and
+    /// retried by the store (`ContentStore::end_pass_record`), and the next process start of this collector id reaps it at the latest.
     async fn end(self, content_store: &ContentStore) -> bool {
-        match content_store.object_store().delete(&self.path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
-            Err(e) => {
-                error!(key = %self.path, error = %e, "could not delete the chunks pass record: snapshot objects wait until the next process start reaps it");
-                false
-            }
-        }
+        !content_store.end_pass_record(&self.path).await
     }
 }
 

@@ -2635,6 +2635,16 @@ impl ContentStore {
         }
     }
 
+    /// A pass record is ended (`cli::gc::PassRecord::end`): deleted, a 404 is done. One the store does not confirm gone is owed (counted in
+    /// `take_backs_failed`, logged at error, retried by `settle_takebacks` on the next claim or publish). Returns whether it is still owed.
+    pub async fn end_pass_record(&self, path: &ObjectPath) -> bool {
+        let owed = self.delete_or_owe(path, "chunks pass record").await;
+        if owed {
+            TAKE_BACKS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        owed
+    }
+
     /// Delete `path` (404 is done); on a failure the key goes on `owed_takebacks`. Returns whether it is owed.
     async fn delete_or_owe(&self, path: &ObjectPath, what: &str) -> bool {
         use glidefs_kernels::object_owner::{MarkerDelete, MarkerFate, marker_fate};

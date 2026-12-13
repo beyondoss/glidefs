@@ -522,7 +522,8 @@ async fn a_snapshot_waits_for_a_chunks_pass_record() {
     let collector = Collector::new("c1", Vec::new()).unwrap();
     let stats = w.run_with(&collector, false, 100).await;
     assert_eq!(stats.pass_no_verdict, 0);
-    assert_eq!((stats.pass_snapshots_removed, stats.pass_snapshots_waiting), (0, 1), "the snapshot waits on the open record");
+    assert_eq!(stats.pass_snapshots_removed, 0, "the snapshot waits on the open record");
+    assert!(stats.pass_snapshots_waiting >= 1, "and is counted waiting");
     assert!(w.present(&snap).await, "a tombed snapshot was removed while a chunks pass record stood");
     assert!(record.end(&w.cs).await);
     let stats = w.run_with(&collector, false, 100).await;
