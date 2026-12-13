@@ -2560,7 +2560,7 @@ impl WriteCache<Active> {
                     }
                 }
                 Next::Commit => match self.commit_cut(&hold, content_store, volume_manifest).await {
-                    Ok((published, cut_hw)) => match volume_manifest.read().serialize() {
+                    Ok((published, cut_hw)) => match serialized(volume_manifest) {
                         Ok(bytes) => {
                             manifest_bytes = bytes;
                             manifest_etag = match self.head_handle() {
@@ -2737,6 +2737,13 @@ impl WriteCache<Active> {
     }
 }
 
+
+/// The live manifest's bytes. A fn of its own so the read guard is dropped before the cut's next await.
+fn serialized(
+    volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+) -> Result<Vec<u8>, crate::block::volume_manifest::VolumeManifestError> {
+    volume_manifest.read().serialize()
+}
 
 /// Whether a failed manifest publish may be retried in place. A `SlotLost` rebuilt the manifest from the stored head, so a second
 /// commit would land a manifest that does not name this pass's blocks: it never retries here, whatever arm follows.
