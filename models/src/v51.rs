@@ -1025,6 +1025,8 @@ impl Deleter {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Ypc {
+    /// Not started: it takes the head's flush lock (`snapshot_owned`'s first step) before its first read, so no cut is half done under it.
+    Start,
     Snap,
     Tomb,
     Done,
@@ -1045,10 +1047,11 @@ pub struct Retrier {
 impl Retrier {
     /// A retry of the owner's cut of volume `vol` that took slot `seq`.
     pub fn new(vol: u8, seq: u8) -> Role {
-        Role::Retrier(Retrier { after: None, vol, seq, pc: Ypc::Snap, ok: false })
+        Role::Retrier(Retrier { after: None, vol, seq, pc: Ypc::Start, ok: false })
     }
     fn moves(&self) -> Vec<Move<Retrier>> {
         match self.pc {
+            Ypc::Start => vec![Move::local(Site::CutFlushLock, "retry: take the head's flush lock", Retrier { pc: Ypc::Snap, ..self.clone() })],
             Ypc::Snap => vec![Move::call(Site::V51RetrySnapshotHead, Op::Get { key: Key::snapshot_at(self.vol, self.seq) }, self.clone())],
             Ypc::Tomb => vec![Move::call(Site::V51RetryTombHead, Op::Get { key: Key::tomb_at(self.vol, self.seq) }, self.clone())],
             Ypc::Done => vec![],
@@ -1061,7 +1064,7 @@ impl Retrier {
             // A tomb there: the owner cut no snapshot at this slot, the retry cuts again. No tomb: the retry answers the slot.
             (Ypc::Tomb, Reply::Got { .. }) => Retrier { pc: Ypc::Done, ..self.clone() },
             (Ypc::Tomb, _) => Retrier { pc: Ypc::Done, ok: true, ..self.clone() },
-            (Ypc::Done, _) => self.clone(),
+            (Ypc::Start | Ypc::Done, _) => self.clone(),
         }
     }
 }
@@ -1299,7 +1302,7 @@ impl Actor for Role {
     fn holds_lock(&self) -> Option<u8> {
         match self {
             Role::Cutter(a) => a.holds_lock(),
-            Role::Retrier(a) => matches!(a.pc, Ypc::Tomb).then_some(a.vol),
+            Role::Retrier(a) => matches!(a.pc, Ypc::Snap | Ypc::Tomb).then_some(a.vol),
             _ => None,
         }
     }
@@ -1307,7 +1310,7 @@ impl Actor for Role {
     fn wants_lock(&self) -> Option<u8> {
         match self {
             Role::Cutter(a) => a.wants_lock(),
-            Role::Retrier(a) => matches!(a.pc, Ypc::Snap).then_some(a.vol),
+            Role::Retrier(a) => matches!(a.pc, Ypc::Start).then_some(a.vol),
             _ => None,
         }
     }
