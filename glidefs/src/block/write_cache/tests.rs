@@ -403,7 +403,7 @@ impl V2Harness {
             block_size,
         };
         let content_store =
-            crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+            crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
@@ -1388,7 +1388,7 @@ async fn test_concurrent_flush_and_writes() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-conc",
     ));
@@ -1552,7 +1552,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-converge",
     ));
@@ -1807,7 +1807,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-crc32-conc",
     ));
@@ -1972,7 +1972,7 @@ impl BottomlessHarness {
             };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
-            crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+            crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
@@ -2554,7 +2554,7 @@ async fn test_bottomless_clean_cache_warming() {
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store =
-        crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -2764,7 +2764,7 @@ async fn test_bottomless_flush_failure_recovery() {
     let config = bottomless_config(dir.path());
     let failing_store: Arc<dyn object_store::ObjectStore> = Arc::new(AlwaysFailStore);
     let content_store =
-        crate::block::content_store::ContentStore::new(failing_store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(failing_store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -3628,7 +3628,7 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
     });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
     let content_store =
-        crate::block::content_store::ContentStore::new(store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -3755,7 +3755,7 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     let config = bottomless_config(dir.path());
     let toggle = Arc::new(ManifestToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
@@ -3867,7 +3867,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     let config = bottomless_config(dir.path());
     let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -4365,7 +4365,7 @@ impl CrashDir {
         let dir = TempDir::new().unwrap();
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         Self {
-            content_store: crate::block::content_store::ContentStore::new(object_store, "test-bucket"),
+            content_store: crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket"),
             pack_index_cache: Arc::new(PackIndexCache::open(dir.path()).await.unwrap()),
             volume_manifest: Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
                 1024 * 1024,
@@ -5210,7 +5210,7 @@ fn the_counter_kernel_names_the_block_phases() {
 async fn lifecycle_cache(dir: &Path, n: u8) -> (WriteCache<Active>, V2Parts) {
     let config = bottomless_config(dir);
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
@@ -5315,7 +5315,7 @@ async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() 
     let config = bottomless_config(dir.path());
     let failing = Arc::new(FailingStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = failing.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();

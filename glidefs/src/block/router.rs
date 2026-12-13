@@ -1111,11 +1111,27 @@ fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> Rou
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 pub(crate) const UBLK_SWAP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(glidefs_kernels::ublk_reserve_kernel::WAIT_DEADLINE_MS);
 
+/// The conditional DELETE of a router that was given none: every call answers `Err`, so the delete it guards is counted and left, never skipped.
+struct NoCondDelete;
+
+#[async_trait::async_trait]
+impl crate::metastore::CondDelete for NoCondDelete {
+    async fn delete_if_match(&self, _: &object_store::path::Path, _: &str) -> Result<bool, String> {
+        Err("the store has no conditional DELETE".to_string())
+    }
+}
+
 impl ExportRouter {
     /// The store's conditional DELETE (`parse_object_store::s3_conditional_delete`), which the promote rollback needs.
     pub fn with_cond_delete(mut self, cd: Option<Arc<dyn crate::metastore::CondDelete>>) -> Self {
         self.cond_delete = cd;
         self
+    }
+
+    /// The conditional DELETE every content store this router builds is given. The server refuses to start without S3's (`cli/server.rs`), so a router
+    /// with none exists only where a test removed it: its stores then fail each conditional DELETE, loudly (`NoCondDelete`).
+    fn store_cond_delete(&self) -> Arc<dyn crate::metastore::CondDelete> {
+        self.cond_delete.clone().unwrap_or_else(|| Arc::new(NoCondDelete))
     }
 
     /// The metadata store every pool's head register lives in (S3 Standard or DynamoDB, as `[metastore]` says).
@@ -2345,7 +2361,7 @@ impl ExportRouter {
         let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
 
         // Content-addressed pack storage with circuit breaker + concurrency limits
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone())
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -3435,7 +3451,7 @@ impl ExportRouter {
         manifest_name: &str,
     ) -> Result<bool, RouterError> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone())
+        let cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         // A name with no `/` may be a volume (its manifest is its head's) or a tag (a `manifests/{tag}` object): the head first, then the object.
         if !manifest_name.contains('/') && !manifest_name.starts_with("bless-oci-")
@@ -3462,7 +3478,7 @@ impl ExportRouter {
     /// shared S3 infra (circuit breaker + transfer semaphores).
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone())
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone())
             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
@@ -3723,7 +3739,7 @@ impl ExportRouter {
     ) -> Result<(), RouterError> {
         // The bless's own store: the scratch's pending markers live in it, so its end releases them (`ContentStore::end_scratch`).
         let s3_base = format!("{}/exports/{}", self.db_path, s3_prefix);
-        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+        let mut cs = ContentStore::new(Arc::clone(&self.object_store), &s3_base, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
         if let Some(sem) = &self.upload_semaphore {
             cs = cs.with_upload_semaphore(Arc::clone(sem));
         }
@@ -3743,7 +3759,7 @@ impl ExportRouter {
         // cleanup still runs on that exit and removes the scratch manifest: the error says so.
         let cleanup = cs.end_scratch(&self.db_path, &format!("bless-oci-{name}")).await.map_err(|e| {
             RouterError::Manifest(format!(
-                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name} or release its markers (they pin the bless's packs): {e}; \
+                "bless of '{name}' published its base but could not remove manifests/bless-oci-{name}, drop its claim or release its markers (they pin the bless's packs): {e}; \
                  a second bless of '{name}' answers BaseConflict and removes it"
             ))
         });
@@ -3813,6 +3829,12 @@ impl ExportRouter {
             block_size: self.block_size,
         })?);
         crate::block::lease::install_scratch_token(&self.object_store, &self.db_path, name, &cache).await.map_err(|e| RouterError::Manifest(e.to_string()))?;
+        // The name is claimed before anything is uploaded (`ContentStore::claim_base`): the base is published `If-Match` on the claim and the
+        // collector deletes it before it reclaims this scratch's markers, so a late PUT is refused. `end_scratch` drops it.
+        content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| match e {
+            crate::block::content_store::ContentStoreError::BaseClaimed(_) => RouterError::BaseConflict(name.to_string()),
+            e => RouterError::ContentStore(e),
+        })?;
         // Bless is offline + write-once/read-many: use the highest zstd level.
         cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -4862,7 +4884,7 @@ impl ExportRouter {
                 Ok(Some(config)) => {
                     let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
                     Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone())
+                        ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone())
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     )
                 }
@@ -4872,7 +4894,7 @@ impl ExportRouter {
                 Ok(None) => {
                     use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let cs = Arc::new(
-                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name)).with_metastore(self.meta.clone())
+                        ContentStore::new(Arc::clone(&self.object_store), &format!("{}/exports/{}", self.db_path, name), self.store_cond_delete()).with_metastore(self.meta.clone())
                             .with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)),
                     );
                     let read = match cs.heads() {
@@ -5434,7 +5456,7 @@ impl ExportRouter {
 
     fn unsaved_store(&self, pool: &str) -> Arc<ContentStore> {
         let base = format!("{}/exports/{}", self.db_path, pool);
-        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
+        Arc::new(ContentStore::new(Arc::clone(&self.object_store), &base, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker)))
     }
 
     /// The decision for an unsaved create's store state: the definition is read first (a claim is never stamped on a defined volume), the
@@ -5882,7 +5904,7 @@ impl ExportRouter {
         match self.load_export(name).await {
             Ok(Some(config)) => {
                 let s3_prefix = format!("{}/exports/{}", self.db_path, config.s3_prefix());
-                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
                 self.purge_s3_state(name, config.s3_prefix(), &cs).await?;
             }
             Ok(None) => {
@@ -5892,7 +5914,7 @@ impl ExportRouter {
                 {
                     use glidefs_kernels::object_owner::{OrphanPurge, OrphanRead, orphan_purge};
                     let s3_prefix = format!("{}/exports/{}", self.db_path, name);
-                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
+                    let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
                     let (read, err) = match cs.heads()?.read(name).await {
                         Ok(Some(_)) => (OrphanRead::Manifest, None),
                         Ok(None) => (OrphanRead::Nothing, None),
@@ -6368,7 +6390,7 @@ mod tests {
     #[tokio::test]
     async fn test_a_failed_bless_removes_its_scratch_manifest() {
         let router = ExportRouter::new_for_test().await;
-        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), "test/exports/pfx");
         cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.unwrap();
         assert!(cs.head_manifest("bless-oci-img").await.unwrap());
         let r = router.run_bless_oci_task("pfx", "img", "127.0.0.1:1/never/there:tag", oci_registry::Credentials::Anonymous, true).await;
@@ -6382,7 +6404,7 @@ mod tests {
     #[tokio::test]
     async fn a_bless_never_replaces_a_base_another_writer_published() {
         let router = ExportRouter::new_for_test().await;
-        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), "test/exports/pfx");
         let bytes = |size: u64, generation: u64| {
             let mut vm = VolumeManifest::new(size, 131072);
             vm.generation = generation;
@@ -7361,7 +7383,7 @@ mod tests {
         no_h_in_objects().await;
 
         // The collector's root scan reads the heads from the metadata store: both volumes' packs are named.
-        let cs = ContentStore::new(objects.clone(), "test/exports/src").with_metastore(Some(meta.clone()));
+        let cs = ContentStore::new_for_test(objects.clone(), "test/exports/src").with_metastore(Some(meta.clone()));
         assert_eq!(cs.heads().unwrap().names().await.unwrap().len(), 2);
         assert_eq!(crate::cli::gc::scan_heads_for_test(&cs).await, (true, 2), "the root scan read both heads from the metadata store");
 
@@ -8325,7 +8347,7 @@ mod tests {
         router.create_export(test_export_config("src"), false, None, None).await.unwrap();
         let handler = router.get_handler("src").await.unwrap();
         handler.write(0, &vec![0xAB; 128 * 1024], false).await.unwrap();
-        let cs = ContentStore::new(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), &format!("{}/exports/{}", router.db_path, "src"));
         let mut last = cs.copy_epoch().await.unwrap();
         assert_eq!(last, 0, "no copy has landed in the pool");
 
@@ -8580,7 +8602,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (router, store) = copy_setup(&temp).await;
         // The crash: the snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
         let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
         cs.put_snapshot("src", 99, bytes).await.unwrap();
         assert!(store.position("/copy.epoch").is_none(), "the crash was after the landing, before the bump");
@@ -8612,7 +8634,7 @@ mod tests {
         };
         router.create_export(fork(), false, Some("bases/base-1"), None).await.unwrap();
         // The crash: a snapshot landed, the process died before `note_copy`.
-        let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
+        let cs = ContentStore::new_for_test(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
         let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
         cs.put_snapshot("src", 99, bytes).await.unwrap();
         // A new process retries the fork: its head stands, so it is attached, not created.
@@ -8717,7 +8739,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/composed");
+        let cs = ContentStore::new_for_test(Arc::clone(&router.object_store), "test/exports/composed");
         let bytes = cs.get_snapshot("composed", snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
         let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
@@ -10392,7 +10414,7 @@ mod tests {
                 let temp = TempDir::new().unwrap();
                 let store = Arc::new(SlowHeadReads { inner: object_store::memory::InMemory::new() });
                 let router = Arc::new(create_test_router_on(&temp, store.clone()).await);
-                let cs = Arc::new(ContentStore::new(store, "test/exports/p"));
+                let cs = Arc::new(ContentStore::new_for_test(store, "test/exports/p"));
                 let tasks: Vec<_> = (0..16)
                     .map(|i| {
                         let (router, cs) = (Arc::clone(&router), Arc::clone(&cs));
@@ -10945,7 +10967,7 @@ mod tests {
         assert_eq!(restarted.owed_fork_children(), 0, "the owed list died with the process");
         assert!(store.keys().await.contains(&child_head_key()), "the child's head still pins its packs");
 
-        let cs = ContentStore::new(store.clone(), "test/exports/src");
+        let cs = ContentStore::new_for_test(store.clone(), "test/exports/src");
         let now = chrono::Utc::now();
         let young = crate::cli::gc::reap_stale_creating_heads_at(&cs, now).await;
         assert_eq!(young, (0, 0), "a Creating head inside the margin may be a create still running");
@@ -10981,7 +11003,7 @@ mod tests {
 
         // Another writer's volume under the child's name (a different definition), held at a token above the fork's.
         let foreign = crate::block::volume_manifest::VolumeManifest::new(4 << 20, 131072).serialize().unwrap();
-        let cs = ContentStore::new(store.clone(), "test/exports/src");
+        let cs = ContentStore::new_for_test(store.clone(), "test/exports/src");
         let made = cs.heads().unwrap().create("child", crate::block::fence::compose_token(7, 1), crate::head::HeadLife::Live, bytes::Bytes::from_static(br#"{"foreign":true}"#), foreign.clone().into()).await.unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
         let theirs = store.inner.get(&Path::from(child_head_key())).await.unwrap().bytes().await.unwrap();
@@ -11036,7 +11058,7 @@ mod tests {
 
         // A stale token is refused: the manifest is fenced at a newer one.
         let fenced = {
-            let cs = ContentStore::new(store.clone(), "test/exports/orphan");
+            let cs = ContentStore::new_for_test(store.clone(), "test/exports/orphan");
             cs.heads().unwrap().attach("orphan", crate::block::fence::compose_token(9, 9)).await.unwrap();
             router.purge_export("orphan", 1, 1).await
         };
@@ -11060,7 +11082,7 @@ mod tests {
         assert_eq!(bless_uuid("sha256:abc"), bless_uuid("sha256:abc"), "the same image, the same uuid");
         assert_ne!(bless_uuid("sha256:abc"), bless_uuid("sha256:def"));
         let fail = Arc::new(DeleteFailing::new("bless-oci-"));
-        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
         let data = VolumeManifest::new(1 << 20, 4096).serialize().unwrap();
         async fn run(cs: &ContentStore, data: &[u8]) -> Result<(), String> {
             cs.put_manifest("bless-oci-img", b"scratch".to_vec(), None).await.ok();

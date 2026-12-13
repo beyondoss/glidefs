@@ -57,7 +57,13 @@ pub async fn run_profile(args: ProfileArgs) -> Result<()> {
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
     let base = format!("{}/exports/{}", path_from_url, args.s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     let sandbox = match &args.sandbox {
         Some(s) => Some(s.parse::<SandboxKind>()?),

@@ -146,7 +146,7 @@ impl World {
 
     fn with_register(store: Arc<Store>, register: Arc<dyn crate::metastore::MetaStore>) -> Self {
         let s3: Arc<dyn ObjectStore> = Arc::clone(&store) as _;
-        let cs = ContentStore::new(s3, BASE).with_metastore(Some(register));
+        let cs = ContentStore::new_for_test(s3, BASE).with_metastore(Some(register));
         Self { store, cs }
     }
 

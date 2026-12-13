@@ -241,7 +241,7 @@ async fn test_crash_mid_flush_concurrent_writers_no_data_loss() {
 
         // Start flush (will fail on first S3 put) AND more concurrent writers
         let content_store =
-            ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+            ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
@@ -381,7 +381,7 @@ async fn test_crash_recover_then_flush_to_s3() {
 
         // Try to flush — will fail immediately
         let content_store =
-            ContentStore::new(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
+            ContentStore::new_for_test(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
@@ -407,7 +407,7 @@ async fn test_crash_recover_then_flush_to_s3() {
         );
 
         // Flush to the real (working) S3 backend
-        let content_store = ContentStore::new(Arc::clone(&s3_backend), "test");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
