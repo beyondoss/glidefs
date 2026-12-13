@@ -47,8 +47,10 @@ use tracing::{error, warn};
 
 use super::block_map::Blake3Hash;
 
-pub const PACK_MAGIC: &[u8; 4] = b"GLPK";
-pub const PACK_VERSION: u16 = 3;
+use glidefs_kernels::pack_layout;
+
+pub const PACK_MAGIC: &[u8; 4] = &pack_layout::MAGIC;
+pub const PACK_VERSION: u16 = pack_layout::VERSION;
 /// Default flush threshold: 1 chunk worth of dirty blocks triggers a flush.
 /// 128 MiB chunk / 128 KiB block = 1024 blocks.
 pub const DEFAULT_FLUSH_THRESHOLD: usize = 1024;
@@ -56,7 +58,7 @@ pub const PACK_HEADER_SIZE: usize = 16;
 /// Index entry size (28 bytes with chunk_offset).
 pub const PACK_INDEX_ENTRY_SIZE: usize = 28;
 /// Trailer magic identifying footer-indexed packs.
-pub const TRAILER_MAGIC: &[u8; 4] = b"GLIX";
+pub const TRAILER_MAGIC: &[u8; 4] = &pack_layout::TRAILER_MAGIC;
 /// Trailer size: block_count (2) + reserved (2) + magic (4).
 pub const TRAILER_SIZE: usize = 8;
 
@@ -76,7 +78,7 @@ pub fn new_pack_id() -> PackId {
 
 /// Compute a content-addressed pack ID from sorted blocks.
 ///
-/// BLAKE3 hash over `(chunk_offset, block_hash, comp_length, compressed_data)`
+/// BLAKE3 hash over the format domain (`PACK_MAGIC`, `PACK_VERSION`) and then `(chunk_offset, block_hash, comp_length, compressed_data)`
 /// for each block, truncated to u64. Deterministic: same blocks in the same
 /// order always produce the same ID.
 ///
@@ -84,6 +86,8 @@ pub fn new_pack_id() -> PackId {
 /// compaction paths already ensure this).
 pub fn content_pack_id(blocks: &[(super::block_map::Blake3Hash, u32, bytes::Bytes)]) -> PackId {
     let mut hasher = blake3::Hasher::new();
+    // The GLPK format version is the domain (s3.3): `pack_layout::thm_cids_of_different_format_versions_never_collide`.
+    hasher.update(&pack_layout::cid_domain(PACK_VERSION));
     for (hash, chunk_offset, compressed) in blocks {
         hasher.update(&chunk_offset.to_le_bytes());
         hasher.update(hash.as_bytes());
@@ -122,6 +126,35 @@ pub struct PackIndex {
     pub entries: Vec<PackIndexEntry>,
 }
 
+/// The 16-byte header of a v3 pack. The one definition both upload paths use (s3.3: the small and the multipart path write the same bytes).
+fn pack_header(block_count: u16, chunk_size: u32) -> [u8; PACK_HEADER_SIZE] {
+    pack_layout::header(block_count, chunk_size)
+}
+
+/// The index entries of blocks laid out back to back after the header, given `(hash, chunk_offset, compressed length)` in file order.
+fn pack_entries(blocks: impl Iterator<Item = (Blake3Hash, u32, usize)>) -> io::Result<Vec<PackIndexEntry>> {
+    let mut entries = Vec::with_capacity(blocks.size_hint().0);
+    let mut running_offset = PACK_HEADER_SIZE as u32;
+    for (hash, chunk_offset, len) in blocks {
+        let comp_length = len as u32;
+        entries.push(PackIndexEntry { hash, chunk_offset, offset: running_offset, comp_length });
+        running_offset = running_offset.checked_add(comp_length).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("pack data exceeds u32::MAX bytes at block {}", entries.len()))
+        })?;
+    }
+    Ok(entries)
+}
+
+/// The block index (28 bytes per entry) and the 8-byte trailer: everything after the block data.
+fn pack_footer(entries: &[PackIndexEntry], block_count: u16) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(entries.len() * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE);
+    for entry in entries {
+        buf.extend_from_slice(&pack_layout::entry(&entry.hash.0, entry.chunk_offset, entry.offset, entry.comp_length));
+    }
+    buf.extend_from_slice(&pack_layout::trailer(block_count));
+    buf
+}
+
 /// Assemble a v3 pack from pre-compressed blocks (in-memory).
 ///
 /// `blocks` contains `(hash, chunk_offset, compressed_data)` triples.
@@ -144,55 +177,20 @@ pub fn assemble_pack(
         )
     })?;
 
-    // v3: data starts right after header (index is a footer).
-    let mut entries = Vec::with_capacity(blocks.len());
-    let mut running_offset = PACK_HEADER_SIZE as u32;
-    let mut total_compressed = 0usize;
-    for (hash, chunk_offset, compressed) in &blocks {
-        let comp_length = compressed.len() as u32;
-        entries.push(PackIndexEntry {
-            hash: *hash,
-            chunk_offset: *chunk_offset,
-            offset: running_offset,
-            comp_length,
-        });
-        running_offset = running_offset.checked_add(comp_length).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("pack data exceeds u32::MAX bytes at block {}", entries.len()),
-            )
-        })?;
-        total_compressed += compressed.len();
-    }
-
-    let index_size = blocks.len() * PACK_INDEX_ENTRY_SIZE;
-    let total_size = PACK_HEADER_SIZE + total_compressed + index_size + TRAILER_SIZE;
+    let entries = pack_entries(blocks.iter().map(|(hash, co, c)| (*hash, *co, c.len())))?;
+    let total_compressed: usize = blocks.iter().map(|(_, _, c)| c.len()).sum();
+    let footer = pack_footer(&entries, block_count);
+    let total_size = PACK_HEADER_SIZE + total_compressed + footer.len();
     let mut buf = Vec::with_capacity(total_size);
 
-    // -- Header (16 bytes) --
-    buf.extend_from_slice(PACK_MAGIC);
-    buf.extend_from_slice(&PACK_VERSION.to_le_bytes());
-    buf.extend_from_slice(&block_count.to_le_bytes());
-    buf.extend_from_slice(&chunk_size.to_le_bytes());
-    buf.extend_from_slice(&[0u8; 4]); // reserved
+    buf.extend_from_slice(&pack_header(block_count, chunk_size));
 
     // -- Block Data (consumes blocks — each Vec<u8> freed after copy) --
     for (_, _, compressed) in blocks {
         buf.extend_from_slice(&compressed);
     }
 
-    // -- Block Index footer (28 bytes per entry) --
-    for entry in &entries {
-        buf.extend_from_slice(entry.hash.as_bytes());
-        buf.extend_from_slice(&entry.chunk_offset.to_le_bytes());
-        buf.extend_from_slice(&entry.offset.to_le_bytes());
-        buf.extend_from_slice(&entry.comp_length.to_le_bytes());
-    }
-
-    // -- Trailer (8 bytes) --
-    buf.extend_from_slice(&block_count.to_le_bytes());
-    buf.extend_from_slice(&[0u8; 2]); // reserved
-    buf.extend_from_slice(TRAILER_MAGIC);
+    buf.extend_from_slice(&footer);
 
     debug_assert_eq!(buf.len(), total_size);
     Ok((buf, entries))
@@ -510,52 +508,17 @@ pub async fn stream_pack_to_writer(
         )
     })?;
 
-    // -- Header (16 bytes) --
-    let mut header = [0u8; PACK_HEADER_SIZE];
-    header[0..4].copy_from_slice(PACK_MAGIC);
-    header[4..6].copy_from_slice(&PACK_VERSION.to_le_bytes());
-    header[6..8].copy_from_slice(&block_count.to_le_bytes());
-    header[8..12].copy_from_slice(&chunk_size.to_le_bytes());
-    writer.write(&header).await.map_err(io::Error::other)?;
+    let entries = pack_entries(blocks.iter().map(|(hash, co, c)| (*hash, *co, c.len())))?;
+    writer.write(&pack_header(block_count, chunk_size)).await.map_err(io::Error::other)?;
 
     // -- Block Data (zero-copy: each Vec<u8> converted to Bytes) --
-    let mut entries = Vec::with_capacity(blocks.len());
-    let mut running_offset = PACK_HEADER_SIZE as u32;
-    for (hash, chunk_offset, compressed) in blocks {
-        let comp_length = compressed.len() as u32;
-        entries.push(PackIndexEntry {
-            hash,
-            chunk_offset,
-            offset: running_offset,
-            comp_length,
-        });
-        running_offset = running_offset.checked_add(comp_length).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("pack data exceeds u32::MAX bytes at block {}", entries.len()),
-            )
-        })?;
+    for (_, _, compressed) in blocks {
         // Part concurrency is bounded inside the writer (shared semaphore), so
         // this naturally applies backpressure when the global limit is reached.
         writer.put(compressed).await.map_err(io::Error::other)?;
     }
 
-    // -- Block Index footer (28 bytes per entry) --
-    for entry in &entries {
-        let mut entry_buf = [0u8; PACK_INDEX_ENTRY_SIZE];
-        entry_buf[0..16].copy_from_slice(entry.hash.as_bytes());
-        entry_buf[16..20].copy_from_slice(&entry.chunk_offset.to_le_bytes());
-        entry_buf[20..24].copy_from_slice(&entry.offset.to_le_bytes());
-        entry_buf[24..28].copy_from_slice(&entry.comp_length.to_le_bytes());
-        writer.write(&entry_buf).await.map_err(io::Error::other)?;
-    }
-
-    // -- Trailer (8 bytes) --
-    let mut trailer = [0u8; TRAILER_SIZE];
-    trailer[0..2].copy_from_slice(&block_count.to_le_bytes());
-    // [2..4] reserved zeros
-    trailer[4..8].copy_from_slice(TRAILER_MAGIC);
-    writer.write(&trailer).await.map_err(io::Error::other)?;
+    writer.write(&pack_footer(&entries, block_count)).await.map_err(io::Error::other)?;
 
     Ok(entries)
 }
@@ -1264,6 +1227,35 @@ mod tests {
         assert_eq!(id1, id2, "same blocks must produce same ID");
     }
 
+    /// s3.3: the content id is taken over the GLPK format version as a domain, then each block's `(chunk_offset, hash, comp_length, bytes)`.
+    /// An independent computation pins it (`mut_cid_no_domain` drops the domain and goes red), and a version bump moves every key.
+    #[test]
+    fn a_content_id_is_domain_separated_by_the_pack_format_version() {
+        let data = test_block_data(7, 4096);
+        let comp = bytes::Bytes::from(lz4_compress(&data));
+        let blocks = vec![(blake3_128(&data), 3u32, comp.clone())];
+        let mut h = blake3::Hasher::new();
+        h.update(b"GLPK");
+        h.update(&3u16.to_le_bytes());
+        h.update(&3u32.to_le_bytes());
+        h.update(blocks[0].0.as_bytes());
+        h.update(&(comp.len() as u32).to_le_bytes());
+        h.update(&comp);
+        assert_eq!(content_pack_id(&blocks), u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()));
+        let mut other = blake3::Hasher::new();
+        other.update(b"GLPK");
+        other.update(&4u16.to_le_bytes());
+        other.update(&3u32.to_le_bytes());
+        other.update(blocks[0].0.as_bytes());
+        other.update(&(comp.len() as u32).to_le_bytes());
+        other.update(&comp);
+        assert_ne!(
+            content_pack_id(&blocks),
+            u64::from_le_bytes(other.finalize().as_bytes()[..8].try_into().unwrap()),
+            "another format version names another key"
+        );
+    }
+
     #[test]
     fn test_content_pack_id_differs_on_content() {
         let data_a = test_block_data(0, 128 * 1024);
@@ -1438,6 +1430,44 @@ mod tests {
             let comp = extract_block(&got, entry.offset, entry.comp_length).unwrap();
             let data = lz4_decompress(comp).unwrap();
             assert_eq!(blake3_128(&data), entry.hash, "block {i} hash mismatch");
+        }
+    }
+
+    /// s3.3, the byte lemma by test: for every block count (none, one, many) and every part size, the multipart writer's object is
+    /// byte for byte `assemble_pack`'s, and both carry the same index entries. Both build their header, index and trailer from the same
+    /// `pack_header` / `pack_entries` / `pack_footer`, so only the block bytes' order is left to compare.
+    #[tokio::test]
+    async fn the_small_and_the_multipart_path_write_the_same_object() {
+        use object_store::memory::InMemory;
+        use object_store::path::Path as OPath;
+        use object_store::{ObjectStore, PutMultipartOptions};
+        let chunk_size = 131072u32;
+        for count in [0u32, 1, 2, 7, 64] {
+            // Out of chunk-offset order and of unequal lengths: both paths sort, and both lay the sorted blocks out.
+            let blocks: Vec<(Blake3Hash, u32, Bytes)> = (0..count)
+                .map(|i| {
+                    let co = (i * 37) % 1024;
+                    let data = test_block_data(i as usize, 512 + (i as usize * 61) % 4000);
+                    (blake3_128(&data), co, Bytes::from(lz4_compress(&data)))
+                })
+                .collect();
+            let owned: Vec<(Blake3Hash, u32, Vec<u8>)> = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+            let (expected, expected_entries) = assemble_pack(owned, chunk_size).unwrap();
+            // The trailer, independent of the kernel: block count, two zero bytes, `GLIX`.
+            let mut trailer = (count as u16).to_le_bytes().to_vec();
+            trailer.extend_from_slice(&[0, 0, b'G', b'L', b'I', b'X']);
+            assert!(expected.ends_with(&trailer), "{count} blocks: the trailer");
+            for part_size in [1usize, 7, 256, PART_SIZE] {
+                let store = InMemory::new();
+                let path = OPath::from("p");
+                let upload = store.put_multipart_opts(&path, PutMultipartOptions::default()).await.unwrap();
+                let mut writer = BoundedMultipart::new_with_part_size(upload, None, part_size);
+                let entries = stream_pack_to_writer(blocks.clone(), chunk_size, &mut writer).await.unwrap();
+                writer.finish().await.unwrap();
+                let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+                assert_eq!(got.as_ref(), expected.as_slice(), "{count} blocks, {part_size}-byte parts");
+                assert_eq!(entries, expected_entries, "{count} blocks, {part_size}-byte parts");
+            }
         }
     }
 

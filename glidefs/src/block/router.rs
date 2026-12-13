@@ -923,8 +923,18 @@ fn remove_file_if_exists(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-fn validate_export_name(name: &str) -> Result<(), RouterError> {
+/// An owner tag is a path segment below `so/{h}/{vol}/{inc}/`, never a first segment: it keeps `manifest_names`' rules and may equal a family prefix.
+fn validate_owner_name(name: &str) -> Result<(), RouterError> {
     if glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+        Ok(())
+    } else {
+        Err(RouterError::InvalidExportName(name.to_string()))
+    }
+}
+
+/// A volume, base or tag name: `key_grammar::vol_name_admitted` (the charset, and no family's first segment: `h`, `p`, `s`, `manifests`, ...).
+pub(crate) fn validate_export_name(name: &str) -> Result<(), RouterError> {
+    if glidefs_kernels::key_grammar::vol_name_admitted(name.as_bytes()) {
         Ok(())
     } else {
         Err(RouterError::InvalidExportName(name.to_string()))
@@ -3144,7 +3154,7 @@ impl ExportRouter {
     /// Close an owner tag of an export (idempotent): see `WriteCache::close_owner`.
     pub async fn close_snapshot_owner(&self, name: &str, owner: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
-        validate_export_name(owner)?;
+        validate_owner_name(owner)?;
         let (cache, content_store) = {
             let entry = self
                 .exports
@@ -3168,7 +3178,7 @@ impl ExportRouter {
             validate_export_name(t)?;
         }
         if let Some(o) = owner {
-            validate_export_name(o)?;
+            validate_owner_name(o)?;
         }
 
         // Clone Arc'd components from the per-shard guard, then drop the
@@ -4043,7 +4053,7 @@ impl ExportRouter {
     ) -> Result<Vec<u64>, RouterError> {
         validate_export_name(name)?;
         if let Some(o) = owner {
-            validate_export_name(o)?;
+            validate_owner_name(o)?;
         }
         let cs = {
             let entry = self
@@ -9517,6 +9527,31 @@ mod tests {
         assert!(validate_export_name("foo/bar").is_err());
         assert!(validate_export_name("foo bar").is_err());
         assert!(validate_export_name("name\0null").is_err());
+    }
+
+    /// A volume name may not be the first segment of a family (s1): `thm_no_volume_name_collides_with_a_family` holds for every name
+    /// `validate_export_name` admits. An owner tag is never a first segment and keeps the plain rules.
+    #[test]
+    fn a_volume_named_for_a_key_family_is_refused() {
+        for fam in ["h", "m", "p", "s", "so", "manifests", "index", "chunks", "gc.pass", "gc.lease", "store.pair", "ix"] {
+            assert!(validate_export_name(fam).is_err(), "{fam} is a family's first segment");
+            assert!(validate_owner_name(fam).is_ok(), "{fam} is a fine owner tag");
+        }
+        for ok in ["ixx", "hh", "pp", "manifests2", "gc", "store", "h.p", "S", "P"] {
+            assert!(validate_export_name(ok).is_ok(), "{ok}");
+        }
+    }
+
+    /// The production path: a create of a volume named for a family is refused before anything is written.
+    #[tokio::test]
+    async fn create_export_refuses_a_family_name() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        for fam in ["h", "p", "ix", "manifests"] {
+            let r = router.create_export(test_export_config(fam), false, None, None).await;
+            assert!(matches!(r, Err(RouterError::InvalidExportName(_))), "{fam}: {r:?}");
+        }
+        assert!(router.list_exports().await.is_empty());
     }
 
     #[test]
