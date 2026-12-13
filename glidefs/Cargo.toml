@@ -174,6 +174,9 @@ mut_index_off_by_one = ["glidefs-kernels/mut_index_off_by_one"]
 mut_serial_resolve = []
 # A map route admits a request whose inc is not the export's: `a_stale_record_is_409_on_every_route` must fail.
 mut_map_ignores_inc = []
+mut_attach_skips_holder_change = ["glidefs-kernels/mut_attach_skips_holder_change"]
+# The name-route gate is skipped (a route answers with no pool, as if the name mapped to one): `every_name_route_refuses_a_missing_pool` must fail.
+mut_gate_skips_pool = []
 # A conditional purge (`expect_ver`) ignores the version: `a_purge_on_a_stale_read_is_409_and_leaves_the_head` must fail.
 mut_purge_ignores_expect = []
 # A conditional purge of a clean head re-reads it (`delete_clean`, not `delete_clean_at`): `a_conditional_purge_reads_the_head_once_and_deletes_on_that_read` must fail.

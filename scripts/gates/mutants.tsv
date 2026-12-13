@@ -166,6 +166,7 @@ mut_g3_manifests_first	-	kernels	-
 mut_g3_no_recheck	y	kernels	-
 mut_g4_skip_unreadable	-	kernels	-
 mut_gate_reuses_stale_validation	y	kernels	-
+mut_gate_skips_pool	-	glidefs:every_name_route_refuses_a_missing_pool	P6b
 mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_claim	-
 mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_claim_plain_put	-	glidefs:test_gc_refuses_a_claim_that_already_stands_under_its_token	-

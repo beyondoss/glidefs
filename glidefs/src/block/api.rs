@@ -983,6 +983,7 @@ where
     let mut record: Option<(String, u128)> = None;
     if let ["api", "exports", name, rest @ ..] = path_parts.as_slice()
         && !(method == Method::PUT && rest.is_empty())
+        && !cfg!(feature = "mut_gate_skips_pool")
     {
         let (pool, inc) = match record_query(&uri).record() {
             Ok(r) => r,
