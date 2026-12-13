@@ -1045,9 +1045,9 @@ pub struct Retrier {
 }
 
 impl Retrier {
-    /// A retry of the owner's cut of volume `vol` that took slot `seq`.
-    pub fn new(vol: u8, seq: u8) -> Role {
-        Role::Retrier(Retrier { after: None, vol, seq, pc: Ypc::Start, ok: false })
+    /// A retry of the owner's cut of volume `vol` that took slot `seq`, once the cut in slot `cut` has ended: the retry takes the flush lock the cut held.
+    pub fn new(vol: u8, seq: u8, cut: usize) -> Role {
+        Role::Retrier(Retrier { after: Some(cut), vol, seq, pc: Ypc::Start, ok: false })
     }
     fn moves(&self) -> Vec<Move<Retrier>> {
         match self.pc {
@@ -1181,6 +1181,17 @@ impl Actor for Role {
         }
     }
 
+    fn after_finished(&self) -> Option<usize> {
+        match self {
+            Role::Retrier(a) => a.after,
+            _ => None,
+        }
+    }
+
+    fn finished(&self) -> bool {
+        matches!(self, Role::Cutter(a) if matches!(a.pc, Cpc::Done))
+    }
+
     fn may_time_out(&self, op: &Op) -> bool {
         // The cut's snapshot PUT: the call `cut_plan` retries and gives up on.
         matches!((self, op), (Role::Cutter(_), Op::Put { key, .. }) if key.class == crate::store::Class::Snapshot)
@@ -1266,8 +1277,7 @@ impl Actor for Role {
             Role::Spiller(a) => a.after,
             Role::SpillReader(a) => a.after,
             Role::Deleter(a) => a.after,
-            Role::Retrier(a) => a.after,
-            Role::Collector(_) => None,
+            Role::Collector(_) | Role::Retrier(_) => None,
         }
     }
 
@@ -1416,7 +1426,7 @@ pub fn late_cut_put() -> V51 {
         Collector::new(1),
         Cutter::new(1),               // 1: cut V1 at slot 2 (the head's published 1, the W-cut's 2): the snapshot PUT is given up on
         Writer::new(1, bit(0)),       // 2: V1's guest drops P0
-        Retrier::new(1, 2),           // 3: the owner's retry of that cut answers slot 2 if a snapshot is there and not tombed
+        Retrier::new(1, 2, 1),        // 3: the owner's retry of that cut answers slot 2 if a snapshot is there and not tombed
     ];
     let mut m = scenario(store, actors, Bounds { kills: 0, timeouts: 3, page: 2, liveness: false, only_p1: true });
     // The cut's three snapshot PUTs are the calls that time out; every other actor's answers arrive.

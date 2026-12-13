@@ -68,6 +68,14 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn moves(&self) -> Vec<Move<Self>>;
     fn on_reply(&self, op: &Op, reply: &Reply) -> Reacted<Self>;
     fn on_ambiguous(&self, op: &Op) -> Self;
+    /// This actor starts only once the actor in that slot has ended, whatever its outcome (`finished`): a retry of a cut that was given up on.
+    fn after_finished(&self) -> Option<usize> {
+        None
+    }
+    /// This actor has ended, committed or not.
+    fn finished(&self) -> bool {
+        false
+    }
     /// Whether a call of this actor may time out when the world restricts timeouts to flagged calls (`World::only_flagged_timeouts`).
     fn may_time_out(&self, _op: &Op) -> bool {
         false
@@ -310,7 +318,9 @@ impl<A: Actor> Model for GcModel<A> {
                     let free = s.actor.wants_lock().is_none_or(|v| {
                         !w.slots.iter().enumerate().any(|(j, o)| j != i && o.phase != Phase::Dead && o.actor.holds_lock() == Some(v))
                     });
-                    let ready = free && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
+                    let ready = free
+                        && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed())
+                        && s.actor.after_finished().is_none_or(|j| w.slots[j].actor.finished());
                     let actor = w.view(i);
                     for m in 0..actor.moves().len() {
                         if !ready {
