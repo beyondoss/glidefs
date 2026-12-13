@@ -37,23 +37,21 @@ production runs, not a copy of it.
 ## What is a protocol (`src/gc.rs`)
 
 The pack GC and the processes racing it: writer (marker, pack, claims check, HEAD, flush lock, manifest commit, drop), forker, cutter
-(flush lock, snapshot, epoch bump, take-back), purger and N collectors. Every decision is a call into `glidefs_kernels::gc_liveness`
+(flush lock, snapshot) and the self-tag (a manifest overwritten under the lock), purger and N collectors. Every decision is a call into `glidefs_kernels::gc_liveness`
 (`scan_after`, `gc_action`, `delete_decision`, `marker_reclaimable`, `upload_verdict`, `head_verdict`, `copy_verdict`, `claim_removable`)
-or `glidefs_kernels::gc_hop` (Theorem H: `epoch_stable`, `epoch_token`, `relist_next`, `needs_reread`). A mutant of a kernel (`--features
-glidefs-kernels/mut_x`) is a mutant of the model: `tests/gc_mutants.rs` shows `mut_hop_no_relist` (fork chains), `mut_hop_today` (a cut
+`glidefs_kernels::gc_scan` (`scan_after`, `record_begins`, `record_stands`). A mutant of a kernel (`--features
+glidefs-kernels/mut_x`) is a mutant of the model: `tests/gc_mutants.rs` shows `mut_scan_heads_last` (the hop chain, an evacuation chain, a cut
 of a fresh clone) and `mut_g3_no_recheck` go red.
 
 * **The flush lock** is the one thing an actor cannot see in the store: a writer's manifest commit and a cut hold their volume's lock
   (`Actor::holds_lock`, `wants_lock`); a step that takes it waits while another live actor holds it. It is why CE-C (a cut in flight while
   the volume drops the pack) is not reachable, and why `CutOrder::Unlocked` is red.
-* **The collector's second scan** reads the copy epoch, scans, LISTs the manifests again and reads what it has not read at the listed
-  version (a LIST shows each key's ETag: a key rewritten while it runs shows the version it had or has), and reads the epoch again.
-* **Orders production does not have** (`CutOrder::BumpBeforeLand`, `Unlocked`, `Collector::epoch_late`) are red: `tests/gc_hop_chain.rs`
-  `order_*` tests PASS when they find the loss. The ordering is not a kernel decision; `CORRESPONDENCE.md` ties each step to its production
-  line, and the router/flush tests in `glidefs` pin the same order on the code.
-
-Against `origin/main`'s collector (the `gfs-stateright` branch, which has no `gc_hop`) the hop chain, the two evacuations and the cut of a
-fresh clone are red (`bug_repro_*`, 48, 53 and 46 steps); on this tree they are green.
+* **The collector's second scan** PUTs its pass record, reads the heads, the snapshots and the manifests in `gc_scan::scan_after`'s order,
+  reads the record back, decides, deletes, and deletes the record. A record that did not begin the pass, or is gone, keeps every pack.
+  The model has no snapshot removal (the `p/` pass owns it, deferred by the record; `gc_pass`'s own model is `v51.rs`).
+* **Orders production does not have** (`CutOrder::Unlocked`) are red: `tests/gc_scan_chain.rs` `order_*` tests PASS when they find the
+  loss. The ordering is not a kernel decision; `CORRESPONDENCE.md` ties each step to its production line, and the router/flush tests in
+  `glidefs` pin the same order on the code.
 
 `CORRESPONDENCE.md` is the table from each step to the production line it stands for. `tests/correspondence.rs` fails when an anchor
 moves or the file is stale (`UPDATE_CORRESPONDENCE=1` rewrites it).

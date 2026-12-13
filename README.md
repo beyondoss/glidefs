@@ -419,7 +419,7 @@ curl -X PUT localhost:8080/api/exports/my-vm-test \
 curl -X DELETE localhost:8080/api/exports/my-vm/snapshots/5
 ```
 
-To fork from the live current state instead of a snapshot, use `from: "volume:my-vm"`.
+To fork from the live current state instead of a snapshot, use `from: "volume:my-vm"`: GlideFS cuts a snapshot of the volume and forks that snapshot (the cut is deleted when the fork ends). Only the node that holds the volume can cut it; any other node answers 409 `fork_source_not_held`.
 
 **GC and snapshots**: GC scans all snapshot manifests before deleting any pack. Packs referenced by a snapshot are kept alive even if they're no longer in the current manifest. Deleting a snapshot unpins its exclusive packs — they become eligible for GC after the grace period (default 24h).
 

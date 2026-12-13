@@ -125,7 +125,7 @@ enum Op {
     PromoteRefused,
     /// A cut: pack PUTs (pack_put), then the snapshot manifest, then the index entry. Owned, so a retry finds the first run's cut.
     Cut,
-    /// A tag: the volume's manifest under the tag name, and the copy epoch bump (no index entry: #320).
+    /// A tag: the volume's manifest under the tag name, (no index entry: #320).
     Tag,
     /// Fork of a promoted base: the child's Creating head (create_kernel), its source recheck, then the promotion to Live. A retry finds its own head.
     ForkOfBase,
