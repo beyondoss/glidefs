@@ -15,8 +15,8 @@
 //! Run with: `cargo test --features test-utils --test integration crash_under_load`
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -160,7 +160,6 @@ fn test_config(dir: &TempDir, name: &str) -> WriteCacheConfig {
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-       
     }
 }
 
@@ -226,8 +225,7 @@ async fn test_crash_mid_flush_concurrent_writers_no_data_loss() {
         // Write an initial batch so there are dirty blocks when flush starts
         for writer_id in 0..num_writers {
             for iteration in 0..10u32 {
-                let block_idx =
-                    ((writer_id as u32) * blocks_per_writer + iteration) % num_blocks;
+                let block_idx = ((writer_id as u32) * blocks_per_writer + iteration) % num_blocks;
                 let data = make_block_data(writer_id, block_idx, iteration);
                 let offset = block_idx as u64 * BLOCK_SIZE as u64;
                 cache.write(offset, &data).unwrap();
@@ -237,7 +235,10 @@ async fn test_crash_mid_flush_concurrent_writers_no_data_loss() {
             }
         }
 
-        assert!(cache.dirty_block_count() > 0, "should have dirty blocks before flush");
+        assert!(
+            cache.dirty_block_count() > 0,
+            "should have dirty blocks before flush"
+        );
 
         // Start flush (will fail on first S3 put) AND more concurrent writers
         let content_store =
@@ -373,9 +374,7 @@ async fn test_crash_recover_then_flush_to_s3() {
         // Write 20 blocks
         for i in 0..20u32 {
             let data = make_block_data(0, i, 0);
-            cache
-                .write(i as u64 * BLOCK_SIZE as u64, &data)
-                .unwrap();
+            cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
             expected_blocks.insert(i, data);
         }
 

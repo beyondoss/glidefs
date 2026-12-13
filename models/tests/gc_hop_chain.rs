@@ -5,7 +5,12 @@
 //! kernel mutant that restores today's collector (`tests/gc_mutants.rs`: `mut_hop_no_relist`, `mut_hop_today`) and under each order of
 //! calls production does not have (the `order_*` tests below, which PASS when the counterexample is found).
 //! `origin/main`'s collector (the `gfs-stateright` branch, #253) is red on the first three: its `bug_repro_*` tests print the traces.
-#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::never_loop,
+    clippy::unwrap_used
+)]
 use glidefs_models::gc::{self, Collector, CutOrder, Forker, Writer};
 use glidefs_models::harness::{Act, Bounds};
 use glidefs_models::store::{Key, Store};
@@ -13,7 +18,9 @@ use stateright::{Checker, Model, Path};
 
 fn label(a: &Act) -> String {
     match a {
-        Act::Step(_, _, l) | Act::Land(_, _, _, l) | Act::Timeout(_, l) | Act::Drop(_, l) => l.clone(),
+        Act::Step(_, _, l) | Act::Land(_, _, _, l) | Act::Timeout(_, l) | Act::Drop(_, l) => {
+            l.clone()
+        }
         other => format!("{other:?}"),
     }
 }
@@ -21,12 +28,20 @@ fn label(a: &Act) -> String {
 const P1: &str = "P1 no pack a root names is deleted";
 
 fn trace(p: Path<<gc::Gc as Model>::State, Act>) -> Vec<String> {
-    p.into_actions().iter().enumerate().map(|(i, a)| format!("{:>2}. {}", i + 1, label(a))).collect()
+    p.into_actions()
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!("{:>2}. {}", i + 1, label(a)))
+        .collect()
 }
 
 fn green(name: &str, m: gc::Gc) {
     let c = m.checker().threads(8).spawn_bfs().join();
-    println!("{name}: {} unique states, {} generated", c.unique_state_count(), c.state_count());
+    println!(
+        "{name}: {} unique states, {} generated",
+        c.unique_state_count(),
+        c.state_count()
+    );
     for (prop, p) in c.discoveries() {
         panic!("{name}: {prop} is violated: {:#?}", trace(p));
     }
@@ -34,8 +49,14 @@ fn green(name: &str, m: gc::Gc) {
 
 fn red(name: &str, m: gc::Gc) {
     let c = m.checker().threads(8).spawn_bfs().join();
-    println!("{name}: {} unique states, {} generated", c.unique_state_count(), c.state_count());
-    let found = c.discovery(P1).unwrap_or_else(|| panic!("{name}: expected a loss, none found"));
+    println!(
+        "{name}: {} unique states, {} generated",
+        c.unique_state_count(),
+        c.state_count()
+    );
+    let found = c
+        .discovery(P1)
+        .unwrap_or_else(|| panic!("{name}: expected a loss, none found"));
     let steps = trace(found);
     println!("COUNTEREXAMPLE ({} steps) of `{P1}`:", steps.len());
     for l in &steps {
@@ -79,25 +100,48 @@ fn a_single_evacuation_loses_nothing() {
 fn controls_a_collector_with_no_chain_loses_nothing() {
     use glidefs_models::gc::Job::{Add, Drop};
     let store = Store::with(gc::volume(1, 1 << 0));
-    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Drop(1 << 0), Add(vec![1, 2])]), Forker::new(Key::manifest(1), 2)];
-    let m = gc::scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: false });
+    let actors = vec![
+        Collector::new(1),
+        Writer::new(1, 1, vec![Drop(1 << 0), Add(vec![1, 2])]),
+        Forker::new(Key::manifest(1), 2),
+    ];
+    let m = gc::scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1: false,
+        },
+    );
     green("control", m);
 }
 
 /// The cut moves the epoch before its snapshot lands: a pass that reads the epoch in between trusts a scan that missed the snapshot.
 #[test]
 fn order_a_cut_that_bumps_before_it_lands_loses_the_pack_expected_red() {
-    red("bump before land", gc::fork_then_cut_with(CutOrder::BumpBeforeLand, false, true));
+    red(
+        "bump before land",
+        gc::fork_then_cut_with(CutOrder::BumpBeforeLand, false, true),
+    );
 }
 
 /// The cut does not hold its head's flush lock: the head drops the pack between the cut's read and its landing.
 #[test]
 fn order_a_cut_without_the_flush_lock_loses_the_pack_expected_red() {
-    red("cut unlocked", gc::cut_in_flight_with(CutOrder::Unlocked, true));
+    red(
+        "cut unlocked",
+        gc::cut_in_flight_with(CutOrder::Unlocked, true),
+    );
 }
 
 /// The pass reads the epoch after its scan's LISTs: a cut that landed during the scan has already moved it.
 #[test]
 fn order_a_pass_that_reads_the_epoch_late_loses_the_pack_expected_red() {
-    red("epoch late", gc::fork_then_cut_with(CutOrder::Production, true, true));
+    red(
+        "epoch late",
+        gc::fork_then_cut_with(CutOrder::Production, true, true),
+    );
 }

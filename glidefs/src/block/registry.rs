@@ -126,21 +126,33 @@ pub enum ImageKind {
 impl ImageKind {
     /// The kind a manifest name has: bases live under `bases/`.
     pub fn of_manifest(manifest: &str) -> Self {
-        if manifest.starts_with("bases/") { Self::Base } else { Self::Tag }
+        if manifest.starts_with("bases/") {
+            Self::Base
+        } else {
+            Self::Tag
+        }
     }
 }
 
 impl ImageEntry {
     /// A new entry: its kind is the manifest's.
     pub fn new(name: &str, pool: &str, manifest: &str) -> Self {
-        Self { name: name.to_string(), pool: pool.to_string(), manifest: manifest.to_string(), kind: ImageKind::of_manifest(manifest) }
+        Self {
+            name: name.to_string(),
+            pool: pool.to_string(),
+            manifest: manifest.to_string(),
+            kind: ImageKind::of_manifest(manifest),
+        }
     }
 
     /// Refuse (loud) an entry whose stored kind is not the kind its manifest has: neither a read nor a write acts on it.
     pub fn check(&self) -> Result<(), String> {
         let want = ImageKind::of_manifest(&self.manifest);
         if self.kind != want && !cfg!(feature = "mut_image_kind_unchecked") {
-            return Err(format!("image index entry '{}' is kind {:?} but its manifest '{}' is a {:?}", self.name, self.kind, self.manifest, want));
+            return Err(format!(
+                "image index entry '{}' is kind {:?} but its manifest '{}' is a {:?}",
+                self.name, self.kind, self.manifest, want
+            ));
         }
         Ok(())
     }
@@ -176,7 +188,11 @@ mod inc_hex_serde {
     }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
         let t = <String as serde::Deserialize>::deserialize(d)?;
-        if t.len() != 32 || !t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        if t.len() != 32
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(serde::de::Error::custom("inc is 32 lowercase hex digits"));
         }
         u128::from_str_radix(&t, 16).map_err(serde::de::Error::custom)
@@ -193,7 +209,12 @@ pub fn snapshot_id(volume: &str, inc: u128, sequence: u64) -> String {
 pub fn parse_snapshot_id(id: &str) -> Option<(&str, u128, u64)> {
     let (rest, seq) = id.rsplit_once('@')?;
     let (vol, inc) = rest.rsplit_once('@')?;
-    if vol.is_empty() || inc.len() != 32 || !inc.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if vol.is_empty()
+        || inc.len() != 32
+        || !inc
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
         return None;
     }
     Some((vol, u128::from_str_radix(inc, 16).ok()?, seq.parse().ok()?))
@@ -212,15 +233,31 @@ pub fn snapshot_index_path(db_path: &str, id: &str) -> Option<object_store::path
     if vol.is_empty() || inc == 0 || seq == 0 || vol.contains('/') {
         return None;
     }
-    let key = build(b"", db_path.as_bytes(), &KeyArgs { fam: Fam::Ix, h: 0, vol: vol.as_bytes(), inc, tok: 0, seq, cid: 0, x: b"" });
+    let key = build(
+        b"",
+        db_path.as_bytes(),
+        &KeyArgs {
+            fam: Fam::Ix,
+            h: 0,
+            vol: vol.as_bytes(),
+            inc,
+            tok: 0,
+            seq,
+            cid: 0,
+            x: b"",
+        },
+    );
     Some(object_store::path::Path::from(String::from_utf8(key).ok()?))
 }
 
 /// The prefix of one incarnation's index entries: `D/ix/{vol}/{inc}/`.
 pub fn snapshot_index_prefix(db_path: &str, vol: &str, inc: u128) -> object_store::path::Path {
-    let p = snapshot_index_path(db_path, &snapshot_id(vol, inc, 1)).expect("a valid volume and incarnation");
+    let p = snapshot_index_path(db_path, &snapshot_id(vol, inc, 1))
+        .expect("a valid volume and incarnation");
     let s = p.to_string();
-    object_store::path::Path::from(s[..s.rfind('/').expect("an ix key has a directory")].to_string())
+    object_store::path::Path::from(
+        s[..s.rfind('/').expect("an ix key has a directory")].to_string(),
+    )
 }
 
 /// Why [`index_image_entry`] wrote nothing.
@@ -245,7 +282,15 @@ pub async fn index_image_entry(
 ) -> Result<(), IndexError> {
     use crate::block::content_store::{get_json_object, put_json_create, put_json_guarded};
     use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
-    entry.check().map_err(|e| IndexError::Store(object_store::Error::Generic { store: "image-index", source: e.into() }.into()))?;
+    entry.check().map_err(|e| {
+        IndexError::Store(
+            object_store::Error::Generic {
+                store: "image-index",
+                source: e.into(),
+            }
+            .into(),
+        )
+    })?;
     let path = image_index_path(db_path, &entry.name);
     // The existing entry's kind is the one it stores (CT 3.12), not one read off its manifest name.
     let kind_of = |k: ImageKind| match k {
@@ -255,14 +300,23 @@ pub async fn index_image_entry(
     let existing = get_json_object::<ImageEntry>(object_store.as_ref(), &path).await?;
     let (ek, same) = match existing.as_ref().map(|o| o.get()) {
         None => (None, false),
-        Some(e) => (Some(kind_of(e.kind)), e.pool == entry.pool && e.manifest == entry.manifest),
+        Some(e) => (
+            Some(kind_of(e.kind)),
+            e.pool == entry.pool && e.manifest == entry.manifest,
+        ),
     };
     match index_plan(kind_of(entry.kind), same, ek) {
         IxPlan::Same => Ok(()),
-        IxPlan::Refuse if cfg!(feature = "mut_cli_bless_repoints") => Ok(put_json_guarded(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?),
+        IxPlan::Refuse if cfg!(feature = "mut_cli_bless_repoints") => {
+            Ok(put_json_guarded(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?)
+        }
         IxPlan::Refuse => Err(IndexError::Refused(entry.name.clone())),
-        IxPlan::Create => Ok(put_json_create(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?),
-        IxPlan::Replace => Ok(put_json_guarded(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?),
+        IxPlan::Create => {
+            Ok(put_json_create(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?)
+        }
+        IxPlan::Replace => {
+            Ok(put_json_guarded(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?)
+        }
     }
 }
 
@@ -278,16 +332,32 @@ mod tests {
     /// names the first. The same entry again is already there. Red under `mut_cli_bless_repoints`.
     #[tokio::test]
     async fn a_bless_into_another_pool_is_refused() {
-        let store: std::sync::Arc<dyn object_store::ObjectStore> = std::sync::Arc::new(object_store::memory::InMemory::new());
-        index_image_entry(&store, "db", &entry("poolA", "bases/ubuntu")).await.unwrap();
-        index_image_entry(&store, "db", &entry("poolA", "bases/ubuntu")).await.expect("the same entry is already there");
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        index_image_entry(&store, "db", &entry("poolA", "bases/ubuntu"))
+            .await
+            .unwrap();
+        index_image_entry(&store, "db", &entry("poolA", "bases/ubuntu"))
+            .await
+            .expect("the same entry is already there");
         let refused = index_image_entry(&store, "db", &entry("poolB", "bases/ubuntu")).await;
-        assert!(matches!(refused, Err(IndexError::Refused(_))), "{refused:?}");
-        let held = crate::block::content_store::get_json_object::<ImageEntry>(store.as_ref(), &image_index_path("db", "ubuntu")).await.unwrap().unwrap();
+        assert!(
+            matches!(refused, Err(IndexError::Refused(_))),
+            "{refused:?}"
+        );
+        let held = crate::block::content_store::get_json_object::<ImageEntry>(
+            store.as_ref(),
+            &image_index_path("db", "ubuntu"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(held.get().pool, "poolA", "image:ubuntu was repointed");
         // Liveness partner of the refusal: a bless under a new name is registered.
         let other = ImageEntry::new("debian", "poolB", "bases/debian");
-        index_image_entry(&store, "db", &other).await.expect("a free name is created");
+        index_image_entry(&store, "db", &other)
+            .await
+            .expect("a free name is created");
     }
 
     /// CT 3.12 refusal: an entry whose kind is not its manifest's is refused. Red under `mut_image_kind_unchecked`.
@@ -295,10 +365,16 @@ mod tests {
     fn an_image_entry_of_the_wrong_kind_is_refused() {
         let mut e = ImageEntry::new("ubuntu", "pool", "bases/ubuntu");
         e.kind = ImageKind::Tag;
-        assert!(e.check().is_err(), "a Tag entry naming a bases/ manifest is refused");
+        assert!(
+            e.check().is_err(),
+            "a Tag entry naming a bases/ manifest is refused"
+        );
         let mut t = ImageEntry::new("vol", "pool", "vol");
         t.kind = ImageKind::Base;
-        assert!(t.check().is_err(), "a Base entry naming a tag manifest is refused");
+        assert!(
+            t.check().is_err(),
+            "a Base entry naming a tag manifest is refused"
+        );
     }
 
     /// Liveness partner of the refusal: an entry made by `new` is never refused, for either kind, and its kind survives the stored JSON.
@@ -307,11 +383,24 @@ mod tests {
         for m in ["bases/ubuntu", "ubuntu", "snap/a@3"] {
             let e = ImageEntry::new("n", "pool", m);
             e.check().expect("a well-formed entry passes");
-            let back: ImageEntry = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
+            let back: ImageEntry =
+                serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
             assert_eq!(back.kind, ImageKind::of_manifest(m));
-            assert!(serde_json::to_string(&e).unwrap().contains(if m.starts_with("bases/") { "\"base\"" } else { "\"tag\"" }));
+            assert!(
+                serde_json::to_string(&e)
+                    .unwrap()
+                    .contains(if m.starts_with("bases/") {
+                        "\"base\""
+                    } else {
+                        "\"tag\""
+                    })
+            );
         }
-        assert!(serde_json::from_str::<ImageEntry>(r#"{"name":"n","pool":"p","manifest":"bases/n"}"#).is_err(), "an entry with no kind field is not read");
+        assert!(
+            serde_json::from_str::<ImageEntry>(r#"{"name":"n","pool":"p","manifest":"bases/n"}"#)
+                .is_err(),
+            "an entry with no kind field is not read"
+        );
     }
 
     #[test]
@@ -355,6 +444,9 @@ mod tests {
 
     #[test]
     fn snapshot_id_format() {
-        assert_eq!(snapshot_id("vol0", 0x7e57u128, 7), format!("vol0@{:032x}@7", 0x7e57u128));
+        assert_eq!(
+            snapshot_id("vol0", 0x7e57u128, 7),
+            format!("vol0@{:032x}@7", 0x7e57u128)
+        );
     }
 }

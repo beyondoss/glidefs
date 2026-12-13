@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 /// Core ext4 writer — deterministic, sequential, write-only.
 ///
 /// Ported from: github.com/Microsoft/hcsshim/ext4/internal/compactext4
@@ -9,10 +13,9 @@ use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Read, Seek, Write};
 
 use crate::format::{
-    self, FileType, InodeFlags, InodeNumber, DIR_ENTRY_HEADER_SIZE,
-    INODE_DATA_SIZE, INODE_EXTRA_SIZE, INODE_FIRST, INODE_SIZE,
-    INODE_USED_SIZE, SMALL_SYMLINK_SIZE, TYPE_MASK, XATTR_BLOCK_OVERHEAD,
-    XATTR_HEADER_MAGIC, XATTR_INODE_OVERHEAD,
+    self, DIR_ENTRY_HEADER_SIZE, FileType, INODE_DATA_SIZE, INODE_EXTRA_SIZE, INODE_FIRST,
+    INODE_SIZE, INODE_USED_SIZE, InodeFlags, InodeNumber, SMALL_SYMLINK_SIZE, TYPE_MASK,
+    XATTR_BLOCK_OVERHEAD, XATTR_HEADER_MAGIC, XATTR_INODE_OVERHEAD,
 };
 
 // Re-export for backward compatibility (tests import from writer)
@@ -55,7 +58,6 @@ pub struct File {
     pub xattrs: BTreeMap<String, Vec<u8>>,
 }
 
-
 /// Option for configuring the Writer.
 #[derive(Clone)]
 pub enum WriterOption {
@@ -79,7 +81,10 @@ pub enum WriterOption {
     /// `write_file_data`). The padded gap is recorded as free space, minus those
     /// reserved blocks. Safe in production; `bless` enables it for every image it
     /// builds from layers. Verified via `dedup_probe` + `e2fsck`/loop-mount.
-    AlignData { align: u32, min_size: u32 },
+    AlignData {
+        align: u32,
+        min_size: u32,
+    },
     /// Lay these paths' inodes and data out FIRST, contiguously, in the given
     /// order — the boot/cold-start working set ("prioritized files", à la
     /// eStargz). Co-accessed files packed densely at the front collapse a
@@ -143,7 +148,9 @@ fn hash_xattr_entry(name: &str, value: &[u8]) -> u32 {
     }
     let mut i = 0;
     while i + 3 < value.len() {
-        hash = (hash << 16) ^ (hash >> 16) ^ u32::from_le_bytes([value[i], value[i+1], value[i+2], value[i+3]]);
+        hash = (hash << 16)
+            ^ (hash >> 16)
+            ^ u32::from_le_bytes([value[i], value[i + 1], value[i + 2], value[i + 3]]);
         i += 4;
     }
     if !value.len().is_multiple_of(4) {
@@ -233,7 +240,8 @@ fn put_xattrs(xattrs: &[Xattr], buf: &mut [u8], offset_delta: u16) {
         #[allow(clippy::cast_possible_truncation)]
         let value_len = xattr.value.len() as u32; // single xattr values fit in u32
         buf[entry_pos + 8..entry_pos + 12].copy_from_slice(&value_len.to_le_bytes());
-        buf[entry_pos + 12..entry_pos + 16].copy_from_slice(&hash_xattr_entry(&xattr.name, &xattr.value).to_le_bytes());
+        buf[entry_pos + 12..entry_pos + 16]
+            .copy_from_slice(&hash_xattr_entry(&xattr.name, &xattr.value).to_le_bytes());
         let name_bytes = xattr.name.as_bytes();
         buf[entry_pos + 16..entry_pos + 16 + name_bytes.len()].copy_from_slice(name_bytes);
         entry_pos += xattr.entry_len();
@@ -241,7 +249,6 @@ fn put_xattrs(xattrs: &[Xattr], buf: &mut [u8], offset_delta: u16) {
         buf[data_end..data_end + xattr.value.len()].copy_from_slice(&xattr.value);
     }
 }
-
 
 // ---- Writer ----
 
@@ -349,9 +356,10 @@ impl<W: Read + Write + Seek> Writer<W> {
         #[allow(clippy::cast_possible_truncation)]
         let b_len = b.len() as i64; // data sizes fit in i64
         if self.pos + b_len > self.max_disk_size {
-            return Err(io::Error::other(
-                format!("disk exceeded maximum size of {} bytes", self.max_disk_size),
-            ));
+            return Err(io::Error::other(format!(
+                "disk exceeded maximum size of {} bytes",
+                self.max_disk_size
+            )));
         }
         let n = self.f.write(b)?;
         #[allow(clippy::cast_possible_truncation)]
@@ -362,9 +370,10 @@ impl<W: Read + Write + Seek> Writer<W> {
 
     fn write_zeros(&mut self, n: i64) -> io::Result<()> {
         if self.pos + n > self.max_disk_size {
-            return Err(io::Error::other(
-                format!("disk exceeded maximum size of {} bytes", self.max_disk_size),
-            ));
+            return Err(io::Error::other(format!(
+                "disk exceeded maximum size of {} bytes",
+                self.max_disk_size
+            )));
         }
         let zeros = [0u8; 4096];
         let mut remaining = n;
@@ -426,7 +435,8 @@ impl<W: Read + Write + Seek> Writer<W> {
 
     /// Smallest reserved block >= `from`, or None if none up to the max device.
     fn next_reserved_block_ge(&self, from: u32) -> Option<u32> {
-        let max_group = (self.max_disk_size / (i64::from(BLOCKS_PER_GROUP) * BLOCK_SIZE as i64)) as u32 + 1;
+        let max_group =
+            (self.max_disk_size / (i64::from(BLOCKS_PER_GROUP) * BLOCK_SIZE as i64)) as u32 + 1;
         let mut g = from / BLOCKS_PER_GROUP;
         while g <= max_group {
             if g >= 1 && has_super_backup(g) {
@@ -596,7 +606,11 @@ impl<W: Read + Write + Seek> Writer<W> {
         Some(current)
     }
 
-    fn lookup(&self, name: &str, must_exist: bool) -> io::Result<(InodeNumber, Option<InodeNumber>, String)> {
+    fn lookup(
+        &self,
+        name: &str,
+        must_exist: bool,
+    ) -> io::Result<(InodeNumber, Option<InodeNumber>, String)> {
         let root = self.root_number();
         let cleanname = clean_path(name);
         if cleanname.is_empty() {
@@ -604,18 +618,29 @@ impl<W: Read + Write + Seek> Writer<W> {
         }
         let (dirname, childname) = path_split(&cleanname);
         if childname.is_empty() || childname.len() > 0xff {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: invalid name")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{name}: invalid name"),
+            ));
         }
-        let dir_ino = self.find_path(root, dirname)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name}: path not found")))?;
-        let dir = self.get_inode(dir_ino)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name}: path not found")))?;
+        let dir_ino = self.find_path(root, dirname).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{name}: path not found"))
+        })?;
+        let dir = self.get_inode(dir_ino).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("{name}: path not found"))
+        })?;
         if !dir.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{name}: path not found")));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name}: path not found"),
+            ));
         }
         let child_ino = dir.children.get(childname).copied();
         if child_ino.is_none() && must_exist {
-            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{name}: file not found")));
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{name}: file not found"),
+            ));
         }
         Ok((dir_ino, child_ino, childname.to_string()))
     }
@@ -668,9 +693,10 @@ impl<W: Read + Write + Seek> Writer<W> {
                 flags |= InodeFlags::HUGE_FILE;
                 size = f.size;
                 if f.size > MAX_FILE_SIZE {
-                    return Err(io::Error::other(
-                        format!("file too big: {} > {MAX_FILE_SIZE}", f.size),
-                    ));
+                    return Err(io::Error::other(format!(
+                        "file too big: {} > {MAX_FILE_SIZE}",
+                        f.size
+                    )));
                 }
                 if f.size <= INLINE_DATA_SIZE as i64 && self.support_inline_data {
                     data = vec![0u8; f.size as usize];
@@ -682,9 +708,7 @@ impl<W: Read + Write + Seek> Writer<W> {
                     // Add dummy entry — will be rewritten in writeInodeTable
                     let dummy = vec![0u8; extra];
                     if !xstate.add_xattr("system.data", &dummy) {
-                        return Err(io::Error::other(
-                            "not enough room for inline data",
-                        ));
+                        return Err(io::Error::other("not enough room for inline data"));
                     }
                     flags |= InodeFlags::INLINE_DATA;
                 }
@@ -715,9 +739,7 @@ impl<W: Read + Write + Seek> Writer<W> {
         // Accumulate xattrs (BTreeMap iteration is sorted)
         for (name, value) in &f.xattrs {
             if !xstate.add_xattr(name, value) {
-                return Err(io::Error::other(
-                    format!("could not fit xattr {name}"),
-                ));
+                return Err(io::Error::other(format!("could not fit xattr {name}")));
             }
         }
 
@@ -749,7 +771,8 @@ impl<W: Read + Write + Seek> Writer<W> {
         if !xstate.block_attrs.is_empty() || xattr_block != 0 {
             // Sort block xattrs: by (index, name.len(), name)
             xstate.block_attrs.sort_by(|a, b| {
-                a.index.cmp(&b.index)
+                a.index
+                    .cmp(&b.index)
                     .then_with(|| a.name.len().cmp(&b.name.len()))
                     .then_with(|| a.name.cmp(&b.name))
             });
@@ -813,9 +836,7 @@ impl<W: Read + Write + Seek> Writer<W> {
 
     fn start_inode(&mut self, name: &str, ino: InodeNumber, size: i64) -> io::Result<()> {
         if self.cur_inode.is_some() {
-            return Err(io::Error::other(
-                "inode already in progress",
-            ));
+            return Err(io::Error::other("inode already in progress"));
         }
         self.cur_name = name.to_string();
         self.cur_inode = Some((ino - 1) as usize);
@@ -834,9 +855,10 @@ impl<W: Read + Write + Seek> Writer<W> {
             None => return Ok(()),
         };
         if self.data_written != self.data_max {
-            return Err(io::Error::other(
-                format!("did not write the right amount: {} != {}", self.data_written, self.data_max),
-            ));
+            return Err(io::Error::other(format!(
+                "did not write the right amount: {} != {}",
+                self.data_written, self.data_max
+            )));
         }
         let has_inline = self
             .inode_ref((idx + 1) as InodeNumber)?
@@ -864,7 +886,8 @@ impl<W: Read + Write + Seek> Writer<W> {
         // Record this file's physical data placement if it's in the boot set, so
         // the server can precisely warm its (scattered) device blocks on open.
         // `pos` is the device byte offset, so ext4 block b lives at b * BLOCK_SIZE.
-        if !self.boot_paths.is_empty() && self.boot_paths.contains(&norm_boot_path(&self.cur_name)) {
+        if !self.boot_paths.is_empty() && self.boot_paths.contains(&norm_boot_path(&self.cur_name))
+        {
             for &(phys, len) in &runs {
                 self.boot_ranges
                     .push((u64::from(phys) * BLOCK_SIZE, u64::from(len) * BLOCK_SIZE));
@@ -928,11 +951,14 @@ impl<W: Read + Write + Seek> Writer<W> {
 
                 let mut leaf_buf = vec![0u8; BLOCK_SIZE as usize];
                 let mut leaf_pos = 0usize;
-                leaf_buf[leaf_pos..leaf_pos + 2].copy_from_slice(&format::EXTENT_HEADER_MAGIC.to_le_bytes());
+                leaf_buf[leaf_pos..leaf_pos + 2]
+                    .copy_from_slice(&format::EXTENT_HEADER_MAGIC.to_le_bytes());
                 leaf_pos += 2;
-                leaf_buf[leaf_pos..leaf_pos + 2].copy_from_slice(&(extents_in_block as u16).to_le_bytes());
+                leaf_buf[leaf_pos..leaf_pos + 2]
+                    .copy_from_slice(&(extents_in_block as u16).to_le_bytes());
                 leaf_pos += 2;
-                leaf_buf[leaf_pos..leaf_pos + 2].copy_from_slice(&(EXTENTS_PER_BLOCK as u16).to_le_bytes());
+                leaf_buf[leaf_pos..leaf_pos + 2]
+                    .copy_from_slice(&(EXTENTS_PER_BLOCK as u16).to_le_bytes());
                 leaf_pos += 2;
                 leaf_buf[leaf_pos..leaf_pos + 2].copy_from_slice(&0u16.to_le_bytes()); // depth
                 leaf_pos += 2;
@@ -954,9 +980,7 @@ impl<W: Read + Write + Seek> Writer<W> {
                 self.write_bytes(&leaf_buf)?;
             }
         } else {
-            return Err(io::Error::other(
-                "file too large for two-level extent tree",
-            ));
+            return Err(io::Error::other("file too large for two-level extent tree"));
         }
 
         let inode = self.inode_mut((idx + 1) as InodeNumber)?;
@@ -1054,7 +1078,10 @@ impl<W: Read + Write + Seek> Writer<W> {
             // treat the impossible `None` as internal corruption rather than panic.
             let (_, new_ino, _) = self.lookup(&current_path, true)?;
             current_ino = new_ino.ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("{current_path}: lookup returned no inode"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{current_path}: lookup returned no inode"),
+                )
             })?;
         }
         Ok(())
@@ -1070,15 +1097,15 @@ impl<W: Read + Write + Seek> Writer<W> {
             let existing_inode = self.inode_ref(existing)?;
             if existing_inode.is_dir() {
                 if f.mode & TYPE_MASK != format::S_IFDIR {
-                    return Err(io::Error::other(
-                        format!("{name}: cannot replace a directory with a file"),
-                    ));
+                    return Err(io::Error::other(format!(
+                        "{name}: cannot replace a directory with a file"
+                    )));
                 }
                 reuse_ino = Some(existing);
             } else if f.mode & TYPE_MASK == format::S_IFDIR {
-                return Err(io::Error::other(
-                    format!("{name}: cannot replace a file with a directory"),
-                ));
+                return Err(io::Error::other(format!(
+                    "{name}: cannot replace a file with a directory"
+                )));
             } else if existing_inode.link_count < 2 {
                 reuse_ino = Some(existing);
             } else {
@@ -1088,9 +1115,9 @@ impl<W: Read + Write + Seek> Writer<W> {
             if f.mode & TYPE_MASK == format::S_IFDIR {
                 let dir = self.inode_ref(dir_ino)?;
                 if dir.link_count >= format::MAX_LINKS {
-                    return Err(io::Error::other(
-                        format!("{name}: exceeded parent directory maximum link count"),
-                    ));
+                    return Err(io::Error::other(format!(
+                        "{name}: exceeded parent directory maximum link count"
+                    )));
                 }
             }
             reuse_ino = None;
@@ -1102,7 +1129,9 @@ impl<W: Read + Write + Seek> Writer<W> {
             if let Some(existing) = existing_ino {
                 self.inode_mut(existing)?.link_count -= 1;
             }
-            self.inode_mut(dir_ino)?.children.insert(childname, child_ino);
+            self.inode_mut(dir_ino)?
+                .children
+                .insert(childname, child_ino);
             self.inode_mut(child_ino)?.link_count += 1;
             if self.inode_ref(child_ino)?.is_dir() {
                 self.inode_mut(dir_ino)?.link_count += 1;
@@ -1138,34 +1167,39 @@ impl<W: Read + Write + Seek> Writer<W> {
         if let Some(existing) = existing_ino {
             let ex = self.inode_ref(existing)?;
             if ex.is_dir() || ex.link_count < 2 {
-                return Err(io::Error::other(
-                    format!("{newname}: cannot orphan existing file or directory"),
-                ));
+                return Err(io::Error::other(format!(
+                    "{newname}: cannot orphan existing file or directory"
+                )));
             }
         }
 
         let (_, old_ino, _) = self.lookup(oldname, true)?;
         // `lookup(must_exist=true)` errors when absent, so `old_ino` is `Some`.
         let old_ino = old_ino.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("{oldname}: lookup returned no inode"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{oldname}: lookup returned no inode"),
+            )
         })?;
         let old_file = self.inode_ref(old_ino)?;
         if old_file.mode & TYPE_MASK == format::S_IFDIR {
-            return Err(io::Error::other(
-                format!("{newname}: link target cannot be a directory: {oldname}"),
-            ));
+            return Err(io::Error::other(format!(
+                "{newname}: link target cannot be a directory: {oldname}"
+            )));
         }
         if existing_ino != Some(old_ino) && old_file.link_count >= format::MAX_LINKS {
-            return Err(io::Error::other(
-                format!("{newname}: link target would exceed maximum link count: {oldname}"),
-            ));
+            return Err(io::Error::other(format!(
+                "{newname}: link target would exceed maximum link count: {oldname}"
+            )));
         }
 
         if let Some(existing) = existing_ino {
             self.inode_mut(existing)?.link_count -= 1;
         }
         self.inode_mut(old_ino)?.link_count += 1;
-        self.inode_mut(newdir_ino)?.children.insert(newchildname, old_ino);
+        self.inode_mut(newdir_ino)?
+            .children
+            .insert(newchildname, old_ino);
         Ok(())
     }
 
@@ -1179,7 +1213,10 @@ impl<W: Read + Write + Seek> Writer<W> {
         let (_, node_ino, _) = self.lookup(name, true)?;
         // `lookup(must_exist=true)` errors when absent, so `node_ino` is `Some`.
         let node_ino = node_ino.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("{name}: lookup returned no inode"))
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name}: lookup returned no inode"),
+            )
         })?;
         let node = self.inode_ref(node_ino)?;
         let mut f = File {
@@ -1212,9 +1249,9 @@ impl<W: Read + Write + Seek> Writer<W> {
         }
         if node.file_type() == format::S_IFLNK {
             if node.size > SMALL_SYMLINK_SIZE as i64 {
-                return Err(io::Error::other(
-                    format!("{name}: cannot retrieve link information"),
-                ));
+                return Err(io::Error::other(format!(
+                    "{name}: cannot retrieve link information"
+                )));
             }
             let n = (node.size as usize).min(node.data.len());
             let target = &node.data[..n];
@@ -1236,18 +1273,16 @@ impl<W: Read + Write + Seek> Writer<W> {
             return Ok(0);
         }
         if self.data_written + b.len() as i64 > self.data_max {
-            return Err(io::Error::other(
-                format!(
-                    "{}: wrote too much: {} > {}",
-                    self.cur_name,
-                    self.data_written + b.len() as i64,
-                    self.data_max
-                ),
-            ));
+            return Err(io::Error::other(format!(
+                "{}: wrote too much: {} > {}",
+                self.cur_name,
+                self.data_written + b.len() as i64,
+                self.data_max
+            )));
         }
-        let idx = self.cur_inode.ok_or_else(|| {
-            io::Error::other("write_data called with no inode in progress")
-        })?;
+        let idx = self
+            .cur_inode
+            .ok_or_else(|| io::Error::other("write_data called with no inode in progress"))?;
         let has_inline = self
             .inode_ref((idx + 1) as InodeNumber)?
             .flags
@@ -1278,7 +1313,9 @@ impl<W: Read + Write + Seek> Writer<W> {
 
         // Collect entries: ".", "..", then children sorted by (inode_number, name)
         let dir = self.inode_ref(dir_ino)?;
-        let children: Vec<(String, InodeNumber)> = dir.children.iter()
+        let children: Vec<(String, InodeNumber)> = dir
+            .children
+            .iter()
             .map(|(name, &ino)| (name.clone(), ino))
             .collect();
 
@@ -1300,7 +1337,8 @@ impl<W: Read + Write + Seek> Writer<W> {
                 self.finish_dir_block(left)?;
                 left = BLOCK_SIZE as usize;
             }
-            let file_type = self.get_inode(*ino)
+            let file_type = self
+                .get_inode(*ino)
                 .map(|i| format::mode_to_file_type(i.mode))
                 .unwrap_or(FileType::Unknown);
             self.write_dir_entry(*ino, rl as u16, name.len() as u8, file_type)?;
@@ -1316,9 +1354,9 @@ impl<W: Read + Write + Seek> Writer<W> {
         self.finish_dir_block(left)?;
 
         // Fix up the inode's size
-        let idx = self.cur_inode.ok_or_else(|| {
-            io::Error::other("write_directory: no inode in progress")
-        })?;
+        let idx = self
+            .cur_inode
+            .ok_or_else(|| io::Error::other("write_directory: no inode in progress"))?;
         let written = self.data_written;
         self.inode_mut((idx + 1) as InodeNumber)?.size = written;
         self.data_max = written;
@@ -1340,7 +1378,13 @@ impl<W: Read + Write + Seek> Writer<W> {
         Ok(())
     }
 
-    fn write_dir_entry(&mut self, inode: InodeNumber, rec_len: u16, name_len: u8, file_type: FileType) -> io::Result<()> {
+    fn write_dir_entry(
+        &mut self,
+        inode: InodeNumber,
+        rec_len: u16,
+        name_len: u8,
+        file_type: FileType,
+    ) -> io::Result<()> {
         let mut buf = [0u8; DIR_ENTRY_HEADER_SIZE];
         buf[0..4].copy_from_slice(&inode.to_le_bytes());
         buf[4..6].copy_from_slice(&rec_len.to_le_bytes());
@@ -1350,15 +1394,25 @@ impl<W: Read + Write + Seek> Writer<W> {
         Ok(())
     }
 
-    fn write_directory_recursive(&mut self, dir_ino: InodeNumber, parent_ino: InodeNumber) -> io::Result<()> {
+    fn write_directory_recursive(
+        &mut self,
+        dir_ino: InodeNumber,
+        parent_ino: InodeNumber,
+    ) -> io::Result<()> {
         self.write_directory(dir_ino, parent_ino)?;
 
         // Collect children that are directories, sorted by (inode_number, name)
         let dir = self.inode_ref(dir_ino)?;
-        let mut dir_children: Vec<(String, InodeNumber)> = dir.children.iter()
+        let mut dir_children: Vec<(String, InodeNumber)> = dir
+            .children
+            .iter()
             .filter_map(|(name, &ino)| {
                 self.get_inode(ino).and_then(|i| {
-                    if i.is_dir() { Some((name.clone(), ino)) } else { None }
+                    if i.is_dir() {
+                        Some((name.clone(), ino))
+                    } else {
+                        None
+                    }
                 })
             })
             .collect();
@@ -1464,9 +1518,8 @@ impl<W: Read + Write + Seek> Writer<W> {
             for (i, slot) in backup.iter_mut().enumerate().take(15) {
                 let off = i * 4;
                 if off + 4 <= journal_inode.data.len() {
-                    *slot = u32::from_le_bytes(
-                        journal_inode.data[off..off + 4].try_into().unwrap(),
-                    );
+                    *slot =
+                        u32::from_le_bytes(journal_inode.data[off..off + 4].try_into().unwrap());
                 }
             }
             // Entry 15: inode size (low 32 bits)
@@ -1612,9 +1665,10 @@ impl<W: Read + Write + Seek> Writer<W> {
 
         let used_gd_blocks = (groups - 1) / GROUPS_PER_DESCRIPTOR_BLOCK + 1;
         if used_gd_blocks > self.gd_blocks {
-            return Err(io::Error::other(
-                format!("disk exceeded maximum size of {} bytes", self.max_disk_size),
-            ));
+            return Err(io::Error::other(format!(
+                "disk exceeded maximum size of {} bytes",
+                self.max_disk_size
+            )));
         }
 
         let gd_count = (self.gd_blocks * GROUPS_PER_DESCRIPTOR_BLOCK) as usize;
@@ -1683,9 +1737,10 @@ impl<W: Read + Write + Seek> Writer<W> {
                     used_inode_count += 1;
                 }
                 if let Some(inode) = inode
-                    && inode.mode & TYPE_MASK == format::S_IFDIR {
-                        dir_count += 1;
-                    }
+                    && inode.mode & TYPE_MASK == format::S_IFDIR
+                {
+                    dir_count += 1;
+                }
             }
             // Padding: bits beyond inodes_per_group must be set to 1
             for j in inodes_per_group..(BLOCK_SIZE as u32 * 8) {
@@ -1733,19 +1788,27 @@ impl<W: Read + Write + Seek> Writer<W> {
             clusters_per_group: BLOCKS_PER_GROUP,
             inodes_per_group,
             magic: format::SUPER_BLOCK_MAGIC,
-            state: 1,  // cleanly unmounted
-            errors: 1, // continue on error
-            creator_os: 0, // Linux
+            state: 1,          // cleanly unmounted
+            errors: 1,         // continue on error
+            creator_os: 0,     // Linux
             revision_level: 1, // dynamic inode sizes
             first_inode: INODE_FIRST,
             lpf_inode: INODE_LOST_AND_FOUND,
             inode_size: INODE_SIZE as u16,
             feature_compat: format::CompatFeature::EXT_ATTR
-                | if self.journal_blocks > 0 { format::CompatFeature::HAS_JOURNAL } else { format::CompatFeature::empty() },
+                | if self.journal_blocks > 0 {
+                    format::CompatFeature::HAS_JOURNAL
+                } else {
+                    format::CompatFeature::empty()
+                },
             feature_incompat: format::IncompatFeature::FILETYPE
                 | format::IncompatFeature::EXTENTS
                 | format::IncompatFeature::FLEX_BG
-                | if self.support_inline_data { format::IncompatFeature::INLINE_DATA } else { format::IncompatFeature::empty() },
+                | if self.support_inline_data {
+                    format::IncompatFeature::INLINE_DATA
+                } else {
+                    format::IncompatFeature::empty()
+                },
             feature_ro_compat: format::RoCompatFeature::SPARSE_SUPER
                 | format::RoCompatFeature::LARGE_FILE
                 | format::RoCompatFeature::HUGE_FILE
@@ -1757,7 +1820,11 @@ impl<W: Read + Write + Seek> Writer<W> {
             // external journal and abort ("Can't find external journal"). The
             // journal's own jbd2 superblock still carries the fs UUID.
             journal_uuid: [0u8; 16],
-            journal_inum: if self.journal_blocks > 0 { format::INODE_JOURNAL } else { 0 },
+            journal_inum: if self.journal_blocks > 0 {
+                format::INODE_JOURNAL
+            } else {
+                0
+            },
             hash_seed: [
                 u32::from_le_bytes(self.uuid[0..4].try_into().unwrap()),
                 u32::from_le_bytes(self.uuid[4..8].try_into().unwrap()),
@@ -1776,7 +1843,11 @@ impl<W: Read + Write + Seek> Writer<W> {
         let mut blk = vec![0u8; BLOCK_SIZE as usize];
         let mut sb_buf = Vec::with_capacity(1024);
         sb.write_to(&mut sb_buf)?;
-        assert_eq!(sb_buf.len(), 1024, "superblock must serialize to exactly 1024 bytes");
+        assert_eq!(
+            sb_buf.len(),
+            1024,
+            "superblock must serialize to exactly 1024 bytes"
+        );
         blk[1024..1024 + sb_buf.len()].copy_from_slice(&sb_buf);
         self.write_bytes(&blk)?;
 
@@ -1847,7 +1918,9 @@ fn clean_path(name: &str) -> String {
     for part in name.split('/') {
         match part {
             "" | "." => {}
-            ".." => { parts.pop(); }
+            ".." => {
+                parts.pop();
+            }
             _ => parts.push(part),
         }
     }

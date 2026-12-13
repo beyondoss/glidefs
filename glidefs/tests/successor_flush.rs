@@ -21,7 +21,9 @@ use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
 use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::state::{Active, Initializing};
 use glidefs::block::volume_manifest::VolumeManifest;
-use glidefs::block::write_cache::{HandoffPhase, WriteCache, WriteCacheConfig, set_successor_passive};
+use glidefs::block::write_cache::{
+    HandoffPhase, WriteCache, WriteCacheConfig, set_successor_passive,
+};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 use tokio::sync::{Notify, watch};
@@ -48,9 +50,16 @@ async fn export(name: &str) -> Export {
     let s3 = Arc::new(InMemory::new());
     let content_store = Arc::new(ContentStore::new_for_test(s3.clone() as _, "test"));
     let pic = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as _)));
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        device_size,
+        BLOCK as _,
+    )));
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
-    let cache = Arc::new(WriteCache::<Initializing>::open(config).unwrap().skip_recovery_for_test());
+    let cache = Arc::new(
+        WriteCache::<Initializing>::open(config)
+            .unwrap()
+            .skip_recovery_for_test(),
+    );
     let notify = Arc::new(Notify::new());
     let (tx, rx) = watch::channel(false);
     tokio::spawn(flush_scheduler(
@@ -67,7 +76,13 @@ async fn export(name: &str) -> Export {
         0,
     ));
     tokio::time::sleep(Duration::from_millis(10)).await;
-    Export { cache, s3, notify, _shutdown: tx, _dir: dir }
+    Export {
+        cache,
+        s3,
+        notify,
+        _shutdown: tx,
+        _dir: dir,
+    }
 }
 
 async fn objects(e: &Export) -> usize {
@@ -90,7 +105,10 @@ async fn caches_created_after_takeover_flush() {
     set_successor_passive(true);
     let existing = export("existing").await;
     assert_eq!(existing.cache.handoff_phase(), HandoffPhase::Warming);
-    assert!(!threshold_flushes(&existing).await, "a Warming cache must not flush");
+    assert!(
+        !threshold_flushes(&existing).await,
+        "a Warming cache must not flush"
+    );
 
     // Takeover completes: existing caches go Idle, the process-wide flag clears.
     existing.cache.set_handoff_phase(HandoffPhase::Idle).await;
@@ -99,10 +117,17 @@ async fn caches_created_after_takeover_flush() {
     // A cache that existed at takeover flushes at the threshold, as before.
     existing.notify.notify_one();
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(existing.cache.dirty_block_count(), 0, "existing cache flushes after takeover");
+    assert_eq!(
+        existing.cache.dirty_block_count(),
+        0,
+        "existing cache flushes after takeover"
+    );
 
     // A cache created after takeover is Idle and flushes at the threshold.
     let created_after = export("created-after").await;
     assert_eq!(created_after.cache.handoff_phase(), HandoffPhase::Idle);
-    assert!(threshold_flushes(&created_after).await, "a post-takeover cache must flush at the threshold");
+    assert!(
+        threshold_flushes(&created_after).await,
+        "a post-takeover cache must flush at the threshold"
+    );
 }

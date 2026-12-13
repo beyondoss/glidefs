@@ -26,7 +26,11 @@ pub fn render(h: &[Event]) -> String {
     ev.sort_by_key(|e| e.call);
     let mut s = String::new();
     for e in ev {
-        let _ = writeln!(s, "  [{:>4}..{:>4}] c{} {:?} -> {:?}", e.call, e.ret, e.client, e.op, e.outcome);
+        let _ = writeln!(
+            s,
+            "  [{:>4}..{:>4}] c{} {:?} -> {:?}",
+            e.call, e.ret, e.client, e.op, e.outcome
+        );
     }
     s
 }
@@ -69,15 +73,34 @@ pub fn check(h: &[Event], cfg: SpecCfg) -> Result<(), Violation> {
     assert!(es.len() <= 128, "history too long for the checker");
     let h2: Vec<&Event> = es.iter().collect();
     let mut dead: HashSet<(u128, State)> = HashSet::new();
-    let definite: u128 = h2.iter().enumerate().filter(|(_, e)| e.outcome != Outcome::Ambiguous).fold(0, |m, (i, _)| m | 1 << i);
-    if search(&h2, &book, cfg, definite, 0, &State::default(), &mut dead) { Ok(()) } else { Err(fail("no linearization exists".into())) }
+    let definite: u128 = h2
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.outcome != Outcome::Ambiguous)
+        .fold(0, |m, (i, _)| m | 1 << i);
+    if search(&h2, &book, cfg, definite, 0, &State::default(), &mut dead) {
+        Ok(())
+    } else {
+        Err(fail("no linearization exists".into()))
+    }
 }
 
 fn is_read(op: &Op) -> bool {
-    matches!(op, Op::Get { .. } | Op::Head { .. } | Op::GetRange { .. } | Op::List { .. })
+    matches!(
+        op,
+        Op::Get { .. } | Op::Head { .. } | Op::GetRange { .. } | Op::List { .. }
+    )
 }
 
-fn search(h: &[&Event], book: &EtagBook, cfg: SpecCfg, definite: u128, done: u128, st: &State, dead: &mut HashSet<(u128, State)>) -> bool {
+fn search(
+    h: &[&Event],
+    book: &EtagBook,
+    cfg: SpecCfg,
+    definite: u128,
+    done: u128,
+    st: &State,
+    dead: &mut HashSet<(u128, State)>,
+) -> bool {
     if definite & !done == 0 {
         return true; // every call the client saw answered is placed; an unplaced ambiguous call never landed
     }
@@ -85,7 +108,13 @@ fn search(h: &[&Event], book: &EtagBook, cfg: SpecCfg, definite: u128, done: u12
         return false;
     }
     // A call may be placed next iff no unplaced answered call returned before it was made.
-    let horizon = h.iter().enumerate().filter(|(i, e)| done >> i & 1 == 0 && e.outcome != Outcome::Ambiguous).map(|(_, e)| e.ret).min().unwrap_or(u64::MAX);
+    let horizon = h
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| done >> i & 1 == 0 && e.outcome != Outcome::Ambiguous)
+        .map(|(_, e)| e.ret)
+        .min()
+        .unwrap_or(u64::MAX);
     for (i, e) in h.iter().enumerate() {
         if done >> i & 1 == 1 || e.call > horizon {
             continue;

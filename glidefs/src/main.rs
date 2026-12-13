@@ -1,19 +1,19 @@
 use anyhow::Result;
 
+mod block;
 mod circuit_breaker;
-mod failloud;
 mod cli;
 mod config;
-mod block;
-mod oci;
+mod failloud;
+#[allow(unsafe_code)] // libc socket/bind/connect/sendmsg/recvmsg for SCM_RIGHTS
+mod handoff;
 mod head;
 mod metastore;
+mod oci;
 mod parse_object_store;
 mod sd_notify;
 mod storage_compatibility;
 mod task;
-#[allow(unsafe_code)] // libc socket/bind/connect/sendmsg/recvmsg for SCM_RIGHTS
-mod handoff;
 
 use tikv_jemallocator::Jemalloc;
 
@@ -107,9 +107,17 @@ async fn async_main() -> Result<()> {
         cli::Commands::Run { config } => {
             cli::server::run_server(config).await?;
         }
-        cli::Commands::Handoff { socket, dry_run, timeout_secs } => {
-            cli::handoff_cmd::run(socket, dry_run, std::time::Duration::from_secs(timeout_secs))
-                .await?;
+        cli::Commands::Handoff {
+            socket,
+            dry_run,
+            timeout_secs,
+        } => {
+            cli::handoff_cmd::run(
+                socket,
+                dry_run,
+                std::time::Duration::from_secs(timeout_secs),
+            )
+            .await?;
         }
         cli::Commands::Bless {
             image,
@@ -171,10 +179,18 @@ async fn async_main() -> Result<()> {
         } => {
             cli::push::run_push(manifest, image, s3_prefix, config, base_manifest).await?;
         }
-        cli::Commands::Orphan { config, list, purge, pool, ver } => {
+        cli::Commands::Orphan {
+            config,
+            list,
+            purge,
+            pool,
+            ver,
+        } => {
             cli::orphan::run_orphan(config, list, purge, pool, ver).await?;
         }
-        cli::Commands::Metastore { command: cli::MetastoreCommand::Pair { config, repair } } => {
+        cli::Commands::Metastore {
+            command: cli::MetastoreCommand::Pair { config, repair },
+        } => {
             cli::metastore::run_pair(config, repair).await?;
         }
         cli::Commands::Gc {
@@ -188,8 +204,18 @@ async fn async_main() -> Result<()> {
             collector_id,
             quarantine,
         } => {
-            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless, pool_drained, collector_id, quarantine)
-                .await?;
+            cli::gc::run_gc(
+                config,
+                dry_run,
+                grace_period,
+                max_deletes,
+                state_file,
+                abandon_bless,
+                pool_drained,
+                collector_id,
+                quarantine,
+            )
+            .await?;
         }
     }
 

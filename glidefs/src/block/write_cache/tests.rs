@@ -59,12 +59,20 @@ async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() 
     let cache = cache.finish_recovery().await.unwrap();
     cache.write(0, b"acknowledged before the rotation").unwrap();
     cache.rotate_data_file().unwrap();
-    assert!(!cache.inner.rotated_synced.load(Ordering::Acquire), "a rotation leaves the rotated file unsynced");
+    assert!(
+        !cache.inner.rotated_synced.load(Ordering::Acquire),
+        "a rotation leaves the rotated file unsynced"
+    );
     // The rotation's own directory fsync "failed": its change stays pending.
     cache.inner.dir_epoch.fetch_add(1, Ordering::AcqRel);
-    cache.write(4096, b"acknowledged after the rotation").unwrap();
+    cache
+        .write(4096, b"acknowledged after the rotation")
+        .unwrap();
     cache.flush().unwrap();
-    assert!(cache.inner.rotated_synced.load(Ordering::Acquire), "FLUSH syncs the rotated file");
+    assert!(
+        cache.inner.rotated_synced.load(Ordering::Acquire),
+        "FLUSH syncs the rotated file"
+    );
     assert_eq!(
         cache.inner.dir_synced_epoch.load(Ordering::Acquire),
         cache.inner.dir_epoch.load(Ordering::Acquire),
@@ -82,23 +90,35 @@ async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable(
     cache.write(0, b"dirty").unwrap();
     // The WAL always holds its header; records come after it.
     let header = crate::block::wal::WAL_HEADER_BYTES as u64;
-    let wal_len = || std::fs::metadata(dir.path().join("test.wal")).unwrap().len();
+    let wal_len = || {
+        std::fs::metadata(dir.path().join("test.wal"))
+            .unwrap()
+            .len()
+    };
     assert!(wal_len() > header);
     cache.inner.dir_sync_fails.store(true, Ordering::Release);
-    assert!(cache.checkpoint().await.is_err(), "a checkpoint whose rename is not durable reports it");
+    assert!(
+        cache.checkpoint().await.is_err(),
+        "a checkpoint whose rename is not durable reports it"
+    );
     assert!(wal_len() > header, "and keeps the WAL");
     // Every FLUSH fails until the directory fsync succeeds: no acknowledgement rests on the unsynced rename.
     assert!(cache.flush().is_err());
     cache.inner.dir_sync_fails.store(false, Ordering::Release);
     cache.flush().unwrap();
     cache.checkpoint().await.unwrap();
-    assert_eq!(wal_len(), header, "a durable snapshot truncates the WAL to its header");
+    assert_eq!(
+        wal_len(),
+        header,
+        "a durable snapshot truncates the WAL to its header"
+    );
 }
 
 /// Red under `mut_unlink_dir_sync_forgiven`: the directory fsync after the flushing file is unlinked failing is not silent: the unlink counts as a
 /// directory change, so every FLUSH fails until a directory fsync covers it.
 #[tokio::test]
-async fn test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds() {
+async fn test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds()
+ {
     use glidefs_kernels::flushing_file::Unlink;
     let dir = TempDir::new().unwrap();
     let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
@@ -107,15 +127,31 @@ async fn test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_fl
     cache.flush().unwrap();
     cache.rotate_data_file().unwrap();
     cache.flush().unwrap();
-    assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "everything synced so far");
+    assert_eq!(
+        cache.inner.dir_synced_epoch.load(Ordering::Acquire),
+        cache.inner.dir_epoch.load(Ordering::Acquire),
+        "everything synced so far"
+    );
     cache.inner.dir_sync_fails.store(true, Ordering::Release);
-    let verdict = cache.retire_flushing_file().await.expect("the unlink itself worked");
+    let verdict = cache
+        .retire_flushing_file()
+        .await
+        .expect("the unlink itself worked");
     assert!(matches!(verdict, Unlink::Unlink), "{verdict:?}");
     assert!(!dir.path().join("test.flushing").exists());
-    assert_eq!(cache.inner.unlink_dir_sync_failures.load(Ordering::Relaxed), 1, "the failed directory fsync is counted, once");
-    assert!(cache.flush().is_err(), "the unlink's directory change is not durable: FLUSH fails, it does not pass silently");
+    assert_eq!(
+        cache.inner.unlink_dir_sync_failures.load(Ordering::Relaxed),
+        1,
+        "the failed directory fsync is counted, once"
+    );
+    assert!(
+        cache.flush().is_err(),
+        "the unlink's directory change is not durable: FLUSH fails, it does not pass silently"
+    );
     cache.inner.dir_sync_fails.store(false, Ordering::Release);
-    cache.flush().expect("the directory fsync succeeds and covers it");
+    cache
+        .flush()
+        .expect("the directory fsync succeeds and covers it");
 }
 
 /// Group commit (`flush`): concurrent writers that each flush are all acknowledged, and share flushes; while the
@@ -140,17 +176,32 @@ async fn test_concurrent_flushes_share_syncs_and_a_failed_one_acknowledges_nobod
                 })
             })
             .collect();
-        hs.into_iter().flat_map(|h| h.join().unwrap()).collect::<Vec<bool>>()
+        hs.into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect::<Vec<bool>>()
     };
     let before = cache.inner.flush_group.lock().started();
-    assert!(run(&cache).into_iter().all(|ok| ok), "every flush of a healthy cache is acknowledged");
+    assert!(
+        run(&cache).into_iter().all(|ok| ok),
+        "every flush of a healthy cache is acknowledged"
+    );
     let flushes = cache.inner.flush_group.lock().started() - before;
-    assert!(flushes <= threads * rounds, "never more flushes than callers ({flushes} for {})", threads * rounds);
-    eprintln!("group commit: {flushes} flushes for {} callers", threads * rounds);
+    assert!(
+        flushes <= threads * rounds,
+        "never more flushes than callers ({flushes} for {})",
+        threads * rounds
+    );
+    eprintln!(
+        "group commit: {flushes} flushes for {} callers",
+        threads * rounds
+    );
     // A change of the directory that cannot be synced: every flush fails, and so does every caller that shared one.
     cache.inner.dir_epoch.fetch_add(1, Ordering::AcqRel);
     cache.inner.dir_sync_fails.store(true, Ordering::Release);
-    assert!(run(&cache).into_iter().all(|ok| !ok), "a failed flush acknowledges nobody");
+    assert!(
+        run(&cache).into_iter().all(|ok| !ok),
+        "a failed flush acknowledges nobody"
+    );
     cache.inner.dir_sync_fails.store(false, Ordering::Release);
     cache.flush().unwrap();
 }
@@ -163,20 +214,39 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
     let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     let mut claims = cache.claim_set();
-    let claim = cache.claim_block_for_materialization(3, &mut claims).unwrap();
+    let claim = cache
+        .claim_block_for_materialization(3, &mut claims)
+        .unwrap();
     cache.inner.fenced.store(true, Ordering::Release);
     let fenced = |r: Result<(), CacheError>| matches!(r, Err(CacheError::Fenced { .. }));
     assert!(fenced(cache.write(0, b"x")));
     assert!(fenced(cache.zero_range(0, 4096)));
-    assert!(matches!(cache.write_materialized(3 * 4096, &[1u8; 4096], &claim), Err(CacheError::Fenced { .. })));
+    assert!(matches!(
+        cache.write_materialized(3 * 4096, &[1u8; 4096], &claim),
+        Err(CacheError::Fenced { .. })
+    ));
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     {
         let df = cache.inner.data_file.read();
-        assert!(fenced(cache.commit_after_zc_write_with(&df, cache.zc_promote_for_write_with(&df, 0, 4096).unwrap().kernel_landed(), 0, 4096)));
+        assert!(fenced(
+            cache.commit_after_zc_write_with(
+                &df,
+                cache
+                    .zc_promote_for_write_with(&df, 0, 4096)
+                    .unwrap()
+                    .kernel_landed(),
+                0,
+                4096
+            )
+        ));
         drop(df);
         assert!(fenced(cache.pwrite_and_commit(0, b"x")));
     }
-    assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
+    assert_eq!(
+        cache.dirty_block_count(),
+        0,
+        "no refused write marked a block dirty"
+    );
 }
 
 /// NEW-13: a rotation whose rename fails leaves no rotation behind (`flushing_active` and `rotation_seq` reset), so the next flush is not
@@ -219,9 +289,17 @@ async fn test_a_previous_release_wal_recovers() {
     {
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
-        assert_eq!(cache.dirty_block_count(), 3, "every dirty mark of the previous release's WAL is replayed");
+        assert_eq!(
+            cache.dirty_block_count(),
+            3,
+            "every dirty mark of the previous release's WAL is replayed"
+        );
         let wal = std::fs::read(config.wal_path()).unwrap();
-        assert_eq!(&wal[..crate::block::wal::WAL_HEADER_BYTES], &crate::block::wal::WAL_HEADER, "rewritten as V2");
+        assert_eq!(
+            &wal[..crate::block::wal::WAL_HEADER_BYTES],
+            &crate::block::wal::WAL_HEADER,
+            "rewritten as V2"
+        );
         cache.write(3 * 4096, b"after the upgrade").unwrap();
         cache.flush().unwrap();
     }
@@ -246,8 +324,14 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
     }
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
-    assert!(cache.block_state(0).is_dirty(), "the flushed write is replayed");
-    assert!(!cache.block_state(1).is_dirty(), "a record whose data no durable marker covers marks nothing");
+    assert!(
+        cache.block_state(0).is_dirty(),
+        "the flushed write is replayed"
+    );
+    assert!(
+        !cache.block_state(1).is_dirty(),
+        "a record whose data no durable marker covers marks nothing"
+    );
     assert_eq!(cache.dirty_block_count(), 1);
 }
 
@@ -260,7 +344,10 @@ async fn test_a_checkpoint_syncs_the_data_it_names() {
     cache.write(0, &[1u8; 4096]).unwrap();
     // The plan the checkpoint follows says the active file is synced.
     let plan = glidefs_kernels::durability::checkpoint_data_plan(false, false);
-    assert!(plan.active, "a snapshot is never written over unsynced data");
+    assert!(
+        plan.active,
+        "a snapshot is never written over unsynced data"
+    );
     cache.checkpoint().await.unwrap();
 }
 
@@ -277,7 +364,11 @@ async fn test_a_freeze_flush_covers_every_acknowledged_write_across_a_power_loss
     }
     cache.flush().unwrap(); // the freeze's FLUSH
     let out = crate::block::wal::Wal::replay_outcome(&config.wal_path(), 0, true).unwrap();
-    assert_eq!(out.entries.len(), 5, "every acknowledged write replays after a power loss");
+    assert_eq!(
+        out.entries.len(),
+        5,
+        "every acknowledged write replays after a power loss"
+    );
     assert_eq!(out.untrusted_records, 0);
     assert!(out.trusted_below > out.max_seq_seen);
 }
@@ -394,7 +485,11 @@ impl V2Harness {
     }
 
     /// [`Self::with_config`] over the given object store.
-    async fn with_store(device_size: u64, block_size: usize, object_store: Arc<dyn object_store::ObjectStore>) -> Self {
+    async fn with_store(
+        device_size: u64,
+        block_size: usize,
+        object_store: Arc<dyn object_store::ObjectStore>,
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let config = WriteCacheConfig {
             cache_dir: dir.path().to_path_buf(),
@@ -415,7 +510,17 @@ impl V2Harness {
         // The volume's head, created blank and held at token 0 (a writer that has attached with no token): V_own and V_a.
         let heads = content_store.heads().unwrap();
         let blank = volume_manifest.read().serialize().unwrap();
-        match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+        match heads
+            .create_unheld(
+                "test",
+                0,
+                crate::head::HeadLife::Live,
+                Bytes::from_static(b"{}"),
+                blank.into(),
+            )
+            .await
+            .unwrap()
+        {
             crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
             _ => panic!("the harness volume already has a head"),
         }
@@ -484,19 +589,33 @@ impl V2Harness {
     /// This writer attaches at token `(g, l)`: the cache holds it durably and the head is seized to it (`enforce_attach_fence`).
     async fn attach(&self, g: u64, l: u64) {
         let heads = self.content_store.heads().unwrap();
-        let handle = heads.attach("test", crate::block::fence::compose_token(g, l)).await.unwrap();
+        let handle = heads
+            .attach("test", crate::block::fence::compose_token(g, l))
+            .await
+            .unwrap();
         self.cache.install_held_token(g, l).unwrap();
         self.cache.set_head(Arc::new(handle)).await;
     }
 
     /// Another writer attaches at token `(g, l)` and holds the head: a newer holder when its token is above this writer's.
     async fn rival(&self, g: u64, l: u64) -> crate::head::HeadHandle {
-        self.content_store.heads().unwrap().attach("test", crate::block::fence::compose_token(g, l)).await.unwrap()
+        self.content_store
+            .heads()
+            .unwrap()
+            .attach("test", crate::block::fence::compose_token(g, l))
+            .await
+            .unwrap()
     }
 
     /// The head as the store holds it now.
     async fn stored_head(&self) -> crate::head::Read {
-        self.content_store.heads().unwrap().read("test").await.unwrap().expect("the volume has a head")
+        self.content_store
+            .heads()
+            .unwrap()
+            .read("test")
+            .await
+            .unwrap()
+            .expect("the volume has a head")
     }
 
     /// Get the volume manifest (in-memory copy).
@@ -517,8 +636,16 @@ impl V2Harness {
 }
 
 /// The manifest bytes and version a volume's head holds (the volume's manifest is its head's, DESIGN-v5.1 s2).
-async fn stored_manifest(cs: &crate::block::content_store::ContentStore, name: &str) -> Option<(Vec<u8>, Option<String>)> {
-    cs.heads().unwrap().read(name).await.unwrap().map(|r| (r.body.manifest.to_vec(), Some(r.etag)))
+async fn stored_manifest(
+    cs: &crate::block::content_store::ContentStore,
+    name: &str,
+) -> Option<(Vec<u8>, Option<String>)> {
+    cs.heads()
+        .unwrap()
+        .read(name)
+        .await
+        .unwrap()
+        .map(|r| (r.body.manifest.to_vec(), Some(r.etag)))
 }
 
 /// Sync-time single-attach fence: an incumbent writer at generation 5 that has
@@ -535,7 +662,11 @@ async fn test_sync_fence_supersedes_incumbent() {
     // First flush commits at generation 5; the head now holds token 5.
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
-    assert_eq!(h.stored_head().await.head().tok, crate::block::fence::compose_token(5, 0), "the head holds the incumbent's token");
+    assert_eq!(
+        h.stored_head().await.head().tok,
+        crate::block::fence::compose_token(5, 0),
+        "the head holds the incumbent's token"
+    );
 
     // A newer generation (6) seizes the head out from under us — this is what node B's attach does.
     let _b = h.rival(6, 0).await;
@@ -544,7 +675,10 @@ async fn test_sync_fence_supersedes_incumbent() {
     // (terminal, not a transient retry).
     h.cache.write(8192, b"second").unwrap();
     match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => {
+        Err(CacheError::Fenced {
+            held,
+            superseded_by,
+        }) => {
             assert_eq!(held, 5);
             assert_eq!(superseded_by, 6);
         }
@@ -567,35 +701,75 @@ async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
     let h = V2Harness::new().await;
     h.attach(1, 0).await;
     h.cache.write(0, b"first").unwrap();
-    h.try_flush().await.expect("first flush at token 1 succeeds");
-    assert_eq!(h.stored_head().await.head().tok, crate::block::fence::compose_token(1, 0));
+    h.try_flush()
+        .await
+        .expect("first flush at token 1 succeeds");
+    assert_eq!(
+        h.stored_head().await.head().tok,
+        crate::block::fence::compose_token(1, 0)
+    );
     let config = h.cache.inner.config.clone();
 
     // kill -9: no shutdown, no save; the process's state is gone, the files stay. (The WAL lock is the process's: release it by dropping.)
-    let V2Harness { cache, content_store, pack_index_cache, dir, .. } = h;
+    let V2Harness {
+        cache,
+        content_store,
+        pack_index_cache,
+        dir,
+        ..
+    } = h;
     drop(cache);
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
-    assert_eq!(cache.held_token(), (1, 0), "the restarted writer holds the token it held");
+    assert_eq!(
+        cache.held_token(),
+        (1, 0),
+        "the restarted writer holds the token it held"
+    );
     let heads = content_store.heads().unwrap();
-    cache.attach_head(&heads, None).await.expect("a recovered writer re-attaches to its own head");
+    cache
+        .attach_head(&heads, None)
+        .await
+        .expect("a recovered writer re-attaches to its own head");
     let r = heads.read("test").await.unwrap().unwrap();
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&r.body.manifest).unwrap()));
+    let vm = Arc::new(parking_lot::RwLock::new(
+        VolumeManifest::deserialize(&r.body.manifest).unwrap(),
+    ));
     cache.write(8192, b"second").unwrap();
-    cache.flush_to_s3(&content_store, &pack_index_cache, &vm).await.expect("a recovered writer owns its export and flushes");
+    cache
+        .flush_to_s3(&content_store, &pack_index_cache, &vm)
+        .await
+        .expect("a recovered writer owns its export and flushes");
 
     // Down again; a newer holder (token 2) takes the volume meanwhile: the recovered writer is fenced, not stamped over it.
     drop(cache);
-    heads.attach("test", crate::block::fence::compose_token(2, 0)).await.unwrap();
+    heads
+        .attach("test", crate::block::fence::compose_token(2, 0))
+        .await
+        .unwrap();
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(cache.held_token(), (1, 0));
-    cache.attach_head(&heads, None).await.expect("a fenced attach latches, it is not an error");
+    cache
+        .attach_head(&heads, None)
+        .await
+        .expect("a fenced attach latches, it is not an error");
     let r = heads.read("test").await.unwrap().unwrap();
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&r.body.manifest).unwrap()));
-    assert!(matches!(cache.write(16384, b"third"), Err(CacheError::Fenced { held: 1, .. })), "writes that can never commit are not acked");
-    match cache.flush_to_s3(&content_store, &pack_index_cache, &vm).await {
+    let vm = Arc::new(parking_lot::RwLock::new(
+        VolumeManifest::deserialize(&r.body.manifest).unwrap(),
+    ));
+    assert!(
+        matches!(
+            cache.write(16384, b"third"),
+            Err(CacheError::Fenced { held: 1, .. })
+        ),
+        "writes that can never commit are not acked"
+    );
+    match cache
+        .flush_to_s3(&content_store, &pack_index_cache, &vm)
+        .await
+    {
         Err(CacheError::Fenced { held: 1, .. }) => {}
         other => panic!("expected Fenced, got {other:?}"),
     }
@@ -606,9 +780,17 @@ async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
 #[tokio::test]
 async fn test_a_torn_token_file_fails_the_open() {
     let dir = TempDir::new().unwrap();
-    let config = WriteCacheConfig { cache_dir: dir.path().to_path_buf(), device_name: "torn".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+    let config = WriteCacheConfig {
+        cache_dir: dir.path().to_path_buf(),
+        device_name: "torn".to_string(),
+        device_size: 1024 * 1024,
+        block_size: 4096,
+    };
     std::fs::write(config.token_path(), [1u8; 7]).unwrap();
-    assert!(matches!(WriteCache::<Initializing>::open(config), Err(CacheError::InvalidMetadata)));
+    assert!(matches!(
+        WriteCache::<Initializing>::open(config),
+        Err(CacheError::InvalidMetadata)
+    ));
 }
 
 /// NEW-5: another writer's version under a LOWER token (a version at the writer's own token is its own lineage: it rebases, see
@@ -630,24 +812,42 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     let mut head = r.head().clone();
     head.tok = crate::block::fence::compose_token(4, 0);
     head.ver += 1;
-    head.manifest = glidefs_kernels::head_kernel::Manifest::Inline(crate::head::content_id(&theirs_bytes));
-    let body = crate::head::Body { def: r.body.def.clone(), manifest: theirs_bytes.clone() };
+    head.manifest =
+        glidefs_kernels::head_kernel::Manifest::Inline(crate::head::content_id(&theirs_bytes));
+    let body = crate::head::Body {
+        def: r.body.def.clone(),
+        manifest: theirs_bytes.clone(),
+    };
     let key = crate::head::key_of("test");
     let ms = crate::metastore::objects::ObjectMetaStore::new(
         Arc::clone(h.content_store.object_store()),
-        Arc::new(crate::metastore::StoreCondDelete(Arc::clone(h.content_store.object_store()))),
+        Arc::new(crate::metastore::StoreCondDelete(Arc::clone(
+            h.content_store.object_store(),
+        ))),
         object_store::path::Path::from(h.content_store.base_path()),
     );
     use crate::metastore::MetaStore;
-    ms.put_if(&key, &r.etag, crate::head::encode(&head, &body)).await.unwrap();
+    ms.put_if(&key, &r.etag, crate::head::encode(&head, &body))
+        .await
+        .unwrap();
 
     h.cache.write(8192, b"second").unwrap();
     match h.try_flush().await {
         Err(CacheError::ContentStore(_)) | Err(CacheError::Fenced { .. }) => {}
         other => panic!("expected a conflict, got {other:?}"),
     }
-    assert_eq!(&h.stored_head().await.body.manifest[..], &theirs_bytes[..], "the other writer's version is not replaced");
-    assert!(matches!(h.cache.write(16384, b"third"), Err(CacheError::Fenced { .. })), "writes that can never commit are no longer acked");
+    assert_eq!(
+        &h.stored_head().await.body.manifest[..],
+        &theirs_bytes[..],
+        "the other writer's version is not replaced"
+    );
+    assert!(
+        matches!(
+            h.cache.write(16384, b"third"),
+            Err(CacheError::Fenced { .. })
+        ),
+        "writes that can never commit are no longer acked"
+    );
 }
 
 /// A publish that lost every rebase (`ManifestRaced`) stops the flush scheduler (`Failure::Raced` is `Halt`), so it must also latch `fenced`
@@ -658,9 +858,23 @@ async fn test_a_raced_publish_latches_the_fence_and_the_next_write_is_refused() 
     use crate::block::content_store::ContentStoreError;
     let h = V2Harness::new().await;
     h.cache.write(0, b"first").unwrap();
-    let err = h.cache.publish_error(ContentStoreError::ManifestRaced("test".to_string()));
-    assert!(matches!(err, CacheError::ContentStore(ContentStoreError::ManifestRaced(_))), "{err:?}");
-    assert!(matches!(h.cache.write(8192, b"second"), Err(CacheError::Fenced { .. })), "a halted scheduler must not leave writes acked");
+    let err = h
+        .cache
+        .publish_error(ContentStoreError::ManifestRaced("test".to_string()));
+    assert!(
+        matches!(
+            err,
+            CacheError::ContentStore(ContentStoreError::ManifestRaced(_))
+        ),
+        "{err:?}"
+    );
+    assert!(
+        matches!(
+            h.cache.write(8192, b"second"),
+            Err(CacheError::Fenced { .. })
+        ),
+        "a halted scheduler must not leave writes acked"
+    );
 }
 
 /// An object store whose manifest PUTs can lose their reply: while `down` is set, the first conditional manifest PUT lands and answers
@@ -686,12 +900,16 @@ impl object_store::ObjectStore for LostReplyStore {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        let manifest_update = location.as_ref().contains("/h/") && matches!(opts.mode, object_store::PutMode::Update(_));
+        let manifest_update = location.as_ref().contains("/h/")
+            && matches!(opts.mode, object_store::PutMode::Update(_));
         if manifest_update && self.down.load(Ordering::SeqCst) {
             if !self.landed_once.swap(true, Ordering::SeqCst) {
                 self.inner.put_opts(location, payload, opts).await?;
             }
-            return Err(object_store::Error::Generic { store: "LostReplyStore", source: "connection reset: reply lost".into() });
+            return Err(object_store::Error::Generic {
+                store: "LostReplyStore",
+                source: "connection reset: reply lost".into(),
+            });
         }
         self.inner.put_opts(location, payload, opts).await
     }
@@ -702,27 +920,48 @@ impl object_store::ObjectStore for LostReplyStore {
     ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
-    async fn get_opts(&self, location: &object_store::path::Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
         // The connection is down for reads too: the writer cannot re-read after the lost reply to learn that its PUT landed
         // (`manifest_publish::on_ambiguous` would adopt it), so the flush fails and pass 2 meets its own landed bytes through the refusal.
         if location.as_ref().contains("/h/") && self.down.load(Ordering::SeqCst) {
-            return Err(object_store::Error::Generic { store: "LostReplyStore", source: "connection down".into() });
+            return Err(object_store::Error::Generic {
+                store: "LostReplyStore",
+                source: "connection down".into(),
+            });
         }
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
         self.inner.delete(location).await
     }
-    fn list(&self, prefix: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         self.inner.list(prefix)
     }
-    async fn list_with_delimiter(&self, prefix: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
-    async fn copy(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+    async fn copy(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
         self.inner.copy(from, to).await
     }
-    async fn copy_if_not_exists(&self, from: &object_store::path::Path, to: &object_store::path::Path) -> object_store::Result<()> {
+    async fn copy_if_not_exists(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+    ) -> object_store::Result<()> {
         self.inner.copy_if_not_exists(from, to).await
     }
 }
@@ -736,11 +975,17 @@ impl object_store::ObjectStore for LostReplyStore {
 #[test]
 fn a_delete_that_won_a_publish_abandons_the_writer_and_is_never_retried() {
     use glidefs_kernels::manifest_publish::Ending;
-    let deleted = CacheError::ContentStore(crate::block::content_store::ContentStoreError::DeletedDuringPut("m".into()));
+    let deleted = CacheError::ContentStore(
+        crate::block::content_store::ContentStoreError::DeletedDuringPut("m".into()),
+    );
     assert_eq!(deleted.publish_ending(), Some(Ending::Abandon));
-    let gone = CacheError::ContentStore(crate::block::content_store::ContentStoreError::ManifestGone("m".into()));
+    let gone = CacheError::ContentStore(
+        crate::block::content_store::ContentStoreError::ManifestGone("m".into()),
+    );
     assert_eq!(gone.publish_ending(), Some(Ending::Abandon));
-    let transient = CacheError::ContentStore(crate::block::content_store::ContentStoreError::PurgeIncomplete("x"));
+    let transient = CacheError::ContentStore(
+        crate::block::content_store::ContentStoreError::PurgeIncomplete("x"),
+    );
     assert!(transient.publish_ending().is_none());
 }
 
@@ -751,7 +996,12 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
         down: std::sync::atomic::AtomicBool::new(false),
         landed_once: std::sync::atomic::AtomicBool::new(false),
     });
-    let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
+    let h = V2Harness::with_store(
+        1024 * 1024,
+        4096,
+        Arc::clone(&store) as Arc<dyn object_store::ObjectStore>,
+    )
+    .await;
     h.attach(5, 0).await;
 
     h.cache.write(0, &[0xA1; 4096]).unwrap();
@@ -760,21 +1010,43 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     // Pass 1: the manifest PUT lands, its reply is lost, the flush fails.
     store.down.store(true, Ordering::SeqCst);
     h.cache.write(4096, &[0xB2; 4096]).unwrap();
-    let err = h.try_flush().await.expect_err("pass 1 loses its manifest reply");
-    assert!(err.publish_ending().is_none(), "a lost reply is a transient store error, got {err:?}");
+    let err = h
+        .try_flush()
+        .await
+        .expect_err("pass 1 loses its manifest reply");
+    assert!(
+        err.publish_ending().is_none(),
+        "a lost reply is a transient store error, got {err:?}"
+    );
     assert!(store.landed_once.load(Ordering::SeqCst), "the PUT landed");
     store.down.store(false, Ordering::SeqCst);
 
     // Pass 2: new bytes (another block). It must neither fence the owner nor drop a block.
     h.cache.write(8192, &[0xC3; 4096]).unwrap();
-    h.try_flush().await.expect("pass 2 rebases onto the writer's own landed manifest and publishes");
-    assert_eq!(h.cache.dirty_block_count(), 0, "every dirty block is flushed");
+    h.try_flush()
+        .await
+        .expect("pass 2 rebases onto the writer's own landed manifest and publishes");
+    assert_eq!(
+        h.cache.dirty_block_count(),
+        0,
+        "every dirty block is flushed"
+    );
     let stored = h.stored_head().await.body.manifest;
-    assert_eq!(&stored[..], &h.manifest().serialize().unwrap()[..], "the store holds B2: the manifest naming every flushed block");
+    assert_eq!(
+        &stored[..],
+        &h.manifest().serialize().unwrap()[..],
+        "the store holds B2: the manifest naming every flushed block"
+    );
     for (i, byte) in [(0u64, 0xA1u8), (1, 0xB2), (2, 0xC3)] {
-        assert_eq!(&h.read(i * 4096, 4096).await[..], &[byte; 4096][..], "block {i} reads back");
+        assert_eq!(
+            &h.read(i * 4096, 4096).await[..],
+            &[byte; 4096][..],
+            "block {i} reads back"
+        );
     }
-    h.cache.write(12288, &[0xD4; 4096]).expect("the owner is not fenced: writes are still acked");
+    h.cache
+        .write(12288, &[0xD4; 4096])
+        .expect("the owner is not fenced: writes are still acked");
 }
 
 /// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no manifest change) commits nothing (T7.2, `head_kernel::commit_needed`):
@@ -792,7 +1064,9 @@ async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     let _b = h.rival(6, 0).await;
 
     // No new writes: nothing dirty, nothing to upload, nothing to commit.
-    h.try_flush().await.expect("an idle drain owes nothing and is not refused");
+    h.try_flush()
+        .await
+        .expect("an idle drain owes nothing and is not refused");
     h.try_flush().await.expect("repeatable");
     let after = h.stored_head().await;
     assert_eq!(after.body, before.body, "superseded writer must not write");
@@ -800,10 +1074,17 @@ async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     // A write makes it owe blocks, and then the fence is heard, as it always was.
     h.cache.write(4096, b"second").unwrap();
     match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => assert_eq!((held, superseded_by), (5, 6)),
+        Err(CacheError::Fenced {
+            held,
+            superseded_by,
+        }) => assert_eq!((held, superseded_by), (5, 6)),
         other => panic!("expected Fenced from a dirty drain, got {other:?}"),
     }
-    assert_eq!(h.stored_head().await.body, before.body, "superseded writer must not write");
+    assert_eq!(
+        h.stored_head().await.body,
+        before.body,
+        "superseded writer must not write"
+    );
 }
 
 #[tokio::test]
@@ -812,9 +1093,7 @@ async fn test_flush_end_to_end() {
 
     // Write 10 distinct blocks (each 4KB = block_size)
     for i in 0u8..10 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let stats = h.flush().await;
@@ -835,9 +1114,7 @@ async fn test_flush_dedup_skips_existing() {
 
     // Write 5 blocks
     for i in 0u8..5 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let stats1 = h.flush().await;
@@ -859,7 +1136,10 @@ async fn test_flush_dedup_skips_existing() {
     assert_eq!(stats2.blocks_claimed, 5);
     // No cross-flush dedup in pack-based architecture — blocks at new offsets
     // are uploaded even if their content matches previously flushed blocks.
-    assert!(stats2.packs_uploaded > 0, "new offsets require new pack entries");
+    assert!(
+        stats2.packs_uploaded > 0,
+        "new offsets require new pack entries"
+    );
 }
 
 #[tokio::test]
@@ -868,9 +1148,7 @@ async fn test_flush_partial_dedup() {
 
     // Write 10 blocks with unique data
     for i in 0u8..10 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let stats1 = h.flush().await;
@@ -903,13 +1181,9 @@ async fn test_flush_zero_blocks_skipped() {
     let h = V2Harness::with_config(128 * 1024 * 4, 128 * 1024).await;
 
     // Write one real block
-    h.cache
-        .write(0, &vec![42u8; 128 * 1024])
-        .unwrap();
+    h.cache.write(0, &vec![42u8; 128 * 1024]).unwrap();
     // Write a block of zeros — this should get ZERO_BLOCK_HASH
-    h.cache
-        .write(128 * 1024, &vec![0u8; 128 * 1024])
-        .unwrap();
+    h.cache.write(128 * 1024, &vec![0u8; 128 * 1024]).unwrap();
 
     let stats = h.flush().await;
     assert_eq!(stats.blocks_claimed, 2);
@@ -922,9 +1196,7 @@ async fn test_flush_clears_dirty_state() {
     let h = V2Harness::new().await;
 
     for i in 0u8..3 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     h.flush().await;
@@ -961,9 +1233,7 @@ async fn test_flush_manifest_self_contained() {
     for i in 0u16..600 {
         let mut data = vec![0xAAu8; 4096];
         data[..2].copy_from_slice(&(i + 1).to_le_bytes());
-        h.cache
-            .write(i as u64 * 4096, &data)
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &data).unwrap();
     }
 
     let stats = h.flush().await;
@@ -1006,9 +1276,7 @@ async fn test_v2_read_trimmed_block() {
     let h = V2Harness::new().await;
 
     // Write a block, then zero it out.
-    h.cache
-        .write(0, &vec![0xBBu8; 4096])
-        .unwrap();
+    h.cache.write(0, &vec![0xBBu8; 4096]).unwrap();
     h.cache.zero_range(0, 4096).unwrap();
 
     let got = h.read(0, 4096).await;
@@ -1035,12 +1303,8 @@ async fn test_v2_read_spans_chunks() {
     let h = V2Harness::new().await;
 
     // Write two distinct chunks.
-    h.cache
-        .write(0, &vec![0x11u8; 4096])
-        .unwrap();
-    h.cache
-        .write(4096, &vec![0x22u8; 4096])
-        .unwrap();
+    h.cache.write(0, &vec![0x11u8; 4096]).unwrap();
+    h.cache.write(4096, &vec![0x22u8; 4096]).unwrap();
 
     // Read across the chunk boundary: last 100 bytes of chunk 0 + first 100 of chunk 1.
     let got = h.read(3996, 200).await;
@@ -1063,9 +1327,7 @@ async fn test_v2_read_from_s3_pack() {
 
     // Write blocks, flush to S3, clear clean_cache so reads go to S3.
     for i in 0u8..5 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
     h.flush().await;
 
@@ -1099,9 +1361,7 @@ async fn test_v2_mixed_dirty_and_clean_reads() {
 
     // Write 5 blocks and flush to S3 (they'll become "clean" once evicted from cache).
     for i in 0u8..5 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
     h.flush().await;
 
@@ -1113,9 +1373,7 @@ async fn test_v2_mixed_dirty_and_clean_reads() {
 
     // Write 5 more blocks (dirty, not flushed).
     for i in 5u8..10 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     // Read all 10 blocks. First 5 from S3, last 5 from clean_cache/SSD.
@@ -1147,9 +1405,7 @@ async fn test_v2_read_mixed_cache_hit_and_s3_miss() {
 
     // Write 8 blocks with distinct data per block
     for i in 0u8..8 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
     h.flush().await;
 
@@ -1216,18 +1472,12 @@ async fn test_snapshot_returns_sequence_and_stats() {
 
     // Write 5 blocks
     for i in 0u8..5 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let result: SnapshotResult = h
         .cache
-        .snapshot(
-            &h.content_store,
-            &h.pack_index_cache,
-            &h.volume_manifest,
-        )
+        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
         .await
         .unwrap();
 
@@ -1246,18 +1496,12 @@ async fn test_snapshot_clears_dirty_state() {
 
     // Write blocks and snapshot
     for i in 0u8..3 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let result1: SnapshotResult = h
         .cache
-        .snapshot(
-            &h.content_store,
-            &h.pack_index_cache,
-            &h.volume_manifest,
-        )
+        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
         .await
         .unwrap();
     assert_eq!(result1.stats.blocks_claimed, 3);
@@ -1265,11 +1509,7 @@ async fn test_snapshot_clears_dirty_state() {
     // Second snapshot with no new writes should be a no-op
     let result2: SnapshotResult = h
         .cache
-        .snapshot(
-            &h.content_store,
-            &h.pack_index_cache,
-            &h.volume_manifest,
-        )
+        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
         .await
         .unwrap();
     assert_eq!(
@@ -1284,34 +1524,22 @@ async fn test_snapshot_captures_concurrent_writes() {
 
     // Write blocks at different times
     h.cache.write(0, &vec![0xAA; 4096]).unwrap();
-    h.cache
-        .write(4096, &vec![0xBB; 4096])
-        .unwrap();
+    h.cache.write(4096, &vec![0xBB; 4096]).unwrap();
 
     let result: SnapshotResult = h
         .cache
-        .snapshot(
-            &h.content_store,
-            &h.pack_index_cache,
-            &h.volume_manifest,
-        )
+        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
         .await
         .unwrap();
     assert_eq!(result.stats.blocks_claimed, 2);
 
     // Write more after snapshot
-    h.cache
-        .write(8192, &vec![0xCC; 4096])
-        .unwrap();
+    h.cache.write(8192, &vec![0xCC; 4096]).unwrap();
 
     // Second snapshot picks up the new write
     let result2: SnapshotResult = h
         .cache
-        .snapshot(
-            &h.content_store,
-            &h.pack_index_cache,
-            &h.volume_manifest,
-        )
+        .snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest)
         .await
         .unwrap();
     assert_eq!(result2.stats.blocks_claimed, 1);
@@ -1401,13 +1629,13 @@ async fn test_concurrent_flush_and_writes() {
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
 
     // Seed some initial dirty blocks
     for i in 0u8..10 {
-        cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let mut tasks = JoinSet::new();
@@ -1434,9 +1662,7 @@ async fn test_concurrent_flush_and_writes() {
             for round in 0..20u8 {
                 let block_idx = (writer_id as u64 * 2) % 10;
                 let data = vec![writer_id.wrapping_add(round).wrapping_add(100); 4096];
-                cache
-                    .write(block_idx * 4096, &data)
-                    .unwrap();
+                cache.write(block_idx * 4096, &data).unwrap();
                 tokio::task::yield_now().await;
             }
         });
@@ -1565,13 +1791,13 @@ async fn test_concurrent_flush_write_s3_convergence() {
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
 
     // Seed blocks with initial data
     for i in 0u8..10 {
-        cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let mut tasks = JoinSet::new();
@@ -1599,9 +1825,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
             let block_idx = writer_id as u64 * 2; // blocks 0,2,4,6,8
             for round in 0..10u8 {
                 let fill = writer_id * 10 + round;
-                cache
-                    .write(block_idx * 4096, &vec![fill; 4096])
-                    .unwrap();
+                cache.write(block_idx * 4096, &vec![fill; 4096]).unwrap();
                 tokio::task::yield_now().await;
             }
         });
@@ -1683,18 +1907,34 @@ async fn test_crc32_mismatch_skips_block_then_heals() {
     // Corrupt the block on SSD (simulate bit rot). The write-time CRC
     // was captured from 0xAB, but the flushing file now contains 0xFF.
     let corrupted_data = vec![0xFFu8; 4096];
-    inner.data_file.read().write_all_at(&corrupted_data, 0).unwrap();
+    inner
+        .data_file
+        .read()
+        .write_all_at(&corrupted_data, 0)
+        .unwrap();
 
     // Flush detects CRC mismatch: write-time baseline (0xAB) != flushing
     // file contents (0xFF). Block is skipped and remains dirty.
     let (stats, _seq) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(stats.blocks_crc_mismatched, 1, "SSD corruption detected");
-    assert_eq!(stats.blocks_claimed, 1, "block claimed but skipped due to CRC mismatch");
-    assert_eq!(h.cache.dirty_block_count(), 1, "block remains dirty for retry");
+    assert_eq!(
+        stats.blocks_claimed, 1,
+        "block claimed but skipped due to CRC mismatch"
+    );
+    assert_eq!(
+        h.cache.dirty_block_count(),
+        1,
+        "block remains dirty for retry"
+    );
 
     // "Heal" the block by overwriting with fresh data (new write-time CRC).
     h.cache.write(0, &vec![0xCCu8; 4096]).unwrap();
@@ -1702,7 +1942,12 @@ async fn test_crc32_mismatch_skips_block_then_heals() {
     // Second flush succeeds — write-time CRC matches flushing file.
     let (stats2, _seq2) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(stats2.blocks_crc_mismatched, 0, "healed — no mismatch");
@@ -1723,7 +1968,12 @@ async fn test_crc32_overwrite_then_flush() {
     // Flush should succeed — CRC computed from current (0xBB) data.
     let (stats, _) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(stats.blocks_crc_mismatched, 0);
@@ -1738,16 +1988,19 @@ async fn test_crc32_partial_corruption_flushes_good_blocks() {
 
     // Write 5 distinct blocks.
     for i in 0u8..5 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 10; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 10; 4096]).unwrap();
     }
     assert_eq!(h.cache.dirty_block_count(), 5);
 
     // Flush without corruption — all blocks should upload cleanly.
     let (stats, _) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(stats.blocks_crc_mismatched, 0, "no corruption");
@@ -1763,9 +2016,7 @@ async fn test_crc32_happy_path_multi_cycle() {
 
     // Cycle 1: write 3 blocks, flush.
     for i in 0u8..3 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 10; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 10; 4096]).unwrap();
     }
 
     // flush_packs_and_sync: flush packs + sync manifest so the flushing
@@ -1820,13 +2071,13 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
 
     // Seed blocks with initial data.
     for i in 0u8..10 {
-        cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
 
     let mut tasks = JoinSet::new();
@@ -1864,9 +2115,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
             for round in 0..30u8 {
                 let block_idx = (writer_id as u64 * 2) % 10;
                 let fill = writer_id.wrapping_add(round).wrapping_add(100);
-                cache
-                    .write(block_idx * 4096, &vec![fill; 4096])
-                    .unwrap();
+                cache.write(block_idx * 4096, &vec![fill; 4096]).unwrap();
                 tokio::task::yield_now().await;
             }
         });
@@ -1887,8 +2136,15 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
         .await
         .unwrap();
-    assert_eq!(stats.blocks_crc_mismatched, 0, "quiesced flush should have no CRC mismatches");
-    assert_eq!(cache.dirty_block_count(), 0, "all blocks should eventually flush");
+    assert_eq!(
+        stats.blocks_crc_mismatched, 0,
+        "quiesced flush should have no CRC mismatches"
+    );
+    assert_eq!(
+        cache.dirty_block_count(),
+        0,
+        "all blocks should eventually flush"
+    );
 }
 
 /// CRC dedup: writing the same block 1000 times stores 1 DashMap entry.
@@ -1906,11 +2162,20 @@ async fn test_crc_dedup_hot_block() {
 
     let (stats, _) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(stats.blocks_crc_mismatched, 0);
-    assert_eq!(h.cache.pending_crc_count(), 0, "drained to zero after flush");
+    assert_eq!(
+        h.cache.pending_crc_count(),
+        0,
+        "drained to zero after flush"
+    );
 }
 
 /// CRC storage: N distinct blocks = N entries. Drain removes all.
@@ -1919,18 +2184,29 @@ async fn test_crc_distinct_blocks() {
     let h = V2Harness::new().await;
 
     for i in 0u64..50 {
-        h.cache.write(i * 4096, &vec![(i & 0xFF) as u8; 4096]).unwrap();
+        h.cache
+            .write(i * 4096, &vec![(i & 0xFF) as u8; 4096])
+            .unwrap();
     }
 
     assert_eq!(h.cache.pending_crc_count(), 50);
 
     let (stats, _) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(stats.blocks_crc_mismatched, 0);
-    assert_eq!(h.cache.pending_crc_count(), 0, "drained to zero after flush");
+    assert_eq!(
+        h.cache.pending_crc_count(),
+        0,
+        "drained to zero after flush"
+    );
 }
 
 // =========================================================================
@@ -1969,7 +2245,7 @@ impl BottomlessHarness {
             device_name: "test".to_string(),
             device_size,
             block_size,
-            };
+        };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
             crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
@@ -1981,7 +2257,9 @@ impl BottomlessHarness {
         let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
-        cache.hold_blank_head(&content_store, &volume_manifest).await;
+        cache
+            .hold_blank_head(&content_store, &volume_manifest)
+            .await;
         Self {
             cache,
             content_store,
@@ -2058,7 +2336,10 @@ async fn test_bottomless_rotate_data_file() {
     // After rotation: flushing_file is Some, flushing_active is true
     assert!(cache.inner.flushing_active.load(Ordering::Acquire));
     assert!(cache.inner.flushing_file.lock().is_some());
-    assert!(config.flushing_path().exists(), "flushing file should exist on disk");
+    assert!(
+        config.flushing_path().exists(),
+        "flushing file should exist on disk"
+    );
 
     // Data should be readable from the flushing file
     {
@@ -2066,17 +2347,41 @@ async fn test_bottomless_rotate_data_file() {
         let ff = ff_guard.as_ref().unwrap();
         let mut buf = vec![0u8; 4096];
         ff.read_exact_at(&mut buf, 0).unwrap();
-        assert_eq!(&buf[..], &data0[..], "flushing file should have block 0 data");
+        assert_eq!(
+            &buf[..],
+            &data0[..],
+            "flushing file should have block 0 data"
+        );
         ff.read_exact_at(&mut buf, 4096).unwrap();
-        assert_eq!(&buf[..], &data1[..], "flushing file should have block 1 data");
+        assert_eq!(
+            &buf[..],
+            &data1[..],
+            "flushing file should have block 1 data"
+        );
     }
 
     // New active file should be zeros for those blocks
     let mut buf = vec![0u8; 4096];
-    cache.inner.data_file.read().read_exact_at(&mut buf, 0).unwrap();
-    assert!(buf.iter().all(|&b| b == 0), "new active file block 0 should be zeros");
-    cache.inner.data_file.read().read_exact_at(&mut buf, 4096).unwrap();
-    assert!(buf.iter().all(|&b| b == 0), "new active file block 1 should be zeros");
+    cache
+        .inner
+        .data_file
+        .read()
+        .read_exact_at(&mut buf, 0)
+        .unwrap();
+    assert!(
+        buf.iter().all(|&b| b == 0),
+        "new active file block 0 should be zeros"
+    );
+    cache
+        .inner
+        .data_file
+        .read()
+        .read_exact_at(&mut buf, 4096)
+        .unwrap();
+    assert!(
+        buf.iter().all(|&b| b == 0),
+        "new active file block 1 should be zeros"
+    );
 }
 
 /// Test 2: Eviction lifecycle.
@@ -2089,9 +2394,7 @@ async fn test_bottomless_eviction_lifecycle() {
 
     // Write 5 distinct blocks
     for i in 0u8..5 {
-        h.cache
-            .write(i as u64 * 4096, &vec![i + 1; 4096])
-            .unwrap();
+        h.cache.write(i as u64 * 4096, &vec![i + 1; 4096]).unwrap();
     }
     assert_eq!(h.cache.dirty_block_count(), 5);
 
@@ -2171,9 +2474,15 @@ async fn test_bottomless_re_dirty_during_flush() {
 
     // New data should be in the active file (not the flushing file)
     let mut buf = vec![0u8; 4096];
-    cache.inner.data_file.read().read_exact_at(&mut buf, 0).unwrap();
+    cache
+        .inner
+        .data_file
+        .read()
+        .read_exact_at(&mut buf, 0)
+        .unwrap();
     assert_eq!(
-        &buf[..], &new_data[..],
+        &buf[..],
+        &new_data[..],
         "active file should have the new data after re-dirty"
     );
 
@@ -2184,7 +2493,8 @@ async fn test_bottomless_re_dirty_during_flush() {
         let mut old_buf = vec![0u8; 4096];
         ff.read_exact_at(&mut old_buf, 0).unwrap();
         assert_eq!(
-            &old_buf[..], &initial_data[..],
+            &old_buf[..],
+            &initial_data[..],
             "flushing file should have the original data"
         );
     }
@@ -2279,7 +2589,11 @@ async fn test_bottomless_crash_recovery_with_flushing_file() {
 
         // Simulate crash mid-flush: the rotation marker (written before the rename), then rename the active file to the flushing
         // file. The active file has our data. The next open() will see the flushing file and recover.
-        std::fs::write(config.rotation_path(), cache.last_persisted_seq().to_le_bytes()).unwrap();
+        std::fs::write(
+            config.rotation_path(),
+            cache.last_persisted_seq().to_le_bytes(),
+        )
+        .unwrap();
         let active_path = config.data_path();
         let flushing_path = config.flushing_path();
         std::fs::rename(&active_path, &flushing_path).unwrap();
@@ -2296,7 +2610,10 @@ async fn test_bottomless_crash_recovery_with_flushing_file() {
         let flushing_path = config.flushing_path();
 
         // Flushing file should exist before open
-        assert!(flushing_path.exists(), "flushing file should exist before recovery");
+        assert!(
+            flushing_path.exists(),
+            "flushing file should exist before recovery"
+        );
 
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
@@ -2359,9 +2676,7 @@ async fn test_bottomless_flushing_active_flag() {
 
     // Write a block and flush. The flush internally rotates, so flushing_active
     // should be true during flush and false after.
-    h.cache
-        .write(0, &vec![0xDD; 4096])
-        .unwrap();
+    h.cache.write(0, &vec![0xDD; 4096]).unwrap();
 
     let stats = h.flush().await;
     assert_eq!(stats.blocks_claimed, 1);
@@ -2420,7 +2735,10 @@ async fn test_bottomless_flush_and_s3_readback() {
 
     // All blocks should be NOT_PRESENT locally (drain evicts)
     for i in 0usize..3 {
-        assert_eq!(h.cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT);
+        assert_eq!(
+            h.cache.inner.state_map.get(i),
+            SparseBlockState::NOT_PRESENT
+        );
     }
 
     // Read blocks back through the tiered path (should resolve from S3/cache)
@@ -2467,9 +2785,7 @@ async fn test_bottomless_concurrent_write_during_flush() {
 
     // Spawn flush in background
     let h2 = Arc::clone(&h);
-    let flush_handle = tokio::spawn(async move {
-        h2.flush().await
-    });
+    let flush_handle = tokio::spawn(async move { h2.flush().await });
 
     // Concurrently overwrite blocks 0-4 with new data
     // The write path CAS SYNCING→DIRTY races with the flush claiming DIRTY→SYNCING
@@ -2480,7 +2796,10 @@ async fn test_bottomless_concurrent_write_during_flush() {
     }
 
     let stats = flush_handle.await.unwrap();
-    assert!(stats.blocks_claimed > 0, "some blocks should have been claimed");
+    assert!(
+        stats.blocks_claimed > 0,
+        "some blocks should have been claimed"
+    );
 
     // After auto-flush, verify all blocks are readable with correct data.
     // Blocks 0-4: either re-dirtied (DIRTY, latest write = 0xA0+i) or
@@ -2490,7 +2809,9 @@ async fn test_bottomless_concurrent_write_during_flush() {
         let state = h.cache.inner.state_map.get(i as usize);
         assert!(
             state == SparseBlockState::DIRTY || state == SparseBlockState::NOT_PRESENT,
-            "block {} unexpected state: {}", i, state,
+            "block {} unexpected state: {}",
+            i,
+            state,
         );
         let data = h
             .cache
@@ -2509,7 +2830,9 @@ async fn test_bottomless_concurrent_write_during_flush() {
             assert!(
                 data.iter().all(|&b| b == i + 0xA0),
                 "re-dirtied block {} should have 0x{:02x}, got 0x{:02x}",
-                i, i + 0xA0, data[0],
+                i,
+                i + 0xA0,
+                data[0],
             );
         }
         // If NOT_PRESENT: flush evicted the block, data resolves from foyer/S3.
@@ -2534,7 +2857,9 @@ async fn test_bottomless_concurrent_write_during_flush() {
         assert!(
             data.iter().all(|&b| b == i + 0x10),
             "block {} should have 0x{:02x}, got 0x{:02x}",
-            i, i + 0x10, data[0],
+            i,
+            i + 0x10,
+            data[0],
         );
     }
 }
@@ -2566,16 +2891,13 @@ async fn test_bottomless_clean_cache_warming() {
         Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
 
     // Write 3 non-zero blocks
     for i in 0u8..3 {
-        cache
-            .write(
-                i as u64 * 4096,
-                &vec![i + 0x60; 4096],
-            )
-            .unwrap();
+        cache.write(i as u64 * 4096, &vec![i + 0x60; 4096]).unwrap();
     }
 
     // Flush with the shared clean_cache — this should warm the cache
@@ -2614,7 +2936,9 @@ async fn test_bottomless_clean_cache_warming() {
         assert!(
             data.iter().all(|&b| b == i + 0x60),
             "block {} should be 0x{:02x}, got 0x{:02x}",
-            i, i + 0x60, data[0],
+            i,
+            i + 0x60,
+            data[0],
         );
     }
 }
@@ -2720,8 +3044,7 @@ async fn test_bottomless_flush_failure_recovery() {
     use futures::StreamExt;
     use object_store::{
         GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        Result as ObjectStoreResult,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
 
     #[derive(Debug)]
@@ -2733,32 +3056,79 @@ async fn test_bottomless_flush_failure_recovery() {
     }
     #[async_trait]
     impl ObjStore for AlwaysFailStore {
-        async fn put_opts(&self, _: &object_store::path::Path, _: PutPayload, _: PutOptions) -> ObjectStoreResult<PutResult> {
-            Err(object_store::Error::Generic { store: "AlwaysFailStore", source: "fail".into() })
+        async fn put_opts(
+            &self,
+            _: &object_store::path::Path,
+            _: PutPayload,
+            _: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
+            Err(object_store::Error::Generic {
+                store: "AlwaysFailStore",
+                source: "fail".into(),
+            })
         }
-        async fn put_multipart_opts(&self, _: &object_store::path::Path, _: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
-            Err(object_store::Error::Generic { store: "AlwaysFailStore", source: "fail".into() })
+        async fn put_multipart_opts(
+            &self,
+            _: &object_store::path::Path,
+            _: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+            Err(object_store::Error::Generic {
+                store: "AlwaysFailStore",
+                source: "fail".into(),
+            })
         }
-        async fn get_opts(&self, _: &object_store::path::Path, _: GetOptions) -> ObjectStoreResult<GetResult> {
-            Err(object_store::Error::Generic { store: "AlwaysFailStore", source: "fail".into() })
+        async fn get_opts(
+            &self,
+            _: &object_store::path::Path,
+            _: GetOptions,
+        ) -> ObjectStoreResult<GetResult> {
+            Err(object_store::Error::Generic {
+                store: "AlwaysFailStore",
+                source: "fail".into(),
+            })
         }
         async fn delete(&self, _: &object_store::path::Path) -> ObjectStoreResult<()> {
-            Err(object_store::Error::Generic { store: "AlwaysFailStore", source: "fail".into() })
+            Err(object_store::Error::Generic {
+                store: "AlwaysFailStore",
+                source: "fail".into(),
+            })
         }
-        fn list(&self, _: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        fn list(
+            &self,
+            _: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
             futures::stream::empty().boxed()
         }
-        async fn list_with_delimiter(&self, _: Option<&object_store::path::Path>) -> ObjectStoreResult<ListResult> {
-            Ok(ListResult { common_prefixes: vec![], objects: vec![] })
+        async fn list_with_delimiter(
+            &self,
+            _: Option<&object_store::path::Path>,
+        ) -> ObjectStoreResult<ListResult> {
+            Ok(ListResult {
+                common_prefixes: vec![],
+                objects: vec![],
+            })
         }
-        async fn copy(&self, _: &object_store::path::Path, _: &object_store::path::Path) -> ObjectStoreResult<()> {
-            Err(object_store::Error::Generic { store: "AlwaysFailStore", source: "fail".into() })
+        async fn copy(
+            &self,
+            _: &object_store::path::Path,
+            _: &object_store::path::Path,
+        ) -> ObjectStoreResult<()> {
+            Err(object_store::Error::Generic {
+                store: "AlwaysFailStore",
+                source: "fail".into(),
+            })
         }
-        async fn copy_if_not_exists(&self, _: &object_store::path::Path, _: &object_store::path::Path) -> ObjectStoreResult<()> {
-            Err(object_store::Error::Generic { store: "AlwaysFailStore", source: "fail".into() })
+        async fn copy_if_not_exists(
+            &self,
+            _: &object_store::path::Path,
+            _: &object_store::path::Path,
+        ) -> ObjectStoreResult<()> {
+            Err(object_store::Error::Generic {
+                store: "AlwaysFailStore",
+                source: "fail".into(),
+            })
         }
     }
-
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
@@ -2777,9 +3147,7 @@ async fn test_bottomless_flush_failure_recovery() {
 
     // Write 3 blocks
     for i in 0u8..3 {
-        cache
-            .write(i as u64 * 4096, &vec![i + 0x70; 4096])
-            .unwrap();
+        cache.write(i as u64 * 4096, &vec![i + 0x70; 4096]).unwrap();
     }
 
     // Flush should fail (S3 upload rejected)
@@ -2809,7 +3177,9 @@ async fn test_bottomless_flush_failure_recovery() {
         assert!(
             buf.iter().all(|&b| b == i + 0x70),
             "block {} should have 0x{:02x} after failure recovery, got 0x{:02x}",
-            i, i + 0x70, buf[0],
+            i,
+            i + 0x70,
+            buf[0],
         );
     }
 
@@ -2846,10 +3216,7 @@ async fn test_promote_syncing_blocks_silent_skip_when_ff_none() {
     // Simulate flush phase 1: rotate (DIRTY→SYNCING)
     let snapshot = h.cache.rotate_and_snapshot().unwrap();
     assert_eq!(snapshot, vec![0], "block 0 should be claimed");
-    assert_eq!(
-        h.cache.inner.state_map.get(0),
-        SparseBlockState::SYNCING
-    );
+    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::SYNCING);
 
     // Simulate flush completion (what flush.rs:887-897 does after S3 upload):
     // 1. SYNCING→NOT_PRESENT (evict)
@@ -2901,8 +3268,11 @@ async fn test_promote_syncing_blocks_silent_skip_when_ff_none() {
     // preventing the corrupt pwrite from happening.
     //
     // Reset block to NOT_PRESENT for part 2:
-    let _ = h.cache.inner.state_map.cas(0,
-        SparseBlockState::DIRTY, SparseBlockState::NOT_PRESENT);
+    let _ = h
+        .cache
+        .inner
+        .state_map
+        .cas(0, SparseBlockState::DIRTY, SparseBlockState::NOT_PRESENT);
     let df = h.cache.inner.data_file.read();
     let result = h.cache.inner.promote_syncing_blocks(&df, 0, 0, true);
     assert!(
@@ -2945,18 +3315,32 @@ async fn test_promote_does_not_zero_not_present_when_ff_stale() {
     let snap = h.cache.rotate_and_snapshot().unwrap();
     assert_eq!(snap, vec![0]);
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
-    h.cache.inner.flushing_active.store(false, Ordering::Release);
+    h.cache
+        .inner
+        .flushing_active
+        .store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
-    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    assert_eq!(
+        h.cache.inner.state_map.get(0),
+        SparseBlockState::NOT_PRESENT
+    );
 
     // A NEW flush begins on an unrelated block: block 1 is written and rotated.
     // The resulting flushing file holds 0xBB at block 1 and SPARSE ZEROS at
     // block 0 — block 0 was not part of this generation.
-    h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
+    h.cache
+        .write(block_size as u64, &vec![0xBB_u8; block_size])
+        .unwrap();
     let snap2 = h.cache.rotate_and_snapshot().unwrap();
     assert_eq!(snap2, vec![1], "only block 1 is claimed by this flush");
-    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
-    assert!(h.cache.inner.flushing_file.lock().is_some(), "flushing file exists");
+    assert_eq!(
+        h.cache.inner.state_map.get(0),
+        SparseBlockState::NOT_PRESENT
+    );
+    assert!(
+        h.cache.inner.flushing_file.lock().is_some(),
+        "flushing file exists"
+    );
 
     // require_promotion=true (the ublk backfill safety net): promote must NOT
     // trust the stale zeros — it must return BlockEvicted so the caller refetches
@@ -2981,7 +3365,10 @@ async fn test_promote_does_not_zero_not_present_when_ff_stale() {
     {
         let df = h.cache.inner.data_file.read();
         let result = h.cache.inner.promote_syncing_blocks(&df, 0, 0, false);
-        assert!(result.is_ok(), "require_promotion=false must skip, not error");
+        assert!(
+            result.is_ok(),
+            "require_promotion=false must skip, not error"
+        );
         assert_eq!(
             h.cache.inner.state_map.get(0),
             SparseBlockState::NOT_PRESENT,
@@ -3100,15 +3487,26 @@ async fn zc_promote_waiter_must_recheck_after_holder_bails() {
     h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
-    h.cache.inner.flushing_active.store(false, Ordering::Release);
+    h.cache
+        .inner
+        .flushing_active
+        .store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
-    h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
+    h.cache
+        .write(block_size as u64, &vec![0xBB_u8; block_size])
+        .unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![1]);
-    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    assert_eq!(
+        h.cache.inner.state_map.get(0),
+        SparseBlockState::NOT_PRESENT
+    );
     assert!(h.cache.inner.flushing_file.lock().is_some());
 
     // Become the "holder that will bail": claim block 0's promote slot.
-    assert!(h.cache.inner.promote_claim.try_claim(0), "test claims block 0");
+    assert!(
+        h.cache.inner.promote_claim.try_claim(0),
+        "test claims block 0"
+    );
 
     // The waiter: a concurrent sub-block ZC promote of the same block. It
     // must lose try_claim and park until we release.
@@ -3209,7 +3607,10 @@ async fn uc_write_eviction_check_bails_on_inflight_materialization() {
     drop(claim);
     // Claim free: CLEAN is zero-prior-valid — the write proceeds.
     let res = h.cache.write_with_eviction_check(0, &[0xCC; 4096]);
-    assert!(res.is_ok(), "write over CLEAN with free claim must proceed, got: {res:?}");
+    assert!(
+        res.is_ok(),
+        "write over CLEAN with free claim must proceed, got: {res:?}"
+    );
 }
 
 /// `write_materialized` must ABORT (Ok(false)) when the materialization
@@ -3230,18 +3631,36 @@ async fn write_materialized_aborts_on_stolen_claim() {
     // Steal: a guest write commits while our "fetch" is in flight — the
     // commit path (`wal_append_and_mark_dirty`) dirties any non-DIRTY block.
     let guest = vec![0xD7_u8; block_size];
-    h.cache.inner.data_file.read().write_all_at(&guest, 0).unwrap();
-    assert!(h.cache.inner.state_map.cas(0, SparseBlockState::CLEAN, SparseBlockState::DIRTY).is_ok());
+    h.cache
+        .inner
+        .data_file
+        .read()
+        .write_all_at(&guest, 0)
+        .unwrap();
+    assert!(
+        h.cache
+            .inner
+            .state_map
+            .cas(0, SparseBlockState::CLEAN, SparseBlockState::DIRTY)
+            .is_ok()
+    );
 
     // Our stale pre-image must NOT land.
     let stale = vec![0x11_u8; block_size];
-    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
+    claim
+        .advance(glidefs_kernels::preimage::MEv::Fetch)
+        .unwrap();
     let landed = h.cache.write_materialized(0, &stale, &claim).unwrap();
     assert!(!landed, "write_materialized must abort on a stolen claim");
     drop(claim);
 
     let mut buf = vec![0u8; block_size];
-    h.cache.inner.data_file.read().read_exact_at(&mut buf, 0).unwrap();
+    h.cache
+        .inner
+        .data_file
+        .read()
+        .read_exact_at(&mut buf, 0)
+        .unwrap();
     assert!(
         buf.iter().all(|&b| b == 0xD7),
         "guest data must survive — stale pre-image must not have landed"
@@ -3253,7 +3672,9 @@ async fn write_materialized_aborts_on_stolen_claim() {
         .cache
         .claim_block_for_materialization_leaked(1)
         .expect("claim should win on a NOT_PRESENT block");
-    claim2.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
+    claim2
+        .advance(glidefs_kernels::preimage::MEv::Fetch)
+        .unwrap();
     let landed = h
         .cache
         .write_materialized(block_size as u64, &vec![0x22_u8; block_size], &claim2)
@@ -3287,10 +3708,28 @@ async fn write_materialized_aborts_when_block_was_reclaimed() {
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::CLEAN);
 
     // While M fetches: a guest write steals the block and commits...
-    assert!(h.cache.inner.state_map.cas(0, SparseBlockState::CLEAN, SparseBlockState::DIRTY).is_ok());
+    assert!(
+        h.cache
+            .inner
+            .state_map
+            .cas(0, SparseBlockState::CLEAN, SparseBlockState::DIRTY)
+            .is_ok()
+    );
     // ...a flush uploads it to S3 and evicts it...
-    assert!(h.cache.inner.state_map.cas(0, SparseBlockState::DIRTY, SparseBlockState::SYNCING).is_ok());
-    assert!(h.cache.inner.state_map.cas(0, SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT).is_ok());
+    assert!(
+        h.cache
+            .inner
+            .state_map
+            .cas(0, SparseBlockState::DIRTY, SparseBlockState::SYNCING)
+            .is_ok()
+    );
+    assert!(
+        h.cache
+            .inner
+            .state_map
+            .cas(0, SparseBlockState::SYNCING, SparseBlockState::NOT_PRESENT)
+            .is_ok()
+    );
     // ...and a LATER writer claims the now-NOT_PRESENT block the way the ublk
     // ZC `pre_write` does (mark present, land the bytes afterwards).
     h.cache.inner.set_present(0);
@@ -3300,11 +3739,18 @@ async fn write_materialized_aborts_when_block_was_reclaimed() {
         "the later writer's claim must have taken the block"
     );
     let guest = vec![0xD7_u8; block_size];
-    h.cache.inner.data_file.read().write_all_at(&guest, 0).unwrap();
+    h.cache
+        .inner
+        .data_file
+        .read()
+        .write_all_at(&guest, 0)
+        .unwrap();
 
     // M's fetch finally completes. Its pre-image is stale — it must not land.
     let stale = vec![0x11_u8; block_size];
-    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
+    claim
+        .advance(glidefs_kernels::preimage::MEv::Fetch)
+        .unwrap();
     let landed = h.cache.write_materialized(0, &stale, &claim).unwrap();
     assert!(
         !landed,
@@ -3313,12 +3759,20 @@ async fn write_materialized_aborts_when_block_was_reclaimed() {
 
     // The error path must not knock the later writer's claim back to
     // NOT_PRESENT either — that would strand its in-flight data write.
-    assert!(!claim.unclaim(), "unclaim must not revert a later writer's claim");
+    assert!(
+        !claim.unclaim(),
+        "unclaim must not revert a later writer's claim"
+    );
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::CLEAN);
     drop(claim);
 
     let mut buf = vec![0u8; block_size];
-    h.cache.inner.data_file.read().read_exact_at(&mut buf, 0).unwrap();
+    h.cache
+        .inner
+        .data_file
+        .read()
+        .read_exact_at(&mut buf, 0)
+        .unwrap();
     assert!(
         buf.iter().all(|&b| b == 0xD7),
         "the later writer's data must survive — stale pre-image must not have landed"
@@ -3530,11 +3984,17 @@ async fn test_flush_recovery_skipped_block_stays_syncing() {
     // Verify the recovered blocks actually have correct data in active file
     for &(idx, fill) in &[(0usize, 0x70u8), (2usize, 0x72u8)] {
         let mut buf = vec![0u8; 4096];
-        cache.inner.data_file.read().read_exact_at(&mut buf, idx as u64 * 4096).unwrap();
+        cache
+            .inner
+            .data_file
+            .read()
+            .read_exact_at(&mut buf, idx as u64 * 4096)
+            .unwrap();
         assert!(
             buf.iter().all(|&b| b == fill),
             "block {} should have 0x{:02x} after recovery",
-            idx, fill,
+            idx,
+            fill,
         );
     }
 }
@@ -3552,9 +4012,8 @@ async fn test_flush_recovery_skipped_block_stays_syncing() {
 async fn test_flush_failure_does_not_block_subsequent_flush() {
     use async_trait::async_trait;
     use object_store::{
-        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore as ObjStore, PutMultipartOptions, PutOptions, PutPayload,
-        PutResult, Result as ObjectStoreResult,
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -3572,25 +4031,38 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
     #[async_trait]
     impl ObjStore for ToggleStore {
         async fn put_opts(
-            &self, p: &object_store::path::Path, d: PutPayload, o: PutOptions,
+            &self,
+            p: &object_store::path::Path,
+            d: PutPayload,
+            o: PutOptions,
         ) -> ObjectStoreResult<PutResult> {
             if self.fail.load(Ordering::Relaxed) {
-                Err(object_store::Error::Generic { store: "ToggleStore", source: "fail".into() })
+                Err(object_store::Error::Generic {
+                    store: "ToggleStore",
+                    source: "fail".into(),
+                })
             } else {
                 self.inner.put_opts(p, d, o).await
             }
         }
         async fn put_multipart_opts(
-            &self, p: &object_store::path::Path, o: PutMultipartOptions,
+            &self,
+            p: &object_store::path::Path,
+            o: PutMultipartOptions,
         ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
             if self.fail.load(Ordering::Relaxed) {
-                Err(object_store::Error::Generic { store: "ToggleStore", source: "fail".into() })
+                Err(object_store::Error::Generic {
+                    store: "ToggleStore",
+                    source: "fail".into(),
+                })
             } else {
                 self.inner.put_multipart_opts(p, o).await
             }
         }
         async fn get_opts(
-            &self, p: &object_store::path::Path, o: GetOptions,
+            &self,
+            p: &object_store::path::Path,
+            o: GetOptions,
         ) -> ObjectStoreResult<GetResult> {
             self.inner.get_opts(p, o).await
         }
@@ -3598,22 +4070,28 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
             self.inner.delete(p).await
         }
         fn list(
-            &self, p: Option<&object_store::path::Path>,
+            &self,
+            p: Option<&object_store::path::Path>,
         ) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
             self.inner.list(p)
         }
         async fn list_with_delimiter(
-            &self, p: Option<&object_store::path::Path>,
+            &self,
+            p: Option<&object_store::path::Path>,
         ) -> ObjectStoreResult<ListResult> {
             self.inner.list_with_delimiter(p).await
         }
         async fn copy(
-            &self, a: &object_store::path::Path, b: &object_store::path::Path,
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
         ) -> ObjectStoreResult<()> {
             self.inner.copy(a, b).await
         }
         async fn copy_if_not_exists(
-            &self, a: &object_store::path::Path, b: &object_store::path::Path,
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
         ) -> ObjectStoreResult<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
@@ -3637,7 +4115,9 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
 
     // Write 3 blocks.
     for i in 0u8..3 {
@@ -3676,9 +4156,11 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
     let (stats, _) = cache
         .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
         .await
-        .expect("second flush must succeed after S3 recovery — \
+        .expect(
+            "second flush must succeed after S3 recovery — \
                  if this fails with 0 packs, the stranded flushing file \
-                 is blocking future flushes (liveness bug)");
+                 is blocking future flushes (liveness bug)",
+        );
 
     assert!(
         stats.packs_uploaded > 0,
@@ -3703,8 +4185,8 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
 async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     use async_trait::async_trait;
     use object_store::{
-        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore, PutMultipartOptions, PutOptions,
-        PutPayload, PutResult, Result as ObjectStoreResult,
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -3721,48 +4203,95 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     }
     #[async_trait]
     impl ObjStore for ManifestToggleStore {
-        async fn put_opts(&self, p: &object_store::path::Path, d: PutPayload, o: PutOptions) -> ObjectStoreResult<PutResult> {
+        async fn put_opts(
+            &self,
+            p: &object_store::path::Path,
+            d: PutPayload,
+            o: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
             if self.fail.load(Ordering::Relaxed) && p.as_ref().contains("/h/") {
-                Err(object_store::Error::Generic { store: "ManifestToggleStore", source: "fail".into() })
+                Err(object_store::Error::Generic {
+                    store: "ManifestToggleStore",
+                    source: "fail".into(),
+                })
             } else {
                 self.inner.put_opts(p, d, o).await
             }
         }
-        async fn put_multipart_opts(&self, p: &object_store::path::Path, o: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(p, o).await
         }
-        async fn get_opts(&self, p: &object_store::path::Path, o: GetOptions) -> ObjectStoreResult<GetResult> {
+        async fn get_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: GetOptions,
+        ) -> ObjectStoreResult<GetResult> {
             self.inner.get_opts(p, o).await
         }
         async fn delete(&self, p: &object_store::path::Path) -> ObjectStoreResult<()> {
             self.inner.delete(p).await
         }
-        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        fn list(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
             self.inner.list(p)
         }
-        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> ObjectStoreResult<ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> ObjectStoreResult<ListResult> {
             self.inner.list_with_delimiter(p).await
         }
-        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> {
+        async fn copy(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+        ) -> ObjectStoreResult<()> {
             self.inner.copy(a, b).await
         }
-        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> {
+        async fn copy_if_not_exists(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+        ) -> ObjectStoreResult<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
     }
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
-    let toggle = Arc::new(ManifestToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
+    let toggle = Arc::new(ManifestToggleStore {
+        inner: InMemory::new(),
+        fail: AtomicBool::new(false),
+    });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let content_store =
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        1024 * 1024,
+        4096,
+    )));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     let heads = content_store.heads().unwrap();
     let blank = volume_manifest.read().serialize().unwrap();
-    match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+    match heads
+        .create_unheld(
+            "test",
+            0,
+            crate::head::HeadLife::Live,
+            Bytes::from_static(b"{}"),
+            blank.into(),
+        )
+        .await
+        .unwrap()
+    {
         crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
         _ => panic!("fresh volume"),
     }
@@ -3773,10 +4302,20 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
 
     // Two flushes with the manifest PUT failing. The first uploads the pack and appends it to the in-memory manifest; the second finds it there.
     for round in 0..2 {
-        let r = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await;
-        assert!(r.is_err(), "round {round}: the manifest PUT fails, so the flush fails");
+        let r = cache
+            .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+            .await;
+        assert!(
+            r.is_err(),
+            "round {round}: the manifest PUT fails, so the flush fails"
+        );
         let stored_packs: usize = match stored_manifest(&content_store, "test").await {
-            Some((data, _)) => VolumeManifest::deserialize(&data).unwrap().chunks.values().map(|e| e.packs.len()).sum(),
+            Some((data, _)) => VolumeManifest::deserialize(&data)
+                .unwrap()
+                .chunks
+                .values()
+                .map(|e| e.packs.len())
+                .sum(),
             None => 0,
         };
         for i in 0usize..3 {
@@ -3787,7 +4326,10 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
             );
         }
     }
-    assert!(cache.manifest_ahead(&volume_manifest), "the in-memory manifest is ahead of the stored one");
+    assert!(
+        cache.manifest_ahead(&volume_manifest),
+        "the in-memory manifest is ahead of the stored one"
+    );
 
     // The store recovers: the next flush PUTs the manifest, lands, and evicts.
     toggle.fail.store(false, Ordering::Relaxed);
@@ -3796,11 +4338,21 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
         .await
         .expect("the flush lands once the manifest PUT does");
     assert!(!cache.manifest_ahead(&volume_manifest));
-    let (data, _) = stored_manifest(&content_store, "test").await.expect("the manifest is stored");
+    let (data, _) = stored_manifest(&content_store, "test")
+        .await
+        .expect("the manifest is stored");
     let stored = VolumeManifest::deserialize(&data).unwrap();
-    assert_eq!(stored.chunks, volume_manifest.read().chunks, "the stored manifest names every pack the in-memory one does");
+    assert_eq!(
+        stored.chunks,
+        volume_manifest.read().chunks,
+        "the stored manifest names every pack the in-memory one does"
+    );
     for i in 0usize..3 {
-        assert_eq!(cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT, "block {i} is evicted after the landed PUT");
+        assert_eq!(
+            cache.inner.state_map.get(i),
+            SparseBlockState::NOT_PRESENT,
+            "block {i} is evicted after the landed PUT"
+        );
     }
 }
 
@@ -3811,8 +4363,8 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
 async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     use async_trait::async_trait;
     use object_store::{
-        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore, PutMultipartOptions, PutOptions,
-        PutPayload, PutResult, Result as ObjectStoreResult,
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -3829,53 +4381,95 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     }
     #[async_trait]
     impl ObjStore for ToggleStore {
-        async fn put_opts(&self, p: &object_store::path::Path, d: PutPayload, o: PutOptions) -> ObjectStoreResult<PutResult> {
+        async fn put_opts(
+            &self,
+            p: &object_store::path::Path,
+            d: PutPayload,
+            o: PutOptions,
+        ) -> ObjectStoreResult<PutResult> {
             if self.fail.load(Ordering::Relaxed) {
-                Err(object_store::Error::Generic { store: "ToggleStore", source: "fail".into() })
+                Err(object_store::Error::Generic {
+                    store: "ToggleStore",
+                    source: "fail".into(),
+                })
             } else {
                 self.inner.put_opts(p, d, o).await
             }
         }
-        async fn put_multipart_opts(&self, p: &object_store::path::Path, o: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: PutMultipartOptions,
+        ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
             if self.fail.load(Ordering::Relaxed) {
-                Err(object_store::Error::Generic { store: "ToggleStore", source: "fail".into() })
+                Err(object_store::Error::Generic {
+                    store: "ToggleStore",
+                    source: "fail".into(),
+                })
             } else {
                 self.inner.put_multipart_opts(p, o).await
             }
         }
-        async fn get_opts(&self, p: &object_store::path::Path, o: GetOptions) -> ObjectStoreResult<GetResult> {
+        async fn get_opts(
+            &self,
+            p: &object_store::path::Path,
+            o: GetOptions,
+        ) -> ObjectStoreResult<GetResult> {
             self.inner.get_opts(p, o).await
         }
         async fn delete(&self, p: &object_store::path::Path) -> ObjectStoreResult<()> {
             self.inner.delete(p).await
         }
-        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        fn list(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
             self.inner.list(p)
         }
-        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> ObjectStoreResult<ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&object_store::path::Path>,
+        ) -> ObjectStoreResult<ListResult> {
             self.inner.list_with_delimiter(p).await
         }
-        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> {
+        async fn copy(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+        ) -> ObjectStoreResult<()> {
             self.inner.copy(a, b).await
         }
-        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> {
+        async fn copy_if_not_exists(
+            &self,
+            a: &object_store::path::Path,
+            b: &object_store::path::Path,
+        ) -> ObjectStoreResult<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
     }
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
-    let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
+    let toggle = Arc::new(ToggleStore {
+        inner: InMemory::new(),
+        fail: AtomicBool::new(false),
+    });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let content_store =
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        1024 * 1024,
+        4096,
+    )));
     let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
     let metrics = crate::block::metrics::ExportMetrics::new();
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
     for i in 0u8..3 {
         cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
     }
@@ -3883,41 +4477,81 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     // Both faults: the upload fails and block 1 cannot be copied back to the SSD.
     toggle.fail.store(true, Ordering::Relaxed);
     cache.inner.copy_fault.lock().push(1);
-    let err = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap_err();
-    assert!(matches!(err, CacheError::FlushStranded { blocks: 1 }), "the flush says a block is stranded: {err}");
+    let err = cache
+        .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CacheError::FlushStranded { blocks: 1 }),
+        "the flush says a block is stranded: {err}"
+    );
 
     // Block 1 is kept: SYNCING, its data in the flushing file, which stays. Blocks 0 and 2 were given back.
-    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING, "a stranded block is never marked NOT_PRESENT");
+    assert_eq!(
+        cache.inner.state_map.get(1),
+        SparseBlockState::SYNCING,
+        "a stranded block is never marked NOT_PRESENT"
+    );
     assert!(cache.inner.flushing_file.lock().is_some());
     assert!(config.flushing_path().exists());
     assert_eq!(cache.inner.state_map.get(0), SparseBlockState::DIRTY);
     assert_eq!(cache.inner.state_map.get(2), SparseBlockState::DIRTY);
     for i in 0u8..3 {
         let got = cache
-            .read(i as u64 * 4096, 4096, &clean_cache, &pack_index_cache, &volume_manifest, &content_store, &metrics)
+            .read(
+                i as u64 * 4096,
+                4096,
+                &clean_cache,
+                &pack_index_cache,
+                &volume_manifest,
+                &content_store,
+                &metrics,
+            )
             .await
             .unwrap();
-        assert!(got.iter().all(|&b| b == i + 0xA0), "block {i} reads back what the guest wrote");
+        assert!(
+            got.iter().all(|&b| b == i + 0xA0),
+            "block {i} reads back what the guest wrote"
+        );
     }
 
     // The fault persists: the next flush fails the same way and still drops nothing.
-    assert!(cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.is_err());
+    assert!(
+        cache
+            .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+            .await
+            .is_err()
+    );
     assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
 
     // The faults clear: the next flush copies block 1 back, stores every block, and they read back.
     toggle.fail.store(false, Ordering::Relaxed);
     cache.inner.copy_fault.lock().clear();
-    cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.expect("the flush succeeds once the faults clear");
+    cache
+        .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+        .await
+        .expect("the flush succeeds once the faults clear");
     for i in 0usize..3 {
         assert_eq!(cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT);
     }
     assert!(!config.flushing_path().exists());
     for i in 0u8..3 {
         let got = cache
-            .read(i as u64 * 4096, 4096, &clean_cache, &pack_index_cache, &volume_manifest, &content_store, &metrics)
+            .read(
+                i as u64 * 4096,
+                4096,
+                &clean_cache,
+                &pack_index_cache,
+                &volume_manifest,
+                &content_store,
+                &metrics,
+            )
             .await
             .unwrap();
-        assert!(got.iter().all(|&b| b == i + 0xA0), "block {i} reads back from the store");
+        assert!(
+            got.iter().all(|&b| b == i + 0xA0),
+            "block {i} reads back from the store"
+        );
     }
 }
 
@@ -3938,12 +4572,18 @@ async fn test_cross_flush_dedup_same_offset_same_content() {
     // Write identical content to block 0 again, flush.
     h.cache.write(0, &vec![0xAA; 128 * 1024]).unwrap();
     let stats2 = h.flush().await;
-    assert_eq!(stats2.blocks_cross_deduped, 1, "same content at same offset");
+    assert_eq!(
+        stats2.blocks_cross_deduped, 1,
+        "same content at same offset"
+    );
     assert_eq!(stats2.packs_uploaded, 0, "no pack needed");
 
     // Read returns correct data.
     let data = h.read(0, 128 * 1024).await;
-    assert!(data.iter().all(|&b| b == 0xAA), "read must return written data");
+    assert!(
+        data.iter().all(|&b| b == 0xAA),
+        "read must return written data"
+    );
 }
 
 /// Same offset, different content → NOT deduped, new pack created.
@@ -3958,11 +4598,17 @@ async fn test_cross_flush_dedup_same_offset_different_content() {
     // Write DIFFERENT content to block 0.
     h.cache.write(0, &vec![0xBB; 128 * 1024]).unwrap();
     let stats2 = h.flush().await;
-    assert_eq!(stats2.blocks_cross_deduped, 0, "different content must not dedup");
+    assert_eq!(
+        stats2.blocks_cross_deduped, 0,
+        "different content must not dedup"
+    );
     assert!(stats2.packs_uploaded > 0, "new content needs a pack");
 
     let data = h.read(0, 128 * 1024).await;
-    assert!(data.iter().all(|&b| b == 0xBB), "read must return newest data");
+    assert!(
+        data.iter().all(|&b| b == 0xBB),
+        "read must return newest data"
+    );
 }
 
 /// Zero block at offset with no prior entry → cross-deduped (reads return
@@ -3974,8 +4620,14 @@ async fn test_cross_flush_dedup_zero_no_prior_entry() {
     // Write zeros to block 0 (no prior pack exists for this chunk).
     h.cache.write(0, &vec![0u8; 128 * 1024]).unwrap();
     let stats = h.flush().await;
-    assert_eq!(stats.blocks_cross_deduped, 1, "zero block with no prior entry");
-    assert_eq!(stats.packs_uploaded, 0, "no pack needed for redundant zeros");
+    assert_eq!(
+        stats.blocks_cross_deduped, 1,
+        "zero block with no prior entry"
+    );
+    assert_eq!(
+        stats.packs_uploaded, 0,
+        "no pack needed for redundant zeros"
+    );
 
     // Read returns zeros.
     let data = h.read(0, 128 * 1024).await;
@@ -3996,12 +4648,18 @@ async fn test_cross_flush_dedup_zero_overrides_nonzero() {
     // Write zeros to block 0 — must create tombstone.
     h.cache.write(0, &vec![0u8; 128 * 1024]).unwrap();
     let stats2 = h.flush().await;
-    assert_eq!(stats2.blocks_cross_deduped, 0, "zero over non-zero must not dedup");
+    assert_eq!(
+        stats2.blocks_cross_deduped, 0,
+        "zero over non-zero must not dedup"
+    );
     assert!(stats2.packs_uploaded > 0, "tombstone pack needed");
 
     // Read returns zeros (tombstone overrides prior data).
     let data = h.read(0, 128 * 1024).await;
-    assert!(data.iter().all(|&b| b == 0), "read must return zeros after tombstone");
+    assert!(
+        data.iter().all(|&b| b == 0),
+        "read must return zeros after tombstone"
+    );
 }
 
 /// Mixed: some blocks deduped, some not → only new blocks in pack.
@@ -4011,16 +4669,20 @@ async fn test_cross_flush_dedup_partial() {
 
     // Write blocks 0-2 with unique data, flush.
     for i in 0u8..3 {
-        h.cache.write(i as u64 * 128 * 1024, &vec![i + 1; 128 * 1024]).unwrap();
+        h.cache
+            .write(i as u64 * 128 * 1024, &vec![i + 1; 128 * 1024])
+            .unwrap();
     }
     let stats1 = h.flush().await;
     assert_eq!(stats1.blocks_claimed, 3);
     assert!(stats1.packs_uploaded > 0);
 
     // Rewrite: block 0 same content, block 1 different, block 2 same.
-    h.cache.write(0, &vec![1u8; 128 * 1024]).unwrap();       // same → dedup
+    h.cache.write(0, &vec![1u8; 128 * 1024]).unwrap(); // same → dedup
     h.cache.write(128 * 1024, &vec![99u8; 128 * 1024]).unwrap(); // different → upload
-    h.cache.write(2 * 128 * 1024, &vec![3u8; 128 * 1024]).unwrap(); // same → dedup
+    h.cache
+        .write(2 * 128 * 1024, &vec![3u8; 128 * 1024])
+        .unwrap(); // same → dedup
     let stats2 = h.flush().await;
     assert_eq!(stats2.blocks_cross_deduped, 2, "blocks 0 and 2 deduped");
     assert!(stats2.packs_uploaded > 0, "block 1 needs a pack");
@@ -4049,7 +4711,10 @@ async fn test_content_addressed_pack_id_dedup() {
     let stats2 = h.flush().await;
     assert_eq!(stats2.blocks_cross_deduped, 1);
     assert_eq!(stats2.packs_uploaded, 0);
-    assert_eq!(stats2.packs_skipped, 0, "no pack built → nothing to skip at pack level");
+    assert_eq!(
+        stats2.packs_skipped, 0,
+        "no pack built → nothing to skip at pack level"
+    );
 }
 
 /// Three sequential flushes: verify dedup state propagates across
@@ -4066,17 +4731,27 @@ async fn test_cross_flush_dedup_three_sequential_flushes() {
     assert_eq!(s1.blocks_cross_deduped, 0);
 
     // Flush 2: write block 2 (new) + rewrite block 0 (same content).
-    h.cache.write(2 * 128 * 1024, &vec![0xCC; 128 * 1024]).unwrap();
+    h.cache
+        .write(2 * 128 * 1024, &vec![0xCC; 128 * 1024])
+        .unwrap();
     h.cache.write(0, &vec![0xAA; 128 * 1024]).unwrap(); // same as flush 1
     let s2 = h.flush().await;
-    assert_eq!(s2.blocks_cross_deduped, 1, "block 0 deduped against flush 1");
+    assert_eq!(
+        s2.blocks_cross_deduped, 1,
+        "block 0 deduped against flush 1"
+    );
     assert!(s2.packs_uploaded > 0, "block 2 is new");
 
     // Flush 3: rewrite blocks 1 and 2 with same content.
     h.cache.write(128 * 1024, &vec![0xBB; 128 * 1024]).unwrap(); // same as flush 1
-    h.cache.write(2 * 128 * 1024, &vec![0xCC; 128 * 1024]).unwrap(); // same as flush 2
+    h.cache
+        .write(2 * 128 * 1024, &vec![0xCC; 128 * 1024])
+        .unwrap(); // same as flush 2
     let s3 = h.flush().await;
-    assert_eq!(s3.blocks_cross_deduped, 2, "both deduped against prior flushes");
+    assert_eq!(
+        s3.blocks_cross_deduped, 2,
+        "both deduped against prior flushes"
+    );
     assert_eq!(s3.packs_uploaded, 0, "no new content");
 
     // All reads correct.
@@ -4102,7 +4777,10 @@ async fn test_cross_flush_dedup_tombstone_lifecycle() {
     // Flush 2: zero → tombstone (different hash from prior entry).
     h.cache.write(0, &vec![0u8; 128 * 1024]).unwrap();
     let s2 = h.flush().await;
-    assert_eq!(s2.blocks_cross_deduped, 0, "zero over non-zero needs tombstone");
+    assert_eq!(
+        s2.blocks_cross_deduped, 0,
+        "zero over non-zero needs tombstone"
+    );
     assert!(s2.packs_uploaded > 0, "tombstone pack uploaded");
     let d = h.read(0, 128 * 1024).await;
     assert!(d.iter().all(|&b| b == 0), "reads zeros after tombstone");
@@ -4110,7 +4788,10 @@ async fn test_cross_flush_dedup_tombstone_lifecycle() {
     // Flush 3: zero again → should dedup against the tombstone.
     h.cache.write(0, &vec![0u8; 128 * 1024]).unwrap();
     let s3 = h.flush().await;
-    assert_eq!(s3.blocks_cross_deduped, 1, "zero deduped against existing tombstone");
+    assert_eq!(
+        s3.blocks_cross_deduped, 1,
+        "zero deduped against existing tombstone"
+    );
     assert_eq!(s3.packs_uploaded, 0, "no pack needed");
     let d = h.read(0, 128 * 1024).await;
     assert!(d.iter().all(|&b| b == 0), "still reads zeros");
@@ -4137,7 +4818,10 @@ async fn test_cross_flush_dedup_cold_read_from_s3() {
     // Block is now NOT_PRESENT (evicted after flush).
     // Read must resolve through pack index → S3.
     let data = h.read(0, 128 * 1024).await;
-    assert!(data.iter().all(|&b| b == 0x42), "cold read from S3 after dedup must return correct data");
+    assert!(
+        data.iter().all(|&b| b == 0x42),
+        "cold read from S3 after dedup must return correct data"
+    );
 }
 
 /// End-to-end zstd: the production flush path compresses with zstd, uploads to
@@ -4173,11 +4857,19 @@ async fn test_zstd_flush_and_cold_read_from_s3() {
             .get_chunk_block(0, pack_id, PACK_HEADER_SIZE, 4)
             .await
             .unwrap();
-        assert_eq!(&frame[..], &ZSTD_MAGIC, "level {level}: stored pack must be zstd-framed");
+        assert_eq!(
+            &frame[..],
+            &ZSTD_MAGIC,
+            "level {level}: stored pack must be zstd-framed"
+        );
 
         // Evicted after flush → cold read: pack-index → S3 → decompress_block.
         let data = h.read(0, 128 * 1024).await;
-        assert_eq!(&data[..], &block[..], "level {level}: cold zstd read-back mismatch");
+        assert_eq!(
+            &data[..],
+            &block[..],
+            "level {level}: cold zstd read-back mismatch"
+        );
     }
 }
 
@@ -4189,7 +4881,8 @@ async fn test_mixed_codec_across_flushes_cold_read() {
     let h = V2Harness::with_config(128 * 1024 * 4, 128 * 1024).await;
 
     // Flush block 0 as legacy LZ4.
-    h.cache.set_compression_level(crate::block::block_map::COMPRESSION_LZ4);
+    h.cache
+        .set_compression_level(crate::block::block_map::COMPRESSION_LZ4);
     let b0 = vec![0xAB; 128 * 1024];
     h.cache.write(0, &b0).unwrap();
     assert!(h.flush().await.packs_uploaded > 0);
@@ -4201,8 +4894,16 @@ async fn test_mixed_codec_across_flushes_cold_read() {
     assert!(h.flush().await.packs_uploaded > 0);
 
     // Both cold-read correctly via per-block codec auto-detection.
-    assert_eq!(&h.read(0, 128 * 1024).await[..], &b0[..], "legacy LZ4 block");
-    assert_eq!(&h.read(128 * 1024, 128 * 1024).await[..], &b1[..], "zstd block");
+    assert_eq!(
+        &h.read(0, 128 * 1024).await[..],
+        &b0[..],
+        "legacy LZ4 block"
+    );
+    assert_eq!(
+        &h.read(128 * 1024, 128 * 1024).await[..],
+        &b1[..],
+        "zstd block"
+    );
 }
 
 /// T14 root cause: a ZC write over a page that already has a write-time CRC
@@ -4224,16 +4925,30 @@ async fn zc_overwrite_of_user_copy_page_does_not_leave_stale_crc() {
         let df = h.cache.inner.data_file.read();
         let promoted = h.cache.zc_promote_for_write_with(&df, 0, 4096).unwrap();
         df.write_all_at(&vec![0xBBu8; 4096], 0).unwrap(); // kernel WRITE_FIXED
-        h.cache.commit_after_zc_write_with(&df, promoted.kernel_landed(), 0, 4096).unwrap();
+        h.cache
+            .commit_after_zc_write_with(&df, promoted.kernel_landed(), 0, 4096)
+            .unwrap();
     }
 
     let (stats, _) = h
         .cache
-        .flush_packs(&h.content_store, &h.pack_index_cache, &h.volume_manifest, None)
+        .flush_packs(
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            None,
+        )
         .await
         .unwrap();
-    assert_eq!(stats.blocks_crc_mismatched, 0, "ZC overwrite must not trip a stale CRC");
-    assert_eq!(h.cache.dirty_block_count(), 0, "block must be flushed, not skipped");
+    assert_eq!(
+        stats.blocks_crc_mismatched, 0,
+        "ZC overwrite must not trip a stale CRC"
+    );
+    assert_eq!(
+        h.cache.dirty_block_count(),
+        0,
+        "block must be flushed, not skipped"
+    );
 }
 
 /// T14 part 1: a flush that skipped a block for CRC mismatch must never be
@@ -4244,21 +4959,39 @@ async fn zc_overwrite_of_user_copy_page_does_not_leave_stale_crc() {
 async fn publish_flush_fails_on_unexplained_crc_skip() {
     let h = V2Harness::new().await;
     h.cache.write(0, &vec![0xABu8; 4096]).unwrap();
-    h.cache.inner().data_file.read().write_all_at(&vec![0xFFu8; 4096], 0).unwrap();
+    h.cache
+        .inner()
+        .data_file
+        .read()
+        .write_all_at(&vec![0xFFu8; 4096], 0)
+        .unwrap();
 
     let _g = h.cache.flush_lock().lock().await;
     let hold = glidefs_kernels::cut_hold::CutHold::under(&_g);
     let res = h
         .cache
-        .flush_until_no_skips(&hold, &h.content_store, &h.pack_index_cache, &h.volume_manifest, 3)
+        .flush_until_no_skips(
+            &hold,
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            3,
+        )
         .await;
     assert!(
-        matches!(res, Err(super::CacheError::FlushSkippedBlocks { crc_mismatched: 1 })),
+        matches!(
+            res,
+            Err(super::CacheError::FlushSkippedBlocks { crc_mismatched: 1 })
+        ),
         "unexplained skip must fail without retrying (a retry would upload the corrupt bytes): {res:?}"
     );
     assert_eq!(h.cache.dirty_block_count(), 1, "skipped block stays dirty");
     assert!(
-        h.content_store.list_snapshots(&h.cache.inner().export_name, 0x7e57u128).await.unwrap().is_empty(),
+        h.content_store
+            .list_snapshots(&h.cache.inner().export_name, 0x7e57u128)
+            .await
+            .unwrap()
+            .is_empty(),
         "nothing published"
     );
 }
@@ -4279,9 +5012,18 @@ async fn publish_flush_fails_when_the_rotation_is_blocked() {
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_g);
         let res = h
             .cache
-            .flush_until_no_skips(&hold, &h.content_store, &h.pack_index_cache, &h.volume_manifest, 3)
+            .flush_until_no_skips(
+                &hold,
+                &h.content_store,
+                &h.pack_index_cache,
+                &h.volume_manifest,
+                3,
+            )
             .await;
-        assert!(matches!(res, Err(super::CacheError::FlushBlocked)), "a pass that never rotated must not publish: {res:?}");
+        assert!(
+            matches!(res, Err(super::CacheError::FlushBlocked)),
+            "a pass that never rotated must not publish: {res:?}"
+        );
     }
     assert_eq!(h.cache.dirty_block_count(), 1, "the write is still dirty");
 
@@ -4289,10 +5031,20 @@ async fn publish_flush_fails_when_the_rotation_is_blocked() {
     let _g = h.cache.flush_lock().lock().await;
     let hold = glidefs_kernels::cut_hold::CutHold::under(&_g);
     h.cache
-        .flush_until_no_skips(&hold, &h.content_store, &h.pack_index_cache, &h.volume_manifest, 3)
+        .flush_until_no_skips(
+            &hold,
+            &h.content_store,
+            &h.pack_index_cache,
+            &h.volume_manifest,
+            3,
+        )
         .await
         .expect("the retry, with the way clear, flushes and publishes");
-    assert_eq!(h.cache.dirty_block_count(), 0, "the retried cut flushed the write");
+    assert_eq!(
+        h.cache.dirty_block_count(),
+        0,
+        "the retried cut flushed the write"
+    );
 }
 
 /// The benign race: a write lands between the CRC drain and rotation, so the
@@ -4334,9 +5086,12 @@ async fn snapshot_survives_write_between_crc_drain_and_rotation() {
     let res = res.expect("snapshot must retry the benign race, not fail");
     assert_eq!(res.stats.blocks_crc_mismatched, 0, "final pass is clean");
     assert_eq!(h.cache.dirty_block_count(), 0);
-    assert_eq!(h.read(0, 4096).await, vec![0xCCu8; 4096], "latest write is in the snapshot");
+    assert_eq!(
+        h.read(0, 4096).await,
+        vec![0xCCu8; 4096],
+        "latest write is in the snapshot"
+    );
 }
-
 
 // ---------------------------------------------------------------------------
 // Checkpoint vs. acknowledged writes
@@ -4365,7 +5120,10 @@ impl CrashDir {
         let dir = TempDir::new().unwrap();
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         Self {
-            content_store: crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket"),
+            content_store: crate::block::content_store::ContentStore::new_for_test(
+                object_store,
+                "test-bucket",
+            ),
             pack_index_cache: Arc::new(PackIndexCache::open(dir.path()).await.unwrap()),
             volume_manifest: Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
                 1024 * 1024,
@@ -4378,14 +5136,19 @@ impl CrashDir {
     async fn open(&self) -> WriteCache<Active> {
         let cache = WriteCache::<Initializing>::open(test_config(self.dir.path())).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
-        cache.hold_blank_head(&self.content_store, &self.volume_manifest).await;
+        cache
+            .hold_blank_head(&self.content_store, &self.volume_manifest)
+            .await;
         cache
     }
 
     /// After a crash: block `idx` holds `byte`, is DIRTY, and a flush uploads it.
     async fn assert_recovered(&self, cache: &WriteCache<Active>, idx: usize, byte: u8, dirty: u64) {
         let got = cache.read_local_only((idx * CK_BS) as u64, CK_BS).unwrap();
-        assert!(got.iter().all(|&b| b == byte), "block {idx}: local bytes lost");
+        assert!(
+            got.iter().all(|&b| b == byte),
+            "block {idx}: local bytes lost"
+        );
         assert_eq!(
             cache.inner.state_map.get(idx),
             SparseBlockState::DIRTY,
@@ -4394,10 +5157,17 @@ impl CrashDir {
         );
         assert_eq!(cache.dirty_block_count(), dirty);
         let stats = cache
-            .flush_to_s3(&self.content_store, &self.pack_index_cache, &self.volume_manifest)
+            .flush_to_s3(
+                &self.content_store,
+                &self.pack_index_cache,
+                &self.volume_manifest,
+            )
             .await
             .unwrap();
-        assert_eq!(stats.blocks_claimed as u64, dirty, "flush must upload every acked block");
+        assert_eq!(
+            stats.blocks_claimed as u64, dirty,
+            "flush must upload every acked block"
+        );
     }
 }
 
@@ -4429,7 +5199,10 @@ async fn test_write_acked_during_checkpoint_survives_crash() {
             let cache = Arc::clone(&cache);
             async move { cache.checkpoint().await }
         });
-        assert_eq!(events.recv().await.unwrap().step, FlushStep::CheckpointAfterSnapshot);
+        assert_eq!(
+            events.recv().await.unwrap().step,
+            FlushStep::CheckpointAfterSnapshot
+        );
         cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).unwrap();
         cache.flush().unwrap(); // the NBD FLUSH / ublk FLUSH: acked and durable
         proceed.send(()).unwrap();
@@ -4456,7 +5229,10 @@ async fn test_metadata_sequence_not_newer_than_its_state() {
             let cache = Arc::clone(&cache);
             move || cache.save_metadata()
         });
-        assert_eq!(events.recv().await.unwrap().step, FlushStep::MetadataAfterEntries);
+        assert_eq!(
+            events.recv().await.unwrap().step,
+            FlushStep::MetadataAfterEntries
+        );
         cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).unwrap();
         cache.flush().unwrap();
         proceed.send(()).unwrap();
@@ -4486,7 +5262,10 @@ async fn test_writer_paused_before_append_across_checkpoint() {
                 cache.flush().unwrap();
             }
         });
-        assert_eq!(events.recv().await.unwrap().step, FlushStep::WriterMarkedBeforeAppend);
+        assert_eq!(
+            events.recv().await.unwrap().step,
+            FlushStep::WriterMarkedBeforeAppend
+        );
         cache.checkpoint().await.unwrap(); // the whole checkpoint, writer parked
         proceed.send(()).unwrap();
         w.await.unwrap(); // acked
@@ -4504,10 +5283,16 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
     use super::inner::FlushStep;
     let cd = CrashDir::new().await;
     let cache = Arc::new(cd.open().await);
-    let wal_len = || std::fs::metadata(test_config(cd.dir.path()).wal_path()).unwrap().len();
+    let wal_len = || {
+        std::fs::metadata(test_config(cd.dir.path()).wal_path())
+            .unwrap()
+            .len()
+    };
     for round in 0..5usize {
         let (mut events, proceed) = gated(&cache, &[FlushStep::CheckpointAfterSnapshot]);
-        cache.write(((round * 2) * CK_BS) as u64, &vec![1; CK_BS]).unwrap();
+        cache
+            .write(((round * 2) * CK_BS) as u64, &vec![1; CK_BS])
+            .unwrap();
         let mut ck = tokio::spawn({
             let cache = Arc::clone(&cache);
             async move { cache.checkpoint().await }
@@ -4526,7 +5311,9 @@ async fn test_checkpoint_truncates_wal_under_sustained_writes() {
         }
     }
     assert!(
-        wal_len() <= (crate::block::wal::WAL_HEADER_BYTES + crate::block::wal::WAL_RECORD_BYTES * 4) as u64,
+        wal_len()
+            <= (crate::block::wal::WAL_HEADER_BYTES + crate::block::wal::WAL_RECORD_BYTES * 4)
+                as u64,
         "WAL grew without bound: {} bytes",
         wal_len()
     );
@@ -4544,8 +5331,11 @@ async fn test_write_acked_during_checkpoint_survives_sigkill() {
     use super::inner::FlushStep;
     if let Ok(dir) = std::env::var("GLIDEFS_CKPT_CHILD") {
         let cache = Arc::new(
-            WriteCache::<Initializing>::open(test_config(Path::new(&dir))).unwrap()
-                .finish_recovery().await.unwrap(),
+            WriteCache::<Initializing>::open(test_config(Path::new(&dir)))
+                .unwrap()
+                .finish_recovery()
+                .await
+                .unwrap(),
         );
         cache.write(0, &vec![0x11; CK_BS]).unwrap();
         let (mut events, proceed) = gated(&cache, &[FlushStep::CheckpointAfterSnapshot]);
@@ -4578,7 +5368,10 @@ async fn test_write_acked_during_checkpoint_survives_sigkill() {
     let done = cd.dir.path().join("done");
     let t = std::time::Instant::now();
     while !done.exists() {
-        assert!(t.elapsed() < std::time::Duration::from_secs(30), "child never finished");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(30),
+            "child never finished"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     child.kill().unwrap(); // SIGKILL
@@ -4606,7 +5399,10 @@ async fn test_overlapping_checkpoints_do_not_publish_a_stale_snapshot() {
             let cache = Arc::clone(&cache);
             async move { cache.checkpoint().await }
         });
-        assert_eq!(events.recv().await.unwrap().step, FlushStep::MetadataBeforeRename);
+        assert_eq!(
+            events.recv().await.unwrap().step,
+            FlushStep::MetadataBeforeRename
+        );
         cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).unwrap();
         cache.flush().unwrap();
         let b = tokio::spawn({
@@ -4632,21 +5428,31 @@ async fn test_set_handoff_phase_waits_for_inflight_checkpoint() {
     use super::inner::{FlushStep, HandoffPhase};
     let cd = CrashDir::new().await;
     let cache = Arc::new(cd.open().await);
-    let wal_len = || std::fs::metadata(test_config(cd.dir.path()).wal_path()).unwrap().len();
+    let wal_len = || {
+        std::fs::metadata(test_config(cd.dir.path()).wal_path())
+            .unwrap()
+            .len()
+    };
     cache.write(0, &vec![0x11; CK_BS]).unwrap();
     let (mut events, proceed) = gated(&cache, &[FlushStep::CheckpointAfterSnapshot]);
     let ck = tokio::spawn({
         let cache = Arc::clone(&cache);
         async move { cache.checkpoint().await }
     });
-    assert_eq!(events.recv().await.unwrap().step, FlushStep::CheckpointAfterSnapshot);
+    assert_eq!(
+        events.recv().await.unwrap().step,
+        FlushStep::CheckpointAfterSnapshot
+    );
 
     let set = tokio::spawn({
         let cache = Arc::clone(&cache);
         async move { cache.set_handoff_phase(HandoffPhase::Freezing).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!set.is_finished(), "set_handoff_phase returned while a checkpoint was in flight");
+    assert!(
+        !set.is_finished(),
+        "set_handoff_phase returned while a checkpoint was in flight"
+    );
     assert_eq!(cache.handoff_phase(), HandoffPhase::Idle);
 
     proceed.send(()).unwrap();
@@ -4658,7 +5464,10 @@ async fn test_set_handoff_phase_waits_for_inflight_checkpoint() {
     *cache.inner.flush_sync.lock() = None;
     cache.write((3 * CK_BS) as u64, &vec![0x33; CK_BS]).unwrap();
     cache.checkpoint().await.unwrap();
-    assert!(wal_len() > 0, "checkpoint truncated the WAL during a handoff");
+    assert!(
+        wal_len() > 0,
+        "checkpoint truncated the WAL during a handoff"
+    );
 }
 
 /// A promoter that read a block's state BEFORE a sibling finished promoting
@@ -4745,7 +5554,11 @@ async fn promote_waits_past_five_seconds_for_a_slow_holder() {
     });
     res.expect("a slow holder must delay the write, not fail it");
     let got = h.cache.read_local_only(0, 4096).unwrap();
-    assert!(got.iter().all(|&b| b == 0xAA), "page 0 lost: {:#04x}", got[0]);
+    assert!(
+        got.iter().all(|&b| b == 0xAA),
+        "page 0 lost: {:#04x}",
+        got[0]
+    );
     let got = h.cache.read_local_only(4096, 4096).unwrap();
     assert!(got.iter().all(|&b| b == 0), "page 1 not zeroed");
 }
@@ -4790,7 +5603,9 @@ async fn plain_writer_takes_over_a_stale_materialization_claim() {
 
     // The fetch finishes: its commit aborts (taken over) and dropping the
     // claim must not release anyone else's claim.
-    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
+    claim
+        .advance(glidefs_kernels::preimage::MEv::Fetch)
+        .unwrap();
     let landed = h
         .cache
         .write_materialized(0, &vec![0u8; block_size], &claim)
@@ -4816,11 +5631,19 @@ async fn a_promote_reread_of_a_clean_block_bails() {
     h.cache.write(0, &vec![0xAA_u8; block_size]).unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
-    h.cache.inner.flushing_active.store(false, Ordering::Release);
+    h.cache
+        .inner
+        .flushing_active
+        .store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
-    h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
+    h.cache
+        .write(block_size as u64, &vec![0xBB_u8; block_size])
+        .unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![1]);
-    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    assert_eq!(
+        h.cache.inner.state_map.get(0),
+        SparseBlockState::NOT_PRESENT
+    );
 
     // Another promoter holds block 0's slot; a sub-block write parks behind it.
     assert!(h.cache.inner.promote_claim.try_claim(0));
@@ -4855,7 +5678,10 @@ async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
     // Evicted by this flush: the flushing file (not yet cleaned up) holds 0xAA at block 0 and so does the store.
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
-    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    assert_eq!(
+        h.cache.inner.state_map.get(0),
+        SparseBlockState::NOT_PRESENT
+    );
     assert!(h.cache.inner.flushing_file.lock().is_some());
 
     let (sp, mut events, proceed) = super::inner::PromoteSyncPoints::new();
@@ -4864,20 +5690,30 @@ async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
     let result = std::thread::scope(|s| {
         // A sub-block write: its promote reads the flushing file and parks after the read, claim held.
         let promoter = s.spawn(move || cache.write_with_eviction_check(0, &[0xCC; 4096]));
-        let wait_for = |events: &mut tokio::sync::mpsc::UnboundedReceiver<super::inner::PromoteGateEvent>| loop {
+        let wait_for = |events: &mut tokio::sync::mpsc::UnboundedReceiver<
+            super::inner::PromoteGateEvent,
+        >| loop {
             if let Ok(ev) = events.try_recv() {
                 break ev.step;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
-        assert_eq!(wait_for(&mut events), super::inner::PromoteStep::AfterCloneArc);
+        assert_eq!(
+            wait_for(&mut events),
+            super::inner::PromoteStep::AfterCloneArc
+        );
         proceed.send(()).unwrap();
         assert_eq!(wait_for(&mut events), super::inner::PromoteStep::AfterRead);
 
         // The bypassing full-block write: the block present without the claim, its data landed.
         let mut claims = cache.claim_set();
         assert!(claims.mark_present(0));
-        cache.inner.data_file.read().write_all_at(&vec![0xDD_u8; block_size], 0).unwrap();
+        cache
+            .inner
+            .data_file
+            .read()
+            .write_all_at(&vec![0xDD_u8; block_size], 0)
+            .unwrap();
         proceed.send(()).unwrap();
         let r = promoter.join().expect("promoter thread panicked");
         std::mem::forget(claims);
@@ -4890,7 +5726,11 @@ async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
     let got = h.cache.inner.data_file.read();
     let mut block = vec![0u8; block_size];
     got.read_exact_at(&mut block, 0).unwrap();
-    assert!(block.iter().all(|&b| b == 0xDD), "the bypassing write's data was overwritten by the flushing file's copy: {:#04x}", block[0]);
+    assert!(
+        block.iter().all(|&b| b == 0xDD),
+        "the bypassing write's data was overwritten by the flushing file's copy: {:#04x}",
+        block[0]
+    );
 }
 
 /// An eviction runs only with the data-file write lock held: with a writer inside the gate the lock is not held and the kernel refuses; under the
@@ -4906,11 +5746,23 @@ async fn an_eviction_needs_the_write_lock() {
     {
         // A writer inside the gate holds the read lock: the write lock is not held, the kernel admits no eviction.
         let _writer = inner.data_file.read();
-        assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
+        assert!(!glidefs_kernels::promote::evict_admitted(
+            inner.data_file.is_locked_exclusive(),
+            true,
+            false
+        ));
     }
     let drained = inner.drain();
-    assert!(glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), true, false));
-    assert!(!glidefs_kernels::promote::evict_admitted(inner.data_file.is_locked_exclusive(), false, false));
+    assert!(glidefs_kernels::promote::evict_admitted(
+        inner.data_file.is_locked_exclusive(),
+        true,
+        false
+    ));
+    assert!(!glidefs_kernels::promote::evict_admitted(
+        inner.data_file.is_locked_exclusive(),
+        false,
+        false
+    ));
     assert!(inner.evict_synced(&drained, 0, true));
     assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 }
@@ -4927,12 +5779,18 @@ async fn a_pinned_block_is_not_evicted() {
     let pin = h.cache.zc_pin(0, 512);
     {
         let drained = inner.drain();
-        assert!(!inner.evict_synced(&drained, 0, true), "the flusher evicted a block a write is preparing");
+        assert!(
+            !inner.evict_synced(&drained, 0, true),
+            "the flusher evicted a block a write is preparing"
+        );
     }
     assert_eq!(inner.state_map.get(0), SparseBlockState::SYNCING);
     drop(pin);
     let drained = inner.drain();
-    assert!(inner.evict_synced(&drained, 0, true), "the pin must not outlive its write");
+    assert!(
+        inner.evict_synced(&drained, 0, true),
+        "the pin must not outlive its write"
+    );
     assert_eq!(inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 }
 
@@ -4945,12 +5803,18 @@ async fn a_promoter_takes_over_a_materialization_claim_of_a_not_present_block() 
     let block_size = 128 * 1024usize;
     let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
 
-    let claim = h.cache.claim_block_for_materialization_leaked(0).expect("block 0 is not present");
+    let claim = h
+        .cache
+        .claim_block_for_materialization_leaked(0)
+        .expect("block 0 is not present");
     h.cache.write(0, &[0x22; 4096]).unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![0]);
     // Evicted by this flush; the flushing file still holds the block.
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
-    assert!(h.cache.inner.promote_claim.is_claimed(0), "the fetch still holds its claim");
+    assert!(
+        h.cache.inner.promote_claim.is_claimed(0),
+        "the fetch still holds its claim"
+    );
 
     let cache = &h.cache;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -4959,12 +5823,20 @@ async fn a_promoter_takes_over_a_materialization_claim_of_a_not_present_block() 
             tx.send(cache.write(4096, &[0x33; 4096]).is_ok()).unwrap();
         });
         assert!(
-            rx.recv_timeout(std::time::Duration::from_secs(3)).expect("a write waited behind a materializer's claim of an evicted block"),
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .expect("a write waited behind a materializer's claim of an evicted block"),
             "write failed"
         );
     });
-    claim.advance(glidefs_kernels::preimage::MEv::Fetch).unwrap();
-    assert!(!h.cache.write_materialized(0, &vec![0u8; block_size], &claim).unwrap(), "a taken-over materialization must not commit");
+    claim
+        .advance(glidefs_kernels::preimage::MEv::Fetch)
+        .unwrap();
+    assert!(
+        !h.cache
+            .write_materialized(0, &vec![0u8; block_size], &claim)
+            .unwrap(),
+        "a taken-over materialization must not commit"
+    );
     drop(claim);
     let got = h.cache.read_local_only(0, 8192).unwrap();
     assert!(got[..4096].iter().all(|&b| b == 0x22), "page 0 lost");
@@ -4982,16 +5854,33 @@ fn cut_hold_structure() {
     let prod = &flush[..flush.find("\n#[cfg(test)]").unwrap_or(flush.len())];
 
     // The mints: exactly two, each on the line after the lock is taken; a third (the mutation's) lives behind its feature.
-    let mints: Vec<usize> = prod.match_indices("CutHold::under(").map(|(i, _)| i).collect();
-    assert_eq!(mints.len(), 3, "CutHold::under must be called in snapshot_owned, flush_to_s3 and the mutation only");
+    let mints: Vec<usize> = prod
+        .match_indices("CutHold::under(")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        mints.len(),
+        3,
+        "CutHold::under must be called in snapshot_owned, flush_to_s3 and the mutation only"
+    );
     for &i in &mints[..2] {
         let before = &prod[..i];
-        let lock = before.rfind("flush_lock.lock().await").expect("a mint without a lock before it");
-        assert!(before[lock..].lines().count() <= 4, "a CutHold must be minted right after the lock is taken");
-        assert!(prod[i..].starts_with("CutHold::under(&_flush_guard)"), "a CutHold borrows the lock's guard");
+        let lock = before
+            .rfind("flush_lock.lock().await")
+            .expect("a mint without a lock before it");
+        assert!(
+            before[lock..].lines().count() <= 4,
+            "a CutHold must be minted right after the lock is taken"
+        );
+        assert!(
+            prod[i..].starts_with("CutHold::under(&_flush_guard)"),
+            "a CutHold borrows the lock's guard"
+        );
     }
     assert!(
-        prod[..mints[2]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[2] - c < 600),
+        prod[..mints[2]]
+            .rfind("mut_owner_check_outside_lock")
+            .is_some_and(|c| mints[2] - c < 600),
         "the third mint must be the mutation's"
     );
 
@@ -5004,15 +5893,30 @@ fn cut_hold_structure() {
     ] {
         assert!(prod.contains(sig), "a cut step must take the hold: {sig}");
     }
-    assert_eq!(prod.matches(".put_snapshot_owner(").count(), 1, "only put_cut_marker writes a marker");
-    assert_eq!(prod.matches(".put_snapshot(").count(), 1, "only put_cut_manifest writes a cut's manifest");
+    assert_eq!(
+        prod.matches(".put_snapshot_owner(").count(),
+        1,
+        "only put_cut_marker writes a marker"
+    );
+    assert_eq!(
+        prod.matches(".put_snapshot(").count(),
+        1,
+        "only put_cut_manifest writes a cut's manifest"
+    );
 
     // Order inside snapshot_owned: lock, hold, owner check, flush, marker, manifest.
-    let start = prod.find("pub async fn snapshot_owned").expect("snapshot_owned");
+    let start = prod
+        .find("pub async fn snapshot_owned")
+        .expect("snapshot_owned");
     let body = &prod[start..];
-    let end = body.find("pub async fn close_owner").expect("end of snapshot_owned");
+    let end = body
+        .find("pub async fn close_owner")
+        .expect("end of snapshot_owned");
     let body = &body[..end];
-    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("snapshot_owned has no {needle}"));
+    let at = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("snapshot_owned has no {needle}"))
+    };
     let lock = at("flush_lock.lock().await");
     let mint = at("CutHold::under(");
     let check = at("owned_cut_view(&hold");
@@ -5020,7 +5924,11 @@ fn cut_hold_structure() {
     let marker = at("put_cut_marker(&hold");
     let manifest = at("put_cut_manifest(&hold");
     assert!(
-        lock < mint && mint < check && check < flush_pass && flush_pass < marker && marker < manifest,
+        lock < mint
+            && mint < check
+            && check < flush_pass
+            && flush_pass < marker
+            && marker < manifest,
         "a cut runs its steps in one hold, in order"
     );
 
@@ -5029,7 +5937,10 @@ fn cut_hold_structure() {
     for (i, _) in router.match_indices(".owned_cut_answer(") {
         let before = &router[..i];
         let cfg = before.rfind("mut_owner_check_outside_lock").unwrap_or(0);
-        assert!(i - cfg < 400, "router.rs calls owned_cut_answer outside the flush lock");
+        assert!(
+            i - cfg < 400,
+            "router.rs calls owned_cut_answer outside the flush lock"
+        );
     }
 }
 
@@ -5039,7 +5950,12 @@ fn cut_hold_structure() {
 
 /// The number of blocks of the cache's state map in `phase`.
 fn blocks_in(cache: &WriteCache<Active>, phase: u8) -> u64 {
-    cache.inner.state_map.iter_present().filter(|&(_, s)| s == phase).count() as u64
+    cache
+        .inner
+        .state_map
+        .iter_present()
+        .filter(|&(_, s)| s == phase)
+        .count() as u64
 }
 
 /// A restart over persisted CLEAN and DIRTY blocks: the dirty counter is the number of DIRTY blocks. `init.rs` took a CLEAN block's demotion
@@ -5071,8 +5987,15 @@ async fn a_restart_counts_the_dirty_blocks_the_metadata_holds() {
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(blocks_in(&cache, SparseBlockState::DIRTY), 4);
-    assert_eq!(cache.dirty_block_count(), 4, "the counter is the number of DIRTY blocks");
-    assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING));
+    assert_eq!(
+        cache.dirty_block_count(),
+        4,
+        "the counter is the number of DIRTY blocks"
+    );
+    assert_eq!(
+        cache.syncing_block_count(),
+        blocks_in(&cache, SparseBlockState::SYNCING)
+    );
 }
 
 /// After every move of a block between phases the counters are the numbers of DIRTY and SYNCING blocks
@@ -5086,8 +6009,16 @@ async fn every_move_of_a_block_keeps_the_counters_equal_the_phases() {
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     let agree = |what: &str| {
-        assert_eq!(cache.dirty_block_count(), blocks_in(&cache, SparseBlockState::DIRTY), "dirty after {what}");
-        assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING), "syncing after {what}");
+        assert_eq!(
+            cache.dirty_block_count(),
+            blocks_in(&cache, SparseBlockState::DIRTY),
+            "dirty after {what}"
+        );
+        assert_eq!(
+            cache.syncing_block_count(),
+            blocks_in(&cache, SparseBlockState::SYNCING),
+            "syncing after {what}"
+        );
     };
     for i in 0..4u64 {
         cache.write(i * 4096, &vec![0x60 + i as u8; 4096]).unwrap();
@@ -5101,9 +6032,15 @@ async fn every_move_of_a_block_keeps_the_counters_equal_the_phases() {
     assert!(cache.inner.requeue_syncing(1));
     agree("a requeue");
     assert!(cache.inner.transition_dirty_to_syncing(1));
-    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
+    assert!({
+        let d = cache.inner.drain();
+        cache.inner.evict_synced(&d, 1, true)
+    });
     agree("a covered eviction");
-    assert!(!{ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
+    assert!(!{
+        let d = cache.inner.drain();
+        cache.inner.evict_synced(&d, 1, true)
+    });
     agree("a refused eviction");
 }
 
@@ -5120,7 +6057,10 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     cache.write(0, &vec![0x61; 4096]).unwrap();
     cache.write(4096, &vec![0x62; 4096]).unwrap();
     assert!(cache.inner.transition_dirty_to_syncing(0));
-    assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (1, 1));
+    assert_eq!(
+        (cache.dirty_block_count(), cache.syncing_block_count()),
+        (1, 1)
+    );
 
     // The predecessor's later write to block 0, beyond this cache's sequence.
     let mut buf = Vec::new();
@@ -5132,7 +6072,11 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     assert_eq!(cache.replay_wal_tail().unwrap(), 1);
     assert_eq!(blocks_in(&cache, SparseBlockState::SYNCING), 0);
     assert_eq!(cache.syncing_block_count(), 0, "the block left SYNCING");
-    assert_eq!(cache.dirty_block_count(), blocks_in(&cache, SparseBlockState::DIRTY), "and counts once as DIRTY");
+    assert_eq!(
+        cache.dirty_block_count(),
+        blocks_in(&cache, SparseBlockState::DIRTY),
+        "and counts once as DIRTY"
+    );
 }
 
 /// A restart whose WAL holds a write over a block the metadata has SYNCING (a rotation, then a guest write, then a crash): the block is
@@ -5160,7 +6104,10 @@ async fn a_wal_entry_over_a_syncing_block_counts_it_once() {
     let dirty = blocks_in(&cache, SparseBlockState::DIRTY);
     assert_eq!(dirty, 2);
     assert_eq!(cache.dirty_block_count(), dirty, "every block counts once");
-    assert_eq!(cache.syncing_block_count(), blocks_in(&cache, SparseBlockState::SYNCING));
+    assert_eq!(
+        cache.syncing_block_count(),
+        blocks_in(&cache, SparseBlockState::SYNCING)
+    );
 }
 
 /// The post-takeover recovery of blocks the predecessor left SYNCING takes them out of the syncing counter whichever way it ends: copied back
@@ -5210,15 +6157,32 @@ fn the_counter_kernel_names_the_block_phases() {
 async fn lifecycle_cache(dir: &Path, n: u8) -> (WriteCache<Active>, V2Parts) {
     let config = bottomless_config(dir);
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let content_store =
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir).await.unwrap());
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
-    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        1024 * 1024,
+        4096,
+    )));
+    let cache = WriteCache::<Initializing>::open(config)
+        .unwrap()
+        .finish_recovery()
+        .await
+        .unwrap();
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
     for i in 0..n {
         cache.write(i as u64 * 4096, &vec![i + 0x31; 4096]).unwrap();
     }
-    (cache, V2Parts { content_store, pack_index_cache, volume_manifest })
+    (
+        cache,
+        V2Parts {
+            content_store,
+            pack_index_cache,
+            volume_manifest,
+        },
+    )
 }
 
 struct V2Parts {
@@ -5238,24 +6202,67 @@ async fn test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands() {
     std::fs::create_dir(config.metadata_path()).unwrap();
     std::fs::write(config.metadata_path().join("x"), b"x").unwrap();
 
-    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
+    let (stats, _) = cache
+        .flush_packs(
+            &p.content_store,
+            &p.pack_index_cache,
+            &p.volume_manifest,
+            None,
+        )
+        .await
+        .unwrap();
     assert!(stats.packs_uploaded > 0);
     for i in 0..3 {
-        assert_eq!(cache.inner.state_map.get(i), SparseBlockState::NOT_PRESENT, "the flush evicted block {i}");
+        assert_eq!(
+            cache.inner.state_map.get(i),
+            SparseBlockState::NOT_PRESENT,
+            "the flush evicted block {i}"
+        );
     }
-    assert!(config.flushing_path().exists(), "the checkpoint failed: the flushing file stays");
+    assert!(
+        config.flushing_path().exists(),
+        "the checkpoint failed: the flushing file stays"
+    );
 
     // The next cycle retries the checkpoint, fails again, and still does not unlink.
-    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
-    assert!(stats.rotation_blocked, "a cycle that cannot retire the flushing file flushes nothing");
-    assert!(config.flushing_path().exists(), "no checkpoint has succeeded: the flushing file is still needed");
+    let (stats, _) = cache
+        .flush_packs(
+            &p.content_store,
+            &p.pack_index_cache,
+            &p.volume_manifest,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        stats.rotation_blocked,
+        "a cycle that cannot retire the flushing file flushes nothing"
+    );
+    assert!(
+        config.flushing_path().exists(),
+        "no checkpoint has succeeded: the flushing file is still needed"
+    );
 
     // A checkpoint lands: the next cycle retires the file and flushes.
     std::fs::remove_dir_all(config.metadata_path()).unwrap();
     cache.write(0, &vec![0x77; 4096]).unwrap();
-    let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
-    assert!(!stats.rotation_blocked, "the retried checkpoint released the flushing file");
-    assert!(!config.flushing_path().exists(), "every eviction is in the .meta: the flushing file went");
+    let (stats, _) = cache
+        .flush_packs(
+            &p.content_store,
+            &p.pack_index_cache,
+            &p.volume_manifest,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !stats.rotation_blocked,
+        "the retried checkpoint released the flushing file"
+    );
+    assert!(
+        !config.flushing_path().exists(),
+        "every eviction is in the .meta: the flushing file went"
+    );
 }
 
 /// F-DUR3 (`mut_f3_today`): a block a failed flush stranded SYNCING has its bytes only in the flushing file; `sync_manifest` (which
@@ -5279,15 +6286,30 @@ async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() 
     use object_store::*;
     #[async_trait::async_trait]
     impl ObjectStore for FailingStore {
-        async fn put_opts(&self, l: &path::Path, p: PutPayload, o: PutOptions) -> Result<PutResult> {
+        async fn put_opts(
+            &self,
+            l: &path::Path,
+            p: PutPayload,
+            o: PutOptions,
+        ) -> Result<PutResult> {
             if self.fail.load(Ordering::Relaxed) {
-                return Err(Error::Generic { store: "FailingStore", source: "fail".into() });
+                return Err(Error::Generic {
+                    store: "FailingStore",
+                    source: "fail".into(),
+                });
             }
             self.inner.put_opts(l, p, o).await
         }
-        async fn put_multipart_opts(&self, l: &path::Path, o: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            l: &path::Path,
+            o: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
             if self.fail.load(Ordering::Relaxed) {
-                return Err(Error::Generic { store: "FailingStore", source: "fail".into() });
+                return Err(Error::Generic {
+                    store: "FailingStore",
+                    source: "fail".into(),
+                });
             }
             self.inner.put_multipart_opts(l, o).await
         }
@@ -5297,7 +6319,10 @@ async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() 
         async fn delete(&self, l: &path::Path) -> Result<()> {
             self.inner.delete(l).await
         }
-        fn list(&self, l: Option<&path::Path>) -> futures::stream::BoxStream<'static, Result<ObjectMeta>> {
+        fn list(
+            &self,
+            l: Option<&path::Path>,
+        ) -> futures::stream::BoxStream<'static, Result<ObjectMeta>> {
             self.inner.list(l)
         }
         async fn list_with_delimiter(&self, l: Option<&path::Path>) -> Result<ListResult> {
@@ -5313,32 +6338,63 @@ async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() 
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
-    let failing = Arc::new(FailingStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false) });
+    let failing = Arc::new(FailingStore {
+        inner: InMemory::new(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+    });
     let store: Arc<dyn object_store::ObjectStore> = failing.clone();
-    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let content_store =
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
-    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
-    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        1024 * 1024,
+        4096,
+    )));
+    let cache = WriteCache::<Initializing>::open(config.clone())
+        .unwrap()
+        .finish_recovery()
+        .await
+        .unwrap();
+    cache
+        .hold_blank_head(&content_store, &volume_manifest)
+        .await;
     for i in 0u8..3 {
         cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
     }
     // The upload fails and block 1 cannot be copied back: it is stranded SYNCING in the flushing file.
     failing.fail.store(true, Ordering::Relaxed);
     cache.inner.copy_fault.lock().push(1);
-    let err = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap_err();
-    assert!(matches!(err, CacheError::FlushStranded { blocks: 1 }), "{err}");
+    let err = cache
+        .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CacheError::FlushStranded { blocks: 1 }),
+        "{err}"
+    );
 
     // The scheduler's post-compaction sync: manifest put, checkpoint, then it used to unlink the flushing file.
     failing.fail.store(false, Ordering::Relaxed);
-    cache.sync_manifest(&content_store, &volume_manifest).await.unwrap();
+    cache
+        .sync_manifest(&content_store, &volume_manifest)
+        .await
+        .unwrap();
     assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
-    assert!(config.flushing_path().exists(), "block 1's bytes are only in the flushing file: it stays");
-    assert!(cache.inner.flushing_file.lock().is_some(), "and so does its handle");
+    assert!(
+        config.flushing_path().exists(),
+        "block 1's bytes are only in the flushing file: it stays"
+    );
+    assert!(
+        cache.inner.flushing_file.lock().is_some(),
+        "and so does its handle"
+    );
 
     // The fault clears: the next flush copies block 1 back and everything is stored.
     cache.inner.copy_fault.lock().clear();
-    cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap();
+    cache
+        .flush_packs(&content_store, &pack_index_cache, &volume_manifest, None)
+        .await
+        .unwrap();
     assert!(!config.flushing_path().exists());
 }
 
@@ -5353,20 +6409,40 @@ async fn test_an_absent_flushing_file_does_not_mean_the_flush_completed() {
     cache.inner.save_metadata().unwrap();
     assert!(cache.inner.transition_dirty_to_syncing(0));
     assert!(cache.inner.transition_dirty_to_syncing(1));
-    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
+    assert!({
+        let d = cache.inner.drain();
+        cache.inner.evict_synced(&d, 1, true)
+    });
     cache.inner.save_metadata().unwrap();
     // The successor's map (loaded at warming) is stale for block 1: SYNCING again.
-    cache.inner.state_map.cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING).unwrap();
-    cache.inner.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING);
+    cache
+        .inner
+        .state_map
+        .cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING)
+        .unwrap();
+    cache
+        .inner
+        .count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::SYNCING);
     assert_eq!(cache.inner.state_map.get(0), SparseBlockState::SYNCING);
     assert_eq!(cache.inner.state_map.get(1), SparseBlockState::SYNCING);
     assert!(!cache.inner.config.flushing_path().exists());
 
     cache.recover_pending_flush_file().unwrap();
-    assert_eq!(cache.inner.state_map.get(0), SparseBlockState::DIRTY, "the .meta still lists block 0: its bytes are in the active file");
-    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT, "the .meta shows block 1's eviction checkpointed");
+    assert_eq!(
+        cache.inner.state_map.get(0),
+        SparseBlockState::DIRTY,
+        "the .meta still lists block 0: its bytes are in the active file"
+    );
+    assert_eq!(
+        cache.inner.state_map.get(1),
+        SparseBlockState::NOT_PRESENT,
+        "the .meta shows block 1's eviction checkpointed"
+    );
     let got = cache.read_local_only(0, 4096).unwrap();
-    assert!(got.iter().all(|&b| b == 0x31), "block 0's bytes are still readable");
+    assert!(
+        got.iter().all(|&b| b == 0x31),
+        "block 0's bytes are still readable"
+    );
 }
 
 /// F-DUR12 (`mut_f12_today`): a fresh cache is not opened over an earlier export's unflushed state, and is over a clean directory.
@@ -5375,28 +6451,69 @@ async fn test_a_fresh_cache_refuses_a_directory_holding_unflushed_state() {
     // An earlier export left WAL entries.
     let dir = TempDir::new().unwrap();
     {
-        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path()))
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap();
         cache.write(0, &[1u8; 4096]).unwrap();
     }
-    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the stale WAL is refused");
-    assert!(matches!(err, CacheError::StaleCacheState { what: "WAL entries", .. }), "{err}");
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path()))
+        .err()
+        .expect("the stale WAL is refused");
+    assert!(
+        matches!(
+            err,
+            CacheError::StaleCacheState {
+                what: "WAL entries",
+                ..
+            }
+        ),
+        "{err}"
+    );
 
     // An earlier export's flushing file.
     let dir = TempDir::new().unwrap();
     std::fs::write(test_config(dir.path()).flushing_path(), b"x").unwrap();
-    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the flushing file is refused");
-    assert!(matches!(err, CacheError::StaleCacheState { what: "flushing file", .. }), "{err}");
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path()))
+        .err()
+        .expect("the flushing file is refused");
+    assert!(
+        matches!(
+            err,
+            CacheError::StaleCacheState {
+                what: "flushing file",
+                ..
+            }
+        ),
+        "{err}"
+    );
 
     // An earlier export's `.meta` that lists a DIRTY block, and one that cannot be read.
     let dir = TempDir::new().unwrap();
     {
-        let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap().finish_recovery().await.unwrap();
+        let cache = WriteCache::<Initializing>::open(test_config(dir.path()))
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap();
         cache.write(0, &[1u8; 4096]).unwrap();
         cache.inner.save_metadata().unwrap();
         std::fs::write(test_config(dir.path()).wal_path(), b"").unwrap();
     }
-    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).err().expect("the .meta listing a dirty block is refused");
-    assert!(matches!(err, CacheError::StaleCacheState { what: "unflushed block states", .. }), "{err}");
+    let err = WriteCache::<Initializing>::open_fresh_active(test_config(dir.path()))
+        .err()
+        .expect("the .meta listing a dirty block is refused");
+    assert!(
+        matches!(
+            err,
+            CacheError::StaleCacheState {
+                what: "unflushed block states",
+                ..
+            }
+        ),
+        "{err}"
+    );
     let dir = TempDir::new().unwrap();
     std::fs::write(test_config(dir.path()).metadata_path(), b"not a meta file").unwrap();
     assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_err());
@@ -5414,7 +6531,10 @@ async fn test_a_corrupt_clean_cache_entry_is_never_served() {
     let good = vec![0x5Au8; 128 * 1024];
     h.cache.write(0, &good).unwrap();
     h.flush().await;
-    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    assert_eq!(
+        h.cache.inner.state_map.get(0),
+        SparseBlockState::NOT_PRESENT
+    );
 
     // The cache holds corrupt bytes under the block's content hash.
     let key = crate::block::block_map::blake3_128(&good);
@@ -5426,7 +6546,11 @@ async fn test_a_corrupt_clean_cache_entry_is_never_served() {
     assert_eq!(&got[..], &good[..], "the corrupt entry was not served");
     // The corrupt entry was dropped and the fetch refilled the cache with the verified bytes.
     if let Some(cached) = h.clean_cache.get(&key).await {
-        assert_eq!(&cached[..], &good[..], "the cache no longer holds the corrupt bytes");
+        assert_eq!(
+            &cached[..],
+            &good[..],
+            "the cache no longer holds the corrupt bytes"
+        );
     }
 }
 
@@ -5438,9 +6562,21 @@ fn the_unlink_verdict_asks_for_every_block_every_eviction_and_every_copy() {
     use glidefs_kernels::flushing_file::{Unlink, unlink_verdict};
     assert_eq!(unlink_verdict(0, 0, 0, 0, 0), Unlink::Unlink);
     assert_eq!(unlink_verdict(0, 5, 5, 7, 7), Unlink::Unlink);
-    assert_eq!(unlink_verdict(3, 5, 5, 0, 0), Unlink::KeepStranded, "mut_f3_today unlinks with blocks stranded");
-    assert_eq!(unlink_verdict(0, 5, 4, 0, 0), Unlink::KeepUncheckpointed, "mut_f2_today unlinks with an eviction not in the .meta");
-    assert_eq!(unlink_verdict(0, 5, 5, 7, 6), Unlink::KeepUnsynced, "mut_f16_today unlinks with a copy not synced");
+    assert_eq!(
+        unlink_verdict(3, 5, 5, 0, 0),
+        Unlink::KeepStranded,
+        "mut_f3_today unlinks with blocks stranded"
+    );
+    assert_eq!(
+        unlink_verdict(0, 5, 4, 0, 0),
+        Unlink::KeepUncheckpointed,
+        "mut_f2_today unlinks with an eviction not in the .meta"
+    );
+    assert_eq!(
+        unlink_verdict(0, 5, 5, 7, 6),
+        Unlink::KeepUnsynced,
+        "mut_f16_today unlinks with a copy not synced"
+    );
 }
 
 /// F-DUR16 (`mut_f16_today`): recovery's copy-back and the failed flush's give-back are synced before the flushing file goes: after a crash and
@@ -5450,7 +6586,11 @@ async fn test_recovery_syncs_its_copies_before_it_unlinks_the_flushing_file() {
     let dir = TempDir::new().unwrap();
     let config = test_config(dir.path());
     {
-        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        let cache = WriteCache::<Initializing>::open(config.clone())
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap();
         for i in 0..3u64 {
             cache.write(i * 4096, &vec![0x40 + i as u8; 4096]).unwrap();
         }
@@ -5458,11 +6598,21 @@ async fn test_recovery_syncs_its_copies_before_it_unlinks_the_flushing_file() {
         cache.inner.save_metadata().unwrap();
         assert!(config.flushing_path().exists());
     }
-    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
-    assert!(!config.flushing_path().exists(), "the copies were synced, so the flushing file went");
+    let cache = WriteCache::<Initializing>::open(config.clone())
+        .unwrap()
+        .finish_recovery()
+        .await
+        .unwrap();
+    assert!(
+        !config.flushing_path().exists(),
+        "the copies were synced, so the flushing file went"
+    );
     for i in 0..3u64 {
         let got = cache.read_local_only(i * 4096, 4096).unwrap();
-        assert!(got.iter().all(|&b| b == 0x40 + i as u8), "block {i} was recovered from the flushing file");
+        assert!(
+            got.iter().all(|&b| b == 0x40 + i as u8),
+            "block {i} was recovered from the flushing file"
+        );
     }
 }
 
@@ -5483,11 +6633,26 @@ fn recovery_flushes_a_block_the_wal_names_after_the_meta() {
 fn a_skipped_syncing_block_with_no_flushing_file_is_held() {
     use glidefs_kernels::flush_kernel::Phase;
     use glidefs_kernels::flushing_file::{Copy, Presence, Skip, skipped_block};
-    assert_eq!(skipped_block(Phase::Syncing, Presence::Absent, Copy::NotTried), Skip::Hold);
-    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::NotTried), Skip::CopyFromFlushing);
-    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::Copied), Skip::MarkDirty);
-    assert_eq!(skipped_block(Phase::Syncing, Presence::Present, Copy::Failed), Skip::Hold);
-    assert_eq!(skipped_block(Phase::Dirty, Presence::Absent, Copy::NotTried), Skip::MarkDirty);
+    assert_eq!(
+        skipped_block(Phase::Syncing, Presence::Absent, Copy::NotTried),
+        Skip::Hold
+    );
+    assert_eq!(
+        skipped_block(Phase::Syncing, Presence::Present, Copy::NotTried),
+        Skip::CopyFromFlushing
+    );
+    assert_eq!(
+        skipped_block(Phase::Syncing, Presence::Present, Copy::Copied),
+        Skip::MarkDirty
+    );
+    assert_eq!(
+        skipped_block(Phase::Syncing, Presence::Present, Copy::Failed),
+        Skip::Hold
+    );
+    assert_eq!(
+        skipped_block(Phase::Dirty, Presence::Absent, Copy::NotTried),
+        Skip::MarkDirty
+    );
 }
 
 /// F-DUR6 (`mut_f6_today`): a WAL that failed to open is refused, never replaced.
@@ -5495,15 +6660,24 @@ fn a_skipped_syncing_block_with_no_flushing_file_is_held() {
 fn a_wal_that_fails_to_open_is_refused() {
     use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, wal_open_verdict};
     assert_eq!(wal_open_verdict(WalOpenResult::Opened), WalOpen::Proceed);
-    assert_eq!(wal_open_verdict(WalOpenResult::WouldBlock), WalOpen::RefuseLocked);
-    assert_eq!(wal_open_verdict(WalOpenResult::Failed), WalOpen::RefuseKeepFile);
+    assert_eq!(
+        wal_open_verdict(WalOpenResult::WouldBlock),
+        WalOpen::RefuseLocked
+    );
+    assert_eq!(
+        wal_open_verdict(WalOpenResult::Failed),
+        WalOpen::RefuseKeepFile
+    );
 }
 
 /// F-DUR10 (`mut_f10_today`): only a short record is a torn tail.
 #[test]
 fn only_a_short_record_is_a_torn_tail() {
     use glidefs_kernels::flushing_file::{ReadFailure, Replay, replay_read_verdict};
-    assert_eq!(replay_read_verdict(ReadFailure::ShortRecord), Replay::StopAtTornTail);
+    assert_eq!(
+        replay_read_verdict(ReadFailure::ShortRecord),
+        Replay::StopAtTornTail
+    );
     assert_eq!(replay_read_verdict(ReadFailure::Io), Replay::FailRead);
 }
 
@@ -5514,16 +6688,30 @@ fn only_a_short_record_is_a_torn_tail() {
 #[tokio::test]
 async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_completes() {
     use super::inner::{FlushStep, FlushSyncPoints};
-    for step in [FlushStep::AfterRotation, FlushStep::AfterCompute, FlushStep::BeforeEvict, FlushStep::AfterEvict] {
+    for step in [
+        FlushStep::AfterRotation,
+        FlushStep::AfterCompute,
+        FlushStep::BeforeEvict,
+        FlushStep::AfterEvict,
+    ] {
         let h = Arc::new(V2Harness::new().await);
         for i in 0..3u8 {
-            h.cache.write(i as u64 * 4096, &vec![0x90 + i; 4096]).unwrap();
+            h.cache
+                .write(i as u64 * 4096, &vec![0x90 + i; 4096])
+                .unwrap();
         }
         let (sp, mut events, proceed) = FlushSyncPoints::new();
         *h.cache.inner().flush_sync.lock() = Some(Arc::new(sp));
         let hc = Arc::clone(&h);
         let task = tokio::spawn(async move {
-            hc.cache.flush_packs(&hc.content_store, &hc.pack_index_cache, &hc.volume_manifest, None).await
+            hc.cache
+                .flush_packs(
+                    &hc.content_store,
+                    &hc.pack_index_cache,
+                    &hc.volume_manifest,
+                    None,
+                )
+                .await
         });
         // Every flush step gates: release the ones before the target, stop at it.
         loop {
@@ -5539,17 +6727,30 @@ async fn test_a_flush_aborted_at_any_await_point_leaves_a_state_the_next_flush_c
 
         for i in 0..3u8 {
             let got = h.read(i as u64 * 4096, 4096).await;
-            assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back after the abort");
+            assert!(
+                got.iter().all(|&b| b == 0x90 + i),
+                "{step:?}: block {i} reads back after the abort"
+            );
         }
         // The next flushes complete (a held block is given back first, an unchecked eviction is checkpointed first) and retire the file.
         for _ in 0..3 {
             let _ = h.try_flush().await;
         }
-        assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 0, "{step:?}: nothing is left in flight");
-        assert!(!h.cache.inner().config.flushing_path().exists(), "{step:?}: the flushing file is retired");
+        assert_eq!(
+            h.cache.dirty_block_count() + h.cache.syncing_block_count(),
+            0,
+            "{step:?}: nothing is left in flight"
+        );
+        assert!(
+            !h.cache.inner().config.flushing_path().exists(),
+            "{step:?}: the flushing file is retired"
+        );
         for i in 0..3u8 {
             let got = h.read(i as u64 * 4096, 4096).await;
-            assert!(got.iter().all(|&b| b == 0x90 + i), "{step:?}: block {i} reads back from the store");
+            assert!(
+                got.iter().all(|&b| b == 0x90 + i),
+                "{step:?}: block {i} reads back from the store"
+            );
         }
     }
 }
@@ -5562,7 +6763,11 @@ async fn test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sid
     let dir = TempDir::new().unwrap();
     let config = test_config(dir.path());
     {
-        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        let cache = WriteCache::<Initializing>::open(config.clone())
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap();
         for i in 0..3u64 {
             cache.write(i * 4096, &vec![0x10 + i as u8; 4096]).unwrap(); // before the rotation: blocks 0, 1, 2
         }
@@ -5573,12 +6778,25 @@ async fn test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sid
         cache.flush().unwrap(); // and the one after covers the rest
         assert!(config.flushing_path().exists());
     }
-    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    let cache = WriteCache::<Initializing>::open(config.clone())
+        .unwrap()
+        .finish_recovery()
+        .await
+        .unwrap();
     let block = |i: u64| cache.read_local_only(i * 4096, 4096).unwrap();
-    assert!(block(0).iter().all(|&b| b == 0x10), "block 0 was written before the rotation: it comes back from the flushing file");
+    assert!(
+        block(0).iter().all(|&b| b == 0x10),
+        "block 0 was written before the rotation: it comes back from the flushing file"
+    );
     assert!(block(2).iter().all(|&b| b == 0x12), "block 2 likewise");
-    assert!(block(1).iter().all(|&b| b == 0x77), "block 1 was rewritten after the rotation: the newer bytes stay");
-    assert!(block(5).iter().all(|&b| b == 0x55), "block 5 was written after the rotation: its bytes stay");
+    assert!(
+        block(1).iter().all(|&b| b == 0x77),
+        "block 1 was rewritten after the rotation: the newer bytes stay"
+    );
+    assert!(
+        block(5).iter().all(|&b| b == 0x55),
+        "block 5 was written after the rotation: its bytes stay"
+    );
 }
 
 /// A flushing file whose rotation boundary is gone (no marker, no `.meta`) is refused, never guessed.
@@ -5587,12 +6805,18 @@ async fn test_a_flushing_file_with_no_rotation_boundary_is_refused() {
     let dir = TempDir::new().unwrap();
     let config = test_config(dir.path());
     {
-        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        let cache = WriteCache::<Initializing>::open(config.clone())
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap();
         cache.write(0, &[1u8; 4096]).unwrap();
         assert_eq!(cache.rotate_and_snapshot().unwrap().len(), 1);
     }
     std::fs::remove_file(config.rotation_path()).unwrap();
-    let err = WriteCache::<Initializing>::open(config).err().expect("no boundary: refused");
+    let err = WriteCache::<Initializing>::open(config)
+        .err()
+        .expect("no boundary: refused");
     assert!(matches!(err, CacheError::RotationBoundaryLost(_)), "{err}");
 }
 
@@ -5601,12 +6825,32 @@ async fn test_a_flushing_file_with_no_rotation_boundary_is_refused() {
 fn recovery_copies_exactly_the_blocks_written_before_the_rotation() {
     use glidefs_kernels::flush_kernel::Phase;
     use glidefs_kernels::flushing_file::{Recopy, recopy_verdict};
-    assert_eq!(recopy_verdict(Phase::Dirty, Some(10), Phase::NotPresent, 0, 20), Recopy::CopyFromFlushing, "mut_f19_today keeps the active file's zeros");
-    assert_eq!(recopy_verdict(Phase::Dirty, Some(30), Phase::NotPresent, 0, 20), Recopy::KeepActive, "mut_f18_today copies over the newer write");
-    assert_eq!(recopy_verdict(Phase::Syncing, None, Phase::Syncing, 25, 20), Recopy::CopyFromFlushing);
-    assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 25, 20), Recopy::KeepActive);
-    assert_eq!(recopy_verdict(Phase::Dirty, None, Phase::Dirty, 15, 20), Recopy::CopyFromFlushing);
-    assert_eq!(recopy_verdict(Phase::NotPresent, Some(10), Phase::NotPresent, 0, 20), Recopy::Skip);
+    assert_eq!(
+        recopy_verdict(Phase::Dirty, Some(10), Phase::NotPresent, 0, 20),
+        Recopy::CopyFromFlushing,
+        "mut_f19_today keeps the active file's zeros"
+    );
+    assert_eq!(
+        recopy_verdict(Phase::Dirty, Some(30), Phase::NotPresent, 0, 20),
+        Recopy::KeepActive,
+        "mut_f18_today copies over the newer write"
+    );
+    assert_eq!(
+        recopy_verdict(Phase::Syncing, None, Phase::Syncing, 25, 20),
+        Recopy::CopyFromFlushing
+    );
+    assert_eq!(
+        recopy_verdict(Phase::Dirty, None, Phase::Dirty, 25, 20),
+        Recopy::KeepActive
+    );
+    assert_eq!(
+        recopy_verdict(Phase::Dirty, None, Phase::Dirty, 15, 20),
+        Recopy::CopyFromFlushing
+    );
+    assert_eq!(
+        recopy_verdict(Phase::NotPresent, Some(10), Phase::NotPresent, 0, 20),
+        Recopy::Skip
+    );
 }
 
 /// Writer A marks block 5 DIRTY and takes its sequence number, then parks before its WAL append. Writer B writes the same block (the
@@ -5620,12 +6864,17 @@ async fn test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowle
     let cd = CrashDir::new().await;
     let cache = Arc::new(cd.open().await);
     let (sp, mut events, proceed) = super::inner::FlushSyncPoints::new();
-    *cache.inner.flush_sync.lock() = Some(Arc::new(sp.only(&[FlushStep::WriterMarkedBeforeAppend]).once()));
+    *cache.inner.flush_sync.lock() = Some(Arc::new(
+        sp.only(&[FlushStep::WriterMarkedBeforeAppend]).once(),
+    ));
     let a = tokio::task::spawn_blocking({
         let cache = Arc::clone(&cache);
         move || cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).unwrap()
     });
-    assert_eq!(events.recv().await.unwrap().step, FlushStep::WriterMarkedBeforeAppend);
+    assert_eq!(
+        events.recv().await.unwrap().step,
+        FlushStep::WriterMarkedBeforeAppend
+    );
     // B: same block, A parked between its mark and its append.
     let b = tokio::task::spawn_blocking({
         let cache = Arc::clone(&cache);
@@ -5649,7 +6898,11 @@ async fn test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowle
     assert!(st.success());
     proceed.send(()).unwrap();
     a.await.unwrap();
-    let crashed = WriteCache::<Initializing>::open(test_config(image.path())).unwrap().finish_recovery().await.unwrap();
+    let crashed = WriteCache::<Initializing>::open(test_config(image.path()))
+        .unwrap()
+        .finish_recovery()
+        .await
+        .unwrap();
     assert_eq!(
         crashed.inner.state_map.get(5),
         SparseBlockState::DIRTY,
@@ -5665,7 +6918,10 @@ async fn test_a_failed_append_leaves_the_obligation_standing() {
     let cd = CrashDir::new().await;
     let cache = Arc::new(cd.open().await);
     cache.inner.wal.set_fail_appends(true);
-    assert!(cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).is_err(), "the append failed: the write is not acknowledged");
+    assert!(
+        cache.write((5 * CK_BS) as u64, &vec![0x55; CK_BS]).is_err(),
+        "the append failed: the write is not acknowledged"
+    );
     cache.inner.wal.set_fail_appends(false);
     // The block is DIRTY with no record. A later write to it is acknowledged and flushed.
     cache.write((5 * CK_BS) as u64, &vec![0x66; CK_BS]).unwrap();
@@ -5678,14 +6934,17 @@ async fn test_a_failed_append_leaves_the_obligation_standing() {
         .status()
         .unwrap();
     assert!(st.success());
-    let crashed = WriteCache::<Initializing>::open(test_config(image.path())).unwrap().finish_recovery().await.unwrap();
+    let crashed = WriteCache::<Initializing>::open(test_config(image.path()))
+        .unwrap()
+        .finish_recovery()
+        .await
+        .unwrap();
     assert_eq!(
         crashed.inner.state_map.get(5),
         SparseBlockState::DIRTY,
         "block 5's acknowledged, flushed write has no WAL record: recovery reads it from the store"
     );
 }
-
 
 /// Red under `mut_x9_fetch_before_claim`: a materialization is claim, then fetch under the claim, then land; the claim applies `preimage::mat_step`
 /// at each, and a step out of order is refused.
@@ -5696,15 +6955,36 @@ async fn a_materialization_takes_its_steps_in_the_kernels_order() {
     let h = V2Harness::with_config(2 * block_size as u64, block_size).await;
     let claim = h.cache.claim_block_for_materialization_leaked(0).unwrap();
     // Taking the claim was the first step: a land before the fetch is refused, and so is a second claim.
-    assert!(matches!(claim.advance(MEv::Land), Err(CacheError::MaterializationOrder)));
-    assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)));
+    assert!(matches!(
+        claim.advance(MEv::Land),
+        Err(CacheError::MaterializationOrder)
+    ));
+    assert!(matches!(
+        claim.advance(MEv::Claim),
+        Err(CacheError::MaterializationOrder)
+    ));
     claim.advance(MEv::Fetch).unwrap();
-    assert!(matches!(claim.advance(MEv::Fetch), Err(CacheError::MaterializationOrder)));
+    assert!(matches!(
+        claim.advance(MEv::Fetch),
+        Err(CacheError::MaterializationOrder)
+    ));
     // A fetch with no claim (the ABA: the pre-image could go stale before the block is pinned) is refused.
     claim.set_phase_for_test(Aph::Idle);
-    assert!(matches!(claim.advance(MEv::Fetch), Err(CacheError::MaterializationOrder)), "a fetch needs the claim");
+    assert!(
+        matches!(
+            claim.advance(MEv::Fetch),
+            Err(CacheError::MaterializationOrder)
+        ),
+        "a fetch needs the claim"
+    );
     claim.set_phase_for_test(Aph::Fetched);
-    assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)), "a claim after the fetch pins a stale pre-image");
+    assert!(
+        matches!(
+            claim.advance(MEv::Claim),
+            Err(CacheError::MaterializationOrder)
+        ),
+        "a claim after the fetch pins a stale pre-image"
+    );
     claim.advance(MEv::Land).unwrap();
 }
 
@@ -5725,12 +7005,17 @@ async fn a_flush_names_its_pack_at_the_next_slot_of_the_held_token() {
     let packs = h.manifest().chunks[&0].packs.clone();
     assert_eq!(packs.len(), 2);
     for (pack, seq) in packs.iter().zip([1u64, 2]) {
-        let PackRef::Vol { src, seq: s, .. } = pack else { panic!("a volume pack is a p/ ref: {pack}") };
+        let PackRef::Vol { src, seq: s, .. } = pack else {
+            panic!("a volume pack is a p/ ref: {pack}")
+        };
         assert_eq!((&*src.vol, src.inc, src.tok, *s), ("test", inc, tok, seq));
         let key = pack.key("test-bucket", 0);
         let parsed = parse(b"test-bucket", b"db", key.as_bytes());
         assert!(matches!(parsed.fam, Fam::Pack), "{key}");
-        assert!(h.content_store.head_chunk_pack(0, *pack).await.unwrap(), "the pack is stored at {key}");
+        assert!(
+            h.content_store.head_chunk_pack(0, *pack).await.unwrap(),
+            "the pack is stored at {key}"
+        );
     }
 }
 
@@ -5746,26 +7031,70 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     let inc = h.stored_head().await.head().inc;
     // The predecessor's last flush: its pack (one block, 100) at slot 1 of the shared token, stored and named by its commit.
     let their_data = vec![0x77u8; 4096];
-    let their_blocks = vec![(crate::block::block_map::blake3_128(&their_data), 100u32, Bytes::from(crate::block::block_map::lz4_compress(&their_data)))];
-    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&their_blocks));
-    h.content_store.put_volume_pack(theirs, &their_blocks, 4096).await.unwrap();
+    let their_blocks = vec![(
+        crate::block::block_map::blake3_128(&their_data),
+        100u32,
+        Bytes::from(crate::block::block_map::lz4_compress(&their_data)),
+    )];
+    let theirs = PackRef::vol(
+        "test",
+        inc,
+        0,
+        1,
+        crate::block::pack::content_pack_id(&their_blocks),
+    );
+    h.content_store
+        .put_volume_pack(theirs, &their_blocks, 4096)
+        .await
+        .unwrap();
     let mut m = h.manifest();
     m.append_pack(0, theirs, None);
     let (head, _) = peer.current().await;
     let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
-    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    peer.commit(crate::head::Commit {
+        manifest: m.serialize().unwrap().into(),
+        held: 0,
+        cut: false,
+        keys,
+    })
+    .await
+    .unwrap();
     // This writer's flush: its pack is named at slot 1, which the head has passed.
     h.cache.write(4096, b"mine").unwrap();
     match h.try_flush().await {
-        Err(CacheError::SlotLost { restage }) => assert_eq!(restage, vec![1], "the one block this pass claimed (block 1) is re-staged: its pack is unnamed by the stored head"),
+        Err(CacheError::SlotLost { restage }) => assert_eq!(
+            restage,
+            vec![1],
+            "the one block this pass claimed (block 1) is re-staged: its pack is unnamed by the stored head"
+        ),
         other => panic!("expected SlotLost, got {other:?}"),
     }
-    assert_eq!(h.stored_head().await.head().published, 1, "nothing of this pass was published");
-    assert_eq!(h.manifest().chunks[&0].packs, vec![theirs], "the manifest is the stored head's: the predecessor's pack, none of this pass's");
-    assert_eq!(h.cache.dirty_block_count(), 1, "the block is given back to the flush");
+    assert_eq!(
+        h.stored_head().await.head().published,
+        1,
+        "nothing of this pass was published"
+    );
+    assert_eq!(
+        h.manifest().chunks[&0].packs,
+        vec![theirs],
+        "the manifest is the stored head's: the predecessor's pack, none of this pass's"
+    );
+    assert_eq!(
+        h.cache.dirty_block_count(),
+        1,
+        "the block is given back to the flush"
+    );
     // Eviction needs a head that names the block's data: the stored head names none of this writer's packs, so the block is still on the SSD.
-    assert_eq!(h.cache.inner.state_map.get(1), SparseBlockState::DIRTY, "an unnamed block is never evicted");
-    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "and still readable");
+    assert_eq!(
+        h.cache.inner.state_map.get(1),
+        SparseBlockState::DIRTY,
+        "an unnamed block is never evicted"
+    );
+    assert_eq!(
+        h.read(4096, 4).await.as_ref(),
+        b"mine",
+        "and still readable"
+    );
     // The next flush names its pack at slot 2 and commits.
     h.flush().await;
     let stored = h.stored_head().await;
@@ -5773,14 +7102,33 @@ async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_nex
     let packs = h.manifest().chunks[&0].packs.clone();
     assert_eq!(packs.len(), 2);
     assert_eq!(packs[0], theirs);
-    let PackRef::Vol { seq, .. } = packs[1] else { panic!("a volume pack: {}", packs[1]) };
+    let PackRef::Vol { seq, .. } = packs[1] else {
+        panic!("a volume pack: {}", packs[1])
+    };
     assert_eq!(seq, 2, "the slot after the predecessor's commit");
-    assert_eq!(crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest).unwrap().chunks[&0].packs, packs);
+    assert_eq!(
+        crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest)
+            .unwrap()
+            .chunks[&0]
+            .packs,
+        packs
+    );
     assert_eq!(h.cache.dirty_block_count(), 0);
-    assert_eq!(h.cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT, "evicted only once the committed head names its pack");
-    assert!(h.content_store.head_chunk_pack(0, packs[1]).await.unwrap(), "and that pack is stored");
+    assert_eq!(
+        h.cache.inner.state_map.get(1),
+        SparseBlockState::NOT_PRESENT,
+        "evicted only once the committed head names its pack"
+    );
+    assert!(
+        h.content_store.head_chunk_pack(0, packs[1]).await.unwrap(),
+        "and that pack is stored"
+    );
     assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
-    assert_eq!(h.read(100 * 4096, 4096).await.as_ref(), their_data.as_slice(), "the predecessor's acknowledged write is kept");
+    assert_eq!(
+        h.read(100 * 4096, 4096).await.as_ref(),
+        their_data.as_slice(),
+        "the predecessor's acknowledged write is kept"
+    );
 }
 
 /// A block the stored head already names (the predecessor flushed the same bytes at the same slot: one key) is durable: `restage_plan` does not
@@ -5794,23 +7142,50 @@ async fn a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names() {
     let inc = h.stored_head().await.head().inc;
     let mut data = vec![0u8; 4096];
     data[..4].copy_from_slice(b"mine");
-    let blocks = vec![(crate::block::block_map::blake3_128(&data), 1u32, Bytes::from(crate::block::block_map::compress_block(&data, 1)))];
-    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&blocks));
-    h.content_store.put_volume_pack(theirs, &blocks, 4096).await.unwrap();
+    let blocks = vec![(
+        crate::block::block_map::blake3_128(&data),
+        1u32,
+        Bytes::from(crate::block::block_map::compress_block(&data, 1)),
+    )];
+    let theirs = PackRef::vol(
+        "test",
+        inc,
+        0,
+        1,
+        crate::block::pack::content_pack_id(&blocks),
+    );
+    h.content_store
+        .put_volume_pack(theirs, &blocks, 4096)
+        .await
+        .unwrap();
     let mut m = h.manifest();
     m.append_pack(0, theirs, None);
     let (head, _) = peer.current().await;
     let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
-    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    peer.commit(crate::head::Commit {
+        manifest: m.serialize().unwrap().into(),
+        held: 0,
+        cut: false,
+        keys,
+    })
+    .await
+    .unwrap();
     h.cache.write(4096, b"mine").unwrap();
     match h.try_flush().await {
-        Err(CacheError::SlotLost { restage }) => assert!(restage.is_empty(), "the stored head names this block's pack: {restage:?}"),
+        Err(CacheError::SlotLost { restage }) => assert!(
+            restage.is_empty(),
+            "the stored head names this block's pack: {restage:?}"
+        ),
         other => panic!("expected SlotLost, got {other:?}"),
     }
     assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
     h.flush().await;
     assert_eq!(h.cache.dirty_block_count(), 0);
-    assert_eq!(h.cache.syncing_block_count(), 0, "the next pass settled the block");
+    assert_eq!(
+        h.cache.syncing_block_count(),
+        0,
+        "the next pass settled the block"
+    );
     assert_eq!(h.manifest().chunks[&0].packs, vec![theirs]);
     assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
 }
@@ -5822,16 +7197,43 @@ async fn a_slot_lost_with_an_unreadable_stored_manifest_fences_and_commits_nothi
     let h = V2Harness::new().await;
     let peer = h.rival(0, 0).await;
     let (head, _) = peer.current().await;
-    peer.commit(crate::head::Commit { manifest: Bytes::from_static(b"not a manifest"), held: 0, cut: false, keys: vec![] }).await.unwrap();
+    peer.commit(crate::head::Commit {
+        manifest: Bytes::from_static(b"not a manifest"),
+        held: 0,
+        cut: false,
+        keys: vec![],
+    })
+    .await
+    .unwrap();
     let _ = head;
     let before = h.stored_head().await.head().ver;
     h.cache.write(4096, b"mine").unwrap();
     let unreadable_before = crate::block::content_store::slot_lost_unreadable();
-    assert!(matches!(h.try_flush().await, Err(CacheError::SlotLostUnreadable(_))));
-    assert!(crate::block::content_store::slot_lost_unreadable() > unreadable_before, "the unreadable manifest is counted");
-    assert!(h.cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire), "the writer is fenced");
-    assert_eq!(h.stored_head().await.head().ver, before, "nothing was committed on the old manifest");
-    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "the write is still on the SSD");
+    assert!(matches!(
+        h.try_flush().await,
+        Err(CacheError::SlotLostUnreadable(_))
+    ));
+    assert!(
+        crate::block::content_store::slot_lost_unreadable() > unreadable_before,
+        "the unreadable manifest is counted"
+    );
+    assert!(
+        h.cache
+            .inner
+            .fenced
+            .load(std::sync::atomic::Ordering::Acquire),
+        "the writer is fenced"
+    );
+    assert_eq!(
+        h.stored_head().await.head().ver,
+        before,
+        "nothing was committed on the old manifest"
+    );
+    assert_eq!(
+        h.read(4096, 4).await.as_ref(),
+        b"mine",
+        "the write is still on the SSD"
+    );
 }
 
 /// With no V_own to name a pack under, a flush uploads nothing and says so.
@@ -5848,7 +7250,14 @@ async fn a_flush_without_a_pack_slot_fails_loudly_and_uploads_nothing() {
     }
     use futures::TryStreamExt;
     use object_store::ObjectStore as _;
-    let keys: Vec<_> = store.list(None).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|m| !m.location.as_ref().contains("/h/")).collect();
+    let keys: Vec<_> = store
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| !m.location.as_ref().contains("/h/"))
+        .collect();
     assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
 }
 
@@ -5863,7 +7272,14 @@ async fn a_flush_whose_token_is_not_the_heads_uploads_nothing() {
     assert!(matches!(h.try_flush().await, Err(CacheError::NoPackSlot)));
     use futures::TryStreamExt;
     use object_store::ObjectStore as _;
-    let keys: Vec<_> = store.list(None).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|m| !m.location.as_ref().contains("/h/")).collect();
+    let keys: Vec<_> = store
+        .list(None)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| !m.location.as_ref().contains("/h/"))
+        .collect();
     assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
 }
 
@@ -5878,10 +7294,15 @@ async fn a_base_writing_cache_stores_chunks_packs() {
     h.flush().await;
     let packs = h.manifest().chunks[&0].packs.clone();
     assert_eq!(packs.len(), 1);
-    let PackRef::Chunk(id) = packs[0] else { panic!("a base's pack is a chunks/ ref: {}", packs[0]) };
+    let PackRef::Chunk(id) = packs[0] else {
+        panic!("a base's pack is a chunks/ ref: {}", packs[0])
+    };
     let key = packs[0].key("test-bucket", 0);
     assert_eq!(key, format!("test-bucket/chunks/0000/{id:016x}.pack"));
-    assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
+    assert!(
+        h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(),
+        "stored at {key}"
+    );
 }
 
 /// An object store that counts its PUTs and DELETEs by key, over an in-memory one: the requests of one flush, as the bill sees them.
@@ -5900,31 +7321,58 @@ impl std::fmt::Display for PutCounter {
 
 #[async_trait::async_trait]
 impl object_store::ObjectStore for PutCounter {
-    async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+    async fn put_opts(
+        &self,
+        l: &object_store::path::Path,
+        p: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
         self.puts.lock().push(l.to_string());
         self.inner.put_opts(l, p, o).await
     }
-    async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        l: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.puts.lock().push(l.to_string());
         self.inner.put_multipart_opts(l, o).await
     }
-    async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+    async fn get_opts(
+        &self,
+        l: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
         self.inner.get_opts(l, o).await
     }
     async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
         self.deletes.fetch_add(1, Ordering::Relaxed);
         self.inner.delete(l).await
     }
-    fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         self.inner.list(p)
     }
-    async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
         self.inner.list_with_delimiter(p).await
     }
-    async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+    async fn copy(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+    ) -> object_store::Result<()> {
         self.inner.copy(a, b).await
     }
-    async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+    async fn copy_if_not_exists(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+    ) -> object_store::Result<()> {
         self.inner.copy_if_not_exists(a, b).await
     }
 }
@@ -5940,13 +7388,24 @@ async fn a_flush_of_n_chunks_is_n_pack_puts_and_one_head_cas() {
     for c in 0..N as u64 {
         h.cache.write(c * chunk, &[0xD0 + c as u8; 4096]).unwrap();
     }
-    let (puts_before, deletes_before) = (store.puts.lock().len(), store.deletes.load(Ordering::Relaxed));
+    let (puts_before, deletes_before) = (
+        store.puts.lock().len(),
+        store.deletes.load(Ordering::Relaxed),
+    );
     h.flush().await;
     let puts: Vec<String> = store.puts.lock()[puts_before..].to_vec();
     let packs = puts.iter().filter(|k| k.contains("/p/")).count();
     let heads = puts.iter().filter(|k| k.contains("/h/")).count();
-    assert_eq!((packs, heads, puts.len()), (N, 1, N + 1), "N pack PUTs and one head CAS, nothing else: {puts:?}");
-    assert_eq!(store.deletes.load(Ordering::Relaxed), deletes_before, "no marker or claim to delete: {puts:?}");
+    assert_eq!(
+        (packs, heads, puts.len()),
+        (N, 1, N + 1),
+        "N pack PUTs and one head CAS, nothing else: {puts:?}"
+    );
+    assert_eq!(
+        store.deletes.load(Ordering::Relaxed),
+        deletes_before,
+        "no marker or claim to delete: {puts:?}"
+    );
     assert_eq!(h.stored_head().await.head().published, 1);
 }
 

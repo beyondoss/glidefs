@@ -82,7 +82,14 @@ pub(crate) async fn install_scratch_token(
     name: &str,
     cache: &crate::block::write_cache::WriteCache<crate::block::Active>,
 ) -> Result<()> {
-    let bless_token = acquire_lease(object_store, &format!("{}/bless-lease/bases/{}", db_path, name), now_ms(), gc_liveness::LEASE_TTL_MS).await?.0;
+    let bless_token = acquire_lease(
+        object_store,
+        &format!("{}/bless-lease/bases/{}", db_path, name),
+        now_ms(),
+        gc_liveness::LEASE_TTL_MS,
+    )
+    .await?
+    .0;
     let (generation, lease) = gc_liveness::scratch_token(bless_token);
     cache.install_held_token(generation, lease)?;
     Ok(())

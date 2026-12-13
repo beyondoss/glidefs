@@ -27,10 +27,7 @@ fn main() -> ExitCode {
         .unwrap_or("glidefs")
         .to_string();
 
-    eprintln!(
-        "ublk_cleanup: filter='{}' dry_run={}",
-        filter, dry_run
-    );
+    eprintln!("ublk_cleanup: filter='{}' dry_run={}", filter, dry_run);
 
     // Snapshot all ublk dev_ids the kernel currently exposes.
     let ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
@@ -40,7 +37,10 @@ fn main() -> ExitCode {
             collected.lock().unwrap().push(dev_id);
         });
     }
-    let ids = std::sync::Arc::try_unwrap(ids).unwrap().into_inner().unwrap();
+    let ids = std::sync::Arc::try_unwrap(ids)
+        .unwrap()
+        .into_inner()
+        .unwrap();
 
     eprintln!("found {} ublk device(s) total", ids.len());
 
@@ -87,9 +87,7 @@ fn main() -> ExitCode {
                 }
             }
             (stop_err, del_err) => {
-                eprintln!(
-                    "dev_id={dev_id} stop={stop_err:?} del={del_err:?}"
-                );
+                eprintln!("dev_id={dev_id} stop={stop_err:?} del={del_err:?}");
                 errored += 1;
             }
         }
@@ -100,5 +98,9 @@ fn main() -> ExitCode {
         killed, skipped_filter, errored
     );
 
-    if errored > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
+    if errored > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }

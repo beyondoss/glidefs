@@ -1707,26 +1707,56 @@ mod tests {
 
     #[test]
     fn a_lost_response_is_adopted_on_the_retry() {
-        assert_eq!(on_conflict(Some(b"manifest-7"), b"manifest-7", 5, 5), Resolution::Adopt);
+        assert_eq!(
+            on_conflict(Some(b"manifest-7"), b"manifest-7", 5, 5),
+            Resolution::Adopt
+        );
         // An unfenced writer's own landed PUT is adopted too.
-        assert_eq!(on_conflict(Some(b"manifest-7"), b"manifest-7", 0, 0), Resolution::Adopt);
+        assert_eq!(
+            on_conflict(Some(b"manifest-7"), b"manifest-7", 0, 0),
+            Resolution::Adopt
+        );
     }
 
     /// `mut_ambiguous_not_landed`: an errored PUT whose bytes the store holds took effect; any other bytes, or none, did not.
     #[test]
     fn an_errored_put_that_landed_is_owned() {
-        assert_eq!(on_ambiguous(Some(b"manifest-7"), b"manifest-7"), Landing::Landed);
-        assert_eq!(on_ambiguous(Some(b"theirs"), b"manifest-7"), Landing::NotLanded, "a foreign version is never adopted through an error");
+        assert_eq!(
+            on_ambiguous(Some(b"manifest-7"), b"manifest-7"),
+            Landing::Landed
+        );
+        assert_eq!(
+            on_ambiguous(Some(b"theirs"), b"manifest-7"),
+            Landing::NotLanded,
+            "a foreign version is never adopted through an error"
+        );
         assert_eq!(on_ambiguous(None, b"manifest-7"), Landing::NotLanded);
     }
 
     #[test]
     fn a_foreign_version_is_a_conflict_not_adopted() {
-        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 5, 5), Resolution::Rebase, "own lineage: rebase, not a conflict");
-        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 4, 5), Resolution::Conflict);
-        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 0, 0), Resolution::Conflict, "an unfenced writer cannot name its own lineage");
-        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 9, 0), Resolution::Conflict);
-        assert_eq!(on_conflict(Some(b"theirs"), b"ours", 6, 5), Resolution::Fenced);
+        assert_eq!(
+            on_conflict(Some(b"theirs"), b"ours", 5, 5),
+            Resolution::Rebase,
+            "own lineage: rebase, not a conflict"
+        );
+        assert_eq!(
+            on_conflict(Some(b"theirs"), b"ours", 4, 5),
+            Resolution::Conflict
+        );
+        assert_eq!(
+            on_conflict(Some(b"theirs"), b"ours", 0, 0),
+            Resolution::Conflict,
+            "an unfenced writer cannot name its own lineage"
+        );
+        assert_eq!(
+            on_conflict(Some(b"theirs"), b"ours", 9, 0),
+            Resolution::Conflict
+        );
+        assert_eq!(
+            on_conflict(Some(b"theirs"), b"ours", 6, 5),
+            Resolution::Fenced
+        );
         assert_eq!(on_conflict(None, b"ours", 6, 5), Resolution::Gone);
     }
 
@@ -1738,7 +1768,9 @@ mod tests {
         assert_eq!(ending_of(Failure::Conflict), Ending::Halt);
         assert_eq!(ending_of(Failure::Unversioned), Ending::Halt);
         // Own lineage resolves to Rebase, which is no failure at all.
-        assert_eq!(on_conflict(Some(b"newer-own"), b"ours", 5, 5), Resolution::Rebase);
+        assert_eq!(
+            on_conflict(Some(b"newer-own"), b"ours", 5, 5),
+            Resolution::Rebase
+        );
     }
-
 }

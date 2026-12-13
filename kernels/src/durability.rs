@@ -1670,14 +1670,49 @@ mod tests {
     /// Red under `mut_w1_today`: the zero-copy path admitted writes on a fenced or degraded export.
     #[test]
     fn a_fenced_or_degraded_export_admits_no_write() {
-        assert_eq!(write_admit(WriteFacts { fenced: true, ..facts() }), Admit::Refuse(Refusal::Fenced));
-        assert_eq!(write_admit(WriteFacts { degraded: true, ..facts() }), Admit::Refuse(Refusal::Degraded));
-        assert_eq!(write_admit(WriteFacts { degraded: true, fenced: true, ..facts() }), Admit::Refuse(Refusal::Degraded));
-        assert_eq!(write_admit(facts()), Admit::Write { sync_after: false });
-        assert_eq!(write_admit(WriteFacts { fua: true, ..facts() }), Admit::Write { sync_after: true });
-        assert_eq!(write_admit(WriteFacts { empty: true, ..facts() }), Admit::Empty);
         assert_eq!(
-            write_admit(WriteFacts { ssd_over_threshold: true, has_new_blocks: true, ..facts() }),
+            write_admit(WriteFacts {
+                fenced: true,
+                ..facts()
+            }),
+            Admit::Refuse(Refusal::Fenced)
+        );
+        assert_eq!(
+            write_admit(WriteFacts {
+                degraded: true,
+                ..facts()
+            }),
+            Admit::Refuse(Refusal::Degraded)
+        );
+        assert_eq!(
+            write_admit(WriteFacts {
+                degraded: true,
+                fenced: true,
+                ..facts()
+            }),
+            Admit::Refuse(Refusal::Degraded)
+        );
+        assert_eq!(write_admit(facts()), Admit::Write { sync_after: false });
+        assert_eq!(
+            write_admit(WriteFacts {
+                fua: true,
+                ..facts()
+            }),
+            Admit::Write { sync_after: true }
+        );
+        assert_eq!(
+            write_admit(WriteFacts {
+                empty: true,
+                ..facts()
+            }),
+            Admit::Empty
+        );
+        assert_eq!(
+            write_admit(WriteFacts {
+                ssd_over_threshold: true,
+                has_new_blocks: true,
+                ..facts()
+            }),
             Admit::Refuse(Refusal::NoSpace)
         );
     }
@@ -1686,8 +1721,16 @@ mod tests {
     #[test]
     fn a_descriptor_with_fua_decodes_as_fua() {
         let write_op = 1u32;
-        for tr in [Transport::UserCopy, Transport::NeedGetData, Transport::ZeroCopy] {
-            assert_eq!(decode_io(tr, write_op | UBLK_IO_F_FUA), Io { op: 1, fua: true }, "{tr:?}");
+        for tr in [
+            Transport::UserCopy,
+            Transport::NeedGetData,
+            Transport::ZeroCopy,
+        ] {
+            assert_eq!(
+                decode_io(tr, write_op | UBLK_IO_F_FUA),
+                Io { op: 1, fua: true },
+                "{tr:?}"
+            );
             assert_eq!(decode_io(tr, write_op), Io { op: 1, fua: false }, "{tr:?}");
             assert_eq!(decode_io(tr, 0xdead_0000 | 0x0003 | UBLK_IO_F_FUA).op, 3);
         }
@@ -1719,18 +1762,37 @@ mod tests {
     }
 
     fn rfacts() -> RecoverFacts {
-        RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: false, persisted_max_seq: 10, wal_max_seq: 12 }
+        RecoverFacts {
+            flushing_exists: true,
+            passive: false,
+            wal_corrupt: false,
+            persisted_max_seq: 10,
+            wal_max_seq: 12,
+        }
     }
 
     /// Red under `mut_d4_today`: recovery unlinked the flushing file before the copy and the directory were synced.
     #[test]
     fn recovery_syncs_the_copy_before_it_unlinks_the_flushing_file() {
-        let Recover::Go(p) = recover_plan(rfacts()) else { panic!("refused") };
+        let Recover::Go(p) = recover_plan(rfacts()) else {
+            panic!("refused")
+        };
         assert!(p.copy_back && p.sync_data_before_unlink && p.sync_dir_before_unlink && p.unlink);
         assert_eq!(p.initial_seq, 12);
-        let Recover::Go(p) = recover_plan(RecoverFacts { passive: true, ..rfacts() }) else { panic!("refused") };
+        let Recover::Go(p) = recover_plan(RecoverFacts {
+            passive: true,
+            ..rfacts()
+        }) else {
+            panic!("refused")
+        };
         assert!(!p.copy_back && !p.unlink && !p.rewrite_wal);
-        let Recover::Go(p) = recover_plan(RecoverFacts { flushing_exists: false, wal_max_seq: 3, ..rfacts() }) else { panic!("refused") };
+        let Recover::Go(p) = recover_plan(RecoverFacts {
+            flushing_exists: false,
+            wal_max_seq: 3,
+            ..rfacts()
+        }) else {
+            panic!("refused")
+        };
         assert!(!p.copy_back && !p.unlink && p.rewrite_wal);
         assert_eq!(p.initial_seq, 10);
     }
@@ -1739,22 +1801,74 @@ mod tests {
     /// makes replay refuse, so a legitimate power loss refuses to open).
     #[test]
     fn replay_refuses_a_bad_record_a_completed_sync_covered_and_drops_and_counts_the_rest() {
-        assert_eq!(recover_plan(RecoverFacts { wal_corrupt: true, ..rfacts() }), Recover::Refuse);
+        assert_eq!(
+            recover_plan(RecoverFacts {
+                wal_corrupt: true,
+                ..rfacts()
+            }),
+            Recover::Refuse
+        );
         let t0 = Tally::default();
         // Covered: the first intact record after it began with 3 syncs started, a later one saw 4 completed.
         let j = wal_record_verdict(true, false, Some(3), Some(4), t0);
-        assert_eq!((j.record, j.tally), (Record::Corrupt, Tally { torn_tails: 0, corrupt: 1 }));
+        assert_eq!(
+            (j.record, j.tally),
+            (
+                Record::Corrupt,
+                Tally {
+                    torn_tails: 0,
+                    corrupt: 1
+                }
+            )
+        );
         // Uncovered: later records landed but no sync completed after the first of them was appended.
         for (s, d) in [(3, 3), (3, 2), (0, 0)] {
             let j = wal_record_verdict(true, false, Some(s), Some(d), t0);
-            assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 1, corrupt: 0 }), "{s} {d}");
+            assert_eq!(
+                (j.record, j.tally),
+                (
+                    Record::TornTail,
+                    Tally {
+                        torn_tails: 1,
+                        corrupt: 0
+                    }
+                ),
+                "{s} {d}"
+            );
         }
         // Nothing after it, or nothing intact after it.
         let j = wal_record_verdict(true, false, None, None, t0);
-        assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 1, corrupt: 0 }));
+        assert_eq!(
+            (j.record, j.tally),
+            (
+                Record::TornTail,
+                Tally {
+                    torn_tails: 1,
+                    corrupt: 0
+                }
+            )
+        );
         // A short record is the torn tail.
-        let j = wal_record_verdict(false, false, None, None, Tally { torn_tails: 4, corrupt: 0 });
-        assert_eq!((j.record, j.tally), (Record::TornTail, Tally { torn_tails: 5, corrupt: 0 }));
+        let j = wal_record_verdict(
+            false,
+            false,
+            None,
+            None,
+            Tally {
+                torn_tails: 4,
+                corrupt: 0,
+            },
+        );
+        assert_eq!(
+            (j.record, j.tally),
+            (
+                Record::TornTail,
+                Tally {
+                    torn_tails: 5,
+                    corrupt: 0
+                }
+            )
+        );
         let j = wal_record_verdict(true, true, Some(3), Some(9), t0);
         assert_eq!((j.record, j.tally), (Record::Accept, t0));
     }
@@ -1792,9 +1906,27 @@ mod tests {
     /// Red under `mut_d9_today`: a checkpoint syncs the data it names.
     #[test]
     fn a_checkpoint_syncs_the_active_file_and_the_rotated_file_once() {
-        assert_eq!(checkpoint_data_plan(false, false), DataPlan { active: true, rotated: false });
-        assert_eq!(checkpoint_data_plan(true, false), DataPlan { active: true, rotated: true });
-        assert_eq!(checkpoint_data_plan(true, true), DataPlan { active: true, rotated: false });
+        assert_eq!(
+            checkpoint_data_plan(false, false),
+            DataPlan {
+                active: true,
+                rotated: false
+            }
+        );
+        assert_eq!(
+            checkpoint_data_plan(true, false),
+            DataPlan {
+                active: true,
+                rotated: true
+            }
+        );
+        assert_eq!(
+            checkpoint_data_plan(true, true),
+            DataPlan {
+                active: true,
+                rotated: false
+            }
+        );
     }
 
     /// Red under `mut_h4_today`: a handoff is reported frozen only after the FLUSH that covers every acknowledged write.
@@ -1817,7 +1949,11 @@ mod tests {
         assert_eq!(g.start(), None, "one flush at a time");
         g.end(true);
         assert_eq!(g.verdict(1), Group::Done);
-        assert_eq!(g.verdict(need), Group::Lead, "flush 1 began before the caller");
+        assert_eq!(
+            g.verdict(need),
+            Group::Lead,
+            "flush 1 began before the caller"
+        );
         assert_eq!(g.start(), Some(2));
         g.end(false);
         assert_eq!(g.verdict(need), Group::Failed);

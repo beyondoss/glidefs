@@ -32,7 +32,7 @@
 
 #[cfg(verus_only)]
 use crate::copy_verdict::copy_spec;
-use crate::copy_verdict::{copy_verdict, Phase, SourceRead, Verdict, Via, Why};
+use crate::copy_verdict::{Phase, SourceRead, Verdict, Via, Why, copy_verdict};
 use vstd::prelude::*;
 
 verus! {

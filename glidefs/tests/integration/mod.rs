@@ -9,19 +9,19 @@
 mod attach_heal;
 mod boot_replay;
 mod chunk_prefetch;
-mod interleaving;
-mod interleaving_read_flush;
 mod crash_recovery;
 mod crash_under_load;
 mod data_safety;
-mod flush_ordering;
 mod failure_injection;
+mod flush_ordering;
 mod flush_safety;
 mod fork_recovery;
 mod gc;
+mod interleaving;
+mod interleaving_read_flush;
 mod property_tests;
-mod snapshots;
 mod s3_degraded;
+mod snapshots;
 mod ssd_pressure;
 mod stored_bytes;
 mod transport_stress;
@@ -54,11 +54,12 @@ static SHARED_PACK_INDEX_CACHE: LazyLock<Arc<PackIndexCache>> = LazyLock::new(||
     // Runtime::new() (panics with "cannot start a runtime from within a runtime").
     // Spawn a std thread to create and leak a dedicated runtime for foyer's background tasks.
     let cache = std::thread::spawn(|| {
-        let rt = tokio::runtime::Runtime::new()
-            .expect("failed to create runtime for pack index cache");
+        let rt =
+            tokio::runtime::Runtime::new().expect("failed to create runtime for pack index cache");
         let dir = TempDir::new().expect("failed to create temp dir for shared pack index cache");
         let dir = Box::leak(Box::new(dir));
-        let cache = rt.block_on(PackIndexCache::open(dir.path()))
+        let cache = rt
+            .block_on(PackIndexCache::open(dir.path()))
             .expect("failed to open pack index cache");
         // Leak the runtime so foyer's background tasks keep running.
         std::mem::forget(rt);
@@ -95,9 +96,10 @@ pub async fn create_test_cache(
     let metrics = Arc::new(ExportMetrics::new());
     let content_store = ContentStore::new_for_test(s3, "test");
     let pack_index_cache = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(
-        VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
-    ));
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        DEVICE_SIZE,
+        BLOCK_SIZE as u32,
+    )));
     let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     let cache = WriteCache::open(config).expect("Failed to open cache");
@@ -153,8 +155,8 @@ pub async fn create_cold_reader(
     let metrics = Arc::new(ExportMetrics::new());
     let clean_cache = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
-    let cache = WriteCache::open_fresh_active(config)
-        .expect("Failed to open fresh cache for cold reader");
+    let cache =
+        WriteCache::open_fresh_active(config).expect("Failed to open fresh cache for cold reader");
 
     (
         Arc::new(cache),
@@ -168,9 +170,17 @@ pub async fn create_cold_reader(
 
 /// What a snapshot delete and the collector's removal of its object leave: the snapshot's tomb, no object, no owner markers. Production deletes
 /// only the tomb and the markers (`ExportRouter::delete_export_snapshot`); the collector removes the object (`gc_pass`).
-pub async fn delete_snapshot_and_object(cs: &ContentStore, s3: &Arc<dyn ObjectStore>, name: &str, inc: u128, sequence: u64) {
+pub async fn delete_snapshot_and_object(
+    cs: &ContentStore,
+    s3: &Arc<dyn ObjectStore>,
+    name: &str,
+    inc: u128,
+    sequence: u64,
+) {
     cs.put_snapshot_tomb(name, inc, sequence).await.unwrap();
     let key = glidefs::block::manifest::snapshot_s3_key(name, inc, sequence);
-    s3.delete(&object_store::path::Path::from(format!("test/{key}"))).await.unwrap();
+    s3.delete(&object_store::path::Path::from(format!("test/{key}")))
+        .await
+        .unwrap();
     cs.delete_snapshot(name, inc, sequence).await.unwrap();
 }

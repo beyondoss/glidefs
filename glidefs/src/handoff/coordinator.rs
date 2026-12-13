@@ -94,7 +94,11 @@ impl HandoffCoordinator {
         if let Some((expected, _)) = self.devices_seam.lock().unwrap().as_ref() {
             return expected.clone();
         }
-        exports.iter().filter(|e| e.ublk_dev_id.is_some()).map(|e| e.name.clone()).collect()
+        exports
+            .iter()
+            .filter(|e| e.ublk_dev_id.is_some())
+            .map(|e| e.name.clone())
+            .collect()
     }
 
     pub async fn snapshot(&self) -> Vec<ExportSnapshot> {
@@ -110,7 +114,12 @@ impl HandoffCoordinator {
         let dev_id_map: HashMap<String, i32> = {
             #[cfg(all(target_os = "linux", feature = "ublk"))]
             {
-                let pairs = self.router.ublk_server_mutex().lock().await.snapshot_dev_ids();
+                let pairs = self
+                    .router
+                    .ublk_server_mutex()
+                    .lock()
+                    .await
+                    .snapshot_dev_ids();
                 pairs.into_iter().map(|(id, name)| (name, id)).collect()
             }
             #[cfg(not(all(target_os = "linux", feature = "ublk")))]
@@ -196,8 +205,11 @@ impl HandoffCoordinator {
             .filter(|e| self.router.exports_map().get(&e.name).is_none())
             .collect();
         if !to_warm.is_empty() {
-            info!(count = to_warm.len(), resized = stale.len(),
-                "handoff: warming exports the predecessor gained during warming");
+            info!(
+                count = to_warm.len(),
+                resized = stale.len(),
+                "handoff: warming exports the predecessor gained during warming"
+            );
         }
 
         let router = &self.router;
@@ -241,8 +253,18 @@ impl HandoffCoordinator {
                     let m = state.volume_manifest.read();
                     (m.generation, m.lease_revision)
                 };
-                if crate::block::fence::adopt_seed(stored_gen, stored_lease, snap.generation, snap.lease_revision) {
-                    if state.cache.seed_held_token(snap.generation, snap.lease_revision).is_err() && !failed.contains(&snap.name) {
+                if crate::block::fence::adopt_seed(
+                    stored_gen,
+                    stored_lease,
+                    snap.generation,
+                    snap.lease_revision,
+                ) {
+                    if state
+                        .cache
+                        .seed_held_token(snap.generation, snap.lease_revision)
+                        .is_err()
+                        && !failed.contains(&snap.name)
+                    {
                         failed.push(snap.name.clone());
                     }
                 } else if !failed.contains(&snap.name) {
@@ -255,7 +277,10 @@ impl HandoffCoordinator {
 
     /// Set the per-export handoff phase on every WriteCache and freeze its flush gate (any phase but `Idle`: [`Self::reopen_caches`]).
     pub async fn set_all_caches_phase(&self, phase: HandoffPhase) {
-        debug_assert!(!matches!(phase, HandoffPhase::Idle), "Idle goes through reopen_caches");
+        debug_assert!(
+            !matches!(phase, HandoffPhase::Idle),
+            "Idle goes through reopen_caches"
+        );
         let caches: Vec<Arc<WriteCache<Active>>> = self
             .router
             .exports_map()
@@ -330,7 +355,10 @@ impl HandoffCoordinator {
         // CUT: every write admitted before the freeze completes before the WAL is fsynced and the successor replays it (the proven
         // `handoff_phase::cut`). A write that does not finish in time fails the freeze (the caller aborts and reopens the gates): the successor
         // never replays under a predecessor that can still append.
-        let cut_errs: Vec<_> = stream::iter(states.iter().map(|(name, handler, cache)| (name.clone(), Arc::clone(handler), Arc::clone(cache))))
+        let cut_errs: Vec<_> =
+            stream::iter(states.iter().map(|(name, handler, cache)| {
+                (name.clone(), Arc::clone(handler), Arc::clone(cache))
+            }))
             .map(|(name, handler, cache)| async move {
                 let deadline = tokio::time::Instant::now() + CUT_WAIT;
                 loop {
@@ -354,7 +382,10 @@ impl HandoffCoordinator {
         if let Some(name) = cut_errs.into_iter().next() {
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,
-                details: format!("writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)", CUT_WAIT.as_secs()),
+                details: format!(
+                    "writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)",
+                    CUT_WAIT.as_secs()
+                ),
             });
         }
 
@@ -374,8 +405,15 @@ impl HandoffCoordinator {
         // (`WriteCache::flush`): the successor's replay and a crash of it right after find every one. The predecessor reports frozen only
         // when it completed (`durability::freeze_verdict`).
         let flush_done = errs.is_empty();
-        if glidefs_kernels::durability::freeze_verdict(cut_done, flush_done) == glidefs_kernels::durability::Freeze::Abort {
-            let (name, detail) = errs.into_iter().next().unwrap_or_else(|| (String::new(), "the cut or the flush did not complete".to_string()));
+        if glidefs_kernels::durability::freeze_verdict(cut_done, flush_done)
+            == glidefs_kernels::durability::Freeze::Abort
+        {
+            let (name, detail) = errs.into_iter().next().unwrap_or_else(|| {
+                (
+                    String::new(),
+                    "the cut or the flush did not complete".to_string(),
+                )
+            });
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,
                 details: format!("freeze fsync failed for '{name}': {detail}"),
@@ -433,10 +471,16 @@ impl HandoffCoordinator {
     /// file while the predecessor was still uploading would race writes and corrupt blocks.
     pub async fn takeover_exports(&self, exports: &[ExportSnapshot]) -> Result<(), RouterError> {
         use glidefs_kernels::handoff_phase::{Fetch, Takeover, takeover_verdict};
-        let incomplete = |details: String| RouterError::ShutdownIncomplete { incomplete_count: 1, details };
+        let incomplete = |details: String| RouterError::ShutdownIncomplete {
+            incomplete_count: 1,
+            details,
+        };
         for snap in exports {
             let Some(state) = self.router.exports_map().get(&snap.name) else {
-                return Err(incomplete(format!("takeover: '{}' is not in the successor's router", snap.name)));
+                return Err(incomplete(format!(
+                    "takeover: '{}' is not in the successor's router",
+                    snap.name
+                )));
             };
             let cache = Arc::clone(&state.value().cache);
             let cs = Arc::clone(&state.value().content_store);
@@ -450,18 +494,28 @@ impl HandoffCoordinator {
                         info!(export = %snap.name, replayed = n, "handoff: tail-replayed WAL entries");
                     }
                 }
-                Ok(Err(e)) => return Err(incomplete(format!("WAL tail replay failed for '{}': {e}", snap.name))),
+                Ok(Err(e)) => {
+                    return Err(incomplete(format!(
+                        "WAL tail replay failed for '{}': {e}",
+                        snap.name
+                    )));
+                }
                 Err(e) => return Err(incomplete(format!("spawn_blocking failed: {e}"))),
             }
             let flush_cache = Arc::clone(&cache);
-            match tokio::task::spawn_blocking(move || flush_cache.recover_pending_flush_file()).await {
+            match tokio::task::spawn_blocking(move || flush_cache.recover_pending_flush_file())
+                .await
+            {
                 Ok(Ok(n)) => {
                     if n > 0 {
                         info!(export = %snap.name, acted_on = n, "handoff: post-takeover flush-file recovery");
                     }
                 }
                 Ok(Err(e)) => {
-                    return Err(incomplete(format!("post-takeover flush-file recovery failed for '{}': {e}", snap.name)));
+                    return Err(incomplete(format!(
+                        "post-takeover flush-file recovery failed for '{}': {e}",
+                        snap.name
+                    )));
                 }
                 Err(e) => return Err(incomplete(format!("spawn_blocking failed: {e}"))),
             }
@@ -478,7 +532,9 @@ impl HandoffCoordinator {
                 Ok(_) => match cs.attach_head(&snap.name, held).await {
                     Ok(handle) => {
                         let (_, body) = handle.current().await;
-                        match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+                        match crate::block::volume_manifest::VolumeManifest::deserialize(
+                            &body.manifest,
+                        ) {
                             Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
                             Err(e) => {
                                 tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
@@ -498,7 +554,12 @@ impl HandoffCoordinator {
                 }
             };
             let local_manifest_empty = vm.read().all_pack_ids().is_empty();
-            match takeover_verdict(cache.last_persisted_seq(), snap.last_wal_seq, fetch, local_manifest_empty) {
+            match takeover_verdict(
+                cache.last_persisted_seq(),
+                snap.last_wal_seq,
+                fetch,
+                local_manifest_empty,
+            ) {
                 Takeover::Adopt => {
                     if let Some((new_vm, handle)) = fetched {
                         *vm.write() = new_vm;
@@ -548,7 +609,8 @@ impl HandoffCoordinator {
         }
         // Swapped once no register is running (`ublk_reserve_kernel::wait_step`); a register or teardown that reserved in the previous server would otherwise
         // be dropped with it, stranding its delete and leaving its device unnamed.
-        let fresh = crate::block::ublk::UblkServer::new().with_cache_dir(self.router.cache_dir_path().to_path_buf());
+        let fresh = crate::block::ublk::UblkServer::new()
+            .with_cache_dir(self.router.cache_dir_path().to_path_buf());
         drop(self.router.replace_ublk_server_idle(fresh).await?);
         let mut server = self.router.ublk_server_mutex().lock().await;
         let exports = self.router.exports_map();
@@ -556,7 +618,11 @@ impl HandoffCoordinator {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
         };
         let recovered = server.recover_quiesced_devices(get_handler).await;
-        let back: Vec<String> = server.snapshot_dev_ids().into_iter().map(|(_, name)| name).collect();
+        let back: Vec<String> = server
+            .snapshot_dev_ids()
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
         info!(recovered, "handoff: revival complete");
         Ok(back)
     }
@@ -565,9 +631,16 @@ impl HandoffCoordinator {
     #[cfg(all(test, target_os = "linux", feature = "ublk"))]
     fn revival_seam(&self) -> Option<Result<Vec<String>, RouterError>> {
         if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
-            return Some(Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() }));
+            return Some(Err(RouterError::ShutdownIncomplete {
+                incomplete_count: 1,
+                details: "injected revival failure".into(),
+            }));
         }
-        self.devices_seam.lock().unwrap().as_ref().map(|(_, back)| Ok(back.clone()))
+        self.devices_seam
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, back)| Ok(back.clone()))
     }
 
     // --- Stubs for non-ublk builds ---
@@ -595,9 +668,16 @@ impl HandoffCoordinator {
     #[cfg(all(test, not(all(target_os = "linux", feature = "ublk"))))]
     fn revival_seam(&self) -> Option<Result<Vec<String>, RouterError>> {
         if self.fail_revival.load(std::sync::atomic::Ordering::SeqCst) {
-            return Some(Err(RouterError::ShutdownIncomplete { incomplete_count: 1, details: "injected revival failure".into() }));
+            return Some(Err(RouterError::ShutdownIncomplete {
+                incomplete_count: 1,
+                details: "injected revival failure".into(),
+            }));
         }
-        self.devices_seam.lock().unwrap().as_ref().map(|(_, back)| Ok(back.clone()))
+        self.devices_seam
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, back)| Ok(back.clone()))
     }
 }
 
@@ -641,7 +721,10 @@ mod tests {
     async fn adopt_snapshot_matches_the_listed_set() {
         let router = Arc::new(ExportRouter::new_for_test().await);
         for (n, gb) in [("kept", 0.01), ("gone", 0.01), ("grown", 0.01)] {
-            router.create_export(config(n, gb), false, None, None).await.unwrap();
+            router
+                .create_export(config(n, gb), false, None, None)
+                .await
+                .unwrap();
             router.save_export(&config(n, gb)).await.unwrap();
         }
         // The predecessor created `born` and grew `grown` after we warmed.

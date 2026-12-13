@@ -13,17 +13,17 @@
 //! The data file uses positional I/O (pread/pwrite) which is thread-safe per
 //! POSIX semantics, eliminating the need for any locking on the hot path.
 
+mod claim;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod compact;
 #[cfg(not(any(test, feature = "test-utils")))]
 pub(crate) mod compact;
-mod claim;
 mod config;
 mod error;
 mod flush;
-mod order;
 mod init;
 pub(crate) mod inner;
+mod order;
 mod read;
 mod recovery;
 mod write;
@@ -36,30 +36,30 @@ use std::sync::Arc;
 
 /// Directory fsyncs that failed after the flushing file's unlink (`glidefs_unlink_dir_sync_failures_total`): every FLUSH retries the sync and fails
 /// until it succeeds, so this counts the failures an operator would otherwise see only as failing flushes.
-pub static UNLINK_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static UNLINK_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 use crate::block::state::Draining;
 
-pub use config::WriteCacheConfig;
-pub use error::CacheError;
-pub use claim::{ClaimCap, ClaimSet, ZcPin};
 #[cfg(any(test, feature = "test-utils"))]
 pub use claim::ZcSlotHold;
-pub use order::{Committed, Landed, Promoted};
+pub use claim::{ClaimCap, ClaimSet, ZcPin};
+pub use config::WriteCacheConfig;
+pub use error::CacheError;
 pub use flush::MaterializationClaim;
-#[cfg(all(target_os = "linux", feature = "ublk"))]
-pub use read::{ChunkPlanEntry, ChunkSource, ReadPlan};
+use inner::CacheInner;
+pub use inner::HandoffPhase;
 #[cfg(all(target_os = "linux", feature = "ublk"))]
 pub use inner::SyncFile;
-pub use inner::HandoffPhase;
 pub use inner::set_successor_passive;
-use inner::CacheInner;
+pub use order::{Committed, Landed, Promoted};
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+pub use read::{ChunkPlanEntry, ChunkSource, ReadPlan};
 
 #[cfg(feature = "test-utils")]
 pub use inner::{
-    FlushSyncPoints, FlushStep, FlushGateEvent,
-    PromoteSyncPoints, PromoteStep, PromoteGateEvent,
-    ReadSyncPoints, ReadStep, ReadGateEvent,
+    FlushGateEvent, FlushStep, FlushSyncPoints, PromoteGateEvent, PromoteStep, PromoteSyncPoints,
+    ReadGateEvent, ReadStep, ReadSyncPoints,
 };
 
 /// Statistics from a flush operation.
@@ -134,7 +134,11 @@ pub struct SnapshotResult {
     /// `false` means the manifest was saved but the versioned snapshot key wasn't.
     pub snapshot_persisted: bool,
     /// The manifest as the store acknowledged its PUT (`Some` only when `snapshot_persisted`). No reader since DESIGN-v5.2 T5 deleted the snapshot manifest cache; P7 (cut_plan) removes it with the cut path it lives in.
-    pub acked_manifest: Option<crate::block::content_store::StoreObject<std::sync::Arc<crate::block::volume_manifest::VolumeManifest>>>,
+    pub acked_manifest: Option<
+        crate::block::content_store::StoreObject<
+            std::sync::Arc<crate::block::volume_manifest::VolumeManifest>,
+        >,
+    >,
     /// Flush statistics.
     pub stats: FlushStats,
     /// Serialized manifest bytes captured under the flush lock.

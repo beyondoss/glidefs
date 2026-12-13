@@ -213,7 +213,17 @@ impl UblkDevice {
         preferred_node: Option<usize>,
         pool: &super::worker_pool::WorkerPool,
     ) -> anyhow::Result<Self> {
-        Self::register_placed(handler, nr_queues, export_name, features, preferred_id, preferred_node, pool, None).await
+        Self::register_placed(
+            handler,
+            nr_queues,
+            export_name,
+            features,
+            preferred_id,
+            preferred_node,
+            pool,
+            None,
+        )
+        .await
     }
 
     /// [`Self::register`] that publishes the kernel device id into `placed` the moment the kernel has one (before queues, `START_DEV`), so a caller
@@ -257,7 +267,17 @@ impl UblkDevice {
         preferred_node: Option<usize>,
         pool: &super::worker_pool::WorkerPool,
     ) -> anyhow::Result<Self> {
-        Self::recover_placed(dev_id, handler, nr_queues, export_name, features, preferred_node, pool, None).await
+        Self::recover_placed(
+            dev_id,
+            handler,
+            nr_queues,
+            export_name,
+            features,
+            preferred_node,
+            pool,
+            None,
+        )
+        .await
     }
 
     /// [`Self::recover`] with the device id published into `placed` (the id is known up front).
@@ -764,7 +784,15 @@ impl UblkDevice {
         //
         // `UblkDevice` has no `Drop` impl (it would only trace, and would forbid this move-out), so the fields destructure
         // safely and each drops at the point we choose.
-        let UblkDevice { dev_id, dev_path: _dev_path, export_name: _export_name, worker_handles, _dev, teardown_held, .. } = self;
+        let UblkDevice {
+            dev_id,
+            dev_path: _dev_path,
+            export_name: _export_name,
+            worker_handles,
+            _dev,
+            teardown_held,
+            ..
+        } = self;
 
         // Four things have to happen, in a partial order, for the
         // kernel device to fully go away:
@@ -800,7 +828,11 @@ impl UblkDevice {
         // call `del_dev` on a blocking thread for (d).
         let td = super::teardown::Teardown::new(
             dev_id,
-            worker_handles.iter().cloned().enumerate().map(|(qid, snap)| (qid as u16, snap)),
+            worker_handles
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(qid, snap)| (qid as u16, snap)),
             Some(_dev),
             teardown_held,
             Arc::new(super::teardown::KernelOps),
@@ -810,7 +842,10 @@ impl UblkDevice {
         // fails visibly, and the device is torn down in the background until `DEL_DEV` succeeds.
         // The blocking closure detaches an unfinished teardown itself (`Teardown::finish`): the device's fate does not depend on this future
         // being polled to its end.
-        if !td.finish(super::teardown::INLINE_BUDGET, "unregister").await? {
+        if !td
+            .finish(super::teardown::INLINE_BUDGET, "unregister")
+            .await?
+        {
             anyhow::bail!(
                 "ublk device {dev_id}: teardown did not finish; it continues in the background and the device keeps its queue slots until DEL_DEV succeeds"
             );
@@ -820,11 +855,7 @@ impl UblkDevice {
         #[allow(clippy::cast_possible_truncation)]
         let ms_total = t_del.as_millis() as u64; // timing < u64::MAX millis
 
-        tracing::info!(
-            dev_id,
-            ms_total,
-            "unregister timing"
-        );
+        tracing::info!(dev_id, ms_total, "unregister timing");
 
         Ok(())
     }
@@ -928,7 +959,9 @@ fn rollback(
 ) {
     let td = super::teardown::Teardown::new(
         dev_id,
-        dispatched_qids.iter().map(|&qid| (qid, dispatch[qid as usize].1.clone())),
+        dispatched_qids
+            .iter()
+            .map(|&qid| (qid, dispatch[qid as usize].1.clone())),
         Some(dev),
         teardown_held,
         Arc::new(super::teardown::KernelOps),
@@ -1600,7 +1633,9 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 //    for the entire kernel WRITE_FIXED window. Identical
                 //    lifetime to the deferred path.
                 if let Some(gate) = self.handler.try_zc_inflight_enter() {
-                    if let Some(pre_res) = self.handler.pre_write_sync(offset, u64::from(length), fua) {
+                    if let Some(pre_res) =
+                        self.handler.pre_write_sync(offset, u64::from(length), fua)
+                    {
                         // The claims ride with the gate in the keepalive; any other exit drops them.
                         let claims = match pre_res {
                             Ok(claims) => claims,
@@ -1630,7 +1665,11 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                                 }]);
                                 return ZcDispatch::Inline {
                                     action,
-                                    keepalive: Some(Box::new(crate::block::handler::ZcWriteHold::new(claims, gate, promoted))),
+                                    keepalive: Some(Box::new(
+                                        crate::block::handler::ZcWriteHold::new(
+                                            claims, gate, promoted,
+                                        ),
+                                    )),
                                 };
                             }
                             Err(crate::block::error::CommandError::BlockEvicted) => {
@@ -1678,7 +1717,10 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                     // phase order `Promote* → PwriteData → WalAppend →
                     // TransitionDirty`; running it after WRITE_FIXED would
                     // re-copy stale flushing-file data over the new bytes.
-                    match handler.zc_prepare_write(offset, u64::from(length), fua).await {
+                    match handler
+                        .zc_prepare_write(offset, u64::from(length), fua)
+                        .await
+                    {
                         Ok(hold) => {
                             let fd = hold.gate().as_raw_fd_for_ublk_zc();
                             let action = ZcAction::Chunks(vec![ZcChunk {
@@ -1835,16 +1877,13 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
         let ack = if result < 0 {
             ZcAck::Done(result)
         } else if let Some((hold, landed)) = hold.and_then(|h| h.landed().map(|l| (h, l))) {
-            match self
-                .handler
-                .commit_after_zc_write_with(
-                    hold.gate(),
-                    landed,
-                    offset,
-                    u64::from(length),
-                    glidefs_kernels::durability::decode_io(self.transport, op_flags).fua,
-                )
-            {
+            match self.handler.commit_after_zc_write_with(
+                hold.gate(),
+                landed,
+                offset,
+                u64::from(length),
+                glidefs_kernels::durability::decode_io(self.transport, op_flags).fua,
+            ) {
                 // The write owes a sync (FUA): the worker acknowledges it after one sync for its whole batch (`sync_owed`).
                 Ok(true) => ZcAck::SyncThen(length as i32),
                 Ok(false) => ZcAck::Done(length as i32),
@@ -1854,7 +1893,11 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 }
             }
         } else {
-            tracing::error!(offset, length, "ZC after_write: missing write hold (rotation gate and claims)");
+            tracing::error!(
+                offset,
+                length,
+                "ZC after_write: missing write hold (rotation gate and claims)"
+            );
             ZcAck::Done(-libc::EIO)
         };
         if let Some(hold) = hold {
@@ -1871,7 +1914,9 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
     fn sync_owed(&self, done: Box<dyn FnOnce(bool) + Send>) {
         let handler = Arc::clone(&self.handler);
         self.runtime.spawn(async move {
-            let ok = tokio::task::spawn_blocking(move || handler.flush()).await.is_ok_and(|r| r.is_ok());
+            let ok = tokio::task::spawn_blocking(move || handler.flush())
+                .await
+                .is_ok_and(|r| r.is_ok());
             done(ok);
         });
     }
@@ -2127,7 +2172,11 @@ fn process_cpu_mask() -> Option<libc::cpu_set_t> {
     // size matches the libc type.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
-        let ret = libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &mut set);
+        let ret = libc::sched_getaffinity(
+            libc::getpid(),
+            std::mem::size_of::<libc::cpu_set_t>(),
+            &mut set,
+        );
         if ret != 0 {
             tracing::warn!(error = %std::io::Error::last_os_error(), "ZC dispatch runtime: the process CPU mask is unreadable; its threads keep their creator's");
             return None;
@@ -2310,12 +2359,23 @@ pub(super) async fn run_zero_copy(
     match ticket.done.await {
         Ok(0) => Ok(()),
         Ok(r) => {
-            tracing::error!(dev_id, qid, worker = ticket.worker_idx, result = r, "ZC worker failed; its queue is lost");
+            tracing::error!(
+                dev_id,
+                qid,
+                worker = ticket.worker_idx,
+                result = r,
+                "ZC worker failed; its queue is lost"
+            );
             handler.mark_degraded("ublk ZC worker failed");
             Err(UblkError::OtherError(r))
         }
         Err(_) => {
-            tracing::error!(dev_id, qid, worker = ticket.worker_idx, "ZC worker dropped its queue without a result");
+            tracing::error!(
+                dev_id,
+                qid,
+                worker = ticket.worker_idx,
+                "ZC worker dropped its queue without a result"
+            );
             handler.mark_degraded("ublk ZC worker dropped its queue");
             Err(UblkError::OtherError(-libc::EIO))
         }
@@ -2325,7 +2385,11 @@ pub(super) async fn run_zero_copy(
 /// A `pread`/`pwrite` return as the completion kernel takes it: the byte count, or `-errno` for a failure.
 fn syscall_ret(ret: isize) -> i64 {
     if ret < 0 {
-        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO))
+        -i64::from(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO),
+        )
     } else {
         ret as i64
     }
@@ -2435,7 +2499,8 @@ async fn io_task_user_copy(
                             pos as libc::off_t,
                         )
                     };
-                    let copied = glidefs_kernels::completion_kernel::copy_result(length, syscall_ret(ret));
+                    let copied =
+                        glidefs_kernels::completion_kernel::copy_result(length, syscall_ret(ret));
                     if copied < 0 {
                         tracing::error!(
                             qid,
@@ -2466,7 +2531,10 @@ async fn io_task_user_copy(
                                 pos as libc::off_t,
                             )
                         };
-                        let copied = glidefs_kernels::completion_kernel::copy_result(res as u32, syscall_ret(ret));
+                        let copied = glidefs_kernels::completion_kernel::copy_result(
+                            res as u32,
+                            syscall_ret(ret),
+                        );
                         if copied < 0 {
                             tracing::error!(
                                 qid,
@@ -2672,7 +2740,10 @@ mod tests {
             block_size: BLOCK_SIZE,
         };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(
+            Arc::clone(&object_store),
+            "test",
+        ));
         let clean_cache: Arc<dyn crate::block::cache::BlockCache> =
             Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp.path()).await.unwrap());
@@ -2897,9 +2968,16 @@ mod tests {
     /// The kernel's decoder reads the bit the ublk header defines.
     #[test]
     fn ublk_fua_bit_is_the_kernels() {
-        assert_eq!(glidefs_kernels::durability::UBLK_IO_F_FUA, sys::UBLK_IO_F_FUA);
+        assert_eq!(
+            glidefs_kernels::durability::UBLK_IO_F_FUA,
+            sys::UBLK_IO_F_FUA
+        );
         use glidefs_kernels::durability::{Transport, decode_io};
-        for tr in [Transport::UserCopy, Transport::NeedGetData, Transport::ZeroCopy] {
+        for tr in [
+            Transport::UserCopy,
+            Transport::NeedGetData,
+            Transport::ZeroCopy,
+        ] {
             let io = decode_io(tr, sys::UBLK_IO_OP_WRITE | sys::UBLK_IO_F_FUA);
             assert!(io.fua, "{tr:?}");
             assert_eq!(u32::from(io.op), sys::UBLK_IO_OP_WRITE);
@@ -3149,11 +3227,17 @@ mod tests {
     #[test]
     fn the_dispatch_runtime_built_on_a_pinned_thread_is_not_pinned() {
         let allowed = process_cpu_mask().expect("sched_getaffinity");
-        let n_allowed = (0..libc::CPU_SETSIZE as usize).filter(|&c| cpu_isset(c, &allowed)).count();
+        let n_allowed = (0..libc::CPU_SETSIZE as usize)
+            .filter(|&c| cpu_isset(c, &allowed))
+            .count();
         if n_allowed < 2 {
-            panic!("needs a host with at least two CPUs to tell a pinned runtime from an unpinned one");
+            panic!(
+                "needs a host with at least two CPUs to tell a pinned runtime from an unpinned one"
+            );
         }
-        let first = (0..libc::CPU_SETSIZE as usize).find(|&c| cpu_isset(c, &allowed)).unwrap();
+        let first = (0..libc::CPU_SETSIZE as usize)
+            .find(|&c| cpu_isset(c, &allowed))
+            .unwrap();
         let counts = std::thread::spawn(move || {
             // The pin `worker_thread_main` gives the thread that places the first queue.
             let mut one = empty_cpu_set();
@@ -3161,7 +3245,8 @@ mod tests {
             set_thread_cpu_mask(&one);
             let rt = build_zc_dispatch_runtime();
             // Every worker reports the CPUs it may run on.
-            let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+            let seen =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
             let joins: Vec<_> = (0..4)
                 .map(|_| {
@@ -3171,22 +3256,40 @@ mod tests {
                         barrier.wait();
                         let mut m = empty_cpu_set();
                         // SAFETY: sched_getaffinity(0, ..) fills the live `m` (size_of is its size) for the calling thread.
-                        unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut m) };
-                        let n = (0..libc::CPU_SETSIZE as usize).filter(|&c| cpu_isset(c, &m)).count();
+                        unsafe {
+                            libc::sched_getaffinity(
+                                0,
+                                std::mem::size_of::<libc::cpu_set_t>(),
+                                &mut m,
+                            )
+                        };
+                        let n = (0..libc::CPU_SETSIZE as usize)
+                            .filter(|&c| cpu_isset(c, &m))
+                            .count();
                         // SAFETY: gettid(2) takes no arguments and cannot fail.
                         seen.lock().unwrap().insert((unsafe { libc::gettid() }, n));
                     })
                 })
                 .collect();
-            rt.block_on(async { for j in joins { j.await.unwrap(); } });
+            rt.block_on(async {
+                for j in joins {
+                    j.await.unwrap();
+                }
+            });
             let v: Vec<(i32, usize)> = seen.lock().unwrap().iter().copied().collect();
             v
         })
         .join()
         .unwrap();
-        assert!(counts.len() >= 2, "expected several distinct dispatch threads, saw {counts:?}");
+        assert!(
+            counts.len() >= 2,
+            "expected several distinct dispatch threads, saw {counts:?}"
+        );
         for (tid, n) in &counts {
-            assert_eq!(*n, n_allowed, "dispatch thread {tid} may run on {n} of the process's {n_allowed} CPUs: it kept its creator's pin");
+            assert_eq!(
+                *n, n_allowed,
+                "dispatch thread {tid} may run on {n} of the process's {n_allowed} CPUs: it kept its creator's pin"
+            );
         }
     }
 }

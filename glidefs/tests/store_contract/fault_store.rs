@@ -6,15 +6,16 @@
 //! snapshot it took at its call while writes land during its delay: S3 allows that (the list linearizes at its call). It does not
 //! allow a LIST that misses a write completed before it was called: that is the `ListStale` mutant.
 use super::backend::{ConditionalDelete, MultipartCreate};
-use super::spec::{Outcome, Reply};
 use super::spec::BODY_LEN;
+use super::spec::{Outcome, Reply};
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    Error, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    Error, GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    Result,
 };
 use std::collections::HashMap;
 use std::fmt;
@@ -31,8 +32,18 @@ pub struct Faults {
 }
 
 impl Faults {
-    pub const NONE: Faults = Faults { p_503: 0.0, p_timeout_before: 0.0, p_timeout_after: 0.0, max_delay_us: 300 };
-    pub const SOME: Faults = Faults { p_503: 0.04, p_timeout_before: 0.03, p_timeout_after: 0.05, max_delay_us: 600 };
+    pub const NONE: Faults = Faults {
+        p_503: 0.0,
+        p_timeout_before: 0.0,
+        p_timeout_after: 0.0,
+        max_delay_us: 300,
+    };
+    pub const SOME: Faults = Faults {
+        p_503: 0.04,
+        p_timeout_before: 0.03,
+        p_timeout_after: 0.05,
+        max_delay_us: 600,
+    };
 }
 
 /// A store that breaks one clause of the contract.
@@ -134,7 +145,10 @@ enum Fate {
 }
 
 fn generic(what: &str) -> Error {
-    Error::Generic { store: "FaultStore", source: what.to_string().into() }
+    Error::Generic {
+        store: "FaultStore",
+        source: what.to_string().into(),
+    }
 }
 
 impl FaultStore {
@@ -216,7 +230,12 @@ impl FaultStore {
         if self.is(Mutant::EtagCollides) {
             real.map(|_| self.collided(path))
         } else if self.is(Mutant::EtagRestartsAfterDelete) {
-            real.map(|_| format!("\"v{}\"", self.0.count.lock().unwrap().get(path).copied().unwrap_or(0)))
+            real.map(|_| {
+                format!(
+                    "\"v{}\"",
+                    self.0.count.lock().unwrap().get(path).copied().unwrap_or(0)
+                )
+            })
         } else {
             real
         }
@@ -237,23 +256,44 @@ impl FaultStore {
 
 #[async_trait]
 impl ObjectStore for FaultStore {
-    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> Result<PutResult> {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> Result<PutResult> {
         let fate = self.before().await?;
         let mut opts = opts;
         match &opts.mode {
-            PutMode::Update(_) if self.is(Mutant::IfMatchIgnoresEtag) => opts = PutOptions::default(),
+            PutMode::Update(_) if self.is(Mutant::IfMatchIgnoresEtag) => {
+                opts = PutOptions::default()
+            }
             PutMode::Create if self.is(Mutant::CreateOverwrites) => opts = PutOptions::default(),
-            PutMode::Create if self.is(Mutant::Spurious409OnCreate) && self.rand() % 3 == 0 && self.0.mem.head(location).await.is_err() => {
-                return Err(Error::AlreadyExists { path: location.to_string(), source: "409 with no delete".into() });
+            PutMode::Create
+                if self.is(Mutant::Spurious409OnCreate)
+                    && self.rand() % 3 == 0
+                    && self.0.mem.head(location).await.is_err() =>
+            {
+                return Err(Error::AlreadyExists {
+                    path: location.to_string(),
+                    source: "409 with no delete".into(),
+                });
             }
             PutMode::Update(v) if self.is(Mutant::CasNotAtomic) => {
                 // test, yield, write: not one step
                 let cur = self.0.mem.head(location).await.ok().and_then(|m| m.e_tag);
                 if cur != v.e_tag {
-                    return Err(Error::Precondition { path: location.to_string(), source: "etag mismatch".into() });
+                    return Err(Error::Precondition {
+                        path: location.to_string(),
+                        source: "etag mismatch".into(),
+                    });
                 }
                 tokio::time::sleep(Duration::from_micros(1500)).await;
-                let put = self.0.mem.put_opts(location, payload, PutOptions::default()).await?;
+                let put = self
+                    .0
+                    .mem
+                    .put_opts(location, payload, PutOptions::default())
+                    .await?;
                 return self.after(fate, put).await;
             }
             _ => {}
@@ -269,7 +309,13 @@ impl ObjectStore for FaultStore {
             let _g = self.0.apply.lock().await;
             self.remember_prev(location).await;
             let p = self.0.mem.put_opts(location, payload, opts).await?;
-            *self.0.count.lock().unwrap().entry(location.clone()).or_default() += 1;
+            *self
+                .0
+                .count
+                .lock()
+                .unwrap()
+                .entry(location.clone())
+                .or_default() += 1;
             p
         };
         put.e_tag = self.out_etag(location, put.e_tag);
@@ -279,7 +325,11 @@ impl ObjectStore for FaultStore {
         self.after(fate, put).await
     }
 
-    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
         self.0.mem.put_multipart_opts(location, opts).await
     }
 
@@ -289,9 +339,14 @@ impl ObjectStore for FaultStore {
         if self.is(Mutant::RangeOffByOne)
             && let Some(GetRange::Bounded(r)) = &options.range
         {
-            options.range = Some(GetRange::Bounded(r.start + 1..(r.end + 1).min(BODY_LEN as u64)));
+            options.range = Some(GetRange::Bounded(
+                r.start + 1..(r.end + 1).min(BODY_LEN as u64),
+            ));
         }
-        let stale = self.is(Mutant::StaleRead) && !options.head && options.range.is_none() && self.rand() % 3 == 0;
+        let stale = self.is(Mutant::StaleRead)
+            && !options.head
+            && options.range.is_none()
+            && self.rand() % 3 == 0;
         let mut res = self.0.mem.get_opts(location, options).await?;
         if stale && let Some((b, e)) = self.0.prev.lock().unwrap().get(location).cloned() {
             res.meta.e_tag = Some(e);
@@ -323,7 +378,15 @@ impl ObjectStore for FaultStore {
                 metas.reverse();
             }
             if this.is(Mutant::ListStale) {
-                metas = std::mem::replace(this.0.last_list.lock().unwrap().entry(prefix.clone()).or_default(), metas);
+                metas = std::mem::replace(
+                    this.0
+                        .last_list
+                        .lock()
+                        .unwrap()
+                        .entry(prefix.clone())
+                        .or_default(),
+                    metas,
+                );
             }
             for m in &mut metas {
                 m.e_tag = this.out_etag(&m.location.clone(), m.e_tag.take());
@@ -379,7 +442,9 @@ impl ConditionalDelete for FaultStore {
 #[async_trait]
 impl MultipartCreate for FaultStore {
     async fn create(&self, key: &Path, bytes: Vec<u8>) -> Outcome {
-        let Ok(fate) = self.before().await else { return Outcome::Ambiguous };
+        let Ok(fate) = self.before().await else {
+            return Outcome::Ambiguous;
+        };
         // initiate; a mutant that tests here has looked at the key before the window
         let seen_at_initiate = self.0.mem.head(key).await.is_ok();
         if self.is(Mutant::MultipartCondAtInitiate) && seen_at_initiate {
@@ -390,8 +455,18 @@ impl MultipartCreate for FaultStore {
         // Complete, with If-None-Match: tested and applied as one step
         let res = {
             let _g = self.0.apply.lock().await;
-            let mode = if self.is(Mutant::MultipartIgnoresCondition) || self.is(Mutant::MultipartCondAtInitiate) { PutOptions::default() } else { PutOptions::from(PutMode::Create) };
-            let r = self.0.mem.put_opts(key, PutPayload::from(bytes), mode).await;
+            let mode = if self.is(Mutant::MultipartIgnoresCondition)
+                || self.is(Mutant::MultipartCondAtInitiate)
+            {
+                PutOptions::default()
+            } else {
+                PutOptions::from(PutMode::Create)
+            };
+            let r = self
+                .0
+                .mem
+                .put_opts(key, PutPayload::from(bytes), mode)
+                .await;
             if r.is_ok() {
                 *self.0.count.lock().unwrap().entry(key.clone()).or_default() += 1;
             }
@@ -401,7 +476,9 @@ impl MultipartCreate for FaultStore {
             Ok(mut p) => {
                 p.e_tag = self.out_etag(key, p.e_tag);
                 match self.after(fate, p).await {
-                    Ok(p) => Outcome::Reply(Reply::PutOk { etag: p.e_tag.unwrap_or_default() }),
+                    Ok(p) => Outcome::Reply(Reply::PutOk {
+                        etag: p.e_tag.unwrap_or_default(),
+                    }),
                     Err(_) => Outcome::Ambiguous,
                 }
             }

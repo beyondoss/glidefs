@@ -6,8 +6,8 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration ssd_pressure`
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use object_store::memory::InMemory;
 use tempfile::TempDir;
@@ -39,7 +39,10 @@ async fn handler_with_ssd_util() -> (BlockHandler, Arc<AtomicU64>, TempDir) {
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(
+        Arc::clone(&object_store),
+        "test",
+    ));
     let clean_cache: Arc<dyn glidefs::block::cache::BlockCache> =
         Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
@@ -118,7 +121,11 @@ async fn test_ssd_full_rejects_new_blocks() {
     // on Linux (no new SSD allocation needed), so it should always succeed.
     assert!(
         handler
-            .write_zeroes(5 * HANDLER_BLOCK_SIZE as u64, HANDLER_BLOCK_SIZE as u32, false)
+            .write_zeroes(
+                5 * HANDLER_BLOCK_SIZE as u64,
+                HANDLER_BLOCK_SIZE as u32,
+                false
+            )
             .await
             .is_ok(),
         "write_zeroes should succeed even at 96% (no SSD allocation needed)"
@@ -199,10 +206,7 @@ async fn test_ssd_full_flush_frees_dirty_count() {
     // Write 10 blocks
     for i in 0..10usize {
         cache
-            .write(
-                (i * BLOCK_SIZE) as u64,
-                &vec![(i as u8) + 1; BLOCK_SIZE],
-            )
+            .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
             .unwrap();
     }
 

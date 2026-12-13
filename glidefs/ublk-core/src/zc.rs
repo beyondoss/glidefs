@@ -496,12 +496,15 @@ fn build_chunk_sqe(chunk: ZcChunk, slot: u16, tag: u16, op: u8, index: u16) -> s
                 .build()
                 .user_data(ud_data(slot, tag, op, index))
         }
-        ZcChunkOp::WriteFixed { fd, dst_offset } => {
-            opcode::WriteFixed::new(types::Fd(fd), buf_addr_offset as *const u8, chunk.length, bi)
-                .offset(dst_offset)
-                .build()
-                .user_data(ud_data(slot, tag, op, index))
-        }
+        ZcChunkOp::WriteFixed { fd, dst_offset } => opcode::WriteFixed::new(
+            types::Fd(fd),
+            buf_addr_offset as *const u8,
+            chunk.length,
+            bi,
+        )
+        .offset(dst_offset)
+        .build()
+        .user_data(ud_data(slot, tag, op, index)),
     }
 }
 
@@ -759,8 +762,12 @@ impl Worker {
                     }
                     Msg::Commit { acks } => {
                         for (key, tag, res) in acks {
-                            let Some(&slot) = self.by_key.get(&key) else { continue };
-                            let Some(q) = self.queues[slot as usize].as_mut() else { continue };
+                            let Some(&slot) = self.by_key.get(&key) else {
+                                continue;
+                            };
+                            let Some(q) = self.queues[slot as usize].as_mut() else {
+                                continue;
+                            };
                             if q.closing {
                                 // `finalize` reserved this commit's CQE: none will come.
                                 q.pending = q.pending.saturating_sub(1);
@@ -869,7 +876,9 @@ impl Worker {
         // SQEs and the commit; it is consumed by `finalize`.
         inf.keepalive = keepalive;
         match action {
-            ZcAction::Chunks(chunks) if chunks.is_empty() || chunks.len() > usize::from(UD_CHUNK_MASK) + 1 => {
+            ZcAction::Chunks(chunks)
+                if chunks.is_empty() || chunks.len() > usize::from(UD_CHUNK_MASK) + 1 =>
+            {
                 // Invalid — treat as immediate error.
                 inf.forced = Some(-libc::EINVAL);
                 inf.outstanding = 0;
@@ -952,7 +961,9 @@ impl Worker {
         type Acks = Vec<(u64, u16, i32)>;
         let mut batches: Vec<(Arc<dyn ZcTarget>, Acks)> = Vec::new();
         for (slot, tag, res) in std::mem::take(&mut self.owed) {
-            let Some(q) = self.queues[slot as usize].as_ref() else { continue };
+            let Some(q) = self.queues[slot as usize].as_ref() else {
+                continue;
+            };
             match batches.iter_mut().find(|(t, _)| Arc::ptr_eq(t, &q.target)) {
                 Some((_, acks)) => acks.push((q.key, tag, res)),
                 None => batches.push((Arc::clone(&q.target), vec![(q.key, tag, res)])),
@@ -963,7 +974,9 @@ impl Worker {
             target.sync_owed(Box::new(move |ok| {
                 let acks = acks
                     .into_iter()
-                    .map(|(key, tag, res)| (key, tag, glidefs_kernels::durability::owed_ack(res, ok)))
+                    .map(|(key, tag, res)| {
+                        (key, tag, glidefs_kernels::durability::owed_ack(res, ok))
+                    })
                     .collect();
                 handle.send(Msg::Commit { acks });
             }));

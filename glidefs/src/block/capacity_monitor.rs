@@ -178,13 +178,25 @@ mod tests {
 
         assert_eq!(PressureLevel::classify(0.0, &config), PressureLevel::Normal);
         assert_eq!(PressureLevel::classify(0.5, &config), PressureLevel::Normal);
-        assert_eq!(PressureLevel::classify(0.79, &config), PressureLevel::Normal);
+        assert_eq!(
+            PressureLevel::classify(0.79, &config),
+            PressureLevel::Normal
+        );
         assert_eq!(PressureLevel::classify(0.80, &config), PressureLevel::Warn);
         assert_eq!(PressureLevel::classify(0.85, &config), PressureLevel::Warn);
         assert_eq!(PressureLevel::classify(0.89, &config), PressureLevel::Warn);
-        assert_eq!(PressureLevel::classify(0.90, &config), PressureLevel::Escalated);
-        assert_eq!(PressureLevel::classify(0.95, &config), PressureLevel::Escalated);
-        assert_eq!(PressureLevel::classify(1.0, &config), PressureLevel::Escalated);
+        assert_eq!(
+            PressureLevel::classify(0.90, &config),
+            PressureLevel::Escalated
+        );
+        assert_eq!(
+            PressureLevel::classify(0.95, &config),
+            PressureLevel::Escalated
+        );
+        assert_eq!(
+            PressureLevel::classify(1.0, &config),
+            PressureLevel::Escalated
+        );
     }
 
     #[test]
@@ -197,7 +209,10 @@ mod tests {
     fn test_statvfs_on_real_filesystem() {
         // Should return a valid ratio on any real filesystem
         let util = statvfs_utilization(Path::new("/tmp")).expect("statvfs should succeed on /tmp");
-        assert!((0.0..=1.0).contains(&util), "utilization out of range: {util}");
+        assert!(
+            (0.0..=1.0).contains(&util),
+            "utilization out of range: {util}"
+        );
     }
 
     #[test]

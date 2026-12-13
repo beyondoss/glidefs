@@ -45,19 +45,21 @@
 //! `mut_g4_skip_unreadable`, `mut_never_claims`, `mut_reap_not_lone`, `mut_reap_unexpired`, `mut_lone_lease_kept` (the lone-lease reaper), `mut_token_restarts` (a token after a deleted lease restarts), `mut_claims_past_expiry`, `mut_lease_always` (a pass leases a prefix with nothing to claim), `mut_marker_never_reclaimed`, `mut_scratch_marker_reclaimable` (a bless scratch cache's marker with no manifest yet reads reclaimable: [`lemma_a_holder_with_no_definition_never_reclaims_an_unpublished_marker`]), `mut_unknown_reads_absent` (a definition HEAD
 //! that errored reads as absent: [`lemma_an_unanswered_definition_never_reclaims_a_marker`]).
 
-#[cfg(verus_only)]
-use crate::pack_liveness::verdict_spec;
-use crate::manifest_names::{export_name_admitted, starts_with_exec};
-#[cfg(verus_only)]
-use crate::manifest_names::{bless_erofs, bless_oci, name_char, name_ok_spec, starts_with};
+use crate::attempts::Site;
 #[cfg(verus_only)]
 use crate::attempts::next_spec;
-use crate::attempts::Site;
-use crate::pack_liveness::{pack_verdict, Verdict};
 #[cfg(verus_only)]
-use crate::copy_verdict::{copy_spec, Head, Phase, SObs, Sameness, SourceRead, Verdict as CopyVerdict, Via};
-use vstd::slice::slice_subrange;
+use crate::copy_verdict::{
+    Head, Phase, SObs, Sameness, SourceRead, Verdict as CopyVerdict, Via, copy_spec,
+};
+#[cfg(verus_only)]
+use crate::manifest_names::{bless_erofs, bless_oci, name_char, name_ok_spec, starts_with};
+use crate::manifest_names::{export_name_admitted, starts_with_exec};
+#[cfg(verus_only)]
+use crate::pack_liveness::verdict_spec;
+use crate::pack_liveness::{Verdict, pack_verdict};
 use vstd::prelude::*;
+use vstd::slice::slice_subrange;
 
 verus! {
 

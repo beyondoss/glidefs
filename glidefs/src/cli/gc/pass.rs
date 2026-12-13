@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt;
 use glidefs_kernels::ddb_meta::PairVerdict;
-use glidefs_kernels::gc_pass::{Dec, DelKind, Gc, HeadRec, Listed, Next, Obs, PutEnd, Reason, Report};
+use glidefs_kernels::gc_pass::{
+    Dec, DelKind, Gc, HeadRec, Listed, Next, Obs, PutEnd, Reason, Report,
+};
 use glidefs_kernels::key_grammar::{Fam, parse};
 use object_store::path::Path as ObjectPath;
 use object_store::{PutMode, PutOptions, PutPayload};
@@ -55,9 +57,15 @@ impl Collector {
     /// `id` is a key segment (`gc.pass/{id}/...`): non-empty, no `/`.
     pub(super) fn new(id: &str, quarantine: Vec<String>) -> anyhow::Result<Self> {
         if id.is_empty() || id.contains('/') {
-            anyhow::bail!("--collector-id {id:?}: must be non-empty and contain no '/' (it is a key segment of P/gc.pass/{{id}}/)");
+            anyhow::bail!(
+                "--collector-id {id:?}: must be non-empty and contain no '/' (it is a key segment of P/gc.pass/{{id}}/)"
+            );
         }
-        Ok(Self { id: id.to_string(), boot: rand::random::<u128>(), quarantine })
+        Ok(Self {
+            id: id.to_string(),
+            boot: rand::random::<u128>(),
+            quarantine,
+        })
     }
 }
 
@@ -86,23 +94,44 @@ pub(super) async fn collect(
             return;
         }
     };
-    let db = base.rsplit_once("/exports/").map_or(base.as_str(), |(d, _)| d).to_string();
+    let db = base
+        .rsplit_once("/exports/")
+        .map_or(base.as_str(), |(d, _)| d)
+        .to_string();
     // s5.2: until M3 is green with the one-pass feature, a pack goes only in a pass whose predecessor (this run's first, or an earlier one of this
     // process) was complete and found it dead too: `Gc::new` has that margin on and nothing here can turn it off.
     #[cfg(not(feature = "mut_gc_pass_margin_off"))]
     let mut gc = Gc::new(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
     #[cfg(feature = "mut_gc_pass_margin_off")]
     let mut gc = Gc::new_one_pass(base.as_bytes(), db.as_bytes(), col.id.as_bytes(), col.boot);
-    let quarantine: Vec<Vec<u8>> = col.quarantine.iter().filter(|k| k.starts_with(&format!("{base}/"))).map(|k| k.as_bytes().to_vec()).collect();
+    let quarantine: Vec<Vec<u8>> = col
+        .quarantine
+        .iter()
+        .filter(|k| k.starts_with(&format!("{base}/")))
+        .map(|k| k.as_bytes().to_vec())
+        .collect();
     let mut buckets = 4096usize;
     let memo = Memo::default();
     // A DynamoDB pool: the pass starts with the pairing check (s10: "at the start of every GC pass"); an S3 pool with the check that `P/store.pair` is absent.
-    let ddb = cs.meta().is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
+    let ddb = cs
+        .meta()
+        .is_some_and(|m| m.backend() == crate::metastore::dynamo::BACKEND);
     for n in 1..=PASSES_PER_RUN {
-        let io = Io { cs, heads: &heads, base: &base, dry_run, budget, counts: Default::default(), memo: &memo, listed: Default::default() };
+        let io = Io {
+            cs,
+            heads: &heads,
+            base: &base,
+            dry_run,
+            budget,
+            counts: Default::default(),
+            memo: &memo,
+            listed: Default::default(),
+        };
         let end = run_pass(&mut gc, &io, quarantine.clone(), pool_drained, buckets, ddb).await;
         // Only what this pass listed can be answered from the memo in the next.
-        memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
+        memo.lock()
+            .unwrap()
+            .retain(|k, _| io.listed.lock().unwrap().contains_key(k));
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
         stats.pass_legacy_snapshots_refused += io.counts.legacy_snapshots.load(Ordering::Relaxed);
         match end {
@@ -130,15 +159,34 @@ pub(super) async fn collect(
     }
 }
 
-/// One pass: the kernel's loop. Everything the pass decides comes out of `Gc::step`.
-pub(super) async fn run_pass(gc: &mut Gc, io: &Io<'_>, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize, ddb: bool) -> End {
-    let start = if ddb { Obs::StartDdb { quarantine, pool_drained, buckets } } else { Obs::Start { quarantine, pool_drained, buckets } };
-    let mut next = gc.step(start);
+/// One pass: the kernel's loop. Everything the pass decides comes out of `gc_pass::step`.
+pub(super) async fn run_pass(
+    gc: &mut Gc,
+    io: &Io<'_>,
+    quarantine: Vec<Vec<u8>>,
+    pool_drained: bool,
+    buckets: usize,
+    ddb: bool,
+) -> End {
+    let start = if ddb {
+        Obs::StartDdb {
+            quarantine,
+            pool_drained,
+            buckets,
+        }
+    } else {
+        Obs::Start {
+            quarantine,
+            pool_drained,
+            buckets,
+        }
+    };
+    let mut next = glidefs_kernels::gc_pass::step(gc, start);
     loop {
         match next {
             Next::Done { report } => return End::Done(report),
             Next::NoVerdict { reason } => return End::NoVerdict(reason),
-            n => next = gc.step(io.perform(n).await),
+            n => next = glidefs_kernels::gc_pass::step(gc, io.perform(n).await),
         }
     }
 }
@@ -182,16 +230,24 @@ impl Io<'_> {
     pub(super) async fn perform(&self, next: Next) -> Obs {
         match next {
             n @ Next::PutCreate { .. } => self.put_create(n).await,
-            Next::List { prefix, continuation } => {
+            Next::List {
+                prefix,
+                continuation,
+            } => {
                 // Every listing is one page: the stream is drained, and a stream error is the whole listing's error (never a short answer).
-                debug_assert!(continuation.is_none(), "a one-page listing has no continuation");
+                debug_assert!(
+                    continuation.is_none(),
+                    "a one-page listing has no continuation"
+                );
                 self.list(prefix).await
             }
             Next::Get { key } => self.get(key).await,
             Next::Head { key } => self.head(key).await,
             Next::PairCheck => self.pair_check().await,
             Next::Delete { kind, keys } => self.delete(kind, keys).await,
-            Next::Done { .. } | Next::NoVerdict { .. } => unreachable!("the loop ends at Done and NoVerdict"),
+            Next::Done { .. } | Next::NoVerdict { .. } => {
+                unreachable!("the loop ends at Done and NoVerdict")
+            }
         }
     }
 
@@ -208,9 +264,25 @@ impl Io<'_> {
 
     /// The pass record: its body is its own key, so a re-GET after an ambiguous PUT can tell it is ours.
     async fn put_create(&self, next: Next) -> Obs {
-        let Next::PutCreate { key } = next else { unreachable!("put_create is called with the kernel's PutCreate") };
-        let Some(p) = path(&key) else { return Obs::Put { key, end: PutEnd::Err } };
-        let end = match self.cs.object_store().put_opts(&p, PutPayload::from(key.clone()), PutOptions::from(PutMode::Create)).await {
+        let Next::PutCreate { key } = next else {
+            unreachable!("put_create is called with the kernel's PutCreate")
+        };
+        let Some(p) = path(&key) else {
+            return Obs::Put {
+                key,
+                end: PutEnd::Err,
+            };
+        };
+        let end = match self
+            .cs
+            .object_store()
+            .put_opts(
+                &p,
+                PutPayload::from(key.clone()),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+        {
             Ok(_) => PutEnd::Applied,
             Err(object_store::Error::AlreadyExists { .. }) => PutEnd::Exists,
             Err(object_store::Error::Precondition { .. }) => PutEnd::Refused,
@@ -231,7 +303,9 @@ impl Io<'_> {
             match self.heads.names().await {
                 Ok(names) => names
                     .iter()
-                    .map(|n| Listed { key: head_key(self.base, n) })
+                    .map(|n| Listed {
+                        key: head_key(self.base, n),
+                    })
                     .collect::<Vec<_>>(),
                 Err(e) => {
                     warn!(error = %e, "the heads could not be listed");
@@ -253,7 +327,9 @@ impl Io<'_> {
                     }
                 }
             }
-            let Some(p) = path(&prefix) else { return err(prefix) };
+            let Some(p) = path(&prefix) else {
+                return err(prefix);
+            };
             let mut out = Vec::new();
             let mut it = self.cs.object_store().list(Some(&p));
             while let Some(m) = it.next().await {
@@ -274,7 +350,11 @@ impl Io<'_> {
             }
             out
         };
-        Obs::Page { prefix, keys, next: None }
+        Obs::Page {
+            prefix,
+            keys,
+            next: None,
+        }
     }
 
     /// Does the pool still hold an old-layout snapshot object?
@@ -288,9 +368,14 @@ impl Io<'_> {
     }
 
     async fn head(&self, key: Vec<u8>) -> Obs {
-        let Some(p) = path(&key) else { return Obs::GetErr { key } };
+        let Some(p) = path(&key) else {
+            return Obs::GetErr { key };
+        };
         match self.cs.object_store().head(&p).await {
-            Ok(_) => Obs::Got { key, dec: Dec::Record },
+            Ok(_) => Obs::Got {
+                key,
+                dec: Dec::Record,
+            },
             Err(object_store::Error::NotFound { .. }) => Obs::NotFound { key },
             Err(e) => {
                 warn!(key = %p, error = %e, "a HEAD failed");
@@ -300,20 +385,44 @@ impl Io<'_> {
     }
 
     async fn get(&self, key: Vec<u8>) -> Obs {
-        let db = self.base.rsplit_once("/exports/").map_or(self.base, |(d, _)| d);
+        let db = self
+            .base
+            .rsplit_once("/exports/")
+            .map_or(self.base, |(d, _)| d);
         let r = parse(self.base.as_bytes(), db.as_bytes(), &key);
         match r.fam {
             Fam::Head => self.get_head(key, r.vol.a, r.vol.b).await,
-            Fam::GcPass => self.get_object(key, false, |k: &[u8], b: &[u8]| if b == k { Dec::Record } else { Dec::Undecodable }).await,
+            Fam::GcPass => {
+                self.get_object(key, false, |k: &[u8], b: &[u8]| {
+                    if b == k {
+                        Dec::Record
+                    } else {
+                        Dec::Undecodable
+                    }
+                })
+                .await
+            }
             Fam::Snap => {
                 let base = self.base.to_string();
-                self.get_object(key, true, move |_, b| manifest_dec(b, &base, |names| Dec::Snap { names })).await
+                self.get_object(key, true, move |_, b| {
+                    manifest_dec(b, &base, |names| Dec::Snap { names })
+                })
+                .await
             }
             Fam::Manifest => {
                 let base = self.base.to_string();
-                let sidecar = key.strip_prefix(format!("{}/manifests/", self.base).as_bytes()).is_some_and(glidefs_kernels::manifest_names::manifest_sidecar);
+                let sidecar = key
+                    .strip_prefix(format!("{}/manifests/", self.base).as_bytes())
+                    .is_some_and(glidefs_kernels::manifest_names::manifest_sidecar);
                 // A sidecar (`.boot-set`, `.hot-set`, ...) is no manifest: it names no pack.
-                self.get_object(key, true, move |_, b| if sidecar || cfg!(feature = "mut_gc_pass_base_unread") { Dec::Base { names: Vec::new() } } else { manifest_dec(b, &base, |names| Dec::Base { names }) }).await
+                self.get_object(key, true, move |_, b| {
+                    if sidecar || cfg!(feature = "mut_gc_pass_base_unread") {
+                        Dec::Base { names: Vec::new() }
+                    } else {
+                        manifest_dec(b, &base, |names| Dec::Base { names })
+                    }
+                })
+                .await
             }
             // Only the families the kernel reads are asked for; anything else is a protocol error the kernel answers with no verdict.
             _ => Obs::GetErr { key },
@@ -321,15 +430,25 @@ impl Io<'_> {
     }
 
     /// GET `key` and decode it. `memoed`: the decode is kept under the object's ETag, and a later LIST that shows the same ETag is answered from it.
-    async fn get_object(&self, key: Vec<u8>, memoed: bool, dec: impl FnOnce(&[u8], &[u8]) -> Dec) -> Obs {
-        let Some(p) = path(&key) else { return Obs::GetErr { key } };
+    async fn get_object(
+        &self,
+        key: Vec<u8>,
+        memoed: bool,
+        dec: impl FnOnce(&[u8], &[u8]) -> Dec,
+    ) -> Obs {
+        let Some(p) = path(&key) else {
+            return Obs::GetErr { key };
+        };
         if memoed && !cfg!(feature = "mut_gc_pass_memo_off") {
             let listed = self.listed.lock().unwrap().get(&key).cloned().flatten();
             if let Some(e) = listed {
                 if let Some((me, d)) = self.memo.lock().unwrap().get(&key) {
                     if *me == e || cfg!(feature = "mut_gc_pass_memo_ignores_change") {
                         self.counts.memo_hits.fetch_add(1, Ordering::Relaxed);
-                        return Obs::Got { key, dec: d.clone() };
+                        return Obs::Got {
+                            key,
+                            dec: d.clone(),
+                        };
                     }
                 }
             }
@@ -342,7 +461,10 @@ impl Io<'_> {
                     Ok(b) => {
                         let dec = dec(&key, &b);
                         if let (true, Some(e)) = (memoed, etag) {
-                            self.memo.lock().unwrap().insert(key.clone(), (e, dec.clone()));
+                            self.memo
+                                .lock()
+                                .unwrap()
+                                .insert(key.clone(), (e, dec.clone()));
                         }
                         Obs::Got { key, dec }
                     }
@@ -362,21 +484,44 @@ impl Io<'_> {
 
     /// A head through the register (S3 Standard or DynamoDB): its numbers and every `p/` key its manifest names.
     async fn get_head(&self, key: Vec<u8>, a: usize, b: usize) -> Obs {
-        let Some(vol) = key.get(a..b).and_then(|v| std::str::from_utf8(v).ok()).map(str::to_string) else { return Obs::GetErr { key } };
+        let Some(vol) = key
+            .get(a..b)
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .map(str::to_string)
+        else {
+            return Obs::GetErr { key };
+        };
         match self.heads.read(&vol).await {
             Ok(None) => Obs::NotFound { key },
             Ok(Some(r)) => {
                 let h = r.head();
-                let rec = HeadRec { inc: h.inc, tok: h.tok, published: h.published };
+                let rec = HeadRec {
+                    inc: h.inc,
+                    tok: h.tok,
+                    published: h.published,
+                };
                 match VolumeManifest::deserialize(&r.body.manifest) {
-                    Ok(vm) => Obs::Got { key, dec: Dec::Head { rec, names: names_of(&vm, self.base), spill: None } },
+                    Ok(vm) => Obs::Got {
+                        key,
+                        dec: Dec::Head {
+                            rec,
+                            names: names_of(&vm, self.base),
+                            spill: None,
+                        },
+                    },
                     Err(e) => {
                         warn!(volume = %vol, error = %e, "a head's manifest is undecodable");
-                        Obs::Got { key, dec: Dec::Undecodable }
+                        Obs::Got {
+                            key,
+                            dec: Dec::Undecodable,
+                        }
                     }
                 }
             }
-            Err(HeadError::Corrupt { .. }) => Obs::Got { key, dec: Dec::Undecodable },
+            Err(HeadError::Corrupt { .. }) => Obs::Got {
+                key,
+                dec: Dec::Undecodable,
+            },
             Err(e) => {
                 warn!(volume = %vol, error = %e, "a head could not be read");
                 Obs::GetErr { key }
@@ -389,7 +534,11 @@ impl Io<'_> {
         let mut failed: Vec<Vec<u8>> = Vec::new();
         let mut send: Vec<Vec<u8>> = Vec::new();
         for k in keys {
-            if data && !self.dry_run && !cfg!(feature = "mut_gc_pass_budget_ignored") && !take_slot(self.budget) {
+            if data
+                && !self.dry_run
+                && !cfg!(feature = "mut_gc_pass_budget_ignored")
+                && !take_slot(self.budget)
+            {
                 self.counts.budget_denied.fetch_add(1, Ordering::Relaxed);
                 failed.push(k);
             } else {
@@ -429,7 +578,9 @@ impl Io<'_> {
 
 /// Take one slot of the run's delete budget (`--max-deletes`).
 fn take_slot(budget: &AtomicUsize) -> bool {
-    budget.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok()
+    budget
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 /// A decoded manifest object, or `Undecodable`.
@@ -444,5 +595,18 @@ fn manifest_dec(bytes: &[u8], base: &str, make: impl FnOnce(Vec<Vec<u8>>) -> Dec
 fn head_key(base: &str, vol: &str) -> Vec<u8> {
     use glidefs_kernels::key_grammar::{KeyArgs, build};
     let db = base.rsplit_once("/exports/").map_or(base, |(d, _)| d);
-    build(base.as_bytes(), db.as_bytes(), &KeyArgs { fam: Fam::Head, h: crate::block::pack_ref::vol_h(vol), vol: vol.as_bytes(), inc: 0, tok: 0, seq: 0, cid: 0, x: b"" })
+    build(
+        base.as_bytes(),
+        db.as_bytes(),
+        &KeyArgs {
+            fam: Fam::Head,
+            h: crate::block::pack_ref::vol_h(vol),
+            vol: vol.as_bytes(),
+            inc: 0,
+            tok: 0,
+            seq: 0,
+            cid: 0,
+            x: b"",
+        },
+    )
 }

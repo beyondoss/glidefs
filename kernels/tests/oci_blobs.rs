@@ -7,8 +7,20 @@ use glidefs_kernels::oci_blobs::{blob_action, blob_delete, blob_named, manifest_
 #[test]
 fn a_manifest_names_its_config_and_every_layer() {
     let mut all = vec![b"old".to_vec()];
-    manifest_digests(&mut all, b"cfg".to_vec(), &mut vec![b"l1".to_vec(), b"l2".to_vec()]);
-    assert_eq!(all, vec![b"old".to_vec(), b"cfg".to_vec(), b"l1".to_vec(), b"l2".to_vec()]);
+    manifest_digests(
+        &mut all,
+        b"cfg".to_vec(),
+        &mut vec![b"l1".to_vec(), b"l2".to_vec()],
+    );
+    assert_eq!(
+        all,
+        vec![
+            b"old".to_vec(),
+            b"cfg".to_vec(),
+            b"l1".to_vec(),
+            b"l2".to_vec()
+        ]
+    );
 }
 
 /// OCI-11 (`mut_oci11_today`): a listed blob is named exactly when a manifest lists its digest; a named one is neither claimed nor deleted,
@@ -24,7 +36,10 @@ fn an_unnamed_blob_is_reclaimed_and_a_named_one_is_kept() {
 
     assert_eq!(blob_action(true, true, false, true, true), GcAction::Keep);
     assert_eq!(blob_action(false, true, false, true, true), GcAction::Claim);
-    assert_eq!(blob_action(false, true, false, false, false), GcAction::Mark);
+    assert_eq!(
+        blob_action(false, true, false, false, false),
+        GcAction::Mark
+    );
     assert_eq!(blob_action(false, true, true, true, true), GcAction::Wait);
     assert_eq!(blob_action(false, false, false, true, true), GcAction::Hold);
     assert_eq!(blob_delete(true, false, true, true), FinalAction::Release);

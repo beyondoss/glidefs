@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -86,9 +90,11 @@ fn compute_flush_batch(
         .flushing_file
         .lock()
         .as_ref()
-        .ok_or_else(|| CacheError::Io(std::io::Error::other(
-            "compute_flush_batch: no flushing file (rotation not performed)",
-        )))?
+        .ok_or_else(|| {
+            CacheError::Io(std::io::Error::other(
+                "compute_flush_batch: no flushing file (rotation not performed)",
+            ))
+        })?
         .clone();
 
     // Phase 1: parallel per-block compute (pread + crc32 + blake3 + dedup + lz4).
@@ -96,83 +102,85 @@ fn compute_flush_batch(
     let per_block: Vec<Result<BlockResult, CacheError>> = snapshot
         .par_iter()
         .map(|&chunk_index| {
-                let mut chunk_buf = vec![0u8; block_size];
+            let mut chunk_buf = vec![0u8; block_size];
 
-                let offset = chunk_index as u64 * block_size as u64;
-                let valid_bytes =
-                    std::cmp::min(block_size as u64, device_size.saturating_sub(offset)) as usize;
-                if valid_bytes > 0 {
-                    flushing_file.read_exact_at(&mut chunk_buf[..valid_bytes], offset)?;
-                }
-                if valid_bytes < block_size {
-                    chunk_buf[valid_bytes..].fill(0);
-                }
+            let offset = chunk_index as u64 * block_size as u64;
+            let valid_bytes =
+                std::cmp::min(block_size as u64, device_size.saturating_sub(offset)) as usize;
+            if valid_bytes > 0 {
+                flushing_file.read_exact_at(&mut chunk_buf[..valid_bytes], offset)?;
+            }
+            if valid_bytes < block_size {
+                chunk_buf[valid_bytes..].fill(0);
+            }
 
-                // Verify per-page CRC32C against write-time baselines.
-                if let Some(page_crcs) = crcs.get(&chunk_index) {
-                    const PAGE_SIZE: usize = 4096;
-                    let mut any_mismatch = false;
-                    for (page, &stored_crc) in page_crcs.iter().enumerate() {
-                        if stored_crc == 0 {
-                            continue;
-                        }
-                        let page_start = page * PAGE_SIZE;
-                        let page_end = (page_start + PAGE_SIZE).min(chunk_buf.len());
-                        let computed_crc = crc_fast::crc32_iscsi(&chunk_buf[page_start..page_end]);
-                        if computed_crc != stored_crc {
-                            any_mismatch = true;
-                            break;
-                        }
+            // Verify per-page CRC32C against write-time baselines.
+            if let Some(page_crcs) = crcs.get(&chunk_index) {
+                const PAGE_SIZE: usize = 4096;
+                let mut any_mismatch = false;
+                for (page, &stored_crc) in page_crcs.iter().enumerate() {
+                    if stored_crc == 0 {
+                        continue;
                     }
-                    if any_mismatch {
-                        let current_state = inner.state_map.get(chunk_index);
-                        if current_state != SparseBlockState::SYNCING {
-                            return Ok(BlockResult::Skipped {
-                                chunk_index,
-                                cas_failed: true,
-                                crc_mismatched: true,
-                            });
-                        }
-                        // A newer write already re-recorded a baseline for this
-                        // block (map was drained empty before rotation): the
-                        // drained one was stale, not the data. A write race.
-                        let raced = inner.page_crcs.contains_key(&(chunk_index as u32));
-                        debug!(
-                            chunk_index,
-                            raced,
-                            "page CRC mismatch — block will retry next flush cycle"
-                        );
+                    let page_start = page * PAGE_SIZE;
+                    let page_end = (page_start + PAGE_SIZE).min(chunk_buf.len());
+                    let computed_crc = crc_fast::crc32_iscsi(&chunk_buf[page_start..page_end]);
+                    if computed_crc != stored_crc {
+                        any_mismatch = true;
+                        break;
+                    }
+                }
+                if any_mismatch {
+                    let current_state = inner.state_map.get(chunk_index);
+                    if current_state != SparseBlockState::SYNCING {
                         return Ok(BlockResult::Skipped {
                             chunk_index,
-                            cas_failed: raced,
+                            cas_failed: true,
                             crc_mismatched: true,
                         });
                     }
-                }
-
-                // Fast zero-block detection (AVX2 on x86_64) before BLAKE3.
-                if is_zero_block(&chunk_buf) {
-                    return Ok(BlockResult::Computed {
+                    // A newer write already re-recorded a baseline for this
+                    // block (map was drained empty before rotation): the
+                    // drained one was stale, not the data. A write race.
+                    let raced = inner.page_crcs.contains_key(&(chunk_index as u32));
+                    debug!(
                         chunk_index,
-                        hash: zero_hash,
-                        compressed: None,
+                        raced, "page CRC mismatch — block will retry next flush cycle"
+                    );
+                    return Ok(BlockResult::Skipped {
+                        chunk_index,
+                        cas_failed: raced,
+                        crc_mismatched: true,
                     });
                 }
+            }
 
-                let hash = blake3_128(&chunk_buf);
-
-                let compressed = Some(Bytes::from(compress_block(&chunk_buf[..], compression_level)));
-
-                // Warm clean_cache
-                if let Some(ref cache) = clean_cache {
-                    cache.insert(hash, Bytes::from(chunk_buf));
-                }
-
-                Ok(BlockResult::Computed {
+            // Fast zero-block detection (AVX2 on x86_64) before BLAKE3.
+            if is_zero_block(&chunk_buf) {
+                return Ok(BlockResult::Computed {
                     chunk_index,
-                    hash,
-                    compressed,
-                })
+                    hash: zero_hash,
+                    compressed: None,
+                });
+            }
+
+            let hash = blake3_128(&chunk_buf);
+
+            let compressed = Some(Bytes::from(compress_block(
+                &chunk_buf[..],
+                compression_level,
+            )));
+
+            // Warm clean_cache
+            if let Some(ref cache) = clean_cache {
+                cache.insert(hash, Bytes::from(chunk_buf));
+            }
+
+            Ok(BlockResult::Computed {
+                chunk_index,
+                hash,
+                compressed,
+            })
         })
         .collect();
 
@@ -257,13 +265,15 @@ fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
 /// Flush passes a snapshot / drain flush may take to get a skip-free cut.
 const PUBLISH_FLUSH_PASSES: usize = 3;
 
-
 /// Why a cut's manifest write failed: the PUT (retried), or the copy epoch that fences the cut against the collector (not retried: the
 /// cut holds the head's flush lock, and the snapshot was taken back).
 enum CutPutError {
     Put(crate::block::content_store::ContentStoreError),
     /// The epoch could not be moved and the snapshot was taken back; `owed`: the store did not confirm the take-back delete.
-    Unfenced { error: crate::block::content_store::ContentStoreError, owed: bool },
+    Unfenced {
+        error: crate::block::content_store::ContentStoreError,
+        owed: bool,
+    },
 }
 
 /// Mutant `mut_hop_snapshot_before_head`: set while a cut flushes, so the flush commits no head.
@@ -316,7 +326,9 @@ impl WriteCache<Active> {
             match st.verdict(need) {
                 Group::Done => return Ok(()),
                 Group::Failed => {
-                    return Err(CacheError::Io(std::io::Error::other("the flush that covered this write failed")));
+                    return Err(CacheError::Io(std::io::Error::other(
+                        "the flush that covered this write failed",
+                    )));
                 }
                 Group::Wait => self.inner.flush_group_cv.wait(&mut st),
                 Group::Lead => {
@@ -326,7 +338,9 @@ impl WriteCache<Active> {
                     }
                     drop(st);
                     // A panic must not leave a flush running: every waiter would wait for one that never ends.
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.flush_once()));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.flush_once()
+                    }));
                     g.lock().end(matches!(r, Ok(Ok(()))));
                     self.inner.flush_group_cv.notify_all();
                     // The leader's need is at most its flush's number, and flushes run one at a time: its answer is this flush's.
@@ -444,7 +458,10 @@ impl WriteCache<Active> {
 
     /// The fencing token this writer holds: `(generation, lease_revision)`, `0/0` until an attach or a handoff snapshot gives it one.
     pub fn held_token(&self) -> (u64, u64) {
-        (*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock())
+        (
+            *self.inner.current_generation.lock(),
+            *self.inner.current_lease_revision.lock(),
+        )
     }
 
     /// Hold `handle` as this writer's head: V_own and V_a (DESIGN-v5.1 s2.3). The flush names its packs at the slot after the head's `published`
@@ -452,34 +469,59 @@ impl WriteCache<Active> {
     /// publish through this cache then commits through the handle and advances the slot.
     pub async fn set_head(&self, handle: Arc<crate::head::HeadHandle>) {
         let (h, _) = handle.current().await;
-        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot {
+            inc: h.inc,
+            published: h.published,
+            tok: h.tok,
+        });
         *self.inner.head.lock() = Some(handle);
     }
 
     /// Settle a commit that may have landed unanswered, and name the next packs after it (`HeadHandle::resolve`). Called under `flush_lock` before
     /// any pack is named: a pack is named at the slot after the head's `published`, and that is only known once the question is closed.
     pub(crate) async fn resolve_head(&self) -> Result<(), CacheError> {
-        let Some(handle) = self.head_handle() else { return Ok(()) };
-        let held = crate::block::fence::compose_token(*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock());
-        let h = handle.resolve(held).await.map_err(|e| CacheError::ContentStore(e.into()))?;
-        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        let Some(handle) = self.head_handle() else {
+            return Ok(());
+        };
+        let held = crate::block::fence::compose_token(
+            *self.inner.current_generation.lock(),
+            *self.inner.current_lease_revision.lock(),
+        );
+        let h = handle
+            .resolve(held)
+            .await
+            .map_err(|e| CacheError::ContentStore(e.into()))?;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot {
+            inc: h.inc,
+            published: h.published,
+            tok: h.tok,
+        });
         Ok(())
     }
 
     /// Attach to the volume's head at the token this cache holds (`HeadRegister::attach`) and hold it ([`Self::set_head`]): a process (re)starting on
     /// an existing volume, or a successor taking over. A token below the stored one means a newer holder owns the volume: the cache latches
     /// fenced (reads still serve, every guest write is refused) and holds no head, so it commits nothing.
-    pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
+    pub async fn attach_head(
+        &self,
+        heads: &crate::head::HeadRegister,
+        read: Option<crate::head::Read>,
+    ) -> Result<(), crate::head::Error> {
         let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
-        match heads.attach_on(&self.inner.export_name, held, read, None).await {
+        match heads
+            .attach_on(&self.inner.export_name, held, read, None)
+            .await
+        {
             Ok(handle) => {
                 self.set_head(Arc::new(handle)).await;
                 Ok(())
             }
             Err(crate::head::Error::Fenced { stored }) => {
                 warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
-                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                self.inner
+                    .fenced
+                    .store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             }
             Err(e) => Err(e),
@@ -489,14 +531,33 @@ impl WriteCache<Active> {
     /// Test fixture: create the volume's head blank and Live at this cache's held token, and hold it (what a router's first attach of a new
     /// volume does). Idempotent: a head that exists is attached instead.
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn hold_blank_head(&self, content_store: &crate::block::content_store::ContentStore, vm: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>) {
-        let heads = content_store.heads().expect("test content store has a conditional DELETE");
+    pub async fn hold_blank_head(
+        &self,
+        content_store: &crate::block::content_store::ContentStore,
+        vm: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>,
+    ) {
+        let heads = content_store
+            .heads()
+            .expect("test content store has a conditional DELETE");
         let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
         let blank = vm.read().serialize().expect("blank manifest serializes");
-        match heads.create_unheld(&self.inner.export_name, held, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.expect("create the test head") {
+        match heads
+            .create_unheld(
+                &self.inner.export_name,
+                held,
+                crate::head::HeadLife::Live,
+                Bytes::from_static(b"{}"),
+                blank.into(),
+            )
+            .await
+            .expect("create the test head")
+        {
             crate::head::Created::Created(handle) => self.set_head(Arc::new(handle)).await,
-            _ => self.attach_head(&heads, None).await.expect("attach the test head"),
+            _ => self
+                .attach_head(&heads, None)
+                .await
+                .expect("attach the test head"),
         }
     }
 
@@ -507,18 +568,28 @@ impl WriteCache<Active> {
 
     /// This cache writes a base image: every pack it uploads is a `chunks/` pack (a bless or OCI import; layout v5.1 s1).
     pub fn write_base_packs(&self) {
-        self.inner.chunk_packs.store(true, std::sync::atomic::Ordering::Release);
+        self.inner
+            .chunk_packs
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// The ref a pack of these blocks is named by, or `NoPackSlot`.
-    pub(crate) fn name_pack(&self, cid: crate::block::pack::PackId) -> Result<crate::block::pack_ref::PackRef, CacheError> {
-        if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
+    pub(crate) fn name_pack(
+        &self,
+        cid: crate::block::pack::PackId,
+    ) -> Result<crate::block::pack_ref::PackRef, CacheError> {
+        if self
+            .inner
+            .chunk_packs
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
             return Ok(crate::block::pack_ref::PackRef::Chunk(cid));
         }
         let (gen_, lease) = self.held_token();
         let held = crate::block::fence::compose_token(gen_, lease);
         let slot = (*self.inner.pack_slot.lock()).ok_or(CacheError::NoPackSlot)?;
-        slot.name(&self.inner.export_name, held, cid).ok_or(CacheError::NoPackSlot)
+        slot.name(&self.inner.export_name, held, cid)
+            .ok_or(CacheError::NoPackSlot)
     }
 
     /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
@@ -529,7 +600,11 @@ impl WriteCache<Active> {
     /// Hold `(generation, lease_revision)`: durable first (`WriteCacheConfig::token_path`, written whole to a temp file, synced, renamed over
     /// the old one, the directory synced), then in memory. A grant is reported only after this returns, so a process that dies right after
     /// still recovers the token the store carries; a failure holds nothing and the attach fails visibly.
-    pub fn install_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
+    pub fn install_held_token(
+        &self,
+        generation: u64,
+        lease_revision: u64,
+    ) -> Result<(), CacheError> {
         use std::io::Write;
         let path = self.inner.config.token_path();
         let tmp = path.with_extension("token.tmp");
@@ -589,7 +664,10 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        match self.commit_head(content_store, volume_manifest, false).await {
+        match self
+            .commit_head(content_store, volume_manifest, false)
+            .await
+        {
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
             other => other.map(|_| ()),
         }
@@ -606,7 +684,13 @@ impl WriteCache<Active> {
     ) -> Result<(u64, u64), CacheError> {
         // Mutant `mut_hop_snapshot_before_head`: the cut commits nothing here; it names the slot its late commit will take.
         if cfg!(feature = "mut_hop_snapshot_before_head") {
-            let slot = self.inner.pack_slot.lock().as_ref().map_or(0, |s| s.published) + 1;
+            let slot = self
+                .inner
+                .pack_slot
+                .lock()
+                .as_ref()
+                .map_or(0, |s| s.published)
+                + 1;
             return Ok((slot, slot));
         }
         match self.commit_head(content_store, volume_manifest, true).await {
@@ -627,51 +711,89 @@ impl WriteCache<Active> {
         let Some(handle) = self.head_handle() else {
             // A cache that writes a base image (bless, OCI import) holds no head: its packs are `chunks/` packs and its manifest is published once,
             // by the caller, as the base (create-only). Nothing to commit; the in-memory manifest is the truth the caller reads.
-            if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
+            if self
+                .inner
+                .chunk_packs
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 let epoch = volume_manifest.read().pack_epoch.0;
-                self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                self.inner
+                    .manifest_published_epoch
+                    .fetch_max(epoch, Ordering::AcqRel);
                 return Ok(None);
             }
             // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
-            return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
-                CacheError::Fenced { held: *self.inner.current_generation.lock(), superseded_by: 0 }
-            } else {
-                CacheError::NoHead
-            });
+            return Err(
+                if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
+                    CacheError::Fenced {
+                        held: *self.inner.current_generation.lock(),
+                        superseded_by: 0,
+                    }
+                } else {
+                    CacheError::NoHead
+                },
+            );
         };
         // Mutant `mut_hop_snapshot_before_head`: a cut's flush commits nothing; the cut commits after its snapshot lands.
-        if cfg!(feature = "mut_hop_snapshot_before_head") && DEFER_HEAD_COMMIT.load(Ordering::SeqCst) {
+        if cfg!(feature = "mut_hop_snapshot_before_head")
+            && DEFER_HEAD_COMMIT.load(Ordering::SeqCst)
+        {
             return Ok(None);
         }
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
         // stay (`ContentStore::begin_publish`, theorem G).
         // A head whose landed root the copy epoch does not cover moves the epoch first and publishes nothing if it cannot (`gc_hop::publish_fence`).
-        content_store.fence_before_publish().await.map_err(CacheError::ContentStore)?;
+        content_store
+            .fence_before_publish()
+            .await
+            .map_err(CacheError::ContentStore)?;
         let ticket = content_store.begin_publish();
         let (bytes, epoch, named, refs) = {
             let vm = volume_manifest.read();
-            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids(), vm.all_pack_ids())
+            (
+                vm.serialize()?,
+                vm.pack_epoch.0,
+                vm.all_pack_ids(),
+                vm.all_pack_ids(),
+            )
         };
         let held = crate::block::fence::compose_token(
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),
         );
         let (head, _) = handle.current().await;
-        let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
-        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut, keys }).await {
+        let keys =
+            crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
+        match handle
+            .commit(crate::head::Commit {
+                manifest: bytes.into(),
+                held,
+                cut,
+                keys,
+            })
+            .await
+        {
             Ok(done) => {
                 self.inner.staged_keys.lock().clear();
-                self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                self.inner
+                    .manifest_published_epoch
+                    .fetch_max(epoch, Ordering::AcqRel);
                 // Every commit is one slot (`published' = published + 1`): the next pack is named after it, under the token the head holds.
-                *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: done.published, tok: done.tok });
+                *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot {
+                    inc: head.inc,
+                    published: done.published,
+                    tok: done.tok,
+                });
                 let named: Vec<_> = named;
                 content_store.end_publish(ticket, &named).await;
                 Ok(Some(done))
             }
             // One foreign commit on the attach version (`head_kernel::on_conflict`, `SlotLost`): the head adopted it. This pass's packs sit at a slot the
             // head has passed, so they cannot be named (`may_name`); rebuild from the stored head and re-stage (s4.3).
-            Err(crate::head::Error::SlotLost(stored)) => Err(self.restage_after_slot_lost(volume_manifest, &stored)),
+            Err(crate::head::Error::SlotLost(stored)) => {
+                Err(self.restage_after_slot_lost(volume_manifest, &stored))
+            }
             Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
@@ -692,32 +814,53 @@ impl WriteCache<Active> {
     ) -> CacheError {
         use crate::block::block_map::SparseBlockState;
         use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
-        let stored_vm = match crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest) {
+        let stored_vm = match crate::block::volume_manifest::VolumeManifest::deserialize(
+            &stored.body.manifest,
+        ) {
             Ok(vm) => vm,
             Err(e) => {
-                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                self.inner
+                    .fenced
+                    .store(true, std::sync::atomic::Ordering::Release);
                 crate::block::content_store::count_slot_lost_unreadable();
                 tracing::error!(export = %self.inner.export_name, error = %e, "SlotLost: the stored head's manifest is unreadable; the writer is fenced");
                 return CacheError::SlotLostUnreadable(e.to_string());
             }
         };
-        let mut stored_keys: Vec<u128> = stored_vm.all_pack_ids().iter().map(|(_, r)| r.cache_key()).collect();
+        let mut stored_keys: Vec<u128> = stored_vm
+            .all_pack_ids()
+            .iter()
+            .map(|(_, r)| r.cache_key())
+            .collect();
         stored_keys.sort_unstable();
         stored_keys.dedup();
         let local: Vec<LocalBlock> = {
             let staged = self.inner.staged_keys.lock();
-            let mk = |b: usize, state| LocalBlock { block: b as u64, state, key: staged.get(&b).copied() };
+            let mk = |b: usize, state| LocalBlock {
+                block: b as u64,
+                state,
+                key: staged.get(&b).copied(),
+            };
             self.inner
                 .state_map
                 .iter_with_state(SparseBlockState::DIRTY)
                 .map(|b| mk(b, BlockState::Dirty))
-                .chain(self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).map(|b| mk(b, BlockState::Syncing)))
+                .chain(
+                    self.inner
+                        .state_map
+                        .iter_with_state(SparseBlockState::SYNCING)
+                        .map(|b| mk(b, BlockState::Syncing)),
+                )
                 .collect()
         };
         let restage = restage_plan(&stored_keys, &local);
         let head = stored.head();
         *volume_manifest.write() = stored_vm;
-        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: head.published, tok: head.tok });
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot {
+            inc: head.inc,
+            published: head.published,
+            tok: head.tok,
+        });
         warn!(
             export = %self.inner.export_name,
             published = head.published,
@@ -733,17 +876,26 @@ impl WriteCache<Active> {
         &self,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> bool {
-        volume_manifest.read().pack_epoch.0 > self.inner.manifest_published_epoch.load(Ordering::Acquire)
+        volume_manifest.read().pack_epoch.0
+            > self.inner.manifest_published_epoch.load(Ordering::Acquire)
     }
 
     /// A manifest publish that was fenced is the terminal [`CacheError::Fenced`] (latching `fenced`: the write path rejects further guest
     /// writes); any other error passes through.
-    pub(super) fn publish_error(&self, e: crate::block::content_store::ContentStoreError) -> CacheError {
+    pub(super) fn publish_error(
+        &self,
+        e: crate::block::content_store::ContentStoreError,
+    ) -> CacheError {
         match e {
-            crate::block::content_store::ContentStoreError::ManifestFenced { generation, lease_revision } => {
+            crate::block::content_store::ContentStoreError::ManifestFenced {
+                generation,
+                lease_revision,
+            } => {
                 let held = *self.inner.current_generation.lock();
                 let held_lease = *self.inner.current_lease_revision.lock();
-                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                self.inner
+                    .fenced
+                    .store(true, std::sync::atomic::Ordering::Release);
                 warn!(
                     export = %self.inner.export_name,
                     held,
@@ -752,14 +904,22 @@ impl WriteCache<Active> {
                     superseded_by_lease = lease_revision,
                     "manifest sync FENCED: volume taken by a newer token"
                 );
-                CacheError::Fenced { held, superseded_by: generation }
+                CacheError::Fenced {
+                    held,
+                    superseded_by: generation,
+                }
             }
             // Another writer's version stands, the manifest was purged, the backend names no version, or every rebase was refused: this writer's
             // writes can never commit (`manifest_publish::on_conflict`: Conflict, Gone; `publish_mode`: Refuse; `Failure::Raced`). Each ends the
             // scheduler, so the kernel (`latches_fence`) latches `fenced` and the write path stops acking them (NEW-5: they were acked and never
             // flushed while the scheduler had stopped); re-attaching reads the current version.
-            e if e.publish_failure().is_some_and(glidefs_kernels::manifest_publish::latches_fence) => {
-                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+            e if e
+                .publish_failure()
+                .is_some_and(glidefs_kernels::manifest_publish::latches_fence) =>
+            {
+                self.inner
+                    .fenced
+                    .store(true, std::sync::atomic::Ordering::Release);
                 warn!(export = %self.inner.export_name, error = %e, "manifest publish refused: writes fenced");
                 e.into()
             }
@@ -813,10 +973,10 @@ impl WriteCache<Active> {
                         .state_map
                         .cas(idx, current, SparseBlockState::DIRTY)
                         .is_ok()
-                    {
-                        // From the phase the CAS saw: a SYNCING block the replay makes DIRTY leaves the syncing counter too.
-                        self.inner.count_move(current, SparseBlockState::DIRTY);
-                    }
+                {
+                    // From the phase the CAS saw: a SYNCING block the replay makes DIRTY leaves the syncing counter too.
+                    self.inner.count_move(current, SparseBlockState::DIRTY);
+                }
             }
         }
 
@@ -887,9 +1047,13 @@ impl WriteCache<Active> {
             let drained = self.inner.drain();
             for idx in &syncing_blocks {
                 use glidefs_kernels::flushing_file::{Absent, absent_flushing};
-                let verdict = absent_flushing(crate::block::block_map::phase_of_raw(on_disk.get(*idx)));
+                let verdict =
+                    absent_flushing(crate::block::block_map::phase_of_raw(on_disk.get(*idx)));
                 // `covered`: the eviction is in the `.meta`, so the manifest in the store names the block (`flush_kernel::step`).
-                if self.inner.evict_synced(&drained, *idx, matches!(verdict, Absent::ToNotPresent)) {
+                if self
+                    .inner
+                    .evict_synced(&drained, *idx, matches!(verdict, Absent::ToNotPresent))
+                {
                     evicted += 1;
                 } else if matches!(verdict, Absent::ToDirty) {
                     self.inner.requeue_syncing(*idx);
@@ -913,10 +1077,8 @@ impl WriteCache<Active> {
         let mut buf = vec![0u8; block_size];
         for idx in &syncing_blocks {
             let offset = *idx as u64 * block_size as u64;
-            let valid_bytes = std::cmp::min(
-                block_size as u64,
-                device_size.saturating_sub(offset),
-            ) as usize;
+            let valid_bytes =
+                std::cmp::min(block_size as u64, device_size.saturating_sub(offset)) as usize;
             if valid_bytes == 0 {
                 continue;
             }
@@ -929,7 +1091,12 @@ impl WriteCache<Active> {
         }
         // The copied blocks are the only copy once the flushing file goes: durable first (`durability::recover_plan`).
         let plan = super::inner::copy_back_plan(self.inner.sequence.current())?;
-        super::inner::finish_copy_back(&plan, &df_guard, &self.inner.config.cache_dir, &flushing_path)?;
+        super::inner::finish_copy_back(
+            &plan,
+            &df_guard,
+            &self.inner.config.cache_dir,
+            &flushing_path,
+        )?;
         drop(df_guard);
         drop(flushing_file);
         tracing::info!(
@@ -990,7 +1157,9 @@ impl WriteCache<Active> {
             cache_inner: &self.inner,
             block_idx,
             token,
-            phase: std::sync::atomic::AtomicU8::new(MaterializationClaim::phase_u8(glidefs_kernels::preimage::Aph::Idle)),
+            phase: std::sync::atomic::AtomicU8::new(MaterializationClaim::phase_u8(
+                glidefs_kernels::preimage::Aph::Idle,
+            )),
         };
         // The claim is the first step of a materialization (`preimage::mat_step`).
         claim.advance(glidefs_kernels::preimage::MEv::Claim).ok()?;
@@ -999,7 +1168,10 @@ impl WriteCache<Active> {
 
     /// Test helper: a materialization claim whose CLEAN is never given back.
     #[cfg(test)]
-    pub(crate) fn claim_block_for_materialization_leaked(&self, block_idx: usize) -> Option<MaterializationClaim<'_>> {
+    pub(crate) fn claim_block_for_materialization_leaked(
+        &self,
+        block_idx: usize,
+    ) -> Option<MaterializationClaim<'_>> {
         let mut claims = self.claim_set();
         let claim = self.claim_block_for_materialization(block_idx, &mut claims);
         std::mem::forget(claims);
@@ -1049,13 +1221,22 @@ impl MaterializationClaim<'_> {
         let Some(next) = glidefs_kernels::preimage::mat_step(Self::phase_of(cur), e) else {
             return Err(CacheError::MaterializationOrder);
         };
-        self.phase.compare_exchange(cur, Self::phase_u8(next), AcqRel, std::sync::atomic::Ordering::Acquire).map(|_| ()).map_err(|_| CacheError::MaterializationOrder)
+        self.phase
+            .compare_exchange(
+                cur,
+                Self::phase_u8(next),
+                AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map(|_| ())
+            .map_err(|_| CacheError::MaterializationOrder)
     }
 
     /// Test-only: put the claim in `p`.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_phase_for_test(&self, p: glidefs_kernels::preimage::Aph) {
-        self.phase.store(Self::phase_u8(p), std::sync::atomic::Ordering::Release);
+        self.phase
+            .store(Self::phase_u8(p), std::sync::atomic::Ordering::Release);
     }
 
     /// The block this claim owns.
@@ -1100,7 +1281,11 @@ impl MaterializationClaim<'_> {
             .if_valid(self.block_idx, self.token, || {
                 self.cache_inner
                     .state_map
-                    .cas(self.block_idx, SparseBlockState::CLEAN, SparseBlockState::NOT_PRESENT)
+                    .cas(
+                        self.block_idx,
+                        SparseBlockState::CLEAN,
+                        SparseBlockState::NOT_PRESENT,
+                    )
                     .is_ok()
             })
             .unwrap_or(false)
@@ -1116,7 +1301,6 @@ impl Drop for MaterializationClaim<'_> {
 }
 
 impl WriteCache<Active> {
-
     /// Get the block state as a typed value.
     #[inline]
     pub fn block_state(&self, block_idx: usize) -> crate::block::block_map::BlockState {
@@ -1442,7 +1626,11 @@ impl WriteCache<Active> {
         // Snapshot dirty blocks: CAS DIRTY→SYNCING under the lock.
         let claimed = if snapshot {
             let mut claimed = Vec::new();
-            for idx in self.inner.state_map.iter_with_state(SparseBlockState::DIRTY) {
+            for idx in self
+                .inner
+                .state_map
+                .iter_with_state(SparseBlockState::DIRTY)
+            {
                 if self.inner.transition_dirty_to_syncing(idx) {
                     claimed.push(idx);
                 }
@@ -1494,7 +1682,11 @@ impl WriteCache<Active> {
     ) -> Result<(FlushStats, u64), CacheError> {
         // The one gate every flush path takes (the background `flush_packs`, and the snapshot / drain passes `flush_until_no_skips`): while a
         // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
-        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
+        let _put = self
+            .inner
+            .flush_gate
+            .enter()
+            .map_err(|_| CacheError::HandoffInProgress)?;
         self.resolve_head().await?;
         let seq_cutpoint = self.inner.sequence.current();
 
@@ -1519,7 +1711,10 @@ impl WriteCache<Active> {
                 warn!(error = %e, "flushing file exists but cannot be removed — flush blocked");
                 e
             });
-            if matches!(verdict, Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed)) {
+            if matches!(
+                verdict,
+                Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed)
+            ) {
                 // An eviction is not in the `.meta` yet (the checkpoint after it failed): retry it, then ask again.
                 match self.checkpoint_locked().await {
                     Ok(()) => verdict = self.retire_flushing_file().await.map_err(|e| {
@@ -1531,14 +1726,31 @@ impl WriteCache<Active> {
             }
             match verdict {
                 Err(_) => {
-                    return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
+                    return Ok((
+                        FlushStats {
+                            rotation_blocked: true,
+                            ..FlushStats::default()
+                        },
+                        seq_cutpoint,
+                    ));
                 }
                 Ok(glidefs_kernels::flushing_file::Unlink::Unlink) => {
                     info!("removed the flushing file nothing needs");
                 }
-                Ok(glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed | glidefs_kernels::flushing_file::Unlink::KeepUnsynced) => {
-                    debug!("flush: flushing file still exists (an eviction is not in the .meta yet, or a copy is not synced), skipping");
-                    return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
+                Ok(
+                    glidefs_kernels::flushing_file::Unlink::KeepUncheckpointed
+                    | glidefs_kernels::flushing_file::Unlink::KeepUnsynced,
+                ) => {
+                    debug!(
+                        "flush: flushing file still exists (an eviction is not in the .meta yet, or a copy is not synced), skipping"
+                    );
+                    return Ok((
+                        FlushStats {
+                            rotation_blocked: true,
+                            ..FlushStats::default()
+                        },
+                        seq_cutpoint,
+                    ));
                 }
                 Ok(glidefs_kernels::flushing_file::Unlink::KeepStranded) => {
                     // The caller holds `flush_lock`, so no flush is in flight: SYNCING blocks here are the ones an earlier flush could not give
@@ -1547,18 +1759,37 @@ impl WriteCache<Active> {
                     use crate::block::block_map::SparseBlockState;
                     // The handle can be gone while the file and SYNCING blocks remain: reopen it, so a held block is never held for good.
                     if self.inner.flushing_file.lock().is_none() {
-                        match super::inner::SyncFile::open(&self.inner.config.flushing_path(), false, self.inner.config.device_size) {
+                        match super::inner::SyncFile::open(
+                            &self.inner.config.flushing_path(),
+                            false,
+                            self.inner.config.device_size,
+                        ) {
                             Ok(f) => *self.inner.flushing_file.lock() = Some(Arc::new(f)),
                             Err(e) => warn!(error = %e, "could not reopen the flushing file"),
                         }
                     }
-                    let claimed: Vec<usize> = self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).collect();
+                    let claimed: Vec<usize> = self
+                        .inner
+                        .state_map
+                        .iter_with_state(SparseBlockState::SYNCING)
+                        .collect();
                     let (recovered, stranded) = self.requeue_claimed(&claimed);
                     if !stranded.is_empty() {
-                        return Err(CacheError::FlushStranded { blocks: stranded.len() });
+                        return Err(CacheError::FlushStranded {
+                            blocks: stranded.len(),
+                        });
                     }
-                    if !matches!(self.release_flushing_file(&recovered).await, Ok(glidefs_kernels::flushing_file::Unlink::Unlink)) {
-                        return Ok((FlushStats { rotation_blocked: true, ..FlushStats::default() }, seq_cutpoint));
+                    if !matches!(
+                        self.release_flushing_file(&recovered).await,
+                        Ok(glidefs_kernels::flushing_file::Unlink::Unlink)
+                    ) {
+                        return Ok((
+                            FlushStats {
+                                rotation_blocked: true,
+                                ..FlushStats::default()
+                            },
+                            seq_cutpoint,
+                        ));
                     }
                 }
             }
@@ -1569,7 +1800,8 @@ impl WriteCache<Active> {
         let crcs = drain_page_crcs(&self.inner);
 
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::AfterCrcPrepass, crcs.len()).await;
+        self.flush_gate(super::inner::FlushStep::AfterCrcPrepass, crcs.len())
+            .await;
 
         // Snapshot dirty blocks, claim (CAS DIRTY→SYNCING), AND rotate —
         // all under the data_file write lock.
@@ -1590,7 +1822,8 @@ impl WriteCache<Active> {
         let snapshot = self.rotate_and_snapshot()?;
 
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::AfterRotation, snapshot.len()).await;
+        self.flush_gate(super::inner::FlushStep::AfterRotation, snapshot.len())
+            .await;
 
         if snapshot.is_empty() {
             debug!("flush: no dirty blocks to flush");
@@ -1601,10 +1834,20 @@ impl WriteCache<Active> {
             return Ok((FlushStats::default(), seq_cutpoint));
         }
 
-        info!(dirty_blocks = snapshot.len(), seq_cutpoint, "starting flush");
+        info!(
+            dirty_blocks = snapshot.len(),
+            seq_cutpoint, "starting flush"
+        );
 
         let result = self
-            .flush_dirty_body(&snapshot, content_store, pack_index_cache, volume_manifest, clean_cache, crcs)
+            .flush_dirty_body(
+                &snapshot,
+                content_store,
+                pack_index_cache,
+                volume_manifest,
+                clean_cache,
+                crcs,
+            )
             .await;
 
         if let Err(flush_err) = &result {
@@ -1613,7 +1856,11 @@ impl WriteCache<Active> {
             let give_back: Vec<usize> = match flush_err {
                 CacheError::SlotLost { restage } => {
                     let plan: std::collections::HashSet<u64> = restage.iter().copied().collect();
-                    snapshot.iter().copied().filter(|b| plan.contains(&(*b as u64))).collect()
+                    snapshot
+                        .iter()
+                        .copied()
+                        .filter(|b| plan.contains(&(*b as u64)))
+                        .collect()
                 }
                 _ => snapshot.clone(),
             };
@@ -1634,7 +1881,9 @@ impl WriteCache<Active> {
                     "flush failed and {} block(s) could not be copied back to the SSD; they stay SYNCING in the flushing file and the next flush retries",
                     stranded.len()
                 );
-                return Err(CacheError::FlushStranded { blocks: stranded.len() });
+                return Err(CacheError::FlushStranded {
+                    blocks: stranded.len(),
+                });
             }
             if let Err(e) = self.release_flushing_file(&recovered).await {
                 warn!(error = %e, "failed to remove the flushing file after a failed flush; the next flush retries");
@@ -1649,7 +1898,10 @@ impl WriteCache<Active> {
     /// write) and the blocks whose copy failed, whose data is only in the flushing file.
     ///
     /// Lock ordering: data_file.write() THEN flushing_file.lock() (as `sync_read_local_block`).
-    fn requeue_claimed(&self, snapshot: &[usize]) -> (std::collections::HashSet<usize>, Vec<usize>) {
+    fn requeue_claimed(
+        &self,
+        snapshot: &[usize],
+    ) -> (std::collections::HashSet<usize>, Vec<usize>) {
         use crate::block::block_map::SparseBlockState;
         use std::os::unix::fs::FileExt;
         let block_size = self.inner.config.block_size;
@@ -1665,7 +1917,10 @@ impl WriteCache<Active> {
                 continue;
             }
             let offset = idx as u64 * block_size as u64;
-            let valid_bytes = std::cmp::min(block_size as u64, self.inner.config.device_size.saturating_sub(offset)) as usize;
+            let valid_bytes = std::cmp::min(
+                block_size as u64,
+                self.inner.config.device_size.saturating_sub(offset),
+            ) as usize;
             if valid_bytes == 0 {
                 recovered.insert(idx);
                 continue;
@@ -1678,7 +1933,10 @@ impl WriteCache<Active> {
             let copied = match ff.as_ref() {
                 Some(ff) => {
                     let mut buf = vec![0u8; valid_bytes];
-                    match ff.read_exact_at(&mut buf, offset).and_then(|()| df.write_all_at(&buf, offset)) {
+                    match ff
+                        .read_exact_at(&mut buf, offset)
+                        .and_then(|()| df.write_all_at(&buf, offset))
+                    {
                         Ok(()) => {
                             self.inner.copied_epoch.fetch_add(1, Ordering::AcqRel);
                             true
@@ -1727,14 +1985,22 @@ impl WriteCache<Active> {
         let evicted = self.inner.evicted_epoch.load(Ordering::Acquire);
         let synced = self.inner.synced_epoch.load(Ordering::Acquire);
         let copied = self.inner.copied_epoch.load(Ordering::Acquire);
-        glidefs_kernels::flushing_file::unlink_verdict(syncing, evicted, checkpointed, copied, synced)
+        glidefs_kernels::flushing_file::unlink_verdict(
+            syncing,
+            evicted,
+            checkpointed,
+            copied,
+            synced,
+        )
     }
 
     /// Retire the flushing file as far as the kernel allows, and report its verdict. `Unlink`: the rotation ends and the file is removed
     /// (`NotFound` is fine). `KeepUncheckpointed`: the rotation ends (no block is SYNCING, reads need nothing from the file) and the file
     /// stays as the way back for evictions the `.meta` does not show yet. `KeepStranded`: nothing changes; the file, its handle and the
     /// rotation stay with the SYNCING blocks. The only place the flushing file is unlinked while the cache runs.
-    pub(super) async fn retire_flushing_file(&self) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
+    pub(super) async fn retire_flushing_file(
+        &self,
+    ) -> Result<glidefs_kernels::flushing_file::Unlink, std::io::Error> {
         use glidefs_kernels::flushing_file::Unlink;
         let mut verdict = self.flushing_file_verdict();
         if matches!(verdict, Unlink::KeepUnsynced) {
@@ -1767,7 +2033,9 @@ impl WriteCache<Active> {
                 let epoch = self.inner.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Err(e) = self.inner.sync_cache_dir(epoch) {
                     if !cfg!(feature = "mut_unlink_dir_sync_uncounted") {
-                        self.inner.unlink_dir_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        self.inner
+                            .unlink_dir_sync_failures
+                            .fetch_add(1, Ordering::Relaxed);
                         super::UNLINK_DIR_SYNC_FAILURES.fetch_add(1, Ordering::Relaxed);
                     }
                     warn!(error = %e, "dir fsync after retiring the flushing file failed: every FLUSH retries it until it succeeds");
@@ -1863,22 +2131,29 @@ impl WriteCache<Active> {
 
         let mut total_stats = FlushStats::default();
         let mut flushed_blocks: Vec<usize> = Vec::new();
-        let mut staged_appends: Vec<(u32, crate::block::pack_ref::PackRef, Option<u32>)> = Vec::new();
+        let mut staged_appends: Vec<(u32, crate::block::pack_ref::PackRef, Option<u32>)> =
+            Vec::new();
         let crcs = Arc::new(crcs);
 
         // Pipelined flush: compute batches sequentially (needs flushing file),
         // upload packs concurrently via FuturesUnordered. Each chunk's upload
         // starts as soon as its compute finishes — overlapping S3 I/O with
         // the next chunk's compute. Memory bounded to in-flight uploads only.
-        use futures::stream::{FuturesUnordered, StreamExt};
         use futures::FutureExt;
+        use futures::stream::{FuturesUnordered, StreamExt};
 
         type UploadResult = Result<
-            (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>),
+            (
+                u32,
+                crate::block::pack_ref::PackRef,
+                Option<u32>,
+                Vec<crate::block::pack::PackIndexEntry>,
+            ),
             CacheError,
         >;
-        let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = UploadResult> + Send + '_>>> =
-            FuturesUnordered::new();
+        let mut in_flight: FuturesUnordered<
+            std::pin::Pin<Box<dyn std::future::Future<Output = UploadResult> + Send + '_>>,
+        > = FuturesUnordered::new();
 
         for (chunk_idx, chunk_blocks) in per_chunk {
             // Compute batch (pread + CRC32 + BLAKE3 + LZ4)
@@ -1898,7 +2173,11 @@ impl WriteCache<Active> {
             total_stats.blocks_crc_mismatched += batch.stats.blocks_crc_mismatched;
             total_stats.blocks_crc_raced += batch.stats.blocks_crc_raced;
             // Every block a batch skips is counted as a CRC mismatch: `cut_publish::pass_verdict` reads "no mismatch" as "no skip".
-            debug_assert_eq!(batch.skipped.len(), batch.stats.blocks_crc_mismatched, "a skipped block is always counted");
+            debug_assert_eq!(
+                batch.skipped.len(),
+                batch.stats.blocks_crc_mismatched,
+                "a skipped block is always counted"
+            );
 
             // Transition skipped blocks back to DIRTY.
             //
@@ -1915,8 +2194,13 @@ impl WriteCache<Active> {
                 let block_size = self.inner.config.block_size;
                 for &idx in &batch.skipped {
                     use glidefs_kernels::flushing_file::{Copy, Presence, Skip, skipped_block};
-                    let phase = crate::block::block_map::phase_of_raw(self.inner.state_map.get(idx));
-                    let presence = if flushing_guard.is_some() { Presence::Present } else { Presence::Absent };
+                    let phase =
+                        crate::block::block_map::phase_of_raw(self.inner.state_map.get(idx));
+                    let presence = if flushing_guard.is_some() {
+                        Presence::Present
+                    } else {
+                        Presence::Absent
+                    };
                     // The kernel decides every step: copy the block's bytes from the flushing file to the active file, re-dirty it once they
                     // are there, or leave it SYNCING (its bytes only in the flushing file, or nothing can read them) for the next flush
                     // cycle's retry. Blocks already DIRTY were promoted by the write path: re-dirty without copying.
@@ -1966,7 +2250,8 @@ impl WriteCache<Active> {
             // hits the in-memory cache (~100ns per pack). Returns None if any
             // pack index is missing — dedup is unsafe without the full picture.
             let existing_blocks = {
-                let pack_ids = volume_manifest.read()
+                let pack_ids = volume_manifest
+                    .read()
                     .chunk_pack_ids(chunk_idx)
                     .map(|ids| ids.to_vec())
                     .unwrap_or_default();
@@ -1976,12 +2261,17 @@ impl WriteCache<Active> {
                 // dedup or, worse, a known live-block count.
                 Some(
                     crate::block::live_count::load_existing(
-                        pack_index_cache, &content_store, chunk_idx, &pack_ids,
+                        pack_index_cache,
+                        &content_store,
+                        chunk_idx,
+                        &pack_ids,
                     )
                     .await
-                    .map_err(|e| CacheError::Io(std::io::Error::other(format!(
-                        "chunk {chunk_idx}: pack index unavailable: {e}"
-                    ))))?,
+                    .map_err(|e| {
+                        CacheError::Io(std::io::Error::other(format!(
+                            "chunk {chunk_idx}: pack index unavailable: {e}"
+                        )))
+                    })?,
                 )
             };
 
@@ -2067,7 +2357,9 @@ impl WriteCache<Active> {
             let live_blocks = existing_blocks.as_ref().and_then(|existing| {
                 crate::block::pack_index_cache::live_blocks_after(
                     existing,
-                    blocks_for_pack.iter().map(|(h, off, _)| (*off, *h != zero_hash)),
+                    blocks_for_pack
+                        .iter()
+                        .map(|(h, off, _)| (*off, *h != zero_hash)),
                 )
             });
 
@@ -2086,10 +2378,11 @@ impl WriteCache<Active> {
             {
                 let vm = volume_manifest.read();
                 if let Some(pack_ids) = vm.chunk_pack_ids(chunk_idx)
-                    && pack_ids.contains(&pack_ref) {
-                        total_stats.packs_skipped += 1;
-                        continue;
-                    }
+                    && pack_ids.contains(&pack_ref)
+                {
+                    total_stats.packs_skipped += 1;
+                    continue;
+                }
             }
 
             // Cross-export dedup: content-addressed pack_id means identical
@@ -2102,13 +2395,26 @@ impl WriteCache<Active> {
             let cs = &content_store;
             let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
-                let (pack_ref, entries) = cs.put_pack(pack_ref, chunk_idx, blocks_for_pack, blocks_per_chunk, &owner).await?;
+                let (pack_ref, entries) = cs
+                    .put_pack(
+                        pack_ref,
+                        chunk_idx,
+                        blocks_for_pack,
+                        blocks_per_chunk,
+                        &owner,
+                    )
+                    .await?;
                 Ok((chunk_idx, pack_ref, live_blocks, entries))
             }));
 
             // Drain completed uploads to bound memory (don't block compute).
             while let Some(result) = in_flight.next().now_or_never().flatten() {
-                let (ci, pid, live, index_entries): (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
+                let (ci, pid, live, index_entries): (
+                    u32,
+                    crate::block::pack_ref::PackRef,
+                    Option<u32>,
+                    Vec<crate::block::pack::PackIndexEntry>,
+                ) = result?;
                 total_stats.packs_uploaded += 1;
                 total_stats.bytes_uploaded += index_entries
                     .iter()
@@ -2154,7 +2460,8 @@ impl WriteCache<Active> {
         }
 
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::AfterCompute, flushed_blocks.len()).await;
+        self.flush_gate(super::inner::FlushStep::AfterCompute, flushed_blocks.len())
+            .await;
 
         // ManifestSync: persist to S3 BEFORE eviction. Until the
         // manifest references the uploaded packs, those blocks are
@@ -2171,7 +2478,10 @@ impl WriteCache<Active> {
         // The PUT is needed when this flush staged a pack OR the in-memory manifest is ahead of the stored one (an earlier flush appended packs
         // and its PUT failed: this flush's dedup finds them in the manifest and stages nothing, yet no stored manifest names them,
         // `glidefs_kernels::manifest_cover::needs_put`, NEW-4). `covered` is then true only when the PUT landed.
-        let needs_put = glidefs_kernels::manifest_cover::needs_put(need_sync, self.manifest_ahead(volume_manifest));
+        let needs_put = glidefs_kernels::manifest_cover::needs_put(
+            need_sync,
+            self.manifest_ahead(volume_manifest),
+        );
         let mut put_landed = false;
         if needs_put {
             let mut last_err: Option<CacheError> = None;
@@ -2219,7 +2529,8 @@ impl WriteCache<Active> {
         let manifest_covers = glidefs_kernels::manifest_cover::covered(needs_put, put_landed);
 
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::BeforeEvict, flushed_blocks.len()).await;
+        self.flush_gate(super::inner::FlushStep::BeforeEvict, flushed_blocks.len())
+            .await;
 
         // Evict: SYNCING → NOT_PRESENT. Safe now — S3 has both the
         // packs AND a manifest that references them, so reads after
@@ -2251,14 +2562,18 @@ impl WriteCache<Active> {
         {
             let drained = self.inner.drain();
             for &chunk_index in &flushed_blocks {
-                if !self.inner.evict_synced(&drained, chunk_index, manifest_covers) {
+                if !self
+                    .inner
+                    .evict_synced(&drained, chunk_index, manifest_covers)
+                {
                     total_stats.blocks_cas_failed += 1;
                 }
             }
         }
 
         #[cfg(feature = "test-utils")]
-        self.flush_gate(super::inner::FlushStep::AfterEvict, flushed_blocks.len()).await;
+        self.flush_gate(super::inner::FlushStep::AfterEvict, flushed_blocks.len())
+            .await;
 
         // Checkpoint: persist block states (now NP) + truncate the WAL.
         // If this fails, the in-memory state is correct (reads via S3
@@ -2325,7 +2640,12 @@ impl WriteCache<Active> {
         // accumulates briefly; the new daemon resumes flushing once
         // takeover completes.
         match self
-            .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, clean_cache)
+            .flush_dirty_inner(
+                content_store,
+                pack_index_cache,
+                volume_manifest,
+                clean_cache,
+            )
             .await
         {
             Err(CacheError::HandoffInProgress) => {
@@ -2357,7 +2677,8 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        self.sync_manifest_locked(content_store, volume_manifest).await
+        self.sync_manifest_locked(content_store, volume_manifest)
+            .await
     }
 
     /// [`sync_manifest`](Self::sync_manifest) for a caller that already holds `flush_lock`.
@@ -2367,7 +2688,11 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
+        let _put = self
+            .inner
+            .flush_gate
+            .enter()
+            .map_err(|_| CacheError::HandoffInProgress)?;
         // The publish takes its ticket before it serializes and ends it once the manifest is in the store (`publish_live`), before the checkpoint.
         self.publish_live(content_store, volume_manifest).await?;
         self.checkpoint_locked().await?;
@@ -2398,7 +2723,7 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         max_passes: usize,
     ) -> Result<(FlushStats, u64), CacheError> {
-        use glidefs_kernels::cut_publish::{pass_verdict, Verdict};
+        use glidefs_kernels::cut_publish::{Verdict, pass_verdict};
         let mut pass = 1;
         loop {
             let (stats, seq) = self
@@ -2407,7 +2732,13 @@ impl WriteCache<Active> {
             // Unexplained mismatch = possible cache-file corruption: retrying would re-read the same bytes with no baseline and upload
             // them; only write races are retried. A pass that never rotated flushed nothing. The kernel decides
             // (`cut_publish::thm_a_published_cut_holds_every_write_acked_before_it`).
-            match pass_verdict(stats.blocks_crc_mismatched, stats.blocks_crc_raced, stats.rotation_blocked, pass, max_passes) {
+            match pass_verdict(
+                stats.blocks_crc_mismatched,
+                stats.blocks_crc_raced,
+                stats.rotation_blocked,
+                pass,
+                max_passes,
+            ) {
                 Verdict::Publish => return Ok((stats, seq)),
                 Verdict::Fail if stats.rotation_blocked => return Err(CacheError::FlushBlocked),
                 Verdict::Fail => {
@@ -2443,11 +2774,21 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<FlushStats, CacheError> {
-        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
+        let _put = self
+            .inner
+            .flush_gate
+            .enter()
+            .map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
         let (stats, _seq_cutpoint) = self
-            .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
+            .flush_until_no_skips(
+                &hold,
+                content_store,
+                pack_index_cache,
+                volume_manifest,
+                PUBLISH_FLUSH_PASSES,
+            )
             .await?;
         if stats.packs_uploaded == 0 {
             // No packs uploaded → atomic flush skipped its internal sync.
@@ -2475,7 +2816,15 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<SnapshotResult, CacheError> {
-        self.snapshot_owned(content_store, pack_index_cache, volume_manifest, None, std::time::Instant::now(), None).await
+        self.snapshot_owned(
+            content_store,
+            pack_index_cache,
+            volume_manifest,
+            None,
+            std::time::Instant::now(),
+            None,
+        )
+        .await
     }
 
     /// [`Self::snapshot`] for an owner: when `owner` is set, its marker for the cut sequence is written before the
@@ -2492,9 +2841,17 @@ impl WriteCache<Active> {
         index: Option<&super::CutIndex>,
     ) -> Result<SnapshotResult, CacheError> {
         // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
-        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
+        let _put = self
+            .inner
+            .flush_gate
+            .enter()
+            .map_err(|_| CacheError::HandoffInProgress)?;
         // Mutant `mut_hop_cut_unlocked`: the cut reads and lands without the head's flush lock.
-        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(self.inner.flush_lock.lock().await) };
+        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") {
+            None
+        } else {
+            Some(self.inner.flush_lock.lock().await)
+        };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
@@ -2505,11 +2862,16 @@ impl WriteCache<Active> {
         #[cfg(not(feature = "mut_owner_check_outside_lock"))]
         if let Some(owner) = owner {
             let view = self.owned_cut_view(&hold, content_store, owner).await?;
-            let closed = content_store.owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
+            let closed = content_store
+                .owner_closed(&self.inner.export_name, self.snap_inc()?, owner)
+                .await?;
             match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
                     // A cut whose epoch could not be moved and whose take-back delete is still owed is not answered (`gc_hop`, Theorem H).
-                    if content_store.snapshot_owed(&self.inner.export_name, self.snap_inc()?, sequence).await {
+                    if content_store
+                        .snapshot_owed(&self.inner.export_name, self.snap_inc()?, sequence)
+                        .await
+                    {
                         return Err(CacheError::CutUnfenced { sequence });
                     }
                     return Ok(SnapshotResult {
@@ -2533,16 +2895,23 @@ impl WriteCache<Active> {
         // An owned cut writes only while its request is younger than the bound, checked under the lock before each write: a closed tag's marker is
         // removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
         // (`glidefs_kernels::snapshot_owner::a_removed_closed_marker_has_no_late_cut_to_stop`).
-        use glidefs_kernels::cut_plan::{start, step, Fail, Next, Obs, Req};
-        use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead};
+        use glidefs_kernels::copy_verdict::{CutCommit, CutHead, cut_recheck};
+        use glidefs_kernels::cut_plan::{Fail, Next, Obs, Req, start, step};
         let mut stats = FlushStats::default();
         let mut manifest_bytes = Vec::new();
         let mut manifest_etag = None;
         let mut acked_manifest = None;
         let mut error: Option<CacheError> = None;
         // What the cut's W-cut left in the head: the recheck judges the fresh head against it.
-        let mut commit = CutCommit { inc: 0, published: 0, man: 0, ver: 0 };
-        let (mut cut, mut next) = start(Req { owned: owner.is_some() });
+        let mut commit = CutCommit {
+            inc: 0,
+            published: 0,
+            man: 0,
+            ver: 0,
+        };
+        let (mut cut, mut next) = start(Req {
+            owned: owner.is_some(),
+        });
         loop {
             let obs = match next {
                 Next::Flush => {
@@ -2550,7 +2919,13 @@ impl WriteCache<Active> {
                         DEFER_HEAD_COMMIT.store(true, Ordering::SeqCst);
                     }
                     let flushed = self
-                        .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
+                        .flush_until_no_skips(
+                            &hold,
+                            content_store,
+                            pack_index_cache,
+                            volume_manifest,
+                            PUBLISH_FLUSH_PASSES,
+                        )
                         .await;
                     DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
                     match flushed {
@@ -2564,28 +2939,35 @@ impl WriteCache<Active> {
                         }
                     }
                 }
-                Next::Commit => match self.commit_cut(&hold, content_store, volume_manifest).await {
-                    Ok((published, cut_hw)) => match serialized(volume_manifest) {
-                        Ok(bytes) => {
-                            manifest_bytes = bytes;
-                            // What the W-cut left in the head: the recheck compares the fresh head with it (`copy_verdict::cut_recheck`).
-                            if let Some(h) = self.head_handle() {
-                                manifest_etag = Some(h.etag().await);
-                                let (head, _) = h.current().await;
-                                commit = CutCommit { inc: head.inc, published, man: crate::head::manifest_id(&head.manifest), ver: head.ver };
+                Next::Commit => {
+                    match self.commit_cut(&hold, content_store, volume_manifest).await {
+                        Ok((published, cut_hw)) => match serialized(volume_manifest) {
+                            Ok(bytes) => {
+                                manifest_bytes = bytes;
+                                // What the W-cut left in the head: the recheck compares the fresh head with it (`copy_verdict::cut_recheck`).
+                                if let Some(h) = self.head_handle() {
+                                    manifest_etag = Some(h.etag().await);
+                                    let (head, _) = h.current().await;
+                                    commit = CutCommit {
+                                        inc: head.inc,
+                                        published,
+                                        man: crate::head::manifest_id(&head.manifest),
+                                        ver: head.ver,
+                                    };
+                                }
+                                Obs::Committed { published, cut_hw }
                             }
-                            Obs::Committed { published, cut_hw }
-                        }
+                            Err(e) => {
+                                error = Some(e.into());
+                                Obs::Err
+                            }
+                        },
                         Err(e) => {
-                            error = Some(e.into());
+                            error = Some(e);
                             Obs::Err
                         }
-                    },
-                    Err(e) => {
-                        error = Some(e);
-                        Obs::Err
                     }
-                },
+                }
                 Next::PutMarker { slot } => {
                     // `owner` is set: the plan emits a marker only for an owned cut.
                     let put = match owner {
@@ -2603,9 +2985,15 @@ impl WriteCache<Active> {
                 Next::PutSnapshot { slot } => {
                     // A failed PUT is sent again after a doubling wait (100 ms, 200 ms).
                     if cut.failed > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            100 * (1 << (cut.failed - 1)),
+                        ))
+                        .await;
                     }
-                    match self.put_cut_manifest(&hold, content_store, slot, manifest_bytes.clone()).await {
+                    match self
+                        .put_cut_manifest(&hold, content_store, slot, manifest_bytes.clone())
+                        .await
+                    {
                         Ok(put) => {
                             acked_manifest = put.manifest;
                             Obs::Put
@@ -2668,9 +3056,15 @@ impl WriteCache<Active> {
                 Next::PutTomb { slot } => {
                     // A take-back is not bound by the request's age; a failed one is sent again after a doubling wait, as the snapshot PUT is.
                     if cut.failed > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            100 * (1 << (cut.failed - 1)),
+                        ))
+                        .await;
                     }
-                    match content_store.put_snapshot_tomb(&self.inner.export_name, self.snap_inc()?, slot).await {
+                    match content_store
+                        .put_snapshot_tomb(&self.inner.export_name, self.snap_inc()?, slot)
+                        .await
+                    {
                         Ok(()) => Obs::Put,
                         Err(e) => {
                             warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to tomb a refused snapshot");
@@ -2704,10 +3098,17 @@ impl WriteCache<Active> {
                         Fail::CutRefused => CacheError::CutRefused { sequence: cut.slot },
                         Fail::TombOwed => {
                             crate::block::content_store::note_tombs_owed();
-                            tracing::error!(sequence = cut.slot, "a refused cut's snapshot could not be tombed: it stays, unindexed");
+                            tracing::error!(
+                                sequence = cut.slot,
+                                "a refused cut's snapshot could not be tombed: it stays, unindexed"
+                            );
                             CacheError::CutTombOwed { sequence: cut.slot }
                         }
-                        Fail::Flush | Fail::Commit | Fail::Marker | Fail::Protocol | Fail::Ended => CacheError::CutPlanProtocol,
+                        Fail::Flush
+                        | Fail::Commit
+                        | Fail::Marker
+                        | Fail::Protocol
+                        | Fail::Ended => CacheError::CutPlanProtocol,
                     }));
                 }
             };
@@ -2722,17 +3123,29 @@ impl WriteCache<Active> {
 
     /// The incarnation a snapshot's keys carry (T3.2): the pack slot's, set when the head is read or created.
     pub(crate) fn snap_inc(&self) -> Result<u128, CacheError> {
-        (*self.inner.pack_slot.lock()).map(|s| s.inc).ok_or(CacheError::NoPackSlot)
+        (*self.inner.pack_slot.lock())
+            .map(|s| s.inc)
+            .ok_or(CacheError::NoPackSlot)
     }
 
     /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
     /// refused: once this returns the tag's listing only shrinks (`snapshot_owner::a_closed_tags_listing_is_final`). Idempotent. Also
     /// removes the export's closed markers older than the request bound.
-    pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
+    pub async fn close_owner(
+        &self,
+        content_store: &ContentStore,
+        owner: &str,
+    ) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        content_store.put_owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
         content_store
-            .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
+            .put_owner_closed(&self.inner.export_name, self.snap_inc()?, owner)
+            .await?;
+        content_store
+            .gc_closed_owners(
+                &self.inner.export_name,
+                self.snap_inc()?,
+                glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS,
+            )
             .await?;
         Ok(())
     }
@@ -2746,11 +3159,23 @@ impl WriteCache<Active> {
     ) -> Result<Vec<(u64, bool)>, CacheError> {
         let name = &self.inner.export_name;
         let mut owned = Vec::new();
-        for sequence in content_store.list_snapshots_owned(name, self.snap_inc()?, owner).await? {
+        for sequence in content_store
+            .list_snapshots_owned(name, self.snap_inc()?, owner)
+            .await?
+        {
             // Existence, not visibility: a refused cut whose take-back is owed has a manifest the retry must not answer (`snapshot_owed`).
             // A tombed snapshot (a cut the recheck refused) is not one the owner cut: the retry cuts again above its slot.
-            let there = content_store.head_snapshot_etag(name, self.snap_inc()?, sequence).await? != crate::block::content_store::StoreHead::Absent;
-            owned.push((sequence, there && !content_store.snapshot_tombed(name, self.snap_inc()?, sequence).await?));
+            let there = content_store
+                .head_snapshot_etag(name, self.snap_inc()?, sequence)
+                .await?
+                != crate::block::content_store::StoreHead::Absent;
+            owned.push((
+                sequence,
+                there
+                    && !content_store
+                        .snapshot_tombed(name, self.snap_inc()?, sequence)
+                        .await?,
+            ));
         }
         Ok(owned)
     }
@@ -2763,7 +3188,9 @@ impl WriteCache<Active> {
         owner: &str,
         sequence: u64,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
+        content_store
+            .put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence)
+            .await?;
         Ok(())
     }
 
@@ -2780,7 +3207,9 @@ impl WriteCache<Active> {
         entry.id = crate::block::registry::snapshot_id(&self.inner.export_name, inc, sequence);
         entry.inc = inc;
         entry.sequence = sequence;
-        content_store.put_snapshot_index(&index.db_path, &entry).await?;
+        content_store
+            .put_snapshot_index(&index.db_path, &entry)
+            .await?;
         Ok(())
     }
 
@@ -2797,7 +3226,21 @@ impl WriteCache<Active> {
         if cfg!(feature = "mut_hop_bump_before_land") {
             content_store.note_copy().await.map_err(CutPutError::Put)?;
         }
-        let acked = content_store.put_snapshot(&self.inner.export_name, self.snap_inc().map_err(|_| CutPutError::Put(crate::block::content_store::ContentStoreError::PurgeIncomplete("no pack slot: the cut's incarnation is unknown")))?, sequence, manifest_bytes).await.map_err(CutPutError::Put)?;
+        let acked = content_store
+            .put_snapshot(
+                &self.inner.export_name,
+                self.snap_inc().map_err(|_| {
+                    CutPutError::Put(
+                        crate::block::content_store::ContentStoreError::PurgeIncomplete(
+                            "no pack slot: the cut's incarnation is unknown",
+                        ),
+                    )
+                })?,
+                sequence,
+                manifest_bytes,
+            )
+            .await
+            .map_err(CutPutError::Put)?;
         // A cut is a copy of the head into a new root, made under the head's flush lock: the epoch moves before the lock is released, so
         // the head cannot drop a pack its cut names before a collector that did not read the cut has seen the epoch move (`gc_hop`,
         // Theorem H). If it cannot move, the snapshot is taken back under the lock (a delete the store does not confirm is owed and counted,
@@ -2808,7 +3251,13 @@ impl WriteCache<Active> {
         let bumped = content_store.note_copy().await;
         content_store.note_cut_bump(bumped.is_ok());
         if let Err(e) = bumped {
-            let owed = content_store.take_back_snapshot(&self.inner.export_name, self.snap_inc().unwrap_or(0), sequence).await;
+            let owed = content_store
+                .take_back_snapshot(
+                    &self.inner.export_name,
+                    self.snap_inc().unwrap_or(0),
+                    sequence,
+                )
+                .await;
             tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
             return Err(CutPutError::Unfenced { error: e, owed });
         }
@@ -2823,11 +3272,16 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         owner: &str,
     ) -> Result<Option<u64>, CacheError> {
-        let owned = self.owned_cut_view(&glidefs_kernels::cut_hold::CutHold::under(&()), content_store, owner).await?;
+        let owned = self
+            .owned_cut_view(
+                &glidefs_kernels::cut_hold::CutHold::under(&()),
+                content_store,
+                owner,
+            )
+            .await?;
         Ok(glidefs_kernels::snapshot_owner::retry_answer(&owned))
     }
 }
-
 
 /// The live manifest's bytes. A fn of its own so the read guard is dropped before the cut's next await.
 fn serialized(
@@ -2839,5 +3293,8 @@ fn serialized(
 /// Whether a failed manifest publish may be retried in place. A `SlotLost` rebuilt the manifest from the stored head, so a second
 /// commit would land a manifest that does not name this pass's blocks: it never retries here, whatever arm follows.
 pub(super) fn publish_error_retries_in_place(e: &CacheError) -> bool {
-    !matches!(e, CacheError::SlotLost { .. } | CacheError::SlotLostUnreadable(_))
+    !matches!(
+        e,
+        CacheError::SlotLost { .. } | CacheError::SlotLostUnreadable(_)
+    )
 }

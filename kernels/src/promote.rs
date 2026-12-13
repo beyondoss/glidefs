@@ -25,7 +25,7 @@
 //! `mut_x14_evict_without_drain`, `mut_x15_reread_clean_proceeds`, `mut_zc1_evict_ignores_pin` (red on the `pinned ==> !r` ensure); each is also red in `kernels/tests/promote.rs`.
 
 use crate::flush_kernel::Phase;
-use crate::preimage::{claim_step, CEv, Slot};
+use crate::preimage::{CEv, Slot, claim_step};
 use vstd::prelude::*;
 
 verus! {

@@ -90,7 +90,10 @@ fn many_queues_one_thread_and_slots_recycle() {
         added.push(add(&worker, k + 1, cdevs[(k % 8) as usize], (k % 4) as u16));
     }
     for a in &added {
-        assert_eq!(a.ready.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        assert_eq!(
+            a.ready.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Ok(())
+        );
     }
     assert_eq!(
         thread_count(),
@@ -100,14 +103,21 @@ fn many_queues_one_thread_and_slots_recycle() {
 
     // One more does not fit; the error says so and nothing else is disturbed.
     let over = add(&worker, 9_999, cdevs[0], 0);
-    assert!(over.ready.recv_timeout(Duration::from_secs(10)).unwrap().is_err());
+    assert!(over
+        .ready
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .is_err());
     over.done.recv_timeout(Duration::from_secs(10)).unwrap();
 
     // Removing a queue retires it (done fires) and frees its slot.
     worker.remove_queue(1);
     added[0].done.recv_timeout(Duration::from_secs(10)).unwrap();
     let again = add(&worker, 10_000, cdevs[0], 0);
-    assert_eq!(again.ready.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+    assert_eq!(
+        again.ready.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Ok(())
+    );
 
     // Shutdown ends every remaining queue and the thread.
     worker.shutdown();

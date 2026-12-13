@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use glidefs::block::cache::{BlockCache, SimpleBlockCache};
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::config::ExportConfig;
-use object_store::memory::InMemory;
 use object_store::ObjectStore;
+use object_store::memory::InMemory;
 use tempfile::TempDir;
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
@@ -61,7 +61,9 @@ async fn create(r: &ExportRouter, name: &str) {
         kind: None,
         ublk_queues: None,
     };
-    r.create_export(config, false, None, None).await.expect("create_export");
+    r.create_export(config, false, None, None)
+        .await
+        .expect("create_export");
 }
 
 async fn timed_add(r: Arc<ExportRouter>, name: String) -> (f64, bool) {
@@ -76,7 +78,10 @@ async fn timed_add(r: Arc<ExportRouter>, name: String) -> (f64, bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore]
 async fn ublk_add_bench() {
-    assert!(std::path::Path::new("/dev/ublk-control").exists(), "/dev/ublk-control absent");
+    assert!(
+        std::path::Path::new("/dev/ublk-control").exists(),
+        "/dev/ublk-control absent"
+    );
     assert_eq!(unsafe { libc::geteuid() }, 0, "not root");
     for n in [1usize, 16, 64] {
         let (mut adds, mut spans) = (Vec::new(), Vec::new());
@@ -89,7 +94,10 @@ async fn ublk_add_bench() {
                 create(&r, nm).await;
             }
             let t = Instant::now();
-            let hs: Vec<_> = names.iter().map(|nm| tokio::spawn(timed_add(Arc::clone(&r), nm.clone()))).collect();
+            let hs: Vec<_> = names
+                .iter()
+                .map(|nm| tokio::spawn(timed_add(Arc::clone(&r), nm.clone())))
+                .collect();
             for h in hs {
                 let (ms, ok) = h.await.unwrap();
                 assert!(ok, "add failed in conc {n}");
@@ -109,7 +117,10 @@ async fn ublk_add_bench() {
     }
     // Scan: waves of 16 concurrent adds on pre-created exports, until BENCH_MAX live devices or a refusal.
     let (r, _dir) = router().await;
-    let max: usize = std::env::var("BENCH_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+    let max: usize = std::env::var("BENCH_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
     let deadline = Instant::now() + Duration::from_secs(1500);
     let mut lat: Vec<f64> = Vec::new();
     let mut live: Vec<String> = Vec::new();
@@ -120,7 +131,10 @@ async fn ublk_add_bench() {
         for nm in &names {
             create(&r, nm).await;
         }
-        let hs: Vec<_> = names.iter().map(|nm| tokio::spawn(timed_add(Arc::clone(&r), nm.clone()))).collect();
+        let hs: Vec<_> = names
+            .iter()
+            .map(|nm| tokio::spawn(timed_add(Arc::clone(&r), nm.clone())))
+            .collect();
         for (h, nm) in hs.into_iter().zip(&names) {
             let (ms, ok) = h.await.unwrap();
             if ok {
@@ -146,8 +160,17 @@ async fn ublk_add_bench() {
         } else if stall.is_none() && p50 > 3.0 * first {
             stall = Some(i * 32);
         }
-        eprintln!("BENCH scan devices {}..{} add_p50_ms {p50:.1} add_p95_ms {p95:.1}", i * 32, i * 32 + 32);
+        eprintln!(
+            "BENCH scan devices {}..{} add_p50_ms {p50:.1} add_p95_ms {p95:.1}",
+            i * 32,
+            i * 32 + 32
+        );
     }
-    eprintln!("BENCH scan live {} refused_at {:?} stall_at {:?}", live.len(), refused_at, stall);
+    eprintln!(
+        "BENCH scan live {} refused_at {:?} stall_at {:?}",
+        live.len(),
+        refused_at,
+        stall
+    );
     let _ = r.shutdown().await;
 }

@@ -94,8 +94,16 @@ fn main() {
         }
 
         let name = path.rsplit('/').next().unwrap_or(path);
-        println!("{name}  ({} non-zero blocks, {} raw)", t.nonzero_blocks, human(t.nonzero_raw));
-        println!("  LZ4 (today): {:>10}   ratio {:.2}x", human(t.lz4), t.nonzero_raw as f64 / t.lz4 as f64);
+        println!(
+            "{name}  ({} non-zero blocks, {} raw)",
+            t.nonzero_blocks,
+            human(t.nonzero_raw)
+        );
+        println!(
+            "  LZ4 (today): {:>10}   ratio {:.2}x",
+            human(t.lz4),
+            t.nonzero_raw as f64 / t.lz4 as f64
+        );
         for (i, lvl) in ZSTD_LEVELS.iter().enumerate() {
             let z = t.zstd[i];
             println!(
@@ -125,8 +133,16 @@ fn main() {
     }
 
     if paths.len() > 1 {
-        println!("==== TOTAL across {} images ({} raw) ====", paths.len(), human(grand.nonzero_raw));
-        println!("  LZ4 (today): {:>10}   ratio {:.2}x", human(grand.lz4), grand.nonzero_raw as f64 / grand.lz4 as f64);
+        println!(
+            "==== TOTAL across {} images ({} raw) ====",
+            paths.len(),
+            human(grand.nonzero_raw)
+        );
+        println!(
+            "  LZ4 (today): {:>10}   ratio {:.2}x",
+            human(grand.lz4),
+            grand.nonzero_raw as f64 / grand.lz4 as f64
+        );
         for (i, lvl) in ZSTD_LEVELS.iter().enumerate() {
             let z = grand.zstd[i];
             println!(

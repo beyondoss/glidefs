@@ -123,7 +123,9 @@ enum Entry {
     Eof,
     Intact(Intact),
     /// A complete record that fails its CRC; `zero` when it is all zero bytes (a hole).
-    Bad { zero: bool },
+    Bad {
+        zero: bool,
+    },
 }
 
 /// An intact record read back.
@@ -320,7 +322,9 @@ impl Wal {
         Ok(Wal {
             fd: std::sync::atomic::AtomicI32::new(fd),
             files: parking_lot::Mutex::new(vec![file]),
-            format_v2: std::sync::atomic::AtomicBool::new(format == glidefs_kernels::durability::WalFormat::V2),
+            format_v2: std::sync::atomic::AtomicBool::new(
+                format == glidefs_kernels::durability::WalFormat::V2,
+            ),
             rewrote: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "test-utils")]
             fail_appends: std::sync::atomic::AtomicBool::new(false),
@@ -352,7 +356,10 @@ impl Wal {
 
     /// `probe_header` over a length and a reader of the first bytes. A header that cannot be READ is an error, never "not V2": a file read as a
     /// previous release's WAL is rewritten by the first append (`upgrade_to_v2_locked`) with that release's decoder, which drops every record of a V2 file.
-    fn probe_header_with(len: u64, read_header: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<(u64, bool)> {
+    fn probe_header_with(
+        len: u64,
+        read_header: impl FnOnce(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<(u64, bool)> {
         let mut header = [0u8; WAL_HEADER_BYTES];
         if len < WAL_HEADER_BYTES as u64 {
             return Ok((len, false));
@@ -398,28 +405,43 @@ impl Wal {
         // until that fsync has succeeded: an append acknowledged through the new file while the rename is unsynced would be lost with it if a
         // crash brought the old file back.
         std::fs::rename(&tmp, &self.path)?;
-        let file = OpenOptions::new().read(true).append(true).open(&self.path)?;
-        self.fd.store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        self.fd
+            .store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
         self.files.lock().push(file);
-        self.format_v2.store(true, std::sync::atomic::Ordering::Release);
-        self.rewrote.store(true, std::sync::atomic::Ordering::Release);
-        self.swap_dir_synced.store(false, std::sync::atomic::Ordering::Release);
-        tracing::info!(entries = entries.len(), "rewrote a previous release's WAL as V2");
+        self.format_v2
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.rewrote
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.swap_dir_synced
+            .store(false, std::sync::atomic::Ordering::Release);
+        tracing::info!(
+            entries = entries.len(),
+            "rewrote a previous release's WAL as V2"
+        );
         self.sync_parent_dir()
     }
 
     /// fsync the WAL's directory (under the write guard): the rewrite's rename is durable once it succeeds. Any error is returned.
     fn sync_parent_dir(&self) -> io::Result<()> {
-        let dir = self.path.parent().ok_or_else(|| io::Error::other("WAL path has no parent directory"))?;
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("WAL path has no parent directory"))?;
         File::open(dir)?.sync_all()?;
-        self.swap_dir_synced.store(true, std::sync::atomic::Ordering::Release);
+        self.swap_dir_synced
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
     /// Empty the WAL (under the write guard): V2 keeps its header; a V1 file (its entries covered by whatever the caller persisted) becomes an
     /// empty V2 file.
     fn reset_locked(&self) -> io::Result<()> {
-        self.marker_below.store(0, std::sync::atomic::Ordering::Release);
+        self.marker_below
+            .store(0, std::sync::atomic::Ordering::Release);
         if self.is_v2() {
             // SAFETY: `fd` is a valid open descriptor; appends are excluded by the caller's write guard.
             if unsafe { libc::ftruncate(self.fd(), WAL_HEADER_BYTES as libc::off_t) } != 0 {
@@ -436,7 +458,8 @@ impl Wal {
         if w != WAL_HEADER.len() as isize {
             return Err(io::Error::other("could not write the WAL header"));
         }
-        self.format_v2.store(true, std::sync::atomic::Ordering::Release);
+        self.format_v2
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -451,7 +474,8 @@ impl Wal {
     /// Test-only: make every append fail (or stop failing).
     #[cfg(feature = "test-utils")]
     pub fn set_fail_appends(&self, on: bool) {
-        self.fail_appends.store(on, std::sync::atomic::Ordering::Release);
+        self.fail_appends
+            .store(on, std::sync::atomic::Ordering::Release);
     }
 
     pub fn append_batch(&self, buf: &mut [u8]) -> io::Result<()> {
@@ -477,11 +501,15 @@ impl Wal {
         // No append is acknowledged through a rewritten WAL before the rewrite's rename is durable.
         if wal_append_gate(
             self.rewrote.load(std::sync::atomic::Ordering::Acquire),
-            self.swap_dir_synced.load(std::sync::atomic::Ordering::Acquire),
+            self.swap_dir_synced
+                .load(std::sync::atomic::Ordering::Acquire),
         ) == SwapGate::SyncDirFirst
         {
             let _w = self.guard.write();
-            if !self.swap_dir_synced.load(std::sync::atomic::Ordering::Acquire) {
+            if !self
+                .swap_dir_synced
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 self.sync_parent_dir()?;
             }
         }
@@ -493,7 +521,9 @@ impl Wal {
         debug_assert_eq!(buf.len() % WAL_RECORD_BYTES, 0, "a batch is whole records");
         // Sampled under the read guard: `sync` counts itself as begun under the write guard, so no sync begins between this sample and the
         // write below.
-        let started = self.syncs_started.load(std::sync::atomic::Ordering::Acquire);
+        let started = self
+            .syncs_started
+            .load(std::sync::atomic::Ordering::Acquire);
         let done = self.syncs_done.load(std::sync::atomic::Ordering::Acquire);
         for rec in buf.chunks_exact_mut(WAL_RECORD_BYTES) {
             seal_record(rec, self.session, started, done);
@@ -533,13 +563,17 @@ impl Wal {
         use glidefs_kernels::durability::flush_marker;
         self.prepare_append()?;
         let _guard = self.guard.read();
-        let Some(below) = flush_marker(next_seq, self.marker_below.load(std::sync::atomic::Ordering::Acquire)) else {
+        let Some(below) = flush_marker(
+            next_seq,
+            self.marker_below.load(std::sync::atomic::Ordering::Acquire),
+        ) else {
             return Ok(());
         };
         let mut rec = Vec::with_capacity(WAL_RECORD_BYTES);
         serialize_entry(&mut rec, MARKER_BLOCK, below);
         self.write_sealed_locked(&mut rec)?;
-        self.marker_below.fetch_max(below, std::sync::atomic::Ordering::AcqRel);
+        self.marker_below
+            .fetch_max(below, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -551,7 +585,8 @@ impl Wal {
         {
             // Counted as begun before the fdatasync, under the write guard: see `syncs_started`.
             let _guard = self.guard.write();
-            self.syncs_started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.syncs_started
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         // SAFETY: `self.fd` is a valid open descriptor owned by `Wal` for its
         // lifetime; fdatasync/fsync only operate on kernel state for that fd
@@ -563,7 +598,8 @@ impl Wal {
         if ret != 0 {
             return Err(io::Error::last_os_error());
         }
-        self.syncs_done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.syncs_done
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 
@@ -651,7 +687,12 @@ impl Wal {
 
     /// Every record of a V2 WAL, in file order: intact (with its counters) or bad (complete or short), and what each bad one looked like.
     /// A read error that is not a short record fails the replay (`flushing_file::replay_read_verdict`).
-    fn read_slots(reader: &mut impl Read) -> io::Result<(Vec<(bool, Option<Intact>)>, std::collections::HashMap<usize, bool>)> {
+    fn read_slots(
+        reader: &mut impl Read,
+    ) -> io::Result<(
+        Vec<(bool, Option<Intact>)>,
+        std::collections::HashMap<usize, bool>,
+    )> {
         use std::collections::HashMap;
         // Every record, in file order: intact (with its counters) or bad (complete or short).
         let mut slots: Vec<(bool, Option<Intact>)> = Vec::new();
@@ -668,8 +709,14 @@ impl Wal {
                 // A short record is the torn tail; any other read error (EIO) is not: it must not silently drop the entries after it.
                 // Decided by `flushing_file::replay_read_verdict`.
                 Err(e) => {
-                    use glidefs_kernels::flushing_file::{ReadFailure, Replay as Rp, replay_read_verdict};
-                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof { ReadFailure::ShortRecord } else { ReadFailure::Io };
+                    use glidefs_kernels::flushing_file::{
+                        ReadFailure, Replay as Rp, replay_read_verdict,
+                    };
+                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof {
+                        ReadFailure::ShortRecord
+                    } else {
+                        ReadFailure::Io
+                    };
                     match replay_read_verdict(failure) {
                         Rp::StopAtTornTail => {
                             slots.push((false, None));
@@ -708,7 +755,9 @@ impl Wal {
         if len == 0 {
             return Ok(out);
         }
-        if glidefs_kernels::durability::wal_format(len, header_is_v2) == glidefs_kernels::durability::WalFormat::V1 {
+        if glidefs_kernels::durability::wal_format(len, header_is_v2)
+            == glidefs_kernels::durability::WalFormat::V1
+        {
             return v1::replay_outcome(file, min_sequence);
         }
         file.seek(SeekFrom::Start(WAL_HEADER_BYTES as u64))?;
@@ -725,16 +774,27 @@ impl Wal {
         for (i, (complete, intact)) in slots.iter().enumerate().rev() {
             let (ref_started, witness_done) = match (intact, first_after) {
                 (Some(_), _) | (None, None) => (None, None),
-                (None, Some((session, started))) => (Some(started), best_done.get(&session).copied()),
+                (None, Some((session, started))) => {
+                    (Some(started), best_done.get(&session).copied())
+                }
             };
-            let judged = wal_record_verdict(*complete, intact.is_some(), ref_started, witness_done, tally);
+            let judged = wal_record_verdict(
+                *complete,
+                intact.is_some(),
+                ref_started,
+                witness_done,
+                tally,
+            );
             tally = judged.tally;
             verdicts[i] = judged.record;
             if judged.record == Record::Corrupt {
                 corrupt_at.push((i, ref_started, witness_done));
             }
             if let Some(rec) = intact {
-                best_done.entry(rec.session).and_modify(|d| *d = (*d).max(rec.done)).or_insert(rec.done);
+                best_done
+                    .entry(rec.session)
+                    .and_modify(|d| *d = (*d).max(rec.done))
+                    .or_insert(rec.done);
                 first_after = Some((rec.session, rec.started));
             }
         }
@@ -747,7 +807,10 @@ impl Wal {
             corrupt_at.sort_unstable();
             let first = corrupt_at.first().copied();
             let last = corrupt_at.last().copied();
-            let zero_records = corrupt_at.iter().filter(|(i, _, _)| bad_zero.get(i).copied().unwrap_or(false)).count();
+            let zero_records = corrupt_at
+                .iter()
+                .filter(|(i, _, _)| bad_zero.get(i).copied().unwrap_or(false))
+                .count();
             tracing::error!(
                 corrupt = tally.corrupt,
                 first_offset = first.map(|(i, _, _)| WAL_HEADER_BYTES + i * WAL_RECORD_BYTES),
@@ -760,12 +823,21 @@ impl Wal {
             );
         }
         if tally.torn_tails > 0 {
-            tracing::warn!(torn = tally.torn_tails, "WAL replay dropped bad records no completed sync covered");
+            tracing::warn!(
+                torn = tally.torn_tails,
+                "WAL replay dropped bad records no completed sync covered"
+            );
         }
         let intact: Vec<Intact> = slots
             .into_iter()
             .zip(verdicts)
-            .filter_map(|((_, intact), verdict)| if verdict == Record::Accept { intact } else { None })
+            .filter_map(|((_, intact), verdict)| {
+                if verdict == Record::Accept {
+                    intact
+                } else {
+                    None
+                }
+            })
             .collect();
         out.trusted_below = intact
             .iter()
@@ -815,18 +887,26 @@ impl Wal {
             return Ok(Entry::Eof);
         }
         if got < rec.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short WAL record"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short WAL record",
+            ));
         }
         let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
         hasher.update(&rec[..32]);
         let stored = u32::from_le_bytes(rec[32..36].try_into().unwrap());
         if stored != hasher.finalize() as u32 {
-            return Ok(Entry::Bad { zero: rec.iter().all(|&b| b == 0) });
+            return Ok(Entry::Bad {
+                zero: rec.iter().all(|&b| b == 0),
+            });
         }
         let u32_at = |o: usize| u32::from_le_bytes(rec[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(rec[o..o + 8].try_into().unwrap());
         Ok(Entry::Intact(Intact {
-            entry: WalEntry { block_index: u64_at(8), sequence: u64_at(16) },
+            entry: WalEntry {
+                block_index: u64_at(8),
+                sequence: u64_at(16),
+            },
             session: u32_at(4),
             started: u32_at(24),
             done: u32_at(28),
@@ -867,8 +947,14 @@ mod v1 {
                     continue;
                 }
                 Err(e) => {
-                    use glidefs_kernels::flushing_file::{ReadFailure, Replay as Rp, replay_read_verdict};
-                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof { ReadFailure::ShortRecord } else { ReadFailure::Io };
+                    use glidefs_kernels::flushing_file::{
+                        ReadFailure, Replay as Rp, replay_read_verdict,
+                    };
+                    let failure = if e.kind() == io::ErrorKind::UnexpectedEof {
+                        ReadFailure::ShortRecord
+                    } else {
+                        ReadFailure::Io
+                    };
                     match replay_read_verdict(failure) {
                         Rp::StopAtTornTail => {
                             tracing::warn!(recovered = entries.len(), error = %e, "WAL replay stopped at truncated entry (previous release's format)");
@@ -880,7 +966,11 @@ mod v1 {
             }
         }
         let max_seq_seen = entries.iter().map(|e| e.sequence).max().unwrap_or(0);
-        Ok(Replay { entries, max_seq_seen, ..Replay::default() })
+        Ok(Replay {
+            entries,
+            max_seq_seen,
+            ..Replay::default()
+        })
     }
 
     fn read_entry(reader: &mut impl Read) -> io::Result<Option<WalEntry>> {
@@ -900,9 +990,15 @@ mod v1 {
         reader.read_exact(&mut buf4)?;
         let stored_crc = u32::from_le_bytes(buf4);
         if stored_crc != hasher.finalize() as u32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "WAL entry CRC mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL entry CRC mismatch",
+            ));
         }
-        Ok(Some(WalEntry { block_index, sequence }))
+        Ok(Some(WalEntry {
+            block_index,
+            sequence,
+        }))
     }
 
     /// A V1 record, for tests.
@@ -925,11 +1021,31 @@ mod tests {
     #[test]
     fn a_wal_header_that_cannot_be_read_is_an_error_not_v1() {
         let eio = |_: &mut [u8]| Err(io::Error::from_raw_os_error(libc::EIO));
-        let err = Wal::probe_header_with(4096, eio).expect_err("an unreadable header fails the open");
+        let err =
+            Wal::probe_header_with(4096, eio).expect_err("an unreadable header fails the open");
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
-        assert_eq!(Wal::probe_header_with(4096, |b: &mut [u8]| { b.copy_from_slice(&WAL_HEADER); Ok(()) }).unwrap(), (4096, true));
-        assert_eq!(Wal::probe_header_with(4096, |b: &mut [u8]| { b.fill(7); Ok(()) }).unwrap(), (4096, false), "a header that reads and differs is a previous release's WAL");
-        assert_eq!(Wal::probe_header_with(3, |_: &mut [u8]| unreachable!()).unwrap(), (3, false), "shorter than a header: nothing to read");
+        assert_eq!(
+            Wal::probe_header_with(4096, |b: &mut [u8]| {
+                b.copy_from_slice(&WAL_HEADER);
+                Ok(())
+            })
+            .unwrap(),
+            (4096, true)
+        );
+        assert_eq!(
+            Wal::probe_header_with(4096, |b: &mut [u8]| {
+                b.fill(7);
+                Ok(())
+            })
+            .unwrap(),
+            (4096, false),
+            "a header that reads and differs is a previous release's WAL"
+        );
+        assert_eq!(
+            Wal::probe_header_with(3, |_: &mut [u8]| unreachable!()).unwrap(),
+            (3, false),
+            "shorter than a header: nothing to read"
+        );
     }
 
     use super::*;
@@ -965,7 +1081,9 @@ mod tests {
         }
         let bytes = std::fs::read(&wal_path).unwrap();
         let mut reader = EioAfter(std::io::Cursor::new(bytes[WAL_HEADER_BYTES..].to_vec()));
-        let err = Wal::read_slots(&mut reader).err().expect("an I/O error is not a torn tail");
+        let err = Wal::read_slots(&mut reader)
+            .err()
+            .expect("an I/O error is not a torn tail");
         assert_eq!(err.raw_os_error(), Some(5));
     }
 
@@ -979,7 +1097,10 @@ mod tests {
             append_test_entry(&wal, 1);
             append_test_entry(&wal, 2);
         }
-        let mut f = std::fs::OpenOptions::new().append(true).open(&wal_path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
         f.write_all(&[7u8; 11]).unwrap();
         drop(f);
         let entries = Wal::replay(&wal_path, 0).unwrap();
@@ -1375,7 +1496,11 @@ mod tests {
     }
 
     fn flip_crc_of_entry(path: &std::path::Path, entry_end: u64) {
-        let mut file = OpenOptions::new().read(true).write(true).open(path).unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
         file.seek(SeekFrom::Start(entry_end - 4)).unwrap();
         let mut b = [0u8; 4];
         file.read_exact(&mut b).unwrap();
@@ -1404,7 +1529,10 @@ mod tests {
         let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
         assert_eq!((out.corrupt_records, out.torn_tails), (1, 0));
         assert!(CORRUPT_RECORDS.load(std::sync::atomic::Ordering::Relaxed) > before);
-        assert!(Wal::replay(&wal_path, 0).is_err(), "replay must refuse, never skip");
+        assert!(
+            Wal::replay(&wal_path, 0).is_err(),
+            "replay must refuse, never skip"
+        );
     }
 
     /// Red under `mut_d5b_today` (a bad record refuses whenever a later record landed): a power loss tears unsynced records anywhere in the
@@ -1441,9 +1569,17 @@ mod tests {
                 append_test_entry(&wal, i);
             }
         }
-        OpenOptions::new().write(true).open(&wal_path).unwrap().set_len((WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES + 10) as u64).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&wal_path)
+            .unwrap()
+            .set_len((WAL_HEADER_BYTES + 2 * WAL_RECORD_BYTES + 10) as u64)
+            .unwrap();
         let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
-        assert_eq!((out.entries.len(), out.torn_tails, out.corrupt_records), (2, 1, 0));
+        assert_eq!(
+            (out.entries.len(), out.torn_tails, out.corrupt_records),
+            (2, 1, 0)
+        );
         assert!(Wal::replay(&wal_path, 0).is_ok());
     }
 
@@ -1480,8 +1616,14 @@ mod tests {
         append_test_entry(&wal, 3);
         assert!(wal.is_v2());
         let out = Wal::replay_outcome(&wal_path, 0, false).unwrap();
-        assert_eq!(out.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert_eq!(&std::fs::read(&wal_path).unwrap()[..WAL_HEADER_BYTES], &WAL_HEADER);
+        assert_eq!(
+            out.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            &std::fs::read(&wal_path).unwrap()[..WAL_HEADER_BYTES],
+            &WAL_HEADER
+        );
         // A V2 truncate keeps the header, so the version survives it.
         wal.truncate().unwrap();
         assert_eq!(std::fs::read(&wal_path).unwrap(), WAL_HEADER);
@@ -1511,16 +1653,39 @@ mod tests {
             wal.append_marker(4).unwrap();
         }
         let after_power_loss = Wal::replay_outcome(&wal_path, 0, true).unwrap();
-        assert_eq!(after_power_loss.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3]);
-        assert_eq!((after_power_loss.untrusted_records, after_power_loss.trusted_below, after_power_loss.max_seq_seen), (2, 4, 5));
+        assert_eq!(
+            after_power_loss
+                .entries
+                .iter()
+                .map(|e| e.sequence)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            (
+                after_power_loss.untrusted_records,
+                after_power_loss.trusted_below,
+                after_power_loss.max_seq_seen
+            ),
+            (2, 4, 5)
+        );
         // No power loss (a handoff's tail replay): every record marks.
         let tail = Wal::replay_outcome(&wal_path, 0, false).unwrap();
-        assert_eq!(tail.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(
+            tail.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
         // The marker is one record, and emptying the WAL forgets it so the next FLUSH appends a fresh one.
-        assert_eq!(std::fs::metadata(&wal_path).unwrap().len() as usize, WAL_HEADER_BYTES + 6 * WAL_RECORD_BYTES);
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len() as usize,
+            WAL_HEADER_BYTES + 6 * WAL_RECORD_BYTES
+        );
         let wal = Wal::open(&wal_path).unwrap();
         wal.truncate().unwrap();
         wal.append_marker(9).unwrap();
-        assert_eq!(std::fs::metadata(&wal_path).unwrap().len() as usize, WAL_HEADER_BYTES + WAL_RECORD_BYTES);
+        assert_eq!(
+            std::fs::metadata(&wal_path).unwrap().len() as usize,
+            WAL_HEADER_BYTES + WAL_RECORD_BYTES
+        );
     }
 }

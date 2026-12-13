@@ -6,22 +6,23 @@ pub mod block_map;
 pub mod cache;
 #[allow(unsafe_code)] // libc::statvfs FFI
 pub mod capacity_monitor;
-pub mod error;
+pub mod content_store;
 pub mod detach;
+pub mod error;
 pub mod fence;
 pub mod flush_scheduler;
 pub mod foyer_engine;
 pub mod handler;
 pub mod lease;
-pub mod content_store;
 pub mod manifest;
 pub mod pack;
-pub mod pack_ref;
 pub mod pack_index_cache;
+pub mod pack_ref;
 pub mod readahead;
 pub mod registry;
 pub mod scrubber;
 
+pub mod live_count;
 pub mod metrics;
 pub mod owed;
 pub mod protocol;
@@ -29,10 +30,9 @@ pub mod router;
 pub mod server;
 pub mod state;
 pub mod sync;
+pub mod volume_manifest;
 #[allow(unsafe_code)] // O_APPEND + libc::write/ftruncate/fsync FFI
 pub mod wal;
-pub mod live_count;
-pub mod volume_manifest;
 #[allow(unsafe_code)] // SIMD zero-check, positional I/O, SyncFile
 pub mod write_cache;
 pub mod write_trace;
@@ -60,8 +60,8 @@ pub mod ublk;
 // Re-export protocol types for fuzzing
 #[cfg(feature = "fuzz")]
 pub use protocol::{
-    NBDClientFlags, NBDCommand, NBDOptionHeader, NBDRequest, NBDServerHandshake,
-    NBD_IHAVEOPT, NBD_MAGIC, NBD_REQUEST_MAGIC,
+    NBD_IHAVEOPT, NBD_MAGIC, NBD_REQUEST_MAGIC, NBDClientFlags, NBDCommand, NBDOptionHeader,
+    NBDRequest, NBDServerHandshake,
 };
 
 // Re-exports for library API

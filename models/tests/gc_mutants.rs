@@ -1,7 +1,12 @@
 //! Each test is a scenario in which one decision of the collector, writer or fork is load-bearing: green with the real kernels, red when
 //! that decision is mutated (`--features glidefs-kernels/mut_x`, run by `model-run-aws.sh --expect-red`). The harness drives the real
 //! kernels, so a mutant of a kernel is a mutant of the model with no second place to edit.
-#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::never_loop,
+    clippy::unwrap_used
+)]
 use glidefs_models::gc::{self, Collector, Forker, Job, Writer};
 use glidefs_models::harness::Bounds;
 use glidefs_models::store::{Body, Key, Store};
@@ -12,19 +17,39 @@ fn no_property_is_violated(m: gc::Gc) {
     println!("{} unique states", c.unique_state_count());
     for (name, p) in c.discoveries() {
         let acts: Vec<String> = p.into_actions().iter().map(|a| format!("{a:?}")).collect();
-        let acts: Vec<String> = acts.into_iter().enumerate().map(|(i, a)| format!("{:>2}. {a}", i + 1)).collect();
+        let acts: Vec<String> = acts
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| format!("{:>2}. {a}", i + 1))
+            .collect();
         panic!("{name}: {acts:#?}");
     }
 }
 
-const B: Bounds = Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: false };
+const B: Bounds = Bounds {
+    kills: 0,
+    timeouts: 0,
+    page: 2,
+    liveness: false,
+    only_p1: false,
+};
 
 /// A pack in flight (marker, pack, claims, manifest) against a pass: the marker listed after the claim is what keeps the pack
 /// (`mut_delete_ignores_marker`: red).
 #[test]
 fn scenario_a_publish_races_a_collector() {
-    let store = Store::with([(Key::manifest(1), Body::Manifest { packs: 0, fence: 0 }), (Key::def(1), Body::Def)]);
-    no_property_is_violated(gc::scenario(store, vec![Collector::new(1), Writer::new(1, 1, vec![Job::Add(vec![1, 2])])], B));
+    let store = Store::with([
+        (Key::manifest(1), Body::Manifest { packs: 0, fence: 0 }),
+        (Key::def(1), Body::Def),
+    ]);
+    no_property_is_violated(gc::scenario(
+        store,
+        vec![
+            Collector::new(1),
+            Writer::new(1, 1, vec![Job::Add(vec![1, 2])]),
+        ],
+        B,
+    ));
 }
 
 /// A snapshot keeps the pack its volume dropped (`mut_delete_ignores_snapshots`: red).
@@ -32,7 +57,11 @@ fn scenario_a_publish_races_a_collector() {
 fn scenario_a_snapshot_outlives_the_blocks_its_volume_overwrote() {
     let store = Store::with(gc::volume(1, 1));
     // The volume drops the pack only once its cut returned: the snapshot is acked before the manifest stops naming the pack.
-    let actors = vec![Collector::new(1), gc::Cutter::new(1, 1), Writer::new(1, 1, vec![Job::Drop(1)]).after(1)];
+    let actors = vec![
+        Collector::new(1),
+        gc::Cutter::new(1, 1),
+        Writer::new(1, 1, vec![Job::Drop(1)]).after(1),
+    ];
     no_property_is_violated(gc::scenario(store, actors, B));
 }
 
@@ -41,7 +70,11 @@ fn scenario_a_snapshot_outlives_the_blocks_its_volume_overwrote() {
 #[test]
 fn scenario_a_fork_of_a_volume_that_changed_is_rolled_back() {
     let store = Store::with(gc::volume(1, 1));
-    let actors = vec![Collector::new(1), Forker::new(Key::manifest(1), 2), Writer::new(1, 1, vec![Job::Drop(1)])];
+    let actors = vec![
+        Collector::new(1),
+        Forker::new(Key::manifest(1), 2),
+        Writer::new(1, 1, vec![Job::Drop(1)]),
+    ];
     no_property_is_violated(gc::scenario(store, actors, B));
 }
 
@@ -50,7 +83,10 @@ fn scenario_a_fork_of_a_volume_that_changed_is_rolled_back() {
 #[test]
 fn scenario_one_lost_reply_never_loses_a_pack() {
     let store = Store::with(gc::volume(1, 1));
-    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Job::Add(vec![2, 3]), Job::Drop(1)])];
+    let actors = vec![
+        Collector::new(1),
+        Writer::new(1, 1, vec![Job::Add(vec![2, 3]), Job::Drop(1)]),
+    ];
     no_property_is_violated(gc::scenario(store, actors, Bounds { timeouts: 1, ..B }));
 }
 
@@ -58,7 +94,10 @@ fn scenario_one_lost_reply_never_loses_a_pack() {
 #[test]
 fn scenario_one_kill_never_loses_a_pack() {
     let store = Store::with(gc::volume(1, 1));
-    let actors = vec![Collector::new(1), Writer::new(1, 1, vec![Job::Add(vec![2, 3])])];
+    let actors = vec![
+        Collector::new(1),
+        Writer::new(1, 1, vec![Job::Add(vec![2, 3])]),
+    ];
     no_property_is_violated(gc::scenario(store, actors, Bounds { kills: 1, ..B }));
 }
 

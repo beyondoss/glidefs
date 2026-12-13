@@ -38,7 +38,11 @@
 //!   statistical study (RTT sweep × scatter sweep, ≥30 trials/arm, Mann-Whitney
 //!   U + Hodges-Lehmann CI) and prints the report.
 
-#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -214,12 +218,16 @@ impl ImageSpec {
 
     /// The access trace (first-touch order) over the SCATTERED layout.
     fn scattered_trace(&self) -> Vec<u64> {
-        (0..self.boot_count).map(|i| self.scattered_block(i)).collect()
+        (0..self.boot_count)
+            .map(|i| self.scattered_block(i))
+            .collect()
     }
 
     /// The access trace over the REORDERED layout.
     fn reordered_trace(&self) -> Vec<u64> {
-        (0..self.boot_count).map(|i| self.reordered_block(i)).collect()
+        (0..self.boot_count)
+            .map(|i| self.reordered_block(i))
+            .collect()
     }
 }
 
@@ -227,7 +235,9 @@ impl ImageSpec {
 /// each other nor read as sparse zeros).
 fn block_data(block_idx: u64) -> Vec<u8> {
     let mut v = vec![0u8; BLOCK];
-    let seed = block_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    let seed = block_idx
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(1);
     let mut x = seed;
     for chunk in v.chunks_mut(8) {
         x ^= x << 13;
@@ -293,8 +303,14 @@ async fn prewarm_index(
     let content_store = ContentStore::new_for_test(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
     let dir = TempDir::new().unwrap();
     let device_size = device_blocks * BLOCK as u64;
-    let (data, _etag) = content_store.get_manifest(name).await.unwrap().expect("manifest");
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
+    let (data, _etag) = content_store
+        .get_manifest(name)
+        .await
+        .unwrap()
+        .expect("manifest");
+    let vm = Arc::new(parking_lot::RwLock::new(
+        VolumeManifest::deserialize(&data).unwrap(),
+    ));
     let cfg = WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
         device_name: name.to_string(),
@@ -306,7 +322,15 @@ async fn prewarm_index(
     let metrics = ExportMetrics::new();
     for &b in blocks {
         cache
-            .read(b * BLOCK as u64, BLOCK, clean.as_ref(), pic, &vm, &content_store, &metrics)
+            .read(
+                b * BLOCK as u64,
+                BLOCK,
+                clean.as_ref(),
+                pic,
+                &vm,
+                &content_store,
+                &metrics,
+            )
             .await
             .unwrap();
     }
@@ -320,7 +344,11 @@ async fn prewarm_index(
 /// where a reorder helps: many packs → big win; one pack → no win).
 async fn scatter_stats(s3: &Arc<InMemory>, name: &str, blocks: &[u64]) -> (usize, usize) {
     let content_store = ContentStore::new_for_test(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
-    let (data, _etag) = content_store.get_manifest(name).await.unwrap().expect("manifest");
+    let (data, _etag) = content_store
+        .get_manifest(name)
+        .await
+        .unwrap()
+        .expect("manifest");
     let vm = VolumeManifest::deserialize(&data).unwrap();
     let mut chunks = std::collections::HashSet::new();
     let mut packs = std::collections::HashSet::new();
@@ -350,8 +378,14 @@ async fn read_blocks_content(
     pic: &Arc<PackIndexCache>,
 ) -> Vec<Vec<u8>> {
     let content_store = ContentStore::new_for_test(store, base);
-    let (data, _e) = content_store.get_manifest(manifest_key).await.unwrap().expect("manifest");
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
+    let (data, _e) = content_store
+        .get_manifest(manifest_key)
+        .await
+        .unwrap()
+        .expect("manifest");
+    let vm = Arc::new(parking_lot::RwLock::new(
+        VolumeManifest::deserialize(&data).unwrap(),
+    ));
     let dir = TempDir::new().unwrap();
     let cache = WriteCache::open_fresh_active(WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
@@ -365,7 +399,15 @@ async fn read_blocks_content(
     let mut out = Vec::with_capacity(blocks.len());
     for &b in blocks {
         let bytes = cache
-            .read(b * block_size as u64, block_size as usize, clean.as_ref(), pic, &vm, &content_store, &metrics)
+            .read(
+                b * block_size as u64,
+                block_size as usize,
+                clean.as_ref(),
+                pic,
+                &vm,
+                &content_store,
+                &metrics,
+            )
             .await
             .unwrap();
         out.push(bytes.to_vec());
@@ -391,7 +433,10 @@ async fn build_image_from_contents(s3: Arc<InMemory>, name: &str, contents: &[Ve
     let content_store = ContentStore::new_for_test(s3 as Arc<dyn ObjectStore>, "test");
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as u32)));
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        device_size,
+        BLOCK as u32,
+    )));
     for (i, c) in contents.iter().enumerate() {
         let mut buf = c.clone();
         buf.resize(BLOCK, 0);
@@ -464,8 +509,13 @@ async fn run_trial(
     rtt: Duration,
     throughput: u64,
 ) -> TrialResult {
-    let latency = Arc::new(LatencyStore::new(Arc::clone(s3) as Arc<dyn ObjectStore>, rtt, throughput));
-    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, "test");
+    let latency = Arc::new(LatencyStore::new(
+        Arc::clone(s3) as Arc<dyn ObjectStore>,
+        rtt,
+        throughput,
+    ));
+    let content_store =
+        ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, "test");
 
     // Fresh cold reader: empty local cache, manifest from S3.
     let dir = TempDir::new().unwrap();
@@ -590,13 +640,16 @@ async fn run_trial_real(
     throughput: u64,
 ) -> TrialResult {
     let latency = Arc::new(LatencyStore::new(Arc::clone(&store), rtt, throughput));
-    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
+    let content_store =
+        ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
     let (data, _etag) = content_store
         .get_manifest(manifest_key)
         .await
         .unwrap()
         .expect("manifest");
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
+    let vm = Arc::new(parking_lot::RwLock::new(
+        VolumeManifest::deserialize(&data).unwrap(),
+    ));
     let dir = TempDir::new().unwrap();
     let cfg = WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
@@ -613,7 +666,15 @@ async fn run_trial_real(
     let start = Instant::now();
     for &b in trace {
         cache
-            .read(b * block_size as u64, block_size as usize, clean.as_ref(), pic, &vm, &content_store, &metrics)
+            .read(
+                b * block_size as u64,
+                block_size as usize,
+                clean.as_ref(),
+                pic,
+                &vm,
+                &content_store,
+                &metrics,
+            )
             .await
             .unwrap();
     }
@@ -649,9 +710,16 @@ async fn run_warm_parallel(
     throughput: u64,
 ) -> TrialResult {
     let latency = Arc::new(LatencyStore::new(Arc::clone(&store), rtt, throughput));
-    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
-    let (data, _e) = content_store.get_manifest(manifest_key).await.unwrap().expect("manifest");
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
+    let content_store =
+        ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
+    let (data, _e) = content_store
+        .get_manifest(manifest_key)
+        .await
+        .unwrap()
+        .expect("manifest");
+    let vm = Arc::new(parking_lot::RwLock::new(
+        VolumeManifest::deserialize(&data).unwrap(),
+    ));
     let dir = TempDir::new().unwrap();
     let cache = WriteCache::open_fresh_active(WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
@@ -675,7 +743,15 @@ async fn run_warm_parallel(
             let metrics = &metrics;
             async move {
                 cache
-                    .read(b * block_size as u64, block_size as usize, clean, pic, vm, cs, metrics)
+                    .read(
+                        b * block_size as u64,
+                        block_size as usize,
+                        clean,
+                        pic,
+                        vm,
+                        cs,
+                        metrics,
+                    )
                     .await
                     .unwrap();
             }
@@ -685,7 +761,13 @@ async fn run_warm_parallel(
         .await;
     let wall = start.elapsed();
     drop(dir);
-    TrialResult { wall, prefetch_gets: 0, prefetch_bytes: 0, demand_gets: latency.gets(), demand_bytes: latency.bytes() }
+    TrialResult {
+        wall,
+        prefetch_gets: 0,
+        prefetch_bytes: 0,
+        demand_gets: latency.gets(),
+        demand_bytes: latency.bytes(),
+    }
 }
 
 /// Real-image boot-set study. Replays `boot_profile`-captured traces against the
@@ -720,25 +802,60 @@ async fn real_trace_study() {
     let base = format!("{}/exports/{}", path_from_url, prefix);
     let throughput = 100 * 1024 * 1024;
 
-    let rtt_ms = std::env::var("GLIDEFS_REAL_RTT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(40u64);
+    let rtt_ms = std::env::var("GLIDEFS_REAL_RTT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40u64);
     let rtt = Duration::from_millis(rtt_ms);
-    let conc: usize = std::env::var("GLIDEFS_REAL_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
+    let conc: usize = std::env::var("GLIDEFS_REAL_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
     // Serial cost (reactive boot reads / readahead): one RTT per GET in sequence.
-    let serial_ms = |gets: u64, bytes: u64| gets as f64 * rtt_ms as f64 + (bytes as f64 / throughput as f64) * 1000.0;
+    let serial_ms = |gets: u64, bytes: u64| {
+        gets as f64 * rtt_ms as f64 + (bytes as f64 / throughput as f64) * 1000.0
+    };
     // Parallel cost (a proactive warm with a concurrency cap): GETs run in
     // ceil(gets/conc) waves; bytes still stream at throughput.
-    let par_ms = |gets: u64, bytes: u64| (gets as f64 / conc as f64).ceil() * rtt_ms as f64 + (bytes as f64 / throughput as f64) * 1000.0;
+    let par_ms = |gets: u64, bytes: u64| {
+        (gets as f64 / conc as f64).ceil() * rtt_ms as f64
+            + (bytes as f64 / throughput as f64) * 1000.0
+    };
     let win = 32u64 * 1024 * 1024;
 
-    println!("\n=== PER-TYPE mechanism study (base={base}, RTT={rtt_ms}ms, {} MiB/s, warm concurrency={conc}) ===", throughput / (1024 * 1024));
-    println!("  Candidate mechanisms (all on the real image+trace; GETs/bytes EXACT, time = cost model):");
-    println!("    readahead   = 32MiB pack-window, reactive/serial            (today's baseline, any type)");
-    println!("    warm-precise= parallel warm of EXACT boot blocks            (ext4/raw/layered delivery)");
-    println!("    warm-window = parallel warm, 32MiB-coalesced per pack       (ext4/raw alt — over-fetches)");
+    println!(
+        "\n=== PER-TYPE mechanism study (base={base}, RTT={rtt_ms}ms, {} MiB/s, warm concurrency={conc}) ===",
+        throughput / (1024 * 1024)
+    );
+    println!(
+        "  Candidate mechanisms (all on the real image+trace; GETs/bytes EXACT, time = cost model):"
+    );
+    println!(
+        "    readahead   = 32MiB pack-window, reactive/serial            (today's baseline, any type)"
+    );
+    println!(
+        "    warm-precise= parallel warm of EXACT boot blocks            (ext4/raw/layered delivery)"
+    );
+    println!(
+        "    warm-window = parallel warm, 32MiB-coalesced per pack       (ext4/raw alt — over-fetches)"
+    );
     println!("    reorder     = build-time contiguous prefix, 1 GET           (EROFS delivery)");
     println!(
         "{:<16} {:>5} {:>6} | {:>6} {:>7} | {:>5} {:>7} {:>7} | {:>5} {:>7} {:>7} | {:>5} {:>7} {:>7}",
-        "image", "blks", "MiB", "rd_GET", "rd_ms", "wpGET", "wp_MiB", "wp_ms", "wwGET", "ww_MiB", "ww_ms", "reGET", "re_MiB", "re_ms"
+        "image",
+        "blks",
+        "MiB",
+        "rd_GET",
+        "rd_ms",
+        "wpGET",
+        "wp_MiB",
+        "wp_ms",
+        "wwGET",
+        "ww_MiB",
+        "ww_ms",
+        "reGET",
+        "re_MiB",
+        "re_ms"
     );
     for spec in images.split(',').filter(|s| !s.is_empty()) {
         let (name, tracef) = spec.split_once(':').expect("name:tracefile");
@@ -749,7 +866,11 @@ async fn real_trace_study() {
             .collect();
 
         let cs = ContentStore::new_for_test(Arc::clone(&store), &base);
-        let (data, _e) = cs.get_manifest(&format!("bases/{name}")).await.unwrap().expect("manifest");
+        let (data, _e) = cs
+            .get_manifest(&format!("bases/{name}"))
+            .await
+            .unwrap()
+            .expect("manifest");
         let vm = VolumeManifest::deserialize(&data).unwrap();
         let (device_size, block_size) = (vm.size, vm.block_size);
         let boot_mib = trace.len() as f64 * block_size as f64 / (1024.0 * 1024.0);
@@ -757,33 +878,117 @@ async fn real_trace_study() {
         let mkey = format!("bases/{name}");
         let pic_dir = TempDir::new().unwrap();
         let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
-        let _ = run_trial_real(Arc::clone(&store), &base, name, &mkey, device_size, block_size, &trace, 0, &pic, Duration::ZERO, 0).await;
+        let _ = run_trial_real(
+            Arc::clone(&store),
+            &base,
+            name,
+            &mkey,
+            device_size,
+            block_size,
+            &trace,
+            0,
+            &pic,
+            Duration::ZERO,
+            0,
+        )
+        .await;
 
         // Baseline: reactive readahead (serial during boot).
-        let reada = run_trial_real(Arc::clone(&store), &base, name, &mkey, device_size, block_size, &trace, win as u32, &pic, rtt, throughput).await;
+        let reada = run_trial_real(
+            Arc::clone(&store),
+            &base,
+            name,
+            &mkey,
+            device_size,
+            block_size,
+            &trace,
+            win as u32,
+            &pic,
+            rtt,
+            throughput,
+        )
+        .await;
         // ext4/raw delivery A: parallel warm of EXACT blocks (window=0 → precise).
-        let wp = run_warm_parallel(Arc::clone(&store), &base, name, &mkey, device_size, block_size, &trace, 0, conc, &pic, rtt, throughput).await;
+        let wp = run_warm_parallel(
+            Arc::clone(&store),
+            &base,
+            name,
+            &mkey,
+            device_size,
+            block_size,
+            &trace,
+            0,
+            conc,
+            &pic,
+            rtt,
+            throughput,
+        )
+        .await;
         // ext4/raw delivery B: parallel warm, 32MiB-coalesced (window) per pack.
-        let ww = run_warm_parallel(Arc::clone(&store), &base, name, &mkey, device_size, block_size, &trace, win as u32, conc, &pic, rtt, throughput).await;
+        let ww = run_warm_parallel(
+            Arc::clone(&store),
+            &base,
+            name,
+            &mkey,
+            device_size,
+            block_size,
+            &trace,
+            win as u32,
+            conc,
+            &pic,
+            rtt,
+            throughput,
+        )
+        .await;
 
         // EROFS delivery: measured contiguous reorder (1 GET).
-        let contents = read_blocks_content(Arc::clone(&store), &base, name, &mkey, device_size, block_size, &trace, &pic).await;
+        let contents = read_blocks_content(
+            Arc::clone(&store),
+            &base,
+            name,
+            &mkey,
+            device_size,
+            block_size,
+            &trace,
+            &pic,
+        )
+        .await;
         let s3_re = Arc::new(InMemory::new());
         build_image_from_contents(Arc::clone(&s3_re), "reord", &contents).await;
         let pic_re_dir = TempDir::new().unwrap();
         let pic_re = Arc::new(PackIndexCache::open(pic_re_dir.path()).await.unwrap());
         let front: Vec<u64> = (0..contents.len() as u64).collect();
         prewarm_index(&s3_re, "reord", contents.len() as u64, &front, &pic_re).await;
-        let bs = run_trial(&s3_re, "reord", contents.len() as u64, &front, &[], Arm::Readahead, &pic_re, rtt, throughput).await;
+        let bs = run_trial(
+            &s3_re,
+            "reord",
+            contents.len() as u64,
+            &front,
+            &[],
+            Arm::Readahead,
+            &pic_re,
+            rtt,
+            throughput,
+        )
+        .await;
 
         let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
         println!(
             "{:<16} {:>5} {:>6.1} | {:>6} {:>7.0} | {:>5} {:>7.1} {:>7.0} | {:>5} {:>7.1} {:>7.0} | {:>5} {:>7.1} {:>7.0}",
-            name, trace.len(), boot_mib,
-            reada.demand_gets, serial_ms(reada.demand_gets, reada.demand_bytes),
-            wp.demand_gets, mib(wp.demand_bytes), par_ms(wp.demand_gets, wp.demand_bytes),
-            ww.demand_gets, mib(ww.demand_bytes), par_ms(ww.demand_gets, ww.demand_bytes),
-            bs.demand_gets, mib(bs.demand_bytes), serial_ms(bs.demand_gets, bs.demand_bytes),
+            name,
+            trace.len(),
+            boot_mib,
+            reada.demand_gets,
+            serial_ms(reada.demand_gets, reada.demand_bytes),
+            wp.demand_gets,
+            mib(wp.demand_bytes),
+            par_ms(wp.demand_gets, wp.demand_bytes),
+            ww.demand_gets,
+            mib(ww.demand_bytes),
+            par_ms(ww.demand_gets, ww.demand_bytes),
+            bs.demand_gets,
+            mib(bs.demand_bytes),
+            serial_ms(bs.demand_gets, bs.demand_bytes),
         );
     }
 }
@@ -823,12 +1028,19 @@ async fn prefetch_warm_real() {
     let store: Arc<dyn ObjectStore> = Arc::from(store);
     let base = format!("{path_from_url}/exports/{prefix}");
     let latency = Arc::new(LatencyStore::new(Arc::clone(&store), Duration::ZERO, 0));
-    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+    let content_store =
+        ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
 
     let mkey = format!("bases/{name}");
-    let (data, _e) = content_store.get_manifest(&mkey).await.unwrap().expect("manifest");
+    let (data, _e) = content_store
+        .get_manifest(&mkey)
+        .await
+        .unwrap()
+        .expect("manifest");
     let vm = VolumeManifest::deserialize(&data).unwrap();
-    let prefetch_len = vm.prefetch_len.expect("image must carry a build-time prefetch_len");
+    let prefetch_len = vm
+        .prefetch_len
+        .expect("image must carry a build-time prefetch_len");
     let (device_size, block_size) = (vm.size, vm.block_size);
     let chunk_indices: Vec<u64> = vm.chunks.keys().map(|&c| u64::from(c)).collect();
     println!(
@@ -854,12 +1066,21 @@ async fn prefetch_warm_real() {
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
 
     // Tier 1: index warm (router does this first; it's the baseline mechanism).
-    cache.prefetch_chunks(&chunk_indices, &pic, &vm, &content_store).await;
+    cache
+        .prefetch_chunks(&chunk_indices, &pic, &vm, &content_store)
+        .await;
 
     // Tier 2: the new data warm — measure ONLY its GETs.
     latency.reset();
     cache
-        .prefetch_data_range(prefetch_len, clean.as_ref(), &pic, &vm, &content_store, &metrics)
+        .prefetch_data_range(
+            prefetch_len,
+            clean.as_ref(),
+            &pic,
+            &vm,
+            &content_store,
+            &metrics,
+        )
         .await;
     let warm_gets = latency.gets();
     let warm_mib = latency.bytes() as f64 / (1024.0 * 1024.0);
@@ -870,7 +1091,10 @@ async fn prefetch_warm_real() {
     let mut off = 0u64;
     while off < prefetch_len {
         let n = (4 * 1024 * 1024).min(prefetch_len - off) as usize;
-        cache.read(off, n, clean.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+        cache
+            .read(off, n, clean.as_ref(), &pic, &vm, &content_store, &metrics)
+            .await
+            .unwrap();
         off += n as u64;
     }
     let reread_gets = latency.gets();
@@ -905,7 +1129,18 @@ async fn prefetch_warm_real() {
         cache_a.set_readahead_window_bytes(win);
         latency.reset();
         for &b in &trace {
-            cache_a.read(b * bs, block_size as usize, clean_a.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache_a
+                .read(
+                    b * bs,
+                    block_size as usize,
+                    clean_a.as_ref(),
+                    &pic,
+                    &vm,
+                    &content_store,
+                    &metrics,
+                )
+                .await
+                .unwrap();
         }
         let (base_gets, base_mib) = (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
 
@@ -922,11 +1157,32 @@ async fn prefetch_warm_real() {
         let clean_b: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
         cache_b.set_readahead_window_bytes(win);
         latency.reset();
-        cache_b.prefetch_data_range(prefetch_len, clean_b.as_ref(), &pic, &vm, &content_store, &metrics).await;
+        cache_b
+            .prefetch_data_range(
+                prefetch_len,
+                clean_b.as_ref(),
+                &pic,
+                &vm,
+                &content_store,
+                &metrics,
+            )
+            .await;
         for &b in &trace {
-            cache_b.read(b * bs, block_size as usize, clean_b.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache_b
+                .read(
+                    b * bs,
+                    block_size as usize,
+                    clean_b.as_ref(),
+                    &pic,
+                    &vm,
+                    &content_store,
+                    &metrics,
+                )
+                .await
+                .unwrap();
         }
-        let (warm_total_gets, warm_total_mib) = (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
+        let (warm_total_gets, warm_total_mib) =
+            (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
         let covered = trace.iter().filter(|&&b| b * bs < prefetch_len).count();
         println!(
             "ORACLE end-to-end ({} boot blocks, {:.0}% covered by static set):\n  \
@@ -948,7 +1204,10 @@ async fn prefetch_warm_real() {
         warm_gets <= max_gets,
         "contiguous boot set must warm in ~1 GET/pack-window: got {warm_gets} (max {max_gets})"
     );
-    assert_eq!(reread_gets, 0, "boot region must be fully cached after warm");
+    assert_eq!(
+        reread_gets, 0,
+        "boot region must be fully cached after warm"
+    );
 }
 
 /// END-TO-END proof of the non-EROFS precise warm: open a REAL blessed ext4 base
@@ -988,19 +1247,33 @@ async fn prefetch_precise_warm_real() {
 
     // Load the manifest (for size/block) and the .boot-set sidecar.
     let cs0 = ContentStore::new_for_test(Arc::clone(&store), &base);
-    let (mdata, _e) = cs0.get_manifest(&format!("bases/{name}")).await.unwrap().expect("manifest");
+    let (mdata, _e) = cs0
+        .get_manifest(&format!("bases/{name}"))
+        .await
+        .unwrap()
+        .expect("manifest");
     let vm0 = VolumeManifest::deserialize(&mdata).unwrap();
     let (device_size, block_size) = (vm0.size, vm0.block_size);
-    let raw = cs0.get_boot_set(&name).await.unwrap().expect("base must carry a .boot-set");
+    let raw = cs0
+        .get_boot_set(&name)
+        .await
+        .unwrap()
+        .expect("base must carry a .boot-set");
     let blocks = deserialize_block_list(&raw).unwrap();
     let boot_mib = blocks.len() as f64 * block_size as f64 / (1024.0 * 1024.0);
-    println!("\nimage={name} boot blocks={} ({boot_mib:.2} MiB exact)", blocks.len());
+    println!(
+        "\nimage={name} boot blocks={} ({boot_mib:.2} MiB exact)",
+        blocks.len()
+    );
 
     // Arm A — baseline: cold cache, production readahead, replay the boot blocks.
     let a = {
         let latency = Arc::new(LatencyStore::new(Arc::clone(&store), Duration::ZERO, 0));
-        let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
-        let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&mdata).unwrap()));
+        let content_store =
+            ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+        let vm = Arc::new(parking_lot::RwLock::new(
+            VolumeManifest::deserialize(&mdata).unwrap(),
+        ));
         let dir = TempDir::new().unwrap();
         let cache = WriteCache::open_fresh_active(WriteCacheConfig {
             cache_dir: dir.path().to_path_buf(),
@@ -1010,12 +1283,27 @@ async fn prefetch_precise_warm_real() {
         })
         .unwrap();
         let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
-        let pic = Arc::new(PackIndexCache::open(TempDir::new().unwrap().path()).await.unwrap());
+        let pic = Arc::new(
+            PackIndexCache::open(TempDir::new().unwrap().path())
+                .await
+                .unwrap(),
+        );
         let metrics = ExportMetrics::new();
         cache.set_readahead_window_bytes(32 * 1024 * 1024);
         latency.reset();
         for &b in &blocks {
-            cache.read(b * block_size as u64, block_size as usize, clean.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache
+                .read(
+                    b * block_size as u64,
+                    block_size as usize,
+                    clean.as_ref(),
+                    &pic,
+                    &vm,
+                    &content_store,
+                    &metrics,
+                )
+                .await
+                .unwrap();
         }
         (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0))
     };
@@ -1023,8 +1311,11 @@ async fn prefetch_precise_warm_real() {
     // Arm B — the precise parallel warm (what the router runs at device open).
     let b = {
         let latency = Arc::new(LatencyStore::new(Arc::clone(&store), Duration::ZERO, 0));
-        let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
-        let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&mdata).unwrap()));
+        let content_store =
+            ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+        let vm = Arc::new(parking_lot::RwLock::new(
+            VolumeManifest::deserialize(&mdata).unwrap(),
+        ));
         let dir = TempDir::new().unwrap();
         let cache = WriteCache::open_fresh_active(WriteCacheConfig {
             cache_dir: dir.path().to_path_buf(),
@@ -1034,19 +1325,38 @@ async fn prefetch_precise_warm_real() {
         })
         .unwrap();
         let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
-        let pic = Arc::new(PackIndexCache::open(TempDir::new().unwrap().path()).await.unwrap());
+        let pic = Arc::new(
+            PackIndexCache::open(TempDir::new().unwrap().path())
+                .await
+                .unwrap(),
+        );
         let metrics = ExportMetrics::new();
         // Tier-1 index warm first (the router does this before the data warm), so
         // per-pack index lookups don't add a GET per run to the measurement.
         let chunk_indices: Vec<u64> = vm.read().chunks.keys().map(|&c| u64::from(c)).collect();
-        cache.prefetch_chunks(&chunk_indices, &pic, &vm, &content_store).await;
+        cache
+            .prefetch_chunks(&chunk_indices, &pic, &vm, &content_store)
+            .await;
         latency.reset();
-        cache.prefetch_data_blocks(&blocks, clean.as_ref(), &pic, &vm, &content_store, &metrics).await;
+        cache
+            .prefetch_data_blocks(&blocks, clean.as_ref(), &pic, &vm, &content_store, &metrics)
+            .await;
         let after = (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0));
         // Every boot block must now be hot: replaying them costs ZERO GETs.
         latency.reset();
         for &bk in &blocks {
-            cache.read(bk * block_size as u64, block_size as usize, clean.as_ref(), &pic, &vm, &content_store, &metrics).await.unwrap();
+            cache
+                .read(
+                    bk * block_size as u64,
+                    block_size as usize,
+                    clean.as_ref(),
+                    &pic,
+                    &vm,
+                    &content_store,
+                    &metrics,
+                )
+                .await
+                .unwrap();
         }
         (after.0, after.1, latency.gets())
     };
@@ -1081,8 +1391,11 @@ async fn prefetch_precise_warm_real() {
             let name = name.clone();
             async move {
                 let latency = Arc::new(LatencyStore::new(store, Duration::ZERO, 0));
-                let cs = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
-                let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&mdata).unwrap()));
+                let cs =
+                    ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+                let vm = Arc::new(parking_lot::RwLock::new(
+                    VolumeManifest::deserialize(&mdata).unwrap(),
+                ));
                 let dir = TempDir::new().unwrap();
                 let cache = WriteCache::open_fresh_active(WriteCacheConfig {
                     cache_dir: dir.path().to_path_buf(),
@@ -1092,15 +1405,32 @@ async fn prefetch_precise_warm_real() {
                 })
                 .unwrap();
                 let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(512 * 1024 * 1024));
-                let pic = Arc::new(PackIndexCache::open(TempDir::new().unwrap().path()).await.unwrap());
+                let pic = Arc::new(
+                    PackIndexCache::open(TempDir::new().unwrap().path())
+                        .await
+                        .unwrap(),
+                );
                 let metrics = ExportMetrics::new();
                 cache.set_readahead_window_bytes(win);
                 latency.reset();
                 if warm {
-                    cache.prefetch_data_blocks(&blocks, clean.as_ref(), &pic, &vm, &cs, &metrics).await;
+                    cache
+                        .prefetch_data_blocks(&blocks, clean.as_ref(), &pic, &vm, &cs, &metrics)
+                        .await;
                 }
                 for &bk in &trace {
-                    cache.read(bk * block_size as u64, block_size as usize, clean.as_ref(), &pic, &vm, &cs, &metrics).await.unwrap();
+                    cache
+                        .read(
+                            bk * block_size as u64,
+                            block_size as usize,
+                            clean.as_ref(),
+                            &pic,
+                            &vm,
+                            &cs,
+                            &metrics,
+                        )
+                        .await
+                        .unwrap();
                 }
                 (latency.gets(), latency.bytes() as f64 / (1024.0 * 1024.0))
             }
@@ -1113,7 +1443,10 @@ async fn prefetch_precise_warm_real() {
              precise-warm + tail : {} GET(s), {:.1} MiB",
             trace.len(),
             100.0 * covered as f64 / trace.len() as f64,
-            base_arm.0, base_arm.1, warm_arm.0, warm_arm.1,
+            base_arm.0,
+            base_arm.1,
+            warm_arm.0,
+            warm_arm.1,
         );
     }
 
@@ -1121,8 +1454,18 @@ async fn prefetch_precise_warm_real() {
     // request footprint) and leaves the whole set hot. It over-fetches the merged
     // gaps, but the invariant is it still fetches STRICTLY LESS than readahead
     // would (so the warm is always a net win) and uses far fewer GETs.
-    assert!(b.0 <= a.0, "coalesced warm must use no more GETs than readahead: {} vs {}", b.0, a.0);
-    assert!(b.1 <= a.1, "coalesced warm must fetch no more than readahead: {:.1} vs {:.1} MiB", b.1, a.1);
+    assert!(
+        b.0 <= a.0,
+        "coalesced warm must use no more GETs than readahead: {} vs {}",
+        b.0,
+        a.0
+    );
+    assert!(
+        b.1 <= a.1,
+        "coalesced warm must fetch no more than readahead: {:.1} vs {:.1} MiB",
+        b.1,
+        a.1
+    );
     assert_eq!(b.2, 0, "boot blocks must be hot after the warm");
 }
 
@@ -1147,8 +1490,14 @@ async fn layered_study() {
     };
     let name = std::env::var("GLIDEFS_LAYERED_NAME").unwrap();
     let trace_prefix = std::env::var("GLIDEFS_LAYERED_TRACE").unwrap();
-    let rtt_ms = std::env::var("GLIDEFS_REAL_RTT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(40u64);
-    let conc: usize = std::env::var("GLIDEFS_REAL_CONCURRENCY").ok().and_then(|s| s.parse().ok()).unwrap_or(32);
+    let rtt_ms = std::env::var("GLIDEFS_REAL_RTT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40u64);
+    let conc: usize = std::env::var("GLIDEFS_REAL_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(32);
     let rtt = Duration::from_millis(rtt_ms);
     let throughput = 100u64 * 1024 * 1024;
 
@@ -1162,10 +1511,18 @@ async fn layered_study() {
     .unwrap();
     let store: Arc<dyn ObjectStore> = Arc::from(store);
     let db_path = path_from_url.to_string();
-    let desc = get_image_descriptor(&store, &db_path, &name).await.unwrap().expect("image descriptor");
+    let desc = get_image_descriptor(&store, &db_path, &name)
+        .await
+        .unwrap()
+        .expect("image descriptor");
 
-    println!("\n=== LAYERED study {name}: {} layers (RTT={rtt_ms}ms, {} MiB/s, conc={conc}) ===", desc.layers.len(), throughput / (1024 * 1024));
-    let serial_ms = |g: u64, b: u64| g as f64 * rtt_ms as f64 + (b as f64 / throughput as f64) * 1000.0;
+    println!(
+        "\n=== LAYERED study {name}: {} layers (RTT={rtt_ms}ms, {} MiB/s, conc={conc}) ===",
+        desc.layers.len(),
+        throughput / (1024 * 1024)
+    );
+    let serial_ms =
+        |g: u64, b: u64| g as f64 * rtt_ms as f64 + (b as f64 / throughput as f64) * 1000.0;
 
     let (mut tot_rd_g, mut tot_rd_b, mut tot_wp_g, mut tot_wp_b) = (0u64, 0u64, 0u64, 0u64);
     let mut tot_blocks = 0usize;
@@ -1180,33 +1537,93 @@ async fn layered_study() {
         }
         let base = layer_base_path(&db_path, digest);
         let cs = ContentStore::new_for_test(Arc::clone(&store), &base);
-        let (data, _e) = cs.get_manifest("layer").await.unwrap().expect("layer manifest");
+        let (data, _e) = cs
+            .get_manifest("layer")
+            .await
+            .unwrap()
+            .expect("layer manifest");
         let vm = VolumeManifest::deserialize(&data).unwrap();
         let (device_size, block_size) = (vm.size, vm.block_size);
 
         let pic_dir = TempDir::new().unwrap();
         let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
         let dev = format!("lyr{i}");
-        let _ = run_trial_real(Arc::clone(&store), &base, &dev, "layer", device_size, block_size, &trace, 0, &pic, Duration::ZERO, 0).await;
-        let reada = run_trial_real(Arc::clone(&store), &base, &dev, "layer", device_size, block_size, &trace, 32 * 1024 * 1024, &pic, rtt, throughput).await;
-        let wp = run_warm_parallel(Arc::clone(&store), &base, &dev, "layer", device_size, block_size, &trace, 0, conc, &pic, rtt, throughput).await;
+        let _ = run_trial_real(
+            Arc::clone(&store),
+            &base,
+            &dev,
+            "layer",
+            device_size,
+            block_size,
+            &trace,
+            0,
+            &pic,
+            Duration::ZERO,
+            0,
+        )
+        .await;
+        let reada = run_trial_real(
+            Arc::clone(&store),
+            &base,
+            &dev,
+            "layer",
+            device_size,
+            block_size,
+            &trace,
+            32 * 1024 * 1024,
+            &pic,
+            rtt,
+            throughput,
+        )
+        .await;
+        let wp = run_warm_parallel(
+            Arc::clone(&store),
+            &base,
+            &dev,
+            "layer",
+            device_size,
+            block_size,
+            &trace,
+            0,
+            conc,
+            &pic,
+            rtt,
+            throughput,
+        )
+        .await;
         println!(
             "  L{i} {}: {} blks | readahead {} GET/{:.1} MiB | warm-precise {} GET/{:.1} MiB",
-            &digest[..19.min(digest.len())], trace.len(),
-            reada.demand_gets, reada.demand_bytes as f64 / (1024.0 * 1024.0),
-            wp.demand_gets, wp.demand_bytes as f64 / (1024.0 * 1024.0),
+            &digest[..19.min(digest.len())],
+            trace.len(),
+            reada.demand_gets,
+            reada.demand_bytes as f64 / (1024.0 * 1024.0),
+            wp.demand_gets,
+            wp.demand_bytes as f64 / (1024.0 * 1024.0),
         );
-        tot_rd_g += reada.demand_gets; tot_rd_b += reada.demand_bytes;
-        tot_wp_g += wp.demand_gets; tot_wp_b += wp.demand_bytes;
+        tot_rd_g += reada.demand_gets;
+        tot_rd_b += reada.demand_bytes;
+        tot_wp_g += wp.demand_gets;
+        tot_wp_b += wp.demand_bytes;
         tot_blocks += trace.len();
     }
     // readahead is reactive/serial across the whole boot; the precise warm runs
     // ONE cross-layer parallel pass (ceil(total_gets/conc) waves).
     let rd_ms = serial_ms(tot_rd_g, tot_rd_b);
-    let wp_ms = (tot_wp_g as f64 / conc as f64).ceil() * rtt_ms as f64 + (tot_wp_b as f64 / throughput as f64) * 1000.0;
-    println!("\n  TOTAL {tot_blocks} blocks across {} layers:", desc.layers.len());
-    println!("    readahead (baseline):       {tot_rd_g} GETs, {:.1} MiB → {rd_ms:.0} ms", tot_rd_b as f64 / (1024.0 * 1024.0));
-    println!("    warm-precise (cross-layer): {tot_wp_g} GETs, {:.1} MiB → {wp_ms:.0} ms  ({:.1}× over readahead)", tot_wp_b as f64 / (1024.0 * 1024.0), rd_ms / wp_ms.max(1.0));
+    let wp_ms = (tot_wp_g as f64 / conc as f64).ceil() * rtt_ms as f64
+        + (tot_wp_b as f64 / throughput as f64) * 1000.0;
+    println!(
+        "\n  TOTAL {tot_blocks} blocks across {} layers:",
+        desc.layers.len()
+    );
+    println!(
+        "    readahead (baseline):       {tot_rd_g} GETs, {:.1} MiB → {rd_ms:.0} ms",
+        tot_rd_b as f64 / (1024.0 * 1024.0)
+    );
+    println!(
+        "    warm-precise (cross-layer): {tot_wp_g} GETs, {:.1} MiB → {wp_ms:.0} ms  ({:.1}× over readahead)",
+        tot_wp_b as f64 / (1024.0 * 1024.0),
+        rd_ms / wp_ms.max(1.0)
+    );
     println!("    reorder: N/A — layers are shared & immutable, cannot reorder.");
 }
 
@@ -1308,14 +1725,9 @@ fn erfc(x: f64) -> f64 {
                         + t * (-0.18628806
                             + t * (0.27886807
                                 + t * (-1.13520398
-                                    + t * (1.48851587
-                                        + t * (-0.82215223 + t * 0.17087277)))))))))
-        .exp();
-    if x >= 0.0 {
-        tau
-    } else {
-        2.0 - tau
-    }
+                                    + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+            .exp();
+    if x >= 0.0 { tau } else { 2.0 - tau }
 }
 
 /// Hodges–Lehmann estimator: median of all pairwise differences a_i - b_j.
@@ -1362,7 +1774,10 @@ async fn packs_are_positional_by_construction() {
     let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as u32)));
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        device_size,
+        BLOCK as u32,
+    )));
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     for &b in &scattered {
@@ -1376,20 +1791,41 @@ async fn packs_are_positional_by_construction() {
     let pack_ids = vm.read().chunk_pack_ids(0).map(|p| p.to_vec()).unwrap();
     assert!(pack_ids.len() >= 2);
     let blocks_per_chunk = vm.read().blocks_per_chunk();
-    let res = compact_chunk(0, &pack_ids, blocks_per_chunk, &content_store, &pic, &vm, &clean, &glidefs::block::write_cache::compact::test_namer("test"))
-        .await
-        .unwrap();
+    let res = compact_chunk(
+        0,
+        &pack_ids,
+        blocks_per_chunk,
+        &content_store,
+        &pic,
+        &vm,
+        &clean,
+        &glidefs::block::write_cache::compact::test_namer("test"),
+    )
+    .await
+    .unwrap();
 
     // The compacted pack's offsets are MONOTONIC in chunk_offset — positional,
     // regardless of write/access order. There is no way to front-load a boot set.
-    let mut entries = pic.get_entries(res.new_pack.expect("a compacted chunk has a new pack")).await.expect("index").to_vec();
+    let mut entries = pic
+        .get_entries(res.new_pack.expect("a compacted chunk has a new pack"))
+        .await
+        .expect("index")
+        .to_vec();
     entries.sort_by_key(|e| e.chunk_offset);
     let mut prev = 0u32;
     for e in &entries {
-        assert!(e.offset >= prev, "pack not positional: offset {} after {}", e.offset, prev);
+        assert!(
+            e.offset >= prev,
+            "pack not positional: offset {} after {}",
+            e.offset,
+            prev
+        );
         prev = e.offset;
     }
-    eprintln!("packs_are_positional: {} entries, offsets monotonic in chunk_offset ✓", entries.len());
+    eprintln!(
+        "packs_are_positional: {} entries, offsets monotonic in chunk_offset ✓",
+        entries.len()
+    );
 }
 
 /// Fast smoke test: a few trials, asserts the harness invariants hold.
@@ -1410,8 +1846,12 @@ async fn boot_replay_smoke() {
     };
 
     let s3 = Arc::new(InMemory::new());
-    let scattered: Vec<u64> = (0..spec.boot_count).map(|i| spec.scattered_block(i)).collect();
-    let reordered: Vec<u64> = (0..spec.boot_count).map(|i| spec.reordered_block(i)).collect();
+    let scattered: Vec<u64> = (0..spec.boot_count)
+        .map(|i| spec.scattered_block(i))
+        .collect();
+    let reordered: Vec<u64> = (0..spec.boot_count)
+        .map(|i| spec.reordered_block(i))
+        .collect();
     build_image(Arc::clone(&s3), "scattered", device_blocks, &scattered).await;
     build_image(Arc::clone(&s3), "reordered", device_blocks, &reordered).await;
 
@@ -1423,21 +1863,79 @@ async fn boot_replay_smoke() {
     let rtt = Duration::from_millis(5);
     let throughput = 100 * 1024 * 1024; // 100 MiB/s
 
-    let demand = run_trial(&s3, "scattered", device_blocks, &spec.scattered_trace(), &[], Arm::DemandOnly, &pic, rtt, throughput).await;
-    let reada = run_trial(&s3, "scattered", device_blocks, &spec.scattered_trace(), &[], Arm::Readahead, &pic, rtt, throughput).await;
-    let bootset = run_trial(&s3, "reordered", device_blocks, &spec.reordered_trace(), &reordered, Arm::BootSet, &pic, rtt, throughput).await;
-    let warm = run_trial(&s3, "scattered", device_blocks, &spec.scattered_trace(), &[], Arm::Warm, &pic, rtt, throughput).await;
+    let demand = run_trial(
+        &s3,
+        "scattered",
+        device_blocks,
+        &spec.scattered_trace(),
+        &[],
+        Arm::DemandOnly,
+        &pic,
+        rtt,
+        throughput,
+    )
+    .await;
+    let reada = run_trial(
+        &s3,
+        "scattered",
+        device_blocks,
+        &spec.scattered_trace(),
+        &[],
+        Arm::Readahead,
+        &pic,
+        rtt,
+        throughput,
+    )
+    .await;
+    let bootset = run_trial(
+        &s3,
+        "reordered",
+        device_blocks,
+        &spec.reordered_trace(),
+        &reordered,
+        Arm::BootSet,
+        &pic,
+        rtt,
+        throughput,
+    )
+    .await;
+    let warm = run_trial(
+        &s3,
+        "scattered",
+        device_blocks,
+        &spec.scattered_trace(),
+        &[],
+        Arm::Warm,
+        &pic,
+        rtt,
+        throughput,
+    )
+    .await;
 
-    for (name, r) in [("demand", &demand), ("readahead", &reada), ("bootset", &bootset), ("warm", &warm)] {
+    for (name, r) in [
+        ("demand", &demand),
+        ("readahead", &reada),
+        ("bootset", &bootset),
+        ("warm", &warm),
+    ] {
         eprintln!(
             "smoke {:<10} prefetch={}g/{}B demand={}g/{}B total={}g wall={:?}",
-            name, r.prefetch_gets, r.prefetch_bytes, r.demand_gets, r.demand_bytes, r.total_gets(), r.wall
+            name,
+            r.prefetch_gets,
+            r.prefetch_bytes,
+            r.demand_gets,
+            r.demand_bytes,
+            r.total_gets(),
+            r.wall
         );
     }
 
     // Invariants that must hold regardless of tuning:
     // 1. Warm replay issues no on-demand GETs (everything pre-cached).
-    assert_eq!(warm.demand_gets, 0, "warm replay must hit cache for every block");
+    assert_eq!(
+        warm.demand_gets, 0,
+        "warm replay must hit cache for every block"
+    );
     // 2. The reordered boot set's TOTAL fetch (prefetch + demand) is far cheaper
     //    than the scattered demand-only replay — the whole point of the reorder.
     assert!(
@@ -1482,10 +1980,18 @@ async fn full_study() {
     // stride 1 = fully clustered (1 pack); 8 = a handful of packs; 1024 = one
     // boot block per chunk (32 packs, worst case for readahead).
     for scatter_stride in [1u64, 8, 1024] {
-        let spec = ImageSpec { device_blocks, boot_count: BOOT, scatter_stride };
+        let spec = ImageSpec {
+            device_blocks,
+            boot_count: BOOT,
+            scatter_stride,
+        };
         let s3 = Arc::new(InMemory::new());
-        let scattered: Vec<u64> = (0..spec.boot_count).map(|i| spec.scattered_block(i)).collect();
-        let reordered: Vec<u64> = (0..spec.boot_count).map(|i| spec.reordered_block(i)).collect();
+        let scattered: Vec<u64> = (0..spec.boot_count)
+            .map(|i| spec.scattered_block(i))
+            .collect();
+        let reordered: Vec<u64> = (0..spec.boot_count)
+            .map(|i| spec.reordered_block(i))
+            .collect();
         build_image(Arc::clone(&s3), "scattered", device_blocks, &scattered).await;
         build_image(Arc::clone(&s3), "reordered", device_blocks, &reordered).await;
         let pic_dir = TempDir::new().unwrap();
@@ -1501,17 +2007,35 @@ async fn full_study() {
 
         for rtt_ms in [5u64, 20, 40] {
             let rtt = Duration::from_millis(rtt_ms);
-            let mut walls: std::collections::HashMap<&str, Vec<f64>> = std::collections::HashMap::new();
-            let mut gets: std::collections::HashMap<&str, Vec<f64>> = std::collections::HashMap::new();
+            let mut walls: std::collections::HashMap<&str, Vec<f64>> =
+                std::collections::HashMap::new();
+            let mut gets: std::collections::HashMap<&str, Vec<f64>> =
+                std::collections::HashMap::new();
             for _ in 0..TRIALS {
                 for arm in [Arm::DemandOnly, Arm::Readahead, Arm::BootSet, Arm::Warm] {
                     let (name, trace, set): (&str, Vec<u64>, Vec<u64>) = match arm {
                         Arm::BootSet => ("reordered", spec.reordered_trace(), reordered.clone()),
                         _ => ("scattered", spec.scattered_trace(), vec![]),
                     };
-                    let r = run_trial(&s3, name, device_blocks, &trace, &set, arm, &pic, rtt, throughput).await;
-                    walls.entry(arm.label()).or_default().push(r.wall.as_secs_f64() * 1000.0);
-                    gets.entry(arm.label()).or_default().push(r.total_gets() as f64);
+                    let r = run_trial(
+                        &s3,
+                        name,
+                        device_blocks,
+                        &trace,
+                        &set,
+                        arm,
+                        &pic,
+                        rtt,
+                        throughput,
+                    )
+                    .await;
+                    walls
+                        .entry(arm.label())
+                        .or_default()
+                        .push(r.wall.as_secs_f64() * 1000.0);
+                    gets.entry(arm.label())
+                        .or_default()
+                        .push(r.total_gets() as f64);
                 }
             }
             println!("\n-- scatter_stride={scatter_stride} rtt={rtt_ms}ms --");
@@ -1521,7 +2045,13 @@ async fn full_study() {
                 let p50 = median(&mut w.clone());
                 let p95 = percentile(&mut w.clone(), 95.0);
                 let gmed = median(&mut g.clone());
-                println!("  {:<16} boot p50={:7.1}ms p95={:7.1}ms  gets(med)={:5.0}", arm.label(), p50, p95, gmed);
+                println!(
+                    "  {:<16} boot p50={:7.1}ms p95={:7.1}ms  gets(med)={:5.0}",
+                    arm.label(),
+                    p50,
+                    p95,
+                    gmed
+                );
             }
             // Headline test: boot-set vs readahead on wall-clock.
             let bs = walls.get(Arm::BootSet.label()).unwrap().clone();

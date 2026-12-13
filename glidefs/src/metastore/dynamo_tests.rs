@@ -53,13 +53,21 @@ async fn the_dynamodb_requests_are_consistent_reads() {
         o => panic!("{o:?}"),
     };
     st.get("h/a").await.unwrap();
-    st.put_if("h/a", &e, Bytes::from_static(b"2")).await.unwrap();
+    st.put_if("h/a", &e, Bytes::from_static(b"2"))
+        .await
+        .unwrap();
     // the eventually consistent answer of the fake is the previous version: a consistent read must see the write
-    assert_eq!(st.get("h/a").await.unwrap().unwrap().value, Bytes::from_static(b"2"));
+    assert_eq!(
+        st.get("h/a").await.unwrap().unwrap().value,
+        Bytes::from_static(b"2")
+    );
     st.list("h").await.unwrap();
     for (t, b) in api.log.lock().unwrap().iter() {
         if t == "GetItem" || t == "Scan" {
-            assert_eq!(b["ConsistentRead"], true, "{t} is not a consistent read: {b}");
+            assert_eq!(
+                b["ConsistentRead"], true,
+                "{t} is not a consistent read: {b}"
+            );
         }
     }
 }
@@ -70,9 +78,13 @@ async fn a_dynamodb_list_follows_every_page() {
     let api = Arc::new(MemDdb::clean(3));
     let st = store(api);
     for i in 0..10 {
-        st.create(&format!("h/v{i}"), Bytes::from_static(b"x")).await.unwrap();
+        st.create(&format!("h/v{i}"), Bytes::from_static(b"x"))
+            .await
+            .unwrap();
     }
-    st.create("p/other", Bytes::from_static(b"x")).await.unwrap();
+    st.create("p/other", Bytes::from_static(b"x"))
+        .await
+        .unwrap();
     let mut got = st.list("h").await.unwrap();
     got.sort();
     assert_eq!(got, (0..10).map(|i| format!("h/v{i}")).collect::<Vec<_>>());

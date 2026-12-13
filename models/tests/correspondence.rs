@@ -1,6 +1,11 @@
 //! The correspondence table is checked: every anchor is still on its production line, and `models/CORRESPONDENCE.md` is what the table
 //! renders. `UPDATE_CORRESPONDENCE=1` rewrites the doc.
-#![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::never_loop,
+    clippy::unwrap_used
+)]
 use glidefs_models::correspondence;
 
 #[test]
@@ -15,5 +20,8 @@ fn every_step_names_a_production_line_and_the_doc_is_current() {
     if on_disk != rendered {
         println!("=====RENDERED=====\n{rendered}=====END=====");
     }
-    assert_eq!(on_disk, rendered, "models/CORRESPONDENCE.md is stale: UPDATE_CORRESPONDENCE=1 cargo test -p glidefs-models --test correspondence");
+    assert_eq!(
+        on_disk, rendered,
+        "models/CORRESPONDENCE.md is stale: UPDATE_CORRESPONDENCE=1 cargo test -p glidefs-models --test correspondence"
+    );
 }

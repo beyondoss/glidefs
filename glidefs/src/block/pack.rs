@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 //! Content-addressed pack format (GLPK v3) for S3 block storage.
 //!
 //! Packs batch multiple compressed blocks into a single S3 object to reduce
@@ -39,7 +43,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use glidefs_kernels::multipart_abort::{Next as AbortNext, Phase as UploadPhase, Reply as AbortReply, abort_next, needs_abort};
+use glidefs_kernels::multipart_abort::{
+    Next as AbortNext, Phase as UploadPhase, Reply as AbortReply, abort_next, needs_abort,
+};
 use object_store::{MultipartUpload, PutPayload};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -132,14 +138,27 @@ fn pack_header(block_count: u16, chunk_size: u32) -> [u8; PACK_HEADER_SIZE] {
 }
 
 /// The index entries of blocks laid out back to back after the header, given `(hash, chunk_offset, compressed length)` in file order.
-fn pack_entries(blocks: impl Iterator<Item = (Blake3Hash, u32, usize)>) -> io::Result<Vec<PackIndexEntry>> {
+fn pack_entries(
+    blocks: impl Iterator<Item = (Blake3Hash, u32, usize)>,
+) -> io::Result<Vec<PackIndexEntry>> {
     let mut entries = Vec::with_capacity(blocks.size_hint().0);
     let mut running_offset = PACK_HEADER_SIZE as u32;
     for (hash, chunk_offset, len) in blocks {
         let comp_length = len as u32;
-        entries.push(PackIndexEntry { hash, chunk_offset, offset: running_offset, comp_length });
+        entries.push(PackIndexEntry {
+            hash,
+            chunk_offset,
+            offset: running_offset,
+            comp_length,
+        });
         running_offset = running_offset.checked_add(comp_length).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("pack data exceeds u32::MAX bytes at block {}", entries.len()))
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "pack data exceeds u32::MAX bytes at block {}",
+                    entries.len()
+                ),
+            )
         })?;
     }
     Ok(entries)
@@ -149,7 +168,12 @@ fn pack_entries(blocks: impl Iterator<Item = (Blake3Hash, u32, usize)>) -> io::R
 fn pack_footer(entries: &[PackIndexEntry], block_count: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(entries.len() * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE);
     for entry in entries {
-        buf.extend_from_slice(&pack_layout::entry(&entry.hash.0, entry.chunk_offset, entry.offset, entry.comp_length));
+        buf.extend_from_slice(&pack_layout::entry(
+            &entry.hash.0,
+            entry.chunk_offset,
+            entry.offset,
+            entry.comp_length,
+        ));
     }
     buf.extend_from_slice(&pack_layout::trailer(block_count));
     buf
@@ -215,7 +239,8 @@ pub static ABORT_SHUTDOWN_PENDING: AtomicU64 = AtomicU64::new(0);
 static DROP_ABORTS_PENDING: AtomicU64 = AtomicU64::new(0);
 static DROP_ABORTS_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Set once a drain gave up and counted what was left: a guard dropped after that does not count its abort again.
-static SHUTDOWN_PENDING_REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHUTDOWN_PENDING_REPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Registered for the life of one Drop-spawned abort. Dropped unfinished (the runtime shut down under it) it counts and logs the lost abort.
 struct DropAbortGuard {
@@ -233,7 +258,9 @@ impl Drop for DropAbortGuard {
     fn drop(&mut self) {
         if !self.finished && !SHUTDOWN_PENDING_REPORTED.load(Ordering::SeqCst) {
             ABORT_SHUTDOWN_PENDING.fetch_add(1, Ordering::Relaxed);
-            error!("a multipart abort was cut off by runtime shutdown; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs");
+            error!(
+                "a multipart abort was cut off by runtime shutdown; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs"
+            );
         }
         DROP_ABORTS_PENDING.fetch_sub(1, Ordering::SeqCst);
         DROP_ABORTS_NOTIFY.notify_waiters();
@@ -257,7 +284,10 @@ pub async fn drain_drop_aborts(bound: Duration) -> u64 {
             if left > 0 {
                 SHUTDOWN_PENDING_REPORTED.store(true, Ordering::SeqCst);
                 ABORT_SHUTDOWN_PENDING.fetch_add(left, Ordering::Relaxed);
-                error!(left, "multipart aborts still pending at shutdown; their parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs");
+                error!(
+                    left,
+                    "multipart aborts still pending at shutdown; their parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs"
+                );
             }
             return left;
         }
@@ -305,8 +335,15 @@ async fn abort_upload(upload: &mut Box<dyn MultipartUpload>) -> bool {
 }
 
 /// A part task's result, a panic included (a panicked part is a failed upload, not a panicked flush).
-fn part_result(joined: Result<object_store::Result<()>, tokio::task::JoinError>) -> object_store::Result<()> {
-    joined.unwrap_or_else(|e| Err(object_store::Error::Generic { store: "multipart", source: Box::new(e) }))
+fn part_result(
+    joined: Result<object_store::Result<()>, tokio::task::JoinError>,
+) -> object_store::Result<()> {
+    joined.unwrap_or_else(|e| {
+        Err(object_store::Error::Generic {
+            store: "multipart",
+            source: Box::new(e),
+        })
+    })
 }
 
 /// A multipart uploader that bounds concurrent part PUTs with a **shared**
@@ -400,7 +437,10 @@ impl BoundedMultipart {
             ),
             None => None,
         };
-        let upload = self.upload.as_mut().expect("an aborted upload takes no parts");
+        let upload = self
+            .upload
+            .as_mut()
+            .expect("an aborted upload takes no parts");
         let fut = upload.put_part(PutPayload::from(bytes));
         self.tasks.spawn(async move {
             let _permit = permit; // released when this part PUT completes
@@ -434,7 +474,11 @@ impl BoundedMultipart {
             return Err(e);
         }
         self.phase = UploadPhase::Completing;
-        self.upload.as_mut().expect("an aborted upload completes nothing").complete().await?;
+        self.upload
+            .as_mut()
+            .expect("an aborted upload completes nothing")
+            .complete()
+            .await?;
         self.phase = UploadPhase::Completed;
         Ok(())
     }
@@ -467,7 +511,9 @@ impl Drop for BoundedMultipart {
         if !needs_abort(self.phase) {
             return;
         }
-        let Some(mut upload) = self.upload.take() else { return };
+        let Some(mut upload) = self.upload.take() else {
+            return;
+        };
         let mut tasks = std::mem::take(&mut self.tasks);
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
@@ -481,7 +527,9 @@ impl Drop for BoundedMultipart {
             }
             Err(_) => {
                 ABORT_UNSCHEDULED.fetch_add(1, Ordering::Relaxed);
-                error!("multipart upload dropped outside a runtime and not aborted; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs");
+                error!(
+                    "multipart upload dropped outside a runtime and not aborted; its parts stay billed until the bucket's AbortIncompleteMultipartUpload rule runs"
+                );
             }
         }
     }
@@ -509,7 +557,10 @@ pub async fn stream_pack_to_writer(
     })?;
 
     let entries = pack_entries(blocks.iter().map(|(hash, co, c)| (*hash, *co, c.len())))?;
-    writer.write(&pack_header(block_count, chunk_size)).await.map_err(io::Error::other)?;
+    writer
+        .write(&pack_header(block_count, chunk_size))
+        .await
+        .map_err(io::Error::other)?;
 
     // -- Block Data (zero-copy: each Vec<u8> converted to Bytes) --
     for (_, _, compressed) in blocks {
@@ -518,7 +569,10 @@ pub async fn stream_pack_to_writer(
         writer.put(compressed).await.map_err(io::Error::other)?;
     }
 
-    writer.write(&pack_footer(&entries, block_count)).await.map_err(io::Error::other)?;
+    writer
+        .write(&pack_footer(&entries, block_count))
+        .await
+        .map_err(io::Error::other)?;
 
     Ok(entries)
 }
@@ -566,9 +620,7 @@ pub fn parse_pack_index(data: &[u8]) -> io::Result<PackIndex> {
     let index_start = trailer_start - index_size;
 
     // Try to read chunk_size from header if the full pack is available.
-    let chunk_size = if data.len() >= PACK_HEADER_SIZE
-        && &data[..4] == PACK_MAGIC
-    {
+    let chunk_size = if data.len() >= PACK_HEADER_SIZE && &data[..4] == PACK_MAGIC {
         u32::from_le_bytes(data[8..12].try_into().unwrap())
     } else {
         0 // suffix-only read; chunk_size not available (callers don't need it)
@@ -582,12 +634,9 @@ pub fn parse_pack_index(data: &[u8]) -> io::Result<PackIndex> {
         let base = index_start + i * PACK_INDEX_ENTRY_SIZE;
         let mut hash_bytes = [0u8; 16];
         hash_bytes.copy_from_slice(&data[base..base + 16]);
-        let chunk_offset =
-            u32::from_le_bytes(data[base + 16..base + 20].try_into().unwrap());
-        let offset =
-            u32::from_le_bytes(data[base + 20..base + 24].try_into().unwrap());
-        let comp_length =
-            u32::from_le_bytes(data[base + 24..base + 28].try_into().unwrap());
+        let chunk_offset = u32::from_le_bytes(data[base + 16..base + 20].try_into().unwrap());
+        let offset = u32::from_le_bytes(data[base + 20..base + 24].try_into().unwrap());
+        let comp_length = u32::from_le_bytes(data[base + 24..base + 28].try_into().unwrap());
         walk = glidefs_kernels::pack_index::admit(walk, chunk_offset, offset, comp_length).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -641,8 +690,6 @@ pub fn extract_block(pack_data: &[u8], offset: u32, comp_length: u32) -> Option<
     Some(&pack_data[start..end])
 }
 
-
-
 /// A multipart store that keeps the books `ListMultipartUploads` would: which uploads are open, with a failure injected at any call.
 #[cfg(test)]
 pub(crate) mod fake_multipart {
@@ -681,7 +728,11 @@ pub(crate) mod fake_multipart {
     impl Ledger {
         pub fn create(self: &Arc<Self>) -> Box<dyn MultipartUpload> {
             self.open.fetch_add(1, Ordering::SeqCst);
-            Box::new(FakeUpload { ledger: Arc::clone(self), done: false, completed: false })
+            Box::new(FakeUpload {
+                ledger: Arc::clone(self),
+                done: false,
+                completed: false,
+            })
         }
         pub fn open(&self) -> i64 {
             self.open.load(Ordering::SeqCst)
@@ -695,7 +746,10 @@ pub(crate) mod fake_multipart {
     }
 
     fn injected(what: &'static str) -> object_store::Error {
-        object_store::Error::Generic { store: "fake-multipart", source: what.into() }
+        object_store::Error::Generic {
+            store: "fake-multipart",
+            source: what.into(),
+        }
     }
 
     #[async_trait]
@@ -708,7 +762,11 @@ pub(crate) mod fake_multipart {
                 if hang {
                     std::future::pending::<()>().await;
                 }
-                if fails { Err(injected("part failed")) } else { Ok(()) }
+                if fails {
+                    Err(injected("part failed"))
+                } else {
+                    Ok(())
+                }
             })
         }
         async fn complete(&mut self) -> object_store::Result<PutResult> {
@@ -722,7 +780,10 @@ pub(crate) mod fake_multipart {
             if self.ledger.complete_lands_but_errors.load(Ordering::SeqCst) {
                 return Err(injected("complete reply lost"));
             }
-            Ok(PutResult { e_tag: None, version: None })
+            Ok(PutResult {
+                e_tag: None,
+                version: None,
+            })
         }
         async fn abort(&mut self) -> object_store::Result<()> {
             self.ledger.abort_calls.fetch_add(1, Ordering::SeqCst);
@@ -733,7 +794,10 @@ pub(crate) mod fake_multipart {
             }
             if self.completed {
                 // S3 answers an abort of a completed upload with 404 NoSuchUpload; the object stays.
-                return Err(object_store::Error::NotFound { path: "pack".into(), source: "NoSuchUpload".into() });
+                return Err(object_store::Error::NotFound {
+                    path: "pack".into(),
+                    source: "NoSuchUpload".into(),
+                });
             }
             if !self.done {
                 self.done = true;
@@ -763,7 +827,9 @@ mod abort_tests {
     fn blocks() -> Vec<(Blake3Hash, u32, Bytes)> {
         (0..8u32)
             .map(|i| {
-                let data: Vec<u8> = (0..4096usize).map(|j| ((i as usize * 31 + j * 7) % 251) as u8).collect();
+                let data: Vec<u8> = (0..4096usize)
+                    .map(|j| ((i as usize * 31 + j * 7) % 251) as u8)
+                    .collect();
                 (blake3_128(&data), i, Bytes::from(lz4_compress(&data)))
             })
             .collect()
@@ -807,9 +873,16 @@ mod abort_tests {
             for explicit in [true, false] {
                 let l = Arc::new(Ledger::default());
                 *l.fail_part.lock() = Some(k);
-                assert!(upload(&l, explicit).await.is_err(), "part {k} fails the upload");
+                assert!(
+                    upload(&l, explicit).await.is_err(),
+                    "part {k} fails the upload"
+                );
                 settle(&l).await;
-                assert_eq!(l.open(), 0, "part {k} failed (explicit abort: {explicit}): the upload must not stay open");
+                assert_eq!(
+                    l.open(),
+                    0,
+                    "part {k} failed (explicit abort: {explicit}): the upload must not stay open"
+                );
             }
         }
     }
@@ -821,7 +894,11 @@ mod abort_tests {
         l.fail_complete.store(true, SeqCst);
         assert!(upload(&l, true).await.is_err());
         settle(&l).await;
-        assert_eq!(l.open(), 0, "a failed complete must not leave its parts billed");
+        assert_eq!(
+            l.open(),
+            0,
+            "a failed complete must not leave its parts billed"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -832,7 +909,11 @@ mod abort_tests {
         w.write(&[7u8; 3 * PART]).await.unwrap(); // three parts uploaded, then the stream stops
         drop(w);
         settle(&l).await;
-        assert_eq!(l.open(), 0, "a writer dropped after a failed stream must abort its upload");
+        assert_eq!(
+            l.open(),
+            0,
+            "a writer dropped after a failed stream must abort its upload"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -851,7 +932,11 @@ mod abort_tests {
     async fn a_failed_abort_is_retried_then_counted() {
         let _g = SERIAL.lock().await;
         // Two failed aborts, then the store answers: three requests, two retries counted, nothing left open.
-        let (aborted, retried, abandoned) = (ABORT_ABORTED.load(SeqCst), ABORT_RETRIED.load(SeqCst), ABORT_ABANDONED.load(SeqCst));
+        let (aborted, retried, abandoned) = (
+            ABORT_ABORTED.load(SeqCst),
+            ABORT_RETRIED.load(SeqCst),
+            ABORT_ABANDONED.load(SeqCst),
+        );
         let l = Arc::new(Ledger::default());
         l.abort_failures.store(2, SeqCst);
         *l.fail_part.lock() = Some(1);
@@ -864,27 +949,59 @@ mod abort_tests {
         let l = Arc::new(Ledger::default());
         l.abort_failures.store(1_000, SeqCst);
         *l.fail_part.lock() = Some(1);
-        let r = tokio::time::timeout(Duration::from_secs(60), upload(&l, true)).await.expect("an abort that always fails must give up");
+        let r = tokio::time::timeout(Duration::from_secs(60), upload(&l, true))
+            .await
+            .expect("an abort that always fails must give up");
         assert!(r.is_err());
-        assert_eq!(l.abort_calls.load(SeqCst), glidefs_kernels::multipart_abort::MAX_ABORT_ATTEMPTS);
-        assert_eq!(ABORT_ABANDONED.load(SeqCst) - abandoned, 1, "an abandoned upload is counted");
-        assert_eq!(l.open(), 1, "the books still show the upload: the count is the alarm");
+        assert_eq!(
+            l.abort_calls.load(SeqCst),
+            glidefs_kernels::multipart_abort::MAX_ABORT_ATTEMPTS
+        );
+        assert_eq!(
+            ABORT_ABANDONED.load(SeqCst) - abandoned,
+            1,
+            "an abandoned upload is counted"
+        );
+        assert_eq!(
+            l.open(),
+            1,
+            "the books still show the upload: the count is the alarm"
+        );
     }
 
     /// `complete` lands but answers with an error: the abort is told NoSuchUpload (`Gone`), the object stays, nothing counts as failed.
     #[tokio::test(start_paused = true)]
     async fn an_errored_but_landed_complete_keeps_the_object() {
         let _g = SERIAL.lock().await;
-        let (aborted, retried, abandoned) = (ABORT_ABORTED.load(SeqCst), ABORT_RETRIED.load(SeqCst), ABORT_ABANDONED.load(SeqCst));
+        let (aborted, retried, abandoned) = (
+            ABORT_ABORTED.load(SeqCst),
+            ABORT_RETRIED.load(SeqCst),
+            ABORT_ABANDONED.load(SeqCst),
+        );
         let l = Arc::new(Ledger::default());
         l.complete_lands_but_errors.store(true, SeqCst);
-        assert!(upload(&l, true).await.is_err(), "the caller sees the complete's error");
+        assert!(
+            upload(&l, true).await.is_err(),
+            "the caller sees the complete's error"
+        );
         settle(&l).await;
         assert_eq!(l.objects.load(SeqCst), 1, "the landed object must be kept");
         assert_eq!(l.open(), 0);
-        assert_eq!(l.abort_calls.load(SeqCst), 1, "one abort, told the upload is gone");
-        assert_eq!(ABORT_RETRIED.load(SeqCst), retried, "a Gone abort is not retried");
-        assert_eq!(ABORT_ABANDONED.load(SeqCst), abandoned, "nothing is abandoned");
+        assert_eq!(
+            l.abort_calls.load(SeqCst),
+            1,
+            "one abort, told the upload is gone"
+        );
+        assert_eq!(
+            ABORT_RETRIED.load(SeqCst),
+            retried,
+            "a Gone abort is not retried"
+        );
+        assert_eq!(
+            ABORT_ABANDONED.load(SeqCst),
+            abandoned,
+            "nothing is abandoned"
+        );
         assert_eq!(ABORT_ABORTED.load(SeqCst) - aborted, 1);
     }
 
@@ -900,7 +1017,13 @@ mod abort_tests {
         w.write(&[7u8; 2 * PART]).await.unwrap();
         drop(w);
         assert_eq!(drain_drop_aborts(Duration::from_secs(30)).await, 0);
-        assert_eq!(l.open(), 0, "the drain waited for the abort (abort calls {}, pending {})", l.abort_calls.load(SeqCst), DROP_ABORTS_PENDING.load(SeqCst));
+        assert_eq!(
+            l.open(),
+            0,
+            "the drain waited for the abort (abort calls {}, pending {})",
+            l.abort_calls.load(SeqCst),
+            DROP_ABORTS_PENDING.load(SeqCst)
+        );
         assert_eq!(ABORT_SHUTDOWN_PENDING.load(SeqCst), pending);
         // An abort that cannot finish within the bound: counted as pending.
         let l = Arc::new(Ledger::default());
@@ -921,7 +1044,11 @@ mod abort_tests {
         upload(&l, false).await.unwrap();
         settle(&l).await;
         assert_eq!(l.open(), 0);
-        assert_eq!(l.abort_calls.load(SeqCst), 0, "a completed upload is left alone");
+        assert_eq!(
+            l.abort_calls.load(SeqCst),
+            0,
+            "a completed upload is left alone"
+        );
     }
 }
 
@@ -929,8 +1056,7 @@ mod abort_tests {
 mod tests {
     use super::*;
     use crate::block::block_map::{
-        blake3_128, compress_block, decompress_block, lz4_compress, lz4_decompress,
-        COMPRESSION_LZ4,
+        COMPRESSION_LZ4, blake3_128, compress_block, decompress_block, lz4_compress, lz4_decompress,
     };
 
     /// Helper: generate deterministic test data for block `i`.
@@ -1003,7 +1129,11 @@ mod tests {
             let i = entry.chunk_offset as usize;
             let compressed = extract_block(&pack_bytes, entry.offset, entry.comp_length).unwrap();
             let decompressed = decompress_block(compressed).unwrap();
-            assert_eq!(blake3_128(&decompressed), originals[i].0, "hash mismatch at block {i}");
+            assert_eq!(
+                blake3_128(&decompressed),
+                originals[i].0,
+                "hash mismatch at block {i}"
+            );
             assert_eq!(decompressed, originals[i].1, "data mismatch at block {i}");
         }
     }
@@ -1241,7 +1371,10 @@ mod tests {
         h.update(blocks[0].0.as_bytes());
         h.update(&(comp.len() as u32).to_le_bytes());
         h.update(&comp);
-        assert_eq!(content_pack_id(&blocks), u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()));
+        assert_eq!(
+            content_pack_id(&blocks),
+            u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
+        );
         let mut other = blake3::Hasher::new();
         other.update(b"GLPK");
         other.update(&4u16.to_le_bytes());
@@ -1260,8 +1393,16 @@ mod tests {
     fn test_content_pack_id_differs_on_content() {
         let data_a = test_block_data(0, 128 * 1024);
         let data_b = test_block_data(1, 128 * 1024);
-        let blocks_a = vec![(blake3_128(&data_a), 0u32, bytes::Bytes::from(lz4_compress(&data_a)))];
-        let blocks_b = vec![(blake3_128(&data_b), 0u32, bytes::Bytes::from(lz4_compress(&data_b)))];
+        let blocks_a = vec![(
+            blake3_128(&data_a),
+            0u32,
+            bytes::Bytes::from(lz4_compress(&data_a)),
+        )];
+        let blocks_b = vec![(
+            blake3_128(&data_b),
+            0u32,
+            bytes::Bytes::from(lz4_compress(&data_b)),
+        )];
 
         assert_ne!(
             content_pack_id(&blocks_a),
@@ -1323,7 +1464,10 @@ mod tests {
                 })
             }
             async fn complete(&mut self) -> object_store::Result<PutResult> {
-                Ok(PutResult { e_tag: None, version: None })
+                Ok(PutResult {
+                    e_tag: None,
+                    version: None,
+                })
             }
             async fn abort(&mut self) -> object_store::Result<()> {
                 Ok(())
@@ -1370,7 +1514,8 @@ mod tests {
         // semaphore saturates to LIMIT and never exceeds it. `< LIMIT` would mean
         // we're over-throttling; `> LIMIT` would mean the bound leaks (the bug).
         assert_eq!(
-            observed, LIMIT,
+            observed,
+            LIMIT,
             "global in-flight part PUTs peaked at {observed}; expected to reach \
              exactly the shared limit of {LIMIT} given {PACKS} packs * \
              {PARTS_PER_PACK} parts of demand (= {} unbounded)",
@@ -1398,8 +1543,10 @@ mod tests {
             .collect();
 
         // Canonical bytes from the in-memory assembler.
-        let owned: Vec<(Blake3Hash, u32, Vec<u8>)> =
-            blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+        let owned: Vec<(Blake3Hash, u32, Vec<u8>)> = blocks
+            .iter()
+            .map(|(h, o, b)| (*h, *o, b.to_vec()))
+            .collect();
         let (expected, _) = assemble_pack(owned, chunk_size).unwrap();
 
         let store = InMemory::new();
@@ -1451,7 +1598,10 @@ mod tests {
                     (blake3_128(&data), co, Bytes::from(lz4_compress(&data)))
                 })
                 .collect();
-            let owned: Vec<(Blake3Hash, u32, Vec<u8>)> = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+            let owned: Vec<(Blake3Hash, u32, Vec<u8>)> = blocks
+                .iter()
+                .map(|(h, o, b)| (*h, *o, b.to_vec()))
+                .collect();
             let (expected, expected_entries) = assemble_pack(owned, chunk_size).unwrap();
             // The trailer, independent of the kernel: block count, two zero bytes, `GLIX`.
             let mut trailer = (count as u16).to_le_bytes().to_vec();
@@ -1460,13 +1610,25 @@ mod tests {
             for part_size in [1usize, 7, 256, PART_SIZE] {
                 let store = InMemory::new();
                 let path = OPath::from("p");
-                let upload = store.put_multipart_opts(&path, PutMultipartOptions::default()).await.unwrap();
+                let upload = store
+                    .put_multipart_opts(&path, PutMultipartOptions::default())
+                    .await
+                    .unwrap();
                 let mut writer = BoundedMultipart::new_with_part_size(upload, None, part_size);
-                let entries = stream_pack_to_writer(blocks.clone(), chunk_size, &mut writer).await.unwrap();
+                let entries = stream_pack_to_writer(blocks.clone(), chunk_size, &mut writer)
+                    .await
+                    .unwrap();
                 writer.finish().await.unwrap();
                 let got = store.get(&path).await.unwrap().bytes().await.unwrap();
-                assert_eq!(got.as_ref(), expected.as_slice(), "{count} blocks, {part_size}-byte parts");
-                assert_eq!(entries, expected_entries, "{count} blocks, {part_size}-byte parts");
+                assert_eq!(
+                    got.as_ref(),
+                    expected.as_slice(),
+                    "{count} blocks, {part_size}-byte parts"
+                );
+                assert_eq!(
+                    entries, expected_entries,
+                    "{count} blocks, {part_size}-byte parts"
+                );
             }
         }
     }
@@ -1478,7 +1640,11 @@ mod tests {
         let blocks: Vec<_> = (0..3usize)
             .map(|i| {
                 let data = test_block_data(i, chunk_size as usize);
-                (blake3_128(&data), (i as u32) * chunk_size, lz4_compress(&data))
+                (
+                    blake3_128(&data),
+                    (i as u32) * chunk_size,
+                    lz4_compress(&data),
+                )
             })
             .collect();
         let (pack, entries) = assemble_pack(blocks, chunk_size).unwrap();
@@ -1491,16 +1657,25 @@ mod tests {
         let (x, y) = (unordered[a..a + 4].to_vec(), unordered[b..b + 4].to_vec());
         unordered[a..a + 4].copy_from_slice(&y);
         unordered[b..b + 4].copy_from_slice(&x);
-        assert_eq!(parse_pack_index(&unordered).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            parse_pack_index(&unordered).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         // An entry whose data starts inside the header.
         let mut in_header = pack.clone();
         in_header[index_start + 20..index_start + 24].copy_from_slice(&4u32.to_le_bytes());
-        assert_eq!(parse_pack_index(&in_header).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            parse_pack_index(&in_header).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         // Overlapping ranges: the second entry starts one byte early.
         let mut overlap = pack.clone();
         let c = index_start + PACK_INDEX_ENTRY_SIZE + 20;
         let off = u32::from_le_bytes(overlap[c..c + 4].try_into().unwrap()) - 1;
         overlap[c..c + 4].copy_from_slice(&off.to_le_bytes());
-        assert_eq!(parse_pack_index(&overlap).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            parse_pack_index(&overlap).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

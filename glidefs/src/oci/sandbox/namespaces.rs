@@ -252,7 +252,8 @@ fn sandbox_init_inner(spec_path: &str) -> Result<WireOutcome> {
     // Everything the child needs is built before the fork: argv/envp, the workdir path, the last capability number and the
     // compiled seccomp program. The child allocates nothing on its success path (a failing step allocates its error and
     // `_exit(127)`s), and a NUL in argv/env/workdir fails the run here (EXIT_SETUP_FAIL) instead of panicking in the child.
-    let exec = ExecArgs::new(&init, super::caps_seccomp::build_seccomp()?).context("build the entrypoint argv/env")?;
+    let exec = ExecArgs::new(&init, super::caps_seccomp::build_seccomp()?)
+        .context("build the entrypoint argv/env")?;
     // SAFETY: fork(2) is sound here because this process is single-threaded: `main` dispatches `__sandbox_init` before the
     // tokio runtime exists (main.rs `fn main`), and nothing in `setup_rootfs` spawns a thread, so no other thread can hold
     // a lock (malloc, stdio) the child inherits. The child ends in execvpe or `_exit(127)` (`exec_entrypoint`).
@@ -412,7 +413,13 @@ fn exec_entrypoint(init: &SandboxInit, exec: &ExecArgs) -> ! {
 
     // SAFETY: `exec` owns NUL-terminated strings and two NULL-terminated pointer arrays into them, all built before the
     // fork (`ExecArgs::new`) and alive for the call; execvpe copies them into the new image.
-    unsafe { libc::execvpe(exec.argv0.as_ptr(), exec.argv_p.as_ptr(), exec.env_p.as_ptr()) };
+    unsafe {
+        libc::execvpe(
+            exec.argv0.as_ptr(),
+            exec.argv_p.as_ptr(),
+            exec.env_p.as_ptr(),
+        )
+    };
     // execvpe only returns on failure.
     // SAFETY: as above, _exit(2) of a forked child.
     unsafe { libc::_exit(127) };
@@ -454,7 +461,16 @@ impl ExecArgs {
             .collect::<Result<_>>()?;
         let mut env_p: Vec<*const libc::c_char> = cenv.iter().map(|c| c.as_ptr()).collect();
         env_p.push(std::ptr::null());
-        Ok(Self { argv0, workdir, last_cap: super::caps_seccomp::cap_last_cap(), seccomp, argv_p, env_p, _cargv: cargv, _cenv: cenv })
+        Ok(Self {
+            argv0,
+            workdir,
+            last_cap: super::caps_seccomp::cap_last_cap(),
+            seccomp,
+            argv_p,
+            env_p,
+            _cargv: cargv,
+            _cenv: cenv,
+        })
     }
 }
 
@@ -675,7 +691,7 @@ mod exec_args_tests {
     /// A host mount that cannot be detached is counted (`glidefs_failloud_total{kind="host_mount"}`), not just dropped.
     #[test]
     fn a_host_mount_that_will_not_detach_is_counted() {
-        use crate::failloud::{count, Leak};
+        use crate::failloud::{Leak, count};
         let dir = std::env::temp_dir().join(format!("glidefs-hm-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let before = count(Leak::HostMount);

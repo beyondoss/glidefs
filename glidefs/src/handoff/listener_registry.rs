@@ -90,10 +90,7 @@ pub struct InheritedFds {
 impl InheritedFds {
     /// Build from a tag list + fd list (must be same length). Drops
     /// any extra fds on the floor so they're closed by `OwnedFd::Drop`.
-    pub fn from_kinds_and_fds(
-        kinds: Vec<ListenerKind>,
-        fds: Vec<std::os::fd::OwnedFd>,
-    ) -> Self {
+    pub fn from_kinds_and_fds(kinds: Vec<ListenerKind>, fds: Vec<std::os::fd::OwnedFd>) -> Self {
         let mut map = HashMap::new();
         for (k, fd) in kinds.into_iter().zip(fds.into_iter()) {
             map.insert(k, fd);

@@ -34,10 +34,12 @@
 //! }
 //! ```
 
-use super::inner::{CacheInner, ClaimToken};
 use super::WriteCache;
+use super::inner::{CacheInner, ClaimToken};
 use crate::block::state::Active;
-use glidefs_kernels::claim_kernel::{Fate, Release, cache_write_fate, release_verdict, zc_write_fate};
+use glidefs_kernels::claim_kernel::{
+    Fate, Release, cache_write_fate, release_verdict, zc_write_fate,
+};
 use std::sync::Arc;
 
 /// Proof that the holder is a [`ClaimSet`]: required to make a block CLEAN. Constructible only in this module.
@@ -112,14 +114,18 @@ impl WriteCache<Active> {
             let n = pins.entry(idx).or_insert(0);
             *n = glidefs_kernels::promote::pin_up(*n);
         }
-        ZcPin { inner: Arc::clone(&self.inner), blocks: first..=last }
+        ZcPin {
+            inner: Arc::clone(&self.inner),
+            blocks: first..=last,
+        }
     }
 
     /// Some block of `[offset, offset + length)` has its promote slot held (a sibling's materialization in flight, or a promoter).
     pub fn zc_range_slot_held(&self, offset: u64, length: u64) -> bool {
         let bs = self.inner.config.block_size as u64;
         let first = (offset / bs) as usize;
-        let last = (((offset + length.max(1) - 1) / bs) as usize).min(self.inner.num_blocks.saturating_sub(1));
+        let last = (((offset + length.max(1) - 1) / bs) as usize)
+            .min(self.inner.num_blocks.saturating_sub(1));
         (first..=last).any(|idx| self.inner.promote_claim.with_presence(idx, |held| held))
     }
 
@@ -132,7 +138,11 @@ impl WriteCache<Active> {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn hold_promote_slot_for_test(&self, idx: usize) -> Option<ZcSlotHold> {
         let token = self.inner.promote_claim.claim_promote(idx)?;
-        Some(ZcSlotHold { inner: Arc::clone(&self.inner), idx, token })
+        Some(ZcSlotHold {
+            inner: Arc::clone(&self.inner),
+            idx,
+            token,
+        })
     }
 
     /// An empty claim set for one write.
@@ -207,7 +217,8 @@ impl ClaimSet {
     /// A cache write or zeroing moved `written` of `requested` bytes (0 when it failed): its blocks stay only
     /// if it moved them all and committed (`claim_kernel::cache_write_fate`).
     pub fn settle_written(&self, written: u64, requested: u64) {
-        self.committed.set(cache_write_fate(written, requested) == Fate::Keep);
+        self.committed
+            .set(cache_write_fate(written, requested) == Fate::Keep);
     }
 }
 

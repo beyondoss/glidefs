@@ -11,6 +11,7 @@ use object_store::memory::InMemory;
 use tempfile::TempDir;
 
 use glidefs::block::cache::SimpleBlockCache;
+use glidefs::block::content_store::ContentStore;
 use glidefs::block::handler::{BackfillEvent, BackfillStep, BackfillSyncPoints, BlockHandler};
 use glidefs::block::metrics::ExportMetrics;
 use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
@@ -18,7 +19,6 @@ use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::state::Active;
 use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
-use glidefs::block::content_store::ContentStore;
 
 use super::{BLOCK_SIZE, DEVICE_SIZE, SHARED_PACK_INDEX_CACHE};
 
@@ -197,7 +197,11 @@ async fn write_write_sequential() {
 
     // Verify: both sub-blocks present, backfill preserved.
     let block = cache.read_local(0, BLOCK_SIZE).unwrap();
-    assert_eq!(&block[0..SUB_BLOCK], &a_data[..], "A's sub-block should be preserved");
+    assert_eq!(
+        &block[0..SUB_BLOCK],
+        &a_data[..],
+        "A's sub-block should be preserved"
+    );
     assert_eq!(
         &block[SUB_BLOCK..2 * SUB_BLOCK],
         &b_data[..],
@@ -274,7 +278,11 @@ async fn write_write_a_materializes_b_held_at_state_check() {
     // Verify.
     let block = cache.read_local(0, BLOCK_SIZE).unwrap();
     assert_eq!(&block[0..SUB_BLOCK], &a_data[..], "A's sub-block");
-    assert_eq!(&block[SUB_BLOCK..2 * SUB_BLOCK], &b_data[..], "B's sub-block");
+    assert_eq!(
+        &block[SUB_BLOCK..2 * SUB_BLOCK],
+        &b_data[..],
+        "B's sub-block"
+    );
     assert!(
         block[2 * SUB_BLOCK..].iter().all(|&b| b == 0xAA),
         "backfill data (0xAA) should be preserved at offset {}+",
@@ -311,7 +319,10 @@ async fn probe_resolve_after_cas_before_pwrite() {
     // Simulate Writer A's CAS: claim block 0 (NOT_PRESENT → CLEAN).
     // This is what try_claim_block does. SSD still has sparse zeros.
     assert!(cache2.try_claim_block(0), "CAS should succeed");
-    assert!(cache2.is_block_present(0), "block should be present after CAS");
+    assert!(
+        cache2.is_block_present(0),
+        "block should be present after CAS"
+    );
 
     // Now simulate Writer B calling resolve_block_for_backfill while
     // block is CLEAN (A claimed) but SSD has no data (A hasn't pwritten).
@@ -483,11 +494,7 @@ async fn probe_try_pread_rejects_clean() {
     assert_eq!(cache.block_state(1), 1); // CLEAN
 
     let mut buf2 = vec![0u8; BLOCK_SIZE];
-    let result2 = cache.try_pread_local(
-        BLOCK_SIZE as u64,
-        BLOCK_SIZE,
-        &mut buf2,
-    );
+    let result2 = cache.try_pread_local(BLOCK_SIZE as u64, BLOCK_SIZE, &mut buf2);
     assert!(
         result2.is_none(),
         "CLEAN block should NOT be preadable (may have sparse zeros)"
@@ -581,7 +588,11 @@ async fn probe_write_to_syncing_block_promotes() {
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
     // Block should now be NOT_PRESENT (evicted after successful upload).
-    assert_eq!(cache.block_state(0), 0, "block should be NOT_PRESENT after flush");
+    assert_eq!(
+        cache.block_state(0),
+        0,
+        "block should be NOT_PRESENT after flush"
+    );
 
     // Write a sub-block. Since block is NOT_PRESENT and has no S3 data
     // in the VolumeManifest (flush_to_s3 updates VM), the handler would
@@ -625,7 +636,11 @@ async fn probe_write_during_flush_rotation() {
     cache.write(0, &data2).unwrap();
 
     let block = cache.read_local(0, BLOCK_SIZE).unwrap();
-    assert_eq!(&block[..], &data2[..], "post-flush write should land correctly");
+    assert_eq!(
+        &block[..],
+        &data2[..],
+        "post-flush write should land correctly"
+    );
 }
 
 /// Write×Flush 10 (probe): after flush evicts a block (SYNCING→NOT_PRESENT),
@@ -715,7 +730,11 @@ async fn probe_read_dirty_block_returns_written_data() {
         .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
         .await
         .unwrap();
-    assert_eq!(&result[..], &data[..], "read of DIRTY block returns written data");
+    assert_eq!(
+        &result[..],
+        &data[..],
+        "read of DIRTY block returns written data"
+    );
 }
 
 // ============================================================================
@@ -728,14 +747,24 @@ async fn probe_read_dirty_block_returns_written_data() {
 // draining, then reopening and verifying data integrity.
 
 /// Helper: open a recovered cache from a dir.
-async fn recover_cache(dir: &TempDir, name: &str, s3: Arc<dyn ObjectStore>) -> Arc<WriteCache<Active>> {
+async fn recover_cache(
+    dir: &TempDir,
+    name: &str,
+    s3: Arc<dyn ObjectStore>,
+) -> Arc<WriteCache<Active>> {
     let config = WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
     };
-    Arc::new(WriteCache::open(config).unwrap().finish_recovery().await.unwrap())
+    Arc::new(
+        WriteCache::open(config)
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap(),
+    )
 }
 
 /// Crash point 1: crash after writes, before any flush.
@@ -749,13 +778,18 @@ async fn crash_after_writes_before_flush() {
         let (cache, _cs, _pic, _vm, _cc, _m) =
             super::create_test_cache(&dir, "crash1", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-        cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+        cache
+            .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+            .unwrap();
         cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache); // crash
     }
 
     let cache = recover_cache(&dir, "crash1", s3).await;
-    assert!(cache.dirty_block_count() >= 2, "should have dirty blocks after recovery");
+    assert!(
+        cache.dirty_block_count() >= 2,
+        "should have dirty blocks after recovery"
+    );
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
     assert!(b0.iter().all(|&b| b == 0xAA), "block 0 data survived crash");
     let b1 = cache.read_local(BLOCK_SIZE as u64, BLOCK_SIZE).unwrap();
@@ -826,7 +860,9 @@ async fn crash_recover_flush_cold_read() {
         let (cache, _cs, _pic, _vm, _cc, _m) =
             super::create_test_cache(&dir, "crash-e2e", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xEE; BLOCK_SIZE]).unwrap();
-        cache.write(BLOCK_SIZE as u64, &vec![0xFF; BLOCK_SIZE]).unwrap();
+        cache
+            .write(BLOCK_SIZE as u64, &vec![0xFF; BLOCK_SIZE])
+            .unwrap();
         cache.flush().unwrap(); // the contract: only a FLUSH makes a write survive a crash
         drop(cache);
     }
@@ -840,14 +876,18 @@ async fn crash_recover_flush_cold_read() {
             block_size: BLOCK_SIZE,
         };
         let cache = Arc::new(
-            WriteCache::open(config).unwrap()
-                .finish_recovery().await.unwrap()
+            WriteCache::open(config)
+                .unwrap()
+                .finish_recovery()
+                .await
+                .unwrap(),
         );
         let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-        let vm = Arc::new(parking_lot::RwLock::new(
-            VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
-        ));
+        let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+            DEVICE_SIZE,
+            BLOCK_SIZE as u32,
+        )));
 
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
         cache.sync_manifest(&cs, &vm).await.unwrap();
@@ -859,11 +899,31 @@ async fn crash_recover_flush_cold_read() {
         let (reader, cs, pic, vm, cc, m) =
             super::create_cold_reader(&dir3, "crash-e2e", Arc::clone(&s3)).await;
 
-        let b0 = reader.read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m).await.unwrap();
-        assert!(b0.iter().all(|&b| b == 0xEE), "block 0 survived crash+recovery+flush");
+        let b0 = reader
+            .read(0, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m)
+            .await
+            .unwrap();
+        assert!(
+            b0.iter().all(|&b| b == 0xEE),
+            "block 0 survived crash+recovery+flush"
+        );
 
-        let b1 = reader.read(BLOCK_SIZE as u64, BLOCK_SIZE, cc.as_ref(), &pic, &vm, &cs, &m).await.unwrap();
-        assert!(b1.iter().all(|&b| b == 0xFF), "block 1 survived crash+recovery+flush");
+        let b1 = reader
+            .read(
+                BLOCK_SIZE as u64,
+                BLOCK_SIZE,
+                cc.as_ref(),
+                &pic,
+                &vm,
+                &cs,
+                &m,
+            )
+            .await
+            .unwrap();
+        assert!(
+            b1.iter().all(|&b| b == 0xFF),
+            "block 1 survived crash+recovery+flush"
+        );
     }
 }
 
@@ -896,13 +956,22 @@ async fn crash_during_flush_syncing_blocks() {
             block_size: BLOCK_SIZE,
         };
         let cache = Arc::new(
-            WriteCache::open(config).unwrap()
-                .finish_recovery().await.unwrap()
+            WriteCache::open(config)
+                .unwrap()
+                .finish_recovery()
+                .await
+                .unwrap(),
         );
-        assert!(cache.dirty_block_count() > 0, "SYNCING blocks should become DIRTY after recovery");
+        assert!(
+            cache.dirty_block_count() > 0,
+            "SYNCING blocks should become DIRTY after recovery"
+        );
 
         let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
-        assert!(b0.iter().all(|&b| b == 0x11), "block data survived crash during flush");
+        assert!(
+            b0.iter().all(|&b| b == 0x11),
+            "block data survived crash during flush"
+        );
     }
 }
 
@@ -984,7 +1053,9 @@ async fn concurrent_sub_block_writes_to_dirty_block() {
             cache1.write(0, &vec![0x11; SUB_BLOCK]).unwrap();
         }),
         tokio::spawn(async move {
-            cache2.write(SUB_BLOCK as u64, &vec![0x22; SUB_BLOCK]).unwrap();
+            cache2
+                .write(SUB_BLOCK as u64, &vec![0x22; SUB_BLOCK])
+                .unwrap();
         }),
     );
     r1.unwrap();
@@ -1058,8 +1129,11 @@ async fn manifest_window_writes_after_sync() {
         block_size: BLOCK_SIZE,
     };
     let cache = Arc::new(
-        WriteCache::open(config).unwrap()
-            .finish_recovery().await.unwrap()
+        WriteCache::open(config)
+            .unwrap()
+            .finish_recovery()
+            .await
+            .unwrap(),
     );
 
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
@@ -1087,7 +1161,9 @@ async fn manifest_window_multi_flush_crash() {
     cache.sync_manifest(&cs, &vm).await.unwrap();
 
     // Second write + flush_packs only (no manifest sync).
-    cache.write(BLOCK_SIZE as u64, &vec![0x99; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0x99; BLOCK_SIZE])
+        .unwrap();
     cache.flush_packs(&cs, &pic, &vm, None).await.unwrap();
     // Crash before second manifest sync.
     drop(cache);
@@ -1119,7 +1195,9 @@ async fn ww9_sub_block_write_to_dirty_preserves_data() {
     cache.write(0, &vec![0xBB; SUB_BLOCK]).unwrap();
 
     // Sub-block write at offset SUB_BLOCK.
-    cache.write(SUB_BLOCK as u64, &vec![0xCC; SUB_BLOCK]).unwrap();
+    cache
+        .write(SUB_BLOCK as u64, &vec![0xCC; SUB_BLOCK])
+        .unwrap();
 
     let block = cache.read_local(0, BLOCK_SIZE).unwrap();
     assert_eq!(&block[0..SUB_BLOCK], &vec![0xBB; SUB_BLOCK][..]);
@@ -1220,7 +1298,9 @@ async fn cf2_crash_after_crc_prepass() {
         let (cache, _cs, _pic, _vm, _cc, _m) =
             super::create_test_cache(&dir, "cf2", Arc::clone(&s3)).await;
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-        cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+        cache
+            .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+            .unwrap();
         // CRC pre-pass runs on a blocking thread and reads from the active
         // file. It produces no durable state. Crashing here is identical to
         // crashing with dirty blocks.
@@ -1310,7 +1390,9 @@ async fn cw1_crash_after_pwrite_before_wal() {
         // Write block 0. The WAL may not be durable without a FLUSH.
         cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
         // Write block 1 to ensure at least some WAL entries exist.
-        cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+        cache
+            .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+            .unwrap();
         // Save metadata explicitly so recovery has state info.
         cache.save_metadata().unwrap();
         drop(cache);
@@ -1380,8 +1462,7 @@ async fn wf4_promote_after_flushing_file_unlinked() {
 async fn wf5_write_after_eviction_and_flushing_cleanup() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, cc, m) =
-        super::create_test_cache(&dir, "wf5", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, cc, m) = super::create_test_cache(&dir, "wf5", Arc::clone(&s3)).await;
 
     // Write + full flush cycle.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
@@ -1446,7 +1527,9 @@ async fn wf8_full_promote_eviction_sequence() {
 
     // Write blocks 0 and 1.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+        .unwrap();
 
     // Rotate: both blocks DIRTY→SYNCING.
     let snapshot = cache.test_rotate_and_snapshot().unwrap();
@@ -1523,8 +1606,7 @@ async fn rf3_read_flushing_file_after_arc_drop() {
 async fn rf5_eviction_between_present_check_and_read() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, cc, m) =
-        super::create_test_cache(&dir, "rf5", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, cc, m) = super::create_test_cache(&dir, "rf5", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
@@ -1535,7 +1617,10 @@ async fn rf5_eviction_between_present_check_and_read() {
 
     // sync_read_local_block should return None for NOT_PRESENT.
     let result = cache.sync_read_local_block(0).unwrap();
-    assert!(result.is_none(), "NOT_PRESENT block should return None from sync_read");
+    assert!(
+        result.is_none(),
+        "NOT_PRESENT block should return None from sync_read"
+    );
 }
 
 // ============================================================================
@@ -1546,12 +1631,14 @@ async fn rf5_eviction_between_present_check_and_read() {
 /// succeeds on retry. Data should be correctly referenced after retry.
 #[tokio::test]
 async fn ms1_manifest_sync_retry_after_failure() {
-    use std::sync::atomic::{AtomicBool, AtomicU32};
     use async_trait::async_trait;
-    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-                       PutMultipartOptions, PutOptions, PutPayload, PutResult};
     use futures::stream::BoxStream;
     use object_store::path::Path;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU32};
 
     /// Object store that fails the Nth put_opts call.
     #[derive(Debug)]
@@ -1569,8 +1656,15 @@ async fn ms1_manifest_sync_retry_after_failure() {
 
     #[async_trait]
     impl ObjectStore for FailNthPut {
-        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
-            let n = self.put_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            let n = self
+                .put_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if n == self.fail_on {
                 return Err(object_store::Error::Generic {
                     store: "FailNthPut",
@@ -1579,19 +1673,33 @@ async fn ms1_manifest_sync_retry_after_failure() {
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
             self.inner.delete(location).await
         }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
@@ -1621,9 +1729,10 @@ async fn ms1_manifest_sync_retry_after_failure() {
         };
         let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-        let vm = Arc::new(parking_lot::RwLock::new(
-            VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
-        ));
+        let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+            DEVICE_SIZE,
+            BLOCK_SIZE as u32,
+        )));
         let cc = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let m = Arc::new(ExportMetrics::new());
         let cache = WriteCache::open(config).unwrap();
@@ -1664,7 +1773,9 @@ async fn wf7_crc_mismatch_skips_block_retries_next_cycle() {
 
     // Write blocks 0 and 1.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+        .unwrap();
 
     // First flush + manifest sync + checkpoint (cleans up flushing file).
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
@@ -1679,7 +1790,11 @@ async fn wf7_crc_mismatch_skips_block_retries_next_cycle() {
         stats2.packs_uploaded >= 1,
         "second flush should upload the re-dirtied block"
     );
-    assert_eq!(cache.dirty_block_count(), 0, "all blocks should be clean after two flushes");
+    assert_eq!(
+        cache.dirty_block_count(),
+        0,
+        "all blocks should be clean after two flushes"
+    );
 
     // Verify via manifest: sync + cold read.
     cache.sync_manifest(&cs, &vm).await.unwrap();
@@ -1687,23 +1802,47 @@ async fn wf7_crc_mismatch_skips_block_retries_next_cycle() {
     let (reader, rcs, rpic, rvm, rcc, rm) =
         super::create_cold_reader(&dir2, "wf7", Arc::clone(&s3)).await;
 
-    let b0 = reader.read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm).await.unwrap();
-    assert!(b0.iter().all(|&b| b == 0xCC), "block 0 has latest data (0xCC). first=0x{:02X}", b0[0]);
+    let b0 = reader
+        .read(0, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm)
+        .await
+        .unwrap();
+    assert!(
+        b0.iter().all(|&b| b == 0xCC),
+        "block 0 has latest data (0xCC). first=0x{:02X}",
+        b0[0]
+    );
 
-    let b1 = reader.read(BLOCK_SIZE as u64, BLOCK_SIZE, rcc.as_ref(), &rpic, &rvm, &rcs, &rm).await.unwrap();
-    assert!(b1.iter().all(|&b| b == 0xBB), "block 1 has original data (0xBB). first=0x{:02X}", b1[0]);
+    let b1 = reader
+        .read(
+            BLOCK_SIZE as u64,
+            BLOCK_SIZE,
+            rcc.as_ref(),
+            &rpic,
+            &rvm,
+            &rcs,
+            &rm,
+        )
+        .await
+        .unwrap();
+    assert!(
+        b1.iter().all(|&b| b == 0xBB),
+        "block 1 has original data (0xBB). first=0x{:02X}",
+        b1[0]
+    );
 }
 
 /// WF-9: S3 upload fails mid-flush. Error recovery copies blocks from
 /// flushing→active, transitions SYNCING→DIRTY. Blocks are not lost.
 #[tokio::test]
 async fn wf9_flush_s3_failure_recovers_blocks() {
-    use std::sync::atomic::{AtomicBool, AtomicU32};
     use async_trait::async_trait;
-    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-                       PutMultipartOptions, PutOptions, PutPayload, PutResult};
     use futures::stream::BoxStream;
     use object_store::path::Path;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicU32};
 
     /// Object store that fails multipart uploads when told to.
     #[derive(Debug)]
@@ -1720,11 +1859,18 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
 
     #[async_trait]
     impl ObjectStore for FailMultipart {
-        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
             // Small packs (< 5 MB) go through put_opts instead of
             // put_multipart_opts. Fail chunk pack uploads when
             // fail_multipart is set so failure injection works for both paths.
-            if self.fail_multipart.load(std::sync::atomic::Ordering::SeqCst)
+            if self
+                .fail_multipart
+                .load(std::sync::atomic::Ordering::SeqCst)
                 && (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/"))
             {
                 return Err(object_store::Error::Generic {
@@ -1734,8 +1880,15 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
-            if self.fail_multipart.load(std::sync::atomic::Ordering::SeqCst) {
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            if self
+                .fail_multipart
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err(object_store::Error::Generic {
                     store: "FailMultipart",
                     source: "simulated multipart failure".into(),
@@ -1743,16 +1896,26 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
             }
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
             self.inner.delete(location).await
         }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
@@ -1777,17 +1940,21 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
     };
     let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-    let vm = Arc::new(parking_lot::RwLock::new(
-        VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
-    ));
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        DEVICE_SIZE,
+        BLOCK_SIZE as u32,
+    )));
     let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
 
     // Write data.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+        .unwrap();
 
     // Enable failure: multipart uploads will fail.
-    s3.fail_multipart.store(true, std::sync::atomic::Ordering::SeqCst);
+    s3.fail_multipart
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     // Flush should fail (S3 upload error).
     let result = cache.flush_packs(&cs, &pic, &vm, None).await;
@@ -1802,26 +1969,41 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
 
     // Data should still be readable from SSD.
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
-    assert!(b0.iter().all(|&b| b == 0xAA), "block 0 data preserved after failed flush. first=0x{:02X}", b0[0]);
+    assert!(
+        b0.iter().all(|&b| b == 0xAA),
+        "block 0 data preserved after failed flush. first=0x{:02X}",
+        b0[0]
+    );
     let b1 = cache.read_local(BLOCK_SIZE as u64, BLOCK_SIZE).unwrap();
-    assert!(b1.iter().all(|&b| b == 0xBB), "block 1 data preserved after failed flush. first=0x{:02X}", b1[0]);
+    assert!(
+        b1.iter().all(|&b| b == 0xBB),
+        "block 1 data preserved after failed flush. first=0x{:02X}",
+        b1[0]
+    );
 
     // Disable failure. Retry flush — should succeed.
-    s3.fail_multipart.store(false, std::sync::atomic::Ordering::SeqCst);
+    s3.fail_multipart
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     cache.flush_packs(&cs, &pic, &vm, None).await.unwrap();
-    assert_eq!(cache.dirty_block_count(), 0, "all blocks flushed after retry");
+    assert_eq!(
+        cache.dirty_block_count(),
+        0,
+        "all blocks flushed after retry"
+    );
 }
 
 /// MS-4: ETag conflict — another host modified the manifest. sync_manifest
 /// should return an error indicating the manifest was taken over.
 #[tokio::test]
 async fn ms4_etag_conflict_detected() {
-    use std::sync::atomic::AtomicU32;
     use async_trait::async_trait;
-    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-                       PutMultipartOptions, PutOptions, PutPayload, PutResult};
     use futures::stream::BoxStream;
     use object_store::path::Path;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
+    };
+    use std::sync::atomic::AtomicU32;
 
     /// Object store that returns Precondition error on conditional PUTs.
     #[derive(Debug)]
@@ -1838,10 +2020,16 @@ async fn ms4_etag_conflict_detected() {
 
     #[async_trait]
     impl ObjectStore for PreconditionFail {
-        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
             // If opts has an update mode (conditional PUT), fail with Precondition.
             if matches!(opts.mode, object_store::PutMode::Update(_)) {
-                self.conditional_put_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.conditional_put_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(object_store::Error::Precondition {
                     path: location.to_string(),
                     source: "ETag mismatch (simulated failover)".into(),
@@ -1849,19 +2037,33 @@ async fn ms4_etag_conflict_detected() {
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
             self.inner.get_opts(location, options).await
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
             self.inner.delete(location).await
         }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
@@ -1886,9 +2088,10 @@ async fn ms4_etag_conflict_detected() {
     };
     let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-    let vm = Arc::new(parking_lot::RwLock::new(
-        VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
-    ));
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+        DEVICE_SIZE,
+        BLOCK_SIZE as u32,
+    )));
     let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
 
     // Write + flush to establish an ETag.
@@ -2084,7 +2287,11 @@ async fn full_lifecycle_all_transitions() {
             break;
         }
     }
-    assert_eq!(cache.block_state(0), 0, "block should be NP after flush cycles");
+    assert_eq!(
+        cache.block_state(0),
+        0,
+        "block should be NP after flush cycles"
+    );
 
     // NP→DIRTY: write directly (transition_to_dirty handles NP).
     cache.write(0, &vec![0xCC; BLOCK_SIZE]).unwrap();
@@ -2103,7 +2310,7 @@ async fn full_lifecycle_all_transitions() {
 // Write × Flush: gate-controlled interleavings
 // ============================================================================
 
-use glidefs::block::write_cache::{FlushSyncPoints, FlushStep, PromoteSyncPoints, PromoteStep};
+use glidefs::block::write_cache::{FlushStep, FlushSyncPoints, PromoteStep, PromoteSyncPoints};
 
 /// WF-05/06: Write arrives while block is SYNCING (after rotation, before
 /// eviction). Write triggers promote: copies from flushing → active, CAS
@@ -2127,9 +2334,8 @@ async fn wf_write_during_syncing_with_flush_gate() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle = tokio::spawn(async move {
-        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-    });
+    let flush_handle =
+        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
 
     // Wait for flush to reach AfterRotation (blocks are SYNCING, write lock released).
     let ev = flush_events.recv().await.unwrap(); // AfterCrcPrepass
@@ -2145,7 +2351,11 @@ async fn wf_write_during_syncing_with_flush_gate() {
     cache.write(0, &sub).unwrap();
 
     // Block should now be DIRTY (promote CAS SYNCING→DIRTY succeeded).
-    assert_eq!(cache.block_state(0), 2, "block should be DIRTY after promote");
+    assert_eq!(
+        cache.block_state(0),
+        2,
+        "block should be DIRTY after promote"
+    );
 
     // Release flush to continue (compute, upload, evict).
     flush_proceed.send(()).unwrap(); // proceed past AfterCompute
@@ -2164,7 +2374,10 @@ async fn wf_write_during_syncing_with_flush_gate() {
     let (stats, _) = flush_handle.await.unwrap().unwrap();
 
     // Eviction CAS should have failed for block 0 (already DIRTY from promote).
-    assert!(stats.blocks_cas_failed > 0, "eviction should fail for promoted block");
+    assert!(
+        stats.blocks_cas_failed > 0,
+        "eviction should fail for promoted block"
+    );
 
     // Block 0 should still be DIRTY with correct data.
     assert_eq!(cache.block_state(0), 2);
@@ -2201,9 +2414,8 @@ async fn wf13_write_between_crc_and_rotation() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle = tokio::spawn(async move {
-        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-    });
+    let flush_handle =
+        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
 
     // Wait for CRC pre-pass to complete.
     let ev = flush_events.recv().await.unwrap();
@@ -2274,9 +2486,8 @@ async fn pf02_eviction_during_promote_read() {
     // Spawn a write to SYNCING block 0 (triggers promote) on a blocking thread
     // since promote gates use blocking recv.
     let cache_w = Arc::clone(&cache);
-    let write_handle = tokio::task::spawn_blocking(move || {
-        cache_w.write(0, &vec![0xBB; SUB_BLOCK])
-    });
+    let write_handle =
+        tokio::task::spawn_blocking(move || cache_w.write(0, &vec![0xBB; SUB_BLOCK]));
 
     // Wait for promote to reach BeforeCas (after pread+pwrite, before CAS).
     let ev = promote_events.recv().await.unwrap();
@@ -2292,7 +2503,10 @@ async fn pf02_eviction_during_promote_read() {
 
     // NOW evict the block while promote is between pwrite and CAS.
     let evicted = cache.transition_syncing_to_not_present(0);
-    assert!(evicted, "eviction should succeed — promote hasn't CAS'd yet");
+    assert!(
+        evicted,
+        "eviction should succeed — promote hasn't CAS'd yet"
+    );
     assert_eq!(cache.block_state(0), 0); // NOT_PRESENT
 
     // Release promote to attempt CAS (will fail: block is NP).
@@ -2305,7 +2519,11 @@ async fn pf02_eviction_during_promote_read() {
     // Block should be DIRTY with correct data.
     assert_eq!(cache.block_state(0), 2);
     let block = cache.read_local(0, BLOCK_SIZE).unwrap();
-    assert_eq!(&block[0..SUB_BLOCK], &vec![0xBB; SUB_BLOCK][..], "sub-block written");
+    assert_eq!(
+        &block[0..SUB_BLOCK],
+        &vec![0xBB; SUB_BLOCK][..],
+        "sub-block written"
+    );
     assert!(
         block[SUB_BLOCK..].iter().all(|&b| b == 0xAA),
         "promoted data preserved after eviction race. got 0x{:02X}",
@@ -2338,12 +2556,8 @@ async fn rw04_concurrent_pread_pwrite_same_block() {
         let c2 = Arc::clone(&cache);
 
         let (r1, r2) = tokio::join!(
-            tokio::task::spawn_blocking(move || {
-                c1.write(0, &vec![0xBB; BLOCK_SIZE])
-            }),
-            tokio::task::spawn_blocking(move || {
-                c2.read_local(0, BLOCK_SIZE)
-            }),
+            tokio::task::spawn_blocking(move || { c1.write(0, &vec![0xBB; BLOCK_SIZE]) }),
+            tokio::task::spawn_blocking(move || { c2.read_local(0, BLOCK_SIZE) }),
         );
         r1.unwrap().unwrap();
         let data = r2.unwrap().unwrap();
@@ -2376,12 +2590,8 @@ async fn ww07_concurrent_pwrite_same_block() {
         let c2 = Arc::clone(&cache);
 
         let (r1, r2) = tokio::join!(
-            tokio::task::spawn_blocking(move || {
-                c1.write(0, &vec![0xAA; BLOCK_SIZE])
-            }),
-            tokio::task::spawn_blocking(move || {
-                c2.write(0, &vec![0xBB; BLOCK_SIZE])
-            }),
+            tokio::task::spawn_blocking(move || { c1.write(0, &vec![0xAA; BLOCK_SIZE]) }),
+            tokio::task::spawn_blocking(move || { c2.write(0, &vec![0xBB; BLOCK_SIZE]) }),
         );
         r1.unwrap().unwrap();
         r2.unwrap().unwrap();
@@ -2402,8 +2612,7 @@ async fn ww07_concurrent_pwrite_same_block() {
 async fn rf03_read_syncing_during_compute() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, cc, m) =
-        super::create_test_cache(&dir, "rf03", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, cc, m) = super::create_test_cache(&dir, "rf03", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
 
@@ -2415,9 +2624,8 @@ async fn rf03_read_syncing_during_compute() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle = tokio::spawn(async move {
-        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-    });
+    let flush_handle =
+        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
 
     // Advance flush past CRC and rotation.
     flush_events.recv().await.unwrap(); // AfterCrcPrepass
@@ -2545,7 +2753,10 @@ async fn cw3_torn_write_recovery() {
 
     // Recovery should succeed — block is dirty, data is partially 0xBB + 0xAA.
     let cache = recover_cache(&dir, "cw3", Arc::clone(&s3)).await;
-    assert!(cache.dirty_block_count() > 0, "block should be dirty after recovery");
+    assert!(
+        cache.dirty_block_count() > 0,
+        "block should be dirty after recovery"
+    );
 
     // Data is whatever survived the torn write. The key: no panic.
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
@@ -2569,7 +2780,9 @@ async fn wf01_write_during_crc_prepass() {
         super::create_test_cache(&dir, "wf01", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+        .unwrap();
 
     let (flush_sp, mut flush_events, flush_proceed) = FlushSyncPoints::new();
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
@@ -2578,9 +2791,8 @@ async fn wf01_write_during_crc_prepass() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle = tokio::spawn(async move {
-        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-    });
+    let flush_handle =
+        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
 
     // Wait for CRC pre-pass to complete.
     let ev = flush_events.recv().await.unwrap();
@@ -2610,7 +2822,11 @@ async fn wf01_write_during_crc_prepass() {
 
     // Block 0 should still have 0xCC data.
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
-    assert!(b0.iter().all(|&b| b == 0xCC), "block 0 has latest write. first=0x{:02X}", b0[0]);
+    assert!(
+        b0.iter().all(|&b| b == 0xCC),
+        "block 0 has latest write. first=0x{:02X}",
+        b0[0]
+    );
 }
 
 /// WF-06: Write promote and flush compute_flush_batch both read from the
@@ -2624,7 +2840,9 @@ async fn wf06_promote_concurrent_with_compute() {
 
     // Two blocks: both will be SYNCING during flush.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+        .unwrap();
 
     let (flush_sp, mut flush_events, flush_proceed) = FlushSyncPoints::new();
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
@@ -2633,9 +2851,8 @@ async fn wf06_promote_concurrent_with_compute() {
     let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
-    let flush_handle = tokio::spawn(async move {
-        cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-    });
+    let flush_handle =
+        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await });
 
     flush_events.recv().await.unwrap(); // AfterCrcPrepass
     flush_proceed.send(()).unwrap();
@@ -2690,12 +2907,8 @@ async fn wf12_transition_to_dirty_during_crc() {
     let cache_w = Arc::clone(&cache);
 
     let (flush_result, write_result) = tokio::join!(
-        tokio::spawn(async move {
-            cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await
-        }),
-        tokio::spawn(async move {
-            cache_w.write(0, &vec![0xBB; BLOCK_SIZE])
-        }),
+        tokio::spawn(async move { cache_f.flush_packs(&cs_f, &pic_f, &vm_f, None).await }),
+        tokio::spawn(async move { cache_w.write(0, &vec![0xBB; BLOCK_SIZE]) }),
     );
     flush_result.unwrap().unwrap();
     write_result.unwrap().unwrap();
@@ -2708,7 +2921,11 @@ async fn wf12_transition_to_dirty_during_crc() {
     if state.is_dirty() {
         // DIRTY: write landed after eviction, data on SSD.
         let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
-        assert!(b0.iter().all(|&b| b == 0xBB), "DIRTY block has 0xBB. first=0x{:02X}", b0[0]);
+        assert!(
+            b0.iter().all(|&b| b == 0xBB),
+            "DIRTY block has 0xBB. first=0x{:02X}",
+            b0[0]
+        );
     } else if state.is_not_present() {
         // NP: flush evicted after write. Data is either 0xAA (original)
         // or 0xBB (write landed before rotation) in S3. Both are valid
@@ -2737,9 +2954,8 @@ async fn pf01_promote_clone_during_eviction_start() {
 
     // Start write (triggers promote) on blocking thread.
     let cache_w = Arc::clone(&cache);
-    let write_handle = tokio::task::spawn_blocking(move || {
-        cache_w.write(0, &vec![0xBB; SUB_BLOCK])
-    });
+    let write_handle =
+        tokio::task::spawn_blocking(move || cache_w.write(0, &vec![0xBB; SUB_BLOCK]));
 
     // Wait for promote to clone the flushing Arc.
     let ev = promote_events.recv().await.unwrap();
@@ -2769,7 +2985,10 @@ async fn pf01_promote_clone_during_eviction_start() {
     assert_eq!(cache.block_state(0), 2); // DIRTY
     let b0 = cache.read_local(0, BLOCK_SIZE).unwrap();
     assert_eq!(&b0[0..SUB_BLOCK], &vec![0xBB; SUB_BLOCK][..]);
-    assert!(b0[SUB_BLOCK..].iter().all(|&b| b == 0xAA), "promoted data preserved");
+    assert!(
+        b0[SUB_BLOCK..].iter().all(|&b| b == 0xAA),
+        "promoted data preserved"
+    );
 }
 
 /// PF-03: Promote pwrite to active file concurrent with flush eviction CAS.
@@ -2789,9 +3008,8 @@ async fn pf03_promote_pwrite_concurrent_with_eviction() {
     cache.set_promote_sync(std::sync::Arc::new(promote_sp));
 
     let cache_w = Arc::clone(&cache);
-    let write_handle = tokio::task::spawn_blocking(move || {
-        cache_w.write(0, &vec![0xBB; SUB_BLOCK])
-    });
+    let write_handle =
+        tokio::task::spawn_blocking(move || cache_w.write(0, &vec![0xBB; SUB_BLOCK]));
 
     // Wait for promote to reach BeforeCas (pwrite already done).
     promote_events.recv().await.unwrap(); // AfterCloneArc
@@ -2856,7 +3074,9 @@ async fn ms3_concurrent_flush_to_s3_serialized() {
         super::create_test_cache(&dir, "ms3", Arc::clone(&s3)).await;
 
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    cache.write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE]).unwrap();
+    cache
+        .write(BLOCK_SIZE as u64, &vec![0xBB; BLOCK_SIZE])
+        .unwrap();
 
     let cache1 = Arc::clone(&cache);
     let cache2 = Arc::clone(&cache);

@@ -7,8 +7,8 @@
 //! Run: `cargo test --features docker-tests --test docker_integration oci_push`
 
 use std::io::Read as _;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use futures::StreamExt;
 use tempfile::TempDir;
@@ -26,9 +26,11 @@ use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
 use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
-use glidefs::oci::{push_delta_image, push_image, BlockAdapter};
+use glidefs::oci::{BlockAdapter, push_delta_image, push_image};
 use object_store::memory::InMemory;
-use oci_registry::{ClientConfig, ClientProtocol, Credentials, OciDescriptor, Reference, RegistryClient};
+use oci_registry::{
+    ClientConfig, ClientProtocol, Credentials, OciDescriptor, Reference, RegistryClient,
+};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -103,7 +105,10 @@ async fn test_handler() -> (Arc<BlockHandler>, TempDir) {
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(
+        Arc::clone(&object_store),
+        "test",
+    ));
     let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -245,10 +250,13 @@ async fn test_push_image_roundtrip() {
     let auth = Credentials::Anonymous;
 
     let (handler, _tmp) = test_handler().await;
-    write_ext4_files(&handler, &[
-        ("hello.txt", b"hello world"),
-        ("app/config.json", b"{\"key\": \"value\"}"),
-    ])
+    write_ext4_files(
+        &handler,
+        &[
+            ("hello.txt", b"hello world"),
+            ("app/config.json", b"{\"key\": \"value\"}"),
+        ],
+    )
     .await;
 
     let image: Reference = format!("{}/test/push-roundtrip:v1", addr).parse().unwrap();
@@ -256,7 +264,10 @@ async fn test_push_image_roundtrip() {
         .await
         .unwrap();
 
-    assert!(!result.manifest_digest.is_empty(), "manifest digest must be set");
+    assert!(
+        !result.manifest_digest.is_empty(),
+        "manifest digest must be set"
+    );
     assert!(!result.layer_digest.is_empty(), "layer digest must be set");
     assert!(result.layer_size > 0, "layer size must be positive");
 
@@ -277,11 +288,19 @@ async fn test_push_image_roundtrip() {
     let entries = pull_and_parse_layer(&client, &image, &resolved.layers()[0], &auth).await;
 
     let hello = entries.iter().find(|(p, _)| p == "hello.txt");
-    assert!(hello.is_some(), "hello.txt missing from tar; entries: {:?}", entries.iter().map(|(p, _)| p).collect::<Vec<_>>());
+    assert!(
+        hello.is_some(),
+        "hello.txt missing from tar; entries: {:?}",
+        entries.iter().map(|(p, _)| p).collect::<Vec<_>>()
+    );
     assert_eq!(hello.unwrap().1, b"hello world");
 
     let config_entry = entries.iter().find(|(p, _)| p == "app/config.json");
-    assert!(config_entry.is_some(), "app/config.json missing from tar; entries: {:?}", entries.iter().map(|(p, _)| p).collect::<Vec<_>>());
+    assert!(
+        config_entry.is_some(),
+        "app/config.json missing from tar; entries: {:?}",
+        entries.iter().map(|(p, _)| p).collect::<Vec<_>>()
+    );
     assert_eq!(config_entry.unwrap().1, b"{\"key\": \"value\"}");
 }
 
@@ -294,18 +313,14 @@ async fn test_push_delta_image_roundtrip() {
 
     // Base: a.txt + b.txt
     let (base_handler, _tmp1) = test_handler().await;
-    write_ext4_files(&base_handler, &[
-        ("a.txt", b"aaa"),
-        ("b.txt", b"bbb"),
-    ])
-    .await;
+    write_ext4_files(&base_handler, &[("a.txt", b"aaa"), ("b.txt", b"bbb")]).await;
 
     // Target: a.txt modified, b.txt deleted, c.txt added
     let (target_handler, _tmp2) = test_handler().await;
-    write_ext4_files(&target_handler, &[
-        ("a.txt", b"aaa-modified"),
-        ("c.txt", b"ccc"),
-    ])
+    write_ext4_files(
+        &target_handler,
+        &[("a.txt", b"aaa-modified"), ("c.txt", b"ccc")],
+    )
     .await;
 
     let image: Reference = format!("{}/test/delta-roundtrip:v1", addr).parse().unwrap();
@@ -323,7 +338,11 @@ async fn test_push_delta_image_roundtrip() {
 
     // Resolve: should have 2 layers.
     let resolved = client.resolve(&image, &auth).await.unwrap();
-    assert_eq!(resolved.layers().len(), 2, "delta image should have 2 layers");
+    assert_eq!(
+        resolved.layers().len(),
+        2,
+        "delta image should have 2 layers"
+    );
 
     // Config should have 2 diff_ids.
     let config: serde_json::Value = serde_json::from_slice(&resolved.config()).unwrap();
@@ -331,8 +350,7 @@ async fn test_push_delta_image_roundtrip() {
     assert_eq!(diff_ids.len(), 2, "config should have 2 diff_ids");
 
     // Layer 0 (base): should contain a.txt and b.txt with original content.
-    let base_entries =
-        pull_and_parse_layer(&client, &image, &resolved.layers()[0], &auth).await;
+    let base_entries = pull_and_parse_layer(&client, &image, &resolved.layers()[0], &auth).await;
     let a_base = base_entries.iter().find(|(p, _)| p == "a.txt");
     assert!(a_base.is_some(), "base layer missing a.txt");
     assert_eq!(a_base.unwrap().1, b"aaa");
@@ -341,8 +359,7 @@ async fn test_push_delta_image_roundtrip() {
     assert_eq!(b_base.unwrap().1, b"bbb");
 
     // Layer 1 (delta): should contain modified a.txt, added c.txt, whiteout for b.txt.
-    let delta_entries =
-        pull_and_parse_layer(&client, &image, &resolved.layers()[1], &auth).await;
+    let delta_entries = pull_and_parse_layer(&client, &image, &resolved.layers()[1], &auth).await;
     let a_delta = delta_entries.iter().find(|(p, _)| p == "a.txt");
     assert!(a_delta.is_some(), "delta layer missing a.txt");
     assert_eq!(a_delta.unwrap().1, b"aaa-modified");
@@ -369,11 +386,7 @@ async fn test_pull_multi_layer_roundtrip() {
     let (base_handler, _tmp1) = test_handler().await;
     write_ext4_files(
         &base_handler,
-        &[
-            ("a.txt", b"aaa"),
-            ("b.txt", b"bbb"),
-            ("dir/x.txt", b"xxx"),
-        ],
+        &[("a.txt", b"aaa"), ("b.txt", b"bbb"), ("dir/x.txt", b"xxx")],
     )
     .await;
 
@@ -389,7 +402,9 @@ async fn test_pull_multi_layer_roundtrip() {
     )
     .await;
 
-    let image: Reference = format!("{}/test/pull-multi-layer:v1", addr).parse().unwrap();
+    let image: Reference = format!("{}/test/pull-multi-layer:v1", addr)
+        .parse()
+        .unwrap();
     push_delta_image(
         &client,
         &image,
@@ -406,9 +421,17 @@ async fn test_pull_multi_layer_roundtrip() {
         writer_options: vec![WriterOption::MaximumDiskSize(DEVICE_SIZE as i64)],
     };
     let resolved = client.resolve(&image, &auth).await.unwrap();
-    glidefs::oci::pull_image(&client, &image, &auth, resolved, Arc::clone(&pull_handler), options, None)
-        .await
-        .unwrap();
+    glidefs::oci::pull_image(
+        &client,
+        &image,
+        &auth,
+        resolved,
+        Arc::clone(&pull_handler),
+        options,
+        None,
+    )
+    .await
+    .unwrap();
 
     // Read back the ext4 filesystem from the pull handler's blocks.
     let h = Arc::clone(&pull_handler);

@@ -17,12 +17,13 @@ use crate::correspondence::Site;
 use crate::harness::{Actor, Bounds, GcModel, Move, Reacted, World};
 use crate::recorder::Note;
 use crate::store::{Body, Class, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store};
-use glidefs_kernels::gc_hop;
-use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
-use glidefs_kernels::gc_liveness::{
-    self as gcl, Def, FinalAction, GcAction, HeadVerdict, Holder, Kind, Root, Slot as ClaimSlot, UploadVerdict,
-};
 use glidefs_kernels::copy_verdict::{self, Phase, Via};
+use glidefs_kernels::gc_hop;
+use glidefs_kernels::gc_liveness::{
+    self as gcl, Def, FinalAction, GcAction, HeadVerdict, Holder, Kind, Root, Slot as ClaimSlot,
+    UploadVerdict,
+};
+use glidefs_kernels::pack_put::{self, Probe, Verdict as PutVerdict};
 use glidefs_kernels::promote_base::{self as pb, Claim, Put, Reap, Slot};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,7 +98,10 @@ enum Wpc {
     /// The create-only PUT answered "already exists": look at the key (`pack_put::after_exists`).
     Probe,
     Complete(u8),
-    Claims { tok: Option<ListToken>, claimed: bool },
+    Claims {
+        tok: Option<ListToken>,
+        claimed: bool,
+    },
     Release(After),
     /// The claims listing found no claim: HEAD the pack (`pack_present`), it may have been deleted between its upload and the listing.
     Head,
@@ -105,12 +109,18 @@ enum Wpc {
     Lock,
     /// A scratch bless reads the clock and asks `scratch_marker_expired`: `Some(etag)` the check sits after the base was read (the next move is
     /// the PUT of `packs`), `None` before (the next is the read).
-    Clock { gate: Option<(u32, PackSet, bool)> },
+    Clock {
+        gate: Option<(u32, PackSet, bool)>,
+    },
     /// A scratch bless PUTs its claim on the base name, create-only (`ContentStore::claim_base`), before anything else.
     Claim,
     CommitGet,
     /// `plain`: the PUT is not `If-Match` (`mut_bless_put_plain`: `promote_base::Put::Overwrite`).
-    CommitPut { etag: u32, packs: PackSet, plain: bool },
+    CommitPut {
+        etag: u32,
+        packs: PackSet,
+        plain: bool,
+    },
     Finish,
 }
 
@@ -135,11 +145,35 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(vol: u8, token: u8, jobs: Vec<Job>) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: None, refused: false })
+        Role::Writer(Writer {
+            after: None,
+            vol,
+            token,
+            jobs,
+            idx: 0,
+            attempt: 0,
+            failed: 0,
+            absent: 0,
+            pc: Wpc::Start,
+            scratch: None,
+            refused: false,
+        })
     }
     /// A bless of base `vol`: one scratch whose token is the bless's, taken at [`BLESS_T0_MS`] (`n` = `token`).
     pub fn bless(vol: u8, token: u8, jobs: Vec<Job>, gate: Gate) -> Role {
-        Role::Writer(Writer { after: None, vol, token, jobs, idx: 0, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, scratch: Some(gate), refused: false })
+        Role::Writer(Writer {
+            after: None,
+            vol,
+            token,
+            jobs,
+            idx: 0,
+            attempt: 0,
+            failed: 0,
+            absent: 0,
+            pc: Wpc::Start,
+            scratch: Some(gate),
+            refused: false,
+        })
     }
     fn job(&self) -> Option<&Job> {
         self.jobs.get(self.idx as usize)
@@ -151,10 +185,25 @@ impl Writer {
         }
     }
     fn marker(&self) -> Key {
-        Key::marker(self.pack(), if self.scratch.is_some() { SCRATCH_VOL } else { self.vol }, self.token)
+        Key::marker(
+            self.pack(),
+            if self.scratch.is_some() {
+                SCRATCH_VOL
+            } else {
+                self.vol
+            },
+            self.token,
+        )
     }
     fn next_job(&self) -> Writer {
-        Writer { idx: self.idx + 1, attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, ..self.clone() }
+        Writer {
+            idx: self.idx + 1,
+            attempt: 0,
+            failed: 0,
+            absent: 0,
+            pc: Wpc::Start,
+            ..self.clone()
+        }
     }
     fn at(&self, pc: Wpc) -> Writer {
         Writer { pc, ..self.clone() }
@@ -166,50 +215,154 @@ impl Writer {
         match (&self.pc, job) {
             // A scratch takes its base name first; the kernel says what to write into a free name (`claim_verdict`).
             (Wpc::Start, Job::Add(_)) if self.scratch.is_some() => {
-                assert_eq!(pb::claim_verdict(Slot::Free, bless_token(self.token)), Claim::Create);
-                vec![Move::local(Site::WrBaseClaimPut, "begin a bless: claim the base name", self.at(Wpc::Claim))]
+                assert_eq!(
+                    pb::claim_verdict(Slot::Free, bless_token(self.token)),
+                    Claim::Create
+                );
+                vec![Move::local(
+                    Site::WrBaseClaimPut,
+                    "begin a bless: claim the base name",
+                    self.at(Wpc::Claim),
+                )]
             }
             (Wpc::Claim, _) => vec![Move::call(
                 Site::WrBaseClaimPut,
-                Op::Put { key: Key::manifest(BLESS_BASE), body: Body::BaseClaim(self.token), cond: Cond::Create },
-                self.clone(),
-            )],
-            (Wpc::Start, Job::Add(_)) => vec![Move::local(Site::WrMarkerPut, "begin a flush that adds a pack", self.at(Wpc::Marker))],
-            (Wpc::Start, Job::Drop(_)) => vec![Move::local(Site::WrManifestGet, "begin a flush that drops packs", self.at(Wpc::Lock))],
-            (Wpc::Lock, _) => {
-                let next = if self.scratch.is_some() { Wpc::Clock { gate: None } } else { Wpc::CommitGet };
-                vec![Move::local(Site::WrFlushLock, format!("take volume {v}'s flush lock"), self.at(next))]
-            }
-            (Wpc::Clock { .. }, _) => vec![Move::call(Site::WrClockGet, Op::Get { key: Key::clock() }, self.clone())],
-            (Wpc::Marker, _) => vec![Move::call(Site::WrMarkerPut, Op::Put { key: self.marker(), body: Body::Marker, cond: Cond::Overwrite }, self.clone())],
-            (Wpc::Upload, _) => {
-                let key = Key::chunk(self.pack());
-                vec![
-                    Move::call(Site::WrPackPut, Op::Put { key, body: Body::Pack, cond: Cond::Create }, self.clone()),
-                    Move::call(Site::WrMultipartStart, Op::MpuStart { key, body: Body::Pack }, self.clone()),
-                ]
-            }
-            (Wpc::Probe, _) => vec![Move::call(Site::WrPackProbe, Op::Get { key: Key::chunk(self.pack()) }, self.clone())],
-            (Wpc::Complete(id), _) => vec![Move::call(Site::WrMultipartComplete, Op::MpuComplete { id: *id }, self.clone())],
-            (Wpc::Claims { tok, .. }, _) => vec![Move::call(
-                Site::WrClaimsList,
-                Op::ListPage { prefix: Prefix::of(Class::Claim, self.pack()), token: tok.clone() },
-                self.clone(),
-            )],
-            (Wpc::Head, _) => vec![Move::call(Site::WrPackHead, Op::Get { key: Key::chunk(self.pack()) }, self.clone())],
-            (Wpc::Release(_), _) => vec![Move::call(Site::WrMarkerRelease, Op::Delete { key: self.marker() }, self.clone())],
-            (Wpc::CommitGet, _) if self.scratch.is_some() => vec![Move::call(Site::WrBlessSlotGet, Op::Get { key: Key::manifest(v) }, self.clone())],
-            (Wpc::CommitGet, _) => vec![Move::call(Site::WrManifestGet, Op::Get { key: Key::manifest(v) }, self.clone())],
-            (Wpc::CommitPut { etag, packs, plain }, _) => vec![Move::call(
-                if self.scratch.is_some() { Site::WrBlessPut } else { Site::WrManifestPut },
                 Op::Put {
-                    key: Key::manifest(v),
-                    body: Body::Manifest { packs: *packs, fence: self.token },
-                    cond: if *plain { Cond::Overwrite } else { Cond::IfMatch(*etag) },
+                    key: Key::manifest(BLESS_BASE),
+                    body: Body::BaseClaim(self.token),
+                    cond: Cond::Create,
                 },
                 self.clone(),
             )],
-            (Wpc::Finish, _) => vec![Move::call(Site::WrMarkerConfirm, Op::Delete { key: self.marker() }, self.clone())],
+            (Wpc::Start, Job::Add(_)) => vec![Move::local(
+                Site::WrMarkerPut,
+                "begin a flush that adds a pack",
+                self.at(Wpc::Marker),
+            )],
+            (Wpc::Start, Job::Drop(_)) => vec![Move::local(
+                Site::WrManifestGet,
+                "begin a flush that drops packs",
+                self.at(Wpc::Lock),
+            )],
+            (Wpc::Lock, _) => {
+                let next = if self.scratch.is_some() {
+                    Wpc::Clock { gate: None }
+                } else {
+                    Wpc::CommitGet
+                };
+                vec![Move::local(
+                    Site::WrFlushLock,
+                    format!("take volume {v}'s flush lock"),
+                    self.at(next),
+                )]
+            }
+            (Wpc::Clock { .. }, _) => vec![Move::call(
+                Site::WrClockGet,
+                Op::Get { key: Key::clock() },
+                self.clone(),
+            )],
+            (Wpc::Marker, _) => vec![Move::call(
+                Site::WrMarkerPut,
+                Op::Put {
+                    key: self.marker(),
+                    body: Body::Marker,
+                    cond: Cond::Overwrite,
+                },
+                self.clone(),
+            )],
+            (Wpc::Upload, _) => {
+                let key = Key::chunk(self.pack());
+                vec![
+                    Move::call(
+                        Site::WrPackPut,
+                        Op::Put {
+                            key,
+                            body: Body::Pack,
+                            cond: Cond::Create,
+                        },
+                        self.clone(),
+                    ),
+                    Move::call(
+                        Site::WrMultipartStart,
+                        Op::MpuStart {
+                            key,
+                            body: Body::Pack,
+                        },
+                        self.clone(),
+                    ),
+                ]
+            }
+            (Wpc::Probe, _) => vec![Move::call(
+                Site::WrPackProbe,
+                Op::Get {
+                    key: Key::chunk(self.pack()),
+                },
+                self.clone(),
+            )],
+            (Wpc::Complete(id), _) => vec![Move::call(
+                Site::WrMultipartComplete,
+                Op::MpuComplete { id: *id },
+                self.clone(),
+            )],
+            (Wpc::Claims { tok, .. }, _) => vec![Move::call(
+                Site::WrClaimsList,
+                Op::ListPage {
+                    prefix: Prefix::of(Class::Claim, self.pack()),
+                    token: tok.clone(),
+                },
+                self.clone(),
+            )],
+            (Wpc::Head, _) => vec![Move::call(
+                Site::WrPackHead,
+                Op::Get {
+                    key: Key::chunk(self.pack()),
+                },
+                self.clone(),
+            )],
+            (Wpc::Release(_), _) => vec![Move::call(
+                Site::WrMarkerRelease,
+                Op::Delete { key: self.marker() },
+                self.clone(),
+            )],
+            (Wpc::CommitGet, _) if self.scratch.is_some() => vec![Move::call(
+                Site::WrBlessSlotGet,
+                Op::Get {
+                    key: Key::manifest(v),
+                },
+                self.clone(),
+            )],
+            (Wpc::CommitGet, _) => vec![Move::call(
+                Site::WrManifestGet,
+                Op::Get {
+                    key: Key::manifest(v),
+                },
+                self.clone(),
+            )],
+            (Wpc::CommitPut { etag, packs, plain }, _) => vec![Move::call(
+                if self.scratch.is_some() {
+                    Site::WrBlessPut
+                } else {
+                    Site::WrManifestPut
+                },
+                Op::Put {
+                    key: Key::manifest(v),
+                    body: Body::Manifest {
+                        packs: *packs,
+                        fence: self.token,
+                    },
+                    cond: if *plain {
+                        Cond::Overwrite
+                    } else {
+                        Cond::IfMatch(*etag)
+                    },
+                },
+                self.clone(),
+            )],
+            (Wpc::Finish, _) => vec![Move::call(
+                Site::WrMarkerConfirm,
+                Op::Delete { key: self.marker() },
+                self.clone(),
+            )],
         }
     }
 
@@ -222,9 +375,16 @@ impl Writer {
             (Wpc::Claim, _) => self.next_job(),
             (Wpc::Marker, Reply::PutOk { .. }) => self.at(Wpc::Upload),
             (Wpc::Marker, _) => abort(),
-            (Wpc::Upload, Reply::PutOk { .. }) => self.at(Wpc::Claims { tok: None, claimed: false }),
+            (Wpc::Upload, Reply::PutOk { .. }) => self.at(Wpc::Claims {
+                tok: None,
+                claimed: false,
+            }),
             // "Already exists": the key is looked at before the pack is called stored.
-            (Wpc::Upload, Reply::Refused) => Writer { failed: self.failed + 1, pc: Wpc::Probe, ..self.clone() },
+            (Wpc::Upload, Reply::Refused) => Writer {
+                failed: self.failed + 1,
+                pc: Wpc::Probe,
+                ..self.clone()
+            },
             (Wpc::Upload, Reply::Mpu(id)) => self.at(Wpc::Complete(*id)),
             (Wpc::Upload, _) => abort(),
             (Wpc::Probe, r) => {
@@ -235,18 +395,41 @@ impl Writer {
                     _ => Probe::Unknown,
                 };
                 match pack_put::after_exists(probe, u32::from(self.failed)) {
-                    PutVerdict::Stored => self.at(Wpc::Claims { tok: None, claimed: false }),
+                    PutVerdict::Stored => self.at(Wpc::Claims {
+                        tok: None,
+                        claimed: false,
+                    }),
                     PutVerdict::Create => self.at(Wpc::Upload),
                     PutVerdict::Fail => abort(),
                 }
             }
-            (Wpc::Complete(_), Reply::PutOk { .. }) => self.at(Wpc::Claims { tok: None, claimed: false }),
+            (Wpc::Complete(_), Reply::PutOk { .. }) => self.at(Wpc::Claims {
+                tok: None,
+                claimed: false,
+            }),
             (Wpc::Complete(_), _) => abort(),
-            (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: Some(t), .. }) => {
-                self.at(Wpc::Claims { tok: Some(t.clone()), claimed: *claimed || !keys.is_empty() })
-            }
-            (Wpc::Claims { claimed, .. }, Reply::Listed { keys, next: None, .. }) => {
-                let slot = if *claimed || !keys.is_empty() { ClaimSlot::Claimed } else { ClaimSlot::Free };
+            (
+                Wpc::Claims { claimed, .. },
+                Reply::Listed {
+                    keys,
+                    next: Some(t),
+                    ..
+                },
+            ) => self.at(Wpc::Claims {
+                tok: Some(t.clone()),
+                claimed: *claimed || !keys.is_empty(),
+            }),
+            (
+                Wpc::Claims { claimed, .. },
+                Reply::Listed {
+                    keys, next: None, ..
+                },
+            ) => {
+                let slot = if *claimed || !keys.is_empty() {
+                    ClaimSlot::Claimed
+                } else {
+                    ClaimSlot::Free
+                };
                 let max = match self.job() {
                     Some(Job::Add(ids)) => ids.len() as u32,
                     _ => 1,
@@ -264,21 +447,45 @@ impl Writer {
                 match gcl::head_verdict(present, u32::from(absent)) {
                     HeadVerdict::Commit => self.at(Wpc::Lock),
                     // The pack was deleted between its upload and the listing: upload it again under the same marker.
-                    HeadVerdict::Reupload => Writer { absent, failed: 0, pc: Wpc::Upload, ..self.clone() },
+                    HeadVerdict::Reupload => Writer {
+                        absent,
+                        failed: 0,
+                        pc: Wpc::Upload,
+                        ..self.clone()
+                    },
                     HeadVerdict::GiveUp => abort(),
                 }
             }
             (Wpc::Head, _) => abort(),
-            (Wpc::Release(After::Fresh), _) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
+            (Wpc::Release(After::Fresh), _) => Writer {
+                attempt: self.attempt + 1,
+                failed: 0,
+                absent: 0,
+                pc: Wpc::Marker,
+                ..self.clone()
+            },
             (Wpc::Release(After::Abort), _) => self.next_job(),
-            (Wpc::Clock { gate }, Reply::Got { body: Body::Clock(t), .. }) => {
+            (
+                Wpc::Clock { gate },
+                Reply::Got {
+                    body: Body::Clock(t),
+                    ..
+                },
+            ) => {
                 // `bless_may_publish_at`: the kernel's `scratch_marker_expired` over the scratch's token and the time read.
                 if gcl::scratch_marker_expired(bless_token(self.token), instant(*t)) {
-                    return Reacted { to: abort(), note: None };
+                    return Reacted {
+                        to: abort(),
+                        note: None,
+                    };
                 }
                 match gate {
                     None => self.at(Wpc::CommitGet),
-                    Some((etag, packs, plain)) => self.at(Wpc::CommitPut { etag: *etag, packs: *packs, plain: *plain }),
+                    Some((etag, packs, plain)) => self.at(Wpc::CommitPut {
+                        etag: *etag,
+                        packs: *packs,
+                        plain: *plain,
+                    }),
                 }
             }
             (Wpc::Clock { .. }, _) => abort(),
@@ -288,16 +495,27 @@ impl Writer {
                 let ours = bit(self.pack());
                 let slot = match body {
                     Body::BaseClaim(t) => Slot::Claimed(bless_token(*t)),
-                    Body::Manifest { packs, .. } => Slot::Base { same: *packs == ours },
+                    Body::Manifest { packs, .. } => Slot::Base {
+                        same: *packs == ours,
+                    },
                     _ => return abort().into(),
                 };
                 match pb::bless_put(slot, Some(bless_token(self.token))) {
                     put @ (Put::IfMatchClaim | Put::Overwrite) => {
                         let plain = put == Put::Overwrite;
                         if self.scratch == Some(Gate::BeforePut) {
-                            return Reacted { to: self.at(Wpc::Clock { gate: Some((*etag, ours, plain)) }), note: None };
+                            return Reacted {
+                                to: self.at(Wpc::Clock {
+                                    gate: Some((*etag, ours, plain)),
+                                }),
+                                note: None,
+                            };
                         }
-                        self.at(Wpc::CommitPut { etag: *etag, packs: ours, plain })
+                        self.at(Wpc::CommitPut {
+                            etag: *etag,
+                            packs: ours,
+                            plain,
+                        })
                     }
                     Put::AlreadyThere => return self.ack(),
                     Put::Conflict | Put::Refused | Put::CreateOnly => abort(),
@@ -305,13 +523,25 @@ impl Writer {
             }
             (Wpc::CommitGet, Reply::NotFound) if self.scratch.is_some() => {
                 // `Slot::Free`: the claim is gone. Nothing is written, and the bless fails visibly.
-                debug_assert_eq!(pb::bless_put(Slot::Free, Some(bless_token(self.token))), Put::Refused);
+                debug_assert_eq!(
+                    pb::bless_put(Slot::Free, Some(bless_token(self.token))),
+                    Put::Refused
+                );
                 abort()
             }
-            (Wpc::CommitGet, Reply::Got { etag, body: Body::Manifest { packs, fence } }) => {
+            (
+                Wpc::CommitGet,
+                Reply::Got {
+                    etag,
+                    body: Body::Manifest { packs, fence },
+                },
+            ) => {
                 if *fence > self.token {
                     // Fenced out by a newer holder: nothing it publishes counts. (E-fence)
-                    return Reacted { to: if add { abort() } else { self.next_job() }, note: None };
+                    return Reacted {
+                        to: if add { abort() } else { self.next_job() },
+                        note: None,
+                    };
                 }
                 let target = match self.job() {
                     Some(Job::Add(_)) => packs | bit(self.pack()),
@@ -322,12 +552,25 @@ impl Writer {
                     // Already published (an earlier attempt's answer was lost): acknowledge.
                     return self.ack();
                 }
-                self.at(Wpc::CommitPut { etag: *etag, packs: target, plain: false })
+                self.at(Wpc::CommitPut {
+                    etag: *etag,
+                    packs: target,
+                    plain: false,
+                })
             }
-            (Wpc::CommitGet, Reply::NotFound) => if add { abort() } else { self.next_job() },
+            (Wpc::CommitGet, Reply::NotFound) => {
+                if add {
+                    abort()
+                } else {
+                    self.next_job()
+                }
+            }
             (Wpc::CommitGet, _) => self.at(Wpc::CommitGet),
             (Wpc::CommitPut { .. }, Reply::PutOk { .. }) => return self.ack(),
-            (Wpc::CommitPut { .. }, _) => Writer { refused: self.scratch.is_some() || self.refused, ..self.at(Wpc::CommitGet) },
+            (Wpc::CommitPut { .. }, _) => Writer {
+                refused: self.scratch.is_some() || self.refused,
+                ..self.at(Wpc::CommitGet)
+            },
             (Wpc::Finish, _) => self.next_job(),
             (Wpc::Start, _) | (Wpc::Lock, _) => self.clone(),
         };
@@ -336,8 +579,20 @@ impl Writer {
 
     fn ack(&self) -> Reacted<Writer> {
         match self.job() {
-            Some(Job::Add(_)) => Reacted { to: self.at(Wpc::Finish), note: Some(Note::Acked { vol: self.vol, packs: bit(self.pack()) }) },
-            Some(Job::Drop(rm)) => Reacted { to: self.next_job(), note: Some(Note::Dropped { vol: self.vol, packs: *rm }) },
+            Some(Job::Add(_)) => Reacted {
+                to: self.at(Wpc::Finish),
+                note: Some(Note::Acked {
+                    vol: self.vol,
+                    packs: bit(self.pack()),
+                }),
+            },
+            Some(Job::Drop(rm)) => Reacted {
+                to: self.next_job(),
+                note: Some(Note::Dropped {
+                    vol: self.vol,
+                    packs: *rm,
+                }),
+            },
             None => self.clone().into(),
         }
     }
@@ -346,16 +601,30 @@ impl Writer {
         match &self.pc {
             // A probe that answers nothing usable is `Probe::Unknown`.
             Wpc::Probe => match pack_put::after_exists(Probe::Unknown, u32::from(self.failed)) {
-                PutVerdict::Stored => self.at(Wpc::Claims { tok: None, claimed: false }),
+                PutVerdict::Stored => self.at(Wpc::Claims {
+                    tok: None,
+                    claimed: false,
+                }),
                 PutVerdict::Create => self.at(Wpc::Upload),
                 PutVerdict::Fail => self.at(Wpc::Release(After::Abort)),
             },
-            Wpc::Marker | Wpc::Upload | Wpc::Complete(_) | Wpc::Claims { .. } | Wpc::Head | Wpc::Clock { .. } => self.at(Wpc::Release(After::Abort)),
+            Wpc::Marker
+            | Wpc::Upload
+            | Wpc::Complete(_)
+            | Wpc::Claims { .. }
+            | Wpc::Head
+            | Wpc::Clock { .. } => self.at(Wpc::Release(After::Abort)),
             // The claim PUT's answer is lost: production re-reads and adopts a landed claim; the model ends the bless (the claim stands, and is reaped).
             Wpc::Claim => self.next_job(),
             // The answer is lost: read the head again; if the commit landed it is there, else it is retried.
             Wpc::CommitGet | Wpc::CommitPut { .. } => self.at(Wpc::CommitGet),
-            Wpc::Release(After::Fresh) => Writer { attempt: self.attempt + 1, failed: 0, absent: 0, pc: Wpc::Marker, ..self.clone() },
+            Wpc::Release(After::Fresh) => Writer {
+                attempt: self.attempt + 1,
+                failed: 0,
+                absent: 0,
+                pc: Wpc::Marker,
+                ..self.clone()
+            },
             Wpc::Release(After::Abort) | Wpc::Finish => self.next_job(),
             Wpc::Start | Wpc::Lock => self.clone(),
         }
@@ -363,8 +632,21 @@ impl Writer {
 
     fn restart(&self) -> Writer {
         // The flush in flight is abandoned: an upload's pack id is never reused; a drop is retried.
-        let base = if matches!(self.job(), Some(Job::Add(_))) { self.next_job() } else { Writer { attempt: 0, failed: 0, absent: 0, pc: Wpc::Start, ..self.clone() } };
-        Writer { token: self.token + 1, ..base }
+        let base = if matches!(self.job(), Some(Job::Add(_))) {
+            self.next_job()
+        } else {
+            Writer {
+                attempt: 0,
+                failed: 0,
+                absent: 0,
+                pc: Wpc::Start,
+                ..self.clone()
+            }
+        };
+        Writer {
+            token: self.token + 1,
+            ..base
+        }
     }
 
     fn holds(&self) -> PackSet {
@@ -406,37 +688,89 @@ pub struct Forker {
 
 impl Forker {
     pub fn new(src: Key, child: u8) -> Role {
-        Role::Forker(Forker { after: None, src, child, ok: false, pc: Fpc::Start, read: 0, packs: 0, put: 0, blind: false })
+        Role::Forker(Forker {
+            after: None,
+            src,
+            child,
+            ok: false,
+            pc: Fpc::Start,
+            read: 0,
+            packs: 0,
+            put: 0,
+            blind: false,
+        })
     }
     fn at(&self, pc: Fpc) -> Forker {
         Forker { pc, ..self.clone() }
     }
     fn done(&self) -> Forker {
-        Forker { pc: Fpc::Done, packs: 0, ..self.clone() }
+        Forker {
+            pc: Fpc::Done,
+            packs: 0,
+            ..self.clone()
+        }
     }
     fn moves(&self) -> Vec<Move<Forker>> {
         match &self.pc {
-            Fpc::Start => vec![Move::call(Site::ForkSourceGet, Op::Get { key: self.src }, self.clone())],
+            Fpc::Start => vec![Move::call(
+                Site::ForkSourceGet,
+                Op::Get { key: self.src },
+                self.clone(),
+            )],
             Fpc::Put => vec![Move::call(
                 Site::ForkChildPut,
-                Op::Put { key: Key::manifest(self.child), body: Body::Manifest { packs: self.packs, fence: 0 }, cond: Cond::Create },
+                Op::Put {
+                    key: Key::manifest(self.child),
+                    body: Body::Manifest {
+                        packs: self.packs,
+                        fence: 0,
+                    },
+                    cond: Cond::Create,
+                },
                 self.clone(),
             )],
             // The HEAD finds the source with its ETag, or the store gives none (`ObjectMeta::e_tag` is an `Option`; `head_fork_source` returns `Some(None)`).
             Fpc::Recheck if !self.blind => vec![
                 Move::call(Site::ForkRecheck, Op::Get { key: self.src }, self.clone()),
-                Move::call(Site::ForkRecheck, Op::Get { key: self.src }, Forker { blind: true, ..self.clone() }),
+                Move::call(
+                    Site::ForkRecheck,
+                    Op::Get { key: self.src },
+                    Forker {
+                        blind: true,
+                        ..self.clone()
+                    },
+                ),
             ],
-            Fpc::Recheck => vec![Move::call(Site::ForkRecheck, Op::Get { key: self.src }, self.clone())],
-            Fpc::Rollback { etag } => vec![Move::call(Site::ForkRollback, Op::DeleteIfMatch { key: Key::manifest(self.child), etag: *etag }, self.clone())],
+            Fpc::Recheck => vec![Move::call(
+                Site::ForkRecheck,
+                Op::Get { key: self.src },
+                self.clone(),
+            )],
+            Fpc::Rollback { etag } => vec![Move::call(
+                Site::ForkRollback,
+                Op::DeleteIfMatch {
+                    key: Key::manifest(self.child),
+                    etag: *etag,
+                },
+                self.clone(),
+            )],
             Fpc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Forker {
         match (&self.pc, reply) {
-            (Fpc::Start, Reply::Got { etag, body }) => Forker { read: *etag, packs: body.names(), pc: Fpc::Put, ..self.clone() },
+            (Fpc::Start, Reply::Got { etag, body }) => Forker {
+                read: *etag,
+                packs: body.names(),
+                pc: Fpc::Put,
+                ..self.clone()
+            },
             (Fpc::Start, _) => self.done(),
-            (Fpc::Put, Reply::PutOk { etag }) => Forker { put: *etag, pc: Fpc::Recheck, ..self.clone() },
+            (Fpc::Put, Reply::PutOk { etag }) => Forker {
+                put: *etag,
+                pc: Fpc::Recheck,
+                ..self.clone()
+            },
             (Fpc::Put, _) => self.done(),
             (Fpc::Recheck, r) => {
                 // The read production builds, by the same function (`copy_verdict::fork_source_read`). A version is the string of its etag.
@@ -445,9 +779,19 @@ impl Forker {
                     Reply::Got { etag, .. } => Some((!self.blind).then(|| format!("v{etag}"))),
                     _ => None,
                 };
-                let read = copy_verdict::fork_source_read(Some(&version), &now, copy_verdict::SourceHead::Present { inc: 1, purging: false });
+                let read = copy_verdict::fork_source_read(
+                    Some(&version),
+                    &now,
+                    copy_verdict::SourceHead::Present {
+                        inc: 1,
+                        purging: false,
+                    },
+                );
                 match copy_verdict::copy_verdict(Via::Snapshot, Phase::Recheck, read) {
-                    copy_verdict::Verdict::Commit => Forker { ok: true, ..self.done() },
+                    copy_verdict::Verdict::Commit => Forker {
+                        ok: true,
+                        ..self.done()
+                    },
                     copy_verdict::Verdict::Refuse(_) => self.at(Fpc::Rollback { etag: self.put }),
                 }
             }
@@ -509,11 +853,28 @@ impl Cutter {
         Cutter::with(vol, snap, CutOrder::Production)
     }
     pub fn with(vol: u8, snap: u8, order: CutOrder) -> Role {
-        let pc = if order == CutOrder::Unlocked { Cpc::SourceGet } else { Cpc::Lock };
-        Role::Cutter(Cutter { after: None, ok: false, vol, snap, pc, packs: 0, order, bumped: false })
+        let pc = if order == CutOrder::Unlocked {
+            Cpc::SourceGet
+        } else {
+            Cpc::Lock
+        };
+        Role::Cutter(Cutter {
+            after: None,
+            ok: false,
+            vol,
+            snap,
+            pc,
+            packs: 0,
+            order,
+            bumped: false,
+        })
     }
     fn done(&self) -> Cutter {
-        Cutter { pc: Cpc::Done, packs: 0, ..self.clone() }
+        Cutter {
+            pc: Cpc::Done,
+            packs: 0,
+            ..self.clone()
+        }
     }
     fn at(&self, pc: Cpc) -> Cutter {
         Cutter { pc, ..self.clone() }
@@ -523,32 +884,84 @@ impl Cutter {
         gc_hop::epoch_token(u64::from(self.snap)) as u8
     }
     fn epoch_put(&self) -> Op {
-        Op::Put { key: Key::epoch(), body: Body::Epoch(self.token()), cond: Cond::Overwrite }
+        Op::Put {
+            key: Key::epoch(),
+            body: Body::Epoch(self.token()),
+            cond: Cond::Overwrite,
+        }
     }
     fn moves(&self) -> Vec<Move<Cutter>> {
         match self.pc {
-            Cpc::Lock => vec![Move::local(Site::CutFlushLock, format!("take volume {}'s flush lock", self.vol), self.at(Cpc::SourceGet))],
-            Cpc::SourceGet => vec![Move::call(Site::CutSourceGet, Op::Get { key: Key::manifest(self.vol) }, self.clone())],
-            Cpc::SnapshotPut => vec![Move::call(
-                Site::CutSnapshotPut,
-                Op::Put { key: Key::snapshot(self.snap), body: Body::Snapshot { packs: self.packs }, cond: Cond::Create },
+            Cpc::Lock => vec![Move::local(
+                Site::CutFlushLock,
+                format!("take volume {}'s flush lock", self.vol),
+                self.at(Cpc::SourceGet),
+            )],
+            Cpc::SourceGet => vec![Move::call(
+                Site::CutSourceGet,
+                Op::Get {
+                    key: Key::manifest(self.vol),
+                },
                 self.clone(),
             )],
-            Cpc::EpochPut => vec![Move::call(Site::CutEpochPut, self.epoch_put(), self.clone())],
-            Cpc::TakeBack => vec![Move::call(Site::CutTakeBack, Op::Delete { key: Key::snapshot(self.snap) }, self.clone())],
+            Cpc::SnapshotPut => vec![Move::call(
+                Site::CutSnapshotPut,
+                Op::Put {
+                    key: Key::snapshot(self.snap),
+                    body: Body::Snapshot { packs: self.packs },
+                    cond: Cond::Create,
+                },
+                self.clone(),
+            )],
+            Cpc::EpochPut => vec![Move::call(
+                Site::CutEpochPut,
+                self.epoch_put(),
+                self.clone(),
+            )],
+            Cpc::TakeBack => vec![Move::call(
+                Site::CutTakeBack,
+                Op::Delete {
+                    key: Key::snapshot(self.snap),
+                },
+                self.clone(),
+            )],
             Cpc::Done => vec![],
         }
     }
     fn on_reply(&self, reply: &Reply) -> Cutter {
         match (self.pc, reply) {
             (Cpc::SourceGet, Reply::Got { body, .. }) => {
-                let pc = if self.order == CutOrder::BumpBeforeLand { Cpc::EpochPut } else { Cpc::SnapshotPut };
-                Cutter { pc, packs: body.names(), ..self.clone() }
+                let pc = if self.order == CutOrder::BumpBeforeLand {
+                    Cpc::EpochPut
+                } else {
+                    Cpc::SnapshotPut
+                };
+                Cutter {
+                    pc,
+                    packs: body.names(),
+                    ..self.clone()
+                }
             }
-            (Cpc::EpochPut, Reply::PutOk { .. }) if self.order == CutOrder::BumpBeforeLand && !self.bumped => Cutter { bumped: true, pc: Cpc::SnapshotPut, ..self.clone() },
-            (Cpc::SnapshotPut, Reply::PutOk { .. }) if self.order == CutOrder::BumpBeforeLand => Cutter { ok: true, ..self.done() },
+            (Cpc::EpochPut, Reply::PutOk { .. })
+                if self.order == CutOrder::BumpBeforeLand && !self.bumped =>
+            {
+                Cutter {
+                    bumped: true,
+                    pc: Cpc::SnapshotPut,
+                    ..self.clone()
+                }
+            }
+            (Cpc::SnapshotPut, Reply::PutOk { .. }) if self.order == CutOrder::BumpBeforeLand => {
+                Cutter {
+                    ok: true,
+                    ..self.done()
+                }
+            }
             (Cpc::SnapshotPut, Reply::PutOk { .. }) => self.at(Cpc::EpochPut),
-            (Cpc::EpochPut, Reply::PutOk { .. }) => Cutter { ok: true, ..self.done() },
+            (Cpc::EpochPut, Reply::PutOk { .. }) => Cutter {
+                ok: true,
+                ..self.done()
+            },
             (Cpc::EpochPut, _) => self.at(Cpc::TakeBack),
             (Cpc::TakeBack, _) => self.done(),
             _ => self.done(),
@@ -562,7 +975,8 @@ impl Cutter {
         }
     }
     fn holds_lock(&self) -> Option<u8> {
-        (self.order != CutOrder::Unlocked && !matches!(self.pc, Cpc::Lock | Cpc::Done)).then_some(self.vol)
+        (self.order != CutOrder::Unlocked && !matches!(self.pc, Cpc::Lock | Cpc::Done))
+            .then_some(self.vol)
     }
     fn wants_lock(&self) -> Option<u8> {
         (self.pc == Cpc::Lock).then_some(self.vol)
@@ -580,7 +994,11 @@ impl Purger {
     /// Deletes the manifest, then the definition (`purge_s3_state`). A purge deletes no snapshot object and no pack (D13): the collector is the
     /// only deleter of either, so a snapshot outlives its volume's purge.
     pub fn new(vol: u8) -> Role {
-        Role::Purger(Purger { after: None, vol, i: 0 })
+        Role::Purger(Purger {
+            after: None,
+            vol,
+            i: 0,
+        })
     }
     fn step(&self) -> Option<(Site, Key)> {
         match self.i {
@@ -590,11 +1008,20 @@ impl Purger {
         }
     }
     fn moves(&self) -> Vec<Move<Purger>> {
-        self.step().map(|(site, key)| Move::call(site, Op::Delete { key }, self.clone())).into_iter().collect()
+        self.step()
+            .map(|(site, key)| Move::call(site, Op::Delete { key }, self.clone()))
+            .into_iter()
+            .collect()
     }
     fn on_reply(&self) -> Reacted<Purger> {
-        let to = Purger { i: self.i + 1, ..self.clone() };
-        Reacted { to, note: (self.i == 0).then_some(Note::Purged { vol: self.vol }) }
+        let to = Purger {
+            i: self.i + 1,
+            ..self.clone()
+        };
+        Reacted {
+            to,
+            note: (self.i == 0).then_some(Note::Purged { vol: self.vol }),
+        }
     }
 }
 
@@ -640,21 +1067,41 @@ struct Scan {
 
 impl Scan {
     fn new(packs: impl IntoIterator<Item = u8>) -> Scan {
-        Scan { prev: None, listing: None, unread: BTreeSet::new(), complete: true, flags: packs.into_iter().map(|p| (p, (false, false))).collect(), reads: BTreeMap::new() }
+        Scan {
+            prev: None,
+            listing: None,
+            unread: BTreeSet::new(),
+            complete: true,
+            flags: packs.into_iter().map(|p| (p, (false, false))).collect(),
+            reads: BTreeMap::new(),
+        }
     }
 
     fn done(&self) -> bool {
         // A root that cannot be read ends the scans; else the kernel says no class is left.
-        self.listing.is_none() && (!self.complete || gcl::scan_after(Kind::Pack, self.prev.map(R::kernel)).is_none())
+        self.listing.is_none()
+            && (!self.complete || gcl::scan_after(Kind::Pack, self.prev.map(R::kernel)).is_none())
     }
 
     fn moves(&self) -> Vec<(Site, Option<Op>, String, Scan)> {
         let mut out = Vec::new();
         match &self.listing {
             None => {
-                if let Some(root) = gcl::scan_after(Kind::Pack, self.prev.map(R::kernel)).filter(|_| self.complete).map(R::of) {
-                    let to = Scan { prev: Some(root), listing: Some((root, None, false)), ..self.clone() };
-                    out.push((Site::GcScanAfter, None, format!("scan_after -> {root:?}"), to));
+                if let Some(root) = gcl::scan_after(Kind::Pack, self.prev.map(R::kernel))
+                    .filter(|_| self.complete)
+                    .map(R::of)
+                {
+                    let to = Scan {
+                        prev: Some(root),
+                        listing: Some((root, None, false)),
+                        ..self.clone()
+                    };
+                    out.push((
+                        Site::GcScanAfter,
+                        None,
+                        format!("scan_after -> {root:?}"),
+                        to,
+                    ));
                 }
             }
             Some((root, tok, exhausted)) => {
@@ -663,16 +1110,36 @@ impl Scan {
                     R::Manifests => (Site::GcListManifests, Class::Manifest),
                 };
                 if !exhausted {
-                    out.push((site, Some(Op::ListPage { prefix: Prefix::class(class), token: tok.clone() }), String::new(), self.clone()));
+                    out.push((
+                        site,
+                        Some(Op::ListPage {
+                            prefix: Prefix::class(class),
+                            token: tok.clone(),
+                        }),
+                        String::new(),
+                        self.clone(),
+                    ));
                 }
                 for k in &self.unread {
                     let mut to = self.clone();
                     to.unread.remove(k);
-                    let site = if *root == R::Snapshots { Site::GcGetSnapshot } else { Site::GcGetManifest };
+                    let site = if *root == R::Snapshots {
+                        Site::GcGetSnapshot
+                    } else {
+                        Site::GcGetManifest
+                    };
                     out.push((site, Some(Op::Get { key: *k }), String::new(), to));
                 }
                 if *exhausted && self.unread.is_empty() {
-                    out.push((Site::GcScanAfter, None, format!("{root:?} done"), Scan { listing: None, ..self.clone() }));
+                    out.push((
+                        Site::GcScanAfter,
+                        None,
+                        format!("{root:?} done"),
+                        Scan {
+                            listing: None,
+                            ..self.clone()
+                        },
+                    ));
                 }
             }
         }
@@ -739,7 +1206,19 @@ enum ClaimStep {
 
 impl Mb {
     fn new(pack: u8, reap: bool) -> Mb {
-        Mb { pack, tok: None, listed: false, keys: vec![], j: 0, def_stage: false, blocking: false, reclaim: vec![], failed: false, reap, claim: None }
+        Mb {
+            pack,
+            tok: None,
+            listed: false,
+            keys: vec![],
+            j: 0,
+            def_stage: false,
+            blocking: false,
+            reclaim: vec![],
+            failed: false,
+            reap,
+            claim: None,
+        }
     }
     fn finished(&self) -> bool {
         self.failed || (self.listed && self.j >= self.keys.len())
@@ -753,18 +1232,45 @@ impl Mb {
             None
         } else if let Some(step) = self.claim {
             Some(match step {
-                ClaimStep::Get => (Site::GcBaseClaimGet, Op::Get { key: Key::manifest(BLESS_BASE) }),
-                ClaimStep::Delete { etag } => (Site::GcBaseClaimReap, Op::DeleteIfMatch { key: Key::manifest(BLESS_BASE), etag }),
+                ClaimStep::Get => (
+                    Site::GcBaseClaimGet,
+                    Op::Get {
+                        key: Key::manifest(BLESS_BASE),
+                    },
+                ),
+                ClaimStep::Delete { etag } => (
+                    Site::GcBaseClaimReap,
+                    Op::DeleteIfMatch {
+                        key: Key::manifest(BLESS_BASE),
+                        etag,
+                    },
+                ),
             })
         } else if self.listed && self.keys[self.j].b == SCRATCH_VOL {
             // A scratch's marker has no manifest to stamp it (`stamp_source` = Nowhere): only the time decides.
             Some((Site::GcClockGet, Op::Get { key: Key::clock() }))
         } else if !self.listed {
-            Some((Site::GcMarkersList, Op::ListPage { prefix: Prefix::of(Class::Marker, self.pack), token: self.tok.clone() }))
+            Some((
+                Site::GcMarkersList,
+                Op::ListPage {
+                    prefix: Prefix::of(Class::Marker, self.pack),
+                    token: self.tok.clone(),
+                },
+            ))
         } else if self.def_stage {
-            Some((Site::GcMarkerDefGet, Op::Get { key: Key::def(self.keys[self.j].b) }))
+            Some((
+                Site::GcMarkerDefGet,
+                Op::Get {
+                    key: Key::def(self.keys[self.j].b),
+                },
+            ))
         } else {
-            Some((Site::GcMarkerStampGet, Op::Get { key: Key::manifest(self.keys[self.j].b) }))
+            Some((
+                Site::GcMarkerStampGet,
+                Op::Get {
+                    key: Key::manifest(self.keys[self.j].b),
+                },
+            ))
         }
     }
     fn on_reply(&mut self, reply: Option<&Reply>) {
@@ -801,7 +1307,10 @@ impl Mb {
                     }
                 }
                 // No claim there: nothing of this scratch's to delete.
-                (ClaimStep::Get, Some(Reply::NotFound)) => done(self, pb::reap_verdict(Slot::Free, bless_token(k.c)) == Reap::Leave),
+                (ClaimStep::Get, Some(Reply::NotFound)) => done(
+                    self,
+                    pb::reap_verdict(Slot::Free, bless_token(k.c)) == Reap::Leave,
+                ),
                 (ClaimStep::Delete { .. }, Some(Reply::CondDeleted(true))) => done(self, true),
                 // The version changed under the delete (the base landed, or another bless took the name): the marker stays, the next pass reads again.
                 (ClaimStep::Delete { .. }, Some(Reply::CondDeleted(false))) => done(self, false),
@@ -810,9 +1319,22 @@ impl Mb {
             return;
         }
         match (self.listed, self.def_stage, reply) {
-            (true, _, Some(Reply::Got { body: Body::Clock(t), .. })) if self.keys[self.j].b == SCRATCH_VOL => {
+            (
+                true,
+                _,
+                Some(Reply::Got {
+                    body: Body::Clock(t),
+                    ..
+                }),
+            ) if self.keys[self.j].b == SCRATCH_VOL => {
                 let k = self.keys[self.j];
-                if gcl::marker_reclaimable_at(None, Holder::Scratch, Def::Found, (bless_token(k.c), 0), instant(*t)) {
+                if gcl::marker_reclaimable_at(
+                    None,
+                    Holder::Scratch,
+                    Def::Found,
+                    (bless_token(k.c), 0),
+                    instant(*t),
+                ) {
                     if self.reap {
                         // The claim goes before the marker.
                         self.claim = Some(ClaimStep::Get);
@@ -830,7 +1352,14 @@ impl Mb {
                 self.tok = next.clone();
                 self.listed = next.is_none();
             }
-            (true, false, Some(Reply::Got { body: Body::Manifest { fence, .. }, .. })) => verdict(self, Some((u64::from(*fence), 0)), Def::Found),
+            (
+                true,
+                false,
+                Some(Reply::Got {
+                    body: Body::Manifest { fence, .. },
+                    ..
+                }),
+            ) => verdict(self, Some((u64::from(*fence), 0)), Def::Found),
             (true, false, Some(Reply::NotFound)) => self.def_stage = true,
             (true, true, Some(Reply::Got { .. })) => verdict(self, None, Def::Found),
             (true, true, Some(Reply::NotFound)) => verdict(self, None, Def::Absent),
@@ -859,14 +1388,26 @@ enum FinalSt {
 enum Ph {
     ListChunks(Option<ListToken>),
     Scan1(Scan),
-    Decide { queue: Vec<u8>, mb: Option<Mb> },
-    Claim { i: usize, st: ClaimSt, own: bool, blocking: bool, reclaim: Vec<Key> },
+    Decide {
+        queue: Vec<u8>,
+        mb: Option<Mb>,
+    },
+    Claim {
+        i: usize,
+        st: ClaimSt,
+        own: bool,
+        blocking: bool,
+        reclaim: Vec<Key>,
+    },
     /// The copy epoch is read: before the second scan's first LIST (production), or after its last read (`late`: `mut_hop_epoch_late`).
     Epoch(EpStage),
     Scan2(Scan),
     /// Theorem H's re-LIST of the manifests after the second scan's last read (`relist_manifests`).
     Relist(Relist),
-    Final { i: usize, st: FinalSt },
+    Final {
+        i: usize,
+        st: FinalSt,
+    },
     Done,
 }
 
@@ -890,7 +1431,12 @@ struct Relist {
 
 impl Relist {
     fn new(round: u32) -> Relist {
-        Relist { round, tok: None, listed: vec![], todo: None }
+        Relist {
+            round,
+            tok: None,
+            listed: vec![],
+            todo: None,
+        }
     }
 }
 
@@ -952,16 +1498,31 @@ impl Collector {
     fn moves(&self) -> Vec<Move<Collector>> {
         match &self.ph {
             Ph::ListChunks(tok) => {
-                vec![Move::call(Site::GcListChunks, Op::ListPage { prefix: Prefix::chunks(), token: tok.clone() }, self.clone())]
+                vec![Move::call(
+                    Site::GcListChunks,
+                    Op::ListPage {
+                        prefix: Prefix::chunks(),
+                        token: tok.clone(),
+                    },
+                    self.clone(),
+                )]
             }
             Ph::Scan1(s) | Ph::Scan2(s) => {
                 if s.done() {
-                    return vec![Move::local(Site::GcScanAfter, "scans done", self.after_scan(s))];
+                    return vec![Move::local(
+                        Site::GcScanAfter,
+                        "scans done",
+                        self.after_scan(s),
+                    )];
                 }
                 s.moves()
                     .into_iter()
                     .map(|(site, op, text, to)| {
-                        let ph = if matches!(self.ph, Ph::Scan1(_)) { Ph::Scan1(to) } else { Ph::Scan2(to) };
+                        let ph = if matches!(self.ph, Ph::Scan1(_)) {
+                            Ph::Scan1(to)
+                        } else {
+                            Ph::Scan2(to)
+                        };
                         match op {
                             Some(op) => Move::call(site, op, self.at(ph)),
                             None => Move::local(site, text, self.at(ph)),
@@ -976,39 +1537,96 @@ impl Collector {
                         let p = m.pack;
                         let rest = queue[1..].to_vec();
                         let to = self.decided(p, m.blocks(), rest);
-                        vec![Move::local(Site::GcAction, format!("markers_block(P{p}) -> blocked={}", m.blocks()), to)]
+                        vec![Move::local(
+                            Site::GcAction,
+                            format!("markers_block(P{p}) -> blocked={}", m.blocks()),
+                            to,
+                        )]
                     }
                 },
                 (None, Some(&p)) => {
                     let (in_m, in_s) = self.flags[&p];
                     let rest = queue[1..].to_vec();
                     if self.marked.contains(&p) && !in_m && !in_s {
-                        let ph = Ph::Decide { queue: queue.clone(), mb: Some(Mb::new(p, false)) };
-                        vec![Move::local(Site::GcMarkersList, format!("P{p} is unnamed and has a marker: markers_block"), self.at(ph))]
+                        let ph = Ph::Decide {
+                            queue: queue.clone(),
+                            mb: Some(Mb::new(p, false)),
+                        };
+                        vec![Move::local(
+                            Site::GcMarkersList,
+                            format!("P{p} is unnamed and has a marker: markers_block"),
+                            self.at(ph),
+                        )]
                     } else {
-                        vec![Move::local(Site::GcAction, format!("P{p} named_by(manifest={in_m}, snapshot={in_s})"), self.decided(p, self.marked.contains(&p), rest))]
+                        vec![Move::local(
+                            Site::GcAction,
+                            format!("P{p} named_by(manifest={in_m}, snapshot={in_s})"),
+                            self.decided(p, self.marked.contains(&p), rest),
+                        )]
                     }
                 }
-                (None, None) => vec![Move::local(Site::GcAction, "every listed pack decided", self.after_decide())],
+                (None, None) => vec![Move::local(
+                    Site::GcAction,
+                    "every listed pack decided",
+                    self.after_decide(),
+                )],
             },
-            Ph::Claim { i, st, own, blocking, reclaim } => {
+            Ph::Claim {
+                i,
+                st,
+                own,
+                blocking,
+                reclaim,
+            } => {
                 let p = self.to_claim[*i];
                 match st {
-                    ClaimSt::Put => vec![Move::call(Site::GcClaimPut, Op::Put { key: Key::claim(p, self.token), body: Body::Claim, cond: Cond::Create }, self.clone())],
-                    ClaimSt::TakeBack => vec![Move::call(Site::GcClaimTakeBack, Op::Delete { key: Key::claim(p, self.token) }, self.clone())],
+                    ClaimSt::Put => vec![Move::call(
+                        Site::GcClaimPut,
+                        Op::Put {
+                            key: Key::claim(p, self.token),
+                            body: Body::Claim,
+                            cond: Cond::Create,
+                        },
+                        self.clone(),
+                    )],
+                    ClaimSt::TakeBack => vec![Move::call(
+                        Site::GcClaimTakeBack,
+                        Op::Delete {
+                            key: Key::claim(p, self.token),
+                        },
+                        self.clone(),
+                    )],
                     ClaimSt::Markers(m) => match m.moves() {
                         Some((site, op)) => vec![Move::call(site, op, self.clone())],
                         None => {
-                            let ph = Ph::Claim { i: *i, st: ClaimSt::Reclaim { j: 0 }, own: *own, blocking: m.blocks(), reclaim: m.reclaim.clone() };
-                            vec![Move::local(Site::GcMarkerReclaimable, format!("markers_block(P{p}) -> blocking={}", m.blocks()), self.at(ph))]
+                            let ph = Ph::Claim {
+                                i: *i,
+                                st: ClaimSt::Reclaim { j: 0 },
+                                own: *own,
+                                blocking: m.blocks(),
+                                reclaim: m.reclaim.clone(),
+                            };
+                            vec![Move::local(
+                                Site::GcMarkerReclaimable,
+                                format!("markers_block(P{p}) -> blocking={}", m.blocks()),
+                                self.at(ph),
+                            )]
                         }
                     },
                     ClaimSt::Reclaim { j } => match reclaim.get(*j) {
-                        Some(k) => vec![Move::call(Site::GcReclaimMarkerDelete, Op::Delete { key: *k }, self.clone())],
+                        Some(k) => vec![Move::call(
+                            Site::GcReclaimMarkerDelete,
+                            Op::Delete { key: *k },
+                            self.clone(),
+                        )],
                         None => {
                             let mut c = self.clone();
                             c.claimed.push((p, *own, *blocking));
-                            vec![Move::local(Site::GcClaimPut, format!("P{p} claimed={own} blocking={blocking}"), c.next_claim(*i))]
+                            vec![Move::local(
+                                Site::GcClaimPut,
+                                format!("P{p} claimed={own} blocking={blocking}"),
+                                c.next_claim(*i),
+                            )]
                         }
                     },
                 }
@@ -1019,35 +1637,82 @@ impl Collector {
                 match st {
                     FinalSt::Decide => {
                         let d = gcl::delete_decision(own, blocking, in_m, in_s, self.complete2);
-                        let ph = if d == FinalAction::Delete { Ph::Final { i: *i, st: FinalSt::Delete } } else { Ph::Final { i: *i, st: FinalSt::Clear } };
+                        let ph = if d == FinalAction::Delete {
+                            Ph::Final {
+                                i: *i,
+                                st: FinalSt::Delete,
+                            }
+                        } else {
+                            Ph::Final {
+                                i: *i,
+                                st: FinalSt::Clear,
+                            }
+                        };
                         vec![Move::local(
                             Site::GcDeleteDecision,
-                            format!("P{p}: delete_decision(claimed={own}, blocking={blocking}, in_manifest={in_m}, in_snapshot={in_s}, complete={}) -> {d:?}", self.complete2),
+                            format!(
+                                "P{p}: delete_decision(claimed={own}, blocking={blocking}, in_manifest={in_m}, in_snapshot={in_s}, complete={}) -> {d:?}",
+                                self.complete2
+                            ),
                             self.at(ph),
                         )]
                     }
-                    FinalSt::Delete => vec![Move::call(Site::GcDeletePack, Op::Delete { key: Key::chunk(p) }, self.clone())],
+                    FinalSt::Delete => vec![Move::call(
+                        Site::GcDeletePack,
+                        Op::Delete { key: Key::chunk(p) },
+                        self.clone(),
+                    )],
                     FinalSt::Clear => {
-                        if own && gcl::claim_removable(u64::from(self.token), u64::from(self.token), false) {
-                            vec![Move::call(Site::GcClearClaim, Op::Delete { key: Key::claim(p, self.token) }, self.clone())]
+                        if own
+                            && gcl::claim_removable(
+                                u64::from(self.token),
+                                u64::from(self.token),
+                                false,
+                            )
+                        {
+                            vec![Move::call(
+                                Site::GcClearClaim,
+                                Op::Delete {
+                                    key: Key::claim(p, self.token),
+                                },
+                                self.clone(),
+                            )]
                         } else {
-                            vec![Move::local(Site::GcClearClaim, "no own claim to clear", self.next_final(*i))]
+                            vec![Move::local(
+                                Site::GcClearClaim,
+                                "no own claim to clear",
+                                self.next_final(*i),
+                            )]
                         }
                     }
                 }
             }
-            Ph::Epoch(_) => vec![Move::call(Site::GcEpochGet, Op::Get { key: Key::epoch() }, self.clone())],
+            Ph::Epoch(_) => vec![Move::call(
+                Site::GcEpochGet,
+                Op::Get { key: Key::epoch() },
+                self.clone(),
+            )],
             Ph::Relist(r) => match &r.todo {
                 None => vec![Move::call(
                     Site::GcRelistList,
-                    Op::ListPage { prefix: Prefix::class(Class::Manifest), token: r.tok.clone() },
+                    Op::ListPage {
+                        prefix: Prefix::class(Class::Manifest),
+                        token: r.tok.clone(),
+                    },
                     self.clone(),
                 )],
                 Some(todo) => {
-                    let mut out: Vec<Move<Collector>> = todo.iter().map(|k| Move::call(Site::GcReread, Op::Get { key: *k }, self.clone())).collect();
+                    let mut out: Vec<Move<Collector>> = todo
+                        .iter()
+                        .map(|k| Move::call(Site::GcReread, Op::Get { key: *k }, self.clone()))
+                        .collect();
                     if todo.is_empty() {
                         let to = self.at(Ph::Relist(Relist::new(r.round + 1)));
-                        out.push(Move::local(Site::GcRelistList, format!("round {} read; LIST the manifests again", r.round), to));
+                        out.push(Move::local(
+                            Site::GcRelistList,
+                            format!("round {} read; LIST the manifests again", r.round),
+                            to,
+                        ));
                     }
                     out
                 }
@@ -1069,7 +1734,10 @@ impl Collector {
             .collect();
         match gc_hop::relist_next(todo.is_empty(), r.round) {
             gc_hop::RelistStep::Done => self.at(Ph::Epoch(EpStage::After)),
-            gc_hop::RelistStep::Reread => self.at(Ph::Relist(Relist { todo: Some(todo), ..r.clone() })),
+            gc_hop::RelistStep::Reread => self.at(Ph::Relist(Relist {
+                todo: Some(todo),
+                ..r.clone()
+            })),
             gc_hop::RelistStep::GiveUp => self.unverified(),
         }
     }
@@ -1078,7 +1746,10 @@ impl Collector {
     fn unverified(&self) -> Collector {
         let mut c = self.clone();
         c.complete2 = false;
-        c.at(Ph::Final { i: 0, st: FinalSt::Decide })
+        c.at(Ph::Final {
+            i: 0,
+            st: FinalSt::Decide,
+        })
     }
 
     /// The first scan ends: decide.
@@ -1088,7 +1759,10 @@ impl Collector {
                 let mut c = self.clone();
                 c.complete = s.complete;
                 c.flags = s.flags.clone();
-                c.at(Ph::Decide { queue: self.packs.iter().copied().collect(), mb: None })
+                c.at(Ph::Decide {
+                    queue: self.packs.iter().copied().collect(),
+                    mb: None,
+                })
             }
             _ => {
                 let mut c = self.clone();
@@ -1096,7 +1770,10 @@ impl Collector {
                 c.second = s.flags.clone();
                 c.reads = s.reads.clone();
                 if !s.complete {
-                    c.at(Ph::Final { i: 0, st: FinalSt::Decide })
+                    c.at(Ph::Final {
+                        i: 0,
+                        st: FinalSt::Decide,
+                    })
                 } else if self.late {
                     c.at(Ph::Epoch(EpStage::Late))
                 } else {
@@ -1113,31 +1790,57 @@ impl Collector {
         if gcl::gc_action(in_m, in_s, self.complete, blocked, false, true) == GcAction::Claim {
             c.to_claim.push(p);
         }
-        c.at(Ph::Decide { queue: rest, mb: None })
+        c.at(Ph::Decide {
+            queue: rest,
+            mb: None,
+        })
     }
 
     fn after_decide(&self) -> Collector {
         if self.to_claim.is_empty() {
             self.fail()
         } else {
-            self.at(Ph::Claim { i: 0, st: ClaimSt::Put, own: false, blocking: false, reclaim: vec![] })
+            self.at(Ph::Claim {
+                i: 0,
+                st: ClaimSt::Put,
+                own: false,
+                blocking: false,
+                reclaim: vec![],
+            })
         }
     }
 
     fn next_claim(&self, i: usize) -> Collector {
         if i + 1 < self.to_claim.len() {
-            self.at(Ph::Claim { i: i + 1, st: ClaimSt::Put, own: false, blocking: false, reclaim: vec![] })
+            self.at(Ph::Claim {
+                i: i + 1,
+                st: ClaimSt::Put,
+                own: false,
+                blocking: false,
+                reclaim: vec![],
+            })
         } else {
             // The second scan asks about the claimed packs only; with none there is nothing to scan.
             let s = Scan::new(self.claimed.iter().map(|c| c.0));
             let mut c = self.clone();
             c.second = s.flags.clone();
-            if self.late { c.at(Ph::Scan2(s)) } else { c.at(Ph::Epoch(EpStage::Before)) }
+            if self.late {
+                c.at(Ph::Scan2(s))
+            } else {
+                c.at(Ph::Epoch(EpStage::Before))
+            }
         }
     }
 
     fn next_final(&self, i: usize) -> Collector {
-        if i + 1 < self.claimed.len() { self.at(Ph::Final { i: i + 1, st: FinalSt::Decide }) } else { self.fail() }
+        if i + 1 < self.claimed.len() {
+            self.at(Ph::Final {
+                i: i + 1,
+                st: FinalSt::Decide,
+            })
+        } else {
+            self.fail()
+        }
     }
 
     fn on_reply(&self, op: &Op, reply: Option<&Reply>) -> Collector {
@@ -1166,11 +1869,18 @@ impl Collector {
             Ph::Scan1(s) | Ph::Scan2(s) => {
                 let mut s = s.clone();
                 s.on_reply(op, reply);
-                c.ph = if matches!(self.ph, Ph::Scan1(_)) { Ph::Scan1(s) } else { Ph::Scan2(s) };
+                c.ph = if matches!(self.ph, Ph::Scan1(_)) {
+                    Ph::Scan1(s)
+                } else {
+                    Ph::Scan2(s)
+                };
             }
             Ph::Epoch(stage) => {
                 let value = match reply {
-                    Some(Reply::Got { body: Body::Epoch(t), .. }) => Some(u64::from(*t)),
+                    Some(Reply::Got {
+                        body: Body::Epoch(t),
+                        ..
+                    }) => Some(u64::from(*t)),
                     Some(Reply::NotFound) => Some(0),
                     _ => None,
                 };
@@ -1187,14 +1897,18 @@ impl Collector {
                     }
                     (EpStage::After, Some(v)) => {
                         c.complete2 = c.complete2 && gc_hop::epoch_stable(self.ep_before, v);
-                        c.ph = Ph::Final { i: 0, st: FinalSt::Decide };
+                        c.ph = Ph::Final {
+                            i: 0,
+                            st: FinalSt::Decide,
+                        };
                     }
                 }
             }
             Ph::Relist(r) => match (&r.todo, reply) {
                 (None, Some(Reply::Listed { keys, etags, next })) => {
                     let mut r2 = r.clone();
-                    r2.listed.extend(keys.iter().copied().zip(etags.iter().copied()));
+                    r2.listed
+                        .extend(keys.iter().copied().zip(etags.iter().copied()));
                     r2.tok = next.clone();
                     if next.is_none() {
                         return self.relist_verdict(&r2);
@@ -1202,7 +1916,9 @@ impl Collector {
                     c.ph = Ph::Relist(r2);
                 }
                 (Some(todo), Some(Reply::Got { etag, body })) => {
-                    let Op::Get { key } = op else { return self.unverified() };
+                    let Op::Get { key } = op else {
+                        return self.unverified();
+                    };
                     for (p, f) in c.second.iter_mut() {
                         if body.names() >> p & 1 == 1 {
                             f.0 = true;
@@ -1211,14 +1927,22 @@ impl Collector {
                     c.reads.insert(*key, *etag);
                     let mut todo = todo.clone();
                     todo.remove(key);
-                    c.ph = Ph::Relist(Relist { todo: Some(todo), ..r.clone() });
+                    c.ph = Ph::Relist(Relist {
+                        todo: Some(todo),
+                        ..r.clone()
+                    });
                 }
                 // A manifest that vanished before it was read is deleted, not unreadable; it is not recorded as read.
                 (Some(todo), Some(Reply::NotFound)) => {
-                    let Op::Get { key } = op else { return self.unverified() };
+                    let Op::Get { key } = op else {
+                        return self.unverified();
+                    };
                     let mut todo = todo.clone();
                     todo.remove(key);
-                    c.ph = Ph::Relist(Relist { todo: Some(todo), ..r.clone() });
+                    c.ph = Ph::Relist(Relist {
+                        todo: Some(todo),
+                        ..r.clone()
+                    });
                 }
                 // A read or a LIST that fails: the rounds are given up (`relist_gave_up`) and every pack is kept.
                 _ => return self.unverified(),
@@ -1226,10 +1950,19 @@ impl Collector {
             Ph::Decide { queue, mb: Some(m) } => {
                 let mut m = m.clone();
                 m.on_reply(reply);
-                c.ph = Ph::Decide { queue: queue.clone(), mb: Some(m) };
+                c.ph = Ph::Decide {
+                    queue: queue.clone(),
+                    mb: Some(m),
+                };
             }
             Ph::Decide { .. } => {}
-            Ph::Claim { i, st, own, blocking, reclaim } => {
+            Ph::Claim {
+                i,
+                st,
+                own,
+                blocking,
+                reclaim,
+            } => {
                 let p = self.to_claim[*i];
                 let (st, own) = match st {
                     ClaimSt::Put => match reply {
@@ -1246,11 +1979,22 @@ impl Collector {
                     }
                     ClaimSt::Reclaim { j } => (ClaimSt::Reclaim { j: j + 1 }, *own),
                 };
-                c.ph = Ph::Claim { i: *i, st, own, blocking: *blocking, reclaim: reclaim.clone() };
+                c.ph = Ph::Claim {
+                    i: *i,
+                    st,
+                    own,
+                    blocking: *blocking,
+                    reclaim: reclaim.clone(),
+                };
             }
             Ph::Final { i, st } => match st {
                 // A delete that errors is logged; the own claim goes either way (`reconcile_chunk_packs`).
-                FinalSt::Delete => c.ph = Ph::Final { i: *i, st: FinalSt::Clear },
+                FinalSt::Delete => {
+                    c.ph = Ph::Final {
+                        i: *i,
+                        st: FinalSt::Clear,
+                    }
+                }
                 FinalSt::Clear => return self.next_final(*i),
                 FinalSt::Decide => {}
             },
@@ -1286,7 +2030,15 @@ impl Clock {
         if self.now >= self.last {
             return vec![];
         }
-        vec![Move::call(Site::Tick, Op::Put { key: Key::clock(), body: Body::Clock(self.now + 1), cond: Cond::Overwrite }, self.clone())]
+        vec![Move::call(
+            Site::Tick,
+            Op::Put {
+                key: Key::clock(),
+                body: Body::Clock(self.now + 1),
+                cond: Cond::Overwrite,
+            },
+            self.clone(),
+        )]
     }
 }
 
@@ -1303,8 +2055,16 @@ pub enum Role {
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
     ms.into_iter()
         .map(|m| match m {
-            Move::Local { to, site, text } => Move::Local { to: f(to), site, text },
-            Move::Call { op, to, site } => Move::Call { op, to: f(to), site },
+            Move::Local { to, site, text } => Move::Local {
+                to: f(to),
+                site,
+                text,
+            },
+            Move::Call { op, to, site } => Move::Call {
+                op,
+                to: f(to),
+                site,
+            },
         })
         .collect()
 }
@@ -1344,16 +2104,26 @@ impl Actor for Role {
         match self {
             Role::Writer(a) => {
                 let r = a.on_reply(op, reply);
-                Reacted { to: Role::Writer(r.to), note: r.note }
+                Reacted {
+                    to: Role::Writer(r.to),
+                    note: r.note,
+                }
             }
             Role::Forker(a) => Role::Forker(a.on_reply(reply)).into(),
             Role::Cutter(a) => Role::Cutter(a.on_reply(reply)).into(),
             Role::Purger(a) => {
                 let r = a.on_reply();
-                Reacted { to: Role::Purger(r.to), note: r.note }
+                Reacted {
+                    to: Role::Purger(r.to),
+                    note: r.note,
+                }
             }
             Role::Collector(a) => Role::Collector(a.on_reply(op, Some(reply))).into(),
-            Role::Clock(a) => Role::Clock(Clock { now: a.now + 1, ..a.clone() }).into(),
+            Role::Clock(a) => Role::Clock(Clock {
+                now: a.now + 1,
+                ..a.clone()
+            })
+            .into(),
         }
     }
 
@@ -1431,7 +2201,11 @@ impl Actor for Role {
 
     fn holds_lock(&self) -> Option<u8> {
         match self {
-            Role::Writer(a) => matches!(a.pc, Wpc::CommitGet | Wpc::CommitPut { .. } | Wpc::Clock { .. }).then_some(a.vol),
+            Role::Writer(a) => matches!(
+                a.pc,
+                Wpc::CommitGet | Wpc::CommitPut { .. } | Wpc::Clock { .. }
+            )
+            .then_some(a.vol),
             Role::Cutter(a) => a.holds_lock(),
             _ => None,
         }
@@ -1440,7 +2214,9 @@ impl Actor for Role {
     fn wants_lock(&self) -> Option<u8> {
         match self {
             // A drop's first move folds into taking the lock, so the gate is on it.
-            Role::Writer(a) => (a.pc == Wpc::Lock || (a.pc == Wpc::Start && matches!(a.job(), Some(Job::Drop(_))))).then_some(a.vol),
+            Role::Writer(a) => (a.pc == Wpc::Lock
+                || (a.pc == Wpc::Start && matches!(a.job(), Some(Job::Drop(_)))))
+            .then_some(a.vol),
             Role::Cutter(a) => a.wants_lock(),
             _ => None,
         }
@@ -1455,13 +2231,23 @@ pub type Gc = GcModel<Role>;
 
 /// A volume `vol` whose manifest names `packs`, and those packs.
 pub fn volume(vol: u8, packs: PackSet) -> Vec<(Key, Body)> {
-    let mut v = vec![(Key::manifest(vol), Body::Manifest { packs, fence: 0 }), (Key::def(vol), Body::Def)];
-    v.extend(packs_of(packs).into_iter().map(|p| (Key::chunk(p), Body::Pack)));
+    let mut v = vec![
+        (Key::manifest(vol), Body::Manifest { packs, fence: 0 }),
+        (Key::def(vol), Body::Def),
+    ];
+    v.extend(
+        packs_of(packs)
+            .into_iter()
+            .map(|p| (Key::chunk(p), Body::Pack)),
+    );
     v
 }
 
 pub fn scenario(store: Store, actors: Vec<Role>, bounds: Bounds) -> Gc {
-    GcModel { init: World::new(store, actors, bounds), bounds }
+    GcModel {
+        init: World::new(store, actors, bounds),
+        bounds,
+    }
 }
 
 /// The hop chain of V4-REVIEW s2, against today's collector (one pass, grace zero, no lease contention): pack P0 is named by volume V
@@ -1477,7 +2263,17 @@ pub fn hop_chain(only_p1: bool) -> Gc {
         Forker::new(Key::manifest(2), 3).after(1),
         Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),
     ];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1,
+        },
+    )
 }
 
 /// The same disk evacuated through a snapshot (V4-REVIEW s2, instd's path), twice: cut S from V, fork S into C, purge V (which deletes
@@ -1486,21 +2282,46 @@ pub fn evacuation_chain(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Cutter::new(1, 1),                           // 1: cut V -> S1
-        Forker::new(Key::snapshot(1), 2).after(1),   // 2: fork S1 -> C
-        Purger::new(1).after(2),  // 3: purge V (S1 stays)
-        Cutter::new(2, 2).after(2),                  // 4: cut C -> S2
-        Forker::new(Key::snapshot(2), 3).after(4),   // 5: fork S2 -> D
-        Purger::new(2).after(5),  // 6: purge C (S2 stays)
+        Cutter::new(1, 1),                         // 1: cut V -> S1
+        Forker::new(Key::snapshot(1), 2).after(1), // 2: fork S1 -> C
+        Purger::new(1).after(2),                   // 3: purge V (S1 stays)
+        Cutter::new(2, 2).after(2),                // 4: cut C -> S2
+        Forker::new(Key::snapshot(2), 3).after(4), // 5: fork S2 -> D
+        Purger::new(2).after(5),                   // 6: purge C (S2 stays)
     ];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1,
+        },
+    )
 }
 
 /// One evacuation: cut S from V, fork S into C, purge V. Safe: the fork recheck and the scan order close this single hop.
 pub fn evacuation(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![Collector::new(1), Cutter::new(1, 1), Forker::new(Key::snapshot(1), 2).after(1), Purger::new(1).after(2)];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+    let actors = vec![
+        Collector::new(1),
+        Cutter::new(1, 1),
+        Forker::new(Key::snapshot(1), 2).after(1),
+        Purger::new(1).after(2),
+    ];
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1,
+        },
+    )
 }
 
 /// A cut whose PUT is still in flight when the volume's guest overwrites the blocks and flushes (V4-REVIEW CE-C: "a cut checks
@@ -1513,8 +2334,22 @@ pub fn cut_in_flight(only_p1: bool) -> Gc {
 
 pub fn cut_in_flight_with(order: CutOrder, only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
-    let actors = vec![Collector::new(1), Cutter::with(1, 1, order), Writer::new(1, 1, vec![Job::Drop(bit(0))])];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+    let actors = vec![
+        Collector::new(1),
+        Cutter::with(1, 1, order),
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]),
+    ];
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1,
+        },
+    )
 }
 
 /// The cut that is not safe without the epoch: a fork C of V lands after the pass's LIST of the manifests (V drops the pack), and C is then
@@ -1528,15 +2363,29 @@ pub fn fork_then_cut(only_p1: bool) -> Gc {
 /// not have, each of which loses the pack.
 pub fn fork_then_cut_with(order: CutOrder, epoch_late: bool, only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
-    let collector = if epoch_late { Collector::epoch_late(1) } else { Collector::new(1) };
+    let collector = if epoch_late {
+        Collector::epoch_late(1)
+    } else {
+        Collector::new(1)
+    };
     let actors = vec![
         collector,
-        Forker::new(Key::manifest(1), 2),                        // 1: fork V -> C
-        Writer::new(1, 1, vec![Job::Drop(bit(0))]),              // 2: V drops the pack
-        Cutter::with(2, 1, order).after(1),                      // 3: cut C -> S
-        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1),     // 4: C drops the pack (it waits for the cut's lock)
+        Forker::new(Key::manifest(1), 2),           // 1: fork V -> C
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]), // 2: V drops the pack
+        Cutter::with(2, 1, order).after(1),         // 3: cut C -> S
+        Writer::new(2, 1, vec![Job::Drop(bit(0))]).after(1), // 4: C drops the pack (it waits for the cut's lock)
     ];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1,
+        },
+    )
 }
 
 /// A snapshot cut from V is tagged (a copy of the snapshot, like a fork: `publish_tag` with the snapshot's bytes) and then deleted
@@ -1546,12 +2395,22 @@ pub fn tag_of_a_cut(only_p1: bool) -> Gc {
     let store = Store::with(volume(1, bit(0)));
     let actors = vec![
         Collector::new(1),
-        Cutter::new(1, 1),                                     // 1: cut V -> S1
-        Forker::new(Key::snapshot(1), 2).after(1),             // 2: tag S1 as manifest 2
-        Writer::new(1, 1, vec![Job::Drop(bit(0))]).after(1),   // 3: V drops the pack once its cut returned
-        Purger::new(9).after(1),  // 4: the snapshot is deleted
+        Cutter::new(1, 1),                                   // 1: cut V -> S1
+        Forker::new(Key::snapshot(1), 2).after(1),           // 2: tag S1 as manifest 2
+        Writer::new(1, 1, vec![Job::Drop(bit(0))]).after(1), // 3: V drops the pack once its cut returned
+        Purger::new(9).after(1),                             // 4: the snapshot is deleted
     ];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1 })
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1,
+        },
+    )
 }
 
 /// A bless of base `v1` (one scratch that claims the name first, one pack `P1` uploaded under the scratch's marker) against a pass of the
@@ -1561,6 +2420,20 @@ pub fn tag_of_a_cut(only_p1: bool) -> Gc {
 /// before it reclaims a marker, and the PUT is `If-Match` on the claim: a PUT that lands after is refused.
 pub fn bless_against_collector(last: u8, gate: Gate) -> Gc {
     let store = Store::with(vec![(Key::clock(), Body::Clock(0))]);
-    let actors = vec![Collector::new(1), Clock::new(last), Writer::bless(BLESS_BASE, 1, vec![Job::Add(vec![1])], gate)];
-    scenario(store, actors, Bounds { kills: 0, timeouts: 0, page: 2, liveness: false, only_p1: true })
+    let actors = vec![
+        Collector::new(1),
+        Clock::new(last),
+        Writer::bless(BLESS_BASE, 1, vec![Job::Add(vec![1])], gate),
+    ];
+    scenario(
+        store,
+        actors,
+        Bounds {
+            kills: 0,
+            timeouts: 0,
+            page: 2,
+            liveness: false,
+            only_p1: true,
+        },
+    )
 }

@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 /// Measure content-addressed dedup effectiveness at various block sizes.
 ///
 /// Point this at real disk images or filesystem exports and it tells you
@@ -19,10 +23,11 @@ use std::time::Instant;
 
 use clap::Parser;
 
-
-
 #[derive(Parser)]
-#[command(name = "dedup_measure", about = "Measure dedup effectiveness at various block sizes")]
+#[command(
+    name = "dedup_measure",
+    about = "Measure dedup effectiveness at various block sizes"
+)]
 struct Args {
     /// Raw disk/filesystem images to analyze.
     #[arg(required = true)]
@@ -144,7 +149,11 @@ fn analyze(images: &[PathBuf], block_size: usize, skip_zeros: bool) -> Results {
         }
 
         per_image.push(ImageStats {
-            name: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
             total: img_total,
             unique: img_hashes.len(),
             zero: img_zero,
@@ -201,7 +210,11 @@ fn cross_image_sets(
             }
         }
 
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         out.push((name, hashes));
     }
     out
@@ -284,7 +297,11 @@ fn measure_block_maps(images: &[PathBuf], block_size: usize) -> Vec<BlockMapStat
         let sparse_lz4 = lz4_flex::compress_prepend_size(&sparse_bytes);
 
         results.push(BlockMapStats {
-            image_name: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            image_name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
             image_size: size,
             block_size,
             total_slots,
@@ -307,18 +324,15 @@ struct ForkOverlayStats {
     block_size: usize,
     base_nonzero: usize,
     fork_nonzero: usize,
-    changed_blocks: usize,   // blocks present in both but different hash
-    new_blocks: usize,       // blocks non-zero in fork but zero in base
-    deleted_blocks: usize,   // blocks zero in fork but non-zero in base
-    overlay_entries: usize,  // total entries in overlay (changed + new)
-    overlay_raw: usize,      // raw bytes for overlay (25 bytes per entry)
-    overlay_lz4: usize,      // compressed overlay
+    changed_blocks: usize,  // blocks present in both but different hash
+    new_blocks: usize,      // blocks non-zero in fork but zero in base
+    deleted_blocks: usize,  // blocks zero in fork but non-zero in base
+    overlay_entries: usize, // total entries in overlay (changed + new)
+    overlay_raw: usize,     // raw bytes for overlay (25 bytes per entry)
+    overlay_lz4: usize,     // compressed overlay
 }
 
-fn measure_fork_overlays(
-    images: &[PathBuf],
-    block_size: usize,
-) -> Vec<ForkOverlayStats> {
+fn measure_fork_overlays(images: &[PathBuf], block_size: usize) -> Vec<ForkOverlayStats> {
     let zero_hash = blake3_128(&vec![0u8; block_size]);
 
     // Read all images into hash arrays
@@ -346,7 +360,11 @@ fn measure_fork_overlays(
             hashes.push(blake3_128(&buf[..block_size]));
         }
 
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         all_hashes.push((name, hashes));
     }
 
@@ -436,7 +454,9 @@ fn human(bytes: usize) -> String {
 
 fn main() {
     let args = Args::parse();
-    let block_sizes = args.block_sizes.unwrap_or_else(|| DEFAULT_BLOCK_SIZES.to_vec());
+    let block_sizes = args
+        .block_sizes
+        .unwrap_or_else(|| DEFAULT_BLOCK_SIZES.to_vec());
 
     for &bs in &block_sizes {
         if bs == 0 || bs % 512 != 0 {
@@ -469,10 +489,18 @@ fn main() {
 
     // Summary table.
     println!();
-    println!("┌──────────┬──────────┬──────────┬──────────┬─────────┬───────────────┬──────────────┬──────────────┐");
-    println!("│ Block    │ Total    │ Unique   │ Dedup    │ Zero    │ Block Map     │ LZ4 Ratio    │ Dedup+LZ4    │");
-    println!("│ Size     │ Blocks   │ Blocks   │ Ratio    │ Blocks  │ (per 10GB VM) │ (all blocks) │ (unique only)│");
-    println!("├──────────┼──────────┼──────────┼──────────┼─────────┼───────────────┼──────────────┼──────────────┤");
+    println!(
+        "┌──────────┬──────────┬──────────┬──────────┬─────────┬───────────────┬──────────────┬──────────────┐"
+    );
+    println!(
+        "│ Block    │ Total    │ Unique   │ Dedup    │ Zero    │ Block Map     │ LZ4 Ratio    │ Dedup+LZ4    │"
+    );
+    println!(
+        "│ Size     │ Blocks   │ Blocks   │ Ratio    │ Blocks  │ (per 10GB VM) │ (all blocks) │ (unique only)│"
+    );
+    println!(
+        "├──────────┼──────────┼──────────┼──────────┼─────────┼───────────────┼──────────────┼──────────────┤"
+    );
 
     for r in &all_results {
         let dedup = if r.global_unique > 0 {
@@ -494,11 +522,19 @@ fn main() {
 
         println!(
             "│ {:>8} │ {:>8} │ {:>8} │ {:>7.2}x │ {:>7} │ {:>13} │ {:>11.2}x │ {:>11.2}x │",
-            human(r.block_size), r.global_total_nonzero, r.global_unique,
-            dedup, r.total_zero, human(bmap), lz4_ratio, dedup_lz4_ratio,
+            human(r.block_size),
+            r.global_total_nonzero,
+            r.global_unique,
+            dedup,
+            r.total_zero,
+            human(bmap),
+            lz4_ratio,
+            dedup_lz4_ratio,
         );
     }
-    println!("└──────────┴──────────┴──────────┴──────────┴─────────┴───────────────┴──────────────┴──────────────┘");
+    println!(
+        "└──────────┴──────────┴──────────┴──────────┴─────────┴───────────────┴──────────────┴──────────────┘"
+    );
 
     // Compression detail.
     println!();
@@ -513,7 +549,6 @@ fn main() {
             human(r.deduped_compressed_bytes),
         );
     }
-
 
     // Per-image stats.
     if all_results.iter().any(|r| r.per_image.len() > 1) {
@@ -547,8 +582,17 @@ fn main() {
         eprintln!(" {:.1}s", t.elapsed().as_secs_f64());
 
         println!("  [{}]", human(bs));
-        println!("    {:>20} │ {:>8} │ {:>8} │ {:>10} │ {:>10} │ {:>10} │ {:>10} │ {:>10}",
-            "image", "slots", "nonzero", "dense raw", "dense lz4", "sparse raw", "sparse lz4", "10GB extrap");
+        println!(
+            "    {:>20} │ {:>8} │ {:>8} │ {:>10} │ {:>10} │ {:>10} │ {:>10} │ {:>10}",
+            "image",
+            "slots",
+            "nonzero",
+            "dense raw",
+            "dense lz4",
+            "sparse raw",
+            "sparse lz4",
+            "10GB extrap"
+        );
 
         for s in &bm_stats {
             // Extrapolate to 10GB VM: scale by (10GB / image_size)
@@ -559,11 +603,17 @@ fn main() {
             };
             let extrap_sparse_lz4 = (s.sparse_lz4 as f64 * scale) as usize;
 
-            println!("    {:>20} │ {:>8} │ {:>8} │ {:>10} │ {:>10} │ {:>10} │ {:>10} │ {:>10}",
-                s.image_name, s.total_slots, s.nonzero_slots,
-                human(s.dense_raw), human(s.dense_lz4),
-                human(s.sparse_raw), human(s.sparse_lz4),
-                human(extrap_sparse_lz4));
+            println!(
+                "    {:>20} │ {:>8} │ {:>8} │ {:>10} │ {:>10} │ {:>10} │ {:>10} │ {:>10}",
+                s.image_name,
+                s.total_slots,
+                s.nonzero_slots,
+                human(s.dense_raw),
+                human(s.dense_lz4),
+                human(s.sparse_raw),
+                human(s.sparse_lz4),
+                human(extrap_sparse_lz4)
+            );
         }
         all_bm_stats.push(bm_stats);
     }
@@ -571,8 +621,10 @@ fn main() {
     // Block map size comparison table (summary across block sizes, first image only).
     println!();
     println!("Block map size summary (first image, extrapolated to 10GB VM):");
-    println!("  {:>8} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │ {:>10}",
-        "blk size", "sparse raw", "sparse lz4", "dense raw", "dense lz4", "lz4 ratio");
+    println!(
+        "  {:>8} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │ {:>10}",
+        "blk size", "sparse raw", "sparse lz4", "dense raw", "dense lz4", "lz4 ratio"
+    );
     for bm_stats in &all_bm_stats {
         if let Some(s) = bm_stats.first() {
             let scale = if s.image_size > 0 {
@@ -585,8 +637,15 @@ fn main() {
             let dr = (s.dense_raw as f64 * scale) as usize;
             let dl = (s.dense_lz4 as f64 * scale) as usize;
             let ratio = if sl > 0 { sr as f64 / sl as f64 } else { 0.0 };
-            println!("  {:>8} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │ {:>9.1}x",
-                human(s.block_size), human(sr), human(sl), human(dr), human(dl), ratio);
+            println!(
+                "  {:>8} │ {:>12} │ {:>12} │ {:>12} │ {:>12} │ {:>9.1}x",
+                human(s.block_size),
+                human(sr),
+                human(sl),
+                human(dr),
+                human(dl),
+                ratio
+            );
         }
     }
 
@@ -609,10 +668,16 @@ fn main() {
                 };
                 let extrap_overlay_lz4 = (o.overlay_lz4 as f64 * scale) as usize;
                 println!("    base → {}:", o.fork_name);
-                println!("      changed: {}, new: {}, deleted: {}, overlay entries: {}",
-                    o.changed_blocks, o.new_blocks, o.deleted_blocks, o.overlay_entries);
-                println!("      overlay raw: {}, overlay lz4: {}, 10GB extrap lz4: {}",
-                    human(o.overlay_raw), human(o.overlay_lz4), human(extrap_overlay_lz4));
+                println!(
+                    "      changed: {}, new: {}, deleted: {}, overlay entries: {}",
+                    o.changed_blocks, o.new_blocks, o.deleted_blocks, o.overlay_entries
+                );
+                println!(
+                    "      overlay raw: {}, overlay lz4: {}, 10GB extrap lz4: {}",
+                    human(o.overlay_raw),
+                    human(o.overlay_lz4),
+                    human(extrap_overlay_lz4)
+                );
             }
         }
     }
@@ -636,7 +701,8 @@ fn main() {
                 };
                 println!(
                     "    <-> {}: {shared} shared ({jaccard:.1}% Jaccard), saves {}",
-                    sets[j].0, human(shared * bs),
+                    sets[j].0,
+                    human(shared * bs),
                 );
             }
         }

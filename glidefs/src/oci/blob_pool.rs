@@ -37,7 +37,12 @@ pub fn manifests_prefix(oci_base: &str) -> String {
 
 /// A publish's pending-publish marker on a blob, standing from before the blob is uploaded until the manifests naming it are written.
 pub fn blob_marker_key(oci_base: &str, hex: &str, tag: &str) -> String {
-    format!("{}/pending/{}/{}.mk", oci_base.trim_end_matches('/'), hex, tag)
+    format!(
+        "{}/pending/{}/{}.mk",
+        oci_base.trim_end_matches('/'),
+        hex,
+        tag
+    )
 }
 
 pub fn pending_prefix(oci_base: &str) -> String {
@@ -46,7 +51,12 @@ pub fn pending_prefix(oci_base: &str) -> String {
 
 /// A collector's claim on a blob: one key per collector token; only its owner removes it.
 pub fn blob_claim_key(oci_base: &str, hex: &str, token: u64) -> String {
-    format!("{}/claims/{}/{}", oci_base.trim_end_matches('/'), hex, token)
+    format!(
+        "{}/claims/{}/{}",
+        oci_base.trim_end_matches('/'),
+        hex,
+        token
+    )
 }
 
 /// What one try to hold a blob came to.
@@ -60,10 +70,20 @@ pub enum Hold {
 
 /// Mark the blob for `tag` (idempotent), then read the collectors' claims (theorem G's writer step, `gc_liveness::upload_verdict`): a claim
 /// removes the marker and is `Retry` while tries remain (`attempt` of `max`), then an error. The caller uploads only on `Held`.
-pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, attempt: u32, max: u32) -> Result<Hold> {
+pub async fn hold_blob_for_publish(
+    store: &Arc<dyn ObjectStore>,
+    oci_base: &str,
+    hex: &str,
+    tag: &str,
+    attempt: u32,
+    max: u32,
+) -> Result<Hold> {
     use glidefs_kernels::gc_liveness::{Slot, UploadVerdict, upload_verdict};
     let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
-    store.put(&marker, PutPayload::from_static(b"")).await.context("put blob marker")?;
+    store
+        .put(&marker, PutPayload::from_static(b""))
+        .await
+        .context("put blob marker")?;
     let claims = ObjectPath::from(format!("{}/claims/{}", oci_base.trim_end_matches('/'), hex));
     let claim = match store.list(Some(&claims)).next().await {
         Some(Ok(_)) => Slot::Claimed,
@@ -87,14 +107,22 @@ pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str,
             if verdict == UploadVerdict::FreshId {
                 Ok(Hold::Retry)
             } else {
-                anyhow::bail!("blob {hex} stays claimed by a collector: retry the publish once it is gone")
+                anyhow::bail!(
+                    "blob {hex} stays claimed by a collector: retry the publish once it is gone"
+                )
             }
         }
     }
 }
 
 /// [`hold_blob_for_publish`] until it holds the blob or runs out of tries.
-pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, max: u32) -> Result<()> {
+pub async fn hold_blob(
+    store: &Arc<dyn ObjectStore>,
+    oci_base: &str,
+    hex: &str,
+    tag: &str,
+    max: u32,
+) -> Result<()> {
     let mut attempt = 0u32;
     loop {
         if hold_blob_for_publish(store, oci_base, hex, tag, attempt, max).await? == Hold::Held {
@@ -106,7 +134,12 @@ pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, 
 }
 
 /// The publish is over (its manifests are written, or it failed): remove its markers. Idempotent.
-pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, hexes: &[String], tag: &str) {
+pub async fn release_blobs(
+    store: &Arc<dyn ObjectStore>,
+    oci_base: &str,
+    hexes: &[String],
+    tag: &str,
+) {
     for hex in hexes {
         let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
         if let Err(e) = store.delete(&marker).await
@@ -121,7 +154,9 @@ pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, hexes: 
 /// both (the scan is then incomplete: nothing is deleted).
 pub fn manifest_blob_digests(bytes: &[u8]) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-    let config = digest_hex(v.get("config")?.get("digest")?.as_str()?).as_bytes().to_vec();
+    let config = digest_hex(v.get("config")?.get("digest")?.as_str()?)
+        .as_bytes()
+        .to_vec();
     let layers = v
         .get("layers")?
         .as_array()?
@@ -230,12 +265,24 @@ mod failloud_tests {
         let fail = Arc::new(DeleteFailing::new("/pending/"));
         let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
         let claim = ObjectPath::from("oci/claims/abc/7");
-        store.put(&claim, PutPayload::from_static(b"")).await.unwrap();
+        store
+            .put(&claim, PutPayload::from_static(b""))
+            .await
+            .unwrap();
         let before = count(Leak::OciMarker);
         let r = hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await;
-        assert!(r.is_err(), "a stranded marker under a claim is a failure, got {r:?}");
+        assert!(
+            r.is_err(),
+            "a stranded marker under a claim is a failure, got {r:?}"
+        );
         assert!(count(Leak::OciMarker) > before, "and it is counted");
         fail.heal();
-        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
+        assert_eq!(
+            hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3)
+                .await
+                .unwrap(),
+            Hold::Retry,
+            "healed: the marker goes and the hold retries"
+        );
     }
 }

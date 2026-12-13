@@ -2,10 +2,27 @@
 //! `mut_attempts_unbounded`, `mut_attempts_retries_permanent` and `mut_backoff_uncapped`
 //! (`cargo test -p glidefs-kernels --features mut_x --test attempts`).
 
-use glidefs_kernels::attempts::{status_is_transient, backoff_after, bound, next_try, zc_refused_next, Next, Site, BACKOFF_CAP_MS, BACKOFF_START_MS};
+use glidefs_kernels::attempts::{
+    BACKOFF_CAP_MS, BACKOFF_START_MS, Next, Site, backoff_after, bound, next_try,
+    status_is_transient, zc_refused_next,
+};
 
-const SITES: [Site; 14] =
-    [Site::ManifestRebase, Site::AttachSeize, Site::AdmitClaim, Site::DrainPass, Site::ZcBackfill, Site::HoldBlob, Site::NbdConnect, Site::DeviceMapWrite, Site::ClaimRelease, Site::PackCreate, Site::PackReupload, Site::ProbeReread, Site::ConditionalDelete, Site::CutSnapshotPut];
+const SITES: [Site; 14] = [
+    Site::ManifestRebase,
+    Site::AttachSeize,
+    Site::AdmitClaim,
+    Site::DrainPass,
+    Site::ZcBackfill,
+    Site::HoldBlob,
+    Site::NbdConnect,
+    Site::DeviceMapWrite,
+    Site::ClaimRelease,
+    Site::PackCreate,
+    Site::PackReupload,
+    Site::ProbeReread,
+    Site::ConditionalDelete,
+    Site::CutSnapshotPut,
+];
 
 /// The loop every site runs: try, on a retryable failure ask the kernel, stop on `GiveUp`. A loop whose every try fails makes exactly `bound`
 /// tries (the liveness lemma, run). Capped at `bound + 2` so a mutant that never gives up fails the test instead of hanging it.
@@ -39,7 +56,11 @@ fn the_bounds_are_the_ones_the_loops_had() {
 fn a_permanent_failure_gives_up_at_once() {
     for s in SITES {
         for failed in 0..=bound(s) + 1 {
-            assert_eq!(next_try(s, failed, false), Next::GiveUp, "{s:?} after {failed}");
+            assert_eq!(
+                next_try(s, failed, false),
+                Next::GiveUp,
+                "{s:?} after {failed}"
+            );
         }
     }
 }
@@ -78,9 +99,17 @@ fn a_zero_copy_write_is_refused_at_most_once_per_block_and_never_given_up_on_for
     for blocks in 1..=100u32 {
         for held in 0..=blocks {
             for evicted in 0..=(blocks - held) {
-                assert_eq!(zc_refused_next(held, evicted, blocks), Next::Again, "held {held} evicted {evicted} of {blocks}");
+                assert_eq!(
+                    zc_refused_next(held, evicted, blocks),
+                    Next::Again,
+                    "held {held} evicted {evicted} of {blocks}"
+                );
             }
-            assert_eq!(zc_refused_next(held, blocks - held + 1, blocks), Next::GiveUp, "{blocks} blocks, {held} held");
+            assert_eq!(
+                zc_refused_next(held, blocks - held + 1, blocks),
+                Next::GiveUp,
+                "{blocks} blocks, {held} held"
+            );
         }
         assert_eq!(zc_refused_next(blocks + 1, 0, blocks), Next::GiveUp);
     }
@@ -91,6 +120,10 @@ fn a_zero_copy_write_is_refused_at_most_once_per_block_and_never_given_up_on_for
 #[test]
 fn only_a_server_fault_or_throttle_is_transient() {
     for status in 100..=599u16 {
-        assert_eq!(status_is_transient(status), matches!(status, 500 | 502 | 503 | 504), "{status}");
+        assert_eq!(
+            status_is_transient(status),
+            matches!(status, 500 | 502 | 503 | 504),
+            "{status}"
+        );
     }
 }

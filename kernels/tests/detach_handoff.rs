@@ -1,7 +1,9 @@
 //! The detach-vs-handoff kernels (`glidefs_kernels::detach_handoff`) as the router calls them. Each test is red under the `mut_c2_*` feature named
 //! in its doc (`cargo test -p glidefs-kernels --features mut_c2_x --test detach_handoff`). Every test is a pure call: nothing waits, nothing hangs.
 
-use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, claim_loc, drain_err, entry, may_close, teardown_end};
+use glidefs_kernels::detach_handoff::{
+    Act, DrainErr, Loc, Op, claim_loc, drain_err, entry, may_close, teardown_end,
+};
 use glidefs_kernels::detach_kernel::DrainEnd;
 
 /// `mut_c2_today`: a teardown that owes (a clone of the cache still held after the wait, or the drain refused) leaves the export recorded
@@ -9,9 +11,17 @@ use glidefs_kernels::detach_kernel::DrainEnd;
 #[test]
 fn a_teardown_that_owes_keeps_its_cache_for_the_retry() {
     let held = teardown_end(0, true, true, 2, true);
-    assert_eq!((held.loc, held.owed), (Loc::Stranded, 1), "a handoff clone still holds the cache after the wait");
+    assert_eq!(
+        (held.loc, held.owed),
+        (Loc::Stranded, 1),
+        "a handoff clone still holds the cache after the wait"
+    );
     let refused = teardown_end(7, false, false, 1, true);
-    assert_eq!((refused.loc, refused.owed), (Loc::Stranded, 7), "the drain was refused: blocks owed, cache not closed");
+    assert_eq!(
+        (refused.loc, refused.owed),
+        (Loc::Stranded, 7),
+        "the drain was refused: blocks owed, cache not closed"
+    );
     let closed = teardown_end(0, true, true, 0, true);
     assert_eq!((closed.loc, closed.owed), (Loc::Absent, 0));
     let process_exit = teardown_end(0, true, true, 2, false);
@@ -27,7 +37,10 @@ fn a_closed_cache_leaves_no_record() {
 /// `mut_c2_close_owed`: a cache that owes blocks is never closed (closing consumes it); a process shutdown closes whatever it holds.
 #[test]
 fn a_cache_that_owes_blocks_is_not_closed() {
-    assert!(!may_close(3, true), "a detach with blocks owed retains the cache");
+    assert!(
+        !may_close(3, true),
+        "a detach with blocks owed retains the cache"
+    );
     assert!(may_close(0, true));
     assert!(may_close(3, false), "a process shutdown closes it");
 }
@@ -76,7 +89,11 @@ fn a_drain_pass_refused_by_a_handoff_ends_the_drain() {
 fn a_create_or_a_purge_of_an_absent_name_holds_it() {
     assert_eq!(claim_loc(Op::Create, Loc::Absent), Loc::Closing);
     assert_eq!(claim_loc(Op::Purge, Loc::Absent), Loc::Closing);
-    assert_eq!(claim_loc(Op::Create, Loc::Serving), Loc::Serving, "a create of a served export is the idempotent Ok: nothing is held");
+    assert_eq!(
+        claim_loc(Op::Create, Loc::Serving),
+        Loc::Serving,
+        "a create of a served export is the idempotent Ok: nothing is held"
+    );
     assert_eq!(claim_loc(Op::Purge, Loc::Serving), Loc::Serving);
     assert_eq!(claim_loc(Op::Detach, Loc::Absent), Loc::Absent);
     // And the held name refuses the others.

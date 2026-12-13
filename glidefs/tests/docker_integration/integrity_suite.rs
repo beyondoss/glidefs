@@ -88,7 +88,10 @@ async fn block_hash_verify() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         expected_hashes.push(blake3_hash(&pattern));
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
         if idx % 256 == 0 {
             client.flush().await.unwrap();
         }
@@ -115,7 +118,9 @@ async fn block_hash_verify() {
         if actual != expected_hashes[idx as usize] {
             eprintln!(
                 "BLAKE3 MISMATCH block {}: expected {:x?}, got {:x?}",
-                idx, &expected_hashes[idx as usize][..8], &actual[..8]
+                idx,
+                &expected_hashes[idx as usize][..8],
+                &actual[..8]
             );
             errors += 1;
         }
@@ -132,7 +137,11 @@ async fn block_hash_verify() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "BLAKE3 verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "BLAKE3 verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -160,7 +169,10 @@ async fn sequential_integrity() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         write_hasher.update(&pattern);
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
         if idx % 128 == 0 {
             client.flush().await.unwrap();
         }
@@ -250,7 +262,10 @@ async fn hash_stress() {
             let pattern = block_pattern(rng.r#gen(), BLOCK_SIZE);
             let hash = sha256(&pattern);
             expected.insert(idx, hash);
-            client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+            client
+                .write(idx * BLOCK_SIZE as u64, &pattern)
+                .await
+                .unwrap();
             total_written += BLOCK_SIZE as u64;
         }
         client.flush().await.unwrap();
@@ -276,7 +291,10 @@ async fn hash_stress() {
             if &actual != expect {
                 eprintln!(
                     "MISMATCH pass {} block {}: expected {:x?}, got {:x?}",
-                    pass, idx, &expect[..8], &actual[..8]
+                    pass,
+                    idx,
+                    &expect[..8],
+                    &actual[..8]
                 );
                 errors += 1;
             }
@@ -292,7 +310,11 @@ async fn hash_stress() {
             pass_t0.elapsed().as_secs_f64(),
             errors
         );
-        assert_eq!(errors, 0, "pass {} had {} verification errors", pass, errors);
+        assert_eq!(
+            errors, 0,
+            "pass {} had {} verification errors",
+            pass, errors
+        );
 
         // Keep server2 alive only if we need it for next pass's restore
         // (we don't — next pass does its own cold restart)
@@ -331,7 +353,10 @@ async fn persistence_integrity() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         expected_hashes.push(sha256(&pattern));
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client.flush().await.unwrap();
     client.disconnect().await.unwrap();
@@ -355,7 +380,9 @@ async fn persistence_integrity() {
         if actual != expected_hashes[idx as usize] {
             eprintln!(
                 "SHA-256 MISMATCH block {}: expected {:x?}, got {:x?}",
-                idx, &expected_hashes[idx as usize][..8], &actual[..8]
+                idx,
+                &expected_hashes[idx as usize][..8],
+                &actual[..8]
             );
             errors += 1;
         }
@@ -371,7 +398,11 @@ async fn persistence_integrity() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "persistence verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "persistence verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +431,10 @@ async fn sparse_integrity() {
         if rng.gen_bool(0.25) {
             let pattern = block_pattern(idx, BLOCK_SIZE);
             written.insert(idx, sha256(&pattern));
-            client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+            client
+                .write(idx * BLOCK_SIZE as u64, &pattern)
+                .await
+                .unwrap();
         }
     }
     client.flush().await.unwrap();
@@ -458,7 +492,11 @@ async fn sparse_integrity() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "sparse verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "sparse verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -505,7 +543,10 @@ async fn soak_test() {
             let idx = rng.gen_range(0..num_blocks);
             let pattern = block_pattern(rng.r#gen(), BLOCK_SIZE);
             expected.insert(idx, blake3_hash(&pattern));
-            client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+            client
+                .write(idx * BLOCK_SIZE as u64, &pattern)
+                .await
+                .unwrap();
             total_written += BLOCK_SIZE as u64;
             total_ops += 1;
         }
@@ -536,8 +577,7 @@ async fn soak_test() {
             server.drain_all().await;
             server.shutdown().await;
 
-            let s2 =
-                TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+            let s2 = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
             s2.restore_export("vol", size_gb).await;
             let mut c2 = s2.connect("vol").await;
 
@@ -600,8 +640,7 @@ async fn soak_test() {
     server.drain_all().await;
     server.shutdown().await;
 
-    let final_server =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let final_server = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     final_server.restore_export("vol", size_gb).await;
     let mut final_client = final_server.connect("vol").await;
 
@@ -634,7 +673,11 @@ async fn soak_test() {
     eprintln!("  Final errors:       {}", final_errors);
     eprintln!();
 
-    assert_eq!(final_errors, 0, "final soak verification had {} errors", final_errors);
+    assert_eq!(
+        final_errors, 0,
+        "final soak verification had {} errors",
+        final_errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +732,10 @@ async fn fork_integrity() {
             idx
         );
     }
-    eprintln!("  child inherited {} parent blocks — verified", parent_blocks);
+    eprintln!(
+        "  child inherited {} parent blocks — verified",
+        parent_blocks
+    );
 
     // Phase 3: Overwrite first N blocks in child with new patterns
     let mut child_hashes = parent_hashes.clone();
@@ -720,7 +766,10 @@ async fn fork_integrity() {
         );
     }
     parent_client2.disconnect().await.unwrap();
-    eprintln!("  parent isolation verified — {} blocks unchanged", overwrite_blocks);
+    eprintln!(
+        "  parent isolation verified — {} blocks unchanged",
+        overwrite_blocks
+    );
 
     // Phase 4: Cold restart child, verify all blocks from S3
     server.drain_all().await;
@@ -784,7 +833,10 @@ async fn overwrite_integrity() {
 
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client.flush().await.unwrap();
     client.disconnect().await.unwrap();
@@ -801,7 +853,10 @@ async fn overwrite_integrity() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx + 10_000_000, BLOCK_SIZE);
         expected_hashes.push(sha256(&pattern));
-        client2.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client2
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client2.flush().await.unwrap();
     client2.disconnect().await.unwrap();
@@ -842,7 +897,11 @@ async fn overwrite_integrity() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "overwrite verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "overwrite verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -937,7 +996,11 @@ async fn concurrent_stress() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "concurrent verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "concurrent verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,17 +1114,29 @@ async fn sub_block_basic() {
             sub_writes.get(&idx).unwrap(),
         );
         if data != expected {
-            eprintln!("LOCAL MISMATCH block {} (sub-writes: {:?})",
+            eprintln!(
+                "LOCAL MISMATCH block {} (sub-writes: {:?})",
                 idx,
-                sub_writes.get(&idx).unwrap().iter().map(|(o, _)| o / SUB_BLOCK_SIZE).collect::<Vec<_>>()
+                sub_writes
+                    .get(&idx)
+                    .unwrap()
+                    .iter()
+                    .map(|(o, _)| o / SUB_BLOCK_SIZE)
+                    .collect::<Vec<_>>()
             );
             // Find which sub-region differs
             for s in 0..SUBS_PER_BLOCK {
                 let start = s * SUB_BLOCK_SIZE;
                 let end = start + SUB_BLOCK_SIZE;
                 if data[start..end] != expected[start..end] {
-                    eprintln!("  sub {} differs: got {:02x}{:02x}..., expected {:02x}{:02x}...",
-                        s, data[start], data[start+1], expected[start], expected[start+1]);
+                    eprintln!(
+                        "  sub {} differs: got {:02x}{:02x}..., expected {:02x}{:02x}...",
+                        s,
+                        data[start],
+                        data[start + 1],
+                        expected[start],
+                        expected[start + 1]
+                    );
                 }
             }
             local_errors += 1;
@@ -1069,8 +1144,15 @@ async fn sub_block_basic() {
     }
     child_client.disconnect().await.unwrap();
 
-    assert_eq!(local_errors, 0, "local read had {} mismatches", local_errors);
-    eprintln!("  local verification passed ({} blocks, sub-block writes)", num_blocks);
+    assert_eq!(
+        local_errors, 0,
+        "local read had {} mismatches",
+        local_errors
+    );
+    eprintln!(
+        "  local verification passed ({} blocks, sub-block writes)",
+        num_blocks
+    );
 
     // Phase 4: Cold restart — verify sub-block writes survive S3 roundtrip
     server.drain_all().await;
@@ -1116,7 +1198,11 @@ async fn sub_block_basic() {
         t0.elapsed().as_secs_f64(),
         s3_errors
     );
-    assert_eq!(s3_errors, 0, "S3 verification failed for {} blocks", s3_errors);
+    assert_eq!(
+        s3_errors, 0,
+        "S3 verification failed for {} blocks",
+        s3_errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,12 +1308,23 @@ async fn sub_block_stress() {
                 let fd = first_diff.unwrap();
                 eprintln!(
                     "ROUND {} MISMATCH block {}: {} bytes differ (first at offset {}, sub {}), {} are zeros, got {:02x} expected {:02x}",
-                    round, block_idx, diff_count, fd, fd / SUB_BLOCK_SIZE, zero_diffs, data[fd], expected[fd]
+                    round,
+                    block_idx,
+                    diff_count,
+                    fd,
+                    fd / SUB_BLOCK_SIZE,
+                    zero_diffs,
+                    data[fd],
+                    expected[fd]
                 );
                 round_errors += 1;
             }
         }
-        assert_eq!(round_errors, 0, "round {} had {} mismatches", round, round_errors);
+        assert_eq!(
+            round_errors, 0,
+            "round {} had {} mismatches",
+            round, round_errors
+        );
     }
 
     child_client.disconnect().await.unwrap();
@@ -1257,7 +1354,9 @@ async fn sub_block_stress() {
         let expected = &block_state[idx as usize];
         if data != *expected {
             // Find first differing byte
-            let first_diff = data.iter().zip(expected.iter())
+            let first_diff = data
+                .iter()
+                .zip(expected.iter())
                 .position(|(a, b)| a != b)
                 .unwrap();
             eprintln!(
@@ -1278,7 +1377,11 @@ async fn sub_block_stress() {
         t0.elapsed().as_secs_f64(),
         s3_errors
     );
-    assert_eq!(s3_errors, 0, "S3 sub-block verification failed for {} blocks", s3_errors);
+    assert_eq!(
+        s3_errors, 0,
+        "S3 sub-block verification failed for {} blocks",
+        s3_errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,7 +1416,10 @@ async fn zero_block_integrity() {
 
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client.flush().await.unwrap();
     client.disconnect().await.unwrap();
@@ -1328,13 +1434,24 @@ async fn zero_block_integrity() {
     // Spot-check a few blocks are non-zero from S3
     let zero_block = vec![0u8; BLOCK_SIZE];
     for idx in [0, 1, 127, 255] {
-        let data = client2.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
-        assert_ne!(&data[..], &zero_block[..], "block {} should be non-zero after first drain", idx);
+        let data = client2
+            .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+            .await
+            .unwrap();
+        assert_ne!(
+            &data[..],
+            &zero_block[..],
+            "block {} should be non-zero after first drain",
+            idx
+        );
     }
 
     // Phase 2: Overwrite ALL blocks with zeros
     for idx in 0..num_blocks {
-        client2.write(idx * BLOCK_SIZE as u64, &zero_block).await.unwrap();
+        client2
+            .write(idx * BLOCK_SIZE as u64, &zero_block)
+            .await
+            .unwrap();
         if idx % 64 == 0 {
             client2.flush().await.unwrap();
         }
@@ -1355,16 +1472,25 @@ async fn zero_block_integrity() {
     let zero_hash = sha256(&zero_block);
     let mut errors = 0u64;
     for idx in 0..num_blocks {
-        let data = client3.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
+        let data = client3
+            .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+            .await
+            .unwrap();
         let actual = sha256(&data);
         if actual != zero_hash {
             // Check if we got stale non-zero data
             let stale = block_pattern(idx, BLOCK_SIZE);
             let stale_hash = sha256(&stale);
             if actual == stale_hash {
-                eprintln!("STALE DATA block {}: tombstone entry did NOT supersede old pack", idx);
+                eprintln!(
+                    "STALE DATA block {}: tombstone entry did NOT supersede old pack",
+                    idx
+                );
             } else {
-                eprintln!("CORRUPTION block {}: neither zeros nor original pattern", idx);
+                eprintln!(
+                    "CORRUPTION block {}: neither zeros nor original pattern",
+                    idx
+                );
             }
             errors += 1;
         }
@@ -1380,7 +1506,11 @@ async fn zero_block_integrity() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "zero-block verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "zero-block verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1411,7 +1541,10 @@ async fn fork_chain_integrity() {
     for idx in 0..32 {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         expected.insert(idx, blake3_hash(&pattern));
-        gp_client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        gp_client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     gp_client.flush().await.unwrap();
     gp_client.disconnect().await.unwrap();
@@ -1424,7 +1557,10 @@ async fn fork_chain_integrity() {
     for idx in 32..48 {
         let pattern = block_pattern(idx + 100_000, BLOCK_SIZE);
         expected.insert(idx, blake3_hash(&pattern));
-        p_client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        p_client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     // Also overwrite block 0 in child (different from grandparent)
     let p_block0 = block_pattern(200_000, BLOCK_SIZE);
@@ -1462,7 +1598,10 @@ async fn fork_chain_integrity() {
     for idx in 48..56 {
         let pattern = block_pattern(idx + 300_000, BLOCK_SIZE);
         expected.insert(idx, blake3_hash(&pattern));
-        gc_client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        gc_client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     gc_client.flush().await.unwrap();
     gc_client.disconnect().await.unwrap();
@@ -1472,13 +1611,18 @@ async fn fork_chain_integrity() {
     server.shutdown().await;
 
     let server2 = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
-    server2.restore_forked_export("grandchild", "grandparent", size_gb).await;
+    server2
+        .restore_forked_export("grandchild", "grandparent", size_gb)
+        .await;
     let mut reader = server2.connect("grandchild").await;
 
     let zero_hash = blake3_hash(&vec![0u8; BLOCK_SIZE]);
     let mut errors = 0u64;
     for idx in 0..num_blocks {
-        let data = reader.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
+        let data = reader
+            .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+            .await
+            .unwrap();
         let actual = blake3_hash(&data);
         let expect = expected.get(&idx).unwrap_or(&zero_hash);
         if &actual != expect {
@@ -1506,7 +1650,11 @@ async fn fork_chain_integrity() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "fork chain verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "fork chain verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1690,7 +1838,10 @@ async fn write_during_drain() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         expected.insert(idx, sha256(&pattern));
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
         if idx % 128 == 0 {
             client.flush().await.unwrap();
         }
@@ -1716,7 +1867,10 @@ async fn write_during_drain() {
             let idx = rng.gen_range(0..num_blocks);
             let pattern = block_pattern(idx + 5_000_000, BLOCK_SIZE);
             let hash = sha256(&pattern);
-            writer.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+            writer
+                .write(idx * BLOCK_SIZE as u64, &pattern)
+                .await
+                .unwrap();
             expected_clone.lock().await.insert(idx, hash);
             writes += 1;
             // Let drain make progress
@@ -1732,7 +1886,10 @@ async fn write_during_drain() {
     assert!(
         drain_errors.is_empty(),
         "first drain had errors: {:?}",
-        drain_errors.iter().map(|(n, e)| format!("{n}: {e}")).collect::<Vec<_>>()
+        drain_errors
+            .iter()
+            .map(|(n, e)| format!("{n}: {e}"))
+            .collect::<Vec<_>>()
     );
 
     let writes_during_drain = writer_handle.await.unwrap();
@@ -1744,7 +1901,10 @@ async fn write_during_drain() {
     assert!(
         drain_errors2.is_empty(),
         "second drain had errors: {:?}",
-        drain_errors2.iter().map(|(n, e)| format!("{n}: {e}")).collect::<Vec<_>>()
+        drain_errors2
+            .iter()
+            .map(|(n, e)| format!("{n}: {e}"))
+            .collect::<Vec<_>>()
     );
 
     server.shutdown().await;
@@ -1757,7 +1917,10 @@ async fn write_during_drain() {
     let expected = Arc::try_unwrap(expected_arc).unwrap().into_inner();
     let mut errors = 0u64;
     for idx in 0..num_blocks {
-        let data = reader.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
+        let data = reader
+            .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+            .await
+            .unwrap();
         let actual = sha256(&data);
         let expect = expected.get(&idx).unwrap();
         if &actual != expect {
@@ -1777,7 +1940,11 @@ async fn write_during_drain() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "drain race verification failed for {} blocks", errors);
+    assert_eq!(
+        errors, 0,
+        "drain race verification failed for {} blocks",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1808,7 +1975,10 @@ async fn snapshot_rollback() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         pattern_a_hashes.push(sha256(&pattern));
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client.flush().await.unwrap();
     client.disconnect().await.unwrap();
@@ -1824,7 +1994,10 @@ async fn snapshot_rollback() {
     for idx in 0..num_blocks {
         let pattern = block_pattern(idx + 20_000_000, BLOCK_SIZE);
         pattern_b_hashes.push(sha256(&pattern));
-        client2.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client2
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client2.flush().await.unwrap();
     client2.disconnect().await.unwrap();
@@ -1833,12 +2006,17 @@ async fn snapshot_rollback() {
     server.snapshot_export("vol").await;
 
     // Phase 3: Fork from the FIRST snapshot (should get pattern A, not B)
-    server.fork_export_from_snapshot("rollback", "vol", size_gb, snap_seq).await;
+    server
+        .fork_export_from_snapshot("rollback", "vol", size_gb, snap_seq)
+        .await;
     let mut rb_client = server.connect("rollback").await;
 
     let mut errors = 0u64;
     for idx in 0..num_blocks {
-        let data = rb_client.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
+        let data = rb_client
+            .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+            .await
+            .unwrap();
         let actual = sha256(&data);
         if actual != pattern_a_hashes[idx as usize] {
             if actual == pattern_b_hashes[idx as usize] {
@@ -1856,12 +2034,17 @@ async fn snapshot_rollback() {
     server.shutdown().await;
 
     let server2 = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
-    server2.restore_forked_export("rollback", "vol", size_gb).await;
+    server2
+        .restore_forked_export("rollback", "vol", size_gb)
+        .await;
     let mut reader = server2.connect("rollback").await;
 
     let mut s3_errors = 0u64;
     for idx in 0..num_blocks {
-        let data = reader.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
+        let data = reader
+            .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+            .await
+            .unwrap();
         let actual = sha256(&data);
         if actual != pattern_a_hashes[idx as usize] {
             if actual == pattern_b_hashes[idx as usize] {
@@ -1929,7 +2112,10 @@ async fn wal_crash_recovery() {
     for idx in 0..num_blocks / 2 {
         let pattern = block_pattern(idx, BLOCK_SIZE);
         expected.insert(idx, sha256(&pattern));
-        client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client.flush().await.unwrap();
     client.disconnect().await.unwrap();
@@ -1943,13 +2129,19 @@ async fn wal_crash_recovery() {
     for idx in num_blocks / 2..num_blocks {
         let pattern = block_pattern(idx + 7_000_000, BLOCK_SIZE);
         expected.insert(idx, sha256(&pattern));
-        client2.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client2
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     // Also overwrite some blocks from phase 1 (tests WAL overwrites)
     for idx in [0, 1, 10, 50, 100] {
         let pattern = block_pattern(idx + 8_000_000, BLOCK_SIZE);
         expected.insert(idx, sha256(&pattern));
-        client2.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+        client2
+            .write(idx * BLOCK_SIZE as u64, &pattern)
+            .await
+            .unwrap();
     }
     client2.flush().await.unwrap();
     client2.disconnect().await.unwrap();
@@ -1985,13 +2177,21 @@ async fn wal_crash_recovery() {
         let zero_hash = sha256(&vec![0u8; BLOCK_SIZE]);
         let expect = expected.get(&idx).unwrap_or(&zero_hash);
         if &actual != expect {
-            eprintln!("RECOVERY MISMATCH block {} (phase {})", idx, if idx < num_blocks / 2 { 1 } else { 2 });
+            eprintln!(
+                "RECOVERY MISMATCH block {} (phase {})",
+                idx,
+                if idx < num_blocks / 2 { 1 } else { 2 }
+            );
             recovery_errors += 1;
         }
     }
     client3.disconnect().await.unwrap();
     eprintln!("  WAL recovery verification: err={}", recovery_errors);
-    assert_eq!(recovery_errors, 0, "WAL recovery had {} mismatches", recovery_errors);
+    assert_eq!(
+        recovery_errors, 0,
+        "WAL recovery had {} mismatches",
+        recovery_errors
+    );
 
     // Phase 4: Now drain the recovered dirty blocks to S3
     server2.drain_all().await;
@@ -2028,7 +2228,11 @@ async fn wal_crash_recovery() {
         recovery_errors,
         s3_errors
     );
-    assert_eq!(s3_errors, 0, "S3 verification after WAL recovery failed for {} blocks", s3_errors);
+    assert_eq!(
+        s3_errors, 0,
+        "S3 verification after WAL recovery failed for {} blocks",
+        s3_errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2120,7 +2324,11 @@ async fn multi_block_read() {
         t0.elapsed().as_secs_f64(),
         errors
     );
-    assert_eq!(errors, 0, "multi-block read verification failed for {} reads", errors);
+    assert_eq!(
+        errors, 0,
+        "multi-block read verification failed for {} reads",
+        errors
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2183,9 +2391,8 @@ async fn unaligned_cross_boundary_read() {
             let offset_in_block = (pos % BLOCK_SIZE as u64) as usize;
             let remaining_in_block = BLOCK_SIZE - offset_in_block;
             let take = remaining_in_block.min((end - pos) as usize);
-            result.extend_from_slice(
-                &block_data[block_idx][offset_in_block..offset_in_block + take],
-            );
+            result
+                .extend_from_slice(&block_data[block_idx][offset_in_block..offset_in_block + take]);
             pos += take as u64;
         }
         result
@@ -2371,7 +2578,11 @@ async fn promote_integrity() {
             eprintln!(
                 "CHILD MISMATCH block {} ({}): is_parent_data={}, is_zeros={}, first_byte={:#x}",
                 idx,
-                if idx < overwrite_blocks { "overwritten" } else { "inherited" },
+                if idx < overwrite_blocks {
+                    "overwritten"
+                } else {
+                    "inherited"
+                },
                 is_parent,
                 is_zero,
                 data[0]
@@ -2390,8 +2601,14 @@ async fn promote_integrity() {
         child_errors,
         t0.elapsed().as_secs_f64()
     );
-    assert_eq!(parent_errors, 0, "parent data corrupted after child promote+write");
-    assert_eq!(child_errors, 0, "child data mismatch after promote+write+S3 roundtrip");
+    assert_eq!(
+        parent_errors, 0,
+        "parent data corrupted after child promote+write"
+    );
+    assert_eq!(
+        child_errors, 0,
+        "child data mismatch after promote+write+S3 roundtrip"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2559,13 +2776,19 @@ async fn soak_mixed_operations() {
                 let idx = rng.gen_range(0..num_blocks);
                 let pattern = block_pattern(rng.r#gen(), BLOCK_SIZE);
                 let hash = blake3_hash(&pattern);
-                handler.write(idx * BLOCK_SIZE as u64, &pattern, false).await.unwrap();
+                handler
+                    .write(idx * BLOCK_SIZE as u64, &pattern, false)
+                    .await
+                    .unwrap();
                 models.get_mut(&active_export).unwrap().insert(idx, hash);
             }
             // Read (20%)
             40..60 => {
                 let idx = rng.gen_range(0..num_blocks);
-                let data = handler.read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
+                let data = handler
+                    .read(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32)
+                    .await
+                    .unwrap();
                 let actual = blake3_hash(&data);
                 let model = models.get(&active_export).unwrap();
                 let expect = model.get(&idx).unwrap_or(&zero_hash);
@@ -2578,8 +2801,14 @@ async fn soak_mixed_operations() {
             // Trim (10%)
             60..70 => {
                 let idx = rng.gen_range(0..num_blocks);
-                handler.trim(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32, false).await.unwrap();
-                models.get_mut(&active_export).unwrap().insert(idx, zero_hash);
+                handler
+                    .trim(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32, false)
+                    .await
+                    .unwrap();
+                models
+                    .get_mut(&active_export)
+                    .unwrap()
+                    .insert(idx, zero_hash);
             }
             // Write zeroes (10%)
             70..80 => {
@@ -2588,7 +2817,10 @@ async fn soak_mixed_operations() {
                     .write_zeroes(idx * BLOCK_SIZE as u64, BLOCK_SIZE as u32, false)
                     .await
                     .unwrap();
-                models.get_mut(&active_export).unwrap().insert(idx, zero_hash);
+                models
+                    .get_mut(&active_export)
+                    .unwrap()
+                    .insert(idx, zero_hash);
             }
             // Flush (8%)
             80..88 => {
@@ -2681,10 +2913,7 @@ async fn soak_mixed_operations() {
             let actual = blake3_hash(&data);
             if &actual != expect {
                 final_errors += 1;
-                eprintln!(
-                    "  MISMATCH: export={}, block={}",
-                    name, idx
-                );
+                eprintln!("  MISMATCH: export={}, block={}", name, idx);
             }
         }
 
@@ -2756,7 +2985,10 @@ async fn soak_concurrent_clients() {
                     let idx = rng.gen_range(block_start..block_end);
                     let pattern = block_pattern(rng.r#gen(), BLOCK_SIZE);
                     let hash = blake3_hash(&pattern);
-                    client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+                    client
+                        .write(idx * BLOCK_SIZE as u64, &pattern)
+                        .await
+                        .unwrap();
                     written.insert(idx, hash);
                 } else {
                     // Read from own range (verify last-written value)
@@ -2795,7 +3027,13 @@ async fn soak_concurrent_clients() {
 
     for handle in handles {
         let (cid, ops, written, errs) = handle.await.unwrap();
-        eprintln!("  client {}: {} ops, {} blocks written, {} errors", cid, ops, written.len(), errs);
+        eprintln!(
+            "  client {}: {} ops, {} blocks written, {} errors",
+            cid,
+            ops,
+            written.len(),
+            errs
+        );
         total_ops += ops;
         live_errors += errs;
         all_written.extend(written);
@@ -2834,7 +3072,10 @@ async fn soak_concurrent_clients() {
     eprintln!("  Cold errors:      {}", cold_errors);
     eprintln!();
 
-    assert_eq!(cold_errors, 0, "soak concurrent clients cold verification failed");
+    assert_eq!(
+        cold_errors, 0,
+        "soak concurrent clients cold verification failed"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2891,7 +3132,8 @@ async fn soak_crash_loop() {
         // Verify previously flushed blocks survived
         let mut verify_errors = 0u64;
         let check_count = flushed.len().min(200);
-        let check_indices: Vec<u64> = flushed.keys().copied().collect::<Vec<_>>()[..check_count].to_vec();
+        let check_indices: Vec<u64> =
+            flushed.keys().copied().collect::<Vec<_>>()[..check_count].to_vec();
 
         for idx in &check_indices {
             let data = client
@@ -2905,7 +3147,10 @@ async fn soak_crash_loop() {
             }
         }
         if cycle > 0 {
-            eprintln!("  verified {} blocks: {} errors", check_count, verify_errors);
+            eprintln!(
+                "  verified {} blocks: {} errors",
+                check_count, verify_errors
+            );
             assert_eq!(
                 verify_errors, 0,
                 "crash loop cycle {}: flushed block verification failed",
@@ -2920,7 +3165,10 @@ async fn soak_crash_loop() {
             let idx = rng.gen_range(0..num_blocks);
             let pattern = block_pattern(rng.r#gen(), BLOCK_SIZE);
             let hash = blake3_hash(&pattern);
-            client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+            client
+                .write(idx * BLOCK_SIZE as u64, &pattern)
+                .await
+                .unwrap();
             pending.insert(idx, hash);
         }
 
@@ -3025,7 +3273,10 @@ async fn soak_fork_chain_churn() {
             let idx = block_start + i;
             let pattern = block_pattern(rng.r#gen(), BLOCK_SIZE);
             let hash = blake3_hash(&pattern);
-            client.write(idx * BLOCK_SIZE as u64, &pattern).await.unwrap();
+            client
+                .write(idx * BLOCK_SIZE as u64, &pattern)
+                .await
+                .unwrap();
             child_model.insert(idx, hash);
         }
         // Overwrite block 0 with level-specific data
@@ -3078,7 +3329,9 @@ async fn soak_fork_chain_churn() {
         if name == &root_name {
             server2.restore_export(name, size_gb).await;
         } else {
-            server2.restore_forked_export(name, &root_name, size_gb).await;
+            server2
+                .restore_forked_export(name, &root_name, size_gb)
+                .await;
         }
         let mut c2 = server2.connect(name).await;
 
@@ -3099,7 +3352,10 @@ async fn soak_fork_chain_churn() {
     server2.shutdown().await;
 
     eprintln!();
-    eprintln!("=== Soak Fork Chain Churn ({:.1}s) ===", t0.elapsed().as_secs_f64());
+    eprintln!(
+        "=== Soak Fork Chain Churn ({:.1}s) ===",
+        t0.elapsed().as_secs_f64()
+    );
     eprintln!("  Levels built:     {}", num_levels);
     eprintln!("  Exports deleted:  {}", deleted.len());
     eprintln!("  Exports verified: {}", kept.len());
@@ -3140,11 +3396,7 @@ async fn soak_sub_block_writes() {
     let server = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     server.create_export("vol", size_gb).await;
 
-    let handler = server
-        .router
-        .get_handler("vol")
-        .await
-        .expect("no handler");
+    let handler = server.router.get_handler("vol").await.expect("no handler");
 
     let mut total_ops: u64 = 0;
     let deadline = t0 + std::time::Duration::from_secs(duration_secs);
@@ -3164,14 +3416,16 @@ async fn soak_sub_block_writes() {
             *byte = rng.r#gen();
         }
 
-        handler.write(device_offset, &write_data, false).await.unwrap();
+        handler
+            .write(device_offset, &write_data, false)
+            .await
+            .unwrap();
 
         // Update byte-level model
         let model = block_models
             .entry(block_idx)
             .or_insert_with(|| vec![0u8; BLOCK_SIZE]);
-        model[offset_within_block..offset_within_block + write_size]
-            .copy_from_slice(&write_data);
+        model[offset_within_block..offset_within_block + write_size].copy_from_slice(&write_data);
 
         total_ops += 1;
 
@@ -3242,5 +3496,8 @@ async fn soak_sub_block_writes() {
     eprintln!("  Cold errors:            {}", cold_errors);
     eprintln!();
 
-    assert_eq!(cold_errors, 0, "soak sub-block writes cold verification failed");
+    assert_eq!(
+        cold_errors, 0,
+        "soak sub-block writes cold verification failed"
+    );
 }

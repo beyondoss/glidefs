@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 //! Volume manifest v5: binary GLVM format with pack ID lists per chunk.
 //!
 //! The volume manifest maps chunk indices to ordered lists of pack IDs.
@@ -199,7 +203,10 @@ fn put_ref(buf: &mut Vec<u8>, r: &PackRef, sources: &[&'static PackSource]) {
             buf.extend_from_slice(&id.to_le_bytes());
         }
         PackRef::Vol { src, seq, cid } => {
-            let i = sources.iter().position(|s| std::ptr::eq(*s, *src)).expect("every source of a ref is in the table");
+            let i = sources
+                .iter()
+                .position(|s| std::ptr::eq(*s, *src))
+                .expect("every source of a ref is in the table");
             buf.extend_from_slice(&(i as u16).to_le_bytes());
             let mut n = *seq;
             while n >= 0x80 {
@@ -212,7 +219,11 @@ fn put_ref(buf: &mut Vec<u8>, r: &PackRef, sources: &[&'static PackSource]) {
     }
 }
 
-fn read_sources(data: &[u8], pos: &mut usize, end: usize) -> Result<Vec<&'static PackSource>, VolumeManifestError> {
+fn read_sources(
+    data: &[u8],
+    pos: &mut usize,
+    end: usize,
+) -> Result<Vec<&'static PackSource>, VolumeManifestError> {
     let take = |pos: &mut usize, n: usize| -> Result<&[u8], VolumeManifestError> {
         if *pos + n > end {
             return Err(VolumeManifestError::TooShort);
@@ -225,7 +236,11 @@ fn read_sources(data: &[u8], pos: &mut usize, end: usize) -> Result<Vec<&'static
     let mut out = Vec::with_capacity(count.min(end.saturating_sub(*pos) / 34));
     for _ in 0..count {
         let len = usize::from(u16::from_le_bytes(take(pos, 2)?.try_into().unwrap()));
-        let vol = std::str::from_utf8(take(pos, len)?).map_err(|_| VolumeManifestError::BadPackRef { src: 0, sources: count })?;
+        let vol =
+            std::str::from_utf8(take(pos, len)?).map_err(|_| VolumeManifestError::BadPackRef {
+                src: 0,
+                sources: count,
+            })?;
         let inc = u128::from_le_bytes(take(pos, 16)?.try_into().unwrap());
         let tok = u128::from_le_bytes(take(pos, 16)?.try_into().unwrap());
         out.push(PackSource::intern(vol, inc, tok));
@@ -233,7 +248,12 @@ fn read_sources(data: &[u8], pos: &mut usize, end: usize) -> Result<Vec<&'static
     Ok(out)
 }
 
-fn get_ref(data: &[u8], pos: &mut usize, end: usize, sources: &[&'static PackSource]) -> Result<PackRef, VolumeManifestError> {
+fn get_ref(
+    data: &[u8],
+    pos: &mut usize,
+    end: usize,
+    sources: &[&'static PackSource],
+) -> Result<PackRef, VolumeManifestError> {
     if *pos + 2 > end {
         return Err(VolumeManifestError::TooShort);
     }
@@ -265,7 +285,12 @@ fn get_ref(data: &[u8], pos: &mut usize, end: usize, sources: &[&'static PackSou
     if src == SRC_CHUNK {
         return Ok(PackRef::Chunk(cid));
     }
-    let s = sources.get(usize::from(src)).ok_or(VolumeManifestError::BadPackRef { src, sources: sources.len() })?;
+    let s = sources
+        .get(usize::from(src))
+        .ok_or(VolumeManifestError::BadPackRef {
+            src,
+            sources: sources.len(),
+        })?;
     Ok(PackRef::Vol { src: s, seq, cid })
 }
 
@@ -373,16 +398,19 @@ impl VolumeManifest {
     /// The `(chunk_idx, id)` of every `chunks/` pack the manifest names: what the `chunks/` collector scans for. A `p/` pack is named by the
     /// slot rule and the `p/` collector, never by this one.
     pub fn chunk_packs(&self) -> Vec<(u32, PackId)> {
-        self.all_pack_ids().into_iter().filter_map(|(c, r)| matches!(r, PackRef::Chunk(_)).then_some((c, r.cid()))).collect()
+        self.all_pack_ids()
+            .into_iter()
+            .filter_map(|(c, r)| matches!(r, PackRef::Chunk(_)).then_some((c, r.cid())))
+            .collect()
     }
 
     /// Append a new pack to a chunk's pack list (after flush), recording the
     /// chunk's live-block count *after* the pack applies (`None` = unknown).
     pub fn append_pack(&mut self, chunk_idx: u32, pack_id: PackRef, live_blocks: Option<u32>) {
-        let entry = self
-            .chunks
-            .entry(chunk_idx)
-            .or_insert_with(|| ChunkEntry { packs: Vec::new(), live_blocks: Some(0) });
+        let entry = self.chunks.entry(chunk_idx).or_insert_with(|| ChunkEntry {
+            packs: Vec::new(),
+            live_blocks: Some(0),
+        });
         entry.packs.push(pack_id);
         entry.live_blocks = live_blocks;
         self.pack_epoch = PackEpoch::next();
@@ -391,7 +419,12 @@ impl VolumeManifest {
     /// Record a chunk's live-block count, computed from `packs`, if it is still
     /// unknown and the pack list is still exactly `packs`. A flush that landed
     /// meanwhile has set (or invalidated) the count itself; keep that.
-    pub fn set_live_blocks_if_unknown(&mut self, chunk_idx: u32, packs: &[PackRef], live_blocks: u32) {
+    pub fn set_live_blocks_if_unknown(
+        &mut self,
+        chunk_idx: u32,
+        packs: &[PackRef],
+        live_blocks: u32,
+    ) {
         if let Some(e) = self.chunks.get_mut(&chunk_idx)
             && e.live_blocks.is_none()
             && e.packs == packs
@@ -430,7 +463,13 @@ impl VolumeManifest {
         if packs.is_empty() {
             self.chunks.remove(&chunk_idx);
         } else {
-            self.chunks.insert(chunk_idx, ChunkEntry { packs, live_blocks: None });
+            self.chunks.insert(
+                chunk_idx,
+                ChunkEntry {
+                    packs,
+                    live_blocks: None,
+                },
+            );
         }
     }
 
@@ -448,7 +487,8 @@ impl VolumeManifest {
         old_packs: &[PackRef],
         new_packs: Vec<PackRef>,
     ) -> bool {
-        self.replace_packs_cas_listing(chunk_idx, old_packs, new_packs).is_some()
+        self.replace_packs_cas_listing(chunk_idx, old_packs, new_packs)
+            .is_some()
     }
 
     /// `replace_packs_cas`, answering the chunk's pack list after the swap (`None`: aborted, nothing changed).
@@ -463,7 +503,11 @@ impl VolumeManifest {
         let mut ids = Ids::default();
         let cur = self.chunks.get(&chunk_idx).map(|e| ids.ids(&e.packs));
         let (old, new) = (ids.ids(old_packs), ids.ids(&new_packs));
-        let merged = ids.refs(&glidefs_kernels::compaction_kernel::swap_packs(cur.as_deref(), &old, &new)?);
+        let merged = ids.refs(&glidefs_kernels::compaction_kernel::swap_packs(
+            cur.as_deref(),
+            &old,
+            &new,
+        )?);
 
         if merged.is_empty() {
             self.chunks.remove(&chunk_idx);
@@ -512,11 +556,22 @@ impl VolumeManifest {
         if sources.len() >= usize::from(SRC_CHUNK) {
             return Err(VolumeManifestError::TooManySources(sources.len()));
         }
-        let table_size: usize = if with_sources { 2 + sources.iter().map(|s| 2 + s.vol.len() + 32).sum::<usize>() } else { 0 };
+        let table_size: usize = if with_sources {
+            2 + sources.iter().map(|s| 2 + s.vol.len() + 32).sum::<usize>()
+        } else {
+            0
+        };
         let entries_size: usize = self
             .chunks
             .values()
-            .map(|e| 4 + 2 + if with_sources { e.packs.iter().map(ref_len).sum::<usize>() } else { e.packs.len() * 8 })
+            .map(|e| {
+                4 + 2
+                    + if with_sources {
+                        e.packs.iter().map(ref_len).sum::<usize>()
+                    } else {
+                        e.packs.len() * 8
+                    }
+            })
             .sum();
         // v6 appends an 8-byte prefetch_len trailer; v7 an 8-byte generation
         // trailer; v8 both. v9/v10 widen the fence to a 16-byte composite
@@ -575,7 +630,11 @@ impl VolumeManifest {
         buf.extend_from_slice(&(self.chunk_size as u32).to_le_bytes()); // 4
         buf.extend_from_slice(&self.block_size.to_le_bytes()); // 4
         buf.extend_from_slice(&self.size.to_le_bytes()); // 8
-        buf.push(FLAG_LIVE_COUNTS | if self.writer != 0 { FLAG_WRITER } else { 0 } | if with_sources { FLAG_SOURCES } else { 0 }); // reserved[0]: feature flags
+        buf.push(
+            FLAG_LIVE_COUNTS
+                | if self.writer != 0 { FLAG_WRITER } else { 0 }
+                | if with_sources { FLAG_SOURCES } else { 0 },
+        ); // reserved[0]: feature flags
         buf.extend_from_slice(&[0u8; 5]); // 5 reserved
 
         if with_sources {
@@ -698,7 +757,11 @@ impl VolumeManifest {
         }
 
         let mut pos = GLVM_HEADER_SIZE;
-        let sources = if data[26] & FLAG_SOURCES != 0 { Some(read_sources(data, &mut pos, crc_offset)?) } else { None };
+        let sources = if data[26] & FLAG_SOURCES != 0 {
+            Some(read_sources(data, &mut pos, crc_offset)?)
+        } else {
+            None
+        };
 
         // Parse chunk entries (pack_count is u16 LE).
         let mut chunks = BTreeMap::new();
@@ -733,7 +796,13 @@ impl VolumeManifest {
                 });
             }
 
-            chunks.insert(chunk_idx, ChunkEntry { packs, live_blocks: None });
+            chunks.insert(
+                chunk_idx,
+                ChunkEntry {
+                    packs,
+                    live_blocks: None,
+                },
+            );
         }
 
         // Trailers sit between the last chunk entry and the CRC, in fixed order:
@@ -796,7 +865,9 @@ impl VolumeManifest {
 
         // The trailers end exactly at the CRC: bytes between are refused, not ignored (`manifest_decode::exact_end`).
         if !glidefs_kernels::manifest_decode::exact_end(pos, crc_offset) {
-            return Err(VolumeManifestError::TrailingBytes { extra: crc_offset.saturating_sub(pos) });
+            return Err(VolumeManifestError::TrailingBytes {
+                extra: crc_offset.saturating_sub(pos),
+            });
         }
 
         Ok(VolumeManifest {
@@ -828,12 +899,19 @@ mod tests {
         assert_eq!(old[26] & FLAG_WRITER, 0, "no nonce, no flag");
         let parsed = VolumeManifest::deserialize(&old).unwrap();
         assert_eq!(parsed.writer, 0, "an old manifest has no writer");
-        assert_eq!(parsed.serialize().unwrap(), old, "and re-serializes byte for byte");
+        assert_eq!(
+            parsed.serialize().unwrap(),
+            old,
+            "and re-serializes byte for byte"
+        );
 
         m.writer = 0x0123_4567_89ab_cdef_0011_2233_4455_6677;
         let new = m.serialize().unwrap();
         assert_eq!(new.len(), old.len() + 16);
-        assert_ne!(new, old, "two creators with different nonces PUT different bytes");
+        assert_ne!(
+            new, old,
+            "two creators with different nonces PUT different bytes"
+        );
         assert_eq!(VolumeManifest::deserialize(&new).unwrap().writer, m.writer);
     }
 
@@ -929,7 +1007,10 @@ mod tests {
         // Trailer order: prefetch_len (8) then generation (8), before the CRC (4).
         let plen = &bytes[bytes.len() - 20 - live_len..bytes.len() - 12 - live_len];
         let gen_bytes = &bytes[bytes.len() - 12 - live_len..bytes.len() - 4 - live_len];
-        assert_eq!(u64::from_le_bytes(plen.try_into().unwrap()), 7 * 1024 * 1024);
+        assert_eq!(
+            u64::from_le_bytes(plen.try_into().unwrap()),
+            7 * 1024 * 1024
+        );
         assert_eq!(u64::from_le_bytes(gen_bytes.try_into().unwrap()), 99);
         let back = VolumeManifest::deserialize(&bytes).unwrap();
         assert_eq!(back.prefetch_len, Some(7 * 1024 * 1024));
@@ -1027,7 +1108,10 @@ mod tests {
         let plen = &bytes[bytes.len() - 28 - live_len..bytes.len() - 20 - live_len];
         let gen_bytes = &bytes[bytes.len() - 20 - live_len..bytes.len() - 12 - live_len];
         let lease_bytes = &bytes[bytes.len() - 12 - live_len..bytes.len() - 4 - live_len];
-        assert_eq!(u64::from_le_bytes(plen.try_into().unwrap()), 3 * 1024 * 1024);
+        assert_eq!(
+            u64::from_le_bytes(plen.try_into().unwrap()),
+            3 * 1024 * 1024
+        );
         assert_eq!(u64::from_le_bytes(gen_bytes.try_into().unwrap()), 12);
         assert_eq!(u64::from_le_bytes(lease_bytes.try_into().unwrap()), 8);
         let back = VolumeManifest::deserialize(&bytes).unwrap();
@@ -1051,7 +1135,10 @@ mod tests {
         assert_eq!(v6.len(), v5.len() + 8, "v6 adds exactly 8 bytes");
         // The 8 bytes before the 4-byte CRC are the prefetch_len.
         let trailer = &v6[v6.len() - 12 - live_len..v6.len() - 4 - live_len];
-        assert_eq!(u64::from_le_bytes(trailer.try_into().unwrap()), 0x0123_4567_89ab_cdef);
+        assert_eq!(
+            u64::from_le_bytes(trailer.try_into().unwrap()),
+            0x0123_4567_89ab_cdef
+        );
     }
 
     /// A v6 manifest whose prefetch trailer was truncated must be rejected, not
@@ -1218,7 +1305,10 @@ mod tests {
         m.append_pack(0, C(100), None);
         m.append_pack(0, C(200), None);
         m.append_pack(0, C(300), None);
-        assert_eq!(m.chunk_pack_ids(0), Some([C(100), C(200), C(300)].as_slice()));
+        assert_eq!(
+            m.chunk_pack_ids(0),
+            Some([C(100), C(200), C(300)].as_slice())
+        );
 
         // Compaction: replace 3 packs with 1.
         m.replace_packs(0, vec![C(400)]);
@@ -1367,9 +1457,17 @@ mod tests {
         m.lease_revision = 9;
         let back = VolumeManifest::deserialize(&m.serialize().unwrap()).unwrap();
         assert_eq!(back, m);
-        assert_eq!(back.chunks[&0].live_blocks, Some(12), "append sets the count after the pack");
+        assert_eq!(
+            back.chunks[&0].live_blocks,
+            Some(12),
+            "append sets the count after the pack"
+        );
         assert_eq!(back.chunks[&3].live_blocks, None);
-        assert_eq!(back.stored_bytes(), None, "an unknown chunk makes the figure unavailable, not smaller");
+        assert_eq!(
+            back.stored_bytes(),
+            None,
+            "an unknown chunk makes the figure unavailable, not smaller"
+        );
         let mut full = back.clone();
         full.chunks.get_mut(&3).unwrap().live_blocks = Some(2);
         assert_eq!(full.stored_bytes(), Some((12 + 5 + 2) * 131072));
@@ -1422,9 +1520,17 @@ mod tests {
     fn a_chunk_size_the_format_cannot_hold_is_refused() {
         let mut m = VolumeManifest::new(8 * 1024 * 1024, 4096);
         m.chunk_size = u64::from(u32::MAX) + 1;
-        assert!(matches!(m.serialize(), Err(VolumeManifestError::ChunkSizeOverflow(_))));
+        assert!(matches!(
+            m.serialize(),
+            Err(VolumeManifestError::ChunkSizeOverflow(_))
+        ));
         m.chunk_size = DEFAULT_CHUNK_SIZE;
-        assert_eq!(VolumeManifest::deserialize(&m.serialize().unwrap()).unwrap().chunk_size, DEFAULT_CHUNK_SIZE);
+        assert_eq!(
+            VolumeManifest::deserialize(&m.serialize().unwrap())
+                .unwrap()
+                .chunk_size,
+            DEFAULT_CHUNK_SIZE
+        );
     }
 
     fn recrc(mut body: Vec<u8>) -> Vec<u8> {
@@ -1446,11 +1552,17 @@ mod tests {
         let second = GLVM_HEADER_SIZE + 4 + 2 + 8;
         let mut dup = good.clone();
         dup[second..second + 4].copy_from_slice(&5u32.to_le_bytes());
-        assert!(matches!(VolumeManifest::deserialize(&recrc(dup)), Err(VolumeManifestError::ChunkOutOfOrder { chunk_idx: 5 })));
+        assert!(matches!(
+            VolumeManifest::deserialize(&recrc(dup)),
+            Err(VolumeManifestError::ChunkOutOfOrder { chunk_idx: 5 })
+        ));
         // A byte between the last trailer and the CRC.
         let mut extra = good.clone();
         extra.insert(extra.len() - 4, 0);
-        assert!(matches!(VolumeManifest::deserialize(&recrc(extra)), Err(VolumeManifestError::TrailingBytes { extra: 1 })));
+        assert!(matches!(
+            VolumeManifest::deserialize(&recrc(extra)),
+            Err(VolumeManifestError::TrailingBytes { extra: 1 })
+        ));
     }
 
     /// A manifest with volume packs carries a source table: it round-trips, names the same refs, and a base manifest (only `chunks/` packs)
@@ -1460,7 +1572,11 @@ mod tests {
         let mut base = VolumeManifest::new(8 * 1024 * 1024, 4096);
         base.append_pack(0, C(0xabc), None);
         let plain = base.serialize().unwrap();
-        assert_eq!(plain[26] & FLAG_SOURCES, 0, "a base names only chunks/ packs: no table");
+        assert_eq!(
+            plain[26] & FLAG_SOURCES,
+            0,
+            "a base names only chunks/ packs: no table"
+        );
         assert_eq!(VolumeManifest::deserialize(&plain).unwrap(), base);
 
         let mut m = base.clone();
@@ -1471,9 +1587,16 @@ mod tests {
         assert_ne!(bytes[26] & FLAG_SOURCES, 0);
         let back = VolumeManifest::deserialize(&bytes).unwrap();
         assert_eq!(back.chunks, m.chunks);
-        assert_eq!(back.serialize().unwrap(), bytes, "re-serializes byte for byte");
+        assert_eq!(
+            back.serialize().unwrap(),
+            bytes,
+            "re-serializes byte for byte"
+        );
         // a ref naming a source that is not in the table is refused, never read as a pack
         let ref_bytes = [5u8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(matches!(get_ref(&ref_bytes, &mut 0, ref_bytes.len(), &[]), Err(VolumeManifestError::BadPackRef { src: 5, .. })));
+        assert!(matches!(
+            get_ref(&ref_bytes, &mut 0, ref_bytes.len(), &[]),
+            Err(VolumeManifestError::BadPackRef { src: 5, .. })
+        ));
     }
 }

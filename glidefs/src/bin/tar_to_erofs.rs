@@ -7,8 +7,12 @@ use ext4::tar_convert::ConvertOptions;
 use ext4::writer::WriterOption;
 
 fn main() {
-    let tar = std::env::args().nth(1).expect("usage: tar_to_erofs <in.tar> <out.erofs>");
-    let out = std::env::args().nth(2).expect("usage: tar_to_erofs <in.tar> <out.erofs>");
+    let tar = std::env::args()
+        .nth(1)
+        .expect("usage: tar_to_erofs <in.tar> <out.erofs>");
+    let out = std::env::args()
+        .nth(2)
+        .expect("usage: tar_to_erofs <in.tar> <out.erofs>");
     let f = File::open(&tar).expect("open tar");
     let opts = ConvertOptions {
         convert_backslash: false,
@@ -21,5 +25,9 @@ fn main() {
     let mut buf = Vec::new();
     fs.read_to_end(&mut buf).unwrap();
     std::fs::write(&out, &buf).expect("write erofs");
-    eprintln!("EROFS {out} ({} bytes) in {} ms", buf.len(), t.elapsed().as_millis());
+    eprintln!(
+        "EROFS {out} ({} bytes) in {} ms",
+        buf.len(),
+        t.elapsed().as_millis()
+    );
 }

@@ -11,8 +11,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use object_store::memory::InMemory;
 use object_store::ObjectStore;
+use object_store::memory::InMemory;
 use tempfile::TempDir;
 
 use glidefs::block::cache::SimpleBlockCache;
@@ -32,7 +32,6 @@ fn test_config(dir: &TempDir, name: &str) -> WriteCacheConfig {
         device_name: name.to_string(),
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
-       
     }
 }
 
@@ -104,9 +103,7 @@ async fn test_flush_ordering_guarantee() {
         cache.flush().unwrap();
 
         // Write block B at offset BLOCK_SIZE — WITHOUT flush
-        cache
-            .write(BLOCK_SIZE as u64, &block_b_data)
-            .unwrap();
+        cache.write(BLOCK_SIZE as u64, &block_b_data).unwrap();
 
         // Crash: save metadata (simulates checkpoint) but no flush after block B
         // In a real crash, the WAL entry for B may or may not be durable: only a FLUSH or FUA makes it so.
@@ -162,9 +159,7 @@ async fn test_flush_ordering_guarantee_without_metadata_save() {
 
         cache.write(0, &block_a_data).unwrap();
         cache.flush().unwrap();
-        cache
-            .write(BLOCK_SIZE as u64, &block_b_data)
-            .unwrap();
+        cache.write(BLOCK_SIZE as u64, &block_b_data).unwrap();
 
         // Crash without metadata save — simulates abrupt process death
         // Don't call save_metadata() to make this a harder test
@@ -451,10 +446,7 @@ async fn test_manifest_consistency_after_partial_drain() {
             self.inner.delete(location).await
         }
 
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
 
@@ -489,9 +481,7 @@ async fn test_manifest_consistency_after_partial_drain() {
 
         for i in 0..block_count {
             let data = vec![(i % 256) as u8; BLOCK_SIZE];
-            cache
-                .write(i as u64 * BLOCK_SIZE as u64, &data)
-                .unwrap();
+            cache.write(i as u64 * BLOCK_SIZE as u64, &data).unwrap();
             expected.insert(i, data);
         }
 

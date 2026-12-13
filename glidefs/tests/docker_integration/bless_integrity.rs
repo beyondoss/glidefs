@@ -62,10 +62,7 @@ fn fmt_bytes(bytes: u64) -> String {
 /// just a handful of metadata blocks surrounded by free space.
 fn build_blessed_image(device_size: usize) -> Vec<u8> {
     let buf = Cursor::new(vec![0u8; device_size]);
-    let mut w = Writer::new(
-        buf,
-        &[WriterOption::MaximumDiskSize(device_size as i64)],
-    );
+    let mut w = Writer::new(buf, &[WriterOption::MaximumDiskSize(device_size as i64)]);
 
     // ext4 overhead (superblock, group descriptors, inode table, journal)
     // eats ~35-40% on small images. Fill ~60% of device with file data so
@@ -75,8 +72,15 @@ fn build_blessed_image(device_size: usize) -> Vec<u8> {
 
     // Directory structure
     for dir in &[
-        "usr", "usr/bin", "usr/lib", "usr/lib/git-core",
-        "etc", "var", "var/log", "opt", "opt/app",
+        "usr",
+        "usr/bin",
+        "usr/lib",
+        "usr/lib/git-core",
+        "etc",
+        "var",
+        "var/log",
+        "opt",
+        "opt/app",
     ] {
         let f = File {
             mode: format::S_IFDIR | 0o755,
@@ -89,17 +93,17 @@ fn build_blessed_image(device_size: usize) -> Vec<u8> {
 
     // Large binary-like files (multiple 128KB blocks each)
     let large_files: &[(&str, u64, usize)] = &[
-        ("usr/lib/git-core/git",     0x47495400, 2 * 1024 * 1024),  // 2 MB
-        ("usr/bin/bash",             0x42415348, 1536 * 1024),       // 1.5 MB
-        ("usr/lib/libc.so.6",        0x4C494243, 2 * 1024 * 1024),  // 2 MB
-        ("usr/lib/libstdc++.so.6",   0x53544443, 1792 * 1024),      // 1.75 MB
-        ("usr/lib/libcrypto.so.3",   0x43525950, 2 * 1024 * 1024),  // 2 MB
-        ("usr/lib/libssl.so.3",      0x53534C33, 512 * 1024),       // 512 KB
-        ("usr/bin/python3",          0x50595448, 768 * 1024),        // 768 KB
-        ("usr/lib/libpthread.so.0",  0x50544852, 384 * 1024),       // 384 KB
-        ("usr/lib/libm.so.6",        0x4C49424D, 1024 * 1024),      // 1 MB
-        ("usr/lib/libz.so.1",        0x5A4C4942, 256 * 1024),       // 256 KB
-        ("opt/app/server",           0x53525652, 3 * 1024 * 1024),   // 3 MB
+        ("usr/lib/git-core/git", 0x47495400, 2 * 1024 * 1024), // 2 MB
+        ("usr/bin/bash", 0x42415348, 1536 * 1024),             // 1.5 MB
+        ("usr/lib/libc.so.6", 0x4C494243, 2 * 1024 * 1024),    // 2 MB
+        ("usr/lib/libstdc++.so.6", 0x53544443, 1792 * 1024),   // 1.75 MB
+        ("usr/lib/libcrypto.so.3", 0x43525950, 2 * 1024 * 1024), // 2 MB
+        ("usr/lib/libssl.so.3", 0x53534C33, 512 * 1024),       // 512 KB
+        ("usr/bin/python3", 0x50595448, 768 * 1024),           // 768 KB
+        ("usr/lib/libpthread.so.0", 0x50544852, 384 * 1024),   // 384 KB
+        ("usr/lib/libm.so.6", 0x4C49424D, 1024 * 1024),        // 1 MB
+        ("usr/lib/libz.so.1", 0x5A4C4942, 256 * 1024),         // 256 KB
+        ("opt/app/server", 0x53525652, 3 * 1024 * 1024),       // 3 MB
     ];
 
     for &(path, seed, size) in large_files {
@@ -224,10 +228,20 @@ async fn bless_image_to_s3(
     for (chunk_idx, blocks) in chunks {
         let pack_id = content_pack_id(&blocks);
         let (pack_id, _) = content_store
-            .stream_chunk_pack(chunk_idx, pack_id, blocks, block_size, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+            .stream_chunk_pack(
+                chunk_idx,
+                pack_id,
+                blocks,
+                block_size,
+                &glidefs::block::content_store::PublishOwner::new("test", 0, 0),
+            )
             .await
             .expect("pack upload failed");
-        volume_manifest.append_pack(chunk_idx, glidefs::block::pack_ref::PackRef::Chunk(pack_id), None);
+        volume_manifest.append_pack(
+            chunk_idx,
+            glidefs::block::pack_ref::PackRef::Chunk(pack_id),
+            None,
+        );
     }
 
     // Save manifest as base (index warming on fork comes from the manifest's
@@ -288,17 +302,17 @@ async fn bless_fork_block_integrity() {
         "  blessed: {} non-zero blocks, {} zero blocks skipped",
         nonzero, zero,
     );
-    assert!(nonzero > 0, "image should have at least some non-zero blocks");
+    assert!(
+        nonzero > 0,
+        "image should have at least some non-zero blocks"
+    );
     assert!(zero > 0, "image should have some zero blocks (free space)");
 
     // --- Phase 3: Fork from blessed base, verify all blocks ---
-    let server =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
 
     let size_gb = device_size as f64 / (1024.0 * 1024.0 * 1024.0);
-    server
-        .fork_export("child", &base_prefix, size_gb)
-        .await;
+    server.fork_export("child", &base_prefix, size_gb).await;
 
     let mut client = server.connect("child").await;
 
@@ -337,8 +351,7 @@ async fn bless_fork_block_integrity() {
     server.drain_all().await;
     server.shutdown().await;
 
-    let server2 =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let server2 = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     server2
         .restore_forked_export("child", &base_prefix, size_gb)
         .await;
@@ -418,12 +431,9 @@ async fn bless_fork_write_integrity() {
     bless_image_to_s3(&content_store, base_name, &image).await;
 
     // --- Phase 2: Fork, write new data to ~25% of blocks ---
-    let server =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     let size_gb = device_size as f64 / (1024.0 * 1024.0 * 1024.0);
-    server
-        .fork_export("child", &base_prefix, size_gb)
-        .await;
+    server.fork_export("child", &base_prefix, size_gb).await;
 
     let mut client = server.connect("child").await;
 
@@ -435,10 +445,7 @@ async fn bless_fork_write_integrity() {
         let mut data = vec![0u8; BLOCK_SIZE];
         rng.fill(&mut data[..]);
 
-        client
-            .write((i * BLOCK_SIZE) as u64, &data)
-            .await
-            .unwrap();
+        client.write((i * BLOCK_SIZE) as u64, &data).await.unwrap();
 
         // Update expected hash for this block
         expected_hashes[i] = blake3_hash(&data);
@@ -457,8 +464,7 @@ async fn bless_fork_write_integrity() {
     server.drain_all().await;
     server.shutdown().await;
 
-    let server2 =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let server2 = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     server2
         .restore_forked_export("child", &base_prefix, size_gb)
         .await;
@@ -479,7 +485,11 @@ async fn bless_fork_write_integrity() {
             eprintln!(
                 "  MISMATCH block {} ({}): got {}",
                 i,
-                if is_overwritten { "overwritten" } else { "inherited" },
+                if is_overwritten {
+                    "overwritten"
+                } else {
+                    "inherited"
+                },
                 if is_zero { "ALL ZEROS" } else { "wrong data" },
             );
             if is_overwritten {
@@ -567,16 +577,14 @@ async fn bless_duplicate_block_integrity() {
     );
 
     // Fork, cold restart, verify
-    let server =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let server = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     let size_gb = device_size as f64 / (1024.0 * 1024.0 * 1024.0);
     server.fork_export("child", &base_prefix, size_gb).await;
 
     server.drain_all().await;
     server.shutdown().await;
 
-    let server2 =
-        TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
+    let server2 = TestServer::start(Arc::clone(&ctx.object_store), db_path, transport).await;
     server2
         .restore_forked_export("child", &base_prefix, size_gb)
         .await;

@@ -394,6 +394,7 @@ mut_slot_lost_ignores_v_own	y	kernels	head_kernel
 mut_slot_lost_keeps_old_keys	y	glidefs:a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot	-
 mut_slot_lost_unbounded	y	kernels	-
 mut_snapshot_refuses_identical	claimed	kernels	GATES-1
+mut_snapshot_removed_untombed	y	kernels	-
 mut_snapshot_removed_while_record_open	y	kernels	-
 mut_start_ignores_s3_heads	y	kernels	-
 mut_step_changes_inc	y	kernels	head_kernel

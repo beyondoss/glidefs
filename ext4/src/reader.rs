@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::format::{
-    self, DirEntry, ExtentHeader, ExtentIndex, ExtentLeaf, GroupDescriptor, InodeFlags,
-    InodeNumber, ParsedInode, SuperBlock, BLOCK_SIZE, EXTENT_HEADER_MAGIC, EXTENT_NODE_SIZE,
-    GROUP_DESCRIPTOR_SIZE, INODE_DATA_SIZE, INODE_FIRST, INODE_ROOT, INODE_SIZE,
-    SMALL_SYMLINK_SIZE, TYPE_MASK, XATTR_HEADER_MAGIC,
+    self, BLOCK_SIZE, DirEntry, EXTENT_HEADER_MAGIC, EXTENT_NODE_SIZE, ExtentHeader, ExtentIndex,
+    ExtentLeaf, GROUP_DESCRIPTOR_SIZE, GroupDescriptor, INODE_DATA_SIZE, INODE_FIRST, INODE_ROOT,
+    INODE_SIZE, InodeFlags, InodeNumber, ParsedInode, SMALL_SYMLINK_SIZE, SuperBlock, TYPE_MASK,
+    XATTR_HEADER_MAGIC,
 };
 
 /// Read-only ext4 filesystem.
@@ -63,7 +63,11 @@ impl<R: Read + Seek> Reader<R> {
             group_descs.push(GroupDescriptor::read_from(&gd_buf)?);
         }
 
-        Ok(Reader { inner, sb, group_descs })
+        Ok(Reader {
+            inner,
+            sb,
+            group_descs,
+        })
     }
 
     /// Read a single 4096-byte block.
@@ -85,13 +89,19 @@ impl<R: Read + Seek> Reader<R> {
     /// Compute the byte offset of an inode in the image.
     fn inode_offset(&self, ino: InodeNumber) -> io::Result<u64> {
         if ino == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "inode 0 is invalid"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "inode 0 is invalid",
+            ));
         }
         let group = ((ino - 1) / self.sb.inodes_per_group) as usize;
         if group >= self.group_descs.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("inode {ino} is in group {group} but only {} groups exist", self.group_descs.len()),
+                format!(
+                    "inode {ino} is in group {group} but only {} groups exist",
+                    self.group_descs.len()
+                ),
             ));
         }
         let index = (ino - 1) % self.sb.inodes_per_group;
@@ -107,7 +117,10 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Resolve an extent tree into a list of (physical_block, length) pairs.
-    fn resolve_extents(&mut self, block_data: &[u8; INODE_DATA_SIZE]) -> io::Result<Vec<(u64, u32)>> {
+    fn resolve_extents(
+        &mut self,
+        block_data: &[u8; INODE_DATA_SIZE],
+    ) -> io::Result<Vec<(u64, u32)>> {
         let header = ExtentHeader::read_from(block_data);
         if header.magic != EXTENT_HEADER_MAGIC {
             return Err(io::Error::new(
@@ -170,8 +183,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 #[allow(clippy::cast_possible_truncation)]
                 let block_size_usize = BLOCK_SIZE as usize; // usize >= u64 on 64-bit systems
-                let max_leaf_entries =
-                    (block_size_usize - EXTENT_NODE_SIZE) / EXTENT_NODE_SIZE;
+                let max_leaf_entries = (block_size_usize - EXTENT_NODE_SIZE) / EXTENT_NODE_SIZE;
                 if leaf_header.entries as usize > max_leaf_entries {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -250,8 +262,10 @@ impl<R: Read + Seek> Reader<R> {
             // The xattr inline area starts with a 4-byte magic, then xattr entries.
             // The "system.data" xattr holds the overflow bytes.
             let magic = u32::from_le_bytes([
-                inode.xattr_inline[0], inode.xattr_inline[1],
-                inode.xattr_inline[2], inode.xattr_inline[3],
+                inode.xattr_inline[0],
+                inode.xattr_inline[1],
+                inode.xattr_inline[2],
+                inode.xattr_inline[3],
             ]);
             if magic == XATTR_HEADER_MAGIC {
                 let mut xattrs = BTreeMap::new();
@@ -305,8 +319,10 @@ impl<R: Read + Seek> Reader<R> {
 
         // Inline xattrs from extra inode space
         let magic = u32::from_le_bytes([
-            inode.xattr_inline[0], inode.xattr_inline[1],
-            inode.xattr_inline[2], inode.xattr_inline[3],
+            inode.xattr_inline[0],
+            inode.xattr_inline[1],
+            inode.xattr_inline[2],
+            inode.xattr_inline[3],
         ]);
         if magic == XATTR_HEADER_MAGIC {
             format::get_xattrs(&inode.xattr_inline[4..], &mut xattrs, 0);
@@ -399,11 +415,12 @@ impl<R: Read + Seek> Reader<R> {
                 None
             };
 
-            let (devmajor, devminor) = if file_type == format::S_IFCHR || file_type == format::S_IFBLK {
-                Self::decode_device(&inode.block)
-            } else {
-                (0, 0)
-            };
+            let (devmajor, devminor) =
+                if file_type == format::S_IFCHR || file_type == format::S_IFBLK {
+                    Self::decode_device(&inode.block)
+                } else {
+                    (0, 0)
+                };
 
             let xattrs = self.read_xattrs(&inode)?;
 
@@ -593,9 +610,7 @@ pub(crate) fn append_pax_xattrs<W: Write>(
         .iter()
         .map(|(k, v)| (format!("SCHILY.xattr.{k}"), v.clone()))
         .collect();
-    builder.append_pax_extensions(
-        pax.iter().map(|(k, v)| (k.as_str(), v.as_slice())),
-    )
+    builder.append_pax_extensions(pax.iter().map(|(k, v)| (k.as_str(), v.as_slice())))
 }
 
 /// Streaming reader over extent-based file data. Reads blocks on demand
@@ -641,12 +656,9 @@ impl<R: Read + Seek> Read for ExtentReader<'_, R> {
             self.offset_in_block = 0;
         }
 
-        let available = (BLOCK_SIZE as usize - self.offset_in_block)
-            .min(self.remaining as usize);
+        let available = (BLOCK_SIZE as usize - self.offset_in_block).min(self.remaining as usize);
         let n = buf.len().min(available);
-        buf[..n].copy_from_slice(
-            &self.block_buf[self.offset_in_block..self.offset_in_block + n],
-        );
+        buf[..n].copy_from_slice(&self.block_buf[self.offset_in_block..self.offset_in_block + n]);
         self.offset_in_block += n;
         self.remaining -= n as u64;
 

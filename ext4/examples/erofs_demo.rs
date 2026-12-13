@@ -15,7 +15,9 @@ fn reg(size: i64) -> File {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: erofs_demo <out.erofs>");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: erofs_demo <out.erofs>");
     let mut w = Writer::new(Cursor::new(Vec::new()), &[WriterOption::Uuid([0u8; 16])]);
 
     w.create("hello.txt", &reg(12)).unwrap();

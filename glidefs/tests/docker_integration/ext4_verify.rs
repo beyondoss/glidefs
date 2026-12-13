@@ -14,7 +14,7 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 use ext4::format;
-use ext4::tar_convert::{convert_tar_to_ext4, ConvertOptions};
+use ext4::tar_convert::{ConvertOptions, convert_tar_to_ext4};
 use ext4::writer::{File, Writer, WriterOption};
 
 // ---------------------------------------------------------------------------
@@ -25,7 +25,9 @@ use ext4::writer::{File, Writer, WriterOption};
 async fn start_verify_container(image_dir: &std::path::Path) -> ContainerAsync<GenericImage> {
     let container = GenericImage::new("alpine", "3.21")
         .with_mount(Mount::bind_mount(
-            image_dir.to_str().expect("temp dir path must be valid UTF-8"),
+            image_dir
+                .to_str()
+                .expect("temp dir path must be valid UTF-8"),
             "/images",
         ))
         .with_cmd(["sleep", "infinity"])
@@ -38,7 +40,11 @@ async fn start_verify_container(image_dir: &std::path::Path) -> ContainerAsync<G
     for attempt in 0..3 {
         let mut result = container
             .exec(ExecCommand::new([
-                "apk", "add", "--no-cache", "e2fsprogs", "e2fsprogs-extra",
+                "apk",
+                "add",
+                "--no-cache",
+                "e2fsprogs",
+                "e2fsprogs-extra",
             ]))
             .await
             .expect("failed to exec apk add");
@@ -56,10 +62,7 @@ async fn start_verify_container(image_dir: &std::path::Path) -> ContainerAsync<G
 }
 
 /// Execute a command in the container. Returns (stdout, exit_code).
-async fn exec_cmd(
-    container: &ContainerAsync<GenericImage>,
-    cmd: &[&str],
-) -> (String, Option<i64>) {
+async fn exec_cmd(container: &ContainerAsync<GenericImage>, cmd: &[&str]) -> (String, Option<i64>) {
     let mut result = container
         .exec(ExecCommand::new(
             cmd.iter().map(|s| s.to_string()).collect::<Vec<_>>(),

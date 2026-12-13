@@ -52,9 +52,10 @@ impl ReadBenchHarness {
         };
 
         let content_store = ContentStore::new_for_test(Arc::clone(&s3_backend), "bench");
-        let volume_manifest = Arc::new(RwLock::new(
-            VolumeManifest::new(device_size_bytes, BLOCK_SIZE as u32),
-        ));
+        let volume_manifest = Arc::new(RwLock::new(VolumeManifest::new(
+            device_size_bytes,
+            BLOCK_SIZE as u32,
+        )));
         let metrics = ExportMetrics::new();
 
         let cache = WriteCache::open(config).expect("Failed to open cache");
@@ -65,9 +66,7 @@ impl ReadBenchHarness {
         for i in 0..num_blocks {
             let mut data = vec![0u8; BLOCK_SIZE];
             rng.fill(&mut data[..]);
-            cache
-                .write(i * BLOCK_SIZE as u64, &data)
-                .unwrap();
+            cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
         }
 
         // Flush to S3 so the chunk meta cache and content store are populated.

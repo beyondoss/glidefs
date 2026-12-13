@@ -20,7 +20,7 @@
 
 use crate::flush_kernel::Vol;
 #[cfg(verus_only)]
-use crate::flush_kernel::{inv as vol_inv, step_spec, Event, Phase, VEvent};
+use crate::flush_kernel::{Event, Phase, VEvent, inv as vol_inv, step_spec};
 use vstd::prelude::*;
 
 verus! {

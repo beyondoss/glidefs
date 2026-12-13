@@ -37,8 +37,8 @@ use glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::ublk::UblkServer;
 use glidefs::config::ExportConfig;
-use object_store::memory::InMemory;
 use object_store::ObjectStore;
+use object_store::memory::InMemory;
 use tempfile::TempDir;
 
 /// The soaks assert on process-wide RSS, so they hold this exclusively;
@@ -307,8 +307,7 @@ async fn zc_glidefs_soak() {
             if total <= GC_BUDGET_BYTES {
                 continue;
             }
-            let cutoff = chrono::Utc::now()
-                - chrono::Duration::milliseconds(GC_STALE_MS);
+            let cutoff = chrono::Utc::now() - chrono::Duration::milliseconds(GC_STALE_MS);
             let mut to_free = total - GC_BUDGET_BYTES;
             for entry in &entries {
                 if to_free == 0 {
@@ -330,7 +329,11 @@ async fn zc_glidefs_soak() {
         .add_device(EXPORT_NAME, handler, None)
         .await
         .expect("ublk register");
-    eprintln!("[zc-soak] ublk device: {} (duration: {:?})", dev_path.display(), duration);
+    eprintln!(
+        "[zc-soak] ublk device: {} (duration: {:?})",
+        dev_path.display(),
+        duration
+    );
 
     let rss_start = read_rss_bytes();
     let fds_start = count_open_fds();
@@ -382,7 +385,8 @@ async fn zc_glidefs_soak() {
     assert!(
         fds_end <= fds_start.saturating_mul(2),
         "FD count grew from {} to {} during soak — possible leak",
-        fds_start, fds_end,
+        fds_start,
+        fds_end,
     );
 }
 
@@ -444,9 +448,7 @@ async fn zc_glidefs_multi_device_soak() {
             .unwrap_or(10),
     );
 
-    eprintln!(
-        "[zc-multi-soak] N={n_devices} devices, duration={duration:?}"
-    );
+    eprintln!("[zc-multi-soak] N={n_devices} devices, duration={duration:?}");
 
     // Build a router with the same shape as single-soak (memory:// S3
     // mock + periodic GC reaper). Create N exports and register each as
@@ -480,8 +482,9 @@ async fn zc_glidefs_multi_device_soak() {
         .expect("router"),
     );
 
-    let export_names: Vec<String> =
-        (0..n_devices).map(|i| format!("multi-soak-{i:04}")).collect();
+    let export_names: Vec<String> = (0..n_devices)
+        .map(|i| format!("multi-soak-{i:04}"))
+        .collect();
     for name in &export_names {
         let cfg = ExportConfig {
             name: name.clone(),
@@ -527,8 +530,7 @@ async fn zc_glidefs_multi_device_soak() {
             if total <= GC_BUDGET_BYTES {
                 continue;
             }
-            let cutoff = chrono::Utc::now()
-                - chrono::Duration::milliseconds(GC_STALE_MS);
+            let cutoff = chrono::Utc::now() - chrono::Duration::milliseconds(GC_STALE_MS);
             let mut to_free = total - GC_BUDGET_BYTES;
             for entry in &entries {
                 if to_free == 0 {
@@ -556,8 +558,14 @@ async fn zc_glidefs_multi_device_soak() {
     eprintln!(
         "[zc-multi-soak] registered {} devices: {} .. {}",
         dev_paths.len(),
-        dev_paths.first().map(|p| p.display().to_string()).unwrap_or_default(),
-        dev_paths.last().map(|p| p.display().to_string()).unwrap_or_default(),
+        dev_paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        dev_paths
+            .last()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
     );
 
     let rss_start = read_rss_bytes();
@@ -568,7 +576,9 @@ async fn zc_glidefs_multi_device_soak() {
     let mut workers = Vec::with_capacity(n_devices);
     for dev in dev_paths {
         let dev = dev.clone();
-        workers.push(tokio::task::spawn_blocking(move || soak_loop(&dev, duration)));
+        workers.push(tokio::task::spawn_blocking(move || {
+            soak_loop(&dev, duration)
+        }));
     }
 
     // Sample RSS at the midpoint. The first half is warm-up (caches,
@@ -656,7 +666,9 @@ async fn zc_glidefs_multi_device_soak() {
     assert!(
         fds_end <= fd_budget,
         "FD count grew from {} to {} (budget {}) — possible per-IO leak",
-        fds_start, fds_end, fd_budget,
+        fds_start,
+        fds_end,
+        fd_budget,
     );
 }
 
@@ -678,7 +690,8 @@ fn soak_loop(dev: &Path, duration: Duration) -> std::io::Result<(u64, u64)> {
     assert!(chunk_count % WRITERS == 0);
 
     let pattern = |generation: u64, off: u64| -> u8 {
-        (off.wrapping_mul(2_654_435_761).wrapping_add(generation.wrapping_mul(1_000_003))) as u8
+        (off.wrapping_mul(2_654_435_761)
+            .wrapping_add(generation.wrapping_mul(1_000_003))) as u8
     };
 
     let start = Instant::now();
@@ -856,8 +869,13 @@ fn resident_scratch_bytes(dev_id: u32) -> u64 {
     use std::os::unix::fs::MetadataExt;
     let prefix = format!("/memfd:glidefs-zc-scratch-{dev_id}-");
     let mut total = 0;
-    for ent in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd").flatten() {
-        let Ok(target) = std::fs::read_link(ent.path()) else { continue };
+    for ent in std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .flatten()
+    {
+        let Ok(target) = std::fs::read_link(ent.path()) else {
+            continue;
+        };
         if target.to_string_lossy().starts_with(&prefix) {
             if let Ok(md) = std::fs::metadata(ent.path()) {
                 total += md.blocks() * 512;
@@ -896,10 +914,18 @@ fn scratch_accounting_sees_a_kept_page_and_only_its_own_devices() {
     kept.set_len(1 << 20).unwrap();
     assert_eq!(resident_scratch_bytes(mine), 0, "a hole is not resident");
     kept.write_all(&[1u8; 4096]).unwrap();
-    assert_eq!(resident_scratch_bytes(mine), 4096, "one kept page is the leak the scratch test must see");
+    assert_eq!(
+        resident_scratch_bytes(mine),
+        4096,
+        "one kept page is the leak the scratch test must see"
+    );
     let mut theirs = memfd(other);
     theirs.write_all(&[1u8; 8192]).unwrap();
-    assert_eq!(resident_scratch_bytes(mine), 4096, "another device's pages are not this device's");
+    assert_eq!(
+        resident_scratch_bytes(mine),
+        4096,
+        "another device's pages are not this device's"
+    );
     assert_eq!(resident_scratch_bytes(other), 8192);
     drop(kept);
     assert_eq!(resident_scratch_bytes(mine), 0);
@@ -1108,11 +1134,10 @@ async fn zc_glidefs_rotation_race_under_load() {
     eprintln!("[zc-rotation-race] ublk device: {}", dev_path.display());
 
     let bdev = dev_path.clone();
-    let io_result = tokio::task::spawn_blocking(move || {
-        rotation_race_workload(&bdev, 64 * 1024 * 1024)
-    })
-    .await
-    .expect("spawn_blocking join");
+    let io_result =
+        tokio::task::spawn_blocking(move || rotation_race_workload(&bdev, 64 * 1024 * 1024))
+            .await
+            .expect("spawn_blocking join");
 
     if let Err(e) = ublk_server.shutdown().await {
         eprintln!("ublk shutdown error: {e}");
@@ -1137,8 +1162,7 @@ fn rotation_race_workload(dev: &Path, total: usize) -> std::io::Result<()> {
     let chunk_count = total / CHUNK;
     assert!(chunk_count % WRITERS == 0);
 
-    let device_pattern =
-        |off: u64| -> u8 { (off.wrapping_mul(2_654_435_761)) as u8 };
+    let device_pattern = |off: u64| -> u8 { (off.wrapping_mul(2_654_435_761)) as u8 };
 
     // Write phase — N parallel writers, each owning a disjoint chunk-
     // index modulus. This drives many concurrent dispatch tasks against
@@ -1404,7 +1428,11 @@ fn verify_pattern(dev: &Path, offset: u64, len: usize) -> std::io::Result<()> {
     file.read_exact(&mut readback)?;
     if &readback[..len] != pattern.as_slice() {
         // Find first mismatch.
-        let bad = readback[..len].iter().zip(pattern.iter()).position(|(a, b)| a != b).unwrap();
+        let bad = readback[..len]
+            .iter()
+            .zip(pattern.iter())
+            .position(|(a, b)| a != b)
+            .unwrap();
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(

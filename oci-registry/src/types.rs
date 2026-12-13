@@ -1,6 +1,6 @@
-pub use oci_client::manifest::{OciDescriptor, OciImageIndex, OciImageManifest};
 pub use oci_client::Reference;
 pub use oci_client::config::{Architecture as Arch, Os};
+pub use oci_client::manifest::{OciDescriptor, OciImageIndex, OciImageManifest};
 
 /// Credentials for registry authentication.
 #[derive(Clone, Debug)]
@@ -32,14 +32,29 @@ pub struct ResolvedImage {
 }
 
 impl ResolvedImage {
-    pub(crate) fn new(manifest: OciImageManifest, manifest_digest: String, config: Vec<u8>, layers: Vec<OciDescriptor>) -> Self {
-        Self { manifest, manifest_digest, config, layers }
+    pub(crate) fn new(
+        manifest: OciImageManifest,
+        manifest_digest: String,
+        config: Vec<u8>,
+        layers: Vec<OciDescriptor>,
+    ) -> Self {
+        Self {
+            manifest,
+            manifest_digest,
+            config,
+            layers,
+        }
     }
 
     /// A resolved image with no registry behind it, for tests (feature `fixture`).
     #[cfg(feature = "fixture")]
     pub fn fixture(manifest_digest: &str, config: Vec<u8>, layers: Vec<OciDescriptor>) -> Self {
-        Self { manifest: Default::default(), manifest_digest: manifest_digest.to_string(), config, layers }
+        Self {
+            manifest: Default::default(),
+            manifest_digest: manifest_digest.to_string(),
+            config,
+            layers,
+        }
     }
 
     /// The image manifest.

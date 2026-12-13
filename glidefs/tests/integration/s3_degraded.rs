@@ -6,8 +6,8 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration s3_degraded`
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -35,8 +35,8 @@ use super::{BLOCK_SIZE, DEVICE_SIZE, SHARED_PACK_INDEX_CACHE};
 #[derive(Debug)]
 struct SlowObjectStore {
     inner: InMemory,
-    put_delay: AtomicU32,  // milliseconds
-    get_delay: AtomicU32,  // milliseconds
+    put_delay: AtomicU32, // milliseconds
+    get_delay: AtomicU32, // milliseconds
     enabled: AtomicBool,
 }
 
@@ -308,10 +308,7 @@ async fn test_s3_slow_uploads_dont_block_writes() {
     let start = Instant::now();
     for i in 0..10usize {
         cache
-            .write(
-                (i * BLOCK_SIZE) as u64,
-                &vec![(i as u8) + 1; BLOCK_SIZE],
-            )
+            .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
             .unwrap();
     }
     let write_duration = start.elapsed();
@@ -343,9 +340,12 @@ async fn test_s3_slow_uploads_dont_block_writes() {
         .unwrap();
 
     let reader_dir = TempDir::new().unwrap();
-    let (rcache, rcs, rpic, rvm, rcc, rmetrics) =
-        super::create_cold_reader(&reader_dir, "slow-upload", Arc::clone(&s3) as Arc<dyn ObjectStore>)
-            .await;
+    let (rcache, rcs, rpic, rvm, rcc, rmetrics) = super::create_cold_reader(
+        &reader_dir,
+        "slow-upload",
+        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+    )
+    .await;
 
     for i in 0..10usize {
         let data = rcache
@@ -380,20 +380,16 @@ async fn test_s3_slow_downloads_bounded_latency() {
     // Write blocks + flush to S3 with no delay
     let writer_dir = TempDir::new().unwrap();
     {
-        let (cache, cs, pic, vm, _cc, _m) =
-            create_cache_with_store(
-                &writer_dir,
-                "slow-download",
-                Arc::clone(&s3) as Arc<dyn ObjectStore>,
-            )
-            .await;
+        let (cache, cs, pic, vm, _cc, _m) = create_cache_with_store(
+            &writer_dir,
+            "slow-download",
+            Arc::clone(&s3) as Arc<dyn ObjectStore>,
+        )
+        .await;
 
         for i in 0..5usize {
             cache
-                .write(
-                    (i * BLOCK_SIZE) as u64,
-                    &vec![(i as u8) + 1; BLOCK_SIZE],
-                )
+                .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
                 .unwrap();
         }
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
@@ -489,17 +485,17 @@ async fn test_s3_intermittent_failures_eventual_success() {
     s3.set_fail_every_n(2); // Fail every 2nd PUT
 
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, _cc, _metrics) =
-        create_cache_with_store(&dir, "intermittent", Arc::clone(&s3) as Arc<dyn ObjectStore>)
-            .await;
+    let (cache, cs, pic, vm, _cc, _metrics) = create_cache_with_store(
+        &dir,
+        "intermittent",
+        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+    )
+    .await;
 
     // Write 10 blocks
     for i in 0..10usize {
         cache
-            .write(
-                (i * BLOCK_SIZE) as u64,
-                &vec![(i as u8) + 1; BLOCK_SIZE],
-            )
+            .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
             .unwrap();
     }
 
@@ -539,13 +535,12 @@ async fn test_s3_intermittent_failures_eventual_success() {
 
     // Cold reader verifies all data
     let reader_dir = TempDir::new().unwrap();
-    let (rcache, rcs, rpic, rvm, rcc, rmetrics) =
-        super::create_cold_reader(
-            &reader_dir,
-            "intermittent",
-            Arc::clone(&s3) as Arc<dyn ObjectStore>,
-        )
-        .await;
+    let (rcache, rcs, rpic, rvm, rcc, rmetrics) = super::create_cold_reader(
+        &reader_dir,
+        "intermittent",
+        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+    )
+    .await;
 
     for i in 0..10usize {
         let data = rcache
@@ -585,10 +580,7 @@ async fn test_s3_download_semaphore_exhaustion() {
 
         for i in 0..20usize {
             cache
-                .write(
-                    (i * BLOCK_SIZE) as u64,
-                    &vec![(i as u8) + 1; BLOCK_SIZE],
-                )
+                .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
                 .unwrap();
         }
 
@@ -697,10 +689,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
     // Write 50 blocks (enough for multiple packs)
     for i in 0..50usize {
         cache
-            .write(
-                (i * BLOCK_SIZE) as u64,
-                &vec![(i as u8) + 1; BLOCK_SIZE],
-            )
+            .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
             .unwrap();
     }
 
@@ -750,17 +739,17 @@ async fn test_s3_manifest_put_fails_after_pack_upload() {
     let s3 = Arc::new(IntermittentObjectStore::new());
 
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, _cc, _metrics) =
-        create_cache_with_store(&dir, "manifest-fail", Arc::clone(&s3) as Arc<dyn ObjectStore>)
-            .await;
+    let (cache, cs, pic, vm, _cc, _metrics) = create_cache_with_store(
+        &dir,
+        "manifest-fail",
+        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+    )
+    .await;
 
     // Write 10 blocks
     for i in 0..10usize {
         cache
-            .write(
-                (i * BLOCK_SIZE) as u64,
-                &vec![(i as u8) + 1; BLOCK_SIZE],
-            )
+            .write((i * BLOCK_SIZE) as u64, &vec![(i as u8) + 1; BLOCK_SIZE])
             .unwrap();
     }
 
@@ -771,7 +760,9 @@ async fn test_s3_manifest_put_fails_after_pack_upload() {
     // Now fail the manifest PUT
     s3.set_fail_all_puts(true);
     let manifest_bytes = vm.read().serialize().unwrap();
-    let result = cs.seed_manifest("manifest-fail", manifest_bytes.clone()).await;
+    let result = cs
+        .seed_manifest("manifest-fail", manifest_bytes.clone())
+        .await;
     assert!(result.is_err(), "manifest PUT should fail");
 
     // Disable failures and retry
@@ -782,13 +773,12 @@ async fn test_s3_manifest_put_fails_after_pack_upload() {
 
     // Verify cold reader can read all blocks
     let reader_dir = TempDir::new().unwrap();
-    let (rcache, rcs, rpic, rvm, rcc, rmetrics) =
-        super::create_cold_reader(
-            &reader_dir,
-            "manifest-fail",
-            Arc::clone(&s3) as Arc<dyn ObjectStore>,
-        )
-        .await;
+    let (rcache, rcs, rpic, rvm, rcc, rmetrics) = super::create_cold_reader(
+        &reader_dir,
+        "manifest-fail",
+        Arc::clone(&s3) as Arc<dyn ObjectStore>,
+    )
+    .await;
 
     for i in 0..10usize {
         let data = rcache

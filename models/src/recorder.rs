@@ -93,15 +93,23 @@ impl Recorder {
         if self.ix_kinds.keys().any(|k| s.get(k).is_none()) {
             self.violations |= P9;
         }
-        if self.legacy.iter().any(|k| !matches!(s.get(k).map(|o| &o.body), Some(Body::LegacyHead))) {
+        if self
+            .legacy
+            .iter()
+            .any(|k| !matches!(s.get(k).map(|o| &o.body), Some(Body::LegacyHead)))
+        {
             self.violations |= P11;
         }
     }
 
     pub fn note(&mut self, n: Note) {
         match n {
-            Note::Acked { vol, packs } => self.acked.extend((0..16u8).filter(|p| packs >> p & 1 == 1).map(|p| (vol, p))),
-            Note::Dropped { vol, packs } => self.acked.retain(|(v, p)| !(*v == vol && packs >> p & 1 == 1)),
+            Note::Acked { vol, packs } => self
+                .acked
+                .extend((0..16u8).filter(|p| packs >> p & 1 == 1).map(|p| (vol, p))),
+            Note::Dropped { vol, packs } => self
+                .acked
+                .retain(|(v, p)| !(*v == vol && packs >> p & 1 == 1)),
             Note::Purged { vol } => self.acked.retain(|(v, _)| *v != vol),
             Note::Cut { vol, seq } => {
                 if self.cuts.iter().any(|&(v, s)| v == vol && s == seq) {
@@ -120,7 +128,13 @@ impl Recorder {
     }
 
     /// After every step.
-    pub fn after_step(&mut self, before: &Store, after: &Store, held: PackSet, tokens: &[(u8, u8)]) {
+    pub fn after_step(
+        &mut self,
+        before: &Store,
+        after: &Store,
+        held: PackSet,
+        tokens: &[(u8, u8)],
+    ) {
         if after.versions() < before.versions() {
             self.violations |= P5;
         }
@@ -131,7 +145,12 @@ impl Recorder {
         }
         let named = after.named();
         let dead = (0..16u8)
-            .filter(|p| after.has_pack(*p) && named >> p & 1 == 0 && held >> p & 1 == 0 && !after.has_marker_for(*p))
+            .filter(|p| {
+                after.has_pack(*p)
+                    && named >> p & 1 == 0
+                    && held >> p & 1 == 0
+                    && !after.has_marker_for(*p)
+            })
             .fold(0, |acc: PackSet, p| acc | 1 << p);
         self.dead_seen |= dead;
         if (named | held) & self.dead_seen != 0 {
@@ -141,12 +160,17 @@ impl Recorder {
 
     /// The packs a writer was acked for that the store no longer holds.
     pub fn acked_lost(&self, s: &Store) -> PackSet {
-        self.acked.iter().filter(|(_, p)| !s.has_pack(*p)).fold(0, |acc, (_, p)| acc | 1 << p)
+        self.acked
+            .iter()
+            .filter(|(_, p)| !s.has_pack(*p))
+            .fold(0, |acc, (_, p)| acc | 1 << p)
     }
 
     pub fn no_garbage(&self, s: &Store, held: PackSet) -> bool {
         let named = s.named();
-        !(0..16u8).any(|p| s.has_pack(p) && named >> p & 1 == 0 && held >> p & 1 == 0 && !s.has_marker_for(p))
+        !(0..16u8).any(|p| {
+            s.has_pack(p) && named >> p & 1 == 0 && held >> p & 1 == 0 && !s.has_marker_for(p)
+        })
     }
 }
 

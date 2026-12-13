@@ -3,24 +3,36 @@
 
 use glidefs_kernels::detach_kernel::{detach_reported, drained};
 use glidefs_kernels::export_lifecycle::{
-    DefRead, Fate, Gate, Lineage, Mutation, Recovery, Stored, bless_drained, boot_fate, lineage_record, mutation_gate, owed_after_close,
-    local_files_done, unwind_removes_local_files,
+    DefRead, Fate, Gate, Lineage, Mutation, Recovery, Stored, bless_drained, boot_fate,
+    lineage_record, local_files_done, mutation_gate, owed_after_close, unwind_removes_local_files,
 };
 
 /// N1 (`mut_unwind_removes_recovered_wal`): a cache holding acked writes the store lacks keeps its local files; a drained one is cleaned.
 #[test]
 fn an_unwind_keeps_the_files_of_acked_writes() {
     assert!(!unwind_removes_local_files(3, 0), "a replayed WAL is dirty");
-    assert!(!unwind_removes_local_files(0, 2), "a flush in flight is syncing");
+    assert!(
+        !unwind_removes_local_files(0, 2),
+        "a flush in flight is syncing"
+    );
     assert!(!unwind_removes_local_files(1, 1));
-    assert!(unwind_removes_local_files(0, 0), "nothing owed: the files are cleaned");
+    assert!(
+        unwind_removes_local_files(0, 0),
+        "nothing owed: the files are cleaned"
+    );
 }
 
 /// N2 (`mut_bless_drain_claimed_only`): a pass that claimed nothing but left blocks dirty or syncing does not end the bless drain.
 #[test]
 fn a_bless_drain_ends_only_with_nothing_dirty_or_syncing() {
-    assert!(!bless_drained(0, 5, 0), "claimed 0 while blocks are dirty (waiting for backfill)");
-    assert!(!bless_drained(0, 0, 3), "claimed 0 while blocks are syncing");
+    assert!(
+        !bless_drained(0, 5, 0),
+        "claimed 0 while blocks are dirty (waiting for backfill)"
+    );
+    assert!(
+        !bless_drained(0, 0, 3),
+        "claimed 0 while blocks are syncing"
+    );
     assert!(!bless_drained(2, 0, 0));
     assert!(bless_drained(0, 0, 0));
     assert!(!drained(0, 5, 0), "the detach's own drain");
@@ -30,28 +42,56 @@ fn a_bless_drain_ends_only_with_nothing_dirty_or_syncing() {
 /// record refuses; a Purging record resumes.
 #[test]
 fn a_stale_holder_cannot_purge() {
-    let held = Stored::Token { generation: 5, lease_revision: 2 };
+    let held = Stored::Token {
+        generation: 5,
+        lease_revision: 2,
+    };
     assert_eq!(mutation_gate(Mutation::Purge, held, 5, 1), Gate::Stale);
     assert_eq!(mutation_gate(Mutation::Purge, held, 4, 9), Gate::Stale);
-    assert_eq!(mutation_gate(Mutation::Purge, held, 0, 0), Gate::Stale, "a caller without a token is the lowest");
+    assert_eq!(
+        mutation_gate(Mutation::Purge, held, 0, 0),
+        Gate::Stale,
+        "a caller without a token is the lowest"
+    );
     assert_eq!(mutation_gate(Mutation::Purge, held, 5, 2), Gate::Claim);
     assert_eq!(mutation_gate(Mutation::Purge, held, 6, 0), Gate::Claim);
-    assert_eq!(mutation_gate(Mutation::Purge, Stored::Unfenced, 0, 0), Gate::Claim);
-    assert_eq!(mutation_gate(Mutation::Purge, Stored::Unreadable, u64::MAX, u64::MAX), Gate::Unavailable);
-    let sealed = Stored::Token { generation: u64::MAX, lease_revision: u64::MAX };
+    assert_eq!(
+        mutation_gate(Mutation::Purge, Stored::Unfenced, 0, 0),
+        Gate::Claim
+    );
+    assert_eq!(
+        mutation_gate(Mutation::Purge, Stored::Unreadable, u64::MAX, u64::MAX),
+        Gate::Unavailable
+    );
+    let sealed = Stored::Token {
+        generation: u64::MAX,
+        lease_revision: u64::MAX,
+    };
     assert_eq!(mutation_gate(Mutation::Purge, sealed, 1, 1), Gate::Resume);
 }
 
 /// N12 (`mut_promote_admits_stale`): the same for a promote; a Purging record refuses it.
 #[test]
 fn a_stale_holder_cannot_promote() {
-    let held = Stored::Token { generation: 5, lease_revision: 2 };
+    let held = Stored::Token {
+        generation: 5,
+        lease_revision: 2,
+    };
     assert_eq!(mutation_gate(Mutation::Promote, held, 5, 1), Gate::Stale);
     assert_eq!(mutation_gate(Mutation::Promote, held, 4, 9), Gate::Stale);
     assert_eq!(mutation_gate(Mutation::Promote, held, 5, 2), Gate::Admit);
-    assert_eq!(mutation_gate(Mutation::Promote, Stored::Unfenced, 0, 0), Gate::Admit);
-    assert_eq!(mutation_gate(Mutation::Promote, Stored::Unreadable, u64::MAX, u64::MAX), Gate::Unavailable);
-    let sealed = Stored::Token { generation: u64::MAX, lease_revision: u64::MAX };
+    assert_eq!(
+        mutation_gate(Mutation::Promote, Stored::Unfenced, 0, 0),
+        Gate::Admit
+    );
+    assert_eq!(
+        mutation_gate(Mutation::Promote, Stored::Unreadable, u64::MAX, u64::MAX),
+        Gate::Unavailable
+    );
+    let sealed = Stored::Token {
+        generation: u64::MAX,
+        lease_revision: u64::MAX,
+    };
     assert_eq!(mutation_gate(Mutation::Promote, sealed, 9, 9), Gate::Stale);
 }
 
@@ -59,8 +99,14 @@ fn a_stale_holder_cannot_promote() {
 /// still holds, is owed, and `detach_reported` does not report it.
 #[test]
 fn a_detach_whose_cache_is_not_closed_is_not_reported() {
-    assert!(!detach_reported(owed_after_close(0, false, 0)), "metadata not saved");
-    assert!(!detach_reported(owed_after_close(0, true, 1)), "another reference still holds the cache");
+    assert!(
+        !detach_reported(owed_after_close(0, false, 0)),
+        "metadata not saved"
+    );
+    assert!(
+        !detach_reported(owed_after_close(0, true, 1)),
+        "another reference still holds the cache"
+    );
     assert!(detach_reported(owed_after_close(0, true, 0)));
     assert!(!detach_reported(owed_after_close(4, true, 0)));
 }

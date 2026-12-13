@@ -10,7 +10,8 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -37,20 +38,39 @@ pub struct JournalStore {
 
 impl JournalStore {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(InMemory::new()), log: Arc::new(Mutex::new(Log::default())) })
+        Arc::new(Self {
+            inner: Arc::new(InMemory::new()),
+            log: Arc::new(Mutex::new(Log::default())),
+        })
     }
 
     /// Start recording: the store as it is now is the base every crash state builds on.
     pub async fn begin(&self) {
         use futures::TryStreamExt;
         let mut log = self.log.lock().await;
-        let metas: Vec<ObjectMeta> = self.inner.list(None).try_collect().await.expect("list base");
+        let metas: Vec<ObjectMeta> = self
+            .inner
+            .list(None)
+            .try_collect()
+            .await
+            .expect("list base");
         let mut base = Vec::with_capacity(metas.len());
         for m in metas {
-            let data = self.inner.get(&m.location).await.expect("get base").bytes().await.expect("read base");
+            let data = self
+                .inner
+                .get(&m.location)
+                .await
+                .expect("get base")
+                .bytes()
+                .await
+                .expect("read base");
             base.push((m.location, data));
         }
-        *log = Log { recording: true, base, recs: Vec::new() };
+        *log = Log {
+            recording: true,
+            base,
+            recs: Vec::new(),
+        };
     }
 
     /// How many mutations the recorded operation landed.
@@ -61,7 +81,10 @@ impl JournalStore {
     /// The first `k` records of the operation, in order (for a failure message).
     pub async fn trail(&self) -> Vec<String> {
         let log = self.log.lock().await;
-        log.recs.iter().map(|r| format!("{} {}", if r.data.is_some() { "PUT" } else { "DEL" }, r.key)).collect()
+        log.recs
+            .iter()
+            .map(|r| format!("{} {}", if r.data.is_some() { "PUT" } else { "DEL" }, r.key))
+            .collect()
     }
 
     /// The store a restarted node finds when the process died after the `k`-th mutation landed.
@@ -70,12 +93,16 @@ impl JournalStore {
         assert!(k <= log.recs.len());
         let s = Arc::new(InMemory::new());
         for (p, d) in &log.base {
-            s.put(p, PutPayload::from(d.clone())).await.expect("replay base");
+            s.put(p, PutPayload::from(d.clone()))
+                .await
+                .expect("replay base");
         }
         for r in &log.recs[..k] {
             match &r.data {
                 Some(d) => {
-                    s.put(&r.key, PutPayload::from(d.clone())).await.expect("replay put");
+                    s.put(&r.key, PutPayload::from(d.clone()))
+                        .await
+                        .expect("replay put");
                 }
                 None => match s.delete(&r.key).await {
                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
@@ -88,7 +115,10 @@ impl JournalStore {
 
     async fn record(log: &mut Log, key: &Path, data: Option<Bytes>) {
         if log.recording {
-            log.recs.push(Rec { key: key.clone(), data });
+            log.recs.push(Rec {
+                key: key.clone(),
+                data,
+            });
         }
     }
 }
@@ -131,18 +161,36 @@ impl MultipartUpload for JournalUpload {
 
 #[async_trait]
 impl ObjectStore for JournalStore {
-    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
         let mut log = self.log.lock().await;
         let data = Bytes::from(payload.clone());
         let r = self.inner.put_opts(location, payload, opts).await?;
         Self::record(&mut log, location, Some(data)).await;
         Ok(r)
     }
-    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
         let inner = self.inner.put_multipart_opts(location, opts).await?;
-        Ok(Box::new(JournalUpload { inner, store: Arc::clone(&self.inner), log: Arc::clone(&self.log), key: location.clone() }))
+        Ok(Box::new(JournalUpload {
+            inner,
+            store: Arc::clone(&self.inner),
+            log: Arc::clone(&self.log),
+            key: location.clone(),
+        }))
     }
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &Path) -> object_store::Result<()> {

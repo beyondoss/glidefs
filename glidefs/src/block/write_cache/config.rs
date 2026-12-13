@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 use std::path::PathBuf;
 
 use super::CacheError;
@@ -17,7 +21,6 @@ pub struct WriteCacheConfig {
 
     /// Block size in bytes
     pub block_size: usize,
-
 }
 
 impl WriteCacheConfig {
@@ -43,14 +46,16 @@ impl WriteCacheConfig {
 
     /// Path to the flushing data file (exists only during active flush).
     pub fn flushing_path(&self) -> PathBuf {
-        self.cache_dir.join(format!("{}.flushing", self.device_name))
+        self.cache_dir
+            .join(format!("{}.flushing", self.device_name))
     }
 
     /// Path to the rotation marker: the sequence of the newest write that was in the active file when it was last rotated to the flushing
     /// file, made durable before the rename (`rotate_data_file_inner`). Recovery reads it to tell the writes in the flushing file from the
     /// ones in the new active file.
     pub fn rotation_path(&self) -> PathBuf {
-        self.cache_dir.join(format!("{}.rotation", self.device_name))
+        self.cache_dir
+            .join(format!("{}.rotation", self.device_name))
     }
 
     /// Path to the held fencing token: 16 bytes, `generation` then `lease_revision`, little-endian. Written (atomically, durably) before an

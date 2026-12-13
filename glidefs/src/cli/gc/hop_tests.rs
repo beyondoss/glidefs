@@ -23,8 +23,8 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    Result as ObjectStoreResult,
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as ObjectStoreResult,
 };
 
 use super::{new_gc_state_for_test, reconcile_prefix_for_test};
@@ -49,10 +49,16 @@ pub(super) struct HopStore {
 
 impl HopStore {
     pub(super) fn new() -> Self {
-        Self { inner: InMemory::new(), before_get: Mutex::new(Vec::new()) }
+        Self {
+            inner: InMemory::new(),
+            before_get: Mutex::new(Vec::new()),
+        }
     }
     pub(super) fn before_first_get(&self, key: &str, hops: Vec<Hop>) {
-        self.before_get.lock().unwrap().push((key.to_string(), hops));
+        self.before_get
+            .lock()
+            .unwrap()
+            .push((key.to_string(), hops));
     }
 }
 
@@ -64,16 +70,31 @@ impl std::fmt::Display for HopStore {
 
 #[async_trait]
 impl ObjectStore for HopStore {
-    async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> ObjectStoreResult<PutResult> {
+    async fn put_opts(
+        &self,
+        location: &ObjectPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> ObjectStoreResult<PutResult> {
         self.inner.put_opts(location, payload, opts).await
     }
-    async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjectPath,
+        opts: PutMultipartOptions,
+    ) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
-    async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> ObjectStoreResult<GetResult> {
+    async fn get_opts(
+        &self,
+        location: &ObjectPath,
+        options: GetOptions,
+    ) -> ObjectStoreResult<GetResult> {
         let hops = {
             let mut v = self.before_get.lock().unwrap();
-            v.iter().position(|(k, _)| location.as_ref().contains(k.as_str())).map(|i| v.remove(i).1)
+            v.iter()
+                .position(|(k, _)| location.as_ref().contains(k.as_str()))
+                .map(|i| v.remove(i).1)
         };
         for hop in hops.into_iter().flatten() {
             match hop {
@@ -88,16 +109,26 @@ impl ObjectStore for HopStore {
     async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
         self.inner.delete(location).await
     }
-    fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+    fn list(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
         self.inner.list(prefix)
     }
-    async fn list_with_delimiter(&self, prefix: Option<&ObjectPath>) -> ObjectStoreResult<ListResult> {
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjectPath>,
+    ) -> ObjectStoreResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
     async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> ObjectStoreResult<()> {
         self.inner.copy(from, to).await
     }
-    async fn copy_if_not_exists(&self, from: &ObjectPath, to: &ObjectPath) -> ObjectStoreResult<()> {
+    async fn copy_if_not_exists(
+        &self,
+        from: &ObjectPath,
+        to: &ObjectPath,
+    ) -> ObjectStoreResult<()> {
         self.inner.copy_if_not_exists(from, to).await
     }
 }
@@ -115,7 +146,11 @@ fn manifest(names: &[PackId]) -> Vec<u8> {
 }
 
 fn names(bytes: &[u8]) -> HashSet<(u32, PackId)> {
-    VolumeManifest::deserialize(bytes).unwrap().chunk_packs().into_iter().collect()
+    VolumeManifest::deserialize(bytes)
+        .unwrap()
+        .chunk_packs()
+        .into_iter()
+        .collect()
 }
 
 fn head_key(name: &str) -> String {
@@ -123,7 +158,10 @@ fn head_key(name: &str) -> String {
 }
 
 fn snapshot_key(name: &str, sequence: u64) -> String {
-    format!("{BASE}/{}", crate::block::manifest::snapshot_s3_key(name, 0x7e57u128, sequence))
+    format!(
+        "{BASE}/{}",
+        crate::block::manifest::snapshot_s3_key(name, 0x7e57u128, sequence)
+    )
 }
 
 fn epoch_key() -> String {
@@ -133,12 +171,21 @@ fn epoch_key() -> String {
 async fn pass(store: &Arc<HopStore>) -> (ContentStore, super::GcTestReport) {
     let cs = ContentStore::new_for_test(Arc::clone(store) as Arc<dyn ObjectStore>, BASE);
     let mut state = new_gc_state_for_test();
-    let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false).await.unwrap();
+    let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 100, false)
+        .await
+        .unwrap();
     (cs, report)
 }
 
 async fn names_p(store: &HopStore, key: &str) -> bool {
-    let bytes = store.inner.get(&ObjectPath::from(key.to_string())).await.unwrap().bytes().await.unwrap();
+    let bytes = store
+        .inner
+        .get(&ObjectPath::from(key.to_string()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
     names(&bytes).contains(&(CHUNK, P))
 }
 
@@ -151,15 +198,30 @@ async fn a_fork_chain_never_loses_a_named_pack() {
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
     let hop = |child: &str, source: &str| {
-        vec![Hop::Put(head_key(child), manifest(&[P])), Hop::Put(head_key(source), manifest(&[]))]
+        vec![
+            Hop::Put(head_key(child), manifest(&[P])),
+            Hop::Put(head_key(source), manifest(&[])),
+        ]
     };
     store.before_first_get(&head_key("V"), hop("C1", "V"));
     store.before_first_get(&head_key("C1"), hop("C2", "C1"));
     let (cs, report) = pass(&store).await;
     assert!(names_p(&store, &head_key("C2")).await, "C2 names P");
-    assert!(cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P)).await.unwrap(), "the pack C2 names is still there");
-    assert!(report.manifests_reread() >= 1, "the re-LIST found the child the scan had not read");
-    assert_eq!(report.copy_epoch_moved(), 0, "a fork moves nothing the collector reads: it is found by the re-LIST");
+    assert!(
+        cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P))
+            .await
+            .unwrap(),
+        "the pack C2 names is still there"
+    );
+    assert!(
+        report.manifests_reread() >= 1,
+        "the re-LIST found the child the scan had not read"
+    );
+    assert_eq!(
+        report.copy_epoch_moved(),
+        0,
+        "a fork moves nothing the collector reads: it is found by the re-LIST"
+    );
     assert_eq!(report.relist_gave_up(), 0);
 }
 
@@ -173,11 +235,28 @@ async fn a_manifest_overwritten_after_it_was_read_is_read_again() {
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("A", manifest(&[]), None).await.unwrap();
     cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
-    store.before_first_get(&head_key("V"), vec![Hop::Put(head_key("Z"), manifest(&[P])), Hop::Put(head_key("V"), manifest(&[]))]);
-    store.before_first_get(&head_key("Z"), vec![Hop::Put(head_key("A"), manifest(&[P])), Hop::Put(head_key("Z"), manifest(&[]))]);
+    store.before_first_get(
+        &head_key("V"),
+        vec![
+            Hop::Put(head_key("Z"), manifest(&[P])),
+            Hop::Put(head_key("V"), manifest(&[])),
+        ],
+    );
+    store.before_first_get(
+        &head_key("Z"),
+        vec![
+            Hop::Put(head_key("A"), manifest(&[P])),
+            Hop::Put(head_key("Z"), manifest(&[])),
+        ],
+    );
     let (cs, report) = pass(&store).await;
     assert!(names_p(&store, &head_key("A")).await, "A names P");
-    assert!(cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P)).await.unwrap(), "the pack A names is still there");
+    assert!(
+        cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P))
+            .await
+            .unwrap(),
+        "the pack A names is still there"
+    );
     assert!(report.manifests_reread() >= 1);
 }
 
@@ -190,7 +269,13 @@ async fn a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names() 
     let cs0 = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, BASE);
     cs0.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs0.put_manifest("V", manifest(&[P]), None).await.unwrap();
-    store.before_first_get(&head_key("V"), vec![Hop::Put(head_key("C1"), manifest(&[P])), Hop::Put(head_key("V"), manifest(&[]))]);
+    store.before_first_get(
+        &head_key("V"),
+        vec![
+            Hop::Put(head_key("C1"), manifest(&[P])),
+            Hop::Put(head_key("V"), manifest(&[])),
+        ],
+    );
     // The cut: the snapshot lands, the epoch moves, then the head flushes without P.
     store.before_first_get(
         &head_key("C1"),
@@ -201,9 +286,21 @@ async fn a_cut_that_lands_during_the_second_scan_keeps_the_pack_the_cut_names() 
         ],
     );
     let (cs, report) = pass(&store).await;
-    assert!(names_p(&store, &snapshot_key("C1", 2)).await, "the cut names P");
-    assert!(cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P)).await.unwrap(), "the pack the cut names is still there");
-    assert_eq!(report.copy_epoch_moved(), 1, "the pass saw the epoch move and said so");
+    assert!(
+        names_p(&store, &snapshot_key("C1", 2)).await,
+        "the cut names P"
+    );
+    assert!(
+        cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P))
+            .await
+            .unwrap(),
+        "the pack the cut names is still there"
+    );
+    assert_eq!(
+        report.copy_epoch_moved(),
+        1,
+        "the pass saw the epoch move and said so"
+    );
 }
 
 /// Liveness: a pass no copy touched reclaims the pack nobody names.
@@ -214,7 +311,12 @@ async fn a_pass_no_copy_touched_reclaims_an_unnamed_pack() {
     cs.put_chunk_pack(CHUNK, P, vec![0u8; 100]).await.unwrap();
     cs.put_manifest("V", manifest(&[]), None).await.unwrap();
     let (cs, report) = pass(&store).await;
-    assert!(!cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P)).await.unwrap(), "an unnamed pack goes");
+    assert!(
+        !cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P))
+            .await
+            .unwrap(),
+        "an unnamed pack goes"
+    );
     assert_eq!(report.copy_epoch_moved(), 0);
     assert_eq!(report.manifests_reread(), 0);
 }
@@ -234,16 +336,28 @@ async fn a_pass_under_forks_that_keep_landing_is_verified_and_reclaims() {
         sizes.push(n);
         n /= 2;
     }
-    let batch = |b: usize| -> Vec<Hop> { (0..sizes[b]).map(|i| Hop::Put(head_key(&format!("f{b}_{i:02}")), manifest(&[]))).collect() };
+    let batch = |b: usize| -> Vec<Hop> {
+        (0..sizes[b])
+            .map(|i| Hop::Put(head_key(&format!("f{b}_{i:02}")), manifest(&[])))
+            .collect()
+    };
     store.before_first_get(&head_key("V"), batch(0));
     for b in 0..sizes.len() - 1 {
         store.before_first_get(&head_key(&format!("f{b}_00")), batch(b + 1));
     }
     let (cs, report) = pass(&store).await;
-    assert!(!cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P)).await.unwrap(), "nothing names the pack: it is reclaimed though forks kept landing");
+    assert!(
+        !cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P))
+            .await
+            .unwrap(),
+        "nothing names the pack: it is reclaimed though forks kept landing"
+    );
     // The batches that landed after scan 2's LIST were read again (how many the scan itself read depends on where its LIST fell), and the
     // pass was verified (no give-up): the reclaim above is the proof that every child was read.
-    assert!(report.manifests_reread() >= 1, "the children that landed during the scan were read again");
+    assert!(
+        report.manifests_reread() >= 1,
+        "the children that landed during the scan were read again"
+    );
     assert_eq!(report.relist_gave_up(), 0);
     assert_eq!(report.copy_epoch_moved(), 0);
 }
@@ -262,6 +376,11 @@ async fn a_pass_that_forks_outrun_gives_up_and_keeps_every_pack() {
         store.before_first_get(&child(b), vec![Hop::Put(child(b + 1), manifest(&[]))]);
     }
     let (cs, report) = pass(&store).await;
-    assert!(cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P)).await.unwrap(), "the pass gave up: nothing is deleted");
+    assert!(
+        cs.head_chunk_pack(CHUNK, crate::block::pack_ref::PackRef::Chunk(P))
+            .await
+            .unwrap(),
+        "the pass gave up: nothing is deleted"
+    );
     assert_eq!(report.relist_gave_up(), 1);
 }

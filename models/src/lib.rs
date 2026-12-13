@@ -4,7 +4,13 @@
 //! `correspondence` ties each actor step to its production call site.
 // Model code: small bounded integers cast freely, and an actor's constructor returns the `Role` it is,
 // and a model that cannot continue panics (a test failure), it does not recover.
-#![allow(clippy::new_ret_no_self, clippy::cast_possible_truncation, clippy::cast_lossless, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::new_ret_no_self,
+    clippy::cast_possible_truncation,
+    clippy::cast_lossless,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 pub mod correspondence;
 pub mod gc;

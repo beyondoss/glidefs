@@ -89,27 +89,23 @@ fn e2fsck_repair(dev: &Path) -> (bool, String) {
 }
 
 fn write_test_file(dir: &Path, name: &str, content: &[u8]) {
-    std::fs::write(dir.join(name), content)
-        .unwrap_or_else(|e| panic!("write {name}: {e}"));
+    std::fs::write(dir.join(name), content).unwrap_or_else(|e| panic!("write {name}: {e}"));
 }
 
 fn fsync_file(path: &Path) {
-    let f = std::fs::File::open(path)
-        .unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let f = std::fs::File::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     f.sync_all()
         .unwrap_or_else(|e| panic!("fsync {}: {e}", path.display()));
 }
 
 fn fsync_dir(dir: &Path) {
-    let f = std::fs::File::open(dir)
-        .unwrap_or_else(|e| panic!("open dir {}: {e}", dir.display()));
+    let f = std::fs::File::open(dir).unwrap_or_else(|e| panic!("open dir {}: {e}", dir.display()));
     f.sync_all()
         .unwrap_or_else(|e| panic!("fsync dir {}: {e}", dir.display()));
 }
 
 fn read_test_file(dir: &Path, name: &str) -> Vec<u8> {
-    std::fs::read(dir.join(name))
-        .unwrap_or_else(|e| panic!("read {name}: {e}"))
+    std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -283,13 +279,7 @@ async fn test_fs_crash_fsync_honored_nbd_kernel() {
     let size = handler.device_size();
     drop(handler);
 
-    let dev = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server.router,
-        size,
-    )
-    .await;
+    let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
     assert!(mkfs_ext4(&dev.dev_path), "mkfs.ext4 failed");
     mount.mount(&dev.dev_path, &[]);
@@ -326,13 +316,7 @@ async fn test_fs_crash_fsync_honored_nbd_kernel() {
     let size2 = handler2.device_size();
     drop(handler2);
 
-    let dev2 = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server2.router,
-        size2,
-    )
-    .await;
+    let dev2 = NbdKernelDevice::register(cache_dir.path(), "vol1", &server2.router, size2).await;
 
     // e2fsck: journal replay + verify
     let (clean, output) = e2fsck_repair(&dev2.dev_path);
@@ -381,13 +365,7 @@ async fn test_fs_crash_unsynced_write_lost_cleanly_nbd_kernel() {
     let size = handler.device_size();
     drop(handler);
 
-    let dev = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server.router,
-        size,
-    )
-    .await;
+    let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
     assert!(mkfs_ext4(&dev.dev_path));
     mount.mount(&dev.dev_path, &[]);
@@ -427,13 +405,7 @@ async fn test_fs_crash_unsynced_write_lost_cleanly_nbd_kernel() {
     let size2 = handler2.device_size();
     drop(handler2);
 
-    let dev2 = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server2.router,
-        size2,
-    )
-    .await;
+    let dev2 = NbdKernelDevice::register(cache_dir.path(), "vol1", &server2.router, size2).await;
 
     // e2fsck must report clean filesystem (errors corrected is OK)
     let (clean, output) = e2fsck_repair(&dev2.dev_path);
@@ -449,7 +421,11 @@ async fn test_fs_crash_unsynced_write_lost_cleanly_nbd_kernel() {
     let b_exists = mountpoint.path().join("fileB.txt").exists();
     eprintln!(
         "fileB.txt after crash: {}",
-        if b_exists { "survived" } else { "lost (expected)" }
+        if b_exists {
+            "survived"
+        } else {
+            "lost (expected)"
+        }
     );
 
     mount.unmount();
@@ -489,13 +465,7 @@ async fn test_fs_crash_journal_replay_nbd_kernel() {
     let size = handler.device_size();
     drop(handler);
 
-    let dev = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server.router,
-        size,
-    )
-    .await;
+    let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
     assert!(mkfs_ext4(&dev.dev_path));
     mount.mount(&dev.dev_path, &["data=journal"]);
@@ -536,17 +506,14 @@ async fn test_fs_crash_journal_replay_nbd_kernel() {
     let size2 = handler2.device_size();
     drop(handler2);
 
-    let dev2 = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server2.router,
-        size2,
-    )
-    .await;
+    let dev2 = NbdKernelDevice::register(cache_dir.path(), "vol1", &server2.router, size2).await;
 
     // e2fsck must be clean — journal replay should fix everything
     let (clean, output) = e2fsck_repair(&dev2.dev_path);
-    assert!(clean, "e2fsck should be clean after journal replay:\n{output}");
+    assert!(
+        clean,
+        "e2fsck should be clean after journal replay:\n{output}"
+    );
 
     // Mount and verify fsync'd files
     mount.mount(&dev2.dev_path, &[]);
@@ -595,13 +562,7 @@ async fn test_fs_repeated_crash_recovery_nbd_kernel() {
         let size = handler.device_size();
         drop(handler);
 
-        let dev = NbdKernelDevice::register(
-            cache_dir.path(),
-            "vol1",
-            &server.router,
-            size,
-        )
-        .await;
+        let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
         assert!(mkfs_ext4(&dev.dev_path), "initial mkfs.ext4 failed");
         dev.remove().await;
@@ -626,13 +587,7 @@ async fn test_fs_repeated_crash_recovery_nbd_kernel() {
         let size = handler.device_size();
         drop(handler);
 
-        let dev = NbdKernelDevice::register(
-            cache_dir.path(),
-            "vol1",
-            &server.router,
-            size,
-        )
-        .await;
+        let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
         // e2fsck before mount (except first cycle where we just formatted)
         if cycle > 0 {
@@ -693,13 +648,7 @@ async fn test_fs_repeated_crash_recovery_nbd_kernel() {
     let size = handler.device_size();
     drop(handler);
 
-    let dev = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server.router,
-        size,
-    )
-    .await;
+    let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
     let (clean, output) = e2fsck_repair(&dev.dev_path);
     if !clean {
@@ -767,13 +716,7 @@ async fn test_fs_crash_during_flush_to_s3_nbd_kernel() {
     let size = handler.device_size();
     drop(handler);
 
-    let dev = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server.router,
-        size,
-    )
-    .await;
+    let dev = NbdKernelDevice::register(cache_dir.path(), "vol1", &server.router, size).await;
 
     assert!(mkfs_ext4(&dev.dev_path));
     mount.mount(&dev.dev_path, &[]);
@@ -826,13 +769,7 @@ async fn test_fs_crash_during_flush_to_s3_nbd_kernel() {
     let size2 = handler2.device_size();
     drop(handler2);
 
-    let dev2 = NbdKernelDevice::register(
-        cache_dir.path(),
-        "vol1",
-        &server2.router,
-        size2,
-    )
-    .await;
+    let dev2 = NbdKernelDevice::register(cache_dir.path(), "vol1", &server2.router, size2).await;
 
     let (clean, output) = e2fsck_repair(&dev2.dev_path);
     assert!(clean, "e2fsck failed after drain crash:\n{output}");
@@ -886,8 +823,8 @@ async fn test_fs_crash_fsync_honored_ublk() {
         .expect("handler must exist");
     let size = handler.device_size();
 
-    let mut ublk = glidefs::block::ublk::UblkServer::new()
-        .with_cache_dir(cache_dir.path().to_path_buf());
+    let mut ublk =
+        glidefs::block::ublk::UblkServer::new().with_cache_dir(cache_dir.path().to_path_buf());
     let dev_path = ublk
         .add_device("vol1", Arc::clone(&handler), None)
         .await
@@ -933,8 +870,8 @@ async fn test_fs_crash_fsync_honored_ublk() {
         .await
         .expect("handler must exist");
 
-    let mut ublk2 = glidefs::block::ublk::UblkServer::new()
-        .with_cache_dir(cache_dir.path().to_path_buf());
+    let mut ublk2 =
+        glidefs::block::ublk::UblkServer::new().with_cache_dir(cache_dir.path().to_path_buf());
     let dev_path2 = ublk2
         .add_device("vol1", Arc::clone(&handler2), None)
         .await

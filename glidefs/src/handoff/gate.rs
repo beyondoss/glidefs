@@ -18,7 +18,10 @@ fn decode(word: u64) -> Gate {
         1 => Phase::Frozen,
         _ => Phase::Cut,
     };
-    Gate { phase, inflight: word & COUNT_MASK }
+    Gate {
+        phase,
+        inflight: word & COUNT_MASK,
+    }
 }
 
 /// The packed word of `g`, or `None` when its count does not fit the 62 bits (it never does: that many writes in flight at once is not a state
@@ -48,7 +51,11 @@ pub struct WriteGate {
 impl Default for WriteGate {
     /// A write gate, serving.
     fn default() -> Self {
-        Self { word: AtomicU64::new(0), enter_rule: kernel::enter, reopened: tokio::sync::Notify::new() }
+        Self {
+            word: AtomicU64::new(0),
+            enter_rule: kernel::enter,
+            reopened: tokio::sync::Notify::new(),
+        }
     }
 }
 
@@ -72,7 +79,10 @@ pub struct Refused;
 impl WriteGate {
     /// A cache's flush gate (every path that PUTs to the store enters it), serving.
     pub fn flush() -> Self {
-        Self { enter_rule: kernel::flush_enter, ..Self::default() }
+        Self {
+            enter_rule: kernel::flush_enter,
+            ..Self::default()
+        }
     }
 
     /// Run `f` (a kernel step) on the current gate until its answer swaps in; returns the gate `f` saw and its answer, or `None` when `f` refused.
@@ -85,7 +95,10 @@ impl WriteGate {
             if next == cur {
                 return Some((before, after));
             }
-            match self.word.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            match self
+                .word
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return Some((before, after)),
                 Err(seen) => cur = seen,
             }
@@ -94,7 +107,9 @@ impl WriteGate {
 
     /// A write's entry: the kernel's `enter`. `Err` when the gate does not admit writes.
     pub fn enter(&self) -> Result<WriteGuard<'_>, Refused> {
-        self.apply(self.enter_rule).map(|_| WriteGuard { gate: self }).ok_or(Refused)
+        self.apply(self.enter_rule)
+            .map(|_| WriteGuard { gate: self })
+            .ok_or(Refused)
     }
 
     /// A write's entry that waits at a frozen or cut gate: held, not failed, so the guest's request is neither lost nor errored. It runs when
@@ -140,7 +155,17 @@ impl WriteGate {
     /// zero-copy write is in flight, which the rotation gate counts instead of this gate (see `BlockHandler::cut_for_handoff`).
     pub fn cut(&self, zc_busy: bool) -> bool {
         // The kernel sees the zero-copy write as one more in flight; a cut answer means both counts were zero, so the stored count stays zero.
-        self.apply(|g| kernel::cut(Gate { inflight: g.inflight + u64::from(zc_busy), ..g }).map(|c| Gate { inflight: g.inflight, ..c })).is_some()
+        self.apply(|g| {
+            kernel::cut(Gate {
+                inflight: g.inflight + u64::from(zc_busy),
+                ..g
+            })
+            .map(|c| Gate {
+                inflight: g.inflight,
+                ..c
+            })
+        })
+        .is_some()
     }
 
     /// `unfreeze_all`: back to serving, unless the gate is cut and the successor may be replaying.
@@ -184,12 +209,18 @@ mod tests {
         let gate = WriteGate::default();
         gate.freeze();
         gate.unfreeze(false);
-        assert!(gate.enter().is_ok(), "a frozen gate serves again whatever the successor");
+        assert!(
+            gate.enter().is_ok(),
+            "a frozen gate serves again whatever the successor"
+        );
         let gate = WriteGate::default();
         gate.freeze();
         assert!(gate.cut(false));
         gate.unfreeze(false);
-        assert!(gate.enter().is_err(), "a cut gate whose successor may replay stays cut");
+        assert!(
+            gate.enter().is_err(),
+            "a cut gate whose successor may replay stays cut"
+        );
         gate.unfreeze(true);
         assert!(gate.enter().is_ok());
     }
@@ -218,7 +249,10 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(!held.is_finished(), "a frozen gate holds the write");
         gate.unfreeze(true);
-        tokio::time::timeout(std::time::Duration::from_secs(5), held).await.expect("reopened").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), held)
+            .await
+            .expect("reopened")
+            .unwrap();
     }
 
     /// `handoff_phase::flush_enter`: a flush gate admits while serving, and a frozen or cut one admits none.

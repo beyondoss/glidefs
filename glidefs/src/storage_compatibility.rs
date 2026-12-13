@@ -1,5 +1,5 @@
-use futures::StreamExt;
 use crate::metastore::{CondDelete, CreateOnlyMultipart};
+use futures::StreamExt;
 use glidefs_kernels::attempts::Next;
 use glidefs_kernels::store_probe::{ProbeState, Reply, Scratch, Step, reread_verdict};
 use object_store::{Error, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path};
@@ -55,21 +55,35 @@ pub async fn wait_for_if_match_support(
 }
 
 /// What the store said to a conditional write, as `store_probe` reads it.
-fn reply_of(result: &Result<object_store::PutResult, Error>, rejection: fn(&Error) -> bool) -> Reply {
+fn reply_of(
+    result: &Result<object_store::PutResult, Error>,
+    rejection: fn(&Error) -> bool,
+) -> Reply {
     match result {
         Ok(_) => Reply::Accepted,
         Err(e) if rejection(e) => Reply::Rejected,
         Err(Error::NotImplemented) => Reply::NotImplemented,
         Err(e) => {
             let error_str = e.to_string().to_lowercase();
-            if error_str.contains("501") || error_str.contains("not implemented") { Reply::NotImplemented } else { Reply::Unreachable }
+            if error_str.contains("501") || error_str.contains("not implemented") {
+                Reply::NotImplemented
+            } else {
+                Reply::Unreachable
+            }
         }
     }
 }
 
 /// A request the store refused outright (401, 403, 501): no retry fixes it. Anything else did not answer.
 fn refusal_of(e: &str) -> Reply {
-    if ["returned 401", "returned 403", "returned 501"].iter().any(|d| e.contains(d)) { Reply::NotImplemented } else { Reply::Unreachable }
+    if ["returned 401", "returned 403", "returned 501"]
+        .iter()
+        .any(|d| e.contains(d))
+    {
+        Reply::NotImplemented
+    } else {
+        Reply::Unreachable
+    }
 }
 
 /// A probe object that could not be removed or listed: counted and logged (never swallowed).
@@ -113,10 +127,20 @@ async fn check_once(
     let initial = object_store
         .put(&test_path, INITIAL.into())
         .await
-        .map_err(|e| CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}")))?;
+        .map_err(|e| {
+            CheckFailure::Unreachable(anyhow::anyhow!("Failed to write test file: {e:#?}"))
+        })?;
 
     let mp_path = multipart_path(&test_path);
-    let (outcome, at, cause) = run_probes(object_store, cond_delete, multipart, &test_path, &mp_path, initial.e_tag).await;
+    let (outcome, at, cause) = run_probes(
+        object_store,
+        cond_delete,
+        multipart,
+        &test_path,
+        &mp_path,
+        initial.e_tag,
+    )
+    .await;
     // the multipart probe's object exists only for a store with multipart packs
     for path in std::iter::once(&test_path).chain(multipart.is_some().then_some(&mp_path)) {
         if let Err(e) = crate::failloud::gone(object_store.delete(path).await) {
@@ -138,9 +162,9 @@ async fn check_once(
             enforces conditional writes from one that applies them and answers 412: {}",
             cause.unwrap_or_default()
         ))),
-        Step::Retry | Step::Continue(_) => {
-            Err(CheckFailure::Unreachable(anyhow::anyhow!("Storage provider conditional-write probe got no usable answer")))
-        }
+        Step::Retry | Step::Continue(_) => Err(CheckFailure::Unreachable(anyhow::anyhow!(
+            "Storage provider conditional-write probe got no usable answer"
+        ))),
     }
 }
 
@@ -156,7 +180,9 @@ fn clause_of(state: ProbeState) -> &'static str {
         ProbeState::NeedCreate => "C1 create-only PUT",
         ProbeState::NeedStale | ProbeState::NeedMatch => "C2 conditional replace",
         ProbeState::NeedDeleteStale | ProbeState::NeedDeleteMatch => "C3 conditional delete",
-        ProbeState::NeedMpCreate | ProbeState::NeedMpDuplicate => "C1-mp create-only multipart completion",
+        ProbeState::NeedMpCreate | ProbeState::NeedMpDuplicate => {
+            "C1-mp create-only multipart completion"
+        }
     }
 }
 
@@ -181,20 +207,32 @@ async fn run_probes(
     loop {
         let reply = match state {
             ProbeState::NeedCreate => {
-                let r = object_store.put_opts(path, SHOULD_FAIL.into(), PutOptions::from(PutMode::Create)).await;
+                let r = object_store
+                    .put_opts(path, SHOULD_FAIL.into(), PutOptions::from(PutMode::Create))
+                    .await;
                 reply_of(&r, |e| matches!(e, Error::AlreadyExists { .. }))
             }
             ProbeState::NeedStale => {
-                let update = PutMode::Update(UpdateVersion { e_tag: Some("glidefs-probe-stale-etag".into()), version: None });
-                let r = object_store.put_opts(path, SHOULD_FAIL.into(), PutOptions::from(update)).await;
+                let update = PutMode::Update(UpdateVersion {
+                    e_tag: Some("glidefs-probe-stale-etag".into()),
+                    version: None,
+                });
+                let r = object_store
+                    .put_opts(path, SHOULD_FAIL.into(), PutOptions::from(update))
+                    .await;
                 reply_of(&r, |e| matches!(e, Error::Precondition { .. }))
             }
             ProbeState::NeedMatch => match &etag {
                 // A store that returns no ETag cannot serve an If-Match update.
                 None => Reply::NotImplemented,
                 Some(tag) => {
-                    let update = PutMode::Update(UpdateVersion { e_tag: Some(tag.clone()), version: None });
-                    let r = object_store.put_opts(path, MATCH_BODY.into(), PutOptions::from(update)).await;
+                    let update = PutMode::Update(UpdateVersion {
+                        e_tag: Some(tag.clone()),
+                        version: None,
+                    });
+                    let r = object_store
+                        .put_opts(path, MATCH_BODY.into(), PutOptions::from(update))
+                        .await;
                     if let Ok(put) = &r {
                         updated_etag = put.e_tag.clone();
                     }
@@ -202,21 +240,30 @@ async fn run_probes(
                 }
             },
             // The object holds `updated_etag`: a delete at a stale ETag must be refused (`Ok(false)`, a 412) and a delete at the current one applied.
-            ProbeState::NeedDeleteStale | ProbeState::NeedDeleteMatch => match (cond_delete, &updated_etag) {
-                (Some(cd), Some(current)) => {
-                    let at = if state == ProbeState::NeedDeleteStale { "glidefs-probe-stale-etag" } else { current.as_str() };
-                    match cd.delete_if_match(path, at).await {
-                        Ok(true) => Reply::Accepted,
-                        Ok(false) => Reply::Rejected,
-                        Err(e) => refusal_of(&e),
+            ProbeState::NeedDeleteStale | ProbeState::NeedDeleteMatch => {
+                match (cond_delete, &updated_etag) {
+                    (Some(cd), Some(current)) => {
+                        let at = if state == ProbeState::NeedDeleteStale {
+                            "glidefs-probe-stale-etag"
+                        } else {
+                            current.as_str()
+                        };
+                        match cd.delete_if_match(path, at).await {
+                            Ok(true) => Reply::Accepted,
+                            Ok(false) => Reply::Rejected,
+                            Err(e) => refusal_of(&e),
+                        }
                     }
+                    // A store whose update returned no ETag cannot serve a conditional delete either.
+                    _ => Reply::NotImplemented,
                 }
-                // A store whose update returned no ETag cannot serve a conditional delete either.
-                _ => Reply::NotImplemented,
-            },
+            }
             // C1-mp: a completion with `If-None-Match: *` over an absent key creates the object, and a second over it is refused.
             ProbeState::NeedMpCreate | ProbeState::NeedMpDuplicate => match multipart {
-                Some(mp) => match mp.complete_create_only(mp_path, bytes::Bytes::from_static(MULTIPART_PROBE_BODY)).await {
+                Some(mp) => match mp
+                    .complete_create_only(mp_path, bytes::Bytes::from_static(MULTIPART_PROBE_BODY))
+                    .await
+                {
                     Ok(true) => Reply::Accepted,
                     Ok(false) => Reply::Rejected,
                     Err(e) => refusal_of(&e),
@@ -234,7 +281,12 @@ async fn run_probes(
         } else {
             reply
         };
-        match glidefs_kernels::store_probe::probe_step(state, reply, cond_delete.is_some(), multipart.is_some()) {
+        match glidefs_kernels::store_probe::probe_step(
+            state,
+            reply,
+            cond_delete.is_some(),
+            multipart.is_some(),
+        ) {
             Step::Continue(next) => state = next,
             terminal => return (terminal, state, cause),
         }
@@ -243,7 +295,10 @@ async fn run_probes(
 
 /// Read the scratch key back. A key that is not there (another node's cleanup removed it) or a definite refusal (403) is answered at once;
 /// any other failure is read again at most `store_probe::reread_verdict` times, then reported unreadable with the last error.
-async fn read_scratch(object_store: &Arc<dyn ObjectStore>, path: &Path) -> (Scratch, Option<String>) {
+async fn read_scratch(
+    object_store: &Arc<dyn ObjectStore>,
+    path: &Path,
+) -> (Scratch, Option<String>) {
     let mut failed = 0u32;
     loop {
         let err = match object_store.get(path).await {
@@ -269,7 +324,9 @@ async fn read_scratch(object_store: &Arc<dyn ObjectStore>, path: &Path) -> (Scra
         }
         failed += 1;
         match reread_verdict(failed) {
-            Next::Again => tracing::warn!(error = %err, failed, "probe scratch key read failed; reading again"),
+            Next::Again => {
+                tracing::warn!(error = %err, failed, "probe scratch key read failed; reading again")
+            }
             Next::GiveUp => return (Scratch::Unreadable, Some(format!("{err:#?}"))),
         }
     }
@@ -295,7 +352,10 @@ fn definite_refusal(e: &Error) -> bool {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
-    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions, PutPayload, PutResult};
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
+        PutPayload, PutResult,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A store whose first `unreachable_puts` writes fail the way an unreachable
@@ -319,7 +379,16 @@ mod tests {
 
     impl Flaky {
         fn store(unreachable_puts: u32, conditional_writes: bool) -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(unreachable_puts), conditional_writes, ignores_if_match: false, match_landed_then_resent: false, reads_fail: None, applies_and_refuses: false, refuses_match: false })
+            Arc::new(Self {
+                inner: InMemory::new(),
+                unreachable_puts: AtomicU32::new(unreachable_puts),
+                conditional_writes,
+                ignores_if_match: false,
+                match_landed_then_resent: false,
+                reads_fail: None,
+                applies_and_refuses: false,
+                refuses_match: false,
+            })
         }
 
         fn custom(f: impl FnOnce(&mut Flaky)) -> Arc<dyn ObjectStore> {
@@ -338,7 +407,16 @@ mod tests {
         }
 
         fn create_only() -> Arc<dyn ObjectStore> {
-            Arc::new(Self { inner: InMemory::new(), unreachable_puts: AtomicU32::new(0), conditional_writes: true, ignores_if_match: true, match_landed_then_resent: false, reads_fail: None, applies_and_refuses: false, refuses_match: false })
+            Arc::new(Self {
+                inner: InMemory::new(),
+                unreachable_puts: AtomicU32::new(0),
+                conditional_writes: true,
+                ignores_if_match: true,
+                match_landed_then_resent: false,
+                reads_fail: None,
+                applies_and_refuses: false,
+                refuses_match: false,
+            })
         }
     }
 
@@ -350,11 +428,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ObjectStore for Flaky {
-        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
             let left = self.unreachable_puts.load(Ordering::SeqCst);
             if left > 0 {
                 self.unreachable_puts.store(left - 1, Ordering::SeqCst);
-                return Err(Error::Generic { store: "Flaky", source: "dns error: Temporary failure in name resolution".into() });
+                return Err(Error::Generic {
+                    store: "Flaky",
+                    source: "dns error: Temporary failure in name resolution".into(),
+                });
             }
             let opts = match &opts.mode {
                 PutMode::Update(_) if self.ignores_if_match => PutOptions::default(),
@@ -363,29 +449,62 @@ mod tests {
             };
             let is_match = matches!(&opts.mode, PutMode::Update(v) if v.e_tag.as_deref() != Some("glidefs-probe-stale-etag"));
             if self.refuses_match && is_match {
-                return Err(Error::Precondition { path: location.to_string(), source: "412".into() });
+                return Err(Error::Precondition {
+                    path: location.to_string(),
+                    source: "412".into(),
+                });
             }
             if self.applies_and_refuses && !matches!(opts.mode, PutMode::Overwrite) {
                 let refusal = match &opts.mode {
-                    PutMode::Create => Error::AlreadyExists { path: location.to_string(), source: "412".into() },
-                    _ => Error::Precondition { path: location.to_string(), source: "412".into() },
+                    PutMode::Create => Error::AlreadyExists {
+                        path: location.to_string(),
+                        source: "412".into(),
+                    },
+                    _ => Error::Precondition {
+                        path: location.to_string(),
+                        source: "412".into(),
+                    },
                 };
-                self.inner.put_opts(location, payload, PutOptions::default()).await?;
+                self.inner
+                    .put_opts(location, payload, PutOptions::default())
+                    .await?;
                 return Err(refusal);
             }
-            if self.match_landed_then_resent && matches!(&opts.mode, PutMode::Update(v) if v.e_tag.as_deref() != Some("glidefs-probe-stale-etag")) {
-                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
+            if self.match_landed_then_resent
+                && matches!(&opts.mode, PutMode::Update(v) if v.e_tag.as_deref() != Some("glidefs-probe-stale-etag"))
+            {
+                self.inner
+                    .put_opts(location, payload.clone(), opts.clone())
+                    .await?;
                 return self.inner.put_opts(location, payload, opts).await;
             }
             self.inner.put_opts(location, payload, opts).await
         }
-        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
             match self.reads_fail {
-                Some(true) => return Err(Error::PermissionDenied { path: location.to_string(), source: "403 AccessDenied".into() }),
-                Some(false) => return Err(Error::Generic { store: "Flaky", source: "503 SlowDown".into() }),
+                Some(true) => {
+                    return Err(Error::PermissionDenied {
+                        path: location.to_string(),
+                        source: "403 AccessDenied".into(),
+                    });
+                }
+                Some(false) => {
+                    return Err(Error::Generic {
+                        store: "Flaky",
+                        source: "503 SlowDown".into(),
+                    });
+                }
                 None => {}
             }
             self.inner.get_opts(location, options).await
@@ -393,10 +512,16 @@ mod tests {
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
             self.inner.delete(location).await
         }
-        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.inner.list(prefix)
         }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
         async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
@@ -415,11 +540,21 @@ mod tests {
     async fn waits_out_unreachable_storage() {
         let store = Flaky::store(3, true);
         assert!(
-            matches!(check_once(&store, None, None, "wait").await, Err(CheckFailure::Unreachable(_))),
+            matches!(
+                check_once(&store, None, None, "wait").await,
+                Err(CheckFailure::Unreachable(_))
+            ),
             "a single attempt against unreachable storage fails as unreachable"
         );
-        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "wait", QUICK, QUICK)).await;
-        assert!(matches!(waited, Ok(Ok(()))), "the wait passes once storage answers: {waited:?}");
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_if_match_support(&store, None, None, "wait", QUICK, QUICK),
+        )
+        .await;
+        assert!(
+            matches!(waited, Ok(Ok(()))),
+            "the wait passes once storage answers: {waited:?}"
+        );
     }
 
     /// A definitive answer that conditional writes are unsupported fails at once —
@@ -427,8 +562,11 @@ mod tests {
     #[tokio::test]
     async fn unsupported_storage_fails_without_waiting() {
         let store = Flaky::store(0, false);
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "unsupported", QUICK, QUICK)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_if_match_support(&store, None, None, "unsupported", QUICK, QUICK),
+        )
+        .await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "an unsupported provider must fail at once, without waiting: {result:?}"
@@ -439,7 +577,11 @@ mod tests {
     async fn test_compatible_store_passes() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let result = check_once(&store, None, None, "test-compat").await;
-        assert!(result.is_ok(), "InMemory supports PutMode::Create: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "InMemory supports PutMode::Create: {:?}",
+            result.err()
+        );
     }
 
     #[tokio::test]
@@ -447,8 +589,12 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
 
         // Run twice — second run should clean up files from the first
-        check_once(&store, None, None, "test-cleanup").await.unwrap();
-        check_once(&store, None, None, "test-cleanup").await.unwrap();
+        check_once(&store, None, None, "test-cleanup")
+            .await
+            .unwrap();
+        check_once(&store, None, None, "test-cleanup")
+            .await
+            .unwrap();
 
         // Verify no leftover test files
         let prefix = Path::from("test-cleanup").child(TEST_FILE_PREFIX);
@@ -465,7 +611,11 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_ignores_if_match_is_refused() {
         let store = Flaky::create_only();
-        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "ifmatch", QUICK, QUICK)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_if_match_support(&store, None, None, "ifmatch", QUICK, QUICK),
+        )
+        .await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match must fail startup at once: {result:?}"
@@ -488,7 +638,9 @@ mod tests {
                     Err(e) => return Err(e.to_string()),
                 }
             }
-            crate::failloud::gone(self.store.delete(key).await).map(|()| true).map_err(|e| e.to_string())
+            crate::failloud::gone(self.store.delete(key).await)
+                .map(|()| true)
+                .map_err(|e| e.to_string())
         }
     }
 
@@ -496,7 +648,10 @@ mod tests {
     #[tokio::test]
     async fn a_store_with_a_conditional_delete_that_enforces_it_passes() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cd = MemCd { store: store.clone(), honest: true };
+        let cd = MemCd {
+            store: store.clone(),
+            honest: true,
+        };
         let result = check_once(&store, Some(&cd), None, "cd-ok").await;
         assert!(result.is_ok(), "{:?}", result.err());
     }
@@ -506,8 +661,15 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_ignores_if_match_on_delete_is_refused() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cd = MemCd { store: store.clone(), honest: false };
-        let result = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, Some(&cd), None, "cd-ignores", QUICK, QUICK)).await;
+        let cd = MemCd {
+            store: store.clone(),
+            honest: false,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_if_match_support(&store, Some(&cd), None, "cd-ignores", QUICK, QUICK),
+        )
+        .await;
         assert!(
             matches!(&result, Ok(Err(e)) if e.to_string().contains("does not enforce conditional writes")),
             "a store that ignores If-Match on DELETE must fail startup at once: {result:?}"
@@ -530,13 +692,21 @@ mod tests {
 
     #[async_trait::async_trait]
     impl CreateOnlyMultipart for MemMp {
-        async fn complete_create_only(&self, key: &Path, body: bytes::Bytes) -> Result<bool, String> {
+        async fn complete_create_only(
+            &self,
+            key: &Path,
+            body: bytes::Bytes,
+        ) -> Result<bool, String> {
             let mode = match self.mode {
                 MpMode::Honest => PutMode::Create,
                 MpMode::Ignores => PutMode::Overwrite,
                 MpMode::NotImplemented => return Err("CompleteMultipartUpload returned 501".into()),
             };
-            match self.store.put_opts(key, body.into(), PutOptions::from(mode)).await {
+            match self
+                .store
+                .put_opts(key, body.into(), PutOptions::from(mode))
+                .await
+            {
                 Ok(_) => Ok(true),
                 Err(Error::AlreadyExists { .. }) => Ok(false),
                 Err(e) => Err(e.to_string()),
@@ -544,10 +714,19 @@ mod tests {
         }
     }
 
-    async fn probe_multipart(mode: MpMode, db: &str) -> (Result<(), CheckFailure>, Arc<dyn ObjectStore>) {
+    async fn probe_multipart(
+        mode: MpMode,
+        db: &str,
+    ) -> (Result<(), CheckFailure>, Arc<dyn ObjectStore>) {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cd = MemCd { store: store.clone(), honest: true };
-        let mp = MemMp { store: store.clone(), mode };
+        let cd = MemCd {
+            store: store.clone(),
+            honest: true,
+        };
+        let mp = MemMp {
+            store: store.clone(),
+            mode,
+        };
         (check_once(&store, Some(&cd), Some(&mp), db).await, store)
     }
 
@@ -571,14 +750,20 @@ mod tests {
             "a completion that ignores If-None-Match must fail startup, naming C1-mp: {result:?}"
         );
         let left: Vec<_> = store.list(Some(&Path::from("mp-ignores"))).collect().await;
-        assert!(left.is_empty(), "a refused probe still removes its objects: {left:?}");
+        assert!(
+            left.is_empty(),
+            "a refused probe still removes its objects: {left:?}"
+        );
     }
 
     /// Clause C1-mp: a store that refuses the completion request outright (501) is refused, not waited out.
     #[tokio::test]
     async fn a_store_that_does_not_implement_the_multipart_condition_is_refused() {
         let (result, _) = probe_multipart(MpMode::NotImplemented, "mp-501").await;
-        assert!(matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C1-mp")), "{result:?}");
+        assert!(
+            matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C1-mp")),
+            "{result:?}"
+        );
     }
 
     /// An S3 store (a conditional DELETE and a multipart completion) is refused for the clause it breaks, whichever of the three breaks first:
@@ -586,13 +771,25 @@ mod tests {
     #[tokio::test]
     async fn the_refusal_names_the_clause_it_reached() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let cd = MemCd { store: store.clone(), honest: false };
-        let mp = MemMp { store: store.clone(), mode: MpMode::Honest };
+        let cd = MemCd {
+            store: store.clone(),
+            honest: false,
+        };
+        let mp = MemMp {
+            store: store.clone(),
+            mode: MpMode::Honest,
+        };
         let result = check_once(&store, Some(&cd), Some(&mp), "named").await;
-        assert!(matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C3")), "{result:?}");
+        assert!(
+            matches!(&result, Err(CheckFailure::Unsupported(e)) if e.to_string().contains("refused at C3")),
+            "{result:?}"
+        );
     }
 
-    async fn probed(store: &Arc<dyn ObjectStore>, db: &str) -> Result<Result<(), CheckFailure>, tokio::time::error::Elapsed> {
+    async fn probed(
+        store: &Arc<dyn ObjectStore>,
+        db: &str,
+    ) -> Result<Result<(), CheckFailure>, tokio::time::error::Elapsed> {
         tokio::time::timeout(Duration::from_secs(5), check_once(store, None, None, db)).await
     }
 
@@ -602,7 +799,9 @@ mod tests {
     #[tokio::test]
     async fn a_matching_update_that_landed_and_was_resent_passes() {
         let store = Flaky::custom(|f| f.match_landed_then_resent = true);
-        check_once(&store, None, None, "landed").await.expect("the store applied the update once");
+        check_once(&store, None, None, "landed")
+            .await
+            .expect("the store applied the update once");
     }
 
     /// A store that applies every conditional write and answers 412 is not enforcing them: unsupported at the create step (red under
@@ -610,22 +809,35 @@ mod tests {
     #[tokio::test]
     async fn a_store_that_applies_every_write_and_answers_412_is_unsupported() {
         let store = Flaky::custom(|f| f.applies_and_refuses = true);
-        assert!(matches!(probed(&store, "lies").await, Ok(Err(CheckFailure::Unsupported(_)))));
+        assert!(matches!(
+            probed(&store, "lies").await,
+            Ok(Err(CheckFailure::Unsupported(_)))
+        ));
     }
 
     /// A store that refuses the matching update and leaves the key unchanged is unsupported (red under `mut_probe_foreign_match_accepted`).
     #[tokio::test]
     async fn a_refused_matching_update_over_other_bytes_is_unsupported() {
         let store = Flaky::custom(|f| f.refuses_match = true);
-        assert!(matches!(probed(&store, "refuses").await, Ok(Err(CheckFailure::Unsupported(_)))));
+        assert!(matches!(
+            probed(&store, "refuses").await,
+            Ok(Err(CheckFailure::Unsupported(_)))
+        ));
     }
 
     /// A 403 on the scratch re-read ends the probe at once with the read's cause, not a wait (red under `mut_probe_unreadable_retries`).
     #[tokio::test]
     async fn a_403_on_the_scratch_reread_fails_at_once() {
         let store = Flaky::custom(|f| f.reads_fail = Some(true));
-        let waited = tokio::time::timeout(Duration::from_secs(5), wait_for_if_match_support(&store, None, None, "denied", QUICK, QUICK)).await;
-        assert!(matches!(&waited, Ok(Err(e)) if e.to_string().contains("AccessDenied")), "{waited:?}");
+        let waited = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_if_match_support(&store, None, None, "denied", QUICK, QUICK),
+        )
+        .await;
+        assert!(
+            matches!(&waited, Ok(Err(e)) if e.to_string().contains("AccessDenied")),
+            "{waited:?}"
+        );
     }
 
     /// A scratch key whose read keeps failing is read `Site::ProbeReread` times, then refused with the error (red under
@@ -634,7 +846,10 @@ mod tests {
     async fn a_scratch_key_that_keeps_failing_is_refused_after_its_bound() {
         let store = Flaky::custom(|f| f.reads_fail = Some(false));
         let r = probed(&store, "flaky-read").await;
-        assert!(matches!(&r, Ok(Err(CheckFailure::Unverifiable(e))) if e.to_string().contains("503")), "{r:?}");
+        assert!(
+            matches!(&r, Ok(Err(CheckFailure::Unverifiable(e))) if e.to_string().contains("503")),
+            "{r:?}"
+        );
     }
 
     /// Each cleanup site of the probe counts: a stale object that cannot be removed, a listing that fails, the check's own object.
@@ -649,11 +864,19 @@ mod tests {
         let before = count(Leak::ProbeObject);
         let _ = check_once(&store, None, None, "db").await;
         // the stale object and the check's own object both stayed
-        assert_eq!(count(Leak::ProbeObject), before + 2, "stale delete + own delete are counted");
+        assert_eq!(
+            count(Leak::ProbeObject),
+            before + 2,
+            "stale delete + own delete are counted"
+        );
         fail.heal();
         fail.list_fails.store(true, Ordering::SeqCst);
         let before = count(Leak::ProbeObject);
         let _ = check_once(&store, None, None, "db").await;
-        assert_eq!(count(Leak::ProbeObject), before + 1, "a failed listing is counted");
+        assert_eq!(
+            count(Leak::ProbeObject),
+            before + 1,
+            "a failed listing is counted"
+        );
     }
 }

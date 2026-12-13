@@ -5,7 +5,8 @@ use anyhow::Context;
 use std::path::PathBuf;
 
 pub async fn run_pair(config_path: PathBuf, repair: bool) -> anyhow::Result<()> {
-    let settings = Settings::from_file(&config_path).with_context(|| format!("Failed to load config from {}", config_path.display()))?;
+    let settings = Settings::from_file(&config_path)
+        .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
     crate::metastore::pair(
         &settings.metastore.clone().unwrap_or_default(),
         &settings.storage.url.parse()?,

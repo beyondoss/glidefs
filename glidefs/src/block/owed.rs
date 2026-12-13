@@ -46,7 +46,14 @@ impl Cleanup {
         #[cfg(feature = "mut_owed_keyed_by_name")]
         return self.name.clone();
         #[cfg(not(feature = "mut_owed_keyed_by_name"))]
-        format!("{}~{}~{}~{}~{}", self.name, if self.purge { "purge" } else { "unwind" }, self.generation, self.lease_revision, self.nonce)
+        format!(
+            "{}~{}~{}~{}~{}",
+            self.name,
+            if self.purge { "purge" } else { "unwind" },
+            self.generation,
+            self.lease_revision,
+            self.nonce
+        )
     }
 }
 
@@ -70,25 +77,43 @@ impl Journal {
                 if !file.ends_with(".json") {
                     continue;
                 }
-                match std::fs::read(entry.path()).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<Cleanup>(&b).map_err(|e| e.to_string())) {
+                match std::fs::read(entry.path())
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| serde_json::from_slice::<Cleanup>(&b).map_err(|e| e.to_string()))
+                {
                     Ok(c) => owed.push(c),
                     Err(why) => unreadable.push((file, why)),
                 }
             }
         }
-        (Journal { dir, io: parking_lot::Mutex::new(()) }, owed, unreadable)
+        (
+            Journal {
+                dir,
+                io: parking_lot::Mutex::new(()),
+            },
+            owed,
+            unreadable,
+        )
     }
 
     /// Persist `c`: a temporary file fsynced, renamed over the entry, the directory fsynced (and `cache_dir` too when this call created the
     /// directory). `Ok` only when all of it happened. The caller records only a cleanup that failed (`object_owner::owed_fate` is `Keep`).
-    pub fn record(&self, c: &Cleanup, fate: glidefs_kernels::object_owner::OwedFate) -> std::io::Result<()> {
+    pub fn record(
+        &self,
+        c: &Cleanup,
+        fate: glidefs_kernels::object_owner::OwedFate,
+    ) -> std::io::Result<()> {
         if fate != glidefs_kernels::object_owner::OwedFate::Keep {
             return Ok(());
         }
         let _one = self.io.lock();
         match std::fs::create_dir(&self.dir) {
             Ok(()) => {
-                let parent = self.dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                let parent = self
+                    .dir
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
                 std::fs::File::open(parent)?.sync_all()?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -113,7 +138,11 @@ impl Journal {
 
     /// Remove the entry (idempotent: absent is done). The caller retires only an entry whose cleanup settled or whose name is live
     /// (`object_owner::owed_fate` is `Retire`): the verdict is its argument.
-    pub fn retire(&self, c: &Cleanup, fate: glidefs_kernels::object_owner::OwedFate) -> std::io::Result<()> {
+    pub fn retire(
+        &self,
+        c: &Cleanup,
+        fate: glidefs_kernels::object_owner::OwedFate,
+    ) -> std::io::Result<()> {
         if fate != glidefs_kernels::object_owner::OwedFate::Retire {
             return Ok(());
         }
@@ -144,7 +173,14 @@ mod tests {
     use glidefs_kernels::object_owner::OwedFate;
 
     fn cleanup(name: &str, purge: bool, generation: u64) -> Cleanup {
-        Cleanup { name: name.into(), purge, pool: "bases".into(), generation, lease_revision: 7, nonce: if purge { 0 } else { u128::MAX } }
+        Cleanup {
+            name: name.into(),
+            purge,
+            pool: "bases".into(),
+            generation,
+            lease_revision: 7,
+            nonce: if purge { 0 } else { u128::MAX },
+        }
     }
 
     /// Entries survive a reopen exactly (the nonce is a full u128); one name can owe a purge and an unwind at once; retiring is idempotent.
@@ -159,12 +195,20 @@ mod tests {
         j.record(&cleanup("vm2", true, 1), OwedFate::Keep).unwrap();
         let (j2, owed, bad) = Journal::open(dir.path());
         assert!(bad.is_empty());
-        assert_eq!(owed.len(), 3, "one name owes two things: neither replaced the other");
+        assert_eq!(
+            owed.len(),
+            3,
+            "one name owes two things: neither replaced the other"
+        );
         assert!(owed.contains(&purge) && owed.contains(&unwind));
         j2.retire(&purge, OwedFate::Retire).unwrap();
         j2.retire(&purge, OwedFate::Retire).unwrap();
         j2.retire(&unwind, OwedFate::Keep).unwrap();
-        assert_eq!(Journal::open(dir.path()).1.len(), 2, "a Keep verdict removes nothing");
+        assert_eq!(
+            Journal::open(dir.path()).1.len(),
+            2,
+            "a Keep verdict removes nothing"
+        );
     }
 
     /// A torn file and a nonce that is not a number are reported, never read as an entry (a nonce of 0 would run the unwind with the wrong identity).

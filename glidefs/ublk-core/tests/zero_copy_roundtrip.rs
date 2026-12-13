@@ -59,19 +59,28 @@ impl ZcTarget for MemfdTarget {
     ) -> ZcDispatch {
         let action = match u32::from(op) {
             sys::UBLK_IO_OP_READ => ZcAction::Chunks(vec![ZcChunk {
-                op: ZcChunkOp::ReadFixed { fd: self.fd, src_offset: offset },
+                op: ZcChunkOp::ReadFixed {
+                    fd: self.fd,
+                    src_offset: offset,
+                },
                 buf_offset: 0,
                 length,
             }]),
             sys::UBLK_IO_OP_WRITE => ZcAction::Chunks(vec![ZcChunk {
-                op: ZcChunkOp::WriteFixed { fd: self.fd, dst_offset: offset },
+                op: ZcChunkOp::WriteFixed {
+                    fd: self.fd,
+                    dst_offset: offset,
+                },
                 buf_offset: 0,
                 length,
             }]),
             sys::UBLK_IO_OP_FLUSH => ZcAction::Complete(0),
             _ => ZcAction::Complete(-libc::EIO),
         };
-        ZcDispatch::Inline { action, keepalive: None }
+        ZcDispatch::Inline {
+            action,
+            keepalive: None,
+        }
     }
 }
 
@@ -132,7 +141,10 @@ fn zero_copy_roundtrip() {
         ) as RawFd
     };
     assert!(backing_fd >= 0, "memfd_create");
-    assert!(unsafe { libc::ftruncate(backing_fd, DEV_SIZE as i64) } == 0, "ftruncate");
+    assert!(
+        unsafe { libc::ftruncate(backing_fd, DEV_SIZE as i64) } == 0,
+        "ftruncate"
+    );
     let _backing_owner = unsafe { File::from_raw_fd(backing_fd) };
 
     let target: Arc<dyn ZcTarget> = Arc::new(MemfdTarget { fd: backing_fd });

@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 /// Adapter providing `Read + Write + Seek` over GlideFS block storage.
 ///
 /// Bridges the ext4 Writer/Reader (which use std::io traits) with the
@@ -112,8 +116,8 @@ mod tests {
     use crate::block::write_cache::{WriteCache, WriteCacheConfig};
     use object_store::memory::InMemory;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
     use tempfile::TempDir;
     use tokio::sync::Notify;
 
@@ -133,7 +137,10 @@ mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(
+            Arc::clone(&object_store),
+            "test",
+        ));
         let clean_cache: Arc<dyn crate::block::cache::BlockCache> =
             Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
@@ -203,10 +210,7 @@ mod tests {
             assert_eq!(adapter.seek(SeekFrom::Current(-20)).unwrap(), 40);
 
             // End
-            assert_eq!(
-                adapter.seek(SeekFrom::End(0)).unwrap(),
-                1024 * 1024
-            );
+            assert_eq!(adapter.seek(SeekFrom::End(0)).unwrap(), 1024 * 1024);
             assert_eq!(
                 adapter.seek(SeekFrom::End(-100)).unwrap(),
                 1024 * 1024 - 100
@@ -257,7 +261,11 @@ mod tests {
                     .unwrap()
                     .into_inner()
             };
-            assert_eq!(&ref_img[1024..1028], &[0xe2, 0xe1, 0xf5, 0xe0], "EROFS magic");
+            assert_eq!(
+                &ref_img[1024..1028],
+                &[0xe2, 0xe1, 0xf5, 0xe0],
+                "EROFS magic"
+            );
 
             // Write the merged EROFS straight into the glidefs volume.
             let mut layers = vec![Cursor::new(l0), Cursor::new(l1)];
@@ -356,7 +364,10 @@ mod tests {
             .add_device("erofs-serve-test", Arc::clone(&handler), None)
             .await
             .expect("register ublk device");
-        eprintln!("serving glid(ero)fs EROFS over real ublk device {}", dev.display());
+        eprintln!(
+            "serving glid(ero)fs EROFS over real ublk device {}",
+            dev.display()
+        );
 
         let mnt = tempfile::tempdir().unwrap();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -368,7 +379,11 @@ mod tests {
                 .expect("spawn mount");
             assert!(m.success(), "in-kernel erofs mount over ublk failed");
             let read = |p: &str| std::fs::read_to_string(mnt.path().join(p)).unwrap();
-            assert_eq!(read("etc/hello"), "from-top", "overlay override served over ublk");
+            assert_eq!(
+                read("etc/hello"),
+                "from-top",
+                "overlay override served over ublk"
+            );
             assert_eq!(read("app/data"), "payload");
             assert_eq!(read("bin/run"), "#!/bin/sh\n");
             let _ = Command::new("umount").arg(mnt.path()).status();
@@ -423,8 +438,14 @@ mod tests {
         let big = payload(0xB16, 1_500_000); // ~1.5 MB → spans many 128 KiB grids
         let med1 = payload(0x111, 200 * 1024);
         let med2 = payload(0x222, 200 * 1024);
-        let smalls: Vec<(String, Vec<u8>)> =
-            (0..40).map(|i| (format!("etc/f{i:02}"), payload(1000 + i, 1500 + i as usize * 7))).collect();
+        let smalls: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|i| {
+                (
+                    format!("etc/f{i:02}"),
+                    payload(1000 + i, 1500 + i as usize * 7),
+                )
+            })
+            .collect();
 
         let image = tokio::task::spawn_blocking({
             let big = big.clone();
@@ -467,24 +488,25 @@ mod tests {
                     convert_backslash: false,
                     writer_options: vec![
                         ext4::writer::WriterOption::Uuid([3u8; 16]),
-                        ext4::writer::WriterOption::AlignData { align: GRID, min_size: 16 * 1024 },
+                        ext4::writer::WriterOption::AlignData {
+                            align: GRID,
+                            min_size: 16 * 1024,
+                        },
                     ],
                 };
                 let mut layers = vec![Cursor::new(layer)];
-                ext4::convert_oci_layers_to_erofs(
-                    &mut layers,
-                    Cursor::new(Vec::new()),
-                    &opts,
-                )
-                .map(|c| c.into_inner())
-                .unwrap()
+                ext4::convert_oci_layers_to_erofs(&mut layers, Cursor::new(Vec::new()), &opts)
+                    .map(|c| c.into_inner())
+                    .unwrap()
             }
         })
         .await
         .unwrap();
 
         // Device large enough for the aligned (hole-inflated) image.
-        let device = (image.len() as u64 + GRID as u64).next_power_of_two().max(32 * 1024 * 1024);
+        let device = (image.len() as u64 + GRID as u64)
+            .next_power_of_two()
+            .max(32 * 1024 * 1024);
         let (handler, _temp) = test_handler_sized(device).await;
         let rt = tokio::runtime::Handle::current();
 
@@ -518,7 +540,11 @@ mod tests {
 
             let rd = |p: &str| std::fs::read(mnt.path().join(p)).unwrap();
             assert_eq!(rd("big.bin"), big, "multi-grid file must read byte-exact");
-            assert_eq!(rd("biglink"), big, "symlink to big file resolves + reads exact");
+            assert_eq!(
+                rd("biglink"),
+                big,
+                "symlink to big file resolves + reads exact"
+            );
             assert_eq!(rd("lib/med1.so"), med1, "aligned medium file 1 byte-exact");
             assert_eq!(rd("lib/med2.so"), med2, "aligned medium file 2 byte-exact");
             assert_eq!(rd("bin/run"), b"#!/bin/sh\necho hi\n");
@@ -689,10 +715,7 @@ mod tests {
 
             // Find symlink
             let link_entry = entries.iter().find(|e| e.path == "link").unwrap();
-            assert_eq!(
-                link_entry.symlink_target.as_deref(),
-                Some("test.txt")
-            );
+            assert_eq!(link_entry.symlink_target.as_deref(), Some("test.txt"));
         })
         .await
         .unwrap();

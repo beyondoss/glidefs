@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 //! Shared core for writing an ext4 byte stream into content-addressed storage.
 //!
 //! This is the streaming engine behind every bless/store path: read fixed-size
@@ -15,9 +19,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 
-use crate::block::block_map::{blake3_128, compress_block, shared_zero_block, Blake3Hash};
+use crate::block::block_map::{Blake3Hash, blake3_128, compress_block, shared_zero_block};
 use crate::block::content_store::{ContentStore, PublishOwner};
-use crate::block::pack::{content_pack_id, PackId};
+use crate::block::pack::{PackId, content_pack_id};
 use crate::block::volume_manifest::VolumeManifest;
 
 /// Fixed block size for the chunked architecture: 128 KiB.
@@ -94,7 +98,10 @@ pub async fn store_ext4_stream<R: Read>(
         stats.unique_blocks += 1;
         let compressed = Bytes::from(compress_block(&buf, level));
 
-        if pending_chunk.as_ref().is_some_and(|(idx, _)| *idx != chunk_idx) {
+        if pending_chunk
+            .as_ref()
+            .is_some_and(|(idx, _)| *idx != chunk_idx)
+        {
             let (completed_idx, blocks) = pending_chunk.take().unwrap();
             in_flight = start_chunk_upload(
                 content_store,
@@ -152,7 +159,11 @@ async fn join_upload(
 ) -> Result<()> {
     if let Some(handle) = in_flight {
         let result = handle.await.context("upload task panicked")??;
-        volume_manifest.append_pack(result.chunk_idx, crate::block::pack_ref::PackRef::Chunk(result.pack_id), Some(result.live_blocks));
+        volume_manifest.append_pack(
+            result.chunk_idx,
+            crate::block::pack_ref::PackRef::Chunk(result.pack_id),
+            Some(result.live_blocks),
+        );
         stats.packs_uploaded += 1;
         stats.bytes_uploaded += result.pack_size;
         stats.chunks_written += 1;
@@ -212,7 +223,10 @@ async fn start_chunk_upload(
             .stream_chunk_pack(chunk_idx, pack_id, pack_blocks, BLOCK_SIZE, &owner)
             .await
             .context("Failed to stream chunk pack")?;
-        let pack_size = entries.iter().map(|e| u64::from(e.comp_length)).sum::<u64>();
+        let pack_size = entries
+            .iter()
+            .map(|e| u64::from(e.comp_length))
+            .sum::<u64>();
         Ok(ChunkUploadResult {
             chunk_idx,
             pack_id,

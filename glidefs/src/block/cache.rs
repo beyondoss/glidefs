@@ -120,8 +120,10 @@ impl FoyerBlockCache {
                 "clean cache: O_DIRECT unsupported on this filesystem, using buffered I/O"
             );
         }
-        let inner = super::foyer_engine::build_preferring_uring("glidefs-clean-cache", config.io_uring, |engine| {
-            async move {
+        let inner = super::foyer_engine::build_preferring_uring(
+            "glidefs-clean-cache",
+            config.io_uring,
+            |engine| async move {
                 let device = FsDeviceBuilder::new(ssd_dir)
                     .with_capacity(ssd_bytes)
                     .with_direct(direct)
@@ -138,8 +140,8 @@ impl FoyerBlockCache {
                     None => storage,
                 };
                 storage.with_recover_mode(RecoverMode::Quiet).build().await
-            }
-        })
+            },
+        )
         .await?;
 
         Ok(Self { inner })

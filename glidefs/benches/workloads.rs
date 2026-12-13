@@ -79,9 +79,10 @@ impl TestHarness {
         };
 
         let content_store = ContentStore::new_for_test(Arc::clone(&s3), "bench");
-        let volume_manifest = Arc::new(RwLock::new(
-            VolumeManifest::new(device_size, BLOCK_SIZE as u32),
-        ));
+        let volume_manifest = Arc::new(RwLock::new(VolumeManifest::new(
+            device_size,
+            BLOCK_SIZE as u32,
+        )));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
         let cache = WriteCache::open(config).expect("Failed to open cache");
@@ -152,10 +153,7 @@ fn bench_random_writes(c: &mut Criterion) {
                     let offset = rng.gen_range(0..max_offset);
                     // Align to 4KB
                     let aligned = (offset / 4096) * 4096;
-                    harness
-                        .cache
-                        .write(aligned, &data)
-                        .unwrap();
+                    harness.cache.write(aligned, &data).unwrap();
                 });
             },
         );
@@ -187,10 +185,7 @@ fn bench_sequential_reads(c: &mut Criterion) {
                             let data = vec![i as u8; BLOCK_SIZE];
                             harness
                                 .cache
-                                .write(
-                                    i as u64 * BLOCK_SIZE as u64,
-                                    &data,
-                                )
+                                .write(i as u64 * BLOCK_SIZE as u64, &data)
                                 .unwrap();
                         }
                         harness
@@ -240,10 +235,7 @@ fn bench_sequential_reads(c: &mut Criterion) {
             let data = vec![i as u8; BLOCK_SIZE];
             harness
                 .cache
-                .write(
-                    i as u64 * BLOCK_SIZE as u64,
-                    &data,
-                )
+                .write(i as u64 * BLOCK_SIZE as u64, &data)
                 .unwrap();
         }
 
@@ -274,10 +266,7 @@ fn bench_mixed_iops_baseline(c: &mut Criterion) {
             let data = vec![i as u8; BLOCK_SIZE];
             harness
                 .cache
-                .write(
-                    i as u64 * BLOCK_SIZE as u64,
-                    &data,
-                )
+                .write(i as u64 * BLOCK_SIZE as u64, &data)
                 .unwrap();
         }
 
@@ -291,10 +280,7 @@ fn bench_mixed_iops_baseline(c: &mut Criterion) {
             if rng.gen_ratio(7, 10) {
                 let _ = harness.cache.read_local(offset, BLOCK_SIZE);
             } else {
-                harness
-                    .cache
-                    .write(offset, &data)
-                    .unwrap();
+                harness.cache.write(offset, &data).unwrap();
             }
         });
     });
@@ -308,10 +294,7 @@ fn bench_mixed_iops_baseline(c: &mut Criterion) {
             let data = vec![i as u8; BLOCK_SIZE];
             harness
                 .cache
-                .write(
-                    i as u64 * BLOCK_SIZE as u64,
-                    &data,
-                )
+                .write(i as u64 * BLOCK_SIZE as u64, &data)
                 .unwrap();
         }
 
@@ -325,10 +308,7 @@ fn bench_mixed_iops_baseline(c: &mut Criterion) {
             if rng.gen_bool(0.5) {
                 let _ = harness.cache.read_local(offset, BLOCK_SIZE);
             } else {
-                harness
-                    .cache
-                    .write(offset, &data)
-                    .unwrap();
+                harness.cache.write(offset, &data).unwrap();
             }
         });
     });
@@ -361,10 +341,7 @@ fn bench_mixed_iops_during_flush(c: &mut Criterion) {
                     // Pre-populate data so reads hit local cache
                     for i in 0..max_block {
                         let data = vec![i as u8; BLOCK_SIZE];
-                        harness
-                            .cache
-                            .write(i * BLOCK_SIZE as u64, &data)
-                            .unwrap();
+                        harness.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
                     }
 
                     // Start background flush on 5s interval (matching production continuous mode)
@@ -401,10 +378,7 @@ fn bench_mixed_iops_during_flush(c: &mut Criterion) {
                             if rng.gen_bool(read_ratio) {
                                 let _ = io_harness.cache.read_local(offset, BLOCK_SIZE);
                             } else {
-                                io_harness
-                                    .cache
-                                    .write(offset, &data)
-                                    .unwrap();
+                                io_harness.cache.write(offset, &data).unwrap();
                             }
                         }
                     })
@@ -446,10 +420,7 @@ fn bench_write_coalescing(c: &mut Criterion) {
                     let start = Instant::now();
                     // Write same block 1000 times
                     for _ in 0..1000 {
-                        harness
-                            .cache
-                            .write(0, &data)
-                            .unwrap();
+                        harness.cache.write(0, &data).unwrap();
                         harness.metrics.record_guest_write(BLOCK_SIZE as u64);
                     }
                     // Flush to S3
@@ -487,10 +458,7 @@ fn bench_write_coalescing(c: &mut Criterion) {
                         let data = vec![i as u8; BLOCK_SIZE];
                         harness
                             .cache
-                            .write(
-                                i as u64 * BLOCK_SIZE as u64,
-                                &data,
-                            )
+                            .write(i as u64 * BLOCK_SIZE as u64, &data)
                             .unwrap();
                         harness.metrics.record_guest_write(BLOCK_SIZE as u64);
                     }
@@ -542,10 +510,7 @@ fn bench_real_world_workloads(c: &mut Criterion) {
                                 (0..BLOCK_SIZE).map(|j| ((i + j) % 256) as u8).collect();
                             harness
                                 .cache
-                                .write(
-                                    i as u64 * BLOCK_SIZE as u64,
-                                    &data,
-                                )
+                                .write(i as u64 * BLOCK_SIZE as u64, &data)
                                 .unwrap();
                         }
                         harness
@@ -575,10 +540,7 @@ fn bench_real_world_workloads(c: &mut Criterion) {
                                 let data = vec![0xBBu8; 4096]; // 4KB write
                                 harness
                                     .cache
-                                    .write(
-                                        block * BLOCK_SIZE as u64,
-                                        &data,
-                                    )
+                                    .write(block * BLOCK_SIZE as u64, &data)
                                     .unwrap();
                                 harness.metrics.record_guest_write(4096);
                             }
@@ -625,10 +587,7 @@ fn bench_real_world_workloads(c: &mut Criterion) {
                             let block: u64 = rng.gen_range(0..100);
                             harness
                                 .cache
-                                .write(
-                                    block * BLOCK_SIZE as u64,
-                                    &data,
-                                )
+                                .write(block * BLOCK_SIZE as u64, &data)
                                 .unwrap();
                             harness.metrics.record_guest_write(data.len() as u64);
 
@@ -677,29 +636,23 @@ fn bench_real_world_workloads(c: &mut Criterion) {
                         for i in 0..200 {
                             let size = rng.gen_range(1024..32768);
                             let data = vec![i as u8; size];
-                            let offset = (i as u64 * 32768)
-                                % (harness.device_blocks() * BLOCK_SIZE as u64);
-                            harness
-                                .cache
-                                .write(offset, &data)
-                                .unwrap();
+                            let offset =
+                                (i as u64 * 32768) % (harness.device_blocks() * BLOCK_SIZE as u64);
+                            harness.cache.write(offset, &data).unwrap();
                             harness.metrics.record_guest_write(size as u64);
                         }
 
                         // Phase 2: Read back for linking (sequential)
                         for i in 0..200 {
-                            let offset = (i as u64 * 32768)
-                                % (harness.device_blocks() * BLOCK_SIZE as u64);
+                            let offset =
+                                (i as u64 * 32768) % (harness.device_blocks() * BLOCK_SIZE as u64);
                             let _ = harness.cache.read_local(offset, 32768);
                             harness.metrics.record_guest_read(32768);
                         }
 
                         // Phase 3: Write final binary
                         let binary = vec![0xEEu8; 512 * 1024]; // 512KB binary
-                        harness
-                            .cache
-                            .write(0, &binary)
-                            .unwrap();
+                        harness.cache.write(0, &binary).unwrap();
                         harness.metrics.record_guest_write(binary.len() as u64);
                         harness.cache.flush().unwrap();
 
@@ -755,13 +708,7 @@ fn bench_flush_to_s3_latency(c: &mut Criterion) {
                             // Write dirty blocks
                             for i in 0..blocks {
                                 let data = vec![i as u8; BLOCK_SIZE];
-                                harness
-                                    .cache
-                                    .write(
-                                        i * BLOCK_SIZE as u64,
-                                        &data,
-                                    )
-                                    .unwrap();
+                                harness.cache.write(i * BLOCK_SIZE as u64, &data).unwrap();
                                 harness.metrics.record_guest_write(BLOCK_SIZE as u64);
                             }
 
@@ -831,12 +778,7 @@ fn bench_concurrent_access(c: &mut Criterion) {
 
                                 for _ in 0..iterations_per_thread {
                                     let block: u64 = rng.gen_range(0..100);
-                                    h.cache
-                                        .write(
-                                            block * BLOCK_SIZE as u64,
-                                            &data,
-                                        )
-                                        .unwrap();
+                                    h.cache.write(block * BLOCK_SIZE as u64, &data).unwrap();
                                 }
                             })
                         })
@@ -862,10 +804,7 @@ fn bench_concurrent_access(c: &mut Criterion) {
                 let data = vec![i as u8; BLOCK_SIZE];
                 harness
                     .cache
-                    .write(
-                        i as u64 * BLOCK_SIZE as u64,
-                        &data,
-                    )
+                    .write(i as u64 * BLOCK_SIZE as u64, &data)
                     .unwrap();
             }
 
@@ -885,9 +824,7 @@ fn bench_concurrent_access(c: &mut Criterion) {
                             let offset = block * BLOCK_SIZE as u64;
 
                             if is_writer {
-                                h.cache
-                                    .write(offset, &data)
-                                    .unwrap();
+                                h.cache.write(offset, &data).unwrap();
                             } else {
                                 let _ = h.cache.read_local(offset, BLOCK_SIZE);
                             }
@@ -924,10 +861,7 @@ fn bench_sequential_writes(c: &mut Criterion) {
             for i in 0..blocks_per_mb {
                 harness
                     .cache
-                    .write(
-                        i as u64 * BLOCK_SIZE as u64,
-                        &data,
-                    )
+                    .write(i as u64 * BLOCK_SIZE as u64, &data)
                     .unwrap();
             }
         });
@@ -944,10 +878,7 @@ fn bench_sequential_writes(c: &mut Criterion) {
             for i in 0..blocks_per_10mb {
                 harness
                     .cache
-                    .write(
-                        i as u64 * BLOCK_SIZE as u64,
-                        &data,
-                    )
+                    .write(i as u64 * BLOCK_SIZE as u64, &data)
                     .unwrap();
             }
         });

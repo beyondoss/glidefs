@@ -46,9 +46,7 @@ impl CommandError {
     pub fn to_nbd_errno(self) -> u32 {
         match self {
             CommandError::InvalidArgument => super::protocol::NBD_EINVAL,
-            CommandError::IoError | CommandError::BlockEvicted => {
-                super::protocol::NBD_EIO
-            }
+            CommandError::IoError | CommandError::BlockEvicted => super::protocol::NBD_EIO,
             CommandError::NoSpace => super::protocol::NBD_ENOSPC,
             CommandError::ReadOnly => super::protocol::NBD_EROFS,
         }

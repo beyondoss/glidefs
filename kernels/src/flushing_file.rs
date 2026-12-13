@@ -34,9 +34,9 @@
 //! (the file is unlinked with a copy from it not yet synced), `mut_f17_today` (recovery ignores the WAL's marks), `mut_f18_today` (recovery
 //! copies over a write after the rotation), `mut_f19_today` (recovery treats every WAL-listed block as written after the rotation).
 
-#[cfg(verus_only)]
-use crate::flush_kernel::{step_spec, Event};
 use crate::flush_kernel::Phase;
+#[cfg(verus_only)]
+use crate::flush_kernel::{Event, step_spec};
 use vstd::prelude::*;
 
 verus! {

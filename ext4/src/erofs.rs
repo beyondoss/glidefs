@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
 //! Hand-rolled **EROFS** (uncompressed) writer for content-addressed OCI images.
 //!
 //! EROFS is a read-only filesystem the in-kernel `erofs` driver mounts directly
@@ -341,9 +345,12 @@ impl<W: Read + Write + Seek> Writer<W> {
     /// Create a hard link `newname` referencing the inode at `oldname`.
     pub fn link(&mut self, oldname: &str, newname: &str) -> io::Result<()> {
         self.current = None;
-        let src = self
-            .resolve(oldname)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("link source {oldname} not found")))?;
+        let src = self.resolve(oldname).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("link source {oldname} not found"),
+            )
+        })?;
         let comps = split_path(newname);
         let (parent_comps, base) = comps.split_at(comps.len() - 1);
         let base = base[0];
@@ -383,7 +390,9 @@ impl<W: Read + Write + Seek> Writer<W> {
 
 impl<W: Read + Write + Seek> Write for Writer<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(idx) = self.current else { return Ok(buf.len()) };
+        let Some(idx) = self.current else {
+            return Ok(buf.len());
+        };
         if buf.is_empty() {
             return Ok(0);
         }
@@ -436,8 +445,8 @@ impl<W: Read + Write + Seek> crate::writer::FsSink for Writer<W> {
 struct Layout {
     /// Logical data length (file bytes, dir-encoded bytes, or symlink target).
     data_len: usize,
-    nfull: usize, // full 4 KiB blocks (go to data region)
-    tail: usize,  // inline tail bytes (< BLK), stored after the inode
+    nfull: usize,       // full 4 KiB blocks (go to data region)
+    tail: usize,        // inline tail bytes (< BLK), stored after the inode
     xattr_isize: usize, // inline xattr area size (bytes), between inode and tail
 }
 
@@ -472,7 +481,11 @@ impl<W: Read + Write + Seek> Writer<W> {
         entries.push((".".to_string(), self_nid, FT_DIR));
         entries.push(("..".to_string(), parent_nid, FT_DIR));
         for (name, &child) in &self.nodes[idx].children {
-            entries.push((name.clone(), self.nodes[child].nid, ftype_of(self.nodes[child].mode)));
+            entries.push((
+                name.clone(),
+                self.nodes[child].nid,
+                ftype_of(self.nodes[child].mode),
+            ));
         }
 
         // Greedy block partition (names sorted => blocks stay sorted).
@@ -787,7 +800,12 @@ impl<W: Read + Write + Seek> Writer<W> {
     }
 
     /// Write `bytes` at byte `offset` in the output, tracking the high-water mark.
-    fn write_out_at(&mut self, offset: usize, bytes: &[u8], max_written: &mut u64) -> io::Result<()> {
+    fn write_out_at(
+        &mut self,
+        offset: usize,
+        bytes: &[u8],
+        max_written: &mut u64,
+    ) -> io::Result<()> {
         self.out.seek(SeekFrom::Start(offset as u64))?;
         self.out.write_all(bytes)?;
         *max_written = (*max_written).max(offset as u64 + bytes.len() as u64);

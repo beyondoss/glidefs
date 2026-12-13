@@ -51,8 +51,10 @@ pub fn inject(point: &str) {
 /// Gives up after two minutes so a test that dies leaves no orphan.
 #[cfg(feature = "test-fault-injection")]
 pub async fn pause(point: &str) {
-    let (Ok(at), Ok(dir)) = (std::env::var("GLIDEFS_PAUSE_AT"), std::env::var("GLIDEFS_PAUSE_DIR"))
-    else {
+    let (Ok(at), Ok(dir)) = (
+        std::env::var("GLIDEFS_PAUSE_AT"),
+        std::env::var("GLIDEFS_PAUSE_DIR"),
+    ) else {
         return;
     };
     if at != point {

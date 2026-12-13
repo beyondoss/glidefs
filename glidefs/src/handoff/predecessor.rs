@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 //! Predecessor-side state machine for graceful daemon handoff.
 //!
 //! The predecessor is the *currently serving* daemon. When a handoff is
@@ -19,7 +23,7 @@
 //! `recover_quiesced_devices()` and resumes serving. The ExportRouter is
 //! kept alive across the cutover specifically for this case.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,7 +33,9 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
-use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, gate_after, revival_complete, Abort, Ended, Failed};
+use glidefs_kernels::handoff_phase::{
+    Abort, Ended, Failed, abort_quiet, abort_verdict, end_reopens, gate_after, revival_complete,
+};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
 /// the largest message (HelloAck with N exports) is ~200 bytes per export
@@ -40,17 +46,26 @@ const RECV_BUF_BYTES: usize = 64 * 1024;
 #[derive(Debug)]
 pub enum HandoffOutcome {
     /// Successor took over; predecessor is exiting.
-    Succeeded { recovered_count: usize, duration: std::time::Duration },
+    Succeeded {
+        recovered_count: usize,
+        duration: std::time::Duration,
+    },
     /// Dry run: the successor warmed and matched our export set. Nothing was
     /// cut over; still SERVING.
     DryRunPassed { duration: std::time::Duration },
     /// Predecessor aborted before any destructive action; still SERVING.
-    Aborted { reason: String, duration: std::time::Duration },
+    Aborted {
+        reason: String,
+        duration: std::time::Duration,
+    },
     /// Successor crashed after CUTOVER; predecessor revived. Still SERVING.
     RevivedFromFailedHandoff { duration: std::time::Duration },
     /// The handoff failed past the freeze and this process cannot serve: the successor may be replaying and could not be reaped, or the
     /// devices could not be revived; the gates stay cut either way. The daemon exits non-zero (see `ARCHITECTURE.md`, "After `NotServed`").
-    NotServed { reason: String, duration: std::time::Duration },
+    NotServed {
+        reason: String,
+        duration: std::time::Duration,
+    },
 }
 
 /// How long the predecessor waits for in-flight export creates and removes
@@ -87,8 +102,7 @@ pub async fn run_predecessor(
 
     // Bind SEQPACKET listener. Tokio doesn't expose SEQPACKET directly
     // for UnixDatagram — we use the raw socket(2) and adopt it.
-    let listener = bind_seqpacket(socket_path)
-        .context("failed to bind handoff socket")?;
+    let listener = bind_seqpacket(socket_path).context("failed to bind handoff socket")?;
 
     tracing::info!(socket = %socket_path.display(), "handoff: socket bound, spawning successor");
 
@@ -107,7 +121,17 @@ pub async fn run_predecessor(
 
     // One exit path: whatever happens from here (a successor that cannot be spawned, that never connects, a protocol outcome), the caches'
     // phase is settled by `end_handoff`. The early returns used to skip it, leaving every flush gate frozen and the WAL growing.
-    let result = run_with_successor(&coord, &listener, socket_path, successor_binary, config_path, timeouts, dry_run, started).await;
+    let result = run_with_successor(
+        &coord,
+        &listener,
+        socket_path,
+        successor_binary,
+        config_path,
+        timeouts,
+        dry_run,
+        started,
+    )
+    .await;
     let _ = std::fs::remove_file(socket_path);
     end_handoff(&coord, &result).await;
     result
@@ -131,11 +155,18 @@ async fn run_with_successor(
     let per_io_daemon = coord.is_per_io_daemon_supported();
     let strategy = strategy::select(per_io_daemon);
     let strategy_name = strategy.name();
-    tracing::info!(strategy = strategy_name, "handoff: selected cutover strategy");
+    tracing::info!(
+        strategy = strategy_name,
+        "handoff: selected cutover strategy"
+    );
 
     // Spawn the successor.
     let mut successor = spawn_successor(successor_binary, socket_path, config_path, dry_run)?;
-    tracing::info!(pid = successor.id().unwrap_or(0), dry_run, "handoff: successor spawned");
+    tracing::info!(
+        pid = successor.id().unwrap_or(0),
+        dry_run,
+        "handoff: successor spawned"
+    );
 
     // Accept the successor's connection. SEQPACKET is connection-
     // oriented like SOCK_STREAM — recv on the listener fd directly
@@ -160,7 +191,15 @@ async fn run_with_successor(
         }
     };
 
-    let result = run_protocol(&connected, coord.clone(), &*strategy, timeouts, started, &mut successor).await;
+    let result = run_protocol(
+        &connected,
+        coord.clone(),
+        &*strategy,
+        timeouts,
+        started,
+        &mut successor,
+    )
+    .await;
 
     match &result {
         // The successor keeps serving; it is detached (the parent's exit reparents it).
@@ -186,7 +225,9 @@ async fn end_handoff(coord: &crate::handoff::HandoffCoordinator, result: &Result
         Ok(HandoffOutcome::Succeeded { .. }) => Ended::Succeeded,
         Ok(HandoffOutcome::NotServed { .. }) => Ended::NotServed,
         Ok(HandoffOutcome::RevivedFromFailedHandoff { .. }) => Ended::Revived,
-        Ok(HandoffOutcome::Aborted { .. } | HandoffOutcome::DryRunPassed { .. }) | Err(_) => Ended::Aborted,
+        Ok(HandoffOutcome::Aborted { .. } | HandoffOutcome::DryRunPassed { .. }) | Err(_) => {
+            Ended::Aborted
+        }
     };
     coord.reopen_caches(end_reopens(ended)).await;
 }
@@ -200,21 +241,25 @@ async fn run_protocol(
     successor: &mut dyn Successor,
 ) -> Result<HandoffOutcome> {
     // Wait for HELLO from successor over the accepted connection.
-    let msg = match tokio::time::timeout(
-        timeouts.warming + timeouts.ready_wait,
-        recv_one(sock),
-    )
-    .await
-    {
-        Ok(Ok(m)) => m,
-        Ok(Err(e)) => return Err(anyhow!("handoff: failed to receive HELLO: {e}")),
-        Err(_) => return Ok(HandoffOutcome::Aborted {
-            reason: "timeout waiting for successor HELLO".into(),
-            duration: started.elapsed(),
-        }),
-    };
+    let msg =
+        match tokio::time::timeout(timeouts.warming + timeouts.ready_wait, recv_one(sock)).await {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => return Err(anyhow!("handoff: failed to receive HELLO: {e}")),
+            Err(_) => {
+                return Ok(HandoffOutcome::Aborted {
+                    reason: "timeout waiting for successor HELLO".into(),
+                    duration: started.elapsed(),
+                });
+            }
+        };
 
-    let HandoffMessage::Hello { protocol_version, capabilities, successor_pid, dry_run } = msg else {
+    let HandoffMessage::Hello {
+        protocol_version,
+        capabilities,
+        successor_pid,
+        dry_run,
+    } = msg
+    else {
         return Ok(HandoffOutcome::Aborted {
             reason: format!("expected HELLO, got {msg:?}"),
             duration: started.elapsed(),
@@ -239,7 +284,9 @@ async fn run_protocol(
             ours: PROTOCOL_VERSION,
             theirs: protocol_version,
         };
-        send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
+        send_one(sock, &HandoffMessage::Abort(reason.clone()))
+            .await
+            .ok();
         return Ok(HandoffOutcome::Aborted {
             reason: format!("{:?}", reason),
             duration: started.elapsed(),
@@ -249,7 +296,9 @@ async fn run_protocol(
     let negotiated = capabilities.intersect(Capabilities::current());
     let strategy_name = strategy.name();
     if !negotiated.crh && strategy_name == "crh" {
-        send_one(sock, &HandoffMessage::Abort(AbortReason::NoCommonStrategy)).await.ok();
+        send_one(sock, &HandoffMessage::Abort(AbortReason::NoCommonStrategy))
+            .await
+            .ok();
         return Ok(HandoffOutcome::Aborted {
             reason: "no common cutover strategy".into(),
             duration: started.elapsed(),
@@ -265,7 +314,9 @@ async fn run_protocol(
             "an export create or remove did not finish within {}s; handoff not started",
             EXPORT_SET_FENCE_WAIT.as_secs()
         ));
-        send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
+        send_one(sock, &HandoffMessage::Abort(reason.clone()))
+            .await
+            .ok();
         return Ok(HandoffOutcome::Aborted {
             reason: format!("{reason:?}"),
             duration: started.elapsed(),
@@ -344,10 +395,12 @@ async fn run_protocol(
     let msg = match tokio::time::timeout(timeouts.ready_wait, recv_one(sock)).await {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => return Err(anyhow!("recv READY: {e}")),
-        Err(_) => return Ok(HandoffOutcome::Aborted {
-            reason: "timeout waiting for READY".into(),
-            duration: started.elapsed(),
-        }),
+        Err(_) => {
+            return Ok(HandoffOutcome::Aborted {
+                reason: "timeout waiting for READY".into(),
+                duration: started.elapsed(),
+            });
+        }
     };
     match msg {
         HandoffMessage::Ready => {
@@ -361,13 +414,13 @@ async fn run_protocol(
                 );
                 send_one(
                     sock,
-                    &HandoffMessage::Abort(AbortReason::Other(
-                        "dry-run-complete".to_string(),
-                    )),
+                    &HandoffMessage::Abort(AbortReason::Other("dry-run-complete".to_string())),
                 )
                 .await
                 .ok();
-                return Ok(HandoffOutcome::DryRunPassed { duration: started.elapsed() });
+                return Ok(HandoffOutcome::DryRunPassed {
+                    duration: started.elapsed(),
+                });
             }
         }
         HandoffMessage::Abort(r) => {
@@ -389,12 +442,18 @@ async fn run_protocol(
     // FREEZE: block new writes, fsync WALs.
     if let Err(e) = coord.freeze_all().await {
         // On freeze failure we are still SERVING; abort the handoff.
-        let reason = AbortReason::FreezeFailed { detail: format!("{e:#}") };
-        send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
+        let reason = AbortReason::FreezeFailed {
+            detail: format!("{e:#}"),
+        };
+        send_one(sock, &HandoffMessage::Abort(reason.clone()))
+            .await
+            .ok();
         // Unfreeze so we can keep serving. PREDS_DEAD was not sent, so the successor is quiet (`abort_quiet`).
         let verdict = abort_verdict(Failed::FreezeFailed, false);
         if gate_after(verdict, false) {
-            coord.unfreeze_all(abort_quiet(Failed::FreezeFailed, false)).await;
+            coord
+                .unfreeze_all(abort_quiet(Failed::FreezeFailed, false))
+                .await;
         }
         return Ok(HandoffOutcome::Aborted {
             reason: format!("{:?}", reason),
@@ -409,15 +468,33 @@ async fn run_protocol(
     if let Err(e) = send_one(sock, &HandoffMessage::Cutover).await {
         // The successor is gone (it exited after READY, so the socket is closed) or unreachable: CUTOVER was not delivered.
         tracing::error!(error = %e, "handoff: send CUTOVER failed; aborting");
-        return abort_after_freeze(&coord, successor, Failed::CutoverSend, format!("send CUTOVER: {e}"), started, &expected).await;
+        return abort_after_freeze(
+            &coord,
+            successor,
+            Failed::CutoverSend,
+            format!("send CUTOVER: {e}"),
+            started,
+            &expected,
+        )
+        .await;
     }
     tracing::info!("handoff: CUTOVER sent; running predecessor cutover step");
 
-    let mut cutover_ctx = PredecessorCutoverCtx { coord: coord.clone() };
+    let mut cutover_ctx = PredecessorCutoverCtx {
+        coord: coord.clone(),
+    };
     if let Err(e) = strategy.predecessor_cutover(&mut cutover_ctx).await {
         // The cutover failed. We may already have dropped the UblkServer (kernel devices QUIESCED).
         tracing::error!(error = %e, "handoff: predecessor cutover failed; attempting revival");
-        return abort_after_freeze(&coord, successor, Failed::CutoverStep, format!("predecessor cutover failed: {e:#}"), started, &expected).await;
+        return abort_after_freeze(
+            &coord,
+            successor,
+            Failed::CutoverStep,
+            format!("predecessor cutover failed: {e:#}"),
+            started,
+            &expected,
+        )
+        .await;
     }
 
     #[cfg(feature = "test-fault-injection")]
@@ -425,7 +502,15 @@ async fn run_protocol(
 
     if let Err(e) = send_one(sock, &HandoffMessage::PredsDead).await {
         tracing::error!(error = %e, "handoff: send PREDS_DEAD failed");
-        return abort_after_freeze(&coord, successor, Failed::PredsDeadSend, format!("send PREDS_DEAD: {e}"), started, &expected).await;
+        return abort_after_freeze(
+            &coord,
+            successor,
+            Failed::PredsDeadSend,
+            format!("send PREDS_DEAD: {e}"),
+            started,
+            &expected,
+        )
+        .await;
     }
     tracing::info!("handoff: PREDS_DEAD sent; awaiting ALIVE");
 
@@ -435,11 +520,27 @@ async fn run_protocol(
         Ok(Err(e)) => {
             // Socket EOF / error after PREDS_DEAD — successor likely crashed.
             tracing::error!(error = %e, "handoff: socket error after PREDS_DEAD");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("socket error after PREDS_DEAD: {e}"), started, &expected).await;
+            return abort_after_freeze(
+                &coord,
+                successor,
+                Failed::AfterPredsDead,
+                format!("socket error after PREDS_DEAD: {e}"),
+                started,
+                &expected,
+            )
+            .await;
         }
         Err(_) => {
             tracing::error!("handoff: timeout waiting for ALIVE");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, "timeout waiting for ALIVE".into(), started, &expected).await;
+            return abort_after_freeze(
+                &coord,
+                successor,
+                Failed::AfterPredsDead,
+                "timeout waiting for ALIVE".into(),
+                started,
+                &expected,
+            )
+            .await;
         }
     };
 
@@ -447,11 +548,27 @@ async fn run_protocol(
         HandoffMessage::Alive { recovered_count } => recovered_count,
         HandoffMessage::Abort(r) => {
             tracing::error!(reason = ?r, "handoff: successor aborted after PREDS_DEAD");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("successor aborted after PREDS_DEAD: {r:?}"), started, &expected).await;
+            return abort_after_freeze(
+                &coord,
+                successor,
+                Failed::AfterPredsDead,
+                format!("successor aborted after PREDS_DEAD: {r:?}"),
+                started,
+                &expected,
+            )
+            .await;
         }
         other => {
             tracing::error!(?other, "handoff: unexpected message after PREDS_DEAD");
-            return abort_after_freeze(&coord, successor, Failed::AfterPredsDead, format!("unexpected message after PREDS_DEAD: {other:?}"), started, &expected).await;
+            return abort_after_freeze(
+                &coord,
+                successor,
+                Failed::AfterPredsDead,
+                format!("unexpected message after PREDS_DEAD: {other:?}"),
+                started,
+                &expected,
+            )
+            .await;
         }
     };
 
@@ -475,9 +592,7 @@ async fn run_protocol(
         crate::sd_notify::notify_handoff_to(successor_pid as u32);
     }
 
-    crate::handoff::metrics::record_outcome(
-        crate::handoff::metrics::HandoffOutcomeKind::Succeeded,
-    );
+    crate::handoff::metrics::record_outcome(crate::handoff::metrics::HandoffOutcomeKind::Succeeded);
     crate::handoff::metrics::record_stall_ms(duration_ms);
     // Never release the fence: this process is exiting, and a create or
     // remove queued behind it must not run here once the successor serves.
@@ -542,8 +657,13 @@ async fn abort_after_freeze(
     let reaped = successor.reap().await;
     let not_served = |reason: String| {
         tracing::error!(%reason, "handoff: NOT serving the devices");
-        crate::handoff::metrics::record_outcome(crate::handoff::metrics::HandoffOutcomeKind::Failed);
-        Ok(HandoffOutcome::NotServed { reason, duration: started.elapsed() })
+        crate::handoff::metrics::record_outcome(
+            crate::handoff::metrics::HandoffOutcomeKind::Failed,
+        );
+        Ok(HandoffOutcome::NotServed {
+            reason,
+            duration: started.elapsed(),
+        })
     };
     let verdict = abort_verdict(failed, reaped);
     let quiet = abort_quiet(failed, reaped);
@@ -552,7 +672,10 @@ async fn abort_after_freeze(
             if gate_after(verdict, false) {
                 coord.unfreeze_all(quiet).await;
             }
-            Ok(HandoffOutcome::Aborted { reason: cause, duration: started.elapsed() })
+            Ok(HandoffOutcome::Aborted {
+                reason: cause,
+                duration: started.elapsed(),
+            })
         }
         Abort::Revive => {
             // Devices first, with the gates still cut (a write to a recovered device waits at the gate); the gates reopen only once the
@@ -562,15 +685,22 @@ async fn abort_after_freeze(
                     // A revival that left a device missing is not a revival (`handoff_phase::revival_complete`): the gates stay cut for every
                     // export (the daemon exits for operator action, so serving only the recovered ones would admit writes a restart then
                     // replays), and the outcome names what is missing.
-                    let missing: Vec<&String> = expected.iter().filter(|n| !back.contains(n)).collect();
+                    let missing: Vec<&String> =
+                        expected.iter().filter(|n| !back.contains(n)).collect();
                     let complete = revival_complete(expected.len() as u64, missing.len() as u64);
                     if gate_after(verdict, complete) {
                         coord.unfreeze_all(quiet).await;
                     }
                     if complete {
-                        Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() })
+                        Ok(HandoffOutcome::RevivedFromFailedHandoff {
+                            duration: started.elapsed(),
+                        })
                     } else {
-                        not_served(format!("{cause}; the revival brought back {} of {} devices, missing: {missing:?}", expected.len() - missing.len(), expected.len()))
+                        not_served(format!(
+                            "{cause}; the revival brought back {} of {} devices, missing: {missing:?}",
+                            expected.len() - missing.len(),
+                            expected.len()
+                        ))
                     }
                 }
                 Err(rev) => {
@@ -741,9 +871,7 @@ async fn accept_seqpacket(listener: &UnixDatagram) -> std::io::Result<UnixDatagr
         }
         // SAFETY: `connected_fd` is a valid open socket from `accept4`;
         // ownership transfers to the `UnixDatagram` exactly once here.
-        let std_sock = unsafe {
-            std::os::unix::net::UnixDatagram::from_raw_fd(connected_fd)
-        };
+        let std_sock = unsafe { std::os::unix::net::UnixDatagram::from_raw_fd(connected_fd) };
         return UnixDatagram::from_std(std_sock);
     }
 }
@@ -807,7 +935,12 @@ mod tests {
         let mut fds = [0i32; 2];
         // SAFETY: `fds` is a valid two-int out-parameter; both returned descriptors are adopted exactly once below.
         let rc = unsafe {
-            libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr())
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
         };
         assert_eq!(rc, 0, "socketpair: {}", std::io::Error::last_os_error());
         // SAFETY: each fd is a fresh, open, owned socket (see above).
@@ -817,7 +950,10 @@ mod tests {
                 std::os::unix::net::UnixDatagram::from_raw_fd(fds[1]),
             )
         };
-        (UnixDatagram::from_std(a).unwrap(), UnixDatagram::from_std(b).unwrap())
+        (
+            UnixDatagram::from_std(a).unwrap(),
+            UnixDatagram::from_std(b).unwrap(),
+        )
     }
 
     struct Run {
@@ -835,7 +971,12 @@ mod tests {
         drive_with(gone, reaps, fail_revival, None).await
     }
 
-    async fn drive_with(gone: SuccessorGone, reaps: bool, fail_revival: bool, devices: Option<(Vec<String>, Vec<String>)>) -> Run {
+    async fn drive_with(
+        gone: SuccessorGone,
+        reaps: bool,
+        fail_revival: bool,
+        devices: Option<(Vec<String>, Vec<String>)>,
+    ) -> Run {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
             .create_export(
@@ -863,8 +1004,13 @@ mod tests {
         coord.fail_revival.store(fail_revival, Ordering::SeqCst);
         *coord.devices_seam.lock().unwrap() = devices;
         let (pred_sock, succ_sock) = seqpacket_pair();
-        let mut successor = FakeSuccessor { reaps, reap_calls: 0 };
-        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut successor = FakeSuccessor {
+            reaps,
+            reap_calls: 0,
+        };
+        let strategy = StubCutover {
+            ran: AtomicBool::new(false),
+        };
 
         let successor_script = async {
             send_one(
@@ -879,24 +1025,46 @@ mod tests {
             .await
             .unwrap();
             let ack = recv_one(&succ_sock).await.unwrap();
-            assert!(matches!(ack, HandoffMessage::HelloAck { .. }), "got {ack:?}");
+            assert!(
+                matches!(ack, HandoffMessage::HelloAck { .. }),
+                "got {ack:?}"
+            );
             send_one(&succ_sock, &HandoffMessage::Ready).await.unwrap();
             if let SuccessorGone::AfterCutover | SuccessorGone::Completes = gone {
                 let cutover = recv_one(&succ_sock).await.unwrap();
-                assert!(matches!(cutover, HandoffMessage::Cutover), "got {cutover:?}");
+                assert!(
+                    matches!(cutover, HandoffMessage::Cutover),
+                    "got {cutover:?}"
+                );
             }
             if let SuccessorGone::Completes = gone {
                 let dead = recv_one(&succ_sock).await.unwrap();
                 assert!(matches!(dead, HandoffMessage::PredsDead), "got {dead:?}");
-                send_one(&succ_sock, &HandoffMessage::Alive { recovered_count: 1 }).await.unwrap();
+                send_one(&succ_sock, &HandoffMessage::Alive { recovered_count: 1 })
+                    .await
+                    .unwrap();
             }
             drop(succ_sock); // no await between the last message and the close
         };
         let (outcome, ()) = tokio::join!(
-            run_protocol(&pred_sock, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor),
+            run_protocol(
+                &pred_sock,
+                Arc::clone(&coord),
+                &strategy,
+                HandoffTimeouts::default(),
+                Instant::now(),
+                &mut successor
+            ),
             successor_script,
         );
-        Run { coord, router, outcome, handler, reap_calls: successor.reap_calls, cutover_ran: strategy.ran.load(Ordering::SeqCst) }
+        Run {
+            coord,
+            router,
+            outcome,
+            handler,
+            reap_calls: successor.reap_calls,
+            cutover_ran: strategy.ran.load(Ordering::SeqCst),
+        }
     }
 
     /// The successor exits right after READY, so its end of the socket is closed before the predecessor has frozen its handlers and sends
@@ -905,9 +1073,17 @@ mod tests {
     #[tokio::test]
     async fn successor_gone_after_ready_reopens_the_gates() {
         let run = drive(SuccessorGone::AfterReady, true, false).await;
-        let outcome = run.outcome.expect("a successor that is gone aborts the handoff; it is not a protocol error");
-        assert!(matches!(outcome, HandoffOutcome::Aborted { .. }), "got {outcome:?}");
-        assert!(!run.handler.is_frozen(), "the handler must serve again after the abort");
+        let outcome = run
+            .outcome
+            .expect("a successor that is gone aborts the handoff; it is not a protocol error");
+        assert!(
+            matches!(outcome, HandoffOutcome::Aborted { .. }),
+            "got {outcome:?}"
+        );
+        assert!(
+            !run.handler.is_frozen(),
+            "the handler must serve again after the abort"
+        );
         assert!(!run.cutover_ran, "CUTOVER never left: no cutover");
         assert_eq!(run.reap_calls, 1, "the successor is reaped");
     }
@@ -918,7 +1094,10 @@ mod tests {
     async fn an_unreapable_successor_that_never_got_cutover_still_leaves_the_gates_open() {
         let run = drive(SuccessorGone::AfterReady, false, false).await;
         let outcome = run.outcome.unwrap();
-        assert!(matches!(outcome, HandoffOutcome::Aborted { .. }), "got {outcome:?}");
+        assert!(
+            matches!(outcome, HandoffOutcome::Aborted { .. }),
+            "got {outcome:?}"
+        );
         assert!(!run.handler.is_frozen());
     }
 
@@ -928,9 +1107,17 @@ mod tests {
     async fn a_failed_preds_dead_send_with_a_reaped_successor_revives() {
         let run = drive(SuccessorGone::AfterCutover, true, false).await;
         assert!(run.cutover_ran);
-        let outcome = run.outcome.expect("a failed PREDS_DEAD send is an outcome, not an error");
-        assert!(matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }), "got {outcome:?}");
-        assert!(!run.handler.is_frozen(), "the gates reopen once the successor is reaped");
+        let outcome = run
+            .outcome
+            .expect("a failed PREDS_DEAD send is an outcome, not an error");
+        assert!(
+            matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }),
+            "got {outcome:?}"
+        );
+        assert!(
+            !run.handler.is_frozen(),
+            "the gates reopen once the successor is reaped"
+        );
     }
 
     /// The same failure with a successor that cannot be reaped: it may be replaying, so the gates stay cut and the outcome says nothing is
@@ -940,8 +1127,14 @@ mod tests {
         let run = drive(SuccessorGone::AfterCutover, false, false).await;
         assert!(run.cutover_ran);
         let outcome = run.outcome.expect("an unserved predecessor is an outcome");
-        assert!(matches!(outcome, HandoffOutcome::NotServed { .. }), "got {outcome:?}");
-        assert!(run.handler.is_frozen(), "the gate stays cut: the successor may be replaying");
+        assert!(
+            matches!(outcome, HandoffOutcome::NotServed { .. }),
+            "got {outcome:?}"
+        );
+        assert!(
+            run.handler.is_frozen(),
+            "the gate stays cut: the successor may be replaying"
+        );
     }
 
     /// The successor is reaped but the devices cannot be revived: nothing is served, so the gates stay cut (they used to reopen before the
@@ -951,8 +1144,14 @@ mod tests {
         let run = drive(SuccessorGone::AfterCutover, true, true).await;
         assert!(run.cutover_ran);
         let outcome = run.outcome.expect("an unserved predecessor is an outcome");
-        assert!(matches!(outcome, HandoffOutcome::NotServed { .. }), "got {outcome:?}");
-        assert!(run.handler.is_frozen(), "the gate stays cut: the devices are not served");
+        assert!(
+            matches!(outcome, HandoffOutcome::NotServed { .. }),
+            "got {outcome:?}"
+        );
+        assert!(
+            run.handler.is_frozen(),
+            "the gate stays cut: the devices are not served"
+        );
     }
 
     /// After a successful handoff the successor owns the WAL and the store token: the predecessor, which only exits from here, must admit no
@@ -960,12 +1159,31 @@ mod tests {
     #[tokio::test]
     async fn a_succeeded_handoff_leaves_the_predecessors_flush_gate_cut() {
         let run = drive(SuccessorGone::Completes, true, false).await;
-        let outcome = run.outcome.as_ref().expect("a handoff that completes succeeds");
-        assert!(matches!(outcome, HandoffOutcome::Succeeded { .. }), "got {outcome:?}");
+        let outcome = run
+            .outcome
+            .as_ref()
+            .expect("a handoff that completes succeeds");
+        assert!(
+            matches!(outcome, HandoffOutcome::Succeeded { .. }),
+            "got {outcome:?}"
+        );
         end_handoff(&run.coord, &run.outcome).await;
         let state = run.router.exports_map().get("vol").unwrap();
-        let put = state.cache.flush_to_s3(&state.content_store, &state.pack_index_cache, &state.volume_manifest).await;
-        assert!(matches!(put, Err(crate::block::write_cache::CacheError::HandoffInProgress)), "no PUT after the successor took over: {put:?}");
+        let put = state
+            .cache
+            .flush_to_s3(
+                &state.content_store,
+                &state.pack_index_cache,
+                &state.volume_manifest,
+            )
+            .await;
+        assert!(
+            matches!(
+                put,
+                Err(crate::block::write_cache::CacheError::HandoffInProgress)
+            ),
+            "no PUT after the successor took over: {put:?}"
+        );
     }
 
     /// The liveness partner: after an abort the flush gate is open (a PUT is not refused for the handoff).
@@ -974,39 +1192,79 @@ mod tests {
         let run = drive(SuccessorGone::AfterReady, true, false).await;
         end_handoff(&run.coord, &run.outcome).await;
         let state = run.router.exports_map().get("vol").unwrap();
-        let put = state.cache.flush_to_s3(&state.content_store, &state.pack_index_cache, &state.volume_manifest).await;
-        assert!(!matches!(put, Err(crate::block::write_cache::CacheError::HandoffInProgress)), "{put:?}");
+        let put = state
+            .cache
+            .flush_to_s3(
+                &state.content_store,
+                &state.pack_index_cache,
+                &state.volume_manifest,
+            )
+            .await;
+        assert!(
+            !matches!(
+                put,
+                Err(crate::block::write_cache::CacheError::HandoffInProgress)
+            ),
+            "{put:?}"
+        );
     }
 
     /// The revival brings back one of two devices the predecessor held: a partial revival is not served, so the gates stay cut and the
     /// outcome names the missing device (it used to count as a revival: `revive_after_failed_handoff` returned Ok whatever it recovered).
     #[tokio::test]
     async fn a_partial_revival_serves_nothing_and_names_the_missing_device() {
-        let run = drive_with(SuccessorGone::AfterCutover, true, false, Some((vec!["a".into(), "b".into()], vec!["a".into()]))).await;
+        let run = drive_with(
+            SuccessorGone::AfterCutover,
+            true,
+            false,
+            Some((vec!["a".into(), "b".into()], vec!["a".into()])),
+        )
+        .await;
         let outcome = run.outcome.expect("an unserved predecessor is an outcome");
         match outcome {
-            HandoffOutcome::NotServed { reason, .. } => assert!(reason.contains("\"b\"") && !reason.contains("\"a\""), "{reason}"),
+            HandoffOutcome::NotServed { reason, .. } => assert!(
+                reason.contains("\"b\"") && !reason.contains("\"a\""),
+                "{reason}"
+            ),
             other => panic!("got {other:?}"),
         }
-        assert!(run.handler.is_frozen(), "the gates stay cut: a device is missing");
+        assert!(
+            run.handler.is_frozen(),
+            "the gates stay cut: a device is missing"
+        );
     }
 
     /// Every expected device is back: served.
     #[tokio::test]
     async fn a_complete_revival_serves() {
-        let run = drive_with(SuccessorGone::AfterCutover, true, false, Some((vec!["a".into(), "b".into()], vec!["b".into(), "a".into()]))).await;
+        let run = drive_with(
+            SuccessorGone::AfterCutover,
+            true,
+            false,
+            Some((vec!["a".into(), "b".into()], vec!["b".into(), "a".into()])),
+        )
+        .await;
         let outcome = run.outcome.unwrap();
-        assert!(matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }), "got {outcome:?}");
+        assert!(
+            matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }),
+            "got {outcome:?}"
+        );
         assert!(!run.handler.is_frozen());
     }
 
     /// `Successor for Child`: a live process is killed and reaped; the call returns only once it is gone.
     #[tokio::test]
     async fn a_live_successor_process_is_killed_and_reaped() {
-        let mut child = tokio::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
         assert!(Successor::reap(&mut child).await);
         assert!(child.try_wait().unwrap().is_some());
-        assert!(Successor::reap(&mut child).await, "reaping an already reaped successor is a no-op that still answers true");
+        assert!(
+            Successor::reap(&mut child).await,
+            "reaping an already reaped successor is a no-op that still answers true"
+        );
     }
 
     async fn router_with_vol() -> (Arc<ExportRouter>, Arc<crate::handoff::HandoffCoordinator>) {
@@ -1038,7 +1296,10 @@ mod tests {
 
     /// A handoff that ends before the protocol (the successor cannot be spawned, or never connects) put every cache in `Warming` with its
     /// flush gate frozen, and returned without settling them: flushes and checkpoints never resumed and the WAL grew without bound.
-    async fn flush_is_admitted_after(binary: &str, timeouts: HandoffTimeouts) -> (Result<HandoffOutcome>, bool) {
+    async fn flush_is_admitted_after(
+        binary: &str,
+        timeouts: HandoffTimeouts,
+    ) -> (Result<HandoffOutcome>, bool) {
         let (router, coord) = router_with_vol().await;
         let dir = tempfile::tempdir().unwrap();
         let outcome = run_predecessor(
@@ -1051,15 +1312,32 @@ mod tests {
         )
         .await;
         let state = router.exports_map().get("vol").unwrap();
-        let put = state.cache.flush_to_s3(&state.content_store, &state.pack_index_cache, &state.volume_manifest).await;
-        (outcome, !matches!(put, Err(crate::block::write_cache::CacheError::HandoffInProgress)))
+        let put = state
+            .cache
+            .flush_to_s3(
+                &state.content_store,
+                &state.pack_index_cache,
+                &state.volume_manifest,
+            )
+            .await;
+        (
+            outcome,
+            !matches!(
+                put,
+                Err(crate::block::write_cache::CacheError::HandoffInProgress)
+            ),
+        )
     }
 
     #[tokio::test]
     async fn a_successor_that_cannot_be_spawned_leaves_the_flush_gate_open() {
-        let (outcome, admitted) = flush_is_admitted_after("/nonexistent/glidefs", HandoffTimeouts::default()).await;
+        let (outcome, admitted) =
+            flush_is_admitted_after("/nonexistent/glidefs", HandoffTimeouts::default()).await;
         assert!(outcome.is_err(), "{outcome:?}");
-        assert!(admitted, "the flush gate must reopen when the handoff ends before the protocol");
+        assert!(
+            admitted,
+            "the flush gate must reopen when the handoff ends before the protocol"
+        );
     }
 
     #[tokio::test]
@@ -1071,7 +1349,13 @@ mod tests {
         };
         // `sleep` rejects the successor's arguments and exits: it never connects.
         let (outcome, admitted) = flush_is_admitted_after("/bin/sleep", timeouts).await;
-        assert!(matches!(outcome, Ok(HandoffOutcome::Aborted { .. })), "{outcome:?}");
-        assert!(admitted, "the flush gate must reopen when the handoff ends before the protocol");
+        assert!(
+            matches!(outcome, Ok(HandoffOutcome::Aborted { .. })),
+            "{outcome:?}"
+        );
+        assert!(
+            admitted,
+            "the flush gate must reopen when the handoff ends before the protocol"
+        );
     }
 }

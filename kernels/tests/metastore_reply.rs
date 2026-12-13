@@ -15,7 +15,11 @@ fn an_unknown_failure_is_ambiguous() {
 fn a_definite_answer_is_a_reply() {
     for c in CALLS {
         assert_eq!(verdict(c, Answer::Applied), Verdict::Applied, "{c:?}");
-        assert_eq!(verdict(c, Answer::ConditionFailed), Verdict::Rejected, "{c:?}");
+        assert_eq!(
+            verdict(c, Answer::ConditionFailed),
+            Verdict::Rejected,
+            "{c:?}"
+        );
     }
     assert_eq!(verdict(Call::PutIf, Answer::Absent), Verdict::Rejected);
     assert_eq!(verdict(Call::DeleteIf, Answer::Absent), Verdict::Applied);
@@ -25,8 +29,16 @@ fn a_definite_answer_is_a_reply() {
 #[test]
 fn a_create_deleted_concurrently_is_not_already_exists() {
     let v = |r| verdict(Call::Create, refused_create(r));
-    assert_eq!(v(Readback::Absent), Verdict::DeletedConcurrently, "a refused create whose key reads absent: a delete won");
-    assert_eq!(v(Readback::Present), Verdict::Rejected, "a refused create with the key present is AlreadyExists");
+    assert_eq!(
+        v(Readback::Absent),
+        Verdict::DeletedConcurrently,
+        "a refused create whose key reads absent: a delete won"
+    );
+    assert_eq!(
+        v(Readback::Present),
+        Verdict::Rejected,
+        "a refused create with the key present is AlreadyExists"
+    );
     assert_eq!(v(Readback::Unreadable), Verdict::Ambiguous);
     assert_eq!(verdict(Call::PutIf, Answer::Deleted), Verdict::Ambiguous);
 }

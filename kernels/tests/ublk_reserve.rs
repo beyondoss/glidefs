@@ -5,7 +5,10 @@
 //! register. A plain exhaustive search (this repo has no Stateright). Every transition is a call to the production kernel; the model owns only the
 //! scheduling and the reservation tokens, never a decision.
 
-use glidefs_kernels::ublk_reserve_kernel::{Delete, Entry, Reserve, Settle, delete_action, recover_may_insert, reserve, settle, late_return, late_step, deadline_step, Deadline, Late, wait_step, WaitStep, WAIT_DEADLINE_MS};
+use glidefs_kernels::ublk_reserve_kernel::{
+    Deadline, Delete, Entry, Late, Reserve, Settle, WAIT_DEADLINE_MS, WaitStep, deadline_step,
+    delete_action, late_return, late_step, recover_may_insert, reserve, settle, wait_step,
+};
 use std::collections::HashSet;
 
 const NEED: u64 = 1;
@@ -28,7 +31,11 @@ fn ur2_a_device_is_published_only_under_its_own_reservation() {
     assert_eq!(settle(Entry::Pending, true, true), Settle::Publish);
     assert_eq!(settle(Entry::Absent, false, true), Settle::TearDown);
     assert_eq!(settle(Entry::Live, false, true), Settle::TearDown);
-    assert_eq!(settle(Entry::Pending, false, true), Settle::TearDown, "another add's reservation");
+    assert_eq!(
+        settle(Entry::Pending, false, true),
+        Settle::TearDown,
+        "another add's reservation"
+    );
 }
 
 /// `mut_failed_register_keeps_slots`, `mut_publish_under_other_reservation`: a failed register releases its own reservation, and one that holds none (or
@@ -38,7 +45,11 @@ fn ur3_a_failed_register_releases_only_its_own_reservation() {
     assert_eq!(settle(Entry::Pending, true, false), Settle::Release);
     assert_eq!(settle(Entry::Absent, false, false), Settle::Nothing);
     assert_eq!(settle(Entry::Live, false, false), Settle::Nothing);
-    assert_eq!(settle(Entry::Pending, false, false), Settle::Nothing, "another add's reservation");
+    assert_eq!(
+        settle(Entry::Pending, false, false),
+        Settle::Nothing,
+        "another add's reservation"
+    );
 }
 
 /// `mut_delete_ignores_pending`: a delete waits for a reservation, takes a live device, and has nothing to do for an absent name.
@@ -63,11 +74,23 @@ fn ur5_a_recovery_inserts_only_over_an_absent_name() {
 #[test]
 fn ur6_a_wait_is_bounded() {
     assert_eq!(wait_step(0, 0, WAIT_DEADLINE_MS), WaitStep::Proceed);
-    assert_eq!(wait_step(0, WAIT_DEADLINE_MS * 2, WAIT_DEADLINE_MS), WaitStep::Proceed);
+    assert_eq!(
+        wait_step(0, WAIT_DEADLINE_MS * 2, WAIT_DEADLINE_MS),
+        WaitStep::Proceed
+    );
     assert_eq!(wait_step(1, 0, WAIT_DEADLINE_MS), WaitStep::Wait);
-    assert_eq!(wait_step(3, WAIT_DEADLINE_MS - 1, WAIT_DEADLINE_MS), WaitStep::Wait);
-    assert_eq!(wait_step(1, WAIT_DEADLINE_MS, WAIT_DEADLINE_MS), WaitStep::GiveUp);
-    assert_eq!(wait_step(1, WAIT_DEADLINE_MS * 9, WAIT_DEADLINE_MS), WaitStep::GiveUp);
+    assert_eq!(
+        wait_step(3, WAIT_DEADLINE_MS - 1, WAIT_DEADLINE_MS),
+        WaitStep::Wait
+    );
+    assert_eq!(
+        wait_step(1, WAIT_DEADLINE_MS, WAIT_DEADLINE_MS),
+        WaitStep::GiveUp
+    );
+    assert_eq!(
+        wait_step(1, WAIT_DEADLINE_MS * 9, WAIT_DEADLINE_MS),
+        WaitStep::GiveUp
+    );
 }
 
 /// `mut_wait_ignores_deadline`: a register or a device-map write is given the time left, and none from the deadline on.
@@ -79,7 +102,11 @@ fn ur7_a_register_and_a_flush_are_bounded() {
     assert_eq!(deadline_step(d, d), Deadline::Expired);
     assert_eq!(deadline_step(d * 9, d), Deadline::Expired);
     for e in [0, 1, 59_999, 60_000, 1 << 40] {
-        assert_eq!(deadline_step(e, d) != Deadline::Expired, wait_step(1, e, d) == WaitStep::Wait, "agrees with wait_step at {e}");
+        assert_eq!(
+            deadline_step(e, d) != Deadline::Expired,
+            wait_step(1, e, d) == WaitStep::Wait,
+            "agrees with wait_step at {e}"
+        );
     }
 }
 
@@ -87,15 +114,29 @@ fn ur7_a_register_and_a_flush_are_bounded() {
 /// name released.
 #[test]
 fn ur8_a_late_register_never_publishes_and_holds_its_name() {
-    assert_eq!(late_step(false, false, false), Late::Hold, "abandoned and still running: the name stays reserved");
+    assert_eq!(
+        late_step(false, false, false),
+        Late::Hold,
+        "abandoned and still running: the name stays reserved"
+    );
     assert_eq!(late_step(true, true, false), Late::TearDownRelease);
     assert_eq!(late_step(true, false, false), Late::Release);
     assert_eq!(late_step(true, true, true), Late::Deliver);
     assert_eq!(late_step(false, false, true), Late::Hold);
     assert_eq!(late_return(true), Late::TearDownRelease);
     assert_eq!(late_return(false), Late::Release);
-    for (r, b, w) in [(false, false, false), (false, true, false), (true, true, false), (true, false, false), (true, true, true)] {
-        assert_ne!(late_step(r, b, w) == Late::Deliver, !w, "never delivered to a caller that gave up");
+    for (r, b, w) in [
+        (false, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        assert_ne!(
+            late_step(r, b, w) == Late::Deliver,
+            !w,
+            "never delivered to a caller that gave up"
+        );
     }
 }
 
@@ -236,7 +277,10 @@ fn next(s: &S) -> Vec<S> {
 
 fn invariants(s: &S) {
     assert!(s.devices <= 1, "two kernel devices for one name: {s:?}");
-    assert!(s.held <= CAPACITY, "more slots held than the pool has: {s:?}");
+    assert!(
+        s.held <= CAPACITY,
+        "more slots held than the pool has: {s:?}"
+    );
     // Slots are held exactly while the name has a reservation or a device in the table.
     let want = if s.entry == 0 { 0 } else { NEED };
     assert_eq!(s.held, want, "held slots disagree with the table: {s:?}");
@@ -244,7 +288,11 @@ fn invariants(s: &S) {
     if s.entry == 2 {
         assert!(s.devices >= 1, "a live entry without a device: {s:?}");
     }
-    assert_eq!(s.entry == 1, s.owner != 0, "a reservation without its token, or a token without a reservation: {s:?}");
+    assert_eq!(
+        s.entry == 1,
+        s.owner != 0,
+        "a reservation without its token, or a token without a reservation: {s:?}"
+    );
 }
 
 /// `mut_register_under_no_reservation`, `mut_publish_under_other_reservation`, `mut_failed_register_keeps_slots`, `mut_delete_ignores_pending`,
@@ -254,7 +302,16 @@ fn invariants(s: &S) {
 /// no delete waiting for ever).
 #[test]
 fn ur7_every_interleaving_is_safe_and_ends() {
-    let init = S { entry: 0, owner: 0, held: 0, devices: 0, adds: [Add::Start; 2], del_done: false, swapped: false, recovered: false };
+    let init = S {
+        entry: 0,
+        owner: 0,
+        held: 0,
+        devices: 0,
+        adds: [Add::Start; 2],
+        del_done: false,
+        swapped: false,
+        recovered: false,
+    };
     let mut seen: HashSet<S> = HashSet::new();
     let mut stack = vec![init];
     seen.insert(init);
@@ -264,9 +321,16 @@ fn ur7_every_interleaving_is_safe_and_ends() {
         let succ = next(&s);
         if succ.is_empty() {
             terminals += 1;
-            assert!(s.adds.iter().all(|a| *a == Add::Done) && s.del_done, "stuck state (a delete waits for ever, or an add never settles): {s:?}");
+            assert!(
+                s.adds.iter().all(|a| *a == Add::Done) && s.del_done,
+                "stuck state (a delete waits for ever, or an add never settles): {s:?}"
+            );
             assert_ne!(s.entry, 1, "a reservation outlived its register: {s:?}");
-            assert_eq!(s.devices, u8::from(s.entry == 2), "a device without an entry, or an entry without a device: {s:?}");
+            assert_eq!(
+                s.devices,
+                u8::from(s.entry == 2),
+                "a device without an entry, or an entry without a device: {s:?}"
+            );
         }
         for n in succ {
             if n.del_done && !s.del_done {
@@ -276,12 +340,19 @@ fn ur7_every_interleaving_is_safe_and_ends() {
                 );
             }
             if n.swapped && !s.swapped {
-                assert!(!s.adds.iter().any(|a| a.in_flight()), "the server was swapped under a running register: {s:?}");
+                assert!(
+                    !s.adds.iter().any(|a| a.in_flight()),
+                    "the server was swapped under a running register: {s:?}"
+                );
             }
             if seen.insert(n) {
                 stack.push(n);
             }
         }
     }
-    assert!(terminals > 0 && seen.len() > 100, "the exploration saw {} states", seen.len());
+    assert!(
+        terminals > 0 && seen.len() > 100,
+        "the exploration saw {} states",
+        seen.len()
+    );
 }

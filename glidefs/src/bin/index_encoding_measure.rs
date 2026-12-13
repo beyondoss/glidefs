@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 /// Pack index encoding analysis using REAL disk image data.
 ///
 /// Reads blocks from raw disk images at configurable block sizes, computes
@@ -31,7 +35,7 @@ use std::time::Instant;
 use clap::Parser;
 
 use glidefs::block::block_map::{Blake3Hash, blake3_128, lz4_compress};
-use glidefs::block::pack::{PackIndexEntry, PACK_INDEX_ENTRY_SIZE};
+use glidefs::block::pack::{PACK_INDEX_ENTRY_SIZE, PackIndexEntry};
 
 #[derive(Parser)]
 #[command(
@@ -360,7 +364,8 @@ fn decode_extents(data: &[u8]) -> Vec<PackIndexEntry> {
             pos += 4;
 
             for j in 0..count {
-                let hash = Blake3Hash::from_bytes(<[u8; 16]>::try_from(&data[pos..pos + 16]).unwrap());
+                let hash =
+                    Blake3Hash::from_bytes(<[u8; 16]>::try_from(&data[pos..pos + 16]).unwrap());
                 pos += 16;
                 let comp_length = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
                 pos += 4;
@@ -544,7 +549,8 @@ fn decode_hybrid(data: &[u8], header_size: u32) -> Vec<PackIndexEntry> {
             pos += 2;
 
             for j in 0..count {
-                let hash = Blake3Hash::from_bytes(<[u8; 16]>::try_from(&data[pos..pos + 16]).unwrap());
+                let hash =
+                    Blake3Hash::from_bytes(<[u8; 16]>::try_from(&data[pos..pos + 16]).unwrap());
                 pos += 16;
                 let comp_length = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
                 pos += 4;
@@ -602,10 +608,7 @@ fn verify_roundtrip(original: &[PackIndexEntry], decoded: &[PackIndexEntry], sch
     );
 
     for (i, (orig, dec)) in original.iter().zip(decoded.iter()).enumerate() {
-        assert_eq!(
-            orig.hash, dec.hash,
-            "{scheme}: hash mismatch at entry {i}"
-        );
+        assert_eq!(orig.hash, dec.hash, "{scheme}: hash mismatch at entry {i}");
         assert_eq!(
             orig.chunk_offset, dec.chunk_offset,
             "{scheme}: chunk_offset mismatch at entry {i}"
@@ -623,13 +626,21 @@ fn verify_roundtrip(original: &[PackIndexEntry], decoded: &[PackIndexEntry], sch
 
     // Verify lookup_block: can we find every entry by hash?
     for orig in original {
-        let found = decoded.iter().any(|d| d.hash == orig.hash && d.chunk_offset == orig.chunk_offset);
-        assert!(found, "{scheme}: lookup_block failed for chunk_offset {}", orig.chunk_offset);
+        let found = decoded
+            .iter()
+            .any(|d| d.hash == orig.hash && d.chunk_offset == orig.chunk_offset);
+        assert!(
+            found,
+            "{scheme}: lookup_block failed for chunk_offset {}",
+            orig.chunk_offset
+        );
     }
 
     // Verify known_hashes: decoded has same set of hashes
-    let orig_hashes: std::collections::HashSet<Blake3Hash> = original.iter().map(|e| e.hash).collect();
-    let dec_hashes: std::collections::HashSet<Blake3Hash> = decoded.iter().map(|e| e.hash).collect();
+    let orig_hashes: std::collections::HashSet<Blake3Hash> =
+        original.iter().map(|e| e.hash).collect();
+    let dec_hashes: std::collections::HashSet<Blake3Hash> =
+        decoded.iter().map(|e| e.hash).collect();
     assert_eq!(orig_hashes, dec_hashes, "{scheme}: known_hashes mismatch");
 }
 
@@ -646,10 +657,7 @@ struct EncodingResult {
     verified: bool,
 }
 
-fn measure_encoding(
-    packs: &[Vec<PackIndexEntry>],
-    block_size: usize,
-) -> Vec<EncodingResult> {
+fn measure_encoding(packs: &[Vec<PackIndexEntry>], block_size: usize) -> Vec<EncodingResult> {
     let total_entries: usize = packs.iter().map(|p| p.len()).sum();
     let header_size: u32 = 16;
 
@@ -855,13 +863,20 @@ fn main() {
         0.0
     };
     println!("Total blocks:          {}", spatial.total_blocks);
-    println!("Contiguous blocks:     {} ({:.1}%)", spatial.contiguous_blocks, cw_rate);
+    println!(
+        "Contiguous blocks:     {} ({:.1}%)",
+        spatial.contiguous_blocks, cw_rate
+    );
     println!("Number of runs:        {}", spatial.num_runs);
     println!("Average run length:    {:.1}", spatial.avg_run_len);
     println!("Max run length:        {}", spatial.max_run_len);
     println!(
         "Extent collapse ratio: {:.1}x ({} entries → {} extents)",
-        if spatial.num_runs > 0 { spatial.total_blocks as f64 / spatial.num_runs as f64 } else { 1.0 },
+        if spatial.num_runs > 0 {
+            spatial.total_blocks as f64 / spatial.num_runs as f64
+        } else {
+            1.0
+        },
         spatial.total_blocks,
         spatial.num_runs
     );
@@ -943,15 +958,9 @@ fn main() {
             total_blocks
         );
 
-        println!(
-            "  ┌──────────────────────────┬──────────────────┬───────────┐"
-        );
-        println!(
-            "  │ Scheme                   │ Index Size       │ B/Entry   │"
-        );
-        println!(
-            "  ├──────────────────────────┼──────────────────┼───────────┤"
-        );
+        println!("  ┌──────────────────────────┬──────────────────┬───────────┐");
+        println!("  │ Scheme                   │ Index Size       │ B/Entry   │");
+        println!("  ├──────────────────────────┼──────────────────┼───────────┤");
 
         for r in &results {
             let projected_bytes = (r.bytes_per_entry * total_blocks as f64) as u64;
@@ -967,7 +976,9 @@ fn main() {
         if spatial.num_runs > 0 {
             let extent_entries = total_blocks as f64 / spatial.avg_run_len;
             // Use the hybrid+zstd B/entry rate but applied to fewer entries
-            let hybrid_bpe = results.iter().find(|r| r.name == "3+2+1: hybrid+zstd")
+            let hybrid_bpe = results
+                .iter()
+                .find(|r| r.name == "3+2+1: hybrid+zstd")
                 .map(|r| r.bytes_per_entry)
                 .unwrap_or(20.0);
             let extent_projected = (hybrid_bpe * extent_entries) as u64;
@@ -980,9 +991,7 @@ fn main() {
             );
         }
 
-        println!(
-            "  └──────────────────────────┴──────────────────┴───────────┘"
-        );
+        println!("  └──────────────────────────┴──────────────────┴───────────┘");
     }
 
     // ============================================================
@@ -995,34 +1004,24 @@ fn main() {
     println!();
 
     let cache_mem: u64 = 64 * (1 << 20);
-    println!(
-        "  ┌──────────────────────────┬───────────────┬────────────────┐"
-    );
-    println!(
-        "  │ Scheme                   │ Entries in    │ Blocks cached  │"
-    );
+    println!("  ┌──────────────────────────┬───────────────┬────────────────┐");
+    println!("  │ Scheme                   │ Entries in    │ Blocks cached  │");
     println!(
         "  │                          │ 64 MB cache   │ (@ {}KB)     │",
         block_size / 1024
     );
-    println!(
-        "  ├──────────────────────────┼───────────────┼────────────────┤"
-    );
+    println!("  ├──────────────────────────┼───────────────┼────────────────┤");
     for r in &results {
         if r.bytes_per_entry > 0.0 {
             let entries_cached = cache_mem as f64 / r.bytes_per_entry;
             let gb_cached = entries_cached * block_size as f64 / (1u64 << 30) as f64;
             println!(
                 "  │ {:<24} │ {:>13.0} │ {:>11.1} GB │",
-                r.name,
-                entries_cached,
-                gb_cached,
+                r.name, entries_cached, gb_cached,
             );
         }
     }
-    println!(
-        "  └──────────────────────────┴───────────────┴────────────────┘"
-    );
+    println!("  └──────────────────────────┴───────────────┴────────────────┘");
 
     // ============================================================
     // Scheme 4 penalty analysis
@@ -1030,11 +1029,15 @@ fn main() {
     println!();
     println!("Scheme 4 (Pack-Level Compression) Data Penalty");
     println!("===============================================");
-    let avg_comp_len: f64 = blocks.iter().map(|b| f64::from(b.comp_len)).sum::<f64>() / blocks.len() as f64;
+    let avg_comp_len: f64 =
+        blocks.iter().map(|b| f64::from(b.comp_len)).sum::<f64>() / blocks.len() as f64;
     let raw_per_block = block_size as f64;
     let lz4_ratio = raw_per_block / avg_comp_len;
     let data_penalty = (raw_per_block - avg_comp_len) / avg_comp_len * 100.0;
-    println!("Average LZ4 compressed size: {:.0} B ({:.2}x ratio)", avg_comp_len, lz4_ratio);
+    println!(
+        "Average LZ4 compressed size: {:.0} B ({:.2}x ratio)",
+        avg_comp_len, lz4_ratio
+    );
     println!(
         "Data size penalty (uncompressed vs LZ4): +{:.0}%",
         data_penalty
@@ -1046,7 +1049,11 @@ fn main() {
     );
     println!(
         "Net per block:  {} (index saves 8B, data costs +{:.0}B)",
-        if (raw_per_block - avg_comp_len) > 8.0 { "WORSE" } else { "better" },
+        if (raw_per_block - avg_comp_len) > 8.0 {
+            "WORSE"
+        } else {
+            "better"
+        },
         raw_per_block - avg_comp_len
     );
 
@@ -1058,21 +1065,31 @@ fn main() {
     println!("=======");
 
     // Find best practical scheme (excluding scheme 4)
-    let best = results.iter()
+    let best = results
+        .iter()
         .filter(|r| r.name != "current (28B)" && r.name != "4: pack-level (20B)")
         .min_by(|a, b| a.bytes_per_entry.partial_cmp(&b.bytes_per_entry).unwrap());
 
     if let Some(best) = best {
         let reduction = (1.0 - best.bytes_per_entry / 28.0) * 100.0;
-        println!("Best practical scheme: {} ({:.1} B/entry, {:.1}% reduction)", best.name, best.bytes_per_entry, reduction);
+        println!(
+            "Best practical scheme: {} ({:.1} B/entry, {:.1}% reduction)",
+            best.name, best.bytes_per_entry, reduction
+        );
     }
 
     println!("Consecutive-write rate: {:.1}%", cw_rate);
-    println!("Extent collapse ratio:  {:.1}x", spatial.total_blocks as f64 / spatial.num_runs as f64);
+    println!(
+        "Extent collapse ratio:  {:.1}x",
+        spatial.total_blocks as f64 / spatial.num_runs as f64
+    );
 
     if cw_rate > 60.0 {
         println!();
         println!("High CW rate detected — range-based indexing (RASK-style) would");
-        println!("reduce entry count by ~{:.0}%, compounding with per-entry size reduction.", cw_rate);
+        println!(
+            "reduce entry count by ~{:.0}%, compounding with per-entry size reduction.",
+            cw_rate
+        );
     }
 }

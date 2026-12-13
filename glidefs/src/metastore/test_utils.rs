@@ -62,7 +62,12 @@ impl super::MetaStore for MemMetaStore {
         m.insert(key.to_string(), (v, value));
         Ok(super::Created::Created(v.to_string()))
     }
-    async fn put_if(&self, key: &str, etag: &str, value: bytes::Bytes) -> super::Result<super::Cas> {
+    async fn put_if(
+        &self,
+        key: &str,
+        etag: &str,
+        value: bytes::Bytes,
+    ) -> super::Result<super::Cas> {
         let mut m = self.items.lock();
         match m.get(key) {
             Some((v, _)) if v.to_string() == etag => {
@@ -85,11 +90,20 @@ impl super::MetaStore for MemMetaStore {
         }
     }
     async fn get(&self, key: &str) -> super::Result<Option<super::Versioned>> {
-        Ok(self.items.lock().get(key).map(|(v, b)| super::Versioned { value: b.clone(), etag: v.to_string() }))
+        Ok(self.items.lock().get(key).map(|(v, b)| super::Versioned {
+            value: b.clone(),
+            etag: v.to_string(),
+        }))
     }
     async fn list(&self, prefix: &str) -> super::Result<Vec<String>> {
         let under = format!("{prefix}/");
-        Ok(self.items.lock().keys().filter(|k| prefix.is_empty() || k.starts_with(&under)).cloned().collect())
+        Ok(self
+            .items
+            .lock()
+            .keys()
+            .filter(|k| prefix.is_empty() || k.starts_with(&under))
+            .cloned()
+            .collect())
     }
     fn backend(&self) -> &'static str {
         "dynamodb"
@@ -98,7 +112,8 @@ impl super::MetaStore for MemMetaStore {
         400 * 1024
     }
     async fn before_grant(&self) -> super::Result<()> {
-        self.grants.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.grants
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }

@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 //! Generic netlink interface to the kernel NBD module (`NBD_GENL`).
 //!
 //! Creates and destroys `/dev/nbdN` block devices by sending commands to the
@@ -180,7 +184,12 @@ fn parse_nlmsghdr(buf: &[u8]) -> Option<(u32, u16, u16, &[u8])> {
     if payload_end <= payload_start {
         return Some((nlmsg_len, nlmsg_type, nlmsg_flags, &[]));
     }
-    Some((nlmsg_len, nlmsg_type, nlmsg_flags, &buf[payload_start..payload_end]))
+    Some((
+        nlmsg_len,
+        nlmsg_type,
+        nlmsg_flags,
+        &buf[payload_start..payload_end],
+    ))
 }
 
 /// Parse netlink attributes from a payload.
@@ -206,9 +215,7 @@ fn wait_for_ack(fd: RawFd) -> io::Result<()> {
     let (_, msg_type, _, payload) = parse_nlmsghdr(&buf[..n])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated netlink response"))?;
 
-    if msg_type == NLMSG_ERROR
-        && payload.len() >= 4
-    {
+    if msg_type == NLMSG_ERROR && payload.len() >= 4 {
         let errno = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
         if errno == 0 {
             return Ok(()); // ACK
@@ -236,9 +243,7 @@ fn resolve_nbd_family(fd: RawFd) -> io::Result<u16> {
     let (_, msg_type, _, payload) = parse_nlmsghdr(&buf[..n])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated response"))?;
 
-    if msg_type == NLMSG_ERROR
-        && payload.len() >= 4
-    {
+    if msg_type == NLMSG_ERROR && payload.len() >= 4 {
         let errno = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
         if errno != 0 {
             return Err(io::Error::new(
@@ -328,14 +333,18 @@ pub fn connect(
     // Omitting it tells the kernel to auto-assign the lowest free index.
     if let Some(index) = preferred_index {
         #[allow(clippy::cast_sign_loss)]
-    let index_u32 = index as u32; // index >= 0, safe unsigned cast
-    put_nla_u32(&mut attrs, NBD_ATTR_INDEX, index_u32);
+        let index_u32 = index as u32; // index >= 0, safe unsigned cast
+        put_nla_u32(&mut attrs, NBD_ATTR_INDEX, index_u32);
     }
     put_nla_u64(&mut attrs, NBD_ATTR_SIZE_BYTES, size_bytes);
     put_nla_u64(&mut attrs, NBD_ATTR_BLOCK_SIZE_BYTES, u64::from(block_size));
     put_nla_u64(&mut attrs, NBD_ATTR_SERVER_FLAGS, server_flags);
     if dead_conn_timeout > 0 {
-        put_nla_u64(&mut attrs, NBD_ATTR_DEAD_CONN_TIMEOUT, u64::from(dead_conn_timeout));
+        put_nla_u64(
+            &mut attrs,
+            NBD_ATTR_DEAD_CONN_TIMEOUT,
+            u64::from(dead_conn_timeout),
+        );
     }
     put_nla(&mut attrs, NBD_ATTR_SOCKETS | NLA_F_NESTED, &sock_attrs);
 
@@ -370,7 +379,10 @@ pub fn connect(
                     if attr_type == NBD_ATTR_INDEX && attr_data.len() >= 4 {
                         #[allow(clippy::cast_possible_wrap)]
                         let value = u32::from_ne_bytes([
-                            attr_data[0], attr_data[1], attr_data[2], attr_data[3],
+                            attr_data[0],
+                            attr_data[1],
+                            attr_data[2],
+                            attr_data[3],
                         ]) as i32; // interpret bytes as signed int
                         return Ok(value);
                     }
@@ -387,7 +399,10 @@ pub fn connect(
         for (attr_type, attr_data) in parse_nla(&payload[4..]) {
             if attr_type == NBD_ATTR_INDEX && attr_data.len() >= 4 {
                 return Ok(u32::from_ne_bytes([
-                    attr_data[0], attr_data[1], attr_data[2], attr_data[3],
+                    attr_data[0],
+                    attr_data[1],
+                    attr_data[2],
+                    attr_data[3],
                 ]) as i32);
             }
         }
@@ -429,7 +444,9 @@ pub fn reconfigure(index: i32, socket_fd: RawFd) -> io::Result<()> {
     let mut sock_attrs = Vec::new();
     let mut sock_entry = Vec::new();
     #[allow(clippy::cast_sign_loss)]
-    { put_nla_u32(&mut sock_entry, NBD_SOCK_FD, socket_fd as u32); } // socket_fd >= 0, safe unsigned cast
+    {
+        put_nla_u32(&mut sock_entry, NBD_SOCK_FD, socket_fd as u32);
+    } // socket_fd >= 0, safe unsigned cast
     put_nla(&mut sock_attrs, NBD_SOCK_ITEM | NLA_F_NESTED, &sock_entry);
 
     let mut attrs = Vec::new();
@@ -465,7 +482,6 @@ fn find_newest_nbd_device() -> io::Result<i32> {
             }
         }
     }
-    best.map(|(idx, _)| idx).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no connected nbd device found")
-    })
+    best.map(|(idx, _)| idx)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no connected nbd device found"))
 }

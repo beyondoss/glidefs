@@ -26,8 +26,8 @@
 //! }
 //! ```
 
-use super::inner::{CacheInner, SyncFile};
 use super::CacheError;
+use super::inner::{CacheInner, SyncFile};
 
 /// Promote is done under the rotation gate. See the module docs.
 #[must_use = "a write that promoted must land its data"]
@@ -70,7 +70,10 @@ impl Promoted {
     }
 
     /// Land the data (`f` writes it to the active file).
-    pub(super) fn land(self, f: impl FnOnce() -> Result<(), CacheError>) -> Result<Landed, CacheError> {
+    pub(super) fn land(
+        self,
+        f: impl FnOnce() -> Result<(), CacheError>,
+    ) -> Result<Landed, CacheError> {
         f()?;
         Ok(Landed(()))
     }

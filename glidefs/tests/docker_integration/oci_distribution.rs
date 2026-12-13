@@ -60,7 +60,10 @@ async fn test_handler() -> (Arc<BlockHandler>, TempDir) {
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(
+        Arc::clone(&object_store),
+        "test",
+    ));
     let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -330,10 +333,7 @@ async fn oci_handler<B>(
                     let digest = format!("sha256:{}", sha256_hex(&data));
                     let builder = Response::builder()
                         .status(StatusCode::OK)
-                        .header(
-                            "Content-Type",
-                            "application/vnd.oci.image.manifest.v1+json",
-                        )
+                        .header("Content-Type", "application/vnd.oci.image.manifest.v1+json")
                         .header("Docker-Content-Digest", &digest)
                         .header("Content-Length", data.len().to_string());
 
@@ -358,8 +358,7 @@ async fn oci_handler<B>(
             if *name == state.name && (m == Method::GET || m == Method::HEAD) =>
         {
             let hex = digest_ref.strip_prefix("sha256:").unwrap_or("");
-            let s3_path =
-                ObjectPath::from(format!("{}/blobs/sha256/{}", state.oci_base, hex));
+            let s3_path = ObjectPath::from(format!("{}/blobs/sha256/{}", state.oci_base, hex));
 
             match state.object_store.get(&s3_path).await {
                 Ok(result) => {

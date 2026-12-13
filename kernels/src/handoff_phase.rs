@@ -707,7 +707,10 @@ mod tests {
     /// `thm_one_writer_through_a_handoff`: a frozen or cut gate admits no write; only a serving one does.
     #[test]
     fn only_a_serving_gate_admits_a_write() {
-        assert_eq!(enter(gate(Phase::Serving, 3)), Some(gate(Phase::Serving, 4)));
+        assert_eq!(
+            enter(gate(Phase::Serving, 3)),
+            Some(gate(Phase::Serving, 4))
+        );
         assert_eq!(enter(gate(Phase::Frozen, 0)), None);
         assert_eq!(enter(gate(Phase::Cut, 0)), None);
     }
@@ -727,7 +730,10 @@ mod tests {
     fn a_cut_gate_serves_again_only_when_the_successor_is_quiet() {
         assert_eq!(unfreeze(gate(Phase::Cut, 0), false), gate(Phase::Cut, 0));
         assert_eq!(unfreeze(gate(Phase::Cut, 0), true), gate(Phase::Serving, 0));
-        assert_eq!(unfreeze(gate(Phase::Frozen, 1), false), gate(Phase::Serving, 1));
+        assert_eq!(
+            unfreeze(gate(Phase::Frozen, 1), false),
+            gate(Phase::Serving, 1)
+        );
         assert_eq!(freeze(gate(Phase::Serving, 1)), gate(Phase::Frozen, 1));
         assert_eq!(freeze(gate(Phase::Cut, 0)), gate(Phase::Cut, 0));
     }
@@ -743,13 +749,19 @@ mod tests {
     /// `lemma_a_frozen_gate_reaches_cut`: a frozen gate with nothing in flight cuts, and an idle one never cuts under the mutant.
     #[test]
     fn a_frozen_idle_gate_cuts() {
-        assert_eq!(cut(gate(Phase::Frozen, 0)).map(|g| g.phase), Some(Phase::Cut));
+        assert_eq!(
+            cut(gate(Phase::Frozen, 0)).map(|g| g.phase),
+            Some(Phase::Cut)
+        );
     }
 
     /// `thm_no_put_after_preds_dead`: the flush gate refuses at a frozen or cut gate and admits at a serving one.
     #[test]
     fn a_frozen_or_cut_flush_gate_admits_no_flush() {
-        assert_eq!(flush_enter(gate(Phase::Serving, 0)), Some(gate(Phase::Serving, 1)));
+        assert_eq!(
+            flush_enter(gate(Phase::Serving, 0)),
+            Some(gate(Phase::Serving, 1))
+        );
         assert_eq!(flush_enter(gate(Phase::Frozen, 0)), None);
         assert_eq!(flush_enter(gate(Phase::Cut, 0)), None);
     }
@@ -757,11 +769,29 @@ mod tests {
     /// `thm_a_successor_serves_only_a_current_cache_and_manifest`.
     #[test]
     fn a_successor_adopts_only_a_current_cache_and_manifest() {
-        assert_eq!(takeover_verdict(9, 10, Fetch::Fetched, false), Takeover::Refuse, "a replay behind the snapshot");
-        assert_eq!(takeover_verdict(10, 10, Fetch::Failed, true), Takeover::Refuse, "a failed manifest fetch");
-        assert_eq!(takeover_verdict(10, 10, Fetch::Absent, false), Takeover::Refuse, "no store manifest but a warmed one");
-        assert_eq!(takeover_verdict(10, 10, Fetch::Fetched, false), Takeover::Adopt);
-        assert_eq!(takeover_verdict(11, 10, Fetch::Absent, true), Takeover::Adopt);
+        assert_eq!(
+            takeover_verdict(9, 10, Fetch::Fetched, false),
+            Takeover::Refuse,
+            "a replay behind the snapshot"
+        );
+        assert_eq!(
+            takeover_verdict(10, 10, Fetch::Failed, true),
+            Takeover::Refuse,
+            "a failed manifest fetch"
+        );
+        assert_eq!(
+            takeover_verdict(10, 10, Fetch::Absent, false),
+            Takeover::Refuse,
+            "no store manifest but a warmed one"
+        );
+        assert_eq!(
+            takeover_verdict(10, 10, Fetch::Fetched, false),
+            Takeover::Adopt
+        );
+        assert_eq!(
+            takeover_verdict(11, 10, Fetch::Absent, true),
+            Takeover::Adopt
+        );
     }
 
     /// `thm_after_a_failure_the_gates_open_only_with_preds_dead_unsent_or_the_successor_reaped_and_the_devices_served`.
@@ -771,8 +801,15 @@ mod tests {
             assert_eq!(abort_verdict(Failed::CutoverSend, reaped), Abort::Serve);
             assert_eq!(abort_verdict(Failed::CutoverStep, reaped), Abort::Revive);
         }
-        assert_eq!(abort_verdict(Failed::PredsDeadSend, false), Abort::NotServed, "told PREDS_DEAD, not reaped");
-        assert_eq!(abort_verdict(Failed::AfterPredsDead, false), Abort::NotServed);
+        assert_eq!(
+            abort_verdict(Failed::PredsDeadSend, false),
+            Abort::NotServed,
+            "told PREDS_DEAD, not reaped"
+        );
+        assert_eq!(
+            abort_verdict(Failed::AfterPredsDead, false),
+            Abort::NotServed
+        );
         assert_eq!(abort_verdict(Failed::PredsDeadSend, true), Abort::Revive);
         assert_eq!(abort_verdict(Failed::AfterPredsDead, true), Abort::Revive);
     }
@@ -802,7 +839,10 @@ mod tests {
     fn the_gates_reopen_only_after_a_good_revival() {
         assert!(gate_after(Abort::Serve, false));
         assert!(gate_after(Abort::Revive, true));
-        assert!(!gate_after(Abort::Revive, false), "a failed revival leaves the gates cut");
+        assert!(
+            !gate_after(Abort::Revive, false),
+            "a failed revival leaves the gates cut"
+        );
         assert!(!gate_after(Abort::NotServed, true));
     }
 }

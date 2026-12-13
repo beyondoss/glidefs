@@ -9,8 +9,8 @@
 //!
 //! Run: `cargo test --features docker-tests --test docker_integration bless_api`
 
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -32,7 +32,7 @@ use glidefs::block::router::{BlessStatus, ExportRouter, RouterConfig};
 use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
 use glidefs::config::ExportConfig;
-use glidefs::oci::{push_image, BlockAdapter};
+use glidefs::oci::{BlockAdapter, push_image};
 use object_store::memory::InMemory;
 use oci_registry::{ClientConfig, ClientProtocol, Credentials, RegistryClient};
 
@@ -105,7 +105,10 @@ async fn test_handler() -> (Arc<BlockHandler>, TempDir) {
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(
+        Arc::clone(&object_store),
+        "test",
+    ));
     let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -199,11 +202,7 @@ async fn write_ext4_files(handler: &Arc<BlockHandler>, files: &[(&str, &[u8])]) 
 }
 
 /// Push a test image to a local registry and return the image reference string.
-async fn push_test_image(
-    registry_addr: &str,
-    tag: &str,
-    files: &[(&str, &[u8])],
-) -> String {
+async fn push_test_image(registry_addr: &str, tag: &str, files: &[(&str, &[u8])]) -> String {
     let client = http_client();
     let auth = Credentials::Anonymous;
     let (handler, _tmp) = test_handler().await;
@@ -357,8 +356,7 @@ async fn test_bless_api_full_flow() {
     poll_bless_complete(&router, "myprefix", "myimage").await;
 
     // --- Step 3: GET after completion returns "complete" from S3 fallback ---
-    let (status, body) =
-        api_request(&router, Method::GET, "/api/bless/myprefix/myimage", "").await;
+    let (status, body) = api_request(&router, Method::GET, "/api/bless/myprefix/myimage", "").await;
     assert_eq!(status, StatusCode::OK);
     let bless_status: BlessStatus = serde_json::from_slice(&body).unwrap();
     assert_eq!(bless_status.state, "complete");
@@ -450,8 +448,8 @@ async fn test_bless_api_full_flow() {
 #[tokio::test]
 async fn test_bless_api_concurrent_post() {
     let (_registry, addr) = start_registry().await;
-    let image_ref = push_test_image(&addr, "bless-concurrent", &[("data.bin", &[0xAB; 1024])])
-        .await;
+    let image_ref =
+        push_test_image(&addr, "bless-concurrent", &[("data.bin", &[0xAB; 1024])]).await;
 
     let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let (router, _dir) = create_test_router(Arc::clone(&s3)).await;
@@ -513,7 +511,6 @@ async fn test_bless_api_path_traversal() {
     let (router, _dir) = create_test_router(Arc::clone(&s3)).await;
 
     let body = r#"{"oci_image": "docker.io/library/nginx:latest"}"#;
-    let (status, _) =
-        api_request(&router, Method::POST, "/api/bless/foo..bar/img", body).await;
+    let (status, _) = api_request(&router, Method::POST, "/api/bless/foo..bar/img", body).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }

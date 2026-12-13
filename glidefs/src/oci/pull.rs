@@ -105,8 +105,11 @@ pub async fn pull_image(
             writer_options,
             ..Default::default()
         };
-        let (mut adapter, ranges) =
-            ext4::convert_oci_layers_to_ext4_with_boot_blocks(&mut layer_files, adapter, &convert_opts)?;
+        let (mut adapter, ranges) = ext4::convert_oci_layers_to_ext4_with_boot_blocks(
+            &mut layer_files,
+            adapter,
+            &convert_opts,
+        )?;
         adapter.flush()?;
         Ok(boot_ranges_to_blocks(&ranges))
     })
@@ -206,8 +209,8 @@ pub enum PullError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     /// Build a gzip blob whose decompressed output is `decompressed_size`
     /// bytes of zeros — i.e. a minimal decompression bomb.
@@ -277,11 +280,19 @@ mod tests {
 
         let device_size = 64 * 1024 * 1024;
         let temp_dir = tempfile::TempDir::new().unwrap();
-        let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
-        let clean_cache: Arc<dyn crate::block::cache::BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+        let object_store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let content_store = Arc::new(ContentStore::new_for_test(
+            Arc::clone(&object_store),
+            "test",
+        ));
+        let clean_cache: Arc<dyn crate::block::cache::BlockCache> =
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
-        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, 4096)));
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+            device_size,
+            4096,
+        )));
         let cache = WriteCache::open(WriteCacheConfig {
             cache_dir: temp_dir.path().to_path_buf(),
             device_name: "pull-test".to_string(),
@@ -307,7 +318,17 @@ mod tests {
         let client = oci_registry::RegistryClient::new();
         let image: Reference = "127.0.0.1:1/never/there:tag".parse().unwrap();
         let resolved = ResolvedImage::fixture("sha256:given", b"{}".to_vec(), vec![]);
-        match pull_image(&client, &image, &Credentials::Anonymous, resolved, handler, IngestOptions::default(), None).await {
+        match pull_image(
+            &client,
+            &image,
+            &Credentials::Anonymous,
+            resolved,
+            handler,
+            IngestOptions::default(),
+            None,
+        )
+        .await
+        {
             Ok((r, _)) => assert_eq!(r.manifest_digest(), "sha256:given"),
             Err(PullError::Registry(e)) => panic!("the tag was resolved again: {e}"),
             Err(_) => {}

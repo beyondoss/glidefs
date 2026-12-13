@@ -90,60 +90,135 @@ impl PartialOrd for Key {
 
 impl Key {
     pub const fn chunk(pack: u8) -> Key {
-        Key { class: Class::Chunk, a: pack, b: 0, c: 0 }
+        Key {
+            class: Class::Chunk,
+            a: pack,
+            b: 0,
+            c: 0,
+        }
     }
     pub const fn claim(pack: u8, token: u8) -> Key {
-        Key { class: Class::Claim, a: pack, b: token, c: 0 }
+        Key {
+            class: Class::Claim,
+            a: pack,
+            b: token,
+            c: 0,
+        }
     }
     pub const fn marker(pack: u8, vol: u8, fence: u8) -> Key {
-        Key { class: Class::Marker, a: pack, b: vol, c: fence }
+        Key {
+            class: Class::Marker,
+            a: pack,
+            b: vol,
+            c: fence,
+        }
     }
     pub const fn manifest(vol: u8) -> Key {
-        Key { class: Class::Manifest, a: vol, b: 0, c: 0 }
+        Key {
+            class: Class::Manifest,
+            a: vol,
+            b: 0,
+            c: 0,
+        }
     }
     pub const fn snapshot(name: u8) -> Key {
         Key::snapshot_at(name, 0)
     }
     /// A snapshot of volume `name` at sequence `seq` (`s/{h}/{vol}/{inc}/{seq}`; v5.1 only, the older models name it by volume).
     pub const fn snapshot_at(name: u8, seq: u8) -> Key {
-        Key { class: Class::Snapshot, a: name, b: seq, c: 0 }
+        Key {
+            class: Class::Snapshot,
+            a: name,
+            b: seq,
+            c: 0,
+        }
     }
     pub const fn def(vol: u8) -> Key {
-        Key { class: Class::Def, a: vol, b: 0, c: 0 }
+        Key {
+            class: Class::Def,
+            a: vol,
+            b: 0,
+            c: 0,
+        }
     }
     pub const fn head(vol: u8) -> Key {
-        Key { class: Class::Head, a: vol, b: 0, c: 0 }
+        Key {
+            class: Class::Head,
+            a: vol,
+            b: 0,
+            c: 0,
+        }
     }
     pub const fn pack(pack: u8) -> Key {
-        Key { class: Class::Pack, a: pack, b: 0, c: 0 }
+        Key {
+            class: Class::Pack,
+            a: pack,
+            b: 0,
+            c: 0,
+        }
     }
     pub const fn tomb(snap: u8) -> Key {
         Key::tomb_at(snap, 0)
     }
     /// The tomb of the snapshot `snapshot_at(vol, seq)`.
     pub const fn tomb_at(vol: u8, seq: u8) -> Key {
-        Key { class: Class::Tomb, a: vol, b: seq, c: 0 }
+        Key {
+            class: Class::Tomb,
+            a: vol,
+            b: seq,
+            c: 0,
+        }
     }
     pub const fn inc_tomb(vol: u8) -> Key {
-        Key { class: Class::IncTomb, a: vol, b: 0, c: 0 }
+        Key {
+            class: Class::IncTomb,
+            a: vol,
+            b: 0,
+            c: 0,
+        }
     }
     /// A pass record: collector `a`, boot `b`, pass `c`.
     pub const fn rec(collector: u8, boot: u8, pass: u8) -> Key {
-        Key { class: Class::Rec, a: collector, b: boot, c: pass }
+        Key {
+            class: Class::Rec,
+            a: collector,
+            b: boot,
+            c: pass,
+        }
     }
     pub const fn clock() -> Key {
-        Key { class: Class::Clock, a: 0, b: 0, c: 0 }
+        Key {
+            class: Class::Clock,
+            a: 0,
+            b: 0,
+            c: 0,
+        }
     }
     /// The base object of name `name`.
     pub const fn base(name: u8) -> Key {
-        Key { class: Class::Base, a: name, b: 0, c: 0 }
+        Key {
+            class: Class::Base,
+            a: name,
+            b: 0,
+            c: 0,
+        }
     }
     /// The image-index entry of name `name`.
     pub const fn ix(name: u8) -> Key {
-        Key { class: Class::Ix, a: name, b: 0, c: 0 }
+        Key {
+            class: Class::Ix,
+            a: name,
+            b: 0,
+            c: 0,
+        }
     }
     pub const fn epoch() -> Key {
-        Key { class: Class::Epoch, a: 0, b: 0, c: 0 }
+        Key {
+            class: Class::Epoch,
+            a: 0,
+            b: 0,
+            c: 0,
+        }
     }
 }
 
@@ -158,23 +233,41 @@ pub struct Prefix {
 
 impl Prefix {
     pub const fn class(class: Class) -> Prefix {
-        Prefix { class, a: None, wide: false }
+        Prefix {
+            class,
+            a: None,
+            wide: false,
+        }
     }
     pub const fn of(class: Class, a: u8) -> Prefix {
-        Prefix { class, a: Some(a), wide: false }
+        Prefix {
+            class,
+            a: Some(a),
+            wide: false,
+        }
     }
     /// `chunks/`: the packs and the objects named after them.
     pub const fn chunks() -> Prefix {
-        Prefix { class: Class::Chunk, a: None, wide: true }
+        Prefix {
+            class: Class::Chunk,
+            a: None,
+            wide: true,
+        }
     }
     /// `s/`: snapshots, their tombs and the incarnation tombs, one LIST.
     pub const fn snaps() -> Prefix {
-        Prefix { class: Class::Snapshot, a: None, wide: true }
+        Prefix {
+            class: Class::Snapshot,
+            a: None,
+            wide: true,
+        }
     }
     fn covers(&self, k: &Key) -> bool {
         let in_class = if self.wide {
             match self.class {
-                Class::Snapshot => matches!(k.class, Class::Snapshot | Class::Tomb | Class::IncTomb),
+                Class::Snapshot => {
+                    matches!(k.class, Class::Snapshot | Class::Tomb | Class::IncTomb)
+                }
                 _ => matches!(k.class, Class::Chunk | Class::Claim | Class::Marker),
             }
         } else {
@@ -192,10 +285,21 @@ pub enum Body {
     Marker,
     Def,
     /// A volume manifest: the packs it names and the fence generation of its holder.
-    Manifest { packs: PackSet, fence: u8 },
-    Snapshot { packs: PackSet },
+    Manifest {
+        packs: PackSet,
+        fence: u8,
+    },
+    Snapshot {
+        packs: PackSet,
+    },
     /// A v5.1 head: the packs it names, its incarnation, token (`PURGING` = the purge claim), published count and whether it is still Creating.
-    Head { packs: PackSet, inc: u8, tok: u8, published: u8, creating: bool },
+    Head {
+        packs: PackSet,
+        inc: u8,
+        tok: u8,
+        published: u8,
+        creating: bool,
+    },
     Tomb,
     IncTomb,
     Rec,
@@ -207,11 +311,18 @@ pub enum Body {
     BaseClaim(u8),
     /// A promoted base: the manifest of the snapshot `(vol, inc, seq)` the trailer names as its source. A base is no root in this model (its packs are
     /// the snapshot's: the model checks the trailer's source, not the base's liveness).
-    Base { vol: u8, inc: u8, seq: u8 },
+    Base {
+        vol: u8,
+        inc: u8,
+        seq: u8,
+    },
     /// An image-index entry of kind Base naming `bases/{name}`.
     IxBase,
     /// An image-index entry of kind Tag pointing at the snapshot `(vol, seq)` (`Snapshot{vol, inc, seq}`; the model's one incarnation per volume).
-    IxTag { vol: u8, seq: u8 },
+    IxTag {
+        vol: u8,
+        seq: u8,
+    },
     /// A head an older release wrote: its fmt is not this release's (`head_kernel::decode` refuses it). Names no pack: it is never served.
     LegacyHead,
 }
@@ -223,7 +334,9 @@ impl Body {
     /// The packs a root names (`VolumeManifest::all_pack_ids`).
     pub fn names(&self) -> PackSet {
         match self {
-            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } => *packs,
+            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } => {
+                *packs
+            }
             _ => 0,
         }
     }
@@ -255,27 +368,55 @@ pub struct ListToken {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Op {
-    Put { key: Key, body: Body, cond: Cond },
-    Get { key: Key },
-    Delete { key: Key },
-    DeleteIfMatch { key: Key, etag: u32 },
-    MpuStart { key: Key, body: Body },
-    MpuComplete { id: u8 },
+    Put {
+        key: Key,
+        body: Body,
+        cond: Cond,
+    },
+    Get {
+        key: Key,
+    },
+    Delete {
+        key: Key,
+    },
+    DeleteIfMatch {
+        key: Key,
+        etag: u32,
+    },
+    MpuStart {
+        key: Key,
+        body: Body,
+    },
+    MpuComplete {
+        id: u8,
+    },
     /// One page: the first (`token: None`) starts the LIST.
-    ListPage { prefix: Prefix, token: Option<ListToken> },
+    ListPage {
+        prefix: Prefix,
+        token: Option<ListToken>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Reply {
-    PutOk { etag: u32 },
+    PutOk {
+        etag: u32,
+    },
     /// `AlreadyExists` or `Precondition`: nothing changed.
     Refused,
     NotFound,
-    Got { etag: u32, body: Body },
+    Got {
+        etag: u32,
+        body: Body,
+    },
     Deleted,
     CondDeleted(bool),
     /// `etags[i]` is the version of `keys[i]` the listing shows (a LIST shows each key's metadata at some moment while it runs).
-    Listed { keys: Vec<Key>, etags: Vec<u32>, next: Option<ListToken> },
+    Listed {
+        keys: Vec<Key>,
+        etags: Vec<u32>,
+        next: Option<ListToken>,
+    },
     Mpu(u8),
 }
 
@@ -330,7 +471,9 @@ impl Store {
     }
 
     pub fn has_marker_for(&self, p: u8) -> bool {
-        self.objs.keys().any(|k| k.class == Class::Marker && k.a == p)
+        self.objs
+            .keys()
+            .any(|k| k.class == Class::Marker && k.a == p)
     }
 
     fn write(&mut self, key: Key, body: Body) -> u32 {
@@ -353,10 +496,19 @@ impl Store {
                     (Cond::Create, cur) => cur.is_none(),
                     (Cond::IfMatch(e), cur) => cur.is_some_and(|(o, _)| o.etag == *e),
                 };
-                if ok { Reply::PutOk { etag: s.write(*key, body.clone()) } } else { Reply::Refused }
+                if ok {
+                    Reply::PutOk {
+                        etag: s.write(*key, body.clone()),
+                    }
+                } else {
+                    Reply::Refused
+                }
             }
             Op::Get { key } => match s.objs.get(key) {
-                Some((o, _)) => Reply::Got { etag: o.etag, body: o.body.clone() },
+                Some((o, _)) => Reply::Got {
+                    etag: o.etag,
+                    body: o.body.clone(),
+                },
                 None => Reply::NotFound,
             },
             Op::Delete { key } => {
@@ -378,10 +530,14 @@ impl Store {
                 Reply::Mpu(id)
             }
             Op::MpuComplete { id } => match s.mpus.remove(id) {
-                Some((key, body)) => Reply::PutOk { etag: s.write(key, body) },
+                Some((key, body)) => Reply::PutOk {
+                    etag: s.write(key, body),
+                },
                 None => Reply::Refused,
             },
-            Op::ListPage { prefix, token } => return self.list_outcomes(*prefix, token.as_ref(), page),
+            Op::ListPage { prefix, token } => {
+                return self.list_outcomes(*prefix, token.as_ref(), page);
+            }
         };
         vec![(s, reply)]
     }
@@ -390,36 +546,78 @@ impl Store {
     pub fn open_list(&self, prefix: Prefix) -> (Store, Open) {
         let mut s = self.clone();
         s.epoch += 1;
-        let open = Open { start: s.epoch, keys: self.objs.iter().filter(|(k, _)| prefix.covers(k)).map(|(k, (o, _))| (*k, o.etag)).collect() };
+        let open = Open {
+            start: s.epoch,
+            keys: self
+                .objs
+                .iter()
+                .filter(|(k, _)| prefix.covers(k))
+                .map(|(k, (o, _))| (*k, o.etag))
+                .collect(),
+        };
         (s, open)
     }
 
     /// C8: the pages a LIST step may return. A key under the prefix when the LIST began that is present now and was never absent since
     /// (overwrites do not count) MUST be returned; a key created since, deleted since (a ghost) or re-created since MAY be.
-    pub fn pages(&self, prefix: Prefix, start: u32, after: Option<Key>, start_keys: &[(Key, u32)], page: usize) -> Vec<Reply> {
+    pub fn pages(
+        &self,
+        prefix: Prefix,
+        start: u32,
+        after: Option<Key>,
+        start_keys: &[(Key, u32)],
+        page: usize,
+    ) -> Vec<Reply> {
         let past = |k: &Key| after.is_none_or(|a| *k > a);
         let was = |k: &Key| start_keys.iter().find(|(s, _)| s == k).map(|(_, e)| *e);
         let mut must = BTreeSet::new();
         let mut may = BTreeSet::new();
-        for (k, (_, born)) in self.objs.iter().filter(|(k, _)| prefix.covers(k) && past(k)) {
-            if *born < start { must.insert(*k) } else { may.insert(*k) };
+        for (k, (_, born)) in self
+            .objs
+            .iter()
+            .filter(|(k, _)| prefix.covers(k) && past(k))
+        {
+            if *born < start {
+                must.insert(*k)
+            } else {
+                may.insert(*k)
+            };
         }
-        for (k, _) in start_keys.iter().filter(|(k, _)| past(k) && !self.objs.contains_key(k)) {
+        for (k, _) in start_keys
+            .iter()
+            .filter(|(k, _)| past(k) && !self.objs.contains_key(k))
+        {
             may.insert(*k);
         }
         let may: Vec<Key> = may.into_iter().collect();
-        assert!(may.len() <= 8, "a LIST overlapped too many writes for the model's bound");
+        assert!(
+            may.len() <= 8,
+            "a LIST overlapped too many writes for the model's bound"
+        );
         // A key rewritten since the LIST began shows the version it had then or the one it has now (each key's metadata is read at some
         // moment while the LIST runs).
         let current = |k: &Key| self.objs.get(k).map(|(o, _)| o.etag);
-        let mut rewritten: Vec<Key> = must.iter().chain(may.iter()).filter(|k| was(k).is_some() && current(k).is_some_and(|c| Some(c) != was(k))).copied().collect();
+        let mut rewritten: Vec<Key> = must
+            .iter()
+            .chain(may.iter())
+            .filter(|k| was(k).is_some() && current(k).is_some_and(|c| Some(c) != was(k)))
+            .copied()
+            .collect();
         rewritten.sort();
         rewritten.dedup();
-        assert!(rewritten.len() <= 4, "a LIST overlapped too many rewrites for the model's bound");
+        assert!(
+            rewritten.len() <= 4,
+            "a LIST overlapped too many rewrites for the model's bound"
+        );
         let mut out: Vec<Reply> = Vec::new();
         for mask in 0u32..(1 << may.len()) {
             let mut all = must.clone();
-            all.extend(may.iter().enumerate().filter(|(i, _)| mask >> i & 1 == 1).map(|(_, k)| *k));
+            all.extend(
+                may.iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask >> i & 1 == 1)
+                    .map(|(_, k)| *k),
+            );
             for old in 0u32..(1 << rewritten.len()) {
                 let keys: Vec<Key> = all.iter().copied().take(page).collect();
                 let etags: Vec<u32> = keys
@@ -429,7 +627,11 @@ impl Store {
                         _ => current(k).or_else(|| was(k)).unwrap_or(0),
                     })
                     .collect();
-                let next = (all.len() > page).then(|| ListToken { start, after: *keys.last().expect("a page is not empty"), start_keys: start_keys.to_vec() });
+                let next = (all.len() > page).then(|| ListToken {
+                    start,
+                    after: *keys.last().expect("a page is not empty"),
+                    start_keys: start_keys.to_vec(),
+                });
                 let reply = Reply::Listed { keys, etags, next };
                 if !out.contains(&reply) {
                     out.push(reply);
@@ -440,12 +642,24 @@ impl Store {
     }
 
     /// A page of a LIST whose first page (if any) lands in the same step as it is asked: nothing overlaps its start.
-    fn list_outcomes(&self, prefix: Prefix, token: Option<&ListToken>, page: usize) -> Vec<(Store, Reply)> {
+    fn list_outcomes(
+        &self,
+        prefix: Prefix,
+        token: Option<&ListToken>,
+        page: usize,
+    ) -> Vec<(Store, Reply)> {
         match token {
-            Some(t) => self.pages(prefix, t.start, Some(t.after), &t.start_keys, page).into_iter().map(|r| (self.clone(), r)).collect(),
+            Some(t) => self
+                .pages(prefix, t.start, Some(t.after), &t.start_keys, page)
+                .into_iter()
+                .map(|r| (self.clone(), r))
+                .collect(),
             None => {
                 let (s, open) = self.open_list(prefix);
-                s.pages(prefix, open.start, None, &open.keys, page).into_iter().map(|r| (s.clone(), r)).collect()
+                s.pages(prefix, open.start, None, &open.keys, page)
+                    .into_iter()
+                    .map(|r| (s.clone(), r))
+                    .collect()
             }
         }
     }
@@ -480,7 +694,16 @@ impl Key {
         };
         match self.class {
             Class::Epoch | Class::Clock => n.to_string(),
-            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb | Class::Base | Class::Ix => format!("{n}/{}", self.a),
+            Class::Chunk
+            | Class::Manifest
+            | Class::Snapshot
+            | Class::Def
+            | Class::Head
+            | Class::Pack
+            | Class::Tomb
+            | Class::IncTomb
+            | Class::Base
+            | Class::Ix => format!("{n}/{}", self.a),
             Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
             Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
@@ -489,7 +712,10 @@ impl Key {
 }
 
 fn packs_short(p: PackSet) -> String {
-    let v: Vec<String> = (0..16u8).filter(|i| p >> i & 1 == 1).map(|i| format!("P{i}")).collect();
+    let v: Vec<String> = (0..16u8)
+        .filter(|i| p >> i & 1 == 1)
+        .map(|i| format!("P{i}"))
+        .collect();
     format!("{{{}}}", v.join(","))
 }
 
@@ -502,8 +728,23 @@ impl Body {
             Body::Def => "def".into(),
             Body::Manifest { packs, fence } => format!("manifest{}@g{fence}", packs_short(*packs)),
             Body::Snapshot { packs } => format!("snapshot{}", packs_short(*packs)),
-            Body::Head { packs, inc, tok, published, creating } => {
-                format!("head{}@i{inc}.t{}.p{published}{}", packs_short(*packs), if *tok == PURGING { "MAX".to_string() } else { tok.to_string() }, if *creating { " creating" } else { "" })
+            Body::Head {
+                packs,
+                inc,
+                tok,
+                published,
+                creating,
+            } => {
+                format!(
+                    "head{}@i{inc}.t{}.p{published}{}",
+                    packs_short(*packs),
+                    if *tok == PURGING {
+                        "MAX".to_string()
+                    } else {
+                        tok.to_string()
+                    },
+                    if *creating { " creating" } else { "" }
+                )
             }
             Body::Tomb => "tomb".into(),
             Body::IncTomb => "inc-tomb".into(),
@@ -539,9 +780,31 @@ impl Op {
             Op::MpuStart { key, .. } => format!("MPU-START {}", key.short()),
             Op::MpuComplete { id } => format!("MPU-COMPLETE #{id}"),
             Op::ListPage { prefix, token } => {
-                let p = if prefix.wide { (if prefix.class == Class::Snapshot { "s/" } else { "chunks/" }).to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
-                let p = if prefix.a.is_some() || prefix.wide { p } else { p.split('/').next().unwrap_or("").to_string() + "/" };
-                format!("LIST {p}{}", if token.is_some() { " (next page)" } else { "" })
+                let p = if prefix.wide {
+                    (if prefix.class == Class::Snapshot {
+                        "s/"
+                    } else {
+                        "chunks/"
+                    })
+                    .to_string()
+                } else {
+                    Key {
+                        class: prefix.class,
+                        a: prefix.a.unwrap_or(0),
+                        b: 0,
+                        c: 0,
+                    }
+                    .short()
+                };
+                let p = if prefix.a.is_some() || prefix.wide {
+                    p
+                } else {
+                    p.split('/').next().unwrap_or("").to_string() + "/"
+                };
+                format!(
+                    "LIST {p}{}",
+                    if token.is_some() { " (next page)" } else { "" }
+                )
             }
         }
     }
@@ -564,74 +827,189 @@ mod tests {
     fn create_only_and_if_match_are_one_atomic_test_and_write() {
         let s = Store::default();
         let (s, r) = one(&s, put(Key::chunk(0), Body::Pack, Cond::Create));
-        let Reply::PutOk { etag } = r else { panic!("{r:?}") };
+        let Reply::PutOk { etag } = r else {
+            panic!("{r:?}")
+        };
         let (s, r) = one(&s, put(Key::chunk(0), Body::Pack, Cond::Create));
         assert_eq!(r, Reply::Refused);
-        let (s, r) = one(&s, put(Key::chunk(0), Body::Claim, Cond::IfMatch(etag + 99)));
+        let (s, r) = one(
+            &s,
+            put(Key::chunk(0), Body::Claim, Cond::IfMatch(etag + 99)),
+        );
         assert_eq!(r, Reply::Refused);
         let (s, r) = one(&s, put(Key::chunk(0), Body::Claim, Cond::IfMatch(etag)));
-        assert!(matches!(r, Reply::PutOk { etag: e } if e != etag), "a new version has a new etag");
+        assert!(
+            matches!(r, Reply::PutOk { etag: e } if e != etag),
+            "a new version has a new etag"
+        );
         assert_eq!(s.get(&Key::chunk(0)).map(|o| &o.body), Some(&Body::Claim));
-        let (_, r) = one(&Store::default(), put(Key::chunk(1), Body::Pack, Cond::IfMatch(1)));
+        let (_, r) = one(
+            &Store::default(),
+            put(Key::chunk(1), Body::Pack, Cond::IfMatch(1)),
+        );
         assert_eq!(r, Reply::Refused, "If-Match on an absent key is refused");
     }
 
     #[test]
     fn a_list_is_not_atomic_a_stable_key_is_in_it_a_key_written_during_it_may_be() {
         let s = Store::with([(Key::manifest(1), Body::Def), (Key::manifest(3), Body::Def)]);
-        let first = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: None }, 1);
+        let first = s.outcomes(
+            &Op::ListPage {
+                prefix: Prefix::class(Class::Manifest),
+                token: None,
+            },
+            1,
+        );
         assert_eq!(first.len(), 1);
-        let Reply::Listed { keys, next: Some(tok), .. } = &first[0].1 else { panic!() };
+        let Reply::Listed {
+            keys,
+            next: Some(tok),
+            ..
+        } = &first[0].1
+        else {
+            panic!()
+        };
         assert_eq!(keys, &vec![Key::manifest(1)]);
         let s = first[0].0.clone();
         // Between the pages: manifest 2 appears behind nothing (past the cursor) and manifest 3 is rewritten.
         let (s, _) = one(&s, put(Key::manifest(2), Body::Def, Cond::Create));
         let (s, _) = one(&s, put(Key::manifest(3), Body::Pack, Cond::Overwrite));
-        let page = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: Some(tok.clone()) }, 10);
+        let page = s.outcomes(
+            &Op::ListPage {
+                prefix: Prefix::class(Class::Manifest),
+                token: Some(tok.clone()),
+            },
+            10,
+        );
         let answers: Vec<_> = page.iter().map(|(_, r)| r.clone()).collect();
-        for key_sets in [vec![Key::manifest(2), Key::manifest(3)], vec![Key::manifest(3)]] {
-            assert!(answers.iter().any(|a| matches!(a, Reply::Listed { keys, .. } if *keys == key_sets)), "{key_sets:?} in {answers:?}");
+        for key_sets in [
+            vec![Key::manifest(2), Key::manifest(3)],
+            vec![Key::manifest(3)],
+        ] {
+            assert!(
+                answers
+                    .iter()
+                    .any(|a| matches!(a, Reply::Listed { keys, .. } if *keys == key_sets)),
+                "{key_sets:?} in {answers:?}"
+            );
         }
         assert!(
-            answers.iter().all(|a| matches!(a, Reply::Listed { keys, .. } if !keys.contains(&Key::manifest(1)))),
+            answers.iter().all(
+                |a| matches!(a, Reply::Listed { keys, .. } if !keys.contains(&Key::manifest(1)))
+            ),
             "behind the cursor"
         );
     }
 
     #[test]
     fn a_key_present_for_the_whole_list_is_in_every_answer_and_a_deleted_one_may_be() {
-        let s = Store::with([(Key::manifest(1), Body::Def), (Key::manifest(2), Body::Def), (Key::manifest(5), Body::Def)]);
-        let first = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: None }, 1);
-        let Reply::Listed { next: Some(tok), .. } = &first[0].1 else { panic!() };
+        let s = Store::with([
+            (Key::manifest(1), Body::Def),
+            (Key::manifest(2), Body::Def),
+            (Key::manifest(5), Body::Def),
+        ]);
+        let first = s.outcomes(
+            &Op::ListPage {
+                prefix: Prefix::class(Class::Manifest),
+                token: None,
+            },
+            1,
+        );
+        let Reply::Listed {
+            next: Some(tok), ..
+        } = &first[0].1
+        else {
+            panic!()
+        };
         let s = first[0].0.clone();
-        let (s, _) = one(&s, Op::Delete { key: Key::manifest(2) });
-        let page = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: Some(tok.clone()) }, 10);
-        assert!(page.iter().all(|(_, r)| matches!(r, Reply::Listed { keys, .. } if keys.contains(&Key::manifest(5)))));
-        assert!(page.iter().any(|(_, r)| matches!(r, Reply::Listed { keys, .. } if keys.contains(&Key::manifest(2)))), "a ghost may be listed");
-        assert!(page.iter().any(|(_, r)| matches!(r, Reply::Listed { keys, .. } if !keys.contains(&Key::manifest(2)))));
+        let (s, _) = one(
+            &s,
+            Op::Delete {
+                key: Key::manifest(2),
+            },
+        );
+        let page = s.outcomes(
+            &Op::ListPage {
+                prefix: Prefix::class(Class::Manifest),
+                token: Some(tok.clone()),
+            },
+            10,
+        );
+        assert!(page.iter().all(
+            |(_, r)| matches!(r, Reply::Listed { keys, .. } if keys.contains(&Key::manifest(5)))
+        ));
+        assert!(
+            page.iter().any(
+                |(_, r)| matches!(r, Reply::Listed { keys, .. } if keys.contains(&Key::manifest(2)))
+            ),
+            "a ghost may be listed"
+        );
+        assert!(page.iter().any(
+            |(_, r)| matches!(r, Reply::Listed { keys, .. } if !keys.contains(&Key::manifest(2)))
+        ));
     }
 
     #[test]
     fn an_overwritten_key_is_present_throughout_and_never_omitted() {
         let s = Store::with([(Key::manifest(1), Body::Def)]);
-        let first = s.outcomes(&Op::ListPage { prefix: Prefix::class(Class::Manifest), token: None }, 1);
+        let first = s.outcomes(
+            &Op::ListPage {
+                prefix: Prefix::class(Class::Manifest),
+                token: None,
+            },
+            1,
+        );
         let s = first[0].0.clone();
         let (open_store, open) = s.open_list(Prefix::class(Class::Manifest));
-        let (s, _) = one(&open_store, put(Key::manifest(1), Body::Pack, Cond::Overwrite));
-        let pages = s.pages(Prefix::class(Class::Manifest), open.start, None, &open.keys, 10);
+        let (s, _) = one(
+            &open_store,
+            put(Key::manifest(1), Body::Pack, Cond::Overwrite),
+        );
+        let pages = s.pages(
+            Prefix::class(Class::Manifest),
+            open.start,
+            None,
+            &open.keys,
+            10,
+        );
         assert!(pages.iter().all(|r| matches!(r, Reply::Listed { keys, next: None, .. } if *keys == vec![Key::manifest(1)])), "a rewrite keeps the key in the listing");
-        assert_eq!(pages.len(), 2, "it shows the version it had when the LIST began or the one it has now");
+        assert_eq!(
+            pages.len(),
+            2,
+            "it shows the version it had when the LIST began or the one it has now"
+        );
         // Deleted and created again, it may be omitted.
-        let (s, _) = one(&s, Op::Delete { key: Key::manifest(1) });
+        let (s, _) = one(
+            &s,
+            Op::Delete {
+                key: Key::manifest(1),
+            },
+        );
         let (s, _) = one(&s, put(Key::manifest(1), Body::Def, Cond::Create));
-        let pages = s.pages(Prefix::class(Class::Manifest), open.start, None, &open.keys, 10);
-        assert_eq!(pages.len(), 3, "omitted, listed at its new version, or listed at the version it had when the LIST began");
+        let pages = s.pages(
+            Prefix::class(Class::Manifest),
+            open.start,
+            None,
+            &open.keys,
+            10,
+        );
+        assert_eq!(
+            pages.len(),
+            3,
+            "omitted, listed at its new version, or listed at the version it had when the LIST began"
+        );
     }
 
     #[test]
     fn a_multipart_object_appears_only_at_its_completion() {
         let s = Store::default();
-        let (s, r) = one(&s, Op::MpuStart { key: Key::chunk(7), body: Body::Pack });
+        let (s, r) = one(
+            &s,
+            Op::MpuStart {
+                key: Key::chunk(7),
+                body: Body::Pack,
+            },
+        );
         let Reply::Mpu(id) = r else { panic!() };
         assert!(s.get(&Key::chunk(7)).is_none());
         let (s, r) = one(&s, Op::MpuComplete { id });

@@ -1,7 +1,9 @@
 //! K8 (`purge_plan::start`, `step`): design v5.1 s8, F4. A step machine over a tiny store, driven by the real kernel. Red under
 //! `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`,
 //! `mut_purge_plan_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
-use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, start, step};
+use glidefs_kernels::purge_plan::{
+    HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, start, step,
+};
 
 const INC: u128 = 9;
 
@@ -23,7 +25,11 @@ impl Store {
             Next::ReadHead => Obs::Head(self.head),
             Next::Claim { inc, ver } => match self.head {
                 Some(h) if h.inc == inc && h.ver == ver && h.tok != PURGING => {
-                    self.head = Some(HeadRead { tok: PURGING, ver: ver + 1, ..h });
+                    self.head = Some(HeadRead {
+                        tok: PURGING,
+                        ver: ver + 1,
+                        ..h
+                    });
                     Obs::Applied(ver + 1)
                 }
                 _ => Obs::Moved,
@@ -40,7 +46,10 @@ impl Store {
                 self.so = true;
                 Obs::Ok
             }
-            Next::ReadImage => Obs::Image(self.image.map(|(inc, tag)| ImageEntry { names: Some(inc), tag })),
+            Next::ReadImage => Obs::Image(self.image.map(|(inc, tag)| ImageEntry {
+                names: Some(inc),
+                tag,
+            })),
             Next::DeleteImageIf { tag, .. } => match self.image {
                 Some((_, t)) if t == tag => {
                     self.image = None;
@@ -52,8 +61,16 @@ impl Store {
                 Some(h) if h.inc == inc && h.ver == ver => {
                     // The slow head delete waits on every item; the fast one (an uncut, unindexed head) on none.
                     if h.cut_hw > 0 || h.indexed {
-                        assert!(self.tomb, "the head was deleted before the incarnation tomb: {:?}", self.log);
-                        assert!(self.ix && self.so && self.image.is_none_or(|(inc, _)| inc != INC), "the head was deleted before every item: {:?}", self.log);
+                        assert!(
+                            self.tomb,
+                            "the head was deleted before the incarnation tomb: {:?}",
+                            self.log
+                        );
+                        assert!(
+                            self.ix && self.so && self.image.is_none_or(|(inc, _)| inc != INC),
+                            "the head was deleted before every item: {:?}",
+                            self.log
+                        );
                     }
                     self.head = None;
                     Obs::Ok
@@ -80,7 +97,13 @@ fn run(store: &mut Store, req: Req) -> Next {
 }
 
 fn head(tok: u128, cut_hw: u64, indexed: bool) -> HeadRead {
-    HeadRead { inc: INC, tok, ver: 4, cut_hw, indexed }
+    HeadRead {
+        inc: INC,
+        tok,
+        ver: 4,
+        cut_hw,
+        indexed,
+    }
 }
 
 fn req() -> Req {
@@ -89,7 +112,10 @@ fn req() -> Req {
 
 #[test]
 fn a_fast_purge_deletes_an_uncut_head_with_one_request_and_no_tomb() {
-    let mut s = Store { head: Some(head(5, 0, false)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 0, false)),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, req()), Next::Done);
     assert!(s.head.is_none() && !s.tomb);
     assert_eq!(s.log.len(), 2, "read, delete: {:?}", s.log);
@@ -98,18 +124,32 @@ fn a_fast_purge_deletes_an_uncut_head_with_one_request_and_no_tomb() {
 /// `mut_fast_path_with_cut_hw`: a head that was cut (snapshots may exist) is purged on the slow path, with the incarnation tomb.
 #[test]
 fn a_cut_volume_takes_the_slow_path() {
-    let mut s = Store { head: Some(head(5, 3, false)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 3, false)),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, req()), Next::Done);
     assert!(s.head.is_none() && s.tomb && s.ix && s.so);
-    let mut s = Store { head: Some(head(5, 0, true)), image: Some((INC, 11)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 0, true)),
+        image: Some((INC, 11)),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, req()), Next::Done);
-    assert!(s.tomb && s.image.is_none(), "an indexed volume loses its image entry too");
+    assert!(
+        s.tomb && s.image.is_none(),
+        "an indexed volume loses its image entry too"
+    );
 }
 
 /// `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`: the order is claim, tomb, ix, so, (image), head last.
 #[test]
 fn a_slow_purge_deletes_the_head_last() {
-    let mut s = Store { head: Some(head(5, 3, true)), image: Some((INC, 11)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 3, true)),
+        image: Some((INC, 11)),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, req()), Next::Done);
     let want = [
         Next::ReadHead,
@@ -127,10 +167,21 @@ fn a_slow_purge_deletes_the_head_last() {
 
 #[test]
 fn a_slow_purge_puts_the_inc_tomb_before_the_head_delete() {
-    let mut s = Store { head: Some(head(5, 3, false)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 3, false)),
+        ..Default::default()
+    };
     run(&mut s, req());
-    let tomb = s.log.iter().position(|n| matches!(n, Next::PutIncTomb { .. })).expect("the slow path puts the inc tomb");
-    let del = s.log.iter().position(|n| matches!(n, Next::DeleteHead { .. })).unwrap();
+    let tomb = s
+        .log
+        .iter()
+        .position(|n| matches!(n, Next::PutIncTomb { .. }))
+        .expect("the slow path puts the inc tomb");
+    let del = s
+        .log
+        .iter()
+        .position(|n| matches!(n, Next::DeleteHead { .. }))
+        .unwrap();
     assert!(tomb < del);
 }
 
@@ -140,8 +191,14 @@ fn a_purge_of_an_absent_head_or_another_incarnation_writes_nothing() {
     let mut s = Store::default();
     assert_eq!(run(&mut s, req()), Next::AlreadyGone);
     assert_eq!(s.log, vec![Next::ReadHead], "only the read");
-    let other = HeadRead { inc: INC + 1, ..head(5, 3, false) };
-    let mut s = Store { head: Some(other), ..Default::default() };
+    let other = HeadRead {
+        inc: INC + 1,
+        ..head(5, 3, false)
+    };
+    let mut s = Store {
+        head: Some(other),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, req()), Next::AlreadyGone);
     assert_eq!(s.head, Some(other), "the other incarnation is untouched");
     assert_eq!(s.log, vec![Next::ReadHead]);
@@ -150,7 +207,10 @@ fn a_purge_of_an_absent_head_or_another_incarnation_writes_nothing() {
 /// A stale token writes nothing, and is admitted once it catches up.
 #[test]
 fn a_stale_token_is_refused_then_admitted() {
-    let mut s = Store { head: Some(head(9, 3, false)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(9, 3, false)),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, Req { inc: INC, token: 8 }), Next::Stale);
     assert_eq!(s.log, vec![Next::ReadHead]);
     assert_eq!(run(&mut s, Req { inc: INC, token: 9 }), Next::Done);
@@ -159,7 +219,10 @@ fn a_stale_token_is_refused_then_admitted() {
 /// A crash anywhere in a slow purge leaves a Purging head, and the retry (any token) resumes at the tomb and completes.
 #[test]
 fn a_crashed_purge_resumes_from_the_purging_head() {
-    let mut s = Store { head: Some(head(5, 3, false)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 3, false)),
+        ..Default::default()
+    };
     let (mut plan, mut next) = start(req());
     // Crash after the claim landed and the tomb PUT was issued.
     for _ in 0..3 {
@@ -170,7 +233,12 @@ fn a_crashed_purge_resumes_from_the_purging_head() {
     assert_eq!(s.head.map(|h| h.tok), Some(PURGING));
     s.log.clear();
     assert_eq!(run(&mut s, Req { inc: INC, token: 1 }), Next::Done);
-    assert_eq!(s.log[1], Next::PutIncTomb { inc: INC }, "resume at the tomb: {:?}", s.log);
+    assert_eq!(
+        s.log[1],
+        Next::PutIncTomb { inc: INC },
+        "resume at the tomb: {:?}",
+        s.log
+    );
     assert!(s.head.is_none() && s.tomb && s.ix && s.so);
 }
 
@@ -191,20 +259,40 @@ fn a_failure_ends_the_attempt_and_restarts_at_admission() {
 /// `mut_ix_deleted_by_cut_hw_range`: the index entries go by LIST of the incarnation's prefix.
 #[test]
 fn the_index_is_deleted_by_list() {
-    let mut s = Store { head: Some(head(5, 1_000_000, false)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 1_000_000, false)),
+        ..Default::default()
+    };
     run(&mut s, req());
     assert!(s.log.contains(&Next::DeleteIx { inc: INC }));
-    assert!(!s.log.iter().any(|n| matches!(n, Next::DeleteIxRange { .. })));
+    assert!(
+        !s.log
+            .iter()
+            .any(|n| matches!(n, Next::DeleteIxRange { .. }))
+    );
 }
 
 /// `mut_image_delete_ignores_inc`: the image entry is keyed by name only. A purge of INC whose index entry now names a re-created incarnation
 /// leaves it alone: the purge reads the entry, sees another incarnation, and deletes nothing.
 #[test]
 fn a_stalled_purge_does_not_delete_a_recreated_incarnations_image_entry() {
-    let mut s = Store { head: Some(head(5, 0, true)), image: Some((INC + 1, 12)), ..Default::default() };
+    let mut s = Store {
+        head: Some(head(5, 0, true)),
+        image: Some((INC + 1, 12)),
+        ..Default::default()
+    };
     assert_eq!(run(&mut s, req()), Next::Done);
-    assert_eq!(s.image, Some((INC + 1, 12)), "the entry of the re-created incarnation stands: {:?}", s.log);
-    assert!(!s.log.iter().any(|n| matches!(n, Next::DeleteImageIf { .. })));
+    assert_eq!(
+        s.image,
+        Some((INC + 1, 12)),
+        "the entry of the re-created incarnation stands: {:?}",
+        s.log
+    );
+    assert!(
+        !s.log
+            .iter()
+            .any(|n| matches!(n, Next::DeleteImageIf { .. }))
+    );
 }
 
 /// A conditional delete whose entry moved (a re-promote under a new version) re-reads rather than deleting the new entry.
@@ -216,7 +304,13 @@ fn a_moved_image_entry_is_re_read_not_deleted() {
     let (plan, _) = step(plan, Obs::Ok);
     let (plan, next) = step(plan, Obs::Ok);
     assert_eq!(next, Next::ReadImage);
-    let (plan, next) = step(plan, Obs::Image(Some(ImageEntry { names: Some(INC), tag: 3 })));
+    let (plan, next) = step(
+        plan,
+        Obs::Image(Some(ImageEntry {
+            names: Some(INC),
+            tag: 3,
+        })),
+    );
     assert_eq!(next, Next::DeleteImageIf { inc: INC, tag: 3 });
     let (_, next) = step(plan, Obs::Moved);
     assert_eq!(next, Next::ReadImage);
@@ -228,24 +322,54 @@ fn a_moved_image_entry_is_re_read_not_deleted() {
 fn a_held_head_is_deleted_at_the_version_held() {
     let h = head(5, 0, false);
     let (_, next) = admit_from(req(), Source::Held(h));
-    assert_eq!(next, Next::DeleteHead { inc: INC, ver: h.ver });
+    assert_eq!(
+        next,
+        Next::DeleteHead {
+            inc: INC,
+            ver: h.ver
+        }
+    );
     // The same head read from the store admits the same request.
     assert_eq!(admit_from(req(), Source::Read(Some(h))).1, next);
     // A cut head held takes the slow path, claimed at the version held.
     let cut = head(5, 3, false);
-    assert_eq!(admit_from(req(), Source::Held(cut)).1, Next::Claim { inc: INC, ver: cut.ver });
+    assert_eq!(
+        admit_from(req(), Source::Held(cut)).1,
+        Next::Claim {
+            inc: INC,
+            ver: cut.ver
+        }
+    );
 }
 
 /// The liveness partner: a head of this incarnation, admitted by the token, is never turned away from either source; an absent head or another
 /// incarnation's writes nothing.
 #[test]
 fn an_admitted_held_head_is_never_turned_away() {
-    for h in [head(5, 0, false), head(7, 0, false), head(PURGING, 3, true), head(5, 9, true)] {
+    for h in [
+        head(5, 0, false),
+        head(7, 0, false),
+        head(PURGING, 3, true),
+        head(5, 9, true),
+    ] {
         for src in [Source::Held(h), Source::Read(Some(h))] {
             let n = admit_from(req(), src).1;
-            assert!(!matches!(n, Next::Failed | Next::Stale | Next::AlreadyGone), "{n:?}");
+            assert!(
+                !matches!(n, Next::Failed | Next::Stale | Next::AlreadyGone),
+                "{n:?}"
+            );
         }
     }
     assert_eq!(admit_from(req(), Source::Read(None)).1, Next::AlreadyGone);
-    assert_eq!(admit_from(req(), Source::Held(HeadRead { inc: INC + 1, ..head(5, 0, false) })).1, Next::AlreadyGone);
+    assert_eq!(
+        admit_from(
+            req(),
+            Source::Held(HeadRead {
+                inc: INC + 1,
+                ..head(5, 0, false)
+            })
+        )
+        .1,
+        Next::AlreadyGone
+    );
 }

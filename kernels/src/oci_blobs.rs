@@ -24,9 +24,9 @@
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_oci11_today` (the collector never names an `oci/` blob: nothing is
 //! ever reclaimed, today), `mut_oci11_ignores_config` (a manifest names its layers only).
 
+use crate::gc_liveness::{FinalAction, GcAction, delete_decision, gc_action};
 #[cfg(verus_only)]
-use crate::gc_liveness::{action_spec, delete_decision_spec, grace_fairness, qpass, Q};
-use crate::gc_liveness::{delete_decision, gc_action, FinalAction, GcAction};
+use crate::gc_liveness::{Q, action_spec, delete_decision_spec, grace_fairness, qpass};
 use vstd::prelude::*;
 
 verus! {

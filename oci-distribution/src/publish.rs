@@ -30,7 +30,11 @@ pub async fn run_publish(
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
     let cond_delete = config::setup_cond_delete(&settings)?;
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, cond_delete));
+    let content_store = Arc::new(ContentStore::new(
+        Arc::clone(&object_store),
+        &base,
+        cond_delete,
+    ));
 
     let layers = if let Some(ref base_name) = base_manifest {
         // Delta publish: base + delta layers in parallel.
@@ -42,8 +46,7 @@ pub async fn run_publish(
 
         let target_rh =
             config::load_readonly_handler(&content_store, &manifest_name, "target").await?;
-        let base_rh =
-            config::load_readonly_handler(&content_store, base_name, "base").await?;
+        let base_rh = config::load_readonly_handler(&content_store, base_name, "base").await?;
 
         let base_handle = {
             let h = Arc::clone(&base_rh.handler);
@@ -70,8 +73,7 @@ pub async fn run_publish(
         // Full publish: single layer.
         info!(manifest = %manifest_name, "exporting full layer");
 
-        let rh =
-            config::load_readonly_handler(&content_store, &manifest_name, "target").await?;
+        let rh = config::load_readonly_handler(&content_store, &manifest_name, "target").await?;
         let handler = Arc::clone(&rh.handler);
 
         let layer = tokio::task::spawn_blocking(move || export_full_layer(handler))
@@ -92,7 +94,14 @@ pub async fn run_publish(
         for layer in &layers {
             let blob_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, layer.digest));
             held.push(layer.digest.clone());
-            glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &layer.digest, &tag, glidefs::oci::blob_pool::hold_attempts()).await?;
+            glidefs::oci::blob_pool::hold_blob(
+                &object_store,
+                &oci_base,
+                &layer.digest,
+                &tag,
+                glidefs::oci::blob_pool::hold_attempts(),
+            )
+            .await?;
             info!(digest = %layer.digest, size = layer.size, "uploading layer blob");
             upload_file(&*object_store, &blob_path, layer.temp_file.path()).await?;
         }
@@ -114,7 +123,14 @@ pub async fn run_publish(
         let config_bytes = serde_json::to_vec(&config_json)?;
         let config_digest = hex_sha256(&config_bytes);
         held.push(config_digest.clone());
-        glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &config_digest, &tag, glidefs::oci::blob_pool::hold_attempts()).await?;
+        glidefs::oci::blob_pool::hold_blob(
+            &object_store,
+            &oci_base,
+            &config_digest,
+            &tag,
+            glidefs::oci::blob_pool::hold_attempts(),
+        )
+        .await?;
         let config_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, config_digest));
         object_store
             .put(&config_path, config_bytes.clone().into())
@@ -169,17 +185,17 @@ pub async fn run_publish(
     let elapsed = start.elapsed();
     let last = layers.last().expect("at least one layer");
 
-    println!("Published '{}' as tag '{}' successfully:", manifest_name, tag);
+    println!(
+        "Published '{}' as tag '{}' successfully:",
+        manifest_name, tag
+    );
     if base_manifest.is_some() {
         println!("  Mode:            incremental (delta)");
         println!("  Layers:          {}", layers.len());
     }
     println!("  Manifest digest: sha256:{}", manifest_digest);
     println!("  Layer digest:    sha256:{}", last.digest);
-    println!(
-        "  Layer size:      {:.1} MB",
-        last.size as f64 / 1e6
-    );
+    println!("  Layer size:      {:.1} MB", last.size as f64 / 1e6);
     println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());
 
     Ok(())

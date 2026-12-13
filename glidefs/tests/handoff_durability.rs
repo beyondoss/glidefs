@@ -274,22 +274,42 @@ struct MinioFixture {
 
 impl MinioFixture {
     // Same pinned image the docker_integration suite runs (tests/docker_integration/mod.rs).
-    const IMAGE: &'static str =
-        "cgr.dev/chainguard/minio:latest@sha256:73297936408b731668ca0e835ac9add1a35cb6026a125c2f0cd476d9ef48222c";
+    const IMAGE: &'static str = "cgr.dev/chainguard/minio:latest@sha256:73297936408b731668ca0e835ac9add1a35cb6026a125c2f0cd476d9ef48222c";
     const BUCKET: &'static str = "handoff";
 
     async fn start() -> anyhow::Result<Self> {
         // /data on tmpfs: the image's own /data sits on a lower overlay layer, where MinIO's directory renames fail with EXDEV.
         let out = tokio::process::Command::new("docker")
-            .args(["run", "-d", "--rm", "-p", "127.0.0.1::9000", "--tmpfs", "/data", Self::IMAGE, "server", "/data"])
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "-p",
+                "127.0.0.1::9000",
+                "--tmpfs",
+                "/data",
+                Self::IMAGE,
+                "server",
+                "/data",
+            ])
             .output()
             .await?;
-        anyhow::ensure!(out.status.success(), "docker run minio: {}", String::from_utf8_lossy(&out.stderr));
+        anyhow::ensure!(
+            out.status.success(),
+            "docker run minio: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let container = String::from_utf8(out.stdout)?.trim().to_string();
         // From here a failure drops `fixture`, which removes the container.
-        let mut fixture = Self { container, endpoint: String::new() };
+        let mut fixture = Self {
+            container,
+            endpoint: String::new(),
+        };
 
-        let port_out = tokio::process::Command::new("docker").args(["port", &fixture.container, "9000/tcp"]).output().await?;
+        let port_out = tokio::process::Command::new("docker")
+            .args(["port", &fixture.container, "9000/tcp"])
+            .output()
+            .await?;
         let mapping = String::from_utf8(port_out.stdout)?;
         let port = mapping
             .lines()
@@ -301,7 +321,13 @@ impl MinioFixture {
 
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if curl_ok(&["-o", "/dev/null", &format!("{}/minio/health/ready", fixture.endpoint)]).await {
+            if curl_ok(&[
+                "-o",
+                "/dev/null",
+                &format!("{}/minio/health/ready", fixture.endpoint),
+            ])
+            .await
+            {
                 break;
             }
             anyhow::ensure!(Instant::now() < deadline, "minio never became ready");
@@ -309,7 +335,16 @@ impl MinioFixture {
         }
         let bucket_url = format!("{}/{}", fixture.endpoint, Self::BUCKET);
         anyhow::ensure!(
-            curl_ok(&["-X", "PUT", "--aws-sigv4", "aws:amz:us-east-1:s3", "-u", "minioadmin:minioadmin", &bucket_url]).await,
+            curl_ok(&[
+                "-X",
+                "PUT",
+                "--aws-sigv4",
+                "aws:amz:us-east-1:s3",
+                "-u",
+                "minioadmin:minioadmin",
+                &bucket_url
+            ])
+            .await,
             "creating bucket {}",
             Self::BUCKET
         );
@@ -328,7 +363,11 @@ impl MinioFixture {
 
 impl Drop for MinioFixture {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.container]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", &self.container])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
@@ -588,10 +627,16 @@ impl DaemonHandle {
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             let pid_str = entry.file_name();
-            let Some(pid_str) = pid_str.to_str() else { continue };
-            let Ok(pid) = pid_str.parse::<u32>() else { continue };
+            let Some(pid_str) = pid_str.to_str() else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
             let cmdline_path = format!("/proc/{pid}/cmdline");
-            let Ok(cmdline_bytes) = std::fs::read(&cmdline_path) else { continue };
+            let Ok(cmdline_bytes) = std::fs::read(&cmdline_path) else {
+                continue;
+            };
             let cmdline = String::from_utf8_lossy(&cmdline_bytes);
             if cmdline.contains("glidefs") && cmdline.contains(our_config.as_ref()) {
                 return Ok(pid);
@@ -714,19 +759,15 @@ impl FioJob {
 fn parse_fio_json(stdout: &[u8]) -> anyhow::Result<FioResult> {
     // fio's `--output-format=json+` may emit warnings or version info
     // before the JSON document. Trim to the first `{`.
-    let first_brace = stdout
-        .iter()
-        .position(|&b| b == b'{')
-        .ok_or_else(|| {
-            let preview = String::from_utf8_lossy(&stdout[..stdout.len().min(200)]);
-            anyhow::anyhow!("fio stdout has no JSON object — preview: {preview}")
-        })?;
+    let first_brace = stdout.iter().position(|&b| b == b'{').ok_or_else(|| {
+        let preview = String::from_utf8_lossy(&stdout[..stdout.len().min(200)]);
+        anyhow::anyhow!("fio stdout has no JSON object — preview: {preview}")
+    })?;
     let json_slice = &stdout[first_brace..];
-    let json: serde_json::Value = serde_json::from_slice(json_slice)
-        .map_err(|e| {
-            let preview = String::from_utf8_lossy(&json_slice[..json_slice.len().min(500)]);
-            anyhow::anyhow!("parsing fio JSON output: {e} — preview: {preview}")
-        })?;
+    let json: serde_json::Value = serde_json::from_slice(json_slice).map_err(|e| {
+        let preview = String::from_utf8_lossy(&json_slice[..json_slice.len().min(500)]);
+        anyhow::anyhow!("parsing fio JSON output: {e} — preview: {preview}")
+    })?;
 
     let jobs = json
         .get("jobs")
@@ -740,7 +781,9 @@ fn parse_fio_json(stdout: &[u8]) -> anyhow::Result<FioResult> {
     let mut worst_window_lat_us = 0u64;
 
     for job in jobs {
-        let write = job.get("write").ok_or_else(|| anyhow::anyhow!("missing write stats"))?;
+        let write = job
+            .get("write")
+            .ok_or_else(|| anyhow::anyhow!("missing write stats"))?;
         if let Some(iops) = write.get("iops").and_then(|v| v.as_f64()) {
             total_iops += iops as u64;
         }
@@ -756,7 +799,11 @@ fn parse_fio_json(stdout: &[u8]) -> anyhow::Result<FioResult> {
                 p999_us = p999_us.max(v / 1000);
             }
         }
-        if let Some(max_lat_ns) = write.get("clat_ns").and_then(|v| v.get("max")).and_then(|v| v.as_u64()) {
+        if let Some(max_lat_ns) = write
+            .get("clat_ns")
+            .and_then(|v| v.get("max"))
+            .and_then(|v| v.as_u64())
+        {
             worst_window_lat_us = worst_window_lat_us.max(max_lat_ns / 1000);
         }
     }
@@ -785,7 +832,11 @@ async fn run_handoff_durability_test(
         return Ok(());
     }
 
-    println!("=== handoff_durability: profile={} strategy={}", profile.name, strategy.name());
+    println!(
+        "=== handoff_durability: profile={} strategy={}",
+        profile.name,
+        strategy.name()
+    );
 
     // Snapshot kernel taint flag BEFORE the test. The check at the end
     // compares the delta — pre-existing taint from prior workloads on
@@ -850,9 +901,7 @@ async fn run_handoff_durability_test(
                     }
                     Ok(Ok(_)) => { /* clean exit */ }
                     Ok(Err(e)) => anyhow::bail!("wait on predecessor: {e}"),
-                    Err(_) => anyhow::bail!(
-                        "predecessor pid {old_pid} did not exit in 30s"
-                    ),
+                    Err(_) => anyhow::bail!("predecessor pid {old_pid} did not exit in 30s"),
                 }
             }
             None => {
@@ -875,9 +924,17 @@ async fn run_handoff_durability_test(
         // future iterations and SIGKILL via libc in Drop.
         let new_pid = p.discover_pid()?;
         p.pid = new_pid;
-        println!("  handoff {i}: pid {old_pid} → {} in {:?}", p.pid, t0.elapsed());
+        println!(
+            "  handoff {i}: pid {old_pid} → {} in {:?}",
+            p.pid,
+            t0.elapsed()
+        );
     }
-    println!("  {} handoffs in {:?}", profile.handoff_count, handoff_start.elapsed());
+    println!(
+        "  {} handoffs in {:?}",
+        profile.handoff_count,
+        handoff_start.elapsed()
+    );
 
     let fio_result = fio_handle.await??;
 
@@ -951,7 +1008,11 @@ fn pretest_ready() -> bool {
         eprintln!("/dev/ublk-control missing — modprobe ublk_drv");
         return false;
     }
-    if std::process::Command::new("fio").arg("--version").output().is_err() {
+    if std::process::Command::new("fio")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
         eprintln!("fio not installed");
         return false;
     }
@@ -983,7 +1044,10 @@ fn raise_nofile_limit() {
             return;
         }
         let new_soft = std::cmp::min(DESIRED, rl.rlim_max);
-        let new = libc::rlimit { rlim_cur: new_soft, rlim_max: rl.rlim_max };
+        let new = libc::rlimit {
+            rlim_cur: new_soft,
+            rlim_max: rl.rlim_max,
+        };
         if libc::setrlimit(libc::RLIMIT_NOFILE, &new) != 0 {
             eprintln!(
                 "warning: setrlimit(NOFILE, {}) failed: {} (foyer SSD cache may hit EMFILE)",
@@ -1202,7 +1266,9 @@ async fn handoff_during_snapshot_crh() {
         return;
     }
     let scratch = tempfile::tempdir().unwrap();
-    let mut p = DaemonHandle::spawn(&PR_PROFILE, scratch.path()).await.unwrap();
+    let mut p = DaemonHandle::spawn(&PR_PROFILE, scratch.path())
+        .await
+        .unwrap();
     let device_path = p.discover_device_path().await.unwrap();
     let oracle = Arc::new(Oracle::new(4096));
 
@@ -1343,14 +1409,22 @@ async fn handoff_durability_crh_pre_release() {
 const CHURN_DEVICE_BYTES: usize = 1 << 20;
 
 fn require_ublk_env() {
-    assert!(Path::new("/dev/ublk-control").exists(), "/dev/ublk-control missing — modprobe ublk_drv");
-    assert!(nix_root(), "not root — ublk control device needs CAP_SYS_ADMIN");
+    assert!(
+        Path::new("/dev/ublk-control").exists(),
+        "/dev/ublk-control missing — modprobe ublk_drv"
+    );
+    assert!(
+        nix_root(),
+        "not root — ublk control device needs CAP_SYS_ADMIN"
+    );
     raise_nofile_limit();
 }
 
 /// Deterministic, per-name 1 MiB pattern (never all zeros).
 fn pattern(name: &str) -> Vec<u8> {
-    let mut x: u64 = name.bytes().fold(0x9E37_79B9_7F4A_7C15, |a, b| a.rotate_left(7) ^ u64::from(b));
+    let mut x: u64 = name.bytes().fold(0x9E37_79B9_7F4A_7C15, |a, b| {
+        a.rotate_left(7) ^ u64::from(b)
+    });
     (0..CHURN_DEVICE_BYTES)
         .map(|_| {
             x ^= x << 13;
@@ -1364,9 +1438,22 @@ fn pattern(name: &str) -> Vec<u8> {
 #[allow(dead_code)]
 impl DaemonHandle {
     /// `(http status, body)` of one API call.
-    async fn api(&self, method: &str, path: &str, body: Option<&str>) -> anyhow::Result<(u16, String)> {
+    async fn api(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> anyhow::Result<(u16, String)> {
         let mut cmd = tokio::process::Command::new("curl");
-        cmd.args(["--silent", "--max-time", "60", "-X", method, "-w", "\n%{http_code}"]);
+        cmd.args([
+            "--silent",
+            "--max-time",
+            "60",
+            "-X",
+            method,
+            "-w",
+            "\n%{http_code}",
+        ]);
         if let Some(b) = body {
             cmd.args(["-H", "Content-Type: application/json", "-d", b]);
         }
@@ -1379,15 +1466,24 @@ impl DaemonHandle {
 
     async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
         let (code, body) = self
-            .api("PUT", &format!("/api/exports/{name}"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
+            .api(
+                "PUT",
+                &format!("/api/exports/{name}"),
+                Some(r#"{"size_gb":1,"transport":"ublk"}"#),
+            )
             .await?;
-        anyhow::ensure!(code == 200 || code == 201, "PUT {name}: HTTP {code}: {body}");
+        anyhow::ensure!(
+            code == 200 || code == 201,
+            "PUT {name}: HTTP {code}: {body}"
+        );
         device_of(&body)
     }
 
     /// The export's device, or `None` if the daemon has no such export.
     async fn volume_device(&self, name: &str) -> anyhow::Result<Option<PathBuf>> {
-        let (code, body) = self.api("GET", &format!("/api/exports/{name}"), None).await?;
+        let (code, body) = self
+            .api("GET", &format!("/api/exports/{name}"), None)
+            .await?;
         match code {
             404 => Ok(None),
             200 => Ok(Some(device_of(&body)?)),
@@ -1396,8 +1492,13 @@ impl DaemonHandle {
     }
 
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()> {
-        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true"), None).await?;
-        anyhow::ensure!(code == 200 || code == 404, "DELETE {name}: HTTP {code}: {body}");
+        let (code, body) = self
+            .api("DELETE", &format!("/api/exports/{name}?purge=true"), None)
+            .await?;
+        anyhow::ensure!(
+            code == 200 || code == 404,
+            "DELETE {name}: HTTP {code}: {body}"
+        );
         Ok(())
     }
 
@@ -1416,7 +1517,9 @@ impl DaemonHandle {
 
 fn device_of(body: &str) -> anyhow::Result<PathBuf> {
     let v: serde_json::Value = serde_json::from_str(body)?;
-    let dev = v["device"].as_str().ok_or_else(|| anyhow::anyhow!("no device in {body}"))?;
+    let dev = v["device"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no device in {body}"))?;
     Ok(PathBuf::from(dev))
 }
 
@@ -1431,7 +1534,12 @@ async fn write_acked(dev: &Path, name: &str) -> anyhow::Result<()> {
         .args(["bs=1M", "count=1", "oflag=direct,dsync", "conv=notrunc"])
         .output()
         .await?;
-    anyhow::ensure!(out.status.success(), "dd write {}: {}", dev.display(), String::from_utf8_lossy(&out.stderr));
+    anyhow::ensure!(
+        out.status.success(),
+        "dd write {}: {}",
+        dev.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 
@@ -1441,8 +1549,17 @@ async fn assert_holds(dev: &Path, name: &str, why: &str) -> anyhow::Result<()> {
         .args(["bs=1M", "count=1", "iflag=direct", "status=none"])
         .output()
         .await?;
-    anyhow::ensure!(out.status.success(), "dd read {}: {}", dev.display(), String::from_utf8_lossy(&out.stderr));
-    anyhow::ensure!(out.stdout == pattern(name), "{name} on {}: acked write lost ({why})", dev.display());
+    anyhow::ensure!(
+        out.status.success(),
+        "dd read {}: {}",
+        dev.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    anyhow::ensure!(
+        out.stdout == pattern(name),
+        "{name} on {}: acked write lost ({why})",
+        dev.display()
+    );
     Ok(())
 }
 
@@ -1453,7 +1570,10 @@ fn alive(pid: u32) -> bool {
 async fn wait_for(path: &Path, timeout: Duration, what: &str) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
-        anyhow::ensure!(Instant::now() < deadline, "timed out after {timeout:?} waiting for {what}");
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for {what}"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     Ok(())
@@ -1477,7 +1597,9 @@ async fn await_cutover(p: &mut DaemonHandle, timeout: Duration) -> anyhow::Resul
     if let Some(mut child) = p.process.take() {
         match tokio::time::timeout(timeout, child.wait()).await {
             Ok(status) => anyhow::ensure!(status?.success(), "predecessor exited non-zero"),
-            Err(_) => anyhow::bail!("handoff did not complete: predecessor pid {old} still alive after {timeout:?}"),
+            Err(_) => anyhow::bail!(
+                "handoff did not complete: predecessor pid {old} still alive after {timeout:?}"
+            ),
         }
     }
     p.wait_api(Duration::from_secs(30)).await?;
@@ -1492,7 +1614,10 @@ async fn churn_daemon(scratch: &Path, pause_at: &str) -> anyhow::Result<(DaemonH
     let p = DaemonHandle::spawn_with_env(
         &PR_PROFILE,
         scratch,
-        &[("GLIDEFS_PAUSE_AT", pause_at), ("GLIDEFS_PAUSE_DIR", pause_dir.to_str().unwrap())],
+        &[
+            ("GLIDEFS_PAUSE_AT", pause_at),
+            ("GLIDEFS_PAUSE_DIR", pause_dir.to_str().unwrap()),
+        ],
     )
     .await?;
     Ok((p, pause_dir))
@@ -1508,7 +1633,11 @@ async fn churn_in_warm_window() -> anyhow::Result<()> {
     let keep_name = {
         let (_, body) = p.api("GET", "/api/exports", None).await?;
         let v: serde_json::Value = serde_json::from_str(&body)?;
-        v["exports"].as_array().and_then(|a| a.first()).and_then(|e| e["name"].as_str()).map(String::from)
+        v["exports"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|e| e["name"].as_str())
+            .map(String::from)
             .ok_or_else(|| anyhow::anyhow!("no export in {body}"))?
     };
     write_acked(&keep, &keep_name).await?;
@@ -1516,7 +1645,12 @@ async fn churn_in_warm_window() -> anyhow::Result<()> {
     write_acked(&doomed_dev, "doomed").await?;
 
     let cli = spawn_handoff_cli(false)?;
-    wait_for(&pause.join("s_pause_in_warming.reached"), Duration::from_secs(120), "successor to finish warming").await?;
+    wait_for(
+        &pause.join("s_pause_in_warming.reached"),
+        Duration::from_secs(120),
+        "successor to finish warming",
+    )
+    .await?;
 
     // The successor has built its router. From here the predecessor's export
     // set moves under it.
@@ -1529,13 +1663,26 @@ async fn churn_in_warm_window() -> anyhow::Result<()> {
 
     await_cutover(&mut p, Duration::from_secs(90)).await?;
     let verdict = cli.wait_with_output().await?;
-    anyhow::ensure!(verdict.status.success(), "glidefs handoff exited {:?}: {}", verdict.status, String::from_utf8_lossy(&verdict.stderr));
+    anyhow::ensure!(
+        verdict.status.success(),
+        "glidefs handoff exited {:?}: {}",
+        verdict.status,
+        String::from_utf8_lossy(&verdict.stderr)
+    );
 
     assert_holds(&keep, &keep_name, "export that existed throughout").await?;
-    let born = p.volume_device("born").await?.ok_or_else(|| anyhow::anyhow!("born (created during warming) is not served by the successor"))?;
+    let born = p.volume_device("born").await?.ok_or_else(|| {
+        anyhow::anyhow!("born (created during warming) is not served by the successor")
+    })?;
     assert_holds(&born, "born", "export created during warming").await?;
-    anyhow::ensure!(p.volume_device("doomed").await?.is_none(), "doomed (removed during warming) is still served by the successor");
-    anyhow::ensure!(p.volume_device("fleeting").await?.is_none(), "fleeting (created and removed during warming) is served by the successor");
+    anyhow::ensure!(
+        p.volume_device("doomed").await?.is_none(),
+        "doomed (removed during warming) is still served by the successor"
+    );
+    anyhow::ensure!(
+        p.volume_device("fleeting").await?.is_none(),
+        "fleeting (created and removed during warming) is served by the successor"
+    );
     // Serves new writes, not just old reads.
     write_acked(&born, "born-2").await?;
     assert_holds(&born, "born-2", "write after the handoff").await?;
@@ -1549,35 +1696,75 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
     let scratch = tempfile::tempdir()?;
     let (mut p, pause) = churn_daemon(scratch.path(), "s_pause_before_ready").await?;
     let (_, body) = p.api("GET", "/api/exports", None).await?;
-    let keep_name = serde_json::from_str::<serde_json::Value>(&body)?["exports"][0]["name"].as_str().unwrap().to_string();
+    let keep_name = serde_json::from_str::<serde_json::Value>(&body)?["exports"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let keep = p.discover_device_path().await?;
     write_acked(&keep, &keep_name).await?;
     let doomed_dev = p.create_volume("doomed").await?;
     write_acked(&doomed_dev, "doomed").await?;
 
     let cli = spawn_handoff_cli(false)?;
-    wait_for(&pause.join("s_pause_before_ready.reached"), Duration::from_secs(120), "successor to hold the export set").await?;
+    wait_for(
+        &pause.join("s_pause_before_ready.reached"),
+        Duration::from_secs(120),
+        "successor to hold the export set",
+    )
+    .await?;
 
     let url = |n: &str| format!("http://{}/api/exports/{n}", p.api_addr);
     let mut create = tokio::process::Command::new("curl")
-        .args(["--silent", "--max-time", "120", "-X", "PUT", "-H", "Content-Type: application/json"])
+        .args([
+            "--silent",
+            "--max-time",
+            "120",
+            "-X",
+            "PUT",
+            "-H",
+            "Content-Type: application/json",
+        ])
         .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &url("late")])
         .stdout(Stdio::null())
         .spawn()?;
     let mut remove = tokio::process::Command::new("curl")
-        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true", url("doomed"))])
+        .args([
+            "--silent",
+            "--max-time",
+            "120",
+            "-X",
+            "DELETE",
+            &format!("{}?purge=true", url("doomed")),
+        ])
         .stdout(Stdio::null())
         .spawn()?;
     tokio::time::sleep(Duration::from_secs(3)).await;
-    anyhow::ensure!(create.try_wait()?.is_none(), "create ran on the predecessor while the export set was fenced");
-    anyhow::ensure!(remove.try_wait()?.is_none(), "remove ran on the predecessor while the export set was fenced");
-    anyhow::ensure!(p.volume_device("late").await?.is_none(), "late exists on the predecessor");
-    anyhow::ensure!(p.volume_device("doomed").await?.is_some(), "doomed removed on the predecessor");
+    anyhow::ensure!(
+        create.try_wait()?.is_none(),
+        "create ran on the predecessor while the export set was fenced"
+    );
+    anyhow::ensure!(
+        remove.try_wait()?.is_none(),
+        "remove ran on the predecessor while the export set was fenced"
+    );
+    anyhow::ensure!(
+        p.volume_device("late").await?.is_none(),
+        "late exists on the predecessor"
+    );
+    anyhow::ensure!(
+        p.volume_device("doomed").await?.is_some(),
+        "doomed removed on the predecessor"
+    );
     std::fs::write(pause.join("s_pause_before_ready.go"), b"")?;
 
     await_cutover(&mut p, Duration::from_secs(90)).await?;
     let verdict = cli.wait_with_output().await?;
-    anyhow::ensure!(verdict.status.success(), "glidefs handoff exited {:?}: {}", verdict.status, String::from_utf8_lossy(&verdict.stderr));
+    anyhow::ensure!(
+        verdict.status.success(),
+        "glidefs handoff exited {:?}: {}",
+        verdict.status,
+        String::from_utf8_lossy(&verdict.stderr)
+    );
     let _ = tokio::time::timeout(Duration::from_secs(30), create.wait()).await;
     let _ = tokio::time::timeout(Duration::from_secs(30), remove.wait()).await;
 
@@ -1586,7 +1773,10 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
     write_acked(&late, "late").await?;
     assert_holds(&late, "late", "export created on the successor").await?;
     p.delete_volume("doomed").await?;
-    anyhow::ensure!(p.volume_device("doomed").await?.is_none(), "doomed still served after its DELETE was retried");
+    anyhow::ensure!(
+        p.volume_device("doomed").await?.is_none(),
+        "doomed still served after its DELETE was retried"
+    );
     assert_holds(&keep, &keep_name, "export that existed throughout").await?;
     Ok(())
 }
@@ -1600,22 +1790,43 @@ async fn dry_run_reports_outcome() -> anyhow::Result<()> {
         let scratch = tempfile::tempdir()?;
         let (p, pause) = churn_daemon(scratch.path(), "s_pause_in_warming").await?;
         let cli = spawn_handoff_cli(true)?;
-        wait_for(&pause.join("s_pause_in_warming.reached"), Duration::from_secs(120), "successor to finish warming").await?;
+        wait_for(
+            &pause.join("s_pause_in_warming.reached"),
+            Duration::from_secs(120),
+            "successor to finish warming",
+        )
+        .await?;
         let born = p.create_volume("born").await?;
         write_acked(&born, "born").await?;
         std::fs::write(pause.join("s_pause_in_warming.go"), b"")?;
         let verdict = cli.wait_with_output().await?;
-        anyhow::ensure!(verdict.status.success(), "dry run exited {:?}: {}", verdict.status, String::from_utf8_lossy(&verdict.stderr));
+        anyhow::ensure!(
+            verdict.status.success(),
+            "dry run exited {:?}: {}",
+            verdict.status,
+            String::from_utf8_lossy(&verdict.stderr)
+        );
         anyhow::ensure!(alive(p.pid), "dry run killed the predecessor");
         assert_holds(&born, "born", "dry run must not disturb the predecessor").await?;
     }
     // Would abort: the successor dies while warming.
     {
         let scratch = tempfile::tempdir()?;
-        let p = DaemonHandle::spawn_with_env(&PR_PROFILE, scratch.path(), &[("GLIDEFS_INJECT_FAILURE", "s_crash_after_warming")]).await?;
+        let p = DaemonHandle::spawn_with_env(
+            &PR_PROFILE,
+            scratch.path(),
+            &[("GLIDEFS_INJECT_FAILURE", "s_crash_after_warming")],
+        )
+        .await?;
         let verdict = spawn_handoff_cli(true)?.wait_with_output().await?;
-        anyhow::ensure!(!verdict.status.success(), "dry run of a handoff that aborts exited 0");
-        anyhow::ensure!(!verdict.stderr.is_empty(), "dry run aborted but said nothing on stderr");
+        anyhow::ensure!(
+            !verdict.status.success(),
+            "dry run of a handoff that aborts exited 0"
+        );
+        anyhow::ensure!(
+            !verdict.stderr.is_empty(),
+            "dry run aborted but said nothing on stderr"
+        );
         anyhow::ensure!(alive(p.pid), "aborted dry run killed the predecessor");
     }
     Ok(())
@@ -1625,14 +1836,18 @@ async fn dry_run_reports_outcome() -> anyhow::Result<()> {
 #[ignore = "requires sudo + ublk_drv + test-fault-injection; runs in CI's kernel-devices job"]
 async fn handoff_export_churn_warm_window_crh() {
     require_ublk_env();
-    churn_in_warm_window().await.expect("export churn during warming");
+    churn_in_warm_window()
+        .await
+        .expect("export churn during warming");
 }
 
 #[tokio::test]
 #[ignore = "requires sudo + ublk_drv + test-fault-injection; runs in CI's kernel-devices job"]
 async fn handoff_export_churn_frozen_crh() {
     require_ublk_env();
-    churn_while_frozen().await.expect("export churn during the freeze");
+    churn_while_frozen()
+        .await
+        .expect("export churn during the freeze");
 }
 
 #[tokio::test]

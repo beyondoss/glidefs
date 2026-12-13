@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 //! Empirical probe for the block-alignment dedup hypothesis.
 //!
 //! Claim 1 — the problem is real: fixed-grid block dedup over ext4 silently
@@ -38,7 +42,10 @@ use glidefs::block::block_map::{Blake3Hash, blake3_128, lz4_compress};
 const GRID: usize = 128 * 1024; // production BLOCK_SIZE — the dedup window size
 // align files >= threshold; pack smaller ones. Override with DEDUP_ALIGN_THRESHOLD.
 fn align_threshold() -> u32 {
-    std::env::var("DEDUP_ALIGN_THRESHOLD").ok().and_then(|s| s.parse().ok()).unwrap_or(16 * 1024)
+    std::env::var("DEDUP_ALIGN_THRESHOLD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16 * 1024)
 }
 
 // ---- shared image plumbing (mirrors bless: deterministic, content-addressed) ----
@@ -75,7 +82,10 @@ struct Image {
 
 fn load_image(dir: &Path) -> Image {
     let bytes = std::fs::read(dir.join("manifest.json")).expect("read manifest.json");
-    let seed = format!("blake3:{:032x}", u128::from_le_bytes(*blake3_128(&bytes).as_bytes()));
+    let seed = format!(
+        "blake3:{:032x}",
+        u128::from_le_bytes(*blake3_128(&bytes).as_bytes())
+    );
     let v: serde_json::Value = serde_json::from_slice(&bytes).expect("parse manifest");
     let layer_blobs = v["layers"]
         .as_array()
@@ -86,15 +96,22 @@ fn load_image(dir: &Path) -> Image {
             dir.join(d.strip_prefix("sha256:").unwrap_or(d))
         })
         .collect();
-    Image { name: dir.file_name().unwrap().to_string_lossy().into_owned(), seed, layer_blobs }
+    Image {
+        name: dir.file_name().unwrap().to_string_lossy().into_owned(),
+        seed,
+        layer_blobs,
+    }
 }
 
 /// Build a real ext4 image from the layers. `align` toggles the new writer
 /// option; everything else is identical so the only variable is alignment.
 /// Fixed 4 GiB device for all builds so the block grids are comparable.
 fn build_ext4(img: &Image, align: bool) -> File {
-    let mut layers: Vec<File> =
-        img.layer_blobs.iter().map(|p| decompress_layer(p).expect("decompress")).collect();
+    let mut layers: Vec<File> = img
+        .layer_blobs
+        .iter()
+        .map(|p| decompress_layer(p).expect("decompress"))
+        .collect();
     let mut writer_options = vec![
         WriterOption::MaximumDiskSize(4 * 1024 * 1024 * 1024),
         WriterOption::Uuid(deterministic_uuid(&img.seed)),
@@ -106,9 +123,15 @@ fn build_ext4(img: &Image, align: bool) -> File {
         writer_options.push(WriterOption::Journal(1024));
     }
     if align {
-        writer_options.push(WriterOption::AlignData { align: GRID as u32, min_size: align_threshold() });
+        writer_options.push(WriterOption::AlignData {
+            align: GRID as u32,
+            min_size: align_threshold(),
+        });
     }
-    let opts = ConvertOptions { convert_backslash: false, writer_options };
+    let opts = ConvertOptions {
+        convert_backslash: false,
+        writer_options,
+    };
     let out = tempfile::tempfile().expect("tempfile");
     let mut fs = convert_oci_layers_to_ext4(&mut layers, out, &opts).expect("convert");
     fs.seek(SeekFrom::Start(0)).unwrap();
@@ -120,14 +143,22 @@ fn build_ext4(img: &Image, align: bool) -> File {
 /// content is byte-identical across images (the dedup property). `align` snaps
 /// large file payloads to the 128 KiB dedup grid (holes are free).
 fn build_erofs(img: &Image, align: bool) -> File {
-    let mut layers: Vec<File> =
-        img.layer_blobs.iter().map(|p| decompress_layer(p).expect("decompress")).collect();
+    let mut layers: Vec<File> = img
+        .layer_blobs
+        .iter()
+        .map(|p| decompress_layer(p).expect("decompress"))
+        .collect();
     let mut writer_options = vec![WriterOption::Uuid(deterministic_uuid(&img.seed))];
     if align {
-        writer_options
-            .push(WriterOption::AlignData { align: GRID as u32, min_size: align_threshold() });
+        writer_options.push(WriterOption::AlignData {
+            align: GRID as u32,
+            min_size: align_threshold(),
+        });
     }
-    let opts = ConvertOptions { convert_backslash: false, writer_options };
+    let opts = ConvertOptions {
+        convert_backslash: false,
+        writer_options,
+    };
     let out = tempfile::tempfile().expect("tempfile");
     let mut fs = ext4::convert_oci_layers_to_erofs(&mut layers, out, &opts).expect("convert erofs");
     fs.seek(SeekFrom::Start(0)).unwrap();
@@ -150,14 +181,21 @@ fn read_all(mut f: File) -> Vec<u8> {
 
 /// Fixed grid (what production does today). Skips zero blocks, exactly like the
 /// real flush path — so alignment padding (holes) is free here.
-fn fixed_grid_units(img: &[u8], stored: &mut HashMap<Blake3Hash, usize>, raw: &mut u64, zero: &mut u64) {
+fn fixed_grid_units(
+    img: &[u8],
+    stored: &mut HashMap<Blake3Hash, usize>,
+    raw: &mut u64,
+    zero: &mut u64,
+) {
     for blk in img.chunks(GRID) {
         if is_zero(blk) {
             *zero += 1;
             continue;
         }
         *raw += blk.len() as u64;
-        stored.entry(blake3_128(blk)).or_insert_with(|| lz4_compress(blk).len());
+        stored
+            .entry(blake3_128(blk))
+            .or_insert_with(|| lz4_compress(blk).len());
     }
 }
 
@@ -177,7 +215,12 @@ fn gear_table() -> [u64; 256] {
     t
 }
 
-fn cdc_units(img: &[u8], gear: &[u64; 256], stored: &mut HashMap<Blake3Hash, usize>, raw: &mut u64) {
+fn cdc_units(
+    img: &[u8],
+    gear: &[u64; 256],
+    stored: &mut HashMap<Blake3Hash, usize>,
+    raw: &mut u64,
+) {
     const MIN: usize = 16 * 1024;
     const MAX: usize = 1024 * 1024;
     const MASK: u64 = (1 << 17) - 1; // avg ~128 KiB, matching the grid
@@ -202,7 +245,9 @@ fn cdc_units(img: &[u8], gear: &[u64; 256], stored: &mut HashMap<Blake3Hash, usi
         let chunk = &img[start..cut];
         if !is_zero(chunk) {
             *raw += chunk.len() as u64;
-            stored.entry(blake3_128(chunk)).or_insert_with(|| lz4_compress(chunk).len());
+            stored
+                .entry(blake3_128(chunk))
+                .or_insert_with(|| lz4_compress(chunk).len());
         }
         start = cut;
     }
@@ -252,7 +297,10 @@ fn main() {
     // =====================================================================
     // E1 — MECHANISM: same bytes, shifted. Isolates alignment, zero confound.
     // =====================================================================
-    println!("\n================ E1: self-shift control ({}) ================", images[0].name);
+    println!(
+        "\n================ E1: self-shift control ({}) ================",
+        images[0].name
+    );
     println!("Dedup of the image against a copy of ITSELF shifted by δ bytes.");
     println!("(fixed {GRID}-byte grid; shared = blocks whose content hash matches)");
     let base = &unaligned[0];
@@ -277,9 +325,20 @@ fn main() {
                 shared += 1;
             }
         }
-        let pct = if total > 0 { 100.0 * shared as f64 / total as f64 } else { 0.0 };
-        let tag = if delta % GRID == 0 { "  (whole-grid multiple → control)" } else { "  (sub-grid shift)" };
-        println!("  δ = {:>7} B : {:>5.1}% blocks dedup ({shared}/{total}){tag}", delta, pct);
+        let pct = if total > 0 {
+            100.0 * shared as f64 / total as f64
+        } else {
+            0.0
+        };
+        let tag = if delta % GRID == 0 {
+            "  (whole-grid multiple → control)"
+        } else {
+            "  (sub-grid shift)"
+        };
+        println!(
+            "  δ = {:>7} B : {:>5.1}% blocks dedup ({shared}/{total}){tag}",
+            delta, pct
+        );
     }
     println!("  base non-zero blocks: {base_n}");
 
@@ -324,7 +383,9 @@ fn main() {
     }
 
     let sum_indiv = |maps: &[HashMap<Blake3Hash, usize>]| -> u64 {
-        maps.iter().map(|m| m.values().map(|&v| v as u64).sum::<u64>()).sum()
+        maps.iter()
+            .map(|m| m.values().map(|&v| v as u64).sum::<u64>())
+            .sum()
     };
     let fixed_indiv = sum_indiv(&fixed_maps);
     let aligned_indiv = sum_indiv(&aligned_maps);
@@ -335,7 +396,11 @@ fn main() {
 
     let row = |label: &str, raw: u64, indiv: u64, union: u64| {
         let cross = indiv.saturating_sub(union);
-        let cross_pct = if indiv > 0 { 100.0 * cross as f64 / indiv as f64 } else { 0.0 };
+        let cross_pct = if indiv > 0 {
+            100.0 * cross as f64 / indiv as f64
+        } else {
+            0.0
+        };
         println!(
             "  {label:8}: store-each {:>10} | store-union {:>10} | cross-image dedup {:>9} ({:.1}%)",
             human(indiv),
@@ -345,7 +410,10 @@ fn main() {
         );
         let _ = raw;
     };
-    println!("\n  --- storing ALL {} images (lz4-compressed, zeros dropped) ---", images.len());
+    println!(
+        "\n  --- storing ALL {} images (lz4-compressed, zeros dropped) ---",
+        images.len()
+    );
     row("TODAY", fixed_raw, fixed_indiv, fixed_union);
     row("ALIGNED", aligned_raw, aligned_indiv, aligned_union);
     row("CDC", cdc_raw, cdc_indiv, cdc_union);
@@ -359,8 +427,16 @@ fn main() {
             100.0 * saved as f64 / fixed_union as f64
         );
         let ceil = fixed_union.saturating_sub(cdc_union);
-        let captured = if ceil > 0 { 100.0 * saved as f64 / ceil as f64 } else { 0.0 };
-        println!("  CDC ceiling would save {} — ALIGNED captures {:.0}% of it.", human(ceil), captured);
+        let captured = if ceil > 0 {
+            100.0 * saved as f64 / ceil as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  CDC ceiling would save {} — ALIGNED captures {:.0}% of it.",
+            human(ceil),
+            captured
+        );
     }
 
     // =====================================================================
@@ -399,10 +475,16 @@ fn main() {
     }
     let erofs_union = union_stored(&erofs_maps.iter().collect::<Vec<_>>());
     let erofs_aligned_union = union_stored(&erofs_aligned_maps.iter().collect::<Vec<_>>());
-    println!("\n  --- whole-set store-union (foyer/S3 bytes for all {} images) ---", images.len());
+    println!(
+        "\n  --- whole-set store-union (foyer/S3 bytes for all {} images) ---",
+        images.len()
+    );
     println!("  ext4 (TODAY) : {}", human(fixed_union));
     println!("  EROFS        : {}", human(erofs_union));
-    println!("  EROFS+align  : {}  <- large-file payloads snapped to the 128 KiB grid", human(erofs_aligned_union));
+    println!(
+        "  EROFS+align  : {}  <- large-file payloads snapped to the 128 KiB grid",
+        human(erofs_aligned_union)
+    );
     if erofs_union > 0 {
         let saved = erofs_union.saturating_sub(erofs_aligned_union);
         println!(
@@ -436,10 +518,15 @@ fn main() {
         let mut dec = decompress_layer(blob).expect("decompress");
         let mut writer_options = vec![WriterOption::Uuid(deterministic_uuid(digest))];
         if align {
-            writer_options
-                .push(WriterOption::AlignData { align: GRID as u32, min_size: align_threshold() });
+            writer_options.push(WriterOption::AlignData {
+                align: GRID as u32,
+                min_size: align_threshold(),
+            });
         }
-        let opts = ConvertOptions { convert_backslash: false, writer_options };
+        let opts = ConvertOptions {
+            convert_backslash: false,
+            writer_options,
+        };
         let out = tempfile::tempfile().expect("tempfile");
         let fs = ext4::convert_layer_to_erofs(&mut dec, out, &opts).expect("layer erofs");
         read_all(fs)
@@ -474,13 +561,25 @@ fn main() {
         images.len(),
         uniq_digests.len()
     );
-    println!("  store-each (every layer separately): {}", human(layer_each));
-    println!("  store-union (shared layers ONCE):    {}", human(layer_union_bytes));
-    println!("  store-union + grid-align:            {}", human(layer_aligned_bytes));
+    println!(
+        "  store-each (every layer separately): {}",
+        human(layer_each)
+    );
+    println!(
+        "  store-union (shared layers ONCE):    {}",
+        human(layer_union_bytes)
+    );
+    println!(
+        "  store-union + grid-align:            {}",
+        human(layer_aligned_bytes)
+    );
     println!("\n  >>> STORAGE-AT-REST for the whole image set <<<");
     println!("    ext4 merged (ships today)  : {}", human(fixed_union));
     println!("    EROFS merged               : {}", human(erofs_union));
-    println!("    EROFS merged + grid-align  : {}", human(erofs_aligned_union));
+    println!(
+        "    EROFS merged + grid-align  : {}",
+        human(erofs_aligned_union)
+    );
     println!(
         "    EROFS per-layer blobs      : {}   <- the rest-dedup design",
         human(layer_union_bytes)
@@ -522,8 +621,16 @@ fn main() {
     println!(
         "  {} aligned built twice: {} (and differs from unaligned: {})",
         images[0].name,
-        if a1 == a2 { "IDENTICAL ✓" } else { "DIFFERENT ✗ — BUG" },
-        if a1 != unaligned[0] { "yes ✓" } else { "no ✗" },
+        if a1 == a2 {
+            "IDENTICAL ✓"
+        } else {
+            "DIFFERENT ✗ — BUG"
+        },
+        if a1 != unaligned[0] {
+            "yes ✓"
+        } else {
+            "no ✗"
+        },
     );
 
     // =====================================================================
@@ -533,8 +640,10 @@ fn main() {
     // with a method that shares NO code with the block-grid path.
     // =====================================================================
     println!("\n================ V2: file-level ground truth (chunking-agnostic) ================");
-    let file_maps: Vec<HashMap<Blake3Hash, u64>> =
-        aligned.iter().map(|img| extract_file_contents(img)).collect();
+    let file_maps: Vec<HashMap<Blake3Hash, u64>> = aligned
+        .iter()
+        .map(|img| extract_file_contents(img))
+        .collect();
     let file_indiv: u64 = file_maps.iter().map(|m| m.values().sum::<u64>()).sum();
     let mut file_union: HashMap<Blake3Hash, u64> = HashMap::new();
     for m in &file_maps {
@@ -544,7 +653,11 @@ fn main() {
     }
     let file_union_bytes: u64 = file_union.values().sum();
     let file_cross = file_indiv.saturating_sub(file_union_bytes);
-    let file_pct = if file_indiv > 0 { 100.0 * file_cross as f64 / file_indiv as f64 } else { 0.0 };
+    let file_pct = if file_indiv > 0 {
+        100.0 * file_cross as f64 / file_indiv as f64
+    } else {
+        0.0
+    };
     println!("  whole-file content hashing (raw bytes, identical files counted once):");
     println!(
         "    store-each {} | store-union {} | cross-image identical-file content {} ({:.1}%)",
@@ -571,10 +684,21 @@ fn main() {
     let outdir = std::path::Path::new("/tmp/dedup_verify");
     std::fs::create_dir_all(outdir).ok();
     for (i, img) in images.iter().enumerate() {
-        std::fs::write(outdir.join(format!("{}-unaligned.img", img.name)), &unaligned[i]).ok();
-        std::fs::write(outdir.join(format!("{}-aligned.img", img.name)), &aligned[i]).ok();
+        std::fs::write(
+            outdir.join(format!("{}-unaligned.img", img.name)),
+            &unaligned[i],
+        )
+        .ok();
+        std::fs::write(
+            outdir.join(format!("{}-aligned.img", img.name)),
+            &aligned[i],
+        )
+        .ok();
     }
-    println!("\n  images dumped to {} for external `e2fsck -fn` validation.", outdir.display());
+    println!(
+        "\n  images dumped to {} for external `e2fsck -fn` validation.",
+        outdir.display()
+    );
 }
 
 /// Read every regular file from an ext4 image and map its whole-content hash to
@@ -630,20 +754,40 @@ fn spotlight(
     for (path, size) in candidates {
         let c0 = read_file_by_path(&aligned[0], &path);
         let c1 = read_file_by_path(&aligned[1], &path);
-        let (Some(c0), Some(c1)) = (c0, c1) else { continue };
+        let (Some(c0), Some(c1)) = (c0, c1) else {
+            continue;
+        };
         if c0 != c1 || blake3_128(&c0) != blake3_128(&c1) {
             continue; // not byte-identical across the two images
         }
         // Hash this file's content in 128 KiB chunks. Under ALIGNED the file
         // starts on the grid, so its full sub-blocks ARE these content chunks.
-        let chunk_hashes: Vec<Blake3Hash> = c0.chunks(GRID).filter(|b| !is_zero(b)).map(blake3_128).collect();
+        let chunk_hashes: Vec<Blake3Hash> = c0
+            .chunks(GRID)
+            .filter(|b| !is_zero(b))
+            .map(blake3_128)
+            .collect();
         let n = chunk_hashes.len();
         // How many of this file's content-chunks appear as real grid blocks in
         // the OTHER image (img[1]) under each scheme?
-        let in_aligned = chunk_hashes.iter().filter(|h| aligned_maps[1].contains_key(*h)).count();
-        let in_today = chunk_hashes.iter().filter(|h| fixed_maps[1].contains_key(*h)).count();
-        println!("  file: {path}  ({}, byte-identical in {} & {})", human(size), images[0].name, images[1].name);
-        println!("    its {n} content-chunks found as grid blocks in {}:", images[1].name);
+        let in_aligned = chunk_hashes
+            .iter()
+            .filter(|h| aligned_maps[1].contains_key(*h))
+            .count();
+        let in_today = chunk_hashes
+            .iter()
+            .filter(|h| fixed_maps[1].contains_key(*h))
+            .count();
+        println!(
+            "  file: {path}  ({}, byte-identical in {} & {})",
+            human(size),
+            images[0].name,
+            images[1].name
+        );
+        println!(
+            "    its {n} content-chunks found as grid blocks in {}:",
+            images[1].name
+        );
         println!(
             "      under ALIGNED: {in_aligned}/{n} ({:.0}%) dedup",
             100.0 * in_aligned as f64 / n.max(1) as f64

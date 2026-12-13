@@ -1,10 +1,10 @@
 #![deny(unsafe_code)]
 
+pub mod block;
 pub mod circuit_breaker;
-pub mod failloud;
 #[allow(unsafe_code)] // Tests use env::set_var (unsafe in Rust 2024)
 pub mod config;
-pub mod block;
+pub mod failloud;
 pub mod oci;
 pub mod sd_notify;
 pub mod task;

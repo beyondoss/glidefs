@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 /// OCI push pipeline: GlideFS block storage → ext4 → tar → gzip → registry.
 ///
 /// Exports an ext4 filesystem from GlideFS blocks, compresses it as a gzip tar
@@ -9,8 +13,8 @@ use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use flate2::write::GzEncoder;
 use flate2::Compression;
+use flate2::write::GzEncoder;
 use oci_registry::{Credentials, OciDescriptor, OciImageManifest, Reference};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -108,9 +112,7 @@ async fn push_layers(
         debug!(digest = %digest_str, size = layer.size, "uploading layer");
         let file = TokioFile::open(layer.temp_file.path()).await?;
         let stream = ReaderStream::with_capacity(file, 4 * 1024 * 1024);
-        client
-            .push_blob(image, stream, &digest_str, auth)
-            .await?;
+        client.push_blob(image, stream, &digest_str, auth).await?;
     }
 
     // Build + push config blob.
@@ -207,8 +209,7 @@ pub fn export_delta_layer(
     let mut base_reader = ext4::reader::Reader::new(base_adapter)?;
     let mut target_reader = ext4::reader::Reader::new(target_adapter)?;
 
-    let writer_chain =
-        ext4::diff_to_tar(&mut base_reader, &mut target_reader, writer_chain)?;
+    let writer_chain = ext4::diff_to_tar(&mut base_reader, &mut target_reader, writer_chain)?;
 
     finish_layer(temp_file, writer_chain)
 }
@@ -227,10 +228,7 @@ fn new_writer_chain() -> io::Result<(NamedTempFile, WriterChain)> {
     Ok((temp_file, uncompressed_digest))
 }
 
-fn finish_layer(
-    temp_file: NamedTempFile,
-    writer_chain: WriterChain,
-) -> io::Result<ExportedLayer> {
+fn finish_layer(temp_file: NamedTempFile, writer_chain: WriterChain) -> io::Result<ExportedLayer> {
     let (gz, diff_id) = writer_chain.finish();
     let compressed_digest = gz.finish()?;
     let (mut file_writer, digest) = compressed_digest.finish();

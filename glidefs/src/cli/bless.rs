@@ -1,4 +1,8 @@
-#![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
 use crate::block::cache::{BlockCache, FoyerBlockCache, FoyerCacheConfig};
 use crate::block::content_store::ContentStore;
 use crate::block::handler::BlockHandler;
@@ -9,14 +13,12 @@ use crate::block::volume_manifest::VolumeManifest;
 use crate::block::write_cache::{WriteCache, WriteCacheConfig};
 use crate::config::Settings;
 use crate::oci::boot_capture_served::BootProfileOptions;
-use crate::oci::boot_meta::{BootSetMeta, RunSpec, BOOT_SET_META_VERSION};
-use crate::oci::ext4_store::{deterministic_uuid, store_ext4_stream, BLOCK_SIZE};
+use crate::oci::boot_meta::{BOOT_SET_META_VERSION, BootSetMeta, RunSpec};
+use crate::oci::ext4_store::{BLOCK_SIZE, deterministic_uuid, store_ext4_stream};
 use crate::oci::ingest::IngestOptions;
-use crate::oci::layer_store::{
-    ensure_layer_stored, put_image_descriptor, ImageDescriptor,
-};
+use crate::oci::layer_store::{ImageDescriptor, ensure_layer_stored, put_image_descriptor};
 use crate::oci::pull::{pull_image, pull_layer_to_tempfile};
-use crate::oci::sandbox::{select_sandbox, Sandbox};
+use crate::oci::sandbox::{Sandbox, select_sandbox};
 use crate::parse_object_store::parse_url_opts;
 use anyhow::{Context, Result};
 use ext4::writer::WriterOption;
@@ -62,7 +64,10 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
         select_sandbox(&pcfg.sandbox_config(None, /* trusted */ true))
             .context("select profiling sandbox")?,
     );
-    let runs = std::env::var("GLIDEFS_PROFILE_RUNS").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let runs = std::env::var("GLIDEFS_PROFILE_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
     Ok(BootProfileOptions {
         sandbox,
         limits: pcfg.resource_limits(),
@@ -76,10 +81,23 @@ fn profiling_opts(settings: &Settings, static_seed: Vec<String>) -> Result<BootP
 
 /// Delete a bless scratch cache's manifest (idempotent). A failure is a root left in the pool that pins the packs the bless uploaded:
 /// counted, and it fails a bless that succeeded (`failloud::settle`); running the bless again removes it.
-async fn drop_scratch_manifest<T>(content_store: &ContentStore, db_path: &str, device_name: &str, outcome: Result<T>) -> Result<T> {
+async fn drop_scratch_manifest<T>(
+    content_store: &ContentStore,
+    db_path: &str,
+    device_name: &str,
+    outcome: Result<T>,
+) -> Result<T> {
     // The scratch's manifest, and the markers of its uploads its own store still holds (its token is nobody's to supersede).
-    let cleanup = content_store.end_scratch(db_path, device_name).await.map_err(anyhow::Error::from);
-    crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, device_name)
+    let cleanup = content_store
+        .end_scratch(db_path, device_name)
+        .await
+        .map_err(anyhow::Error::from);
+    crate::failloud::settle(
+        outcome,
+        cleanup,
+        crate::failloud::Leak::ScratchManifest,
+        device_name,
+    )
 }
 
 /// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`) or one that reads as a key family: the router's rule (`validate_export_name`).
@@ -118,10 +136,13 @@ async fn record_profile_sidecars(
         static_seed: static_seed.to_vec(),
         config_digest: config_digest.clone(),
     };
-    content_store.put_runspec(name, runspec.to_json()).await.map_err(|e| {
-        crate::failloud::record(crate::failloud::Leak::Sidecar, name, &e);
-        anyhow::anyhow!("failed to write the .runspec sidecar of base '{name}': {e}")
-    })?;
+    content_store
+        .put_runspec(name, runspec.to_json())
+        .await
+        .map_err(|e| {
+            crate::failloud::record(crate::failloud::Leak::Sidecar, name, &e);
+            anyhow::anyhow!("failed to write the .runspec sidecar of base '{name}': {e}")
+        })?;
     let meta = BootSetMeta {
         version: BOOT_SET_META_VERSION,
         fingerprint: fingerprint.unwrap_or_default().to_string(),
@@ -130,19 +151,34 @@ async fn record_profile_sidecars(
         profiled_at: chrono::Utc::now().to_rfc3339(),
         config_digest,
     };
-    content_store.put_boot_set_meta(name, meta.to_json()).await.map_err(|e| {
-        crate::failloud::record(crate::failloud::Leak::Sidecar, name, &e);
-        anyhow::anyhow!("failed to write the .boot-set.meta sidecar of base '{name}': {e}")
-    })?;
+    content_store
+        .put_boot_set_meta(name, meta.to_json())
+        .await
+        .map_err(|e| {
+            crate::failloud::record(crate::failloud::Leak::Sidecar, name, &e);
+            anyhow::anyhow!("failed to write the .boot-set.meta sidecar of base '{name}': {e}")
+        })?;
     Ok(())
 }
 
 /// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
 /// of other content under a taken name fails; the same content is already there). Returns the base's version in the store.
-async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>, scratch_token: Option<u64>) -> Result<Option<String>> {
+async fn publish_base(
+    content_store: &ContentStore,
+    name: &str,
+    manifest_key: &str,
+    data: Vec<u8>,
+    scratch_token: Option<u64>,
+) -> Result<Option<String>> {
     use glidefs_kernels::promote_base::Promote;
-    match content_store.publish_base_as(manifest_key, data, scratch_token).await.context("failed to upload manifest")? {
-        (Promote::Conflict, _) => anyhow::bail!("base '{name}' already exists with different content: bless under a new name or delete it first"),
+    match content_store
+        .publish_base_as(manifest_key, data, scratch_token)
+        .await
+        .context("failed to upload manifest")?
+    {
+        (Promote::Conflict, _) => anyhow::bail!(
+            "base '{name}' already exists with different content: bless under a new name or delete it first"
+        ),
         (_, etag) => Ok(etag),
     }
 }
@@ -201,7 +237,11 @@ pub async fn run_bless(
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
     )?;
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
+    let content_store = Arc::new(ContentStore::new(
+        Arc::clone(&object_store),
+        &base,
+        Arc::clone(&cond_delete),
+    ));
 
     info!(image = %image_path.display(), name = %name, "starting bless");
 
@@ -216,7 +256,13 @@ pub async fn run_bless(
     // --- Stream image: read blocks, upload each chunk as it completes ---
     // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
     // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
-    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name), super::gc::now_ms()).await?.0;
+    let bless_token = super::gc::acquire_lease(
+        &object_store,
+        &format!("{}/bless-lease/bases/{}", db_path, name),
+        super::gc::now_ms(),
+    )
+    .await?
+    .0;
     let (mut volume_manifest, stats) = store_ext4_stream(
         &content_store,
         file,
@@ -229,7 +275,14 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
-    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?, None).await?;
+    publish_base(
+        &content_store,
+        &name,
+        &manifest_key,
+        volume_manifest.serialize()?,
+        None,
+    )
+    .await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     let elapsed = start.elapsed();
@@ -309,7 +362,11 @@ pub async fn run_bless_oci(
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
     )?;
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
+    let content_store = Arc::new(ContentStore::new(
+        Arc::clone(&object_store),
+        &base,
+        Arc::clone(&cond_delete),
+    ));
 
     // --- Resolve OCI image to get layer sizes for device size estimation ---
     let registry_client = RegistryClient::new();
@@ -335,14 +392,13 @@ pub async fn run_bless_oci(
 
     info!(
         layers = resolved.layers().len(),
-        total_compressed,
-        device_size,
-        "estimated device size"
+        total_compressed, device_size, "estimated device size"
     );
 
     // --- Create temporary export infrastructure (disk-backed scratch so the
     // WriteCache cache file doesn't balloon RAM via tmpfs /tmp). ---
-    let temp_dir = tempfile::TempDir::new_in(bless_scratch_dir()).context("failed to create temp dir")?;
+    let temp_dir =
+        tempfile::TempDir::new_in(bless_scratch_dir()).context("failed to create temp dir")?;
     let cache_config = WriteCacheConfig {
         cache_dir: temp_dir.path().to_path_buf(),
         device_name: format!("bless-oci-{}", name),
@@ -353,193 +409,227 @@ pub async fn run_bless_oci(
     // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
-    let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
-    crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
-    // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
-    // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
-    content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
-    // Bless is offline + write-once/read-many: use the highest zstd level.
-    cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
-
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-        device_size, BLOCK_SIZE,
-    )));
-
-    let pack_index_cache = Arc::new(
-        PackIndexCache::open(temp_dir.path())
+        let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
+        crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
+        // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
+        // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
+        content_store
+            .claim_base(&format!("bases/{name}"), cache.held_token().0)
             .await
-            .context("failed to open pack index cache")?,
-    );
+            .map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
+        // Bless is offline + write-once/read-many: use the highest zstd level.
+        cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
-    // Minimal clean cache — OCI ingest is write-only, no reads from S3.
-    let foyer_dir = temp_dir.path().join("foyer");
-    std::fs::create_dir_all(&foyer_dir)?;
-    let clean_cache: Arc<dyn BlockCache> = Arc::new(
-        FoyerBlockCache::open(FoyerCacheConfig {
-            memory_bytes: 4 * 1024 * 1024,
-            ssd_bytes: 16 * 1024 * 1024,
-            ssd_dir: foyer_dir,
-            direct: false, // ephemeral CLI cache; buffered is fine
-            io_uring: false, // ephemeral CLI cache; psync avoids the idle-spin
-        })
-        .await
-        .context("failed to open block cache")?,
-    );
-
-    let metrics = Arc::new(ExportMetrics::new());
-    let flush_notify = Arc::new(Notify::const_new());
-
-    let handler = Arc::new(BlockHandler::new(
-        Arc::clone(&cache),
-        Arc::clone(&content_store),
-        Arc::clone(&clean_cache),
-        Arc::clone(&pack_index_cache),
-        Arc::clone(&volume_manifest),
-        device_size,
-        false,
-        metrics,
-        Arc::new(AtomicU64::new(0f64.to_bits())),
-        flush_notify,
-        DEFAULT_FLUSH_THRESHOLD,
-        None,
-    ));
-
-    // --- Pull + ingest OCI image ---
-    // Derive the filesystem UUID deterministically from the resolved manifest
-    // digest so that blessing the same image (same content-addressed manifest)
-    // produces a byte-for-byte identical ext4 image every time. The UUID feeds
-    // the superblock and the directory hash seed, so a random UUID would make
-    // the whole pipeline non-reproducible.
-    let uuid = deterministic_uuid(&resolved.manifest_digest());
-    let ingest_opts = IngestOptions {
-        writer_options: vec![
-            WriterOption::MaximumDiskSize(device_size as i64),
-            WriterOption::Uuid(uuid),
-            WriterOption::Journal(1024), // 4 MiB journal
-            // Align large file payloads to the dedup block grid (the volume's
-            // 128 KiB block size) so the same file produces the same blocks
-            // across images and the host's content-addressed cache + S3 packs
-            // dedup it. Only files >= one full block are aligned, bounding the
-            // padding. See dedup_probe / fsck_validity for the validation.
-            WriterOption::AlignData { align: BLOCK_SIZE, min_size: BLOCK_SIZE },
-        ],
-    };
-
-    info!("pulling and ingesting layers");
-
-    // Emit the precise boot set. Best result (ublk builds + --profile): block-
-    // level capture AFTER drain (serves the image + read-trace → exact blocks
-    // incl. ext4 metadata, ~100% coverage). The ext4 writer's fanotify+writer map
-    // (file-data only, ~79%) is the no-ublk fallback; static ELF closure is the
-    // no-profile/no-root floor. So skip the in-ingest fanotify run when we'll
-    // block-capture (avoids running the image twice).
-    let block_capture = profile && cfg!(feature = "ublk");
-    let pull_boot = crate::oci::pull::BootSet {
-        profile: profile && !block_capture,
-        scratch: bless_scratch_dir(),
-    };
-    let (resolved, mut boot_blocks) = pull_image(
-        &registry_client,
-        &image,
-        &Credentials::Anonymous,
-        resolved,
-        Arc::clone(&handler),
-        ingest_opts,
-        Some(pull_boot),
-    )
-    .await
-    .map_err(|e| anyhow::anyhow!("pull failed: {e}"))?;
-
-    // --- Drain to S3 ---
-    info!("draining to S3");
-
-    crate::block::router::ExportRouter::drain_for_bless(&name, &cache, &content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .map_err(|e| anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}"))?;
-
-    // --- Save manifest as base. Index warming on fork comes from the manifest's
-    // pack list. For non-EROFS bases we also store the precise boot block list
-    // (the boot set's scattered device blocks) for the device-open precise warm —
-    // ext4 can't reorder it into a contiguous prefix the way EROFS does. ---
-    let manifest_key = format!("bases/{}", name);
-    let manifest_data = volume_manifest.read().serialize()?;
-    crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
-
-    // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
-    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
-    if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
-        if !cmd.trim().is_empty() {
-            argv = vec!["/bin/sh".into(), "-c".into(), cmd];
-        }
-    }
-
-    // Upgrade the boot set to the EXACT block-level capture when possible: serve
-    // the just-blessed image, run the entrypoint under the isolation sandbox + a
-    // read tracer, record the device blocks the kernel actually fetched (file data
-    // AND fs metadata). This closes the ~21% metadata gap the writer-mapped set
-    // leaves. Best-effort — a no-ublk build / capture failure keeps the fallback.
-    if block_capture {
-        let opts = profiling_opts(&settings, Vec::new())?;
-        if let Some(exact) = crate::oci::boot_capture_served::capture_boot_blocks_served(
-            Arc::clone(&content_store),
-            Arc::clone(&volume_manifest),
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
             BLOCK_SIZE,
+        )));
+
+        let pack_index_cache = Arc::new(
+            PackIndexCache::open(temp_dir.path())
+                .await
+                .context("failed to open pack index cache")?,
+        );
+
+        // Minimal clean cache — OCI ingest is write-only, no reads from S3.
+        let foyer_dir = temp_dir.path().join("foyer");
+        std::fs::create_dir_all(&foyer_dir)?;
+        let clean_cache: Arc<dyn BlockCache> = Arc::new(
+            FoyerBlockCache::open(FoyerCacheConfig {
+                memory_bytes: 4 * 1024 * 1024,
+                ssd_bytes: 16 * 1024 * 1024,
+                ssd_dir: foyer_dir,
+                direct: false,   // ephemeral CLI cache; buffered is fine
+                io_uring: false, // ephemeral CLI cache; psync avoids the idle-spin
+            })
+            .await
+            .context("failed to open block cache")?,
+        );
+
+        let metrics = Arc::new(ExportMetrics::new());
+        let flush_notify = Arc::new(Notify::const_new());
+
+        let handler = Arc::new(BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            Arc::clone(&clean_cache),
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            device_size,
+            false,
+            metrics,
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            flush_notify,
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        ));
+
+        // --- Pull + ingest OCI image ---
+        // Derive the filesystem UUID deterministically from the resolved manifest
+        // digest so that blessing the same image (same content-addressed manifest)
+        // produces a byte-for-byte identical ext4 image every time. The UUID feeds
+        // the superblock and the directory hash seed, so a random UUID would make
+        // the whole pipeline non-reproducible.
+        let uuid = deterministic_uuid(&resolved.manifest_digest());
+        let ingest_opts = IngestOptions {
+            writer_options: vec![
+                WriterOption::MaximumDiskSize(device_size as i64),
+                WriterOption::Uuid(uuid),
+                WriterOption::Journal(1024), // 4 MiB journal
+                // Align large file payloads to the dedup block grid (the volume's
+                // 128 KiB block size) so the same file produces the same blocks
+                // across images and the host's content-addressed cache + S3 packs
+                // dedup it. Only files >= one full block are aligned, bounding the
+                // padding. See dedup_probe / fsck_validity for the validation.
+                WriterOption::AlignData {
+                    align: BLOCK_SIZE,
+                    min_size: BLOCK_SIZE,
+                },
+            ],
+        };
+
+        info!("pulling and ingesting layers");
+
+        // Emit the precise boot set. Best result (ublk builds + --profile): block-
+        // level capture AFTER drain (serves the image + read-trace → exact blocks
+        // incl. ext4 metadata, ~100% coverage). The ext4 writer's fanotify+writer map
+        // (file-data only, ~79%) is the no-ublk fallback; static ELF closure is the
+        // no-profile/no-root floor. So skip the in-ingest fanotify run when we'll
+        // block-capture (avoids running the image twice).
+        let block_capture = profile && cfg!(feature = "ublk");
+        let pull_boot = crate::oci::pull::BootSet {
+            profile: profile && !block_capture,
+            scratch: bless_scratch_dir(),
+        };
+        let (resolved, mut boot_blocks) = pull_image(
+            &registry_client,
+            &image,
+            &Credentials::Anonymous,
+            resolved,
+            Arc::clone(&handler),
+            ingest_opts,
+            Some(pull_boot),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("pull failed: {e}"))?;
+
+        // --- Drain to S3 ---
+        info!("draining to S3");
+
+        crate::block::router::ExportRouter::drain_for_bless(
+            &name,
+            &cache,
+            &content_store,
+            &pack_index_cache,
+            &volume_manifest,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}")
+        })?;
+
+        // --- Save manifest as base. Index warming on fork comes from the manifest's
+        // pack list. For non-EROFS bases we also store the precise boot block list
+        // (the boot set's scattered device blocks) for the device-open precise warm —
+        // ext4 can't reorder it into a contiguous prefix the way EROFS does. ---
+        let manifest_key = format!("bases/{}", name);
+        let manifest_data = volume_manifest.read().serialize()?;
+        crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
+        let manifest_etag = publish_base(
+            &content_store,
+            &name,
+            &manifest_key,
+            manifest_data,
+            Some(cache.held_token().0),
+        )
+        .await?;
+        register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
+
+        // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
+        let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
+        if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
+            if !cmd.trim().is_empty() {
+                argv = vec!["/bin/sh".into(), "-c".into(), cmd];
+            }
+        }
+
+        // Upgrade the boot set to the EXACT block-level capture when possible: serve
+        // the just-blessed image, run the entrypoint under the isolation sandbox + a
+        // read tracer, record the device blocks the kernel actually fetched (file data
+        // AND fs metadata). This closes the ~21% metadata gap the writer-mapped set
+        // leaves. Best-effort — a no-ublk build / capture failure keeps the fallback.
+        if block_capture {
+            let opts = profiling_opts(&settings, Vec::new())?;
+            if let Some(exact) = crate::oci::boot_capture_served::capture_boot_blocks_served(
+                Arc::clone(&content_store),
+                Arc::clone(&volume_manifest),
+                device_size,
+                BLOCK_SIZE,
+                "ext4",
+                &argv,
+                &env,
+                &workdir,
+                &name,
+                &opts,
+            )
+            .await
+            {
+                info!(
+                    blocks = exact.len(),
+                    "captured exact boot blocks via block-level profiling"
+                );
+                boot_blocks = exact;
+            } else {
+                info!("block-level profiling unavailable/failed; using fallback boot set");
+            }
+        }
+
+        if !boot_blocks.is_empty() {
+            let data = crate::block::manifest::serialize_block_list(&boot_blocks);
+            content_store
+                .put_boot_set(&name, data)
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to upload boot set: {e}"))?;
+            info!(
+                blocks = boot_blocks.len(),
+                "stored precise boot set for ext4 base"
+            );
+        }
+        // Record provenance + the run command so a later `glidefs profile` can skip an
+        // unchanged base and reconstruct the entrypoint (decoupled re-profiling).
+        record_profile_sidecars(
+            &content_store,
+            &name,
+            manifest_etag.as_deref(),
             "ext4",
+            boot_blocks.len(),
             &argv,
             &env,
             &workdir,
-            &name,
-            &opts,
+            &[],
+            Some(resolved.manifest_digest().to_string()),
         )
-        .await
-        {
-            info!(blocks = exact.len(), "captured exact boot blocks via block-level profiling");
-            boot_blocks = exact;
-        } else {
-            info!("block-level profiling unavailable/failed; using fallback boot set");
-        }
-    }
+        .await?;
 
-    if !boot_blocks.is_empty() {
-        let data = crate::block::manifest::serialize_block_list(&boot_blocks);
-        content_store
-            .put_boot_set(&name, data)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to upload boot set: {e}"))?;
-        info!(blocks = boot_blocks.len(), "stored precise boot set for ext4 base");
-    }
-    // Record provenance + the run command so a later `glidefs profile` can skip an
-    // unchanged base and reconstruct the entrypoint (decoupled re-profiling).
-    record_profile_sidecars(
-        &content_store,
-        &name,
-        manifest_etag.as_deref(),
-        "ext4",
-        boot_blocks.len(),
-        &argv,
-        &env,
-        &workdir,
-        &[],
-        Some(resolved.manifest_digest().to_string()),
-    )
-    .await?;
+        let elapsed = start.elapsed();
 
-    let elapsed = start.elapsed();
+        println!("Blessed '{}' from OCI image successfully:", name);
+        println!("  Image:           {}", image_ref);
+        println!("  Layers:          {}", resolved.layers().len());
+        println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
+        println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());
+        println!("  Manifest:        manifests/{}", manifest_key);
 
-    println!("Blessed '{}' from OCI image successfully:", name);
-    println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers().len());
-    println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
-    println!("  Elapsed:         {:.1}s", elapsed.as_secs_f64());
-    println!("  Manifest:        manifests/{}", manifest_key);
-
-    Ok(())
+        Ok(())
     }
     .await;
-    drop_scratch_manifest(&content_store, &db_path, &format!("bless-oci-{}", name), outcome).await
+    drop_scratch_manifest(
+        &content_store,
+        &db_path,
+        &format!("bless-oci-{}", name),
+        outcome,
+    )
+    .await
 }
 
 /// Bless an OCI image into a **read-only EROFS** base — the correct format for
@@ -592,7 +682,11 @@ pub async fn run_bless_oci_erofs(
         Some(settings.storage.connect_timeout()),
         Some(settings.storage.request_timeout()),
     )?;
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
+    let content_store = Arc::new(ContentStore::new(
+        Arc::clone(&object_store),
+        &base,
+        Arc::clone(&cond_delete),
+    ));
 
     // --- Resolve image + estimate device size (same headroom as ext4 path) ---
     let registry_client = RegistryClient::new();
@@ -606,7 +700,9 @@ pub async fn run_bless_oci_erofs(
         .map_err(|e| anyhow::anyhow!("failed to resolve image: {e}"))?;
 
     let total_compressed: u64 = resolved.layers().iter().map(|l| l.size as u64).sum();
-    let device_size = (total_compressed * 4).max(64 * 1024 * 1024).next_power_of_two();
+    let device_size = (total_compressed * 4)
+        .max(64 * 1024 * 1024)
+        .next_power_of_two();
 
     // --- Pull every layer to a decompressed temp file (the EROFS merge needs
     // all layers seekable up front, bottom-to-top). ---
@@ -629,183 +725,222 @@ pub async fn run_bless_oci_erofs(
     // The scratch cache's manifest `manifests/{device}` is removed on every exit: it is no root once the base is published, and a
     // failed bless must not pin the packs it uploaded.
     let outcome: Result<()> = async {
-    let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
-        cache_dir: temp_dir.path().to_path_buf(),
-        device_name: format!("bless-erofs-{}", name),
-        device_size,
-        block_size: BLOCK_SIZE as usize,
-    })?);
-    crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
-    // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
-    // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
-    content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
-    cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
-    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
-        device_size, BLOCK_SIZE,
-    )));
-    let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await?);
-    let foyer_dir = temp_dir.path().join("foyer");
-    std::fs::create_dir_all(&foyer_dir)?;
-    let clean_cache: Arc<dyn BlockCache> = Arc::new(
-        FoyerBlockCache::open(FoyerCacheConfig {
-            memory_bytes: 4 * 1024 * 1024,
-            ssd_bytes: 16 * 1024 * 1024,
-            ssd_dir: foyer_dir,
-            direct: false,
-            io_uring: false,
-        })
-        .await?,
-    );
-    let handler = Arc::new(BlockHandler::new(
-        Arc::clone(&cache),
-        Arc::clone(&content_store),
-        Arc::clone(&clean_cache),
-        Arc::clone(&pack_index_cache),
-        Arc::clone(&volume_manifest),
-        device_size,
-        false,
-        Arc::new(ExportMetrics::new()),
-        Arc::new(AtomicU64::new(0f64.to_bits())),
-        Arc::new(Notify::const_new()),
-        DEFAULT_FLUSH_THRESHOLD,
-        None,
-    ));
-
-    // --- Reorder the boot working set to the front of the EROFS layout. We use
-    // the STATIC ELF-closure derivation (no execution) for the reorder even under
-    // `--profile`: the reorder's only job is layout (a contiguous boot region +
-    // the range-warm fallback / a readahead-friendly lazy tail), and the precise
-    // device-open warm comes from the EXACT block-level capture done once after
-    // drain (see below). Deriving the reorder paths statically avoids RUNNING the
-    // image a second time just to pick the layout order — one profiled run total.
-    // Empty ⇒ default DFS layout. ---
-    let uuid = deterministic_uuid(&resolved.manifest_digest());
-    let rt = tokio::runtime::Handle::current();
-    let handler_for_write = Arc::clone(&handler);
-    let scratch2 = scratch.clone();
-    let config_bytes = resolved.config().to_vec();
-    info!(profile, "deriving boot set + merging layers into EROFS");
-    let (prefetch_len, boot_paths) =
-        tokio::task::spawn_blocking(move || -> Result<(u64, Vec<String>)> {
-            let boot_paths =
-                crate::oci::boot_set::derive_boot_paths(&config_bytes, &mut layer_files);
-            if !boot_paths.is_empty() {
-                info!(count = boot_paths.len(), "boot set ready; EROFS will reorder it first");
-            }
-            let mut writer_options = vec![
-                WriterOption::Uuid(uuid),
-                // Align large file payloads to the dedup block grid (cross-image
-                // dedup); EROFS has no reserved blocks so this is always safe.
-                WriterOption::AlignData { align: BLOCK_SIZE, min_size: BLOCK_SIZE },
-                WriterOption::SpoolDir(scratch2.clone()),
-            ];
-            // The boot set is laid first and contiguously; its byte extent comes
-            // back as the prefetch length the server warms on open.
-            if !boot_paths.is_empty() {
-                writer_options.push(WriterOption::PriorityOrder(boot_paths.clone()));
-            }
-            let opts = ext4::tar_convert::ConvertOptions {
-                convert_backslash: false,
-                writer_options,
-            };
-            let (_, prefetch_len) = ext4::convert_oci_layers_to_erofs_with_prefetch(
-                &mut layer_files,
-                BlockAdapter::new(&handler_for_write, rt),
-                &opts,
-            )
-            .map_err(|e| anyhow::anyhow!("erofs conversion failed: {e}"))?;
-            Ok((prefetch_len, boot_paths))
-        })
-        .await??;
-    // Persist the boot-set extent so device open warms `[0, prefetch_len)`.
-    if prefetch_len > 0 {
-        volume_manifest.write().prefetch_len = Some(prefetch_len);
-        info!(prefetch_len, "recorded EROFS boot-set prefetch length");
-    }
-
-    // --- Drain to S3 ---
-    info!("draining to S3");
-    crate::block::router::ExportRouter::drain_for_bless(&name, &cache, &content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .map_err(|e| anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}"))?;
-
-    // --- Save manifest as base ---
-    let manifest_key = format!("bases/{}", name);
-    let manifest_data = volume_manifest.read().serialize()?;
-    crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
-
-    // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
-    let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
-    if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
-        if !cmd.trim().is_empty() {
-            argv = vec!["/bin/sh".into(), "-c".into(), cmd];
-        }
-    }
-
-    // --- Precise-coalesced warm for EROFS too: with --profile, capture the EXACT
-    // boot blocks of the reordered image (serve -t erofs + read-trace) and store
-    // them as a `.boot-set`. The reorder already made the boot set contiguous, so
-    // these coalesce into a handful of exact range GETs — cutting the range warm's
-    // over-fetch (~4.4×) while keeping its low GET count. The static closure is
-    // unioned in (read under the tracer). The manifest's `prefetch_len` stays as
-    // the range-warm fallback when no block list exists. ---
-    let mut captured = 0usize;
-    if profile {
-        let opts = profiling_opts(&settings, boot_paths.clone())?;
-        if let Some(blocks) = crate::oci::boot_capture_served::capture_boot_blocks_served(
-            Arc::clone(&content_store),
-            Arc::clone(&volume_manifest),
+        let cache = Arc::new(WriteCache::open_fresh_active(WriteCacheConfig {
+            cache_dir: temp_dir.path().to_path_buf(),
+            device_name: format!("bless-erofs-{}", name),
+            device_size,
+            block_size: BLOCK_SIZE as usize,
+        })?);
+        crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
+        // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
+        // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
+        content_store
+            .claim_base(&format!("bases/{name}"), cache.held_token().0)
+            .await
+            .map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
+        cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
             BLOCK_SIZE,
+        )));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await?);
+        let foyer_dir = temp_dir.path().join("foyer");
+        std::fs::create_dir_all(&foyer_dir)?;
+        let clean_cache: Arc<dyn BlockCache> = Arc::new(
+            FoyerBlockCache::open(FoyerCacheConfig {
+                memory_bytes: 4 * 1024 * 1024,
+                ssd_bytes: 16 * 1024 * 1024,
+                ssd_dir: foyer_dir,
+                direct: false,
+                io_uring: false,
+            })
+            .await?,
+        );
+        let handler = Arc::new(BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            Arc::clone(&clean_cache),
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            device_size,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        ));
+
+        // --- Reorder the boot working set to the front of the EROFS layout. We use
+        // the STATIC ELF-closure derivation (no execution) for the reorder even under
+        // `--profile`: the reorder's only job is layout (a contiguous boot region +
+        // the range-warm fallback / a readahead-friendly lazy tail), and the precise
+        // device-open warm comes from the EXACT block-level capture done once after
+        // drain (see below). Deriving the reorder paths statically avoids RUNNING the
+        // image a second time just to pick the layout order — one profiled run total.
+        // Empty ⇒ default DFS layout. ---
+        let uuid = deterministic_uuid(&resolved.manifest_digest());
+        let rt = tokio::runtime::Handle::current();
+        let handler_for_write = Arc::clone(&handler);
+        let scratch2 = scratch.clone();
+        let config_bytes = resolved.config().to_vec();
+        info!(profile, "deriving boot set + merging layers into EROFS");
+        let (prefetch_len, boot_paths) =
+            tokio::task::spawn_blocking(move || -> Result<(u64, Vec<String>)> {
+                let boot_paths =
+                    crate::oci::boot_set::derive_boot_paths(&config_bytes, &mut layer_files);
+                if !boot_paths.is_empty() {
+                    info!(
+                        count = boot_paths.len(),
+                        "boot set ready; EROFS will reorder it first"
+                    );
+                }
+                let mut writer_options = vec![
+                    WriterOption::Uuid(uuid),
+                    // Align large file payloads to the dedup block grid (cross-image
+                    // dedup); EROFS has no reserved blocks so this is always safe.
+                    WriterOption::AlignData {
+                        align: BLOCK_SIZE,
+                        min_size: BLOCK_SIZE,
+                    },
+                    WriterOption::SpoolDir(scratch2.clone()),
+                ];
+                // The boot set is laid first and contiguously; its byte extent comes
+                // back as the prefetch length the server warms on open.
+                if !boot_paths.is_empty() {
+                    writer_options.push(WriterOption::PriorityOrder(boot_paths.clone()));
+                }
+                let opts = ext4::tar_convert::ConvertOptions {
+                    convert_backslash: false,
+                    writer_options,
+                };
+                let (_, prefetch_len) = ext4::convert_oci_layers_to_erofs_with_prefetch(
+                    &mut layer_files,
+                    BlockAdapter::new(&handler_for_write, rt),
+                    &opts,
+                )
+                .map_err(|e| anyhow::anyhow!("erofs conversion failed: {e}"))?;
+                Ok((prefetch_len, boot_paths))
+            })
+            .await??;
+        // Persist the boot-set extent so device open warms `[0, prefetch_len)`.
+        if prefetch_len > 0 {
+            volume_manifest.write().prefetch_len = Some(prefetch_len);
+            info!(prefetch_len, "recorded EROFS boot-set prefetch length");
+        }
+
+        // --- Drain to S3 ---
+        info!("draining to S3");
+        crate::block::router::ExportRouter::drain_for_bless(
+            &name,
+            &cache,
+            &content_store,
+            &pack_index_cache,
+            &volume_manifest,
+        )
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("drain failed, refusing to upload an incomplete manifest: {e}")
+        })?;
+
+        // --- Save manifest as base ---
+        let manifest_key = format!("bases/{}", name);
+        let manifest_data = volume_manifest.read().serialize()?;
+        crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
+        let manifest_etag = publish_base(
+            &content_store,
+            &name,
+            &manifest_key,
+            manifest_data,
+            Some(cache.held_token().0),
+        )
+        .await?;
+        register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
+
+        // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
+        let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
+        if let Ok(cmd) = std::env::var("GLIDEFS_PROFILE_CMD") {
+            if !cmd.trim().is_empty() {
+                argv = vec!["/bin/sh".into(), "-c".into(), cmd];
+            }
+        }
+
+        // --- Precise-coalesced warm for EROFS too: with --profile, capture the EXACT
+        // boot blocks of the reordered image (serve -t erofs + read-trace) and store
+        // them as a `.boot-set`. The reorder already made the boot set contiguous, so
+        // these coalesce into a handful of exact range GETs — cutting the range warm's
+        // over-fetch (~4.4×) while keeping its low GET count. The static closure is
+        // unioned in (read under the tracer). The manifest's `prefetch_len` stays as
+        // the range-warm fallback when no block list exists. ---
+        let mut captured = 0usize;
+        if profile {
+            let opts = profiling_opts(&settings, boot_paths.clone())?;
+            if let Some(blocks) = crate::oci::boot_capture_served::capture_boot_blocks_served(
+                Arc::clone(&content_store),
+                Arc::clone(&volume_manifest),
+                device_size,
+                BLOCK_SIZE,
+                "erofs",
+                &argv,
+                &env,
+                &workdir,
+                &name,
+                &opts,
+            )
+            .await
+            {
+                captured = blocks.len();
+                let data = crate::block::manifest::serialize_block_list(&blocks);
+                content_store
+                    .put_boot_set(&name, data)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to upload boot set: {e}"))?;
+                info!(
+                    blocks = blocks.len(),
+                    "stored precise (coalesced) boot set for EROFS base"
+                );
+            } else {
+                info!(
+                    "EROFS block-level profiling unavailable/failed; using prefetch_len range warm"
+                );
+            }
+        }
+        // Record provenance + the run command (incl. the static reorder paths) so a
+        // later `glidefs profile` can skip an unchanged base, reconstruct the
+        // entrypoint, and union the static closure.
+        record_profile_sidecars(
+            &content_store,
+            &name,
+            manifest_etag.as_deref(),
             "erofs",
+            captured,
             &argv,
             &env,
             &workdir,
-            &name,
-            &opts,
+            &boot_paths,
+            Some(resolved.manifest_digest().to_string()),
         )
-        .await
-        {
-            captured = blocks.len();
-            let data = crate::block::manifest::serialize_block_list(&blocks);
-            content_store
-                .put_boot_set(&name, data)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to upload boot set: {e}"))?;
-            info!(blocks = blocks.len(), "stored precise (coalesced) boot set for EROFS base");
-        } else {
-            info!("EROFS block-level profiling unavailable/failed; using prefetch_len range warm");
-        }
-    }
-    // Record provenance + the run command (incl. the static reorder paths) so a
-    // later `glidefs profile` can skip an unchanged base, reconstruct the
-    // entrypoint, and union the static closure.
-    record_profile_sidecars(
-        &content_store,
-        &name,
-        manifest_etag.as_deref(),
-        "erofs",
-        captured,
-        &argv,
-        &env,
-        &workdir,
-        &boot_paths,
-        Some(resolved.manifest_digest().to_string()),
-    )
-    .await?;
+        .await?;
 
-    println!("Blessed '{}' from OCI image as read-only EROFS:", name);
-    println!("  Image:           {}", image_ref);
-    println!("  Layers:          {}", resolved.layers().len());
-    println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
-    println!("  Elapsed:         {:.1}s", start.elapsed().as_secs_f64());
-    println!("  Manifest:        manifests/{}  (mount read-only)", manifest_key);
-    Ok(())
+        println!("Blessed '{}' from OCI image as read-only EROFS:", name);
+        println!("  Image:           {}", image_ref);
+        println!("  Layers:          {}", resolved.layers().len());
+        println!("  Device size:     {:.1} MB", device_size as f64 / 1e6);
+        println!("  Elapsed:         {:.1}s", start.elapsed().as_secs_f64());
+        println!(
+            "  Manifest:        manifests/{}  (mount read-only)",
+            manifest_key
+        );
+        Ok(())
     }
     .await;
-    drop_scratch_manifest(&content_store, &db_path, &format!("bless-erofs-{}", name), outcome).await
+    drop_scratch_manifest(
+        &content_store,
+        &db_path,
+        &format!("bless-erofs-{}", name),
+        outcome,
+    )
+    .await
 }
 
 /// Bless an OCI image as **content-addressed layers** (layers survive).
@@ -870,16 +1005,27 @@ pub async fn run_bless_oci_layered(
 
     for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
-        crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name)
-            .await
-            .with_context(|| format!("hold layer {}", layer.digest))?;
+        crate::oci::layer_store::hold_layer_for_publish(
+            &object_store,
+            &db_path,
+            &layer.digest,
+            &name,
+        )
+        .await
+        .with_context(|| format!("hold layer {}", layer.digest))?;
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await
                 .with_context(|| format!("pull layer {}", layer.digest))?;
-        let stored = ensure_layer_stored(&object_store, &db_path, &layer.digest, decompressed, Arc::clone(&cond_delete))
-            .await
-            .with_context(|| format!("store layer {}", layer.digest))?;
+        let stored = ensure_layer_stored(
+            &object_store,
+            &db_path,
+            &layer.digest,
+            decompressed,
+            Arc::clone(&cond_delete),
+        )
+        .await
+        .with_context(|| format!("store layer {}", layer.digest))?;
         if stored.already_present {
             reused += 1;
         }
@@ -898,7 +1044,8 @@ pub async fn run_bless_oci_layered(
     put_image_descriptor(&object_store, &db_path, &name, &descriptor)
         .await
         .context("write image descriptor")?;
-    crate::oci::layer_store::release_layers(&object_store, &db_path, &descriptor.layers, &name).await;
+    crate::oci::layer_store::release_layers(&object_store, &db_path, &descriptor.layers, &name)
+        .await;
 
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
@@ -916,20 +1063,40 @@ pub async fn run_bless_oci_layered(
 mod tests {
     use super::*;
     use crate::block::block_map::{blake3_128, decompress_block};
-    use crate::block::pack::{extract_block, lookup_block_in_index, parse_pack_index, PackId};
+    use crate::block::pack::{PackId, extract_block, lookup_block_in_index, parse_pack_index};
+    use object_store::ObjectStore;
     use object_store::memory::InMemory;
     use object_store::path::Path as ObjectPath;
-    use object_store::ObjectStore;
 
     /// A base name the router refuses is refused by the CLI bless (one rule, `key_grammar::vol_name_admitted`).
     #[test]
     fn a_name_the_router_refuses_is_refused_by_cli_bless() {
-        for name in ["h", "p", "manifests", "ix", "gc.pass", "x.boot-set", "bless-oci-x", "", "a/b", ".a"] {
-            assert!(crate::block::router::validate_export_name(name).is_err(), "{name}: the router refuses it");
-            assert!(check_base_name(name).is_err(), "{name}: CLI bless must refuse it too");
+        for name in [
+            "h",
+            "p",
+            "manifests",
+            "ix",
+            "gc.pass",
+            "x.boot-set",
+            "bless-oci-x",
+            "",
+            "a/b",
+            ".a",
+        ] {
+            assert!(
+                crate::block::router::validate_export_name(name).is_err(),
+                "{name}: the router refuses it"
+            );
+            assert!(
+                check_base_name(name).is_err(),
+                "{name}: CLI bless must refuse it too"
+            );
         }
         for name in ["alpine", "ubuntu-22.04", "ixx", "base_1"] {
-            assert!(crate::block::router::validate_export_name(name).is_ok(), "{name}");
+            assert!(
+                crate::block::router::validate_export_name(name).is_ok(),
+                "{name}"
+            );
             assert!(check_base_name(name).is_ok(), "{name}");
         }
     }
@@ -971,11 +1138,18 @@ mod tests {
             content_store.base_path(),
         ));
 
-        let (volume_manifest, stats) =
-            store_ext4_stream(&content_store, std::io::Cursor::new(image_data.to_vec()), device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0))
-                .await?;
+        let (volume_manifest, stats) = store_ext4_stream(
+            &content_store,
+            std::io::Cursor::new(image_data.to_vec()),
+            device_size,
+            crate::block::block_map::COMPRESSION_BLESS,
+            &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), 0, 0),
+        )
+        .await?;
 
-        content_store.publish_base(&format!("bases/{}", name), volume_manifest.serialize()?).await?;
+        content_store
+            .publish_base(&format!("bases/{}", name), volume_manifest.serialize()?)
+            .await?;
 
         Ok(stats)
     }
@@ -1042,14 +1216,26 @@ mod tests {
             .unwrap(),
         );
         cache.write_base_packs(); // a bless writes a base: `chunks/` packs, no head
-        let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK_SIZE)));
+        let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
+            device_size,
+            BLOCK_SIZE,
+        )));
         let pic = Arc::new(PackIndexCache::open(temp.path()).await.unwrap());
-        let clean: Arc<dyn BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+        let clean: Arc<dyn BlockCache> =
+            Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let handler = Arc::new(BlockHandler::new(
-            Arc::clone(&cache), Arc::clone(&cs), Arc::clone(&clean), Arc::clone(&pic),
-            Arc::clone(&vm), device_size, false, Arc::new(ExportMetrics::new()),
-            Arc::new(AtomicU64::new(0f64.to_bits())), Arc::new(Notify::const_new()),
-            DEFAULT_FLUSH_THRESHOLD, None,
+            Arc::clone(&cache),
+            Arc::clone(&cs),
+            Arc::clone(&clean),
+            Arc::clone(&pic),
+            Arc::clone(&vm),
+            device_size,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
         ));
 
         // Two overlay layers → merged EROFS, written into the volume.
@@ -1075,43 +1261,65 @@ mod tests {
                 convert_backslash: false,
                 writer_options: vec![
                     WriterOption::Uuid([5u8; 16]),
-                    WriterOption::AlignData { align: BLOCK_SIZE, min_size: BLOCK_SIZE },
+                    WriterOption::AlignData {
+                        align: BLOCK_SIZE,
+                        min_size: BLOCK_SIZE,
+                    },
                 ],
             };
             let mut layers = vec![Cursor::new(l0), Cursor::new(l1)];
-            ext4::convert_oci_layers_to_erofs(
-                &mut layers, BlockAdapter::new(&hw, rt), &opts,
-            ).unwrap();
-        }).await.unwrap();
+            ext4::convert_oci_layers_to_erofs(&mut layers, BlockAdapter::new(&hw, rt), &opts)
+                .unwrap();
+        })
+        .await
+        .unwrap();
 
         // Drain to S3 + persist manifest, then read back the EROFS superblock
         // through a fresh cold handler over the same store.
         for _ in 0..100 {
             let s = cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
-            if s.blocks_claimed == 0 { break; }
+            if s.blocks_claimed == 0 {
+                break;
+            }
         }
         let manifest_data = vm.read().serialize().unwrap();
-        cs.seed_manifest("bases/erofs-test", manifest_data).await.unwrap();
+        cs.seed_manifest("bases/erofs-test", manifest_data)
+            .await
+            .unwrap();
 
         let cold_temp = tempfile::TempDir::new().unwrap();
         let cold_cache = Arc::new(
             WriteCache::open_fresh_active(WriteCacheConfig {
                 cache_dir: cold_temp.path().to_path_buf(),
                 device_name: "erofs-cold".into(),
-                device_size, block_size: BLOCK_SIZE as usize,
-            }).unwrap(),
+                device_size,
+                block_size: BLOCK_SIZE as usize,
+            })
+            .unwrap(),
         );
-        let cold_clean: Arc<dyn BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+        let cold_clean: Arc<dyn BlockCache> =
+            Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
         let cold = Arc::new(BlockHandler::new(
-            cold_cache, Arc::clone(&cs), cold_clean,
+            cold_cache,
+            Arc::clone(&cs),
+            cold_clean,
             Arc::new(PackIndexCache::open(cold_temp.path()).await.unwrap()),
-            Arc::clone(&vm), device_size, true, Arc::new(ExportMetrics::new()),
-            Arc::new(AtomicU64::new(0f64.to_bits())), Arc::new(Notify::const_new()),
-            DEFAULT_FLUSH_THRESHOLD, None,
+            Arc::clone(&vm),
+            device_size,
+            true,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
         ));
         // EROFS superblock magic lives at byte 1024 (block 0).
         let blk0 = cold.read(0, BLOCK_SIZE).await.unwrap();
-        assert_eq!(&blk0[1024..1028], &[0xe2, 0xe1, 0xf5, 0xe0], "served EROFS magic");
+        assert_eq!(
+            &blk0[1024..1028],
+            &[0xe2, 0xe1, 0xf5, 0xe0],
+            "served EROFS magic"
+        );
     }
 
     #[tokio::test]
@@ -1162,8 +1370,7 @@ mod tests {
             let original_block = &image[original_start..original_start + BLOCK_SIZE as usize];
 
             // Extract and decompress the block from pack
-            let compressed =
-                extract_block(&pack_bytes, entry.offset, entry.comp_length).unwrap();
+            let compressed = extract_block(&pack_bytes, entry.offset, entry.comp_length).unwrap();
             let decompressed = decompress_block(compressed).unwrap();
 
             assert_eq!(blake3_128(&decompressed), entry.hash);
@@ -1316,24 +1523,18 @@ mod tests {
 
             for (&chunk_idx, entry) in &vm.chunks {
                 for &pack_id in &entry.packs {
-                    let pack_bytes =
-                        fetch_pack_bytes(&store, "test", chunk_idx, pack_id).await;
+                    let pack_bytes = fetch_pack_bytes(&store, "test", chunk_idx, pack_id).await;
                     let index = parse_pack_index(&pack_bytes).unwrap();
 
                     for pie in &index.entries {
-                        let block_index = chunk_idx as usize
-                            * vm.blocks_per_chunk() as usize
+                        let block_index = chunk_idx as usize * vm.blocks_per_chunk() as usize
                             + pie.chunk_offset as usize;
                         let original_start = block_index * BLOCK_SIZE as usize;
                         let original_block =
                             &image[original_start..original_start + BLOCK_SIZE as usize];
 
-                        let compressed = extract_block(
-                            &pack_bytes,
-                            pie.offset,
-                            pie.comp_length,
-                        )
-                        .unwrap();
+                        let compressed =
+                            extract_block(&pack_bytes, pie.offset, pie.comp_length).unwrap();
                         let decompressed = decompress_block(compressed).unwrap();
                         assert_eq!(
                             &decompressed[..],
@@ -1372,12 +1573,10 @@ mod tests {
 
         // Look up each block by chunk_offset and verify data
         for offset in 0..4u32 {
-            let (hash, pack_offset, comp_length) =
-                lookup_block_in_index(&index.entries, offset)
-                    .unwrap_or_else(|| panic!("block at chunk_offset {} not found", offset));
+            let (hash, pack_offset, comp_length) = lookup_block_in_index(&index.entries, offset)
+                .unwrap_or_else(|| panic!("block at chunk_offset {} not found", offset));
 
-            let compressed =
-                extract_block(&pack_bytes, pack_offset, comp_length).unwrap();
+            let compressed = extract_block(&pack_bytes, pack_offset, comp_length).unwrap();
             let decompressed = decompress_block(compressed).unwrap();
 
             assert_eq!(blake3_128(&decompressed), hash);
@@ -1391,27 +1590,52 @@ mod tests {
     async fn a_scratch_manifest_that_cannot_be_removed_fails_a_successful_bless() {
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new("bless-oci-"));
-        let cs = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
-        cs.put_manifest("bless-oci-x", b"scratch".to_vec(), None).await.unwrap();
+        let cs =
+            ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        cs.put_manifest("bless-oci-x", b"scratch".to_vec(), None)
+            .await
+            .unwrap();
         let before = count(Leak::ScratchManifest);
         let r = drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await;
-        assert!(r.is_err(), "a root left in the pool behind a success is a failure");
-        let r2 = drop_scratch_manifest(&cs, "db", "bless-oci-x", Err::<(), _>(anyhow::anyhow!("the bless failed"))).await;
-        assert_eq!(r2.unwrap_err().to_string(), "the bless failed", "the bless's own error stands");
+        assert!(
+            r.is_err(),
+            "a root left in the pool behind a success is a failure"
+        );
+        let r2 = drop_scratch_manifest(
+            &cs,
+            "db",
+            "bless-oci-x",
+            Err::<(), _>(anyhow::anyhow!("the bless failed")),
+        )
+        .await;
+        assert_eq!(
+            r2.unwrap_err().to_string(),
+            "the bless failed",
+            "the bless's own error stands"
+        );
         assert!(count(Leak::ScratchManifest) >= before + 2);
         fail.heal();
-        drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await.unwrap();
-        assert!(!cs.head_manifest("bless-oci-x").await.unwrap(), "removed once the store heals");
+        drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(()))
+            .await
+            .unwrap();
+        assert!(
+            !cs.head_manifest("bless-oci-x").await.unwrap(),
+            "removed once the store heals"
+        );
     }
 
     /// A sidecar that does not land fails the bless.
     #[tokio::test]
     async fn a_sidecar_that_does_not_land_fails_the_bless() {
         use crate::failloud::{Leak, count};
-        let store = Arc::new(PutFailing { inner: InMemory::new() });
+        let store = Arc::new(PutFailing {
+            inner: InMemory::new(),
+        });
         let cs = ContentStore::new_for_test(store as Arc<dyn ObjectStore>, "db/exports/pfx");
         let before = count(Leak::Sidecar);
-        let r = record_profile_sidecars(&cs, "base", Some("fp"), "ext4", 0, &[], &[], "/", &[], None).await;
+        let r =
+            record_profile_sidecars(&cs, "base", Some("fp"), "ext4", 0, &[], &[], "/", &[], None)
+                .await;
         assert!(r.is_err(), "the runspec could not be written");
         assert!(count(Leak::Sidecar) > before);
     }
@@ -1428,28 +1652,55 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl ObjectStore for PutFailing {
-        async fn put_opts(&self, _: &ObjectPath, _: object_store::PutPayload, _: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
-            Err(object_store::Error::Generic { store: "PutFailing", source: Box::new(std::io::Error::other("simulated put failure")) })
+        async fn put_opts(
+            &self,
+            _: &ObjectPath,
+            _: object_store::PutPayload,
+            _: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            Err(object_store::Error::Generic {
+                store: "PutFailing",
+                source: Box::new(std::io::Error::other("simulated put failure")),
+            })
         }
-        async fn put_multipart_opts(&self, l: &ObjectPath, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        async fn put_multipart_opts(
+            &self,
+            l: &ObjectPath,
+            o: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
             self.inner.put_multipart_opts(l, o).await
         }
-        async fn get_opts(&self, l: &ObjectPath, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        async fn get_opts(
+            &self,
+            l: &ObjectPath,
+            o: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
             self.inner.get_opts(l, o).await
         }
         async fn delete(&self, l: &ObjectPath) -> object_store::Result<()> {
             self.inner.delete(l).await
         }
-        fn list(&self, p: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        fn list(
+            &self,
+            p: Option<&ObjectPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
             self.inner.list(p)
         }
-        async fn list_with_delimiter(&self, p: Option<&ObjectPath>) -> object_store::Result<object_store::ListResult> {
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&ObjectPath>,
+        ) -> object_store::Result<object_store::ListResult> {
             self.inner.list_with_delimiter(p).await
         }
         async fn copy(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
             self.inner.copy(a, b).await
         }
-        async fn copy_if_not_exists(&self, a: &ObjectPath, b: &ObjectPath) -> object_store::Result<()> {
+        async fn copy_if_not_exists(
+            &self,
+            a: &ObjectPath,
+            b: &ObjectPath,
+        ) -> object_store::Result<()> {
             self.inner.copy_if_not_exists(a, b).await
         }
     }

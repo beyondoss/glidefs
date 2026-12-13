@@ -17,12 +17,14 @@ use tempfile::TempDir;
 
 use glidefs::block::cache::BlockCache;
 use glidefs::block::content_store::ContentStore;
-use glidefs::block::live_count::{SnapshotSizeError, backfill_live_counts, snapshot_stored_bytes, stored_bytes_exact};
+use glidefs::block::live_count::{
+    SnapshotSizeError, backfill_live_counts, snapshot_stored_bytes, stored_bytes_exact,
+};
 use glidefs::block::pack_index_cache::PackIndexCache;
+use glidefs::block::state::Active;
 use glidefs::block::volume_manifest::VolumeManifest;
 use glidefs::block::write_cache::WriteCache;
 use glidefs::block::write_cache::compact::compact_if_needed;
-use glidefs::block::state::Active;
 
 use super::create_test_cache;
 
@@ -56,8 +58,15 @@ async fn oracle_live_blocks(cs: &ContentStore, vm: &Vm) -> u64 {
 async fn assert_stored(cs: &ContentStore, vm: &Vm, expect_blocks: u64, ctx: &str) {
     let oracle = oracle_live_blocks(cs, vm).await;
     let got = vm.read().stored_bytes();
-    assert_eq!(oracle, expect_blocks, "{ctx}: oracle disagrees with the model");
-    assert_eq!(got, Some(oracle * BS as u64), "{ctx}: stored_bytes != oracle x block_size");
+    assert_eq!(
+        oracle, expect_blocks,
+        "{ctx}: oracle disagrees with the model"
+    );
+    assert_eq!(
+        got,
+        Some(oracle * BS as u64),
+        "{ctx}: stored_bytes != oracle x block_size"
+    );
 }
 
 fn block(seed: u8) -> Vec<u8> {
@@ -161,7 +170,13 @@ async fn fork_counts_inherited_chunks_and_diverges_independently() {
     write(&fork, 1, &vec![0u8; BS]);
     write(&fork, 5, &block(201));
     flush(&fork, &fork_cs, &fork_pic, &fork_vm).await;
-    assert_stored(&fork_cs, &fork_vm, 5, "fork after divergence (5 - 1 zeroed + 1 new)").await;
+    assert_stored(
+        &fork_cs,
+        &fork_vm,
+        5,
+        "fork after divergence (5 - 1 zeroed + 1 new)",
+    )
+    .await;
 
     // The base is untouched.
     assert_stored(&cs, &base_vm, 5, "base unaffected by fork").await;
@@ -182,13 +197,27 @@ async fn compaction_preserves_count_and_tombstones() {
         flush(&cache, &cs, &pic, &vm).await;
     }
     let before = oracle_live_blocks(&cs, &vm).await;
-    assert_eq!(vm.read().stored_bytes(), Some(before * BS as u64), "before compaction");
+    assert_eq!(
+        vm.read().stored_bytes(),
+        Some(before * BS as u64),
+        "before compaction"
+    );
     assert!(vm.read().chunk_pack_ids(0).unwrap().len() > 16);
 
     let compact_cc: Arc<dyn BlockCache> = cc.clone();
-    let results = compact_if_needed(16, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
-        .await
-        .unwrap();
+    let results = compact_if_needed(
+        16,
+        0.5,
+        0,
+        &HashMap::new(),
+        &cs,
+        &pic,
+        &vm,
+        &compact_cc,
+        &glidefs::block::write_cache::compact::test_namer("test"),
+    )
+    .await
+    .unwrap();
     assert!(!results.is_empty(), "compaction should have run");
     assert_eq!(vm.read().chunk_pack_ids(0).unwrap().len(), 1);
 
@@ -220,7 +249,17 @@ async fn flush_racing_compaction_keeps_count_exact() {
         let no_idle = HashMap::new();
         let test_owner = glidefs::block::write_cache::compact::test_namer("test");
         let (compacted, flushed) = tokio::join!(
-            compact_if_needed(16, 0.5, 0, &no_idle, &cs, &pic, &vm, &compact_cc, &test_owner),
+            compact_if_needed(
+                16,
+                0.5,
+                0,
+                &no_idle,
+                &cs,
+                &pic,
+                &vm,
+                &compact_cc,
+                &test_owner
+            ),
             async {
                 for _ in 0..yields {
                     tokio::task::yield_now().await;
@@ -245,7 +284,8 @@ async fn flush_racing_compaction_keeps_count_exact() {
 async fn counts_persist_through_manifest_sync() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, _cc, _m) = create_test_cache(&dir, "sb-persist", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, _cc, _m) =
+        create_test_cache(&dir, "sb-persist", Arc::clone(&s3)).await;
     for i in 0..7 {
         write(&cache, i, &block(i as u8 + 1));
     }
@@ -266,7 +306,8 @@ async fn counts_persist_through_manifest_sync() {
 async fn backfill_recovers_unknown_counts() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, _cc, _m) = create_test_cache(&dir, "sb-backfill", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, _cc, _m) =
+        create_test_cache(&dir, "sb-backfill", Arc::clone(&s3)).await;
     for i in 0..6 {
         write(&cache, i, &block(i as u8 + 1));
     }
@@ -283,7 +324,11 @@ async fn backfill_recovers_unknown_counts() {
     for e in vm.write().chunks.values_mut() {
         e.live_blocks = None;
     }
-    assert_eq!(vm.read().stored_bytes(), None, "unknown counts give no figure, not a smaller one");
+    assert_eq!(
+        vm.read().stored_bytes(),
+        None,
+        "unknown counts give no figure, not a smaller one"
+    );
     assert_eq!(vm.read().unknown_live_chunks().len(), 2);
 
     // Cold caches: the backfill must read indexes itself.
@@ -330,12 +375,33 @@ async fn random_ops_match_model_and_oracle() {
                 op => {
                     flush(&cache, &cs, &pic, &vm).await;
                     for (b, nz) in pending.drain() {
-                        if nz { live.insert(b); } else { live.remove(&b); }
+                        if nz {
+                            live.insert(b);
+                        } else {
+                            live.remove(&b);
+                        }
                     }
                     if op == 5 {
-                        let _ = compact_if_needed(2, 0.5, 0, &HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
+                        let _ = compact_if_needed(
+                            2,
+                            0.5,
+                            0,
+                            &HashMap::new(),
+                            &cs,
+                            &pic,
+                            &vm,
+                            &compact_cc,
+                            &glidefs::block::write_cache::compact::test_namer("test"),
+                        )
+                        .await;
                     }
-                    assert_stored(&cs, &vm, live.len() as u64, &format!("seed {seed} step {step}")).await;
+                    assert_stored(
+                        &cs,
+                        &vm,
+                        live.len() as u64,
+                        &format!("seed {seed} step {step}"),
+                    )
+                    .await;
                 }
             }
         }
@@ -380,7 +446,8 @@ async fn flush_with_a_cold_index_cache_keeps_an_exact_count() {
 async fn flush_fails_instead_of_dropping_the_count_when_an_index_is_unavailable() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let (cache, cs, pic, vm, _cc, _m) = create_test_cache(&dir, "sb-missing", Arc::clone(&s3)).await;
+    let (cache, cs, pic, vm, _cc, _m) =
+        create_test_cache(&dir, "sb-missing", Arc::clone(&s3)).await;
     for i in 0..3 {
         write(&cache, i, &block(i as u8 + 1));
     }
@@ -391,8 +458,15 @@ async fn flush_fails_instead_of_dropping_the_count_when_an_index_is_unavailable(
     s3.delete(&pack_key(0, before.packs[0])).await.unwrap();
     let (cold, _keep) = fresh_index_cache().await;
     write(&cache, 5, &block(50));
-    assert!(cache.flush_to_s3(&cs, &cold, &vm).await.is_err(), "the flush must fail, not guess");
-    assert_eq!(vm.read().chunks[&0], before, "pack list and known count untouched");
+    assert!(
+        cache.flush_to_s3(&cs, &cold, &vm).await.is_err(),
+        "the flush must fail, not guess"
+    );
+    assert_eq!(
+        vm.read().chunks[&0],
+        before,
+        "pack list and known count untouched"
+    );
 }
 
 /// The figure the API gives is exact while chunks are unknown (computed from
@@ -453,13 +527,26 @@ impl std::fmt::Display for GateStore {
 
 #[async_trait::async_trait]
 impl ObjectStore for GateStore {
-    async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+    async fn put_opts(
+        &self,
+        l: &object_store::path::Path,
+        p: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
         self.inner.put_opts(l, p, o).await
     }
-    async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+    async fn put_multipart_opts(
+        &self,
+        l: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
         self.inner.put_multipart_opts(l, o).await
     }
-    async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+    async fn get_opts(
+        &self,
+        l: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
         use std::sync::atomic::Ordering::SeqCst;
         let now = self.inflight.fetch_add(1, SeqCst) + 1;
         self.peak.fetch_max(now, SeqCst);
@@ -471,16 +558,30 @@ impl ObjectStore for GateStore {
     async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
         self.inner.delete(l).await
     }
-    fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         self.inner.list(p)
     }
-    async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
         self.inner.list_with_delimiter(p).await
     }
-    async fn copy(&self, f: &object_store::path::Path, t: &object_store::path::Path) -> object_store::Result<()> {
+    async fn copy(
+        &self,
+        f: &object_store::path::Path,
+        t: &object_store::path::Path,
+    ) -> object_store::Result<()> {
         self.inner.copy(f, t).await
     }
-    async fn copy_if_not_exists(&self, f: &object_store::path::Path, t: &object_store::path::Path) -> object_store::Result<()> {
+    async fn copy_if_not_exists(
+        &self,
+        f: &object_store::path::Path,
+        t: &object_store::path::Path,
+    ) -> object_store::Result<()> {
         self.inner.copy_if_not_exists(f, t).await
     }
 }
@@ -517,11 +618,18 @@ async fn backfill_across_many_exports_is_globally_bounded() {
     let (cold, _keep) = fresh_index_cache().await;
     gate.peak.store(0, std::sync::atomic::Ordering::SeqCst);
 
-    let results = futures::future::join_all(exports.iter().map(|m| stored_bytes_exact(m, &cs, &cold))).await;
+    let results =
+        futures::future::join_all(exports.iter().map(|m| stored_bytes_exact(m, &cs, &cold))).await;
     assert!(results.iter().all(|r| *r == Some(truth * BS as u64)));
     let peak = gate.peak.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(peak >= 2, "the test must actually overlap fetches (peak {peak})");
-    assert!(peak <= MAX_CONCURRENT_CHUNKS, "peak {peak} index fetches exceeds the global cap {MAX_CONCURRENT_CHUNKS}");
+    assert!(
+        peak >= 2,
+        "the test must actually overlap fetches (peak {peak})"
+    );
+    assert!(
+        peak <= MAX_CONCURRENT_CHUNKS,
+        "peak {peak} index fetches exceeds the global cap {MAX_CONCURRENT_CHUNKS}"
+    );
 }
 
 /// A snapshot is sized from its own manifest, as it was when taken, whatever
@@ -547,20 +655,33 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
 
     let (cold, _keep) = fresh_index_cache().await;
     assert_eq!(
-        snapshot_stored_bytes(&cs, &cold, "sb-snap", 0x7e57u128, snap).await.unwrap(),
+        snapshot_stored_bytes(&cs, &cold, "sb-snap", 0x7e57u128, snap)
+            .await
+            .unwrap(),
         Some(5 * BS as u64),
         "the snapshot keeps its own figure"
     );
 
     // A snapshot manifest written before counts existed: computed from the indexes.
-    let data = cs.get_snapshot("sb-snap", 0x7e57u128, snap).await.unwrap().unwrap();
+    let data = cs
+        .get_snapshot("sb-snap", 0x7e57u128, snap)
+        .await
+        .unwrap()
+        .unwrap();
     let mut legacy = VolumeManifest::deserialize(&data).unwrap();
     for e in legacy.chunks.values_mut() {
         e.live_blocks = None;
     }
-    cs.put_snapshot("sb-snap", 0x7e57u128, 777, legacy.serialize().unwrap()).await.unwrap();
+    cs.put_snapshot("sb-snap", 0x7e57u128, 777, legacy.serialize().unwrap())
+        .await
+        .unwrap();
     let (cold2, _keep2) = fresh_index_cache().await;
-    assert_eq!(snapshot_stored_bytes(&cs, &cold2, "sb-snap", 0x7e57u128, 777).await.unwrap(), Some(5 * BS as u64));
+    assert_eq!(
+        snapshot_stored_bytes(&cs, &cold2, "sb-snap", 0x7e57u128, 777)
+            .await
+            .unwrap(),
+        Some(5 * BS as u64)
+    );
 
     // Absent snapshot.
     assert!(matches!(
@@ -572,5 +693,10 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
     let packs = legacy.chunks[&0].packs.clone();
     s3.delete(&pack_key(0, packs[0])).await.unwrap();
     let (cold3, _keep3) = fresh_index_cache().await;
-    assert_eq!(snapshot_stored_bytes(&cs, &cold3, "sb-snap", 0x7e57u128, 777).await.unwrap(), None);
+    assert_eq!(
+        snapshot_stored_bytes(&cs, &cold3, "sb-snap", 0x7e57u128, 777)
+            .await
+            .unwrap(),
+        None
+    );
 }

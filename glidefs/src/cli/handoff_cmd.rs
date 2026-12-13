@@ -23,10 +23,8 @@ use tokio::net::UnixStream;
 use crate::handoff::protocol::ctl_wire::{
     REQUEST_HANDOFF as CONTROL_REQUEST_HANDOFF,
     REQUEST_HANDOFF_DRY_RUN as CONTROL_REQUEST_HANDOFF_DRY_RUN,
-    RESPONSE_ACCEPTED as CONTROL_RESPONSE_ACCEPTED,
-    RESPONSE_FAILED as CONTROL_RESPONSE_FAILED,
-    RESPONSE_OK as CONTROL_RESPONSE_OK,
-    RESPONSE_BUSY as CONTROL_RESPONSE_BUSY,
+    RESPONSE_ACCEPTED as CONTROL_RESPONSE_ACCEPTED, RESPONSE_BUSY as CONTROL_RESPONSE_BUSY,
+    RESPONSE_FAILED as CONTROL_RESPONSE_FAILED, RESPONSE_OK as CONTROL_RESPONSE_OK,
     RESPONSE_UNSUPPORTED as CONTROL_RESPONSE_UNSUPPORTED,
 };
 
@@ -57,7 +55,10 @@ pub async fn run(socket: PathBuf, dry_run: bool, timeout: Duration) -> Result<()
 
     match response[0] {
         CONTROL_RESPONSE_ACCEPTED => {
-            println!("handoff accepted; waiting up to {}s for the outcome", timeout.as_secs());
+            println!(
+                "handoff accepted; waiting up to {}s for the outcome",
+                timeout.as_secs()
+            );
             wait_for_outcome(&mut stream, dry_run, timeout).await
         }
         CONTROL_RESPONSE_BUSY => {
@@ -84,7 +85,11 @@ pub mod wire {
 /// Read the daemon's verdict. Every way this can fail to produce a clear "ok"
 /// is an error: the caller (a deploy gate) must not proceed on a guess.
 async fn wait_for_outcome(stream: &mut UnixStream, dry_run: bool, timeout: Duration) -> Result<()> {
-    let what = if dry_run { "handoff dry run" } else { "handoff" };
+    let what = if dry_run {
+        "handoff dry run"
+    } else {
+        "handoff"
+    };
     let mut verdict = Vec::new();
     match tokio::time::timeout(timeout, stream.read_to_end(&mut verdict)).await {
         Err(_) => anyhow::bail!(

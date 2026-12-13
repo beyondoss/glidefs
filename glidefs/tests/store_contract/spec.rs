@@ -116,31 +116,59 @@ pub enum Cond {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    Put { key: Key, val: Val, cond: Cond },
-    Get { key: Key },
-    GetRange { key: Key, start: usize, end: usize },
-    Head { key: Key },
-    Delete { key: Key },
-    DeleteIfMatch { key: Key, etag: String },
+    Put {
+        key: Key,
+        val: Val,
+        cond: Cond,
+    },
+    Get {
+        key: Key,
+    },
+    GetRange {
+        key: Key,
+        start: usize,
+        end: usize,
+    },
+    Head {
+        key: Key,
+    },
+    Delete {
+        key: Key,
+    },
+    DeleteIfMatch {
+        key: Key,
+        etag: String,
+    },
     /// Keys whose group is `group` (the prefix `base/{group}/`), or every key (`None`: the prefix `base/`).
-    List { group: Option<u8> },
+    List {
+        group: Option<u8>,
+    },
     /// One key of a LIST's answer (C8a): is it present? Made by the checker from a `List`, never by a client.
-    Probe { key: Key },
+    Probe {
+        key: Key,
+    },
 }
 
 /// What a call answered. `Ambiguous` (an error that does not say whether the call applied) is [`Outcome::Ambiguous`], not a reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
-    PutOk { etag: String },
+    PutOk {
+        etag: String,
+    },
     AlreadyExists,
     /// A create-only `AlreadyExists` that no DELETE of the key can explain (C14): made by the checker from an `AlreadyExists` under
     /// `conflict_409`, never by a store. It is strict: the key exists.
     ExistsNoDelete,
     Precondition,
     NotFound,
-    Got { val: Val, etag: String },
+    Got {
+        val: Val,
+        etag: String,
+    },
     Range(Vec<u8>),
-    Head { etag: String },
+    Head {
+        etag: String,
+    },
     Deleted,
     CondDeleted(bool),
     Listed(Vec<Key>),
@@ -213,7 +241,13 @@ impl Obj {
             return if x == e { Tri::Yes } else { Tri::No };
         }
         match (book.val_of(e), bound.get(e)) {
-            (Some(v), _) | (None, Some(&v)) => if v == self.val { Tri::Yes } else { Tri::No },
+            (Some(v), _) | (None, Some(&v)) => {
+                if v == self.val {
+                    Tri::Yes
+                } else {
+                    Tri::No
+                }
+            }
             (None, None) => Tri::Maybe,
         }
     }
@@ -237,15 +271,38 @@ pub struct State {
 
 impl State {
     pub fn with_vals(vals: &[(Key, Val)]) -> State {
-        State { objs: vals.iter().map(|(k, v)| (*k, Obj { val: *v, etag: None })).collect(), bound: BTreeMap::new() }
+        State {
+            objs: vals
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        *k,
+                        Obj {
+                            val: *v,
+                            etag: None,
+                        },
+                    )
+                })
+                .collect(),
+            bound: BTreeMap::new(),
+        }
     }
 
     /// Does the condition of a write hold now?
     fn cond(&self, book: &EtagBook, key: Key, cond: &Cond) -> Tri {
         match cond {
             Cond::Overwrite => Tri::Yes,
-            Cond::Create | Cond::CreateMultipart => if self.objs.contains_key(&key) { Tri::No } else { Tri::Yes },
-            Cond::IfMatch(e) => self.objs.get(&key).map_or(Tri::No, |o| o.names(book, &self.bound, e)),
+            Cond::Create | Cond::CreateMultipart => {
+                if self.objs.contains_key(&key) {
+                    Tri::No
+                } else {
+                    Tri::Yes
+                }
+            }
+            Cond::IfMatch(e) => self
+                .objs
+                .get(&key)
+                .map_or(Tri::No, |o| o.names(book, &self.bound, e)),
         }
     }
 
@@ -261,9 +318,24 @@ impl State {
     /// The effect of a call whose answer was lost, if it landed (C10). Reads have none.
     pub fn applied_unobserved(&self, book: &EtagBook, op: &Op) -> State {
         match op {
-            Op::Put { key, val, cond } if self.cond(book, *key, cond) != Tri::No => self.holding(book, *key, cond).with(*key, Some(Obj { val: *val, etag: None })),
+            Op::Put { key, val, cond } if self.cond(book, *key, cond) != Tri::No => {
+                self.holding(book, *key, cond).with(
+                    *key,
+                    Some(Obj {
+                        val: *val,
+                        etag: None,
+                    }),
+                )
+            }
             Op::Delete { key } => self.with(*key, None),
-            Op::DeleteIfMatch { key, etag } if self.objs.get(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => self.bind(book, *key, etag).with(*key, None),
+            Op::DeleteIfMatch { key, etag }
+                if self
+                    .objs
+                    .get(key)
+                    .is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) =>
+            {
+                self.bind(book, *key, etag).with(*key, None)
+            }
             _ => self.clone(),
         }
     }
@@ -273,7 +345,13 @@ impl State {
     fn bind(&self, book: &EtagBook, key: Key, e: &str) -> State {
         match self.objs.get(&key) {
             Some(o) if o.names(book, &self.bound, e) == Tri::Maybe => {
-                let mut s = self.with(key, Some(Obj { val: o.val, etag: Some(e.to_string()) }));
+                let mut s = self.with(
+                    key,
+                    Some(Obj {
+                        val: o.val,
+                        etag: Some(e.to_string()),
+                    }),
+                );
                 s.bound.insert(e.to_string(), o.val);
                 s
             }
@@ -299,7 +377,13 @@ impl State {
             Tri::No => None,
             Tri::Yes => Some(self.clone()),
             Tri::Maybe => {
-                let mut s = self.with(key, Some(Obj { val: o.val, etag: Some(etag.to_string()) }));
+                let mut s = self.with(
+                    key,
+                    Some(Obj {
+                        val: o.val,
+                        etag: Some(etag.to_string()),
+                    }),
+                );
                 s.bound.insert(etag.to_string(), o.val);
                 Some(s)
             }
@@ -310,29 +394,96 @@ impl State {
     pub fn step(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, reply: &Reply) -> Vec<State> {
         let cur = |k: &Key| self.objs.get(k);
         match (op, reply) {
-            (Op::Put { key, val, cond }, Reply::PutOk { etag }) if self.cond(book, *key, cond) != Tri::No && self.holding(book, *key, cond).bound.get(etag).is_none_or(|v| v == val) => {
-                let mut s = self.holding(book, *key, cond).with(*key, Some(Obj { val: *val, etag: Some(etag.clone()) }));
+            (Op::Put { key, val, cond }, Reply::PutOk { etag })
+                if self.cond(book, *key, cond) != Tri::No
+                    && self
+                        .holding(book, *key, cond)
+                        .bound
+                        .get(etag)
+                        .is_none_or(|v| v == val) =>
+            {
+                let mut s = self.holding(book, *key, cond).with(
+                    *key,
+                    Some(Obj {
+                        val: *val,
+                        etag: Some(etag.clone()),
+                    }),
+                );
                 s.bound.insert(etag.clone(), *val);
                 vec![s]
             }
-            (Op::Put { key, cond, .. }, Reply::AlreadyExists) if matches!(cond, Cond::Create | Cond::CreateMultipart) || (cfg.conflict_409 && matches!(cond, Cond::IfMatch(_))) => self.rejected(book, cfg, op, *key, cond, true),
-            (Op::Put { key, cond, .. }, Reply::ExistsNoDelete) if matches!(cond, Cond::Create | Cond::CreateMultipart) => self.rejected(book, SpecCfg { conflict_409: false, ..cfg }, op, *key, cond, true),
-            (Op::Put { key, cond, .. }, Reply::Precondition) if matches!(cond, Cond::IfMatch(_)) => self.rejected(book, cfg, op, *key, cond, false),
-            (Op::Get { key }, Reply::Got { val, etag }) => self.shows(book, *key, Some(*val), etag).into_iter().collect(),
-            (Op::Head { key }, Reply::Head { etag }) => self.shows(book, *key, None, etag).into_iter().collect(),
-            (Op::GetRange { key, start, end }, Reply::Range(bytes)) if cur(key).is_some_and(|o| bytes[..] == body(o.val)[*start..*end]) => vec![self.clone()],
-            (Op::Get { key } | Op::Head { key } | Op::GetRange { key, .. }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
+            (Op::Put { key, cond, .. }, Reply::AlreadyExists)
+                if matches!(cond, Cond::Create | Cond::CreateMultipart)
+                    || (cfg.conflict_409 && matches!(cond, Cond::IfMatch(_))) =>
+            {
+                self.rejected(book, cfg, op, *key, cond, true)
+            }
+            (Op::Put { key, cond, .. }, Reply::ExistsNoDelete)
+                if matches!(cond, Cond::Create | Cond::CreateMultipart) =>
+            {
+                self.rejected(
+                    book,
+                    SpecCfg {
+                        conflict_409: false,
+                        ..cfg
+                    },
+                    op,
+                    *key,
+                    cond,
+                    true,
+                )
+            }
+            (Op::Put { key, cond, .. }, Reply::Precondition)
+                if matches!(cond, Cond::IfMatch(_)) =>
+            {
+                self.rejected(book, cfg, op, *key, cond, false)
+            }
+            (Op::Get { key }, Reply::Got { val, etag }) => self
+                .shows(book, *key, Some(*val), etag)
+                .into_iter()
+                .collect(),
+            (Op::Head { key }, Reply::Head { etag }) => {
+                self.shows(book, *key, None, etag).into_iter().collect()
+            }
+            (Op::GetRange { key, start, end }, Reply::Range(bytes))
+                if cur(key).is_some_and(|o| bytes[..] == body(o.val)[*start..*end]) =>
+            {
+                vec![self.clone()]
+            }
+            (Op::Get { key } | Op::Head { key } | Op::GetRange { key, .. }, Reply::NotFound)
+                if cur(key).is_none() =>
+            {
+                vec![self.clone()]
+            }
             (Op::Delete { key }, Reply::Deleted) => vec![self.with(*key, None)],
             (Op::Delete { key }, Reply::NotFound) if cur(key).is_none() => vec![self.clone()],
-            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true)) if cur(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) => vec![self.bind(book, *key, etag).with(*key, None)],
-            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false)) if cur(key).is_some_and(|o| o.names(book, &self.bound, etag) != Tri::Yes) => vec![self.clone()],
-            (Op::Probe { key }, Reply::Present(p)) if cur(key).is_some() == *p => vec![self.clone()],
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(true))
+                if cur(key).is_none_or(|o| o.names(book, &self.bound, etag) != Tri::No) =>
+            {
+                vec![self.bind(book, *key, etag).with(*key, None)]
+            }
+            (Op::DeleteIfMatch { key, etag }, Reply::CondDeleted(false))
+                if cur(key).is_some_and(|o| o.names(book, &self.bound, etag) != Tri::Yes) =>
+            {
+                vec![self.clone()]
+            }
+            (Op::Probe { key }, Reply::Present(p)) if cur(key).is_some() == *p => {
+                vec![self.clone()]
+            }
             _ => vec![],
         }
     }
 
     /// A conditional write answered with a rejection: not applied (its condition is false, or C11), or applied by the caller's own earlier attempt (C10).
-    fn rejected(&self, book: &EtagBook, cfg: SpecCfg, op: &Op, key: Key, cond: &Cond, reply_is_409: bool) -> Vec<State> {
+    fn rejected(
+        &self,
+        book: &EtagBook,
+        cfg: SpecCfg,
+        op: &Op,
+        key: Key,
+        cond: &Cond,
+        reply_is_409: bool,
+    ) -> Vec<State> {
         let c = self.cond(book, key, cond);
         let mut out = vec![];
         if c != Tri::Yes || (cfg.conflict_409 && matches!(reply_is_409, true)) {
@@ -346,7 +497,11 @@ impl State {
 
     /// C8: the keys under the prefix, ascending.
     pub fn list(&self, group: Option<u8>) -> Vec<Key> {
-        self.objs.keys().copied().filter(|k| group.is_none_or(|g| group_of(*k) == g)).collect()
+        self.objs
+            .keys()
+            .copied()
+            .filter(|k| group.is_none_or(|g| group_of(*k) == g))
+            .collect()
     }
 }
 

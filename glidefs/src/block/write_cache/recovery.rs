@@ -34,11 +34,9 @@ impl WriteCache<Recovering> {
             info!(dirty_blocks = dirty_count, "starting recovery");
 
             let inner = Arc::clone(&self.inner);
-            crate::task::spawn_blocking_named("recovery", move || {
-                inner.save_metadata()
-            })
-            .await
-            .map_err(|e| CacheError::Io(std::io::Error::other(e)))??;
+            crate::task::spawn_blocking_named("recovery", move || inner.save_metadata())
+                .await
+                .map_err(|e| CacheError::Io(std::io::Error::other(e)))??;
 
             info!("recovery complete, dirty blocks will be flushed by scheduler");
         }

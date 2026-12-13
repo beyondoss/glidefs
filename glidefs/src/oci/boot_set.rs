@@ -49,10 +49,16 @@ pub fn select_boot_paths<R: Read + Seek>(
         let timeout = std::env::var("GLIDEFS_PROFILE_TIMEOUT")
             .ok()
             .and_then(|s| s.parse().ok())
-            .map_or(std::time::Duration::from_secs(30), std::time::Duration::from_secs);
+            .map_or(
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs,
+            );
         match crate::oci::boot_capture::capture_boot_paths(config, layers, scratch, timeout) {
             Ok(captured) if !captured.is_empty() => {
-                info!(count = captured.len(), "captured boot set via runtime profiling");
+                info!(
+                    count = captured.len(),
+                    "captured boot set via runtime profiling"
+                );
                 // Union with the static closure — backstops any library the timed
                 // run happened not to open.
                 let mut seen: HashSet<String> = captured.iter().cloned().collect();
@@ -65,7 +71,9 @@ pub fn select_boot_paths<R: Read + Seek>(
                 return paths;
             }
             Ok(_) => warn!("runtime profiling captured nothing; falling back to static boot set"),
-            Err(e) => warn!(error = %e, "runtime profiling failed; falling back to static boot set"),
+            Err(e) => {
+                warn!(error = %e, "runtime profiling failed; falling back to static boot set")
+            }
         }
     }
     let _ = scratch;
@@ -81,8 +89,19 @@ const ELF_CACHE_BUDGET: u64 = 512 * 1024 * 1024;
 /// under these are buffered for ELF inspection — this bounds memory to the
 /// system toolchain (tens of MiB) rather than the whole image's data.
 const STD_DIRS: &[&str] = &[
-    "bin/", "sbin/", "usr/bin/", "usr/sbin/", "usr/local/bin/", "usr/local/sbin/", "lib/",
-    "lib32/", "lib64/", "usr/lib/", "usr/lib32/", "usr/lib64/", "usr/local/lib/",
+    "bin/",
+    "sbin/",
+    "usr/bin/",
+    "usr/sbin/",
+    "usr/local/bin/",
+    "usr/local/sbin/",
+    "lib/",
+    "lib32/",
+    "lib64/",
+    "usr/lib/",
+    "usr/lib32/",
+    "usr/lib64/",
+    "usr/local/lib/",
 ];
 
 /// Default shared-library search path for linux/amd64 (the platform `resolve`
@@ -102,8 +121,12 @@ const DEFAULT_LIB_DIRS: &[&str] = &[
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// init binaries to seed, in preference order.
-const INIT_CANDIDATES: &[&str] =
-    &["sbin/init", "usr/sbin/init", "lib/systemd/systemd", "usr/lib/systemd/systemd"];
+const INIT_CANDIDATES: &[&str] = &[
+    "sbin/init",
+    "usr/sbin/init",
+    "lib/systemd/systemd",
+    "usr/lib/systemd/systemd",
+];
 
 /// Small, always-early files worth co-locating if present (the linker cache and
 /// the systemd targets pulled in on every boot). Added as plain paths; missing
@@ -197,8 +220,11 @@ impl Index {
                         continue;
                     }
                     if let Some(base) = file.strip_prefix(".wh.") {
-                        let target =
-                            if dir.is_empty() { base.to_string() } else { format!("{dir}/{base}") };
+                        let target = if dir.is_empty() {
+                            base.to_string()
+                        } else {
+                            format!("{dir}/{base}")
+                        };
                         idx.remove_path(&target);
                         continue;
                     }
@@ -362,8 +388,13 @@ impl Index {
     fn derive_seeds(&self, cfg: &ImageConfig) -> Vec<String> {
         let mut seeds: Vec<String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for argv0 in [cfg.entrypoint.first(), cfg.cmd.first()].into_iter().flatten() {
-            let Some(real) = self.resolve_exe(argv0, cfg) else { continue };
+        for argv0 in [cfg.entrypoint.first(), cfg.cmd.first()]
+            .into_iter()
+            .flatten()
+        {
+            let Some(real) = self.resolve_exe(argv0, cfg) else {
+                continue;
+            };
             if seen.insert(real.clone()) {
                 // A non-ELF seed is a script — pull in its `#!` interpreter.
                 if !self.elf.contains_key(&real)
@@ -385,7 +416,11 @@ impl Index {
             return None;
         }
         if argv0.contains('/') {
-            let workdir = if cfg.working_dir.is_empty() { "/" } else { &cfg.working_dir };
+            let workdir = if cfg.working_dir.is_empty() {
+                "/"
+            } else {
+                &cfg.working_dir
+            };
             let abs = join_norm(norm(workdir).as_str(), argv0);
             return self.resolve_real(&abs);
         }
@@ -413,7 +448,10 @@ impl Index {
         if !bytes.starts_with(b"#!") {
             return None;
         }
-        let line_end = bytes.iter().position(|&c| c == b'\n').unwrap_or(bytes.len());
+        let line_end = bytes
+            .iter()
+            .position(|&c| c == b'\n')
+            .unwrap_or(bytes.len());
         let line = std::str::from_utf8(&bytes[2..line_end]).ok()?.trim();
         let interp = line.split_whitespace().next()?;
         self.resolve_real(interp)
@@ -421,7 +459,12 @@ impl Index {
 }
 
 /// Push a real path into the result and the BFS queue (for ELF parsing).
-fn push(result: &mut Vec<String>, seen: &mut HashSet<String>, queue: &mut VecDeque<String>, real: String) {
+fn push(
+    result: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    queue: &mut VecDeque<String>,
+    real: String,
+) {
     if seen.insert(real.clone()) {
         result.push(real.clone());
         queue.push_back(real);
@@ -458,7 +501,11 @@ fn parse_config(bytes: &[u8]) -> ImageConfig {
     let str_array = |key: &str| -> Vec<String> {
         cfg.get(key)
             .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     ImageConfig {
@@ -509,13 +556,16 @@ fn read_if_elf<R: Read>(entry: &mut R, size: u64) -> Option<Vec<u8>> {
 }
 
 fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
-    b.get(off..off + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
+    b.get(off..off + 2)
+        .map(|s| u16::from_le_bytes(s.try_into().unwrap()))
 }
 fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
-    b.get(off..off + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
-    b.get(off..off + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+    b.get(off..off + 8)
+        .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 /// Read a u64 field and narrow it to a host `usize` (fails on a corrupt/huge
 /// offset rather than truncating — these are file offsets we will index with).
@@ -595,10 +645,10 @@ fn parse_elf64(b: &[u8]) -> Option<ElfDyn> {
         let tag = rd_u64(b, e)?;
         let val = rd_u64(b, e + 8)?;
         match tag {
-            0 => break,            // DT_NULL
-            1 => needed_off.push(val), // DT_NEEDED
-            5 => strtab_va = Some(val), // DT_STRTAB
-            15 => rpath_off.push(val),  // DT_RPATH
+            0 => break,                  // DT_NULL
+            1 => needed_off.push(val),   // DT_NEEDED
+            5 => strtab_va = Some(val),  // DT_STRTAB
+            15 => rpath_off.push(val),   // DT_RPATH
             29 => runpath_off.push(val), // DT_RUNPATH
             _ => {}
         }
@@ -741,7 +791,13 @@ mod tests {
         // PT_LOAD covering the whole file (identity vaddr=offset).
         put_ph(0, 1, 0, 0, total as u64);
         // PT_INTERP
-        put_ph(2, 3, (str_off as u64) + interp_idx, 0, interp.len() as u64 + 1);
+        put_ph(
+            2,
+            3,
+            (str_off as u64) + interp_idx,
+            0,
+            interp.len() as u64 + 1,
+        );
         // PT_DYNAMIC
         put_ph(1, 2, dyn_off as u64, dyn_off as u64, dyn_size as u64);
 
@@ -802,14 +858,26 @@ mod tests {
         let elf = make_elf("/lib64/ld-linux-x86-64.so.2", &["libc.so.6", "libm.so.6"]);
         let info = parse_elf64(&elf).expect("valid elf");
         assert_eq!(info.interp.as_deref(), Some("/lib64/ld-linux-x86-64.so.2"));
-        assert_eq!(info.needed, vec!["libc.so.6".to_string(), "libm.so.6".to_string()]);
+        assert_eq!(
+            info.needed,
+            vec!["libc.so.6".to_string(), "libm.so.6".to_string()]
+        );
     }
 
     #[test]
     fn join_norm_resolves_dotdot_and_absolute() {
-        assert_eq!(join_norm("usr/lib/x86_64-linux-gnu", "libc.so.6"), "usr/lib/x86_64-linux-gnu/libc.so.6");
-        assert_eq!(join_norm("lib64", "../lib/x86_64-linux-gnu/libc.so.6"), "lib/x86_64-linux-gnu/libc.so.6");
-        assert_eq!(join_norm("anything", "/usr/lib/libc.so.6"), "usr/lib/libc.so.6");
+        assert_eq!(
+            join_norm("usr/lib/x86_64-linux-gnu", "libc.so.6"),
+            "usr/lib/x86_64-linux-gnu/libc.so.6"
+        );
+        assert_eq!(
+            join_norm("lib64", "../lib/x86_64-linux-gnu/libc.so.6"),
+            "lib/x86_64-linux-gnu/libc.so.6"
+        );
+        assert_eq!(
+            join_norm("anything", "/usr/lib/libc.so.6"),
+            "usr/lib/libc.so.6"
+        );
     }
 
     #[test]
@@ -825,14 +893,21 @@ mod tests {
             ("usr/lib/x86_64-linux-gnu/libc-2.so", 'f', &libc),
             ("usr/lib/x86_64-linux-gnu/libc.so.6", 'l', b"libc-2.so"),
             ("usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2", 'f', &ld),
-            ("lib64/ld-linux-x86-64.so.2", 'l', b"../usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+            (
+                "lib64/ld-linux-x86-64.so.2",
+                'l',
+                b"../usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            ),
             ("etc/ld.so.cache", 'f', b"cachedata"),
         ]);
         let mut layers = [Cursor::new(layer)];
         let cfg = config_json(&["/usr/bin/app"], &[]);
         let paths = derive_boot_paths(&cfg, &mut layers);
 
-        assert!(paths.contains(&"/usr/bin/app".to_string()), "entrypoint: {paths:?}");
+        assert!(
+            paths.contains(&"/usr/bin/app".to_string()),
+            "entrypoint: {paths:?}"
+        );
         assert!(
             paths.contains(&"/usr/lib/x86_64-linux-gnu/libc-2.so".to_string()),
             "libc real path via symlink: {paths:?}"
@@ -841,7 +916,10 @@ mod tests {
             paths.contains(&"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2".to_string()),
             "interp real path via symlink: {paths:?}"
         );
-        assert!(paths.contains(&"/etc/ld.so.cache".to_string()), "linker cache: {paths:?}");
+        assert!(
+            paths.contains(&"/etc/ld.so.cache".to_string()),
+            "linker cache: {paths:?}"
+        );
         // Layers left rewound for the converter.
         assert_eq!(layers[0].position(), 0);
     }
@@ -854,7 +932,10 @@ mod tests {
         // Bare name resolved through PATH.
         let cfg = config_json(&["python3"], &["PATH=/usr/local/bin:/usr/bin"]);
         let paths = derive_boot_paths(&cfg, &mut layers);
-        assert!(paths.contains(&"/usr/local/bin/python3".to_string()), "{paths:?}");
+        assert!(
+            paths.contains(&"/usr/local/bin/python3".to_string()),
+            "{paths:?}"
+        );
     }
 
     #[test]
@@ -871,7 +952,10 @@ mod tests {
         // Cmd ["sh"] resolved via PATH, sh is a hardlink → must reach bin/[.
         let cfg = config_json(&["sh"], &["PATH=/bin"]);
         let paths = derive_boot_paths(&cfg, &mut layers);
-        assert!(paths.contains(&"/bin/[".to_string()), "hardlink → canonical ELF: {paths:?}");
+        assert!(
+            paths.contains(&"/bin/[".to_string()),
+            "hardlink → canonical ELF: {paths:?}"
+        );
     }
 
     #[test]
@@ -882,7 +966,10 @@ mod tests {
         let mut layers = [Cursor::new(lower), Cursor::new(upper)];
         let cfg = config_json(&["/usr/bin/app"], &[]);
         let paths = derive_boot_paths(&cfg, &mut layers);
-        assert!(!paths.contains(&"/usr/bin/app".to_string()), "whiteout should delete: {paths:?}");
+        assert!(
+            !paths.contains(&"/usr/bin/app".to_string()),
+            "whiteout should delete: {paths:?}"
+        );
     }
 
     #[test]
