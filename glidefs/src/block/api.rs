@@ -4421,9 +4421,12 @@ mod tests {
         assert_eq!(store.count("HEAD", "/fork1/export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "/fork1/export.json"), 1, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 4 GETs (the name's `export.json`, the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), the
-        // boot-set), 1 HEAD (the recheck of the snapshot's manifest after the child head is created), 3 PUTs (the child
-        // head `Creating`, the child head `Live`, the definition), 0 LISTs. v5.1 s6: one more PUT than the manifest-object fork it replaces (see the PR).
+        // Pin: a fork PUT is 4 GETs (the name's `export.json`, the source's index entry, the snapshot's manifest, the boot-set), 1 HEAD (the recheck
+        // of the snapshot's manifest after the child head is created), 3 PUTs (the child head `Creating`, the child head `Live`, the definition),
+        // 0 LISTs. The snapshot's manifest GET is the one that was a cache hit (3 GETs) before DESIGN-v5.2 T5: `cache_kernel` caches a Base body only
+        // (`thm_only_a_base_body_is_cached`) and uses an entry only after the store answered 304 to a GET that named its ETag
+        // (`thm_a_cached_object_is_used_only_when_the_store_said_not_modified`), so a seeded snapshot manifest would be a GET either way (a 304 is a
+        // GET) or an answer given without asking the store. A base fork has no such read to save: see `a_base_fork_is_born_live` and `request_budget`.
         assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 1, 3, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
@@ -4654,8 +4657,27 @@ mod tests {
         assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the child head is one PUT:\n{}", store.table());
         assert_eq!(store.count("HEAD", "manifests/bases/ubuntu"), 0, "a base fork rechecks nothing:\n{}", store.table());
         assert_eq!(store.total("HEAD"), 0, "{}", store.table());
+        // Pin the whole fork: the head is ONE PUT (was a Creating PUT then a Live CAS PUT), plus the definition's: 2 PUTs, 0 HEAD, 0 LIST. The
+        // GETs are the name's `export.json`, the index entry, the base manifest and the boot-set, each a conditional read of the base cache.
+        assert_eq!((store.total("HEAD"), store.total("PUT"), store.total("LIST")), (0, 2, 0), "a base fork is two PUTs (head, definition):\n{}", store.table());
         let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A blank create is decided by `create_kernel::step(Req::Blank, ..)`: no recheck is needed, so the head is ONE create-only PUT and is born
+    /// `Live` (a `Creating` head is never served and nothing completes a blank one). Red under `mut_blank_bypasses_step`.
+    #[tokio::test]
+    async fn a_blank_create_is_born_live_through_step() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/blank1", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let head = crate::head::key_of("blank1");
+        assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the head is one create-only PUT:\n{}", store.table());
+        let cs = crate::block::content_store::ContentStore::new(store.clone() as Arc<dyn object_store::ObjectStore>, "test/exports/blank1");
+        let read = cs.heads().unwrap().read("blank1").await.unwrap().expect("the head exists");
+        assert_eq!(read.head().life, crate::head::HeadLife::Live, "a blank create is born Live");
     }
 
     /// DESIGN-v5.2 T1.2: a `bases/...` manifest name that did not come through `image:` is refused with 400: a snapshot entry that names a base's
@@ -4734,7 +4756,7 @@ mod tests {
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
+        ("create from a base", (4, 0, 2, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0)),
@@ -4743,7 +4765,7 @@ mod tests {
         ("purge, held on this node", (2, 1, 1, 2, 5)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
-        ("create from a base", (4, 1, 3, 0, 0)),
+        ("create from a base", (4, 0, 2, 0, 0)),
         ("cut, nothing dirty", (1, 1, 3, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0)),

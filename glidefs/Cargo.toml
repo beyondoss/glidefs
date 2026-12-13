@@ -131,6 +131,8 @@ mut_promote_over_claim = ["glidefs-kernels/mut_promote_over_claim"]
 mut_cli_bless_repoints = []
 # router: a base fork takes the Creating path (+1 PUT +1 HEAD) / a `bases/` manifest name is forked from a volume or snapshot source.
 mut_base_fork_creating = []
+# router: a blank create's head is not born by `create_kernel::step` (a Creating head nothing completes).
+mut_blank_bypasses_step = []
 mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
