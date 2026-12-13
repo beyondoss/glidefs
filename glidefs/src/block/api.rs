@@ -4,6 +4,9 @@
 //! Provides REST endpoints for creating, draining, promoting, and removing exports.
 //! Used by orchestrators for microVM scale-to-zero and live migration.
 
+/// The store layout this build implements (DESIGN v5.2). Served at `GET /api/version`; instd drives exactly one layout and checks it at start.
+pub const STORE_LAYOUT: &str = "v5.2";
+
 use crate::block::metrics::prometheus_header;
 use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
@@ -1920,6 +1923,13 @@ where
             json_response(StatusCode::OK, &ApiResponse::success("healthy"))
         }
 
+        // The store layout this GlideFS writes and reads. instd refuses to start against a GlideFS that names another (`require_layout`): a node
+        // whose two halves disagree on the layout fails closed at boot, never serves with the wrong keys.
+        (Method::GET, ["api", "version"]) => json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "layout": STORE_LAYOUT, "release": env!("CARGO_PKG_VERSION") }),
+        ),
+
         // Readiness check (exports serving, cache writable)
         (Method::GET, ["health", "ready"]) => {
             let status = router.readiness_check().await;
@@ -2586,6 +2596,18 @@ mod tests {
         let router = create_test_router(&temp).await;
         let resp = request(&router, Method::GET, "/health", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// instd's start handshake (`require_layout`) reads exactly this: `{"layout": "v5.2"}`.
+    #[tokio::test]
+    async fn the_version_route_names_the_store_layout() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let resp = request(&router, Method::GET, "/api/version", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["layout"], "v5.2");
+        assert_eq!(v["release"], env!("CARGO_PKG_VERSION"));
     }
 
     #[tokio::test]
