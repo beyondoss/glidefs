@@ -58,6 +58,7 @@ mut_oci9_today = []
 mut_image_kind_unchecked = []
 # P6a-1: a create from `image:<tag>` is accepted (a tag is movable): `a_tag_is_not_a_create_source` fails.
 mut_tag_source_accepted = []
+mut_tag_unconditional = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
