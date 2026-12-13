@@ -4683,9 +4683,9 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // The tag has no index entry, so it is not resolvable and not a create source.
+        // The tag is a pointer to the snapshot its cut landed (CT 3.5): an image-index entry of kind tag, resolvable by name, never a create source.
         let resp = request(&router, Method::GET, "/api/images/setup-v1", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::OK);
         let resp = request(
             &router,
             Method::PUT,
@@ -4693,7 +4693,7 @@ mod tests {
             Some(r#"{"size_gb": 0.01, "from": "image:setup-v1"}"#),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(resp.status().is_client_error(), "a tag is refused as a create source: {}", resp.status());
     }
 
     // =========================================================================
@@ -4939,9 +4939,9 @@ mod tests {
         assert_eq!(store.count("PUT", "export.json"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
         // Pin: a fork PUT is 5 GETs (the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), the boot-set, and the source volume's
-        // head before the child and again with the recheck), 1 HEAD (the recheck of the snapshot's manifest after the child head is created), 2 PUTs (the
+        // head before the child and again with the recheck), 2 HEADs (the recheck of the snapshot's manifest and of its tomb, P7d CT 4.6, after the child head is created), 2 PUTs (the
         // child head `Creating`, the child head `Live`), 0 LISTs. T4.1 removed the name's `export.json` GET (404) and its create-only PUT: was (6, 1, 3, 0).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 1, 2, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 2, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -5555,6 +5555,10 @@ mod tests {
     /// change (T5) moves a COUNT only where a request disappears. Not driven here (no HTTP write path): a dirty detach (N packs + 1 commit, T7.5), the
     /// collector's pass, and the DynamoDB variant (needs the MetaStore call counter of #301).
     ///
+    /// P7d adds two ops: "tag: a cut and a pointer" (CT 3.5: a tag is a cut, 1 PUT more for the image-index pointer, never a manifest copy; GET 6 = the tag-of-export refusal and the fence check of #336, the cut's head and recheck, the image entry) and "snapshot delete: tomb"
+    /// (CT 4.6: PUT the tomb, DELETE the index entry, LIST the owner markers; no object DELETE, the collector removes the object). "cut, nothing dirty" is GET 2 (was 1):
+    /// the `cut_recheck` re-reads the head (T2.2).
+    ///
     /// P6a-2 (the head is the definition) moved three rows against the layout-v51 base: create from a base lost the name's `export.json` GET (404) and its
     /// create-only PUT (3,0,2,0,0,0 -> 2,0,1,0,0,0); the churn's re-attach is `intent=attach` with the record `{pool, inc}`, which reads the head and writes
     /// nothing, where a create-from-the-tag read the image entry and the head and wrote the head (4,1,1 -> 2,0,0); and the held purge lost the `export.json`
@@ -5575,7 +5579,9 @@ mod tests {
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
+        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
+        ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
@@ -5586,7 +5592,9 @@ mod tests {
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
+        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
+        ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
@@ -5614,6 +5622,12 @@ mod tests {
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/snapshot"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "cut {vol}:\n{}", store.table());
         op(&mut out, "cut, nothing dirty", store);
+        let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}-pin"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK, "tag a cut {vol}:\n{}", store.table());
+        op(&mut out, "tag: a cut and a pointer", store);
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}/snapshots/1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "snapshot delete {vol}:\n{}", store.table());
+        op(&mut out, "snapshot delete: tomb", store);
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/drain"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "drain {vol}:\n{}", store.table());
         op(&mut out, "detach clean: drain", store);

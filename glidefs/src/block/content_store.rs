@@ -18,7 +18,7 @@ use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Sl
 use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::pack_ref::PackRef;
 use super::volume_manifest::VolumeManifest;
-use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_owners_prefix, snapshot_prefix, snapshot_s3_key};
+use super::manifest::{manifest_s3_key, snapshot_owner_closed_s3_key, snapshot_owner_s3_key, snapshot_owners_prefix, snapshot_prefix, snapshot_s3_key, snapshot_tomb_s3_key};
 
 #[derive(Error, Debug)]
 pub enum ContentStoreError {
@@ -634,6 +634,17 @@ pub fn slot_lost_unreadable() -> u64 {
     SLOT_LOST_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A refused cut's snapshot whose tomb could not be written (`cut_plan::Fail::TombOwed`): counted, never silent.
+static TOMBS_OWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn note_tombs_owed() {
+    TOMBS_OWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn tombs_owed() -> u64 {
+    TOMBS_OWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Total failed take-back DELETEs since start.
 pub fn take_backs_failed() -> u64 {
     TAKE_BACKS_FAILED.load(std::sync::atomic::Ordering::Relaxed)
@@ -1246,7 +1257,7 @@ impl ContentStore {
                 if super::base_trailer::claim_token(&bytes).is_some() {
                     return Ok(None);
                 }
-                let nonce = super::base_trailer::split(&bytes).1;
+                let nonce = super::base_trailer::split(&bytes).1.map(|t| t.nonce);
                 Ok(Some((bytes, nonce, etag)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
@@ -1256,10 +1267,10 @@ impl ContentStore {
 
     /// PUT a promoted base create-only: `manifest` and the attempt's trailer. `Landed` carries the ETag of this PUT (the version only this attempt may
     /// delete); `Refused` is the store's answer that an object is at the name; any other failure is `Ambiguous` (the PUT may have landed).
-    pub async fn create_base(&self, name: &str, manifest: &[u8], nonce: &super::base_trailer::Nonce) -> Result<BaseCreate, ContentStoreError> {
+    pub async fn create_base(&self, name: &str, manifest: &[u8], nonce: &super::base_trailer::Nonce, source: &super::base_trailer::Source) -> Result<BaseCreate, ContentStoreError> {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
-        let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce));
+        let data = bytes::Bytes::from(super::base_trailer::attach(manifest, nonce, source));
         let opts = match glidefs_kernels::manifest_publish::publish_mode(ManifestSeen::Absent.kind()) {
             glidefs_kernels::manifest_publish::Mode::CreateOnly => PutOptions::from(PutMode::Create),
             _ => return Err(ContentStoreError::ManifestUnversioned(name.to_string())),
@@ -1482,8 +1493,14 @@ impl ContentStore {
     /// The fork's recheck of its source after the child manifest is PUT: the source object's ETag now (`None`: not found). A HEAD.
     pub async fn head_fork_source(&self, source: ForkSource<'_>) -> Result<Option<Option<String>>, ContentStoreError> {
         self.check_circuit()?;
-        if let ForkSource::Snapshot(name, inc, sequence) = source && !self.snapshot_visible(name, inc, sequence) {
-            return Ok(None);
+        if let ForkSource::Snapshot(name, inc, sequence) = source {
+            if !self.snapshot_visible(name, inc, sequence) {
+                return Ok(None);
+            }
+            // A snapshot deleted after the fork read it is tombed, not removed: its object is still there (`snapshot_tombed`).
+            if self.snapshot_tombed(name, inc, sequence).await? {
+                return Ok(None);
+            }
         }
         let key = match source {
             ForkSource::Head(name) => {
@@ -1525,6 +1542,7 @@ impl ContentStore {
         let prefix_str = format!("{}/{}", self.base_path, snapshot_prefix(name, inc));
         let prefix = ObjectPath::from(prefix_str);
         let mut sequences = Vec::new();
+        let mut tombed = std::collections::BTreeSet::new();
         let mut stream = self.object_store.list(Some(&prefix));
         while let Some(result) = stream.next().await {
             let meta = match result {
@@ -1534,13 +1552,18 @@ impl ContentStore {
                     return Err(e.into());
                 }
             };
-            if let Some(filename) = meta.location.filename() && let Ok(seq) = filename.parse::<u64>() && self.snapshot_visible(name, inc, seq) {
+            let Some(filename) = meta.location.filename() else { continue };
+            // The tombs are in the same listing as the snapshots (`s/{h}/{vol}/{inc}/{seq}.tomb`): a tombed snapshot is not listed.
+            if let Some(seq) = filename.strip_suffix(".tomb").and_then(|s| s.parse::<u64>().ok()) {
+                tombed.insert(seq);
+            } else if let Ok(seq) = filename.parse::<u64>() && self.snapshot_visible(name, inc, seq) {
                 sequences.push(seq);
             }
         }
         if let Some(cb) = &self.circuit_breaker {
             cb.record_success();
         }
+        sequences.retain(|s| !tombed.contains(s));
         sequences.sort_unstable();
         Ok(sequences)
     }
@@ -1664,9 +1687,37 @@ impl ContentStore {
         Ok(sequences)
     }
 
-    /// Delete a versioned snapshot manifest from S3 (idempotent), then every owner marker of that sequence.
-    /// Manifest first: a crash between the two leaves a marker with no manifest, which the owner still lists
-    /// and a retry clears; the other order would leave a manifest nothing lists.
+    /// The tomb of one snapshot, `s/{h}/{vol}/{inc}/{seq}.tomb`, create-only (`cut_plan::Next::PutTomb`, snapshot delete): it says the snapshot is
+    /// dead, so no list serves it and no fork reads it, and the collector (the only object deleter, D13) removes the object once it is persistent
+    /// (`gc_pass`: object first, then the tomb). An existing tomb is success: the PUT is idempotent.
+    pub async fn put_snapshot_tomb(&self, name: &str, inc: u128, sequence: u64) -> Result<(), ContentStoreError> {
+        self.put_inc_tomb(name, inc, Some(sequence)).await
+    }
+
+    /// The snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (`cut_plan::Next::PutIx`), written once the snapshot landed and its cut was rechecked.
+    pub async fn put_snapshot_index(&self, db_path: &str, entry: &crate::block::registry::SnapshotEntry) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        let path = crate::block::registry::snapshot_index_path(db_path, &entry.id)
+            .ok_or(ContentStoreError::PurgeIncomplete("a snapshot index entry's id is not {volume}@{inc}@{sequence}"))?;
+        let json = serde_json::to_vec(entry).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
+        put_json_guarded(self.object_store.as_ref(), &path, json).await
+    }
+
+    /// Whether the snapshot's tomb is in the store (a HEAD): a tombed snapshot is gone to every reader.
+    pub async fn snapshot_tombed(&self, name: &str, inc: u128, sequence: u64) -> Result<bool, ContentStoreError> {
+        self.check_circuit()?;
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_tomb_s3_key(name, inc, sequence)));
+        let result = self.object_store.head(&path).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(_) => Ok(true),
+            Err(object_store::Error::NotFound { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Delete every owner marker of one snapshot's sequence (idempotent). A snapshot delete's last step, after its tomb and its index entry: the
+    /// snapshot object stays for the collector (`put_snapshot_tomb`), and a crash before this leaves a marker with no entry that a retry clears.
     #[instrument(skip(self), fields(name = %name, sequence))]
     pub async fn delete_snapshot(
         &self,
@@ -1674,14 +1725,6 @@ impl ContentStore {
         sequence: u64,
     ) -> Result<(), ContentStoreError> {
         self.check_circuit()?;
-        let key = format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence));
-        let path = ObjectPath::from(key);
-        let result = self.object_store.delete(&path).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
-        }
         let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         // Every marker of the export as `{owner}/{sequence:020}`; `glidefs_kernels::snapshot_owner::markers_to_delete` picks the ones of this
         // sequence, whoever the owner (`mut_delete_keeps_markers`, `mut_delete_one_owner` turn its proof red).
@@ -1726,10 +1769,14 @@ impl ContentStore {
     /// dead, so no fork reads them and the collector (the only object deleter, D13) reclaims them. An existing tomb is success: the PUT is
     /// idempotent.
     #[instrument(skip(self), fields(name = %name))]
-    pub async fn put_inc_tomb(&self, name: &str, inc: u128) -> Result<(), ContentStoreError> {
+    pub async fn put_inc_tomb(&self, name: &str, inc: u128, snapshot: Option<u64>) -> Result<(), ContentStoreError> {
         use glidefs_kernels::key_grammar::{Fam, KeyArgs};
         self.check_circuit()?;
-        let key = super::pack_ref::rel_key(&KeyArgs { fam: Fam::IncTomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: b"" });
+        // The one tomb writer: the incarnation's (`snapshot` None) or one snapshot's (`put_snapshot_tomb`).
+        let key = match snapshot {
+            None => super::pack_ref::rel_key(&KeyArgs { fam: Fam::IncTomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: b"" }),
+            Some(sequence) => snapshot_tomb_s3_key(name, inc, sequence),
+        };
         let path = ObjectPath::from(format!("{}/{}", self.base_path, key));
         let result = self.object_store.put_opts(&path, PutPayload::default(), PutOptions::from(PutMode::Create)).await;
         self.record_s3_result(&result);
@@ -1743,7 +1790,7 @@ impl ContentStore {
         }
     }
 
-    /// LIST `prefix` and delete every object it returns, each through [`purge_gate`](glidefs_kernels::purge_gate::purge_gate) (the index entries
+    /// (The name is the sites ratchet's key for this fn: it deletes no snapshot, only the index entries and owner markers below.) LIST `prefix` and delete every object it returns, each through [`purge_gate`](glidefs_kernels::purge_gate::purge_gate) (the index entries
     /// `ix/{vol}/{inc}/` and the owner markers `so/{h}/{vol}/{inc}/` of one incarnation: never a snapshot object or a pack). Every listing and
     /// every failure folds into a `purge_tally`; only a clean pass is `Ok`, and a purge that left objects returns `PurgeIncomplete` for the
     /// retry to run again (`purge_plan`: `Obs::Err` restarts at admission).
@@ -1760,7 +1807,11 @@ impl ContentStore {
                     self.record_s3_list_error(&e);
                     PurgeItem::ListFailed
                 }
-                Ok(meta) => match glidefs_kernels::purge_gate::purge_gate_in(db, &self.base_path, meta.location.as_ref()) {
+                // The grammar's verdict on the key: an owner marker or an index entry of one incarnation, nothing else (`key_grammar::purge_allowed_inc`).
+                // The typed target the delete takes is minted from the same verdict.
+                Ok(meta) => match glidefs_kernels::purge_gate::purge_gate_in(db, &self.base_path, meta.location.as_ref())
+                    .filter(|_| glidefs_kernels::key_grammar::purge_allowed_inc(self.base_path.as_bytes(), db.as_bytes(), meta.location.as_ref().as_bytes()))
+                {
                     None => {
                         tracing::error!(key = %meta.location, "purge refused a key");
                         PurgeItem::Refused
@@ -3409,7 +3460,7 @@ mod tests {
         assert!(glidefs_kernels::purge_gate::purge_gate("db", packs[0]).is_none(), "the gate must refuse a pack's key");
         store.delete_manifest("db", "vol").await.unwrap();
         store.delete_all_snapshots("db", &store.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap();
-        store.put_inc_tomb("vol", 0x7e57u128).await.unwrap();
+        store.put_inc_tomb("vol", 0x7e57u128, None).await.unwrap();
         let after = list().await;
         assert!(after.contains(packs[0]), "the pack is left");
         assert_eq!(store.get_snapshot("vol", 0x7e57u128, 7).await.unwrap().unwrap(), b"s", "the snapshot object is left");
@@ -4185,10 +4236,11 @@ mod tests {
         store.delete_manifest("db", "vol").await.unwrap_err();
         store.delete_manifest("db", "vol").await.expect("already gone is done");
         store.put_snapshot("vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
+        store.put_snapshot_owner("vol", 0x7e57u128, "own", 7).await.unwrap();
         arm(&raw.effect_then_err);
         store.delete_snapshot("vol", 0x7e57u128, 7).await.unwrap_err();
         store.delete_snapshot("vol", 0x7e57u128, 7).await.expect("already gone is done");
-        assert!(store.get_snapshot("vol", 0x7e57u128, 7).await.unwrap().is_none());
+        assert!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap().is_empty());
     }
 
     /// OCI-8 (`mut_oci8_today`), the path every CLI bless takes: a base is published into a free name, the same content under another fence stamp
@@ -4448,10 +4500,11 @@ mod tests {
         }
         let store = test_store("db");
         let cd = Cd(Arc::clone(&store.object_store));
+        let src = || crate::block::base_trailer::Source { vol: "vol".to_string(), inc: 0x7e57, seq: 1 };
         let manifest = manifest_at(1, 0);
         let (mine, theirs) = (derived_nonce("p", "img", "a"), derived_nonce("p", "img", "b"));
-        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine).await.unwrap() else { panic!("the PUT lands") };
-        assert_eq!(store.create_base("bases/img", &manifest, &theirs).await.unwrap(), BaseCreate::Refused, "create-only");
+        let BaseCreate::Landed(Some(etag)) = store.create_base("bases/img", &manifest, &mine, &src()).await.unwrap() else { panic!("the PUT lands") };
+        assert_eq!(store.create_base("bases/img", &manifest, &theirs, &src()).await.unwrap(), BaseCreate::Refused, "create-only");
         assert_eq!(store.get_manifest("bases/img").await.unwrap().unwrap().0, manifest, "decoders see no trailer");
         VolumeManifest::deserialize(&store.get_manifest("bases/img").await.unwrap().unwrap().0).unwrap();
         let (raw, nonce, got) = store.get_base_object("bases/img").await.unwrap().unwrap();

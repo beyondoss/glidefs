@@ -90,3 +90,11 @@ fn a_manifest_under_8_kb_stays_inline() {
 fn a_wake_whose_m_is_collected_follows_the_head_and_is_never_lost_in_error() {
     green("spill moves", v51::spill_moves());
 }
+
+/// A snapshot delete is a tomb (`snapshot_delete::step`, called by the model's deleter as production calls it): racing a fork of the same snapshot, the
+/// volume's guest dropping the pack and the collector's pass, no pack a committed root names is missing in any order, and the tombed snapshot is no root.
+/// Red under `glidefs-kernels/mut_snapshot_delete_ix_before_tomb` (the deleter asks for the entry first, never the tomb).
+#[test]
+fn a_snapshot_delete_racing_a_fork_loses_no_pack() {
+    green("delete races a fork", v51::delete_races_a_fork(true));
+}
