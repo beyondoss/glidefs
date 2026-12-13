@@ -21,7 +21,7 @@ pub const BOOT_SET_META_VERSION: u32 = 1;
 pub struct BootSetMeta {
     pub version: u32,
     /// Fingerprint of the base this set was captured from — the base manifest's
-    /// S3 ETag. A re-bless rewrites the manifest → new ETag → re-profile. This is
+    /// S3 ETag. A base is immutable by name (new content is blessed under a new name), so a changed ETag is a new object → re-profile. This is
     /// a skip *optimization*, never a correctness gate (some stores synthesize
     /// ETags); `--force` always overrides.
     pub fingerprint: String,

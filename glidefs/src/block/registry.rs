@@ -2,7 +2,7 @@
 //! name → location mapping, so callers address everything by stable logical
 //! names and never supply an `s3_prefix` or `manifest_name`.
 //!
-//! The physical S3 layout is unchanged. These durable, name-keyed index objects
+//! These durable, name-keyed index objects
 //! live under `{db_path}/index/` (a sibling of `{db_path}/exports/`, where
 //! `export.json` — the volume index — already lives), and are read on every
 //! resolve so any node can locate a volume/image/snapshot from its name alone.
@@ -183,29 +183,72 @@ pub fn snapshot_index_path(db_path: &str, id: &str) -> object_store::path::Path 
     object_store::path::Path::from(format!("{db_path}/index/snapshots/{id}.json"))
 }
 
-/// Write an image-index entry to S3 (idempotent). Free function so both the
-/// daemon (`ExportRouter`) and the `glidefs bless` CLI register images in the
-/// same logical index — every bless path, HTTP or CLI, is resolvable by name.
-pub async fn put_image_entry(
+/// Why [`index_image_entry`] wrote nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum IndexError {
+    /// `promote_plan::index_plan` refused: the name holds an entry of another kind or another base (a base entry is never replaced).
+    #[error("image index entry '{0}' is held by another image: bless under a new name")]
+    Refused(String),
+    #[error(transparent)]
+    Store(#[from] crate::block::content_store::ContentStoreError),
+    #[error("image index entry: {0}")]
+    Codec(#[from] serde_json::Error),
+}
+
+/// Register an image-index entry through `promote_plan::index_plan`, the one rule for every writer of `index/images/` (the daemon's promote and
+/// tag, and the `glidefs bless` CLI): the entry never changes kind, a base entry is never replaced (bless into another pool or manifest is
+/// refused), the same entry is already there, and only a tag's entry is replaced by a tag.
+pub async fn index_image_entry(
     object_store: &std::sync::Arc<dyn object_store::ObjectStore>,
     db_path: &str,
     entry: &ImageEntry,
-) -> Result<(), object_store::Error> {
-    entry.check().map_err(|e| object_store::Error::Generic { store: "image-index", source: e.into() })?;
+) -> Result<(), IndexError> {
+    use crate::block::content_store::{get_json_object, put_json_create, put_json_guarded};
+    use glidefs_kernels::promote_plan::{IxPlan, Kind, index_plan};
+    entry.check().map_err(|e| IndexError::Store(object_store::Error::Generic { store: "image-index", source: e.into() }.into()))?;
     let path = image_index_path(db_path, &entry.name);
-    let json = serde_json::to_vec(entry).map_err(|e| object_store::Error::Generic {
-        store: "image-index",
-        source: Box::new(e),
-    })?;
-    crate::block::content_store::put_json_guarded(object_store.as_ref(), &path, json)
-        .await
-        .map_err(|e| object_store::Error::Generic { store: "image-index", source: Box::new(e) })?;
-    Ok(())
+    // The existing entry's kind is the one it stores (CT 3.12), not one read off its manifest name.
+    let kind_of = |k: ImageKind| match k {
+        ImageKind::Base => Kind::Base,
+        ImageKind::Tag => Kind::Tag,
+    };
+    let existing = get_json_object::<ImageEntry>(object_store.as_ref(), &path).await?;
+    let (ek, same) = match existing.as_ref().map(|o| o.get()) {
+        None => (None, false),
+        Some(e) => (Some(kind_of(e.kind)), e.pool == entry.pool && e.manifest == entry.manifest),
+    };
+    match index_plan(kind_of(entry.kind), same, ek) {
+        IxPlan::Same => Ok(()),
+        IxPlan::Refuse if cfg!(feature = "mut_cli_bless_repoints") => Ok(put_json_guarded(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?),
+        IxPlan::Refuse => Err(IndexError::Refused(entry.name.clone())),
+        IxPlan::Create => Ok(put_json_create(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?),
+        IxPlan::Replace => Ok(put_json_guarded(object_store.as_ref(), &path, serde_json::to_vec(entry)?).await?),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(pool: &str, manifest: &str) -> ImageEntry {
+        ImageEntry::new("ubuntu", pool, manifest)
+    }
+
+    /// T1.1: the bless CLI registers through `index_plan`: a bless of a name into another pool, or another manifest, is refused and the entry still
+    /// names the first. The same entry again is already there. Red under `mut_cli_bless_repoints`.
+    #[tokio::test]
+    async fn a_bless_into_another_pool_is_refused() {
+        let store: std::sync::Arc<dyn object_store::ObjectStore> = std::sync::Arc::new(object_store::memory::InMemory::new());
+        index_image_entry(&store, "db", &entry("poolA", "bases/ubuntu")).await.unwrap();
+        index_image_entry(&store, "db", &entry("poolA", "bases/ubuntu")).await.expect("the same entry is already there");
+        let refused = index_image_entry(&store, "db", &entry("poolB", "bases/ubuntu")).await;
+        assert!(matches!(refused, Err(IndexError::Refused(_))), "{refused:?}");
+        let held = crate::block::content_store::get_json_object::<ImageEntry>(store.as_ref(), &image_index_path("db", "ubuntu")).await.unwrap().unwrap();
+        assert_eq!(held.get().pool, "poolA", "image:ubuntu was repointed");
+        // Liveness partner of the refusal: a bless under a new name is registered.
+        let other = ImageEntry::new("debian", "poolB", "bases/debian");
+        index_image_entry(&store, "db", &other).await.expect("a free name is created");
+    }
 
     /// CT 3.12 refusal: an entry whose kind is not its manifest's is refused. Red under `mut_image_kind_unchecked`.
     #[test]

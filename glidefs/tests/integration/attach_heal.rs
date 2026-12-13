@@ -22,7 +22,8 @@ use object_store::{
 use tempfile::TempDir;
 
 use glidefs::block::cache::SimpleBlockCache;
-use glidefs::block::router::{DEFAULT_MANIFEST_CACHE_BYTES, ExportRouter, RouterConfig};
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
+use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::config::ExportConfig;
 
 
@@ -87,7 +88,7 @@ async fn router(dir: &TempDir, s3: Arc<dyn ObjectStore>) -> Arc<ExportRouter> {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 100,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await

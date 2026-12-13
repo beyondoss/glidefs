@@ -21,6 +21,10 @@ use crate::block::pack_ref::{PackRef, vol_h};
 use crate::block::volume_manifest::VolumeManifest;
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build};
 
+#[allow(unused_imports)]
+use crate::metastore::dynamo::DdbApi; // mem_ddb.rs names the trait through its parent
+use crate::metastore::dynamo_tests::mem_ddb;
+
 const BASE: &str = "test/exports/pool";
 const DB: &str = "test";
 
@@ -32,6 +36,16 @@ struct Store {
     fail_get: Mutex<Vec<String>>,
     /// Keys each LIST of `.../p/` answered, one entry per LIST.
     p_lists: Mutex<Vec<HashSet<String>>>,
+    /// Every request the pool's own keys (`BASE/...`) saw, in order: `LIST key`, `GET key`, `PUT key`, `DELETE key`, and `BULK n` per `DeleteObjects` request.
+    log: Mutex<Vec<String>>,
+}
+
+impl Store {
+    fn note(&self, what: &str, key: &str) {
+        if key.starts_with(BASE) {
+            self.log.lock().unwrap().push(format!("{what} {key}"));
+        }
+    }
 }
 
 impl std::fmt::Display for Store {
@@ -47,22 +61,46 @@ fn boom(what: &str) -> object_store::Error {
 #[async_trait]
 impl ObjectStore for Store {
     async fn put_opts(&self, location: &ObjectPath, payload: PutPayload, opts: PutOptions) -> ObjectStoreResult<PutResult> {
+        self.note("PUT", location.as_ref());
         self.inner.put_opts(location, payload, opts).await
     }
     async fn put_multipart_opts(&self, location: &ObjectPath, opts: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> {
         self.inner.put_multipart_opts(location, opts).await
     }
     async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> ObjectStoreResult<GetResult> {
+        self.note(if options.head { "HEAD" } else { "GET" }, location.as_ref());
         if self.fail_get.lock().unwrap().iter().any(|f| location.as_ref().contains(f.as_str())) {
             return Err(boom("get"));
         }
         self.inner.get_opts(location, options).await
     }
     async fn delete(&self, location: &ObjectPath) -> ObjectStoreResult<()> {
+        self.note("DELETE", location.as_ref());
         self.inner.delete(location).await
+    }
+    /// S3's `DeleteObjects` takes 1000 keys: one request per chunk of 1000, counted as `BULK n`.
+    fn delete_stream<'a>(&'a self, locations: BoxStream<'a, ObjectStoreResult<ObjectPath>>) -> BoxStream<'a, ObjectStoreResult<ObjectPath>> {
+        use futures::StreamExt;
+        locations
+            .chunks(1000)
+            .flat_map(move |chunk| {
+                let paths: Vec<ObjectStoreResult<ObjectPath>> = chunk;
+                if let Some(Ok(first)) = paths.first() {
+                    if first.as_ref().starts_with(BASE) {
+                        self.log.lock().unwrap().push(format!("BULK {} {}", paths.len(), first.as_ref()));
+                    }
+                }
+                futures::stream::iter(paths).then(move |p| async move {
+                    let p = p?;
+                    self.inner.delete(&p).await?;
+                    Ok(p)
+                })
+            })
+            .boxed()
     }
     fn list(&self, prefix: Option<&ObjectPath>) -> BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
         if let Some(p) = prefix {
+            self.note("LIST", p.as_ref());
             if self.fail_list.lock().unwrap().iter().any(|f| p.as_ref().contains(f.as_str())) {
                 return Box::pin(futures::stream::once(async { Err(boom("list")) }));
             }
@@ -96,13 +134,18 @@ struct World {
 impl World {
     fn new() -> Self {
         let store = Arc::new(Store::default());
+        let register = Self::s3_register(&store, "register");
+        Self::with_register(store, register)
+    }
+
+    /// The register is the daemon's metadata store, outside the pool's prefix.
+    fn s3_register(store: &Arc<Store>, root: &str) -> Arc<dyn crate::metastore::MetaStore> {
+        let s3: Arc<dyn ObjectStore> = Arc::clone(store) as _;
+        Arc::new(crate::metastore::objects::ObjectMetaStore::new(Arc::clone(&s3), Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))), ObjectPath::from(root)))
+    }
+
+    fn with_register(store: Arc<Store>, register: Arc<dyn crate::metastore::MetaStore>) -> Self {
         let s3: Arc<dyn ObjectStore> = Arc::clone(&store) as _;
-        // The register is the daemon's metadata store, outside the pool's prefix.
-        let register: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
-            Arc::clone(&s3),
-            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
-            ObjectPath::from("register"),
-        ));
         let cs = ContentStore::new_for_test(s3, BASE).with_metastore(Some(register));
         Self { store, cs }
     }
@@ -336,4 +379,129 @@ async fn a_new_boot_deletes_the_records_an_earlier_boot_left() {
     let stats = w.run(false, 100).await;
     assert_eq!(stats.pass_no_verdict, 0);
     assert_eq!(w.records().await, vec![theirs], "only this id's earlier records go");
+}
+
+/// A DynamoDB pool starts every pass with the pairing check (s10): paired, the pass collects; the table restored under the same name (a new TableId),
+/// it has no verdict and deletes nothing. Red under `mut_gc_pass_pair_is_paired` (the performer answers every PairCheck Paired).
+#[tokio::test]
+async fn a_dynamodb_pool_is_collected_only_while_its_table_is_the_paired_one() {
+    let store = Arc::new(Store::default());
+    let api = Arc::new(mem_ddb::MemDdb::clean(9));
+    let sentinel = World::s3_register(&store, "sentinel");
+    let ddb = Arc::new(crate::metastore::dynamo::DdbMetaStore::with_api(api.clone(), "t", "pool", sentinel));
+    ddb.pair().await.unwrap();
+    let w = World::with_register(store, ddb);
+    let orphan = w.pack(vol_pack("orphan", 1)).await;
+    w.head("child", &[]).await;
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0), "paired");
+    assert!(!w.present(&orphan).await);
+
+    let orphan2 = w.pack(vol_pack("orphan", 2)).await;
+    api.restore_same_name("22222222-2222-4222-8222-222222222222");
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (0, 1), "a restored table");
+    assert!(w.present(&orphan2).await, "nothing is deleted");
+    assert!(w.records().await.is_empty());
+}
+
+/// The pool-request log split into passes: a pass begins at its own record's PUT (what the process-start stage did before it belongs to the first).
+fn passes(w: &World) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = vec![Vec::new()];
+    for e in w.store.log.lock().unwrap().iter() {
+        if e.starts_with(&format!("PUT {BASE}/gc.pass/")) && !out.last().unwrap().is_empty() && out.last().unwrap().iter().any(|x| x.starts_with("PUT ")) {
+            out.push(Vec::new());
+        }
+        out.last_mut().unwrap().push(e.clone());
+    }
+    out
+}
+
+fn count(pass: &[String], verb: &str, sub: &str) -> usize {
+    pass.iter().filter(|e| e.starts_with(&format!("{verb} ")) && e.contains(sub)).count()
+}
+
+/// The request count of one `p/` pass over the pool's own keys (the register's are outside it), as a formula:
+///
+/// `LIST pages (6, +1 in a process's first pass) + GETs of changed roots + 1 own-record GET + 1 own-record PUT + sum over delete stages of ceil(keys / 1000)`
+///
+/// where a LIST is one page here (the in-memory store has no continuation; S3 adds one per 1000 keys listed), a changed root is an `s/` or
+/// `manifests/` object whose LIST ETag is not the memo's (the first pass: every one; a pass after it with no change: none), and every delete stage
+/// is one bulk request per 1000 keys, the pass's own record included. Two passes over a pool that did not change: the second makes 0 root GETs.
+/// Red under `mut_gc_pass_memo_off` (the second pass reads every root again).
+#[tokio::test]
+async fn a_second_pass_over_an_unchanged_pool_reads_no_root_it_read_before() {
+    let w = World::new();
+    w.head("child", &[]).await;
+    w.put(&format!("{BASE}/manifests/base1"), manifest_naming(&[vol_pack("src", 9)])).await;
+    w.put(&format!("{BASE}/manifests/base1.boot-set"), b"sidecar".to_vec()).await;
+    let skey = String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Snap, h: vol_h("src"), vol: b"src", inc: 7, tok: 0, seq: 1, cid: 0, x: b"" })).unwrap();
+    w.put(&skey, manifest_naming(&[vol_pack("src", 4)])).await;
+    let stats = w.run(false, 100).await;
+    assert_eq!((stats.passes_done, stats.pass_no_verdict), (PASSES_PER_RUN, 0));
+    let ps = passes(&w);
+    assert_eq!(ps.len(), PASSES_PER_RUN, "{ps:#?}");
+    let roots = |p: &[String]| count(p, "GET", "/s/") + count(p, "GET", "/manifests/");
+    assert_eq!(roots(&ps[0]), 3, "the first pass reads the snapshot, the base and the sidecar: {:#?}", ps[0]);
+    assert_eq!(roots(&ps[1]), 0, "the second reads none of them: {:#?}", ps[1]);
+    // 6 LISTs a pass over the pool's keys (`p/`, `s/`, the old-layout `snapshots/` probe, `manifests/`, `gc.pass/` at the decision, `gc.pass/` for the
+    // open records); the first pass of a process makes one more at its start (the own records of earlier boots).
+    assert_eq!((count(&ps[0], "LIST", ""), count(&ps[1], "LIST", "")), (7, 6), "{ps:#?}");
+    for (i, p) in ps.iter().enumerate() {
+        assert_eq!(count(p, "GET", "/gc.pass/"), 1, "pass {i}: the own record is read once (the recheck)");
+        assert_eq!(count(p, "PUT", ""), 1, "pass {i}: one create-only PUT, the own record");
+        let deletes: usize = p.iter().filter(|e| e.starts_with("BULK ")).map(|e| e.split(' ').nth(1).unwrap().parse::<usize>().unwrap().div_ceil(1000)).sum();
+        assert_eq!(deletes, 1, "pass {i}: only the own record is deleted, in one request: {p:#?}");
+        assert_eq!(count(p, "DELETE", ""), 0, "pass {i}: no per-key DELETE");
+    }
+}
+
+/// A root whose ETag changed between two passes of a run is read again and its new names are used (never the memo's old ones). Red under
+/// `mut_gc_pass_memo_ignores_change` (a hit whatever the ETag).
+#[tokio::test]
+async fn a_root_that_changed_between_passes_is_read_again() {
+    use super::pass::{Io, Memo, run_pass};
+    use glidefs_kernels::gc_pass::Gc;
+    let w = World::new();
+    let orphan = w.pack(vol_pack("src", 4)).await;
+    w.head("child", &[]).await;
+    let skey = String::from_utf8(build(BASE.as_bytes(), DB.as_bytes(), &KeyArgs { fam: Fam::Snap, h: vol_h("src"), vol: b"src", inc: 7, tok: 0, seq: 1, cid: 0, x: b"" })).unwrap();
+    w.put(&skey, manifest_naming(&[vol_pack("src", 4)])).await;
+    let heads = w.cs.heads().unwrap();
+    let mut gc = Gc::new(BASE.as_bytes(), DB.as_bytes(), b"c1", 1);
+    let memo = Memo::default();
+    let budget = AtomicUsize::new(100);
+    let mut roots = Vec::new();
+    for n in 0..3 {
+        if n == 1 {
+            // The snapshot object now names nothing.
+            w.put(&skey, manifest_naming(&[])).await;
+        }
+        let before = w.store.log.lock().unwrap().len();
+        let io = Io { cs: &w.cs, heads: &heads, base: BASE, dry_run: false, budget: &budget, counts: Default::default(), memo: &memo, listed: Default::default() };
+        run_pass(&mut gc, &io, vec![], false, 4096, false).await;
+        memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
+        let log = w.store.log.lock().unwrap()[before..].to_vec();
+        roots.push(count(&log, "GET", "/s/"));
+    }
+    assert_eq!(roots, vec![1, 1, 0], "read, read again (it changed), memoed");
+    assert!(!w.present(&orphan).await, "dead in the passes after the change, so deleted in the last");
+}
+
+/// A pass deletes in bulk: 2500 packs are three requests (1000, 1000, 500), never one per key (s5.2: at most 1000 per request). Red under a per-key
+/// DELETE (`BULK` lines absent, `DELETE` lines present).
+#[tokio::test]
+async fn packs_are_deleted_in_bulk_requests_of_at_most_a_thousand() {
+    let w = World::new();
+    w.head("child", &[]).await;
+    for seq in 0..2500u64 {
+        w.pack(vol_pack("orphan", seq)).await;
+    }
+    let stats = w.run(false, 100_000).await;
+    assert_eq!((stats.pass_no_verdict, stats.pass_packs_deleted), (0, 2500));
+    let log = w.store.log.lock().unwrap().clone();
+    let mut sizes: Vec<usize> = log.iter().filter(|e| e.starts_with("BULK ") && e.contains("/p/")).map(|e| e.split(' ').nth(1).unwrap().parse().unwrap()).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![500, 1000, 1000], "ceil(2500 / 1000) requests");
+    assert_eq!(log.iter().filter(|e| e.starts_with("DELETE ") && e.contains("/p/")).count(), 0, "no per-key DELETE of a pack");
 }

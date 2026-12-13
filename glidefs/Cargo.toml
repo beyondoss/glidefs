@@ -60,6 +60,7 @@ mut_oci9_today = []
 mut_image_kind_unchecked = []
 # P6a-1: a create from `image:<tag>` is accepted (a tag is movable): `a_tag_is_not_a_create_source` fails.
 mut_tag_source_accepted = []
+mut_tag_unconditional = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
@@ -132,9 +133,15 @@ mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
 mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
 mut_pass_margin_ignored = ["glidefs-kernels/mut_pass_margin_ignored"]
+mut_pack_margin_never_goes = ["glidefs-kernels/mut_pack_margin_never_goes"]
+mut_gc_new_without_margin = ["glidefs-kernels/mut_gc_new_without_margin"]
 # The production `p/` pass (`cli/gc/pass.rs`, `cli/gc/pass_tests.rs`): each is red in the named test.
 # The collector does not turn the s5.2 margin on: the first pass of a run deletes.
-mut_gc_pass_margin_off = []
+mut_gc_pass_margin_off = ["glidefs-kernels/gc_one_pass"]
+# The pass reads every root again in every pass (the ETag memo is off).
+mut_gc_pass_memo_off = []
+# A memo hit whatever the object's ETag: a changed root is read as it was.
+mut_gc_pass_memo_ignores_change = []
 # A dry run sends the data DELETEs.
 mut_gc_pass_dry_run_deletes = []
 # `--max-deletes` caps nothing.
@@ -145,8 +152,21 @@ mut_gc_pass_base_unread = []
 mut_gc_pass_legacy_snapshots_unchecked = []
 # A failed LIST is answered with an empty page.
 mut_gc_pass_list_error_is_empty = []
+# A DynamoDB pool's pairing check is answered Paired whatever the table.
+mut_gc_pass_pair_is_paired = []
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
-mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
+mut_cache_serves_without_revalidation = ["glidefs-kernels/mut_cache_serves_without_revalidation"]
+mut_cache_keeps_on_200 = ["glidefs-kernels/mut_cache_keeps_on_200"]
+mut_entry_base_deletable = ["glidefs-kernels/mut_entry_base_deletable"]
+mut_stage_unconditioned = ["glidefs-kernels/mut_stage_unconditioned"]
+mut_promote_over_claim = ["glidefs-kernels/mut_promote_over_claim"]
+# registry::index_image_entry: a refused write over a base entry is written anyway (the bless CLI repoints image:<n>).
+mut_cli_bless_repoints = []
+# router: a base fork takes the Creating path (+1 PUT +1 HEAD) / a `bases/` manifest name is forked from a volume or snapshot source.
+mut_base_fork_creating = []
+# router: a blank create's head is not born by `create_kernel::step` (a Creating head nothing completes).
+mut_blank_bypasses_step = []
+mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]

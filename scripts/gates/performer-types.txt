@@ -1,1 +1,2 @@
-Next	gc_pass::step	the p/ pass's decided output: the keys gc_pass::Gc::step licensed from this pass's reads
+Next	Gc::step	the kernel's answer to the last reply: the one request the pass may make, so a fn that takes it performs what the kernel chose
+DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the performer deletes exactly the keys the kernel licensed for it
