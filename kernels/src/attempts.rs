@@ -55,6 +55,8 @@ pub enum Site {
     /// `S3Delete::delete_if_match`: the conditional DELETE answered a 5xx (S3's 503 SlowDown under a hot prefix) or no answer; it is sent again after a
     /// jittered, doubling wait (`backoff_after`), then the caller gets the error. A 412 (a newer writer) or any other status is never sent again.
     ConditionalDelete,
+    /// `WriteCache::snapshot_owned`'s snapshot PUT (`cut_plan`): a failed PUT is sent again after a doubling wait; then the cut reports the snapshot not persisted.
+    CutSnapshotPut,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -72,6 +74,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::PackReupload => 3,
         Site::PackCreate => 3,
         Site::ConditionalDelete => 6,
+        Site::CutSnapshotPut => 3,
     }
 }
 
@@ -104,6 +107,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::PackReupload => 3,
         Site::PackCreate => 3,
         Site::ConditionalDelete => 6,
+        Site::CutSnapshotPut => 3,
     }
 }
 

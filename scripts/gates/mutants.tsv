@@ -459,3 +459,12 @@ mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
+mut_cut_plan_snapshot_before_cut_commit	y	kernels	cut_plan
+mut_cut_plan_accepts_a_non_cut_commit	y	kernels	cut_plan
+mut_cut_plan_slot_is_wal	y	kernels	cut_plan
+mut_cut_plan_expired_cut_writes	y	kernels	cut_plan
+mut_cut_plan_retries_forever	y	kernels	cut_plan
+mut_cut_plan_unfenced_is_persisted	y	kernels	cut_plan
+mut_cut_plan_refuses_a_cut_commit	y	kernels	cut_plan
+mut_cut_plan_expires_early	y	kernels	cut_plan
+mut_cut_plan_gives_up_at_once	y	kernels	cut_plan
