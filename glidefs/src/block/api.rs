@@ -3968,10 +3968,10 @@ mod tests {
 
     /// A data volume's life as instd drives it, on two nodes sharing one store: created with `kind: data_volume`, tagged under its own
     /// name and parked on node A; re-attached on A without a kind (the marker is sticky) and parked again; purged from node B, which never
-    /// held it. The kind is in the definition and `GET /api/resolve` answers it; the purge deletes the volume's own image-index entry
-    /// (`purge_gate::image_entry_goes`, `mut_purge_gate_skips_image_index`) and its definition, and leaves another volume's entry.
+    /// held it. The kind is in the definition and `GET /api/resolve` answers it; the purge deletes the volume's head (its definition) and
+    /// leaves another volume's. It reads no image-index entry: a tag writes none.
     #[tokio::test]
-    async fn a_purge_of_a_parked_volume_deletes_its_own_image_entry() {
+    async fn a_purge_of_a_parked_volume_deletes_its_head() {
         let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
@@ -3987,8 +3987,6 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED);
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
-            // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
-            node_a.save_image_entry(&crate::block::registry::ImageEntry::new(name, name, name)).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
@@ -4008,10 +4006,9 @@ mod tests {
         let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = request(&node_b, Method::GET, "/api/images/vol1", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "the purge deleted the volume's own image-index entry");
-        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_none(), "and its definition (the head)");
-        let resp = request(&node_b, Method::GET, "/api/images/vol2", None).await;
-        assert_eq!(resp.status(), StatusCode::OK, "another volume's entry stays");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "a tag writes no image-index entry, and the purge looks for none");
+        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_none(), "the definition (the head) is gone");
+        assert!(node_b.read_definition("vol2", "vol2").await.unwrap().is_some(), "another volume's head stays");
         assert_eq!(kind_of(&node_b, "vol2").await, Some(ExportKind::DataVolume));
 
         // A purge again is idempotent.
@@ -5603,6 +5600,8 @@ mod tests {
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
+    /// The purge lost its image-entry sweep GET (nothing writes `index/images/{volume}`: GET 2 -> 1; the one left is the head the slow path claims on). The
+    /// HEAD of every purge row is the TEST store's conditional DELETE (`StoreCondDelete`: HEAD, compare, DELETE); production's S3 `If-Match` DELETE is one request.
     /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
@@ -5617,7 +5616,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 2, 2, 2, 0)),
+        ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
@@ -5632,7 +5631,7 @@ mod tests {
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
-        ("purge, held on this node", (2, 1, 2, 2, 2, 0)),
+        ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
 
     /// One sandbox's life on `router`, measured op by op on `store`: create from the base `ubuntu`, a cut of the clean volume, a clean detach
@@ -5734,6 +5733,74 @@ mod tests {
         let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
         moved.extend(check_budget("cold node", &drive_sandbox_life(&cold, &store, "box-cold").await, BUDGET_COLD));
         assert!(moved.is_empty(), "the request budget moved (exact, in either direction): update the number deliberately and say why:\n{}", moved.join("\n"));
+    }
+
+    /// The EPHEMERAL cycle's budget (DESIGN-v5.1 s11: "ephemeral create+delete, from a base": PUT head + DELETE-if = 2 requests, +1 GET if the
+    /// deleter lacks the head's version): create from a blessed base, the boot prefetch, then a purge with no cut and no tag (the sandbox's writes
+    /// never flush: there is no HTTP write path, and a clean volume writes nothing). Exact, warm and cold, like `BUDGET_WARM`.
+    const EPHEMERAL_WARM: &[(&str, Reqs)] = &[
+        ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
+        ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("ephemeral: purge, never cut", (0, 1, 0, 0, 1, 0)),
+    ];
+    const EPHEMERAL_COLD: &[(&str, Reqs)] = &[
+        ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
+        ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("ephemeral: purge, never cut", (0, 1, 0, 0, 1, 0)),
+    ];
+
+    /// One ephemeral sandbox on `router`: create from `image:ubuntu`, its boot prefetch, and the purge, each measured on `store`.
+    async fn drive_ephemeral_life(router: &Arc<ExportRouter>, store: &CountingStore, vol: &str) -> Vec<(&'static str, Reqs)> {
+        let mut out = Vec::new();
+        store.reset();
+        let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "create {vol}:\n{}", store.table());
+        router.settle_boot_prefetch(vol).await;
+        let prefetch = store.take_boot_prefetch();
+        out.push(("ephemeral: create from a base", reqs_of(store)));
+        out.push(("ephemeral: boot prefetch", prefetch));
+        store.reset();
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}?purge=true&generation=2&lease_revision=1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "purge {vol}:\n{}", store.table());
+        out.push(("ephemeral: purge, never cut", reqs_of(store)));
+        eprintln!("{}", store.table());
+        out
+    }
+
+    /// The request budget of the ephemeral cycle: exact counts on a warm node and on a cold one.
+    #[tokio::test]
+    async fn request_budget_ephemeral() {
+        let store = Arc::new(CountingStore::default());
+        let warm = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        assert_eq!(request(&warm, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let seq = body_json(request(&warm, Method::POST, "/api/exports/golden/snapshot", None).await).await["sequence"].as_u64().unwrap();
+        let promote = format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#);
+        assert_eq!(request(&warm, Method::POST, "/api/exports/golden/promote-base", Some(&promote)).await.status(), StatusCode::OK);
+        let mut moved = check_budget("ephemeral, warm node", &drive_ephemeral_life(&warm, &store, "eph-warm").await, EPHEMERAL_WARM);
+        let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        moved.extend(check_budget("ephemeral, cold node", &drive_ephemeral_life(&cold, &store, "eph-cold").await, EPHEMERAL_COLD));
+        assert!(moved.is_empty(), "the ephemeral request budget moved (exact, in either direction):\n{}", moved.join("\n"));
+    }
+
+    /// The purge of an export this node holds deletes on the head version the node holds, with no GET (`held_purge`). A node whose head was taken by
+    /// a newer holder still holds the old version: its purge is refused 409 by the conditional DELETE (the version moved), the fresh read answers
+    /// `Fenced`, and the newer holder's head is untouched.
+    #[tokio::test]
+    async fn a_purge_on_a_held_version_that_moved_is_refused_and_deletes_nothing() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
+        assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=0", None).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "a purge on a held version that moved is refused");
+        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_some(), "the newer holder's head is untouched");
+        let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true&generation=6&lease_revision=0", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the holder's own purge lands");
+        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_none());
     }
 
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
