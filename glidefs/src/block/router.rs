@@ -1989,13 +1989,10 @@ impl ExportRouter {
                         }
                     }
                 }
-                // The head is gone, and it was the volume's only record (T4.1): nothing follows it.
-                // A legacy sweep first: a release before this one wrote the volume's image entry on a tag without recording it in the head (`indexed`),
-                // so the plan's fast path never read it. The head is already gone, so a retry finds no head and the sweep is idempotent.
-                P::Done | P::AlreadyGone => {
-                    self.delete_own_image_entry(name, pool, false).await?;
-                    return Ok(());
-                }
+                // The head is gone, and it was the volume's only record (T4.1): nothing follows it. Nothing writes `index/images/{volume}` any more (a
+                // tag writes no entry, P6a-1; a promote writes the BASE's entry under the base's own name, which `image_entry_goes` never deletes), so
+                // there is no entry to sweep: no GET for one (DESIGN-v5.1 s8: the fast purge is the DELETE-if alone).
+                P::Done | P::AlreadyGone => return Ok(()),
                 P::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: "purge", generation: 0, lease_revision: 0 }),
                 P::Failed => {
                     // The plan restarts at admission; a failed attempt is loud and bounded (the retry is the caller's).

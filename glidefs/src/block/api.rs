@@ -3963,10 +3963,10 @@ mod tests {
 
     /// A data volume's life as instd drives it, on two nodes sharing one store: created with `kind: data_volume`, tagged under its own
     /// name and parked on node A; re-attached on A without a kind (the marker is sticky) and parked again; purged from node B, which never
-    /// held it. The kind is in the definition and `GET /api/resolve` answers it; the purge deletes the volume's own image-index entry
-    /// (`purge_gate::image_entry_goes`, `mut_purge_gate_skips_image_index`) and its definition, and leaves another volume's entry.
+    /// held it. The kind is in the definition and `GET /api/resolve` answers it; the purge deletes the volume's head (its definition) and
+    /// leaves another volume's. It reads no image-index entry: a tag writes none.
     #[tokio::test]
-    async fn a_purge_of_a_parked_volume_deletes_its_own_image_entry() {
+    async fn a_purge_of_a_parked_volume_deletes_its_head() {
         let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
         let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
@@ -3982,8 +3982,6 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED);
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
-            // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
-            node_a.save_image_entry(&crate::block::registry::ImageEntry::new(name, name, name)).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
@@ -4003,10 +4001,9 @@ mod tests {
         let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let resp = request(&node_b, Method::GET, "/api/images/vol1", None).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "the purge deleted the volume's own image-index entry");
-        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_none(), "and its definition (the head)");
-        let resp = request(&node_b, Method::GET, "/api/images/vol2", None).await;
-        assert_eq!(resp.status(), StatusCode::OK, "another volume's entry stays");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "a tag writes no image-index entry, and the purge looks for none");
+        assert!(node_b.read_definition("vol1", "vol1").await.unwrap().is_none(), "the definition (the head) is gone");
+        assert!(node_b.read_definition("vol2", "vol2").await.unwrap().is_some(), "another volume's head stays");
         assert_eq!(kind_of(&node_b, "vol2").await, Some(ExportKind::DataVolume));
 
         // A purge again is idempotent.
