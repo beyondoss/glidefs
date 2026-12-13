@@ -55,6 +55,7 @@ mut_closed_marker_removed_early	y	glidefs:test_a_closed_marker_is_removed_only_w
 mut_closed_tag_still_cuts	y	glidefs:test_a_closed_owner_refuses_a_late_cut	-
 mut_commit_accepts_fresh	y	kernels	head_kernel
 mut_commit_conditions_on_fresh_read	y	kernels	head_kernel
+mut_commit_elided_when_manifest_moved	y	glidefs:a_detach_after_a_write_lands_it	-
 mut_compaction_dead_entries_zero	y	kernels	-
 mut_compaction_drops_newest	y	kernels	-
 mut_compaction_released_keeps_result	y	kernels	-
@@ -66,6 +67,8 @@ mut_counter_wraps	y	kernels	-
 mut_create_conflict_retries	y	kernels	-
 mut_create_takes_caller_inc	y	kernels	head_kernel
 mut_create_unclaimed	-	glidefs:a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live	-
+mut_cut_commit_elided	y	glidefs:a_cut_commit_is_never_elided	-
+mut_commit_elided_when_not_live	y	glidefs:a_commit_of_a_creating_head_is_never_elided	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
 mut_cut_publishes_with_skips	claimed	kernels	GATES-1
 mut_cut_recheck_on_ver	y	kernels	-
@@ -230,6 +233,8 @@ mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5
 mut_ddb_eventual_read	-	glidefs:the_dynamodb_requests_are_consistent_reads	-
 mut_create_ungated	-	glidefs:a_create_on_a_restored_table_is_refused_with_no_write	-
 mut_pass_margin_ignored	y	kernels	-
+mut_gc_new_without_margin	-	kernels	-
+mut_pack_margin_never_goes	y	kernels	-
 mut_resolve_ungated	-	glidefs:a_resolve_on_a_restored_table_is_refused_with_no_write	-
 mut_ddb_list_stops_at_first_page	-	glidefs:a_dynamodb_list_follows_every_page	-
 mut_move_forgets_syncing	claimed	kernels	GATES-1
@@ -449,6 +454,20 @@ mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_re
 mut_cache_serves_without_revalidation	y	glidefs:a_changed_base_is_refetched_on_a_warm_node	DESIGN-v5.2 T5.5
 mut_cache_keeps_on_200	y	glidefs:a_changed_base_is_refetched_on_a_warm_node	DESIGN-v5.2 T5.5
 mut_cli_bless_repoints	-	glidefs:a_bless_into_another_pool_is_refused	DESIGN-v5.2 T1.6
+mut_entry_base_deletable	y	kernels	DESIGN-v5.2 T1.9 (production test a_live_base_survives_every_command lands with the wiring)
+mut_stage_unconditioned	y	kernels	DESIGN-v5.2 T1.9
+mut_promote_over_claim	y	kernels	DESIGN-v5.2 T1.5
+mut_base_fork_creating	-	glidefs:a_base_fork_is_born_live	DESIGN-v5.2 T1.6
+mut_born_live_without_base_entry	-	glidefs:a_bases_manifest_name_is_refused	DESIGN-v5.2 T1.6
+mut_gc_pass_margin_off	-	glidefs:the_first_pass_of_a_run_deletes_nothing	-
+mut_gc_pass_memo_off	-	glidefs:a_second_pass_over_an_unchanged_pool_reads_no_root_it_read_before	-
+mut_gc_pass_memo_ignores_change	-	glidefs:a_root_that_changed_between_passes_is_read_again	-
+mut_gc_pass_dry_run_deletes	-	glidefs:a_dry_run_deletes_no_pack	-
+mut_gc_pass_budget_ignored	-	glidefs:the_delete_budget_caps_what_a_run_sends	-
+mut_gc_pass_base_unread	-	glidefs:a_pack_a_base_names_stays	-
+mut_gc_pass_legacy_snapshots_unchecked	-	glidefs:an_old_layout_snapshot_in_the_pool_means_no_verdict	-
+mut_gc_pass_list_error_is_empty	-	glidefs:a_failed_listing_is_no_verdict_never_an_empty_page	-
+mut_gc_pass_pair_is_paired	-	glidefs:a_dynamodb_pool_is_collected_only_while_its_table_is_the_paired_one	-
 mut_cut_plan_snapshot_before_cut_commit	y	kernels	cut_plan
 mut_cut_plan_accepts_a_non_cut_commit	y	kernels	cut_plan
 mut_cut_plan_slot_is_wal	y	kernels	cut_plan
@@ -461,3 +480,4 @@ mut_cut_plan_gives_up_at_once	y	kernels	cut_plan
 mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
 mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
 mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
+mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-

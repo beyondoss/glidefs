@@ -154,6 +154,11 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    /// A `bases/...` manifest name reached a fork through anything but an `image:` source (DESIGN-v5.2 T1.2): a base is forked only by its image
+    /// name, so a volume or snapshot whose name begins `bases/` is not one.
+    #[error("'{0}' names a base's manifest: a base is forked as `image:<name>` only")]
+    BaseNotByImage(String),
+
     /// A fork's source was rewritten or deleted between its read and the recheck after the child manifest was PUT (`fork_source_verdict`
     /// is `Rollback`); the child is deleted.
     #[error("fork source '{source_name}' changed or vanished while '{name}' was created from it")]
@@ -1679,6 +1684,9 @@ impl ExportRouter {
                     .ok_or_else(|| RouterError::SourceNotFound(format!("volume:{name}")))?;
                 // Fork from the volume's current committed manifest, which lives
                 // at `manifests/{name}` within the volume's pool.
+                if name.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
+                    return Err(RouterError::BaseNotByImage(format!("volume:{name}")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(cfg.s3_prefix().to_string()),
                     manifest_name: Some(name.clone()),
@@ -1694,6 +1702,9 @@ impl ExportRouter {
                 );
                 // Snapshots are read via `get_snapshot(volume, sequence)`, so the
                 // fork "manifest name" is the owning volume's name.
+                if entry.volume.starts_with("bases/") && !cfg!(feature = "mut_born_live_without_base_entry") {
+                    return Err(RouterError::BaseNotByImage(format!("snapshot:{id}")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.volume),
@@ -2474,8 +2485,21 @@ impl ExportRouter {
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
+                // `create_kernel::step` decides how the child is born (DESIGN-v5.2 T1.2): a fork of a Base entry's manifest needs no recheck (a base is
+                // immutable by name), so its head is PUT `Live` in one create; a snapshot, tag or volume source is `Creating` until its recheck commits.
+                let req = if snapshot_sequence.is_some() {
+                    create_kernel::Req::Snapshot
+                } else if is_base {
+                    create_kernel::Req::Base
+                } else if source_is_tag {
+                    create_kernel::Req::Tag
+                } else {
+                    create_kernel::Req::Snapshot
+                };
+                let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
+                let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
                 let t_head = Instant::now();
-                let handle = match heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await {
+                let handle = match heads.create(&name, tok, born_life, def.clone(), bytes.into()).await {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
                         let life = match read.head().life {
@@ -3178,6 +3202,20 @@ impl ExportRouter {
             (Arc::clone(&s.content_store), Arc::clone(&s.cache), Arc::clone(&s.volume_manifest), pool)
         };
         self.refuse_tag_of_export(name, tag).await?;
+        // A tag is a manifest nobody CASes: only the volume's holder may name one. Mutant `mut_tag_unconditional` skips the question.
+        if !cfg!(feature = "mut_tag_unconditional") {
+            if let Some(handle) = cache.head_handle() {
+                let (g, l) = cache.held_token();
+                let held = glidefs_kernels::fence_kernel::compose_token(g, l);
+                match handle.holds(held).await {
+                    Ok(()) => {}
+                    Err(crate::head::Error::Fenced { .. }) => {
+                        return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
+                    }
+                    Err(e) => return Err(RouterError::Manifest(e.to_string())),
+                }
+            }
+        }
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
         // No index entry: a tag is a movable manifest and never a create source (`resolve_source`), so no `index/images/{tag}` is written
         // (the entry of a detach's tag of the volume's own name was the "self-tag").
@@ -5191,7 +5229,7 @@ impl ExportRouter {
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
 
         let retain = false;
-        let torn = Self::teardown_export(name, state, true, retain).await;
+        let torn = Self::teardown_export(name, state, true, false, retain).await;
         if torn.owed > 0 {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
@@ -5706,6 +5744,8 @@ impl ExportRouter {
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
         // retry find nothing to remove and report a detach that never flushed.
+        // Whether that drain finished and the final sync landed: the teardown below then drains only what is dirty again (T7.2: a detach drains once).
+        let mut pre_drained = false;
         if !purge {
             let parts = self.exports.get(name).map(|e| {
                 let s = e.value();
@@ -5720,6 +5760,7 @@ impl ExportRouter {
                     let remaining = crate::block::detach::remaining_after_drain(end, dirty, syncing, final_sync_ok);
                     return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
                 }
+                pre_drained = true;
             }
         }
         // Remove the kernel block device before the export leaves the map (a device that is gone admits no write).
@@ -5764,7 +5805,7 @@ impl ExportRouter {
                 let task_name = name.to_string();
                 let retain = !purge;
                 let handle = tokio::spawn(async move {
-                    let t = Self::teardown_export(&task_name, *state, purge, retain).await;
+                    let t = Self::teardown_export(&task_name, *state, purge, pre_drained, retain).await;
                     let owed = t.owed;
                     mark.finish(t.strand);
                     owed
@@ -5776,7 +5817,7 @@ impl ExportRouter {
                 let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
-                    let t = Self::close_export(&task_name, None, strand, false, true).await;
+                    let t = Self::close_export(&task_name, None, strand, false, false, true).await;
                     let owed = t.owed;
                     mark.finish(t.strand);
                     owed
@@ -5887,7 +5928,7 @@ impl ExportRouter {
                 info!("Shutting down export '{}'...", name);
                 // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
                 let retain = false;
-                let remaining = Self::teardown_export(&name, state, false, retain).await.owed;
+                let remaining = Self::teardown_export(&name, state, false, false, retain).await.owed;
                 (name, remaining)
             })
             .buffer_unordered(16)
@@ -6024,12 +6065,15 @@ impl ExportRouter {
     /// Drain dirty blocks, stop flush scheduler, and transition cache through
     /// the Draining typestate. Shared by `remove_export` and `shutdown`.
     ///
+    /// `pre_drained`: the caller drained and synced before the device was removed (`remove_export`); the teardown then skips its own drain unless a
+    /// block is dirty, syncing or unpublished again (T7.2).
+    ///
     /// When `skip_drain` is true, dirty blocks are discarded without flushing
     /// to S3. Used when purging — the S3 data will be deleted anyway, so
     /// draining is wasted work.
     ///
     /// Returns the number of dirty blocks remaining (0 = fully drained or skipped).
-    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, retain: bool) -> Teardown {
+    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
         let ExportState {
             handler,
             cache,
@@ -6097,17 +6141,23 @@ impl ExportRouter {
             }
         }
 
-        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, retain).await
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, pre_drained, retain).await
     }
 
     /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
     /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
-    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, retain: bool) -> Teardown {
+    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
         let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
         let remaining = if skip_drain {
             // Purge path: skip drain entirely — dirty blocks are discarded.
             // No manifest sync needed since S3 data will be deleted.
             info!("Skipping drain for '{}' (purge)", name);
+            0
+        } else if pre_drained && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()) && !cache.manifest_ahead(&volume_manifest) {
+            // A detach drains once (T7.2): `remove_export` drained and synced before the device went, and nothing is dirty, syncing or unpublished
+            // since (`detach_kernel::drained`), so a second drain would only re-publish what is stored. A write that did land in between is dirty
+            // and takes the drain below.
+            info!("Skipping the second drain for '{}' (drained and synced before the device was removed)", name);
             0
         } else {
             // 3. V2 drain: flush remaining dirty data.
@@ -8082,7 +8132,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find("heads.create(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
+        let put = fork.find("heads.create(&name, tok, born_life").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);
@@ -10399,6 +10449,38 @@ mod tests {
         assert_eq!(&got[..4], &[0xAB; 4], "the written block is in the store for the next attach");
     }
 
+    /// T7.2: a detach after a write lands it. The detach drains once and elides every commit that would change nothing, so the one commit a dirty volume
+    /// owes must be the one that is written: the next node's attach reads the block. A volume detached clean after that writes no head at all. Red
+    /// under `mut_commit_elided_when_manifest_moved` (the drain's manifest is a changed manifest and is dropped).
+    #[tokio::test]
+    async fn a_detach_after_a_write_lands_it() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        let handler = router.get_handler("landed").await.unwrap();
+        handler.write(0, &[0xCD; 4096], false).await.unwrap();
+        drop(handler);
+        router.detach_export("landed").await.unwrap();
+
+        let temp2 = TempDir::new().unwrap();
+        let other = create_test_router_on(&temp2, store.clone()).await;
+        other.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        let got = other.get_handler("landed").await.unwrap().read(0, 4096).await.unwrap();
+        assert_eq!(&got[..4], &[0xCD; 4], "the block written before the detach is in the store for the next attach");
+        // A clean detach of the volume the second node attached adds no head version.
+        let head = |r: &ExportRouter| {
+            let cs = Arc::clone(&r.exports.get("landed").unwrap().value().content_store);
+            async move { cs.heads().unwrap().read("landed").await.unwrap().unwrap().head().ver }
+        };
+        let before = head(&other).await;
+        other.detach_export("landed").await.unwrap();
+        let temp3 = TempDir::new().unwrap();
+        let third = create_test_router_on(&temp3, store.clone()).await;
+        third.create_export(test_export_config("landed"), false, None, None).await.unwrap();
+        assert_eq!(head(&third).await, before, "a clean detach wrote no head version");
+    }
+
     /// A holder of the cache (a handoff clone, a snapshot, a bless) outlives the teardown's wait: the detach is owed, not reported, and the retry
     /// is resumed against the cache the router kept (`detach_handoff`; on origin/main the export had already left the map, so the retry found
     /// nothing and answered `Ok`). While the cache is open a create of the name is refused, a second detach is refused (never `Ok`), and once the
@@ -10479,8 +10561,10 @@ mod tests {
         assert!(done.is_ok(), "the handoff ended: the retry flushes and is reported: {done:?}");
     }
 
-    /// A clean drain pass, then the FINAL manifest sync fails: the detach is not reported, the export is still in the map, and the retry
-    /// resumes it and is reported (P.volume.a-glidefs-detach-flushes-the-device-to-the-store; Verus: `detach_kernel::leaves_the_map`).
+    /// A detach drains once and its final sync commits nothing (T7.2: the manifest is the one the drain's commit stored), so a dirty detach is ONE head
+    /// PUT. When that PUT fails the detach is not reported, the export is still in the map, and the retry resumes it and is reported
+    /// (P.volume.a-glidefs-detach-flushes-the-device-to-the-store; Verus: `detach_kernel::leaves_the_map`). The final-sync failure this test used to inject
+    /// is not reachable from a drained export any more: there is no PUT left to fail.
     #[tokio::test(start_paused = true)]
     async fn test_a_failed_final_sync_keeps_the_export_for_the_retry() {
         let temp_dir = TempDir::new().unwrap();
@@ -10508,28 +10592,26 @@ mod tests {
             profile: None,
         };
         let router = ExportRouter::new(cfg).await.unwrap();
-        // Probe: how many manifest PUTs one clean detach of one written block makes (the last is the final sync).
+        // Probe: how many manifest PUTs one detach of one written block makes: the drain's commit, and nothing after it.
         router.create_export(test_export_config("probe"), false, None, None).await.unwrap();
         router.get_handler("probe").await.unwrap().write(0, &[0x11; 128 * 1024], false).await.unwrap();
         let before = store.manifest_puts.load(Ordering::SeqCst);
         router.detach_export("probe").await.unwrap();
         let per_detach = store.manifest_puts.load(Ordering::SeqCst) - before;
-        assert!(per_detach >= 2, "a detach drains and then syncs: {per_detach} manifest PUTs");
+        assert_eq!(per_detach, 1, "a detach drains once; its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
 
         router.create_export(test_export_config("durable"), false, None, None).await.unwrap();
         router.get_handler("durable").await.unwrap().write(0, &[0xCD; 128 * 1024], false).await.unwrap();
-        // A detach's manifest PUTs: the drain's, the gate's final sync, then the teardown's own pass and sync (two). Everything passes except the
-        // gate's final sync, the third from the end, and what follows it.
-        assert!(per_detach >= 4, "{per_detach} manifest PUTs per detach");
+        // The drain's commit and everything after it fails.
         let start = store.manifest_puts.load(Ordering::SeqCst);
-        store.fail_from.store(start + per_detach - 2, Ordering::SeqCst);
+        store.fail_from.store(start + 1, Ordering::SeqCst);
         let first = router.detach_export("durable").await;
-        assert!(first.is_err(), "the final manifest sync failed, so the detach must not be reported: {first:?}");
+        assert!(first.is_err(), "the manifest commit failed, so the detach must not be reported: {first:?}");
         assert!(router.get_export_info("durable").await.is_some(), "the export stays in the map so the retry finds it");
 
         store.fail_from.store(usize::MAX, Ordering::SeqCst);
         let again = router.detach_export("durable").await;
-        assert!(again.is_ok(), "the retry resumes the owed sync and is reported: {again:?}");
+        assert!(again.is_ok(), "the retry resumes the owed flush and is reported: {again:?}");
         assert!(router.get_export_info("durable").await.is_none());
     }
 

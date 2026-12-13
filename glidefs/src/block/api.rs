@@ -592,6 +592,7 @@ async fn create_or_attach_volume(
             Err(RouterError::SourceNotFound(s)) => {
                 return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
             }
+            Err(e @ RouterError::BaseNotByImage(_)) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
             Err(e @ RouterError::InvalidFromRef(_)) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
@@ -1292,6 +1293,7 @@ where
                     StatusCode::BAD_REQUEST,
                     "Invalid export or tag name",
                 ),
+                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -2548,6 +2550,9 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
+        // A DIRTY writer owes its blocks, so its drain must hear that it was fenced (a clean one owes nothing and is answered 200:
+        // `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`, T7.2).
+        node_a.get_handler("vol1").await.unwrap().write(0, &[0xEE; 4096], false).await.unwrap();
 
         // Node B (the new owner) takes the volume at generation 6.
         let temp_b = TempDir::new().unwrap();
@@ -2578,20 +2583,45 @@ mod tests {
             );
         }
 
-        // The retained delete drops the export without looping on the drain.
-        let resp = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            request(&node_a, Method::DELETE, "/api/exports/vol1", None),
-        )
-        .await
-        .expect("a superseded export must be released promptly, not retried");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+        // (A dirty fenced export is not released by the retained delete: it owes its blocks, `detach_kernel::remaining_after_drain(Fenced, dirty, ..)`.
+        // The release of a CLEAN one is `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`.)
 
         // The old owner never wrote: the new owner's manifest is byte-identical
         // and it still serves the volume.
         let owner_after = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
         assert_eq!(owner_after, owner_before);
+        let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
+    }
+
+    /// T7.2 (L6): a CLEAN superseded export owes nothing, so its drain commits nothing and cannot learn it was fenced: 200, twice, writing nothing
+    /// (the new owner's head is byte-identical), and the retained delete releases it. The next attach on that node meets the fence (409).
+    #[tokio::test]
+    async fn test_clean_drain_of_superseded_export_is_ok_and_writes_nothing() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let cs = crate::block::content_store::ContentStore::new(Arc::clone(&shared), "test/exports/vol1");
+        let owner_before = cs.heads().unwrap().read("vol1").await.unwrap().unwrap();
+
+        for _ in 0..2 {
+            let resp = request(&node_a, Method::POST, "/api/exports/vol1/drain", None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "a clean drain owes nothing and writes nothing");
+        }
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+        assert_eq!(cs.heads().unwrap().read("vol1").await.unwrap().unwrap(), owner_before, "the old owner never wrote");
+
+        // The next attach on the old owner's node meets the fence.
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "the attach is fenced");
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
     }
@@ -3660,6 +3690,32 @@ mod tests {
         // A purge again is idempotent.
         let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A holder that was fenced out cannot name a manifest: node B takes the volume at a newer generation, then node A's tag (its own name, which is
+    /// the live manifest, and another name, which nobody CASes) is `409`, counted, and writes nothing; the holder's own tag still lands. Red under
+    /// `mut_tag_unconditional`.
+    #[tokio::test]
+    async fn a_fenced_holders_tag_is_refused_409_and_writes_nothing() {
+        use futures::TryStreamExt;
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
+        assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
+        let before: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        let refused = crate::head::tag_fenced_total();
+        for tag in ["vol1", "rel"] {
+            let resp = request(&node_a, Method::POST, "/api/exports/vol1/tag", Some(&format!(r#"{{"tag": "{tag}"}}"#))).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "a fenced holder's tag `{tag}` is refused");
+        }
+        assert_eq!(crate::head::tag_fenced_total(), refused + 2, "each refusal is counted");
+        let after: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        assert_eq!(before, after, "a refused tag writes nothing");
+        let resp = request(&node_b, Method::POST, "/api/exports/vol1/tag", Some(r#"{"tag": "vol1"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the holder's own tag lands");
     }
 
     /// A purge carrying the overriding token `(u64::MAX, u64::MAX)` (instd's `datavolume:` delete) claims a volume a zombie still holds on
@@ -5116,6 +5172,46 @@ mod tests {
         assert!(cold >= boot.len() as u64, "a cold node reads the boot-set once");
     }
 
+    /// DESIGN-v5.2 T1.2: a fork of a base is born Live. `create_kernel::step(Req::Base, ..)` needs no recheck, so the child head is ONE create-only
+    /// PUT (Live): no Creating head, no recheck HEAD of the base's manifest, no Live CAS. Red under `mut_base_fork_creating`.
+    #[tokio::test]
+    async fn a_base_fork_is_born_live() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::POST, "/api/exports/golden/snapshot", None).await;
+        let seq = body_json(resp).await["sequence"].as_u64().unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/golden/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        store.reset();
+        let resp = request(&router, Method::PUT, "/api/exports/vm1", Some(r#"{"size_gb": 0.01, "from": "image:ubuntu"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let head = crate::head::key_of("vm1");
+        assert_eq!(store.count("PUT", &format!("/{head}")), 1, "the child head is one PUT:\n{}", store.table());
+        assert_eq!(store.count("HEAD", "manifests/bases/ubuntu"), 0, "a base fork rechecks nothing:\n{}", store.table());
+        assert_eq!(store.total("HEAD"), 0, "{}", store.table());
+        let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// DESIGN-v5.2 T1.2: a `bases/...` manifest name that did not come through `image:` is refused with 400: a snapshot entry that names a base's
+    /// manifest as its volume is not a way to fork a base. Red under `mut_born_live_without_base_entry`.
+    #[tokio::test]
+    async fn a_bases_manifest_name_is_refused() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        use object_store::ObjectStore as _;
+        let entry = crate::block::registry::SnapshotEntry { id: "evil@1".into(), pool: "golden".into(), volume: "bases/ubuntu".into(), sequence: 1, label: None, parent: None };
+        store.inner.put(&crate::block::registry::snapshot_index_path("test", "evil@1"), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+        store.reset();
+        let resp = request(&router, Method::PUT, "/api/exports/vm2", Some(r#"{"size_gb": 0.01, "from": "snapshot:evil@1"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(store.total("PUT"), 0, "a refused fork writes nothing:\n{}", store.table());
+    }
+
     /// A base whose object changed under a warm node is read in full by the next fork (the store answers 200, `cache_kernel::serve` replaces the
     /// entry): no stale manifest is ever served. Red under `mut_cache_serves_without_revalidation` and `mut_cache_keeps_on_200`.
     #[tokio::test]
@@ -5172,6 +5268,8 @@ mod tests {
     /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
+    /// T7 (commit_needed + one drain) moved three numbers to 0 PUTs: a clean detach writes nothing (the drain, the tag and the delete's head writes are elided
+    /// commits; the tag's image-index entry went with P6a-1).
     /// P6a-1 moved two numbers: a detach's tag writes no `index/images/{tag}` entry (GET 1 -> 0, PUT 2 -> 1), and the held purge has no such entry
     /// to delete (DELETE 5 -> 4).
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
@@ -5185,24 +5283,25 @@ mod tests {
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
+    /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
-        ("create from a base", (3, 1, 3, 0, 0, 0)),
+        ("create from a base", (3, 0, 2, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
-        ("detach clean: drain", (0, 0, 1, 0, 0, 0)),
-        ("detach clean: tag", (0, 0, 1, 0, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0, 0)),
+        ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 4, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
-        ("create from a base", (3, 1, 3, 0, 0, 0)),
+        ("create from a base", (3, 0, 2, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0, 0)),
-        ("detach clean: drain", (0, 0, 1, 0, 0, 0)),
-        ("detach clean: tag", (0, 0, 1, 0, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 4, 0, 0, 0)),
+        ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 4, 0)),

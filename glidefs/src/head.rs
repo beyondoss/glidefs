@@ -115,9 +115,20 @@ fn live_peer_halt(key: &str) -> Error {
     }
 }
 
+/// `glidefs_tag_fenced_total`: tags refused because a newer holder owns the volume ([`HeadHandle::holds`]).
+static TAG_FENCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many tags were refused as a fenced holder's (tests, and the metric).
+pub fn tag_fenced_total() -> u64 {
+    TAG_FENCED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The Prometheus text for the head register's counters.
 pub fn write_prometheus(out: &mut String) {
     use std::fmt::Write;
+    let _ = writeln!(out, "# HELP glidefs_tag_fenced_total Tags refused because a newer holder owns the volume");
+    let _ = writeln!(out, "# TYPE glidefs_tag_fenced_total counter");
+    let _ = writeln!(out, "glidefs_tag_fenced_total {}", tag_fenced_total());
     let _ = writeln!(out, "# HELP glidefs_same_token_live_peer_total Commits that halted because another live writer holds the same token (DESIGN-v5.1 s4.3), by volume");
     let _ = writeln!(out, "# TYPE glidefs_same_token_live_peer_total counter");
     for (vol, n) in LIVE_PEER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
@@ -687,11 +698,38 @@ impl HeadHandle {
         Ok(*st.v_own.head())
     }
 
+    /// Does this writer still hold the volume? The stored head is read now (not the handle's `V_own`) and its token compared with `held` by the
+    /// fence's own decision (`fence_kernel::attach_fence`: a token below the stored one is refused). A tag writes a manifest nobody CASes, so it asks
+    /// this first: a holder that was fenced out must not name a manifest under the volume. Writes nothing; a refusal is counted
+    /// (`glidefs_tag_fenced_total`).
+    pub async fn holds(&self, held: u128) -> Result<()> {
+        let _st = self.st.lock().await;
+        let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+        let Some(f) = io.read().await? else { return Err(Error::Gone) };
+        let stored = *f.head();
+        if stored.inc != _st.v_own.head().inc {
+            return Err(Error::Gone);
+        }
+        if glidefs_kernels::fence_kernel::attach_fence(stored.tok, held) == glidefs_kernels::fence_kernel::Fence::Reject {
+            TAG_FENCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::Fenced { stored: stored.tok });
+        }
+        Ok(())
+    }
+
     /// `W-commit`, or `W-cut` with `cut`. On a refused or ambiguous CAS the kernel's `on_conflict` decides: `Rebase` re-runs the commit on the adopted
     /// head (bounded); [`Error::SlotLost`] has adopted the stored head and returns it for the caller to re-stage and commit again.
     pub async fn commit(&self, req: Commit) -> Result<Committed> {
         let mut st = self.st.lock().await;
         self.settle(&mut st, req.held).await?;
+        let cid = content_id(&req.manifest);
+        // T7.2: a commit the kernel says would change nothing but `ver` and `published` (not a cut, the manifest `V_own` stores, the token it holds) is
+        // not written: `V_own` already names every block the manifest names, and answers the commit. A foreign write since is learned at the next
+        // real commit, as today.
+        if !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
+            let h = st.v_own.head();
+            return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok });
+        }
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
         // Whether any re-read showed a head other than this writer's own version: a foreign write, a lost race.
@@ -701,7 +739,7 @@ impl HeadHandle {
             let ev = OwnedEvent::Commit {
                 inc,
                 held: req.held,
-                manifest: Manifest::Inline(content_id(&man.manifest)),
+                manifest: Manifest::Inline(cid),
                 content_stored: true,
                 cut: req.cut,
                 keys: req.keys.clone(),

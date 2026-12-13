@@ -9,6 +9,12 @@ description = "GlideFS's pure decision kernels: no I/O, no clock, proven with Ve
 name = "glidefs_kernels"
 
 [features]
+# `Gc::new_one_pass`: a pass collector without the s5.2 two-pass margin. For models and kernel tests; production never enables it.
+gc_one_pass = []
+# `mut_gc_new_without_margin`: `Gc::new` has the margin off, so production gets the one-pass rule (red: `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`).
+mut_gc_new_without_margin = ["gc_one_pass"]
+# `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes: red in Verus on `thm_a_pack_dead_in_two_passes_goes` and in `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`.
+mut_pack_margin_never_goes = []
 default = []
 
 # mut_attempts_off_by_one: see kernels/src/attempts.rs
@@ -42,6 +48,10 @@ mut_own_conflict_ends_the_drain = []
 # cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
 mut_cache_serves_without_revalidation = []
 mut_cache_keeps_on_200 = []
+# base_entry: see kernels/src/base_entry.rs
+mut_entry_base_deletable = []
+mut_stage_unconditioned = []
+mut_promote_over_claim = []
 
 # manifest_publish (K7, head register conflict rows, design v5.1 s4.3, F1)
 # SlotLost on every equal-token foreign commit (v5's rule): `a_second_equal_token_commit_is_a_live_peer`.
@@ -759,7 +769,10 @@ mut_claim_admitted_on_creating = []
 mut_claim_ignores_inc = []
 mut_commit_accepts_fresh = []
 mut_commit_conditions_on_fresh_read = []
+mut_commit_elided_when_manifest_moved = []
 mut_create_takes_caller_inc = []
+mut_cut_commit_elided = []
+mut_commit_elided_when_not_live = []
 mut_delete_ignores_fence = []
 mut_cut_names_by_wal_counter = []
 # cut_plan (P7a, design v5.2 T2): see kernels/src/cut_plan.rs
@@ -832,6 +845,7 @@ mut_pass_ignores_snapshots = []
 vstd = "=0.0.0-2026-11-01-0251"
 
 [dev-dependencies]
+glidefs-kernels = { path = ".", features = ["gc_one_pass"] }
 # The liveness model (tests/gc_hop_live.rs) drives the production kernels under every interleaving of the pass and the forks.
 stateright = "0.31"
 trybuild = "1"
