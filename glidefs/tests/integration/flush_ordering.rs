@@ -8,6 +8,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration flush_ordering`
 
+use super::StoredVolumeManifest;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -292,7 +293,7 @@ async fn test_flush_concurrent_with_pressure_flush() {
     // Verify via cold reader — router stores at "test/exports/vm1"
     let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
-        .get_manifest("vm1")
+        .volume_manifest("vm1")
         .await
         .expect("should succeed")
         .expect("manifest should exist after concurrent flush + drain");
@@ -504,6 +505,7 @@ async fn test_manifest_consistency_after_partial_drain() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "partial_drain", &volume_manifest).await;
 
         let result = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
@@ -532,6 +534,7 @@ async fn test_manifest_consistency_after_partial_drain() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "partial_drain", &volume_manifest).await;
 
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)

@@ -99,7 +99,7 @@ async fn router(dir: &TempDir, s3: Arc<dyn ObjectStore>) -> Arc<ExportRouter> {
 fn put(name: &str) -> Request<Full<Bytes>> {
     Request::builder()
         .method(Method::PUT)
-        .uri(format!("/api/exports/{name}"))
+        .uri(format!("/api/exports/{name}?intent=create&holder=1:1&class=instance"))
         .body(Full::new(Bytes::from(r#"{"size_gb": 1}"#)))
         .unwrap()
 }

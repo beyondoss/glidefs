@@ -157,10 +157,13 @@ async fn fork_recovers_with_base_lineage_and_dirty_data_after_crash() {
 async fn fork_with_lost_manifest_is_refused_not_recovered_empty() {
     let (crashed, s3) = forked_then_crashed(&[0xBA; BS], &[0xF0; BS]).await;
 
-    // Simulate the pre-fix world / S3 loss: the fork's own manifest is absent.
+    // Simulate the pre-fix world / S3 loss: the fork's own manifest is absent. A volume's manifest is its head's (DESIGN-v5.1 s2), so the head goes.
     use futures::TryStreamExt;
+    let head_key = glidefs::head::key_of("fork1");
     let metas: Vec<_> = s3.list(None).try_collect().await.unwrap();
-    for m in metas.iter().filter(|m| m.location.as_ref().ends_with("manifests/fork1")) {
+    let doomed: Vec<_> = metas.iter().filter(|m| m.location.as_ref().ends_with(&head_key)).collect();
+    assert_eq!(doomed.len(), 1, "the fork has exactly one head object");
+    for m in doomed {
         s3.delete(&m.location).await.unwrap();
     }
 

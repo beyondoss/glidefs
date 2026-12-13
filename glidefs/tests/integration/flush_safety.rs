@@ -7,6 +7,7 @@
 //! 4. drain_all returns per-export errors when S3 is unavailable
 //! 5. resize_export preserves data and rejects shrinks
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -200,7 +201,7 @@ async fn test_pressure_flush_syncs_manifest() {
     // Router's ContentStore base path is "{db_path}/exports/{export_name}".
     let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
-        .get_manifest("vm1")
+        .volume_manifest("vm1")
         .await
         .expect("should succeed")
         .expect("manifest should exist after pressure_flush");
@@ -260,7 +261,7 @@ async fn test_pressure_flush_concurrent_with_drain() {
     let reader_dir = TempDir::new().unwrap();
     let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
-        .get_manifest("vm1")
+        .volume_manifest("vm1")
         .await
         .expect("should succeed")
         .expect("manifest should exist");
@@ -431,7 +432,7 @@ async fn test_drain_all_returns_errors_on_s3_failure() {
     for name in &["vm1", "vm2"] {
         let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, &format!("test/exports/{name}"));
         let (manifest_data, _etag) = cs
-            .get_manifest(name)
+            .volume_manifest(name)
             .await
             .expect("should succeed")
             .expect("manifest should exist after drain");
@@ -716,7 +717,7 @@ async fn test_save_export_failure_makes_export_undiscoverable() {
 
     // But the manifest and packs ARE in S3 — the data exists, just no pointer.
     let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test/exports/vm1");
-    let manifest = cs.get_manifest("vm1").await.expect("should succeed");
+    let manifest = cs.volume_manifest("vm1").await.expect("should succeed");
     assert!(
         manifest.is_some(),
         "manifest should exist in S3 even though export.json is missing"
@@ -811,7 +812,7 @@ async fn test_failed_drain_preserves_data_for_retry() {
     let reader_dir = TempDir::new().unwrap();
     let cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test/exports/vm1");
     let (manifest_data, _etag) = cs
-        .get_manifest("vm1")
+        .volume_manifest("vm1")
         .await
         .expect("should succeed")
         .expect("manifest should exist after successful drain");
