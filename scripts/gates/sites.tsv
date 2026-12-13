@@ -93,7 +93,6 @@ failloud	glidefs/src/block/router.rs	fence_export_set	ok_discard	1	ok	-	visible:
 failloud	glidefs/src/block/router.rs	forget_export	let_discard	3	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/router.rs	prefetch_chunk_metas	log_only	1	ok	-	visible: error a pack index that could not be fetched is not counted in the returned total and logged WARN; the first read of that chunk fetches it on demand, no data or state changes
 
-failloud	glidefs/src/block/router.rs	purge_s3_state	log_only	2	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = cs.delete_manifest(&self.db_path, name).await {
 failloud	glidefs/src/block/router.rs	readiness_check	is_ok_bool	3	ok	-	visible: error the probe's failure is the answer: cache_writable or s3_reachable is false in ReadinessStatus and /health/ready answers 503 (api.rs); nothing is retried or hidden
 failloud	glidefs/src/block/router.rs	remove_export	is_ok_bool	1	ok	-	visible: error a failed final manifest sync is final_sync_ok=false, which detach::leaves_the_map refuses: the export stays in the map and the call returns DrainIncomplete (the retry drains it again)
 failloud	glidefs/src/block/router.rs	snapshot_export_owned_inner	log_only	1	ok	-	visible: error a snapshot index entry that could not be written is snapshot_persisted=false in the response (snapshot_objects::snapshot_reported), so the caller retries; the owned retry rewrites the entry

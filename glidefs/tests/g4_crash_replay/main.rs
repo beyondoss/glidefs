@@ -257,10 +257,11 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
             // commits its own slot, above every marker, and the orphan marker stays listed for the caller to delete.
             let listed = b.list_export_snapshots_owned(VOL, Some("cap1")).await.map_err(|e| e.to_string())?;
             let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(store), &format!("test/exports/{VOL}"));
+            let inc = cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())?.ok_or("no head")?.head().inc;
             let r = b.snapshot_export_owned(VOL, None, Some("cap1")).await.map_err(|e| format!("retry cut: {e}"))?;
             let mut manifested = None;
             for s in &listed {
-                if cs.get_snapshot(VOL, *s).await.map_err(|e| e.to_string())?.is_some() {
+                if cs.get_snapshot(VOL, inc, *s).await.map_err(|e| e.to_string())?.is_some() {
                     manifested = Some(manifested.map_or(*s, |m: u64| m.max(*s)));
                 }
             }
