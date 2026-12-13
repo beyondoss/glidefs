@@ -2,7 +2,7 @@
 //! conformance suite and the pairing tests are in `tests/store_contract/ddb_tests.rs`; these two are the ones a registered mutant must turn red
 //! (`scripts/gates/mutants.tsv` runs `glidefs --lib`).
 #[path = "../../tests/store_contract/mem_ddb.rs"]
-mod mem_ddb;
+pub(crate) mod mem_ddb;
 
 use super::dynamo::{DdbApi, DdbMetaStore};
 use super::{Created, MetaStore};
