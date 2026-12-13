@@ -17,12 +17,12 @@
 //! * A snapshot object is removed (object first, then its tomb) only when it is persistent (its tomb or its incarnation's tomb is in THIS pass's
 //!   `s/` listing) and the set of open records recorded when it was first seen persistent has no member in this pass's phase-4 listing (s9.4).
 //! * An incarnation tomb is deleted only when this pass's `s/` listing has no key under that incarnation.
-//! * With `margin` on (s5.2, until M3 is green with the one-pass feature) a pack is deleted only if the last pass of this process was complete and found it dead too
+//! * With `margin` on (always, in [`Gc::new`]; s5.2, until M3 is green with the one-pass feature) a pack is deleted only if the last pass of this process was complete and found it dead too
 //!   (`prev`); a pass that decides nothing clears `prev`, and a process restart starts with none (later, never earlier).
 //! * A pass that decides nothing deletes its own record (so it does not block removals until the next boot) and reports why.
 //!
 //! Scope of this kernel (S3 Standard): the DynamoDB spill re-read (s9.6) and the `ETag` memo (a pass re-GETs every root) are not here; an
-//! unreadable root without an operator quarantine is [`Reason::GetErr`] for the whole pool (s5.4). The two-pass margin is `margin` and `prev`; the caller only turns it on and runs two passes.
+//! unreadable root without an operator quarantine is [`Reason::GetErr`] for the whole pool (s5.4). The two-pass margin is `margin` and `prev`; it is always on in [`Gc::new`] (s5.2 forbids the one-pass rule in production), the caller runs two passes.
 
 use crate::ddb_meta::{HeadNow, PairVerdict, Spill, after_404};
 use crate::key_grammar::{Fam, KeyArgs, Parsed, build, parse};
@@ -73,6 +73,8 @@ pub enum PutEnd {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Listed {
     pub key: Vec<u8>,
+    /// The object's size in bytes, as the LIST answered it (0 where a store gives none): the pending-unnamed metric's bytes (s4.6).
+    pub size: u64,
 }
 
 /// What the store answered (or the operator's start).
@@ -145,6 +147,11 @@ pub struct Report {
     pub delete_failed: usize,
     /// Snapshots persistently tombed whose removal waits for an open pass record to end.
     pub snapshots_waiting: usize,
+    /// Packs and spills no root names that this pass did not select for deletion (pending under their holder's slot, held by quarantine, or waiting
+    /// out the margin): the `glidefs_gc_pending_unnamed_packs` count (s4.6, row 2.8). Candidates, not deletions.
+    pub pending_unnamed: usize,
+    /// Their sizes summed (saturating): `glidefs_gc_pending_unnamed_pack_bytes`.
+    pub pending_unnamed_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -234,6 +241,8 @@ pub struct Gc {
     pub cont_prefix: Vec<u8>,
     pub stale: Vec<Vec<u8>>,
     pub cands: Vec<Vec<u8>>,
+    /// `cands[i]`'s size (the LIST's), one for one.
+    pub cand_bytes: Vec<u64>,
     pub head_keys: Vec<Vec<u8>>,
     pub snap_keys: Vec<Vec<u8>>,
     pub tomb_keys: Vec<Vec<u8>>,
@@ -265,7 +274,9 @@ pub struct Gc {
     pub a_gens: Vec<Vec<Vec<u8>>>,
     /// The two-pass margin (s5.2: "until M3 is green with the one-pass feature, production requires two consecutive complete passes of the same
     /// collector"). On: a pack is deleted only if it was also dead in the last pass of this process, and that pass completed.
-    pub margin: bool,
+    /// [`Gc::new`] sets [`Margin::On`] and `Margin::Off` does not exist without the feature `gc_one_pass` (models and kernel tests only), so
+    /// production cannot express the one-pass rule s5.2 forbids.
+    pub margin: Margin,
     /// The `p/` and `m/` keys the last COMPLETE pass of this process found dead (and not held); empty after any pass that decided nothing.
     pub prev: KeyMap<()>,
     /// This pass's dead keys, collected at the decision; becomes `prev` when the pass is done.
@@ -334,6 +345,62 @@ fn sat(a: usize, b: usize) -> (r: usize)
     ensures r >= a || r == usize::MAX,
 {
     if a > usize::MAX - b { usize::MAX } else { a + b }
+}
+
+// ---- the pending-unnamed gauge (s4.6, row 2.8) ----
+
+/// Whether a run's `glidefs_gc_pending_unnamed_packs` and `..._pack_bytes` are a number to report: some pool's pass had a verdict, and none had none or was
+/// refused by the total-wipe guard. A pool without a verdict has no count (its `Report` was never made), so a sum over the others would read as the whole.
+#[cfg(not(feature = "mut_gauge_reported_without_a_verdict"))]
+pub open spec fn gauge_reported_spec(passes_done: usize, no_verdict: usize, wipe_refused: usize) -> bool {
+    passes_done > 0 && no_verdict == 0 && wipe_refused == 0
+}
+
+#[cfg(feature = "mut_gauge_reported_without_a_verdict")]
+pub open spec fn gauge_reported_spec(passes_done: usize, no_verdict: usize, wipe_refused: usize) -> bool {
+    passes_done > 0
+}
+
+pub fn gauge_reported(passes_done: usize, no_verdict: usize, wipe_refused: usize) -> (r: bool)
+    ensures r == gauge_reported_spec(passes_done, no_verdict, wipe_refused),
+{
+    #[cfg(not(feature = "mut_gauge_reported_without_a_verdict"))]
+    { passes_done > 0 && no_verdict == 0 && wipe_refused == 0 }
+    #[cfg(feature = "mut_gauge_reported_without_a_verdict")]
+    { passes_done > 0 }
+}
+
+/// The two numbers of a gauge a run reports: what the writer of the metrics file is handed, so it writes exactly what the kernel licensed.
+pub struct Gauge {
+    pub packs: usize,
+    pub bytes: u64,
+}
+
+/// The gauge of a run, or none: `Some` iff [`gauge_reported`], carrying the counts as given.
+pub fn gauge(passes_done: usize, no_verdict: usize, wipe_refused: usize, packs: usize, bytes: u64) -> (g: Option<Gauge>)
+    ensures
+        (g is Some) == gauge_reported_spec(passes_done, no_verdict, wipe_refused),
+        g is Some ==> g->Some_0.packs == packs && g->Some_0.bytes == bytes,
+{
+    if gauge_reported(passes_done, no_verdict, wipe_refused) { Some(Gauge { packs, bytes }) } else { None }
+}
+
+/// A gauge is never reported while a pool's pass had no verdict or was refused.
+pub proof fn thm_a_gauge_is_never_reported_for_a_pool_without_a_verdict(passes_done: usize, no_verdict: usize, wipe_refused: usize)
+    ensures
+        gauge_reported_spec(passes_done, no_verdict, wipe_refused) ==> no_verdict == 0 && wipe_refused == 0 && passes_done > 0,
+{
+}
+
+/// Liveness partner: a run in which every pool's last pass had a verdict reports its gauge (the metric is not withheld for ever).
+pub proof fn lemma_a_run_with_a_verdict_everywhere_reports(passes_done: usize, no_verdict: usize, wipe_refused: usize)
+    requires
+        passes_done > 0,
+        no_verdict == 0,
+        wipe_refused == 0,
+    ensures
+        gauge_reported_spec(passes_done, no_verdict, wipe_refused),
+{
 }
 
 fn bytes(s: &[u8]) -> (r: Vec<u8>)
@@ -411,10 +478,40 @@ pub open spec fn dead_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap
     crate::pack_window::dead(kk, named.has(k), head_f(heads, kk.vol))
 }
 
+/// The two-pass margin of s5.2. Production has only `On`: `Off` (one complete pass licenses a delete) exists under `gc_one_pass`, for models and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Margin {
+    On,
+    #[cfg(feature = "gc_one_pass")]
+    Off,
+}
+
+/// The two-pass margin (s5.2): with it on, the key was dead in the last complete pass too.
+#[cfg(not(feature = "mut_pack_margin_never_goes"))]
+pub open spec fn margin_f(margin: Margin, prev: KeyMap<()>, k: Seq<u8>) -> bool {
+    margin is On ==> prev.has(k)
+}
+
+/// `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes (safe, and red under [`thm_a_pack_dead_in_two_passes_goes`]).
+#[cfg(feature = "mut_pack_margin_never_goes")]
+pub open spec fn margin_f(margin: Margin, prev: KeyMap<()>, k: Seq<u8>) -> bool {
+    !(margin is On)
+}
+
 /// A pack key may go: dead over what this pass read, and (margin on) dead in the last complete pass too.
-pub open spec fn pack_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, margin: bool, prev: KeyMap<()>, k: Seq<u8>) -> bool {
+pub open spec fn pack_f(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, margin: Margin, prev: KeyMap<()>, k: Seq<u8>) -> bool {
     &&& dead_f(p, d, named, heads, k)
-    &&& (margin ==> prev.has(k))
+    &&& margin_f(margin, prev, k)
+}
+
+/// Liveness partner of the margin refusal in `decide_packs` (s5.2). A pack no root names (`dead_f`: no name, no head that may name it) that the last
+/// complete pass also found dead (`prev`) is licensed with the margin ON, so the refusal is never permanent: a pack dead in one complete pass is
+/// licensed in the next. No bound on the pack's age or the number of keys. Fairness axiom: passes keep running and the roots stay unnamed
+/// (a root that names it again makes it not dead, which is the safety side). The pass-to-pass step is `on_del_rec`'s ensures: a pass that ends `Done` leaves `prev == dead_now` (the keys it found dead).
+pub proof fn thm_a_pack_dead_in_two_passes_goes(p: Seq<u8>, d: Seq<u8>, named: KeyMap<()>, heads: KeyMap<HeadRec>, prev: KeyMap<()>, k: Seq<u8>)
+    requires dead_f(p, d, named, heads, k), prev.has(k),
+    ensures pack_f(p, d, named, heads, Margin::On, prev, k),
+{
 }
 
 pub open spec fn persistent_f(tomb_set: KeyMap<()>, inc_set: KeyMap<()>, k: Seq<u8>) -> bool {
@@ -499,6 +596,7 @@ impl Gc {
         &&& self.a_gen.wf()
         &&& self.prev.wf()
         &&& self.dead_now.wf()
+        &&& self.cand_bytes@.len() == self.cands@.len()
         &&& (self.ph is ListRec ==> self.rec_checked)
         &&& (self.ph is Gc ==> self.del_inv())
     }
@@ -585,6 +683,7 @@ impl Gc {
             cont_prefix: Vec::new(),
             stale: Vec::new(),
             cands: Vec::new(),
+            cand_bytes: Vec::new(),
             head_keys: Vec::new(),
             snap_keys: Vec::new(),
             tomb_keys: Vec::new(),
@@ -617,10 +716,15 @@ impl Gc {
                 inc_tombs_removed: 0,
                 delete_failed: 0,
                 snapshots_waiting: 0,
+                pending_unnamed: 0,
+                pending_unnamed_bytes: 0,
             },
             a_gen: KeyMap::new(1),
             a_gens: Vec::new(),
-            margin: false,
+            #[cfg(not(feature = "mut_gc_new_without_margin"))]
+            margin: Margin::On,
+            #[cfg(feature = "mut_gc_new_without_margin")]
+            margin: Margin::Off,
             prev: KeyMap::new(1),
             dead_now: KeyMap::new(1),
         }
@@ -701,6 +805,7 @@ impl Gc {
         self.rec_checked = false;
         self.stale = Vec::new();
         self.cands = Vec::new();
+        self.cand_bytes = Vec::new();
         self.head_keys = Vec::new();
         self.snap_keys = Vec::new();
         self.tomb_keys = Vec::new();
@@ -734,6 +839,8 @@ impl Gc {
             inc_tombs_removed: 0,
             delete_failed: 0,
             snapshots_waiting: 0,
+            pending_unnamed: 0,
+            pending_unnamed_bytes: 0,
         };
     }
 
@@ -852,9 +959,25 @@ impl Gc {
 
     /// Accepts a page of the LIST in flight: the keys of family `fam` are returned (others are none of this phase's business); `None` on a page
     /// that is not the answer to the request.
+    /// The sizes of a page's keys, in the page's order.
+    fn page_sizes(keys: &Vec<Listed>) -> (r: Vec<u64>)
+        ensures r.len() == keys.len(),
+    {
+        let mut out: Vec<u64> = Vec::new();
+        let mut i: usize = 0;
+        while i < keys.len()
+            invariant i <= keys.len(), out.len() == i,
+            decreases keys.len() - i,
+        {
+            out.push(keys[i].size);
+            i += 1;
+        }
+        out
+    }
+
     fn page_keys(&mut self, prefix: &[u8], keys: Vec<Listed>) -> (r: Option<Vec<Vec<u8>>>)
         requires old(self).wf(), !(old(self).ph is Gc),
-        ensures final(self).wf(), final(self).ph == old(self).ph,
+        ensures final(self).wf(), final(self).ph == old(self).ph, r is Some ==> r->Some_0.len() == keys.len(),
     {
         if !same(prefix, self.cont_prefix.as_slice()) {
             return None;
@@ -862,7 +985,7 @@ impl Gc {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut i: usize = 0;
         while i < keys.len()
-            invariant i <= keys.len(), self.wf(), !(self.ph is Gc),
+            invariant i <= keys.len(), self.wf(), !(self.ph is Gc), out.len() == i, self.ph == old(self).ph,
             decreases keys.len() - i,
         {
             out.push(bytes(keys[i].key.as_slice()));
@@ -993,10 +1116,11 @@ impl Gc {
     {
         match obs {
             Obs::Page { prefix, keys, next } => {
+                let sizes = Gc::page_sizes(&keys);
                 let Some(ks) = self.page_keys(prefix.as_slice(), keys) else { return self.no_verdict(Reason::Protocol); };
                 let mut i: usize = 0;
                 while i < ks.len()
-                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc),
+                    invariant i <= ks.len(), self.wf(), !(self.ph is Gc), sizes.len() == ks.len(),
                     decreases ks.len() - i,
                 {
                     let r: Parsed = parse(self.p.as_slice(), self.d.as_slice(), ks[i].as_slice());
@@ -1007,6 +1131,7 @@ impl Gc {
                     };
                     if cand {
                         self.cands.push(bytes(ks[i].as_slice()));
+                        self.cand_bytes.push(sizes[i]);
                     }
                     i += 1;
                 }
@@ -1508,6 +1633,17 @@ impl Gc {
         }
     }
 
+    /// The two-pass margin is met for `k`: off, or `k` was dead in the last complete pass.
+    fn margin_met(&self, k: &[u8]) -> (r: bool)
+        requires self.prev.wf(),
+        ensures r == margin_f(self.margin, self.prev, k@),
+    {
+        #[cfg(not(feature = "mut_pack_margin_never_goes"))]
+        { match self.margin { Margin::On => self.prev.contains(k), #[cfg(feature = "gc_one_pass")] Margin::Off => true } }
+        #[cfg(feature = "mut_pack_margin_never_goes")]
+        { match self.margin { Margin::On => false, #[cfg(feature = "gc_one_pass")] Margin::Off => true } }
+    }
+
     /// A candidate's volume and incarnation are held by an operator quarantine.
     fn held(&self, vol: &[u8], inc: u128) -> (r: bool) {
         let mut i: usize = 0;
@@ -1552,6 +1688,8 @@ impl Gc {
     {
         let ghost g0 = *self;
         self.del_packs = Vec::new();
+        let mut pend: usize = 0;
+        let mut pend_bytes: u64 = 0;
         let mut i: usize = 0;
         while i < self.cands.len()
             invariant
@@ -1578,7 +1716,7 @@ impl Gc {
                 if dead && !self.held(vol, r.inc) {
                     self.dead_now.insert(bytes(k), ());
                 }
-                if dead && !self.held(vol, r.inc) && (!self.margin || cfg!(feature = "mut_pass_margin_ignored") || self.prev.contains(k)) {
+                if dead && !self.held(vol, r.inc) && (cfg!(feature = "mut_pass_margin_ignored") || self.margin_met(k)) {
                     proof {
                         let kk = crate::key_grammar::key_of(self.p@, self.d@, k@);
                         assert(kk.vol =~= vol@);
@@ -1587,10 +1725,17 @@ impl Gc {
                     }
                     let kb = bytes(k);
                     self.del_packs.push(kb);
+                } else if !named {
+                    // Unnamed by every root, yet not deleted by this pass: pending (s4.6).
+                    pend = sat(pend, 1);
+                    let sz = self.cand_bytes[i];
+                    pend_bytes = if pend_bytes > u64::MAX - sz { u64::MAX } else { pend_bytes + sz };
                 }
             }
             i += 1;
         }
+        self.report.pending_unnamed = pend;
+        self.report.pending_unnamed_bytes = pend_bytes;
     }
 
     /// Snapshots (s9.4), orphan tombs and incarnation tombs; the delete stages begin.
@@ -2016,7 +2161,7 @@ impl Gc {
 
     fn on_del_rec(&mut self, obs: Obs) -> (n: Next)
         requires old(self).wf(), !(old(self).ph is Gc),
-        ensures final(self).wf(),
+        ensures final(self).wf(), (obs is Deleted) ==> (forall|k: Seq<u8>| final(self).prev.has(k) == old(self).dead_now.has(k)),
     {
         match obs {
             Obs::Deleted { failed } => {
@@ -2050,3 +2195,14 @@ fn bytes_vec(v: &Vec<Vec<u8>>) -> (r: Vec<Vec<u8>>)
 }
 
 } // verus!
+
+#[cfg(feature = "gc_one_pass")]
+impl Gc {
+    /// A collector with the margin off: one complete pass licenses a delete (the rule s5.2 forbids until M3 is green with the one-pass feature).
+    /// Models and kernel tests only: production's `Gc::new` has the margin on and there is no way to turn it off.
+    pub fn new_one_pass(p: &[u8], d: &[u8], collector: &[u8], boot: u128) -> Gc {
+        let mut g = Gc::new(p, d, collector, boot);
+        g.margin = Margin::Off;
+        g
+    }
+}

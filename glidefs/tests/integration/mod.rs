@@ -93,7 +93,7 @@ pub async fn create_test_cache(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(s3, "test");
+    let content_store = ContentStore::new_for_test(s3, "test");
     let pack_index_cache = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -130,7 +130,7 @@ pub async fn create_cold_reader(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(&s3), "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     // Fetch VolumeManifest from S3
     let volume_manifest = match content_store.get_manifest(name).await {

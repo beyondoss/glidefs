@@ -42,6 +42,16 @@ pub fn setup_object_store(
     Ok((Arc::from(object_store), path_from_url.to_string()))
 }
 
+/// S3's conditional DELETE for the store `setup_object_store` opens: a `ContentStore` is built with it, and a store without one is refused here.
+pub fn setup_cond_delete(settings: &Settings) -> Result<Arc<dyn glidefs::metastore::CondDelete>> {
+    Ok(glidefs::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?)
+}
+
 /// Load a volume manifest from S3 and create a read-only BlockHandler.
 pub async fn load_readonly_handler(
     content_store: &Arc<ContentStore>,

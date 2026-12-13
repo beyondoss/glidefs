@@ -381,9 +381,9 @@ async fn test_gc_concurrent_with_flush() {
     write_blocks(&cache, 5, 5, 2, cc.as_ref());
 
     // Run GC and flush concurrently
-    let cs_gc = ContentStore::new(Arc::clone(&s3) as _, "test");
+    let cs_gc = ContentStore::new_for_test(Arc::clone(&s3) as _, "test");
     let cache2 = Arc::clone(&cache);
-    let cs_flush = ContentStore::new(Arc::clone(&s3) as _, "test");
+    let cs_flush = ContentStore::new_for_test(Arc::clone(&s3) as _, "test");
     let pic2 = Arc::clone(&pack_index_cache);
     let vm2 = Arc::clone(&volume_manifest);
 

@@ -139,6 +139,19 @@ pub enum Commands {
         /// reclaimed. Releases the total-wipe guard for the named pool, and only while its head register lists no head. Repeatable.
         #[arg(long = "pool-drained")]
         pool_drained: Vec<String>,
+        /// This collector's id (DESIGN-v5.1 s5.1): the segment of its pass records `P/gc.pass/{id}/{boot}/{pass}`. Stable across restarts; two
+        /// collectors never share one. Required for a collection run.
+        #[arg(long)]
+        collector_id: Option<String>,
+        /// Write the run's pending-unnamed-pack gauges (`glidefs_gc_pending_unnamed_packs`, `glidefs_gc_pending_unnamed_pack_bytes`; DESIGN-v5.1 s4.6) to this
+        /// Prometheus textfile (node_exporter's textfile collector), atomically (a temp file, then a rename). Written only when every pool's last pass had a
+        /// verdict; otherwise the file is removed, so a stale number is never read as current.
+        #[arg(long)]
+        metrics_file: Option<PathBuf>,
+        /// Operator-driven (s5.4): declare this root's object key LOST (a head `{pool}/h/..` or snapshot that cannot be read). The pass then holds
+        /// every key under that root's own incarnation and goes on without its names. Repeatable. Asserts the root is unservable.
+        #[arg(long)]
+        quarantine: Vec<String>,
     },
     /// Heads nothing has written to (leaks of a create that landed after its caller gave up): list them, purge one on the version read.
     Orphan {

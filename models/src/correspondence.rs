@@ -26,6 +26,8 @@ pub enum Site {
     GcClearClaim,
     GcEpochGet,
     GcClockGet,
+    GcBaseClaimGet,
+    GcBaseClaimReap,
     WrClockGet,
     Tick,
     GcRelistList,
@@ -41,6 +43,9 @@ pub enum Site {
     WrMarkerRelease,
     WrManifestGet,
     WrManifestPut,
+    WrBaseClaimPut,
+    WrBlessSlotGet,
+    WrBlessPut,
     WrMarkerConfirm,
     WrFlushLock,
     // fork
@@ -65,6 +70,10 @@ pub enum Site {
     V51Delete,
     V51WriterGet,
     V51WriterCommit,
+    V51SpillPut,
+    V51SpillGet,
+    V51SpillReread,
+    V51PairCheck,
     V51AdderGet,
     V51AdderPackPut,
     V51AdderCommit,
@@ -101,7 +110,9 @@ const LS: &str = "glidefs/src/block/lease.rs";
 const GL: &str = "kernels/src/gc_liveness.rs";
 const GP: &str = "kernels/src/gc_pass.rs";
 const HK: &str = "kernels/src/head_kernel.rs";
+const HD: &str = "glidefs/src/head.rs";
 const CV: &str = "kernels/src/copy_verdict.rs";
+const CP: &str = "kernels/src/cut_plan.rs";
 const FL: &str = "glidefs/src/block/write_cache/flush.rs";
 
 macro_rules! s {
@@ -130,6 +141,8 @@ pub fn info(s: Site) -> SiteInfo {
         GcDeleteDecision => s!("collector: delete or release after the second scan (gc_liveness::delete_decision)", GC, "gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)"),
         GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_decided_packs("),
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claims(&own, token).await"),
+        GcBaseClaimGet => s!("collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict)", CS, "match reap_verdict(slot_of(&existing, &[]), token) {"),
+        GcBaseClaimReap => s!("collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go", CS, "if self.delete_base_if(cd.as_ref(), name, glidefs_kernels::promote_plan::Guard::IfEtag, &etag).await? {"),
         GcClockGet => s!("collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at)", GC, "pub(crate) use crate::block::lease::now_ms;"),
         WrClockGet => s!("bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at)", RT, "Self::bless_may_publish_at(name, cache.held_token().0, crate::block::lease::now_ms())"),
         Tick => s!("the wall clock advances (no production line: time passes; the reads are `now_ms()`)", LS, "fn now_ms"),
@@ -146,10 +159,13 @@ pub fn info(s: Site) -> SiteInfo {
         WrMarkerRelease => s!("writer: DELETE its marker (a failed upload, a claimed key)", CS, "async fn release_marker(&self, marker: ObjectPath) {"),
         WrManifestGet => s!("writer: GET the head manifest it last wrote or adopted (model: the stored head)", CS, "pub async fn get_manifest_object("),
         WrManifestPut => s!("writer: PUT the manifest naming the pack, If-Match the version read", CS, "pub async fn put_manifest(&self, name: &str, data: Vec<u8>, expected_etag: Option<&str>)"),
+        WrBaseClaimPut => s!("bless: PUT its claim on the base name, create-only, before it uploads anything (promote_base::claim_verdict)", CS, "Claim::Create => match self.publish_manifest(name, super::base_trailer::claim_bytes(token)"),
+        WrBlessSlotGet => s!("bless: GET what the base name holds (a claim or a base) before the publish; promote_base::bless_put decides", CS, "pub async fn get_bless_slot("),
+        WrBlessPut => s!("bless: PUT the base If-Match the claim it holds (promote_base::Put::IfMatchClaim); the store refuses it once the claim is deleted", CS, "Put::IfMatchClaim => Some(ManifestSeen::read(true, etag))"),
         WrMarkerConfirm => s!("writer: the markers go once the manifest naming the pack is published", CS, "PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock())"),
         WrFlushLock => s!("writer: the manifest commit runs under the volume's flush lock", FL, "pub async fn sync_manifest("),
         ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
-        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, crate::head::HeadLife::Creating, def.clone(), bytes.into()).await"),
+        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, born_life, def.clone(), bytes.into()).await"),
         ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn get_manifest("),
@@ -164,13 +180,17 @@ pub fn info(s: Site) -> SiteInfo {
         V51Get => s!("v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`)", GP, "Next::Get { key }"),
         V51Delete => s!("v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE)", GP, "Next::Delete { kind: DelKind::Pack, keys }"),
         V51WriterGet => s!("v5.1 writer: GET the head it commits over (Owned head)", HK, "pub async fn attach<S: HeadStore>"),
+        V51SpillPut => s!("v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key)", HD, "self.spills.write_m(&at, &req.manifest).await?;"),
+        V51SpillGet => s!("v5.1 DynamoDB wake: GET the `m/` the head names (a 404 is `after_404`)", HD, "match objects.get(&ObjectPath::from(key.as_str())).await {"),
+        V51SpillReread => s!("v5.1 DynamoDB wake: the head read again after the `m/` answered 404; `ddb_meta::after_404` decides (Lost only if it still names the `m/`)", HD, "match after_404(now, tried) {"),
+        V51PairCheck => s!("v5.1 DynamoDB collector: the pairing check at the start of every pass (gc_pass `Next::PairCheck`)", GP, "Next::PairCheck"),
         V51WriterCommit => s!("v5.1 writer: the head CAS that drops packs (published + 1)", HK, "pub fn step_owned<P: OwnedPred>"),
         V51AdderGet => s!("v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost)", FL, "let restage = restage_plan(&stored_keys, &local);"),
         V51AdderPackPut => s!("v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes)", CS, "pub async fn put_volume_pack("),
         V51AdderCommit => s!("v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1)", FL, "match handle.commit(crate::head::Commit {"),
         V51CutHead => s!("v5.1 cut: GET the head (W-cut's predecessor, then the recheck read)", CV, "pub fn cut_recheck("),
-        V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`", HK, "Commit { inc: u128, held: u128, manifest: Manifest, content_stored: bool, cut: bool"),
-        V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs; seq is `cut_slot(W-cut published, WAL counter)`", HK, "pub fn cut_slot("),
+        V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step`", CP, "pub fn step("),
+        V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)`", CP, "pub fn step("),
         V51CutTomb => s!("v5.1 cut: a refused recheck tombs the snapshot", CV, "if ver == c.ver { Verdict::Commit } else { Verdict::Refuse(Why::CutHeadMoved) }"),
         V51ForkSnapshotGet => s!("v5.1 fork: the source snapshot, first read and recheck (version compared)", CV, "pub fn sameness"),
         V51ForkTombGet => s!("v5.1 fork: the source snapshot's tomb, first read and recheck", CV, "pub struct SourceRead"),
@@ -198,11 +218,11 @@ pub const ALL: &[Site] = &{
     use Site::*;
     [
         GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest,
-        GcAction, GcClockGet, WrClockGet, Tick, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
+        GcAction, GcClockGet, GcBaseClaimGet, GcBaseClaimReap, WrClockGet, Tick, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
         GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
-        WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrMarkerConfirm,
+        WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrBaseClaimPut, WrBlessSlotGet, WrBlessPut, WrMarkerConfirm,
         WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
-        PurgeSnapshot, PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
+        PurgeSnapshot, PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
         V51CutSnapshotPut, V51CutTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]

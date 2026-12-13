@@ -42,7 +42,7 @@ async fn rf03_gated_read_syncing_during_compute() {
 
     // Start flush.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -57,7 +57,7 @@ async fn rf03_gated_read_syncing_during_compute() {
 
     // Start read.
     let cache_r = Arc::clone(&cache);
-    let cs_r = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_r = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_r = Arc::clone(&pic);
     let vm_r = Arc::clone(&vm);
     let cc_r = Arc::clone(&cc);
@@ -110,7 +110,7 @@ async fn rf04_gated_read_recheck_during_eviction() {
 
     // Start flush, advance to BeforeEvict.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -128,7 +128,7 @@ async fn rf04_gated_read_recheck_during_eviction() {
 
     // Start read.
     let cache_r = Arc::clone(&cache);
-    let cs_r = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_r = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_r = Arc::clone(&pic);
     let vm_r = Arc::clone(&vm);
     let cc_r = Arc::clone(&cc);
@@ -190,7 +190,7 @@ async fn rw01_gated_read_during_write_claim() {
 
     // Start read.
     let cache_r = Arc::clone(&cache2);
-    let cs_r = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_r = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_r = Arc::clone(&pic2);
     let vm_r = Arc::clone(&vm2);
     let cc_r = Arc::clone(&cc2);
@@ -293,7 +293,7 @@ async fn wf_write_blocked_during_rotation() {
     // either completes before rotation or waits until after.
     let cache_w = Arc::clone(&cache);
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
 
@@ -417,7 +417,7 @@ async fn sr_writer_cas_during_flush_rotation() {
     cache.set_flush_sync(Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -521,7 +521,7 @@ async fn state_transition_table_completeness() {
     // Valid: DIRTY→SYNCING again
     // (need to clean up flushing state first)
     cache.flush_to_s3(
-        &ContentStore::new(Arc::clone(&s3), "test"),
+        &ContentStore::new_for_test(Arc::clone(&s3), "test"),
         &Arc::clone(&*SHARED_PACK_INDEX_CACHE),
         &Arc::new(parking_lot::RwLock::new(
             glidefs::block::volume_manifest::VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -533,7 +533,7 @@ async fn state_transition_table_completeness() {
     for _ in 0..3 {
         if cache.block_state(0) == 0 { break; }
         cache.flush_to_s3(
-            &ContentStore::new(Arc::clone(&s3), "test"),
+            &ContentStore::new_for_test(Arc::clone(&s3), "test"),
             &Arc::clone(&*SHARED_PACK_INDEX_CACHE),
             &Arc::new(parking_lot::RwLock::new(
                 glidefs::block::volume_manifest::VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -566,7 +566,7 @@ async fn wf07_promote_during_s3_upload() {
     cache.set_flush_sync(Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -617,14 +617,14 @@ async fn rf01_read_blocks_rotation() {
     // No deadlock: read lock is not held across an await point that depends
     // on the write lock.
     let cache_r = Arc::clone(&cache);
-    let cs_r = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_r = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_r = Arc::clone(&pic);
     let vm_r = Arc::clone(&vm);
     let cc_r = Arc::clone(&cc);
     let m_r = Arc::new(ExportMetrics::new());
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
 

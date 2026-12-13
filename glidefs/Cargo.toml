@@ -25,6 +25,8 @@ mut_heads_in_object_store = ["test-utils"]
 mut_bless_publish_ungated = []
 # The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
 mut_bless_publish_unbounded = []
+# The bless scratch publishes its base with a plain PUT, not `If-Match` on its claim: `block::content_store::tests::a_base_put_that_lands_after_the_claim_was_reaped_is_refused` must fail.
+mut_bless_put_plain = ["glidefs-kernels/mut_bless_put_plain"]
 # The purge keeps the disk's own image-index entry: `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` must fail.
 mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
@@ -58,6 +60,7 @@ mut_oci9_today = []
 mut_image_kind_unchecked = []
 # P6a-1: a create from `image:<tag>` is accepted (a tag is movable): `a_tag_is_not_a_create_source` fails.
 mut_tag_source_accepted = []
+mut_tag_unconditional = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
@@ -130,8 +133,40 @@ mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
 mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
 mut_pass_margin_ignored = ["glidefs-kernels/mut_pass_margin_ignored"]
+mut_pack_margin_never_goes = ["glidefs-kernels/mut_pack_margin_never_goes"]
+mut_gc_new_without_margin = ["glidefs-kernels/mut_gc_new_without_margin"]
+# The production `p/` pass (`cli/gc/pass.rs`, `cli/gc/pass_tests.rs`): each is red in the named test.
+# The collector does not turn the s5.2 margin on: the first pass of a run deletes.
+mut_gc_pass_margin_off = ["glidefs-kernels/gc_one_pass"]
+# The pass reads every root again in every pass (the ETag memo is off).
+mut_gc_pass_memo_off = []
+# A memo hit whatever the object's ETag: a changed root is read as it was.
+mut_gc_pass_memo_ignores_change = []
+# A dry run sends the data DELETEs.
+mut_gc_pass_dry_run_deletes = []
+# `--max-deletes` caps nothing.
+mut_gc_pass_budget_ignored = []
+# A base's names are not read.
+mut_gc_pass_base_unread = []
+# The old-layout `snapshots/` root class is not checked at the `s/` LIST.
+mut_gc_pass_legacy_snapshots_unchecked = []
+# A failed LIST is answered with an empty page.
+mut_gc_pass_list_error_is_empty = []
+# A DynamoDB pool's pairing check is answered Paired whatever the table.
+mut_gc_pass_pair_is_paired = []
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
-mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
+mut_cache_serves_without_revalidation = ["glidefs-kernels/mut_cache_serves_without_revalidation"]
+mut_cache_keeps_on_200 = ["glidefs-kernels/mut_cache_keeps_on_200"]
+mut_entry_base_deletable = ["glidefs-kernels/mut_entry_base_deletable"]
+mut_stage_unconditioned = ["glidefs-kernels/mut_stage_unconditioned"]
+mut_promote_over_claim = ["glidefs-kernels/mut_promote_over_claim"]
+# registry::index_image_entry: a refused write over a base entry is written anyway (the bless CLI repoints image:<n>).
+mut_cli_bless_repoints = []
+# router: a base fork takes the Creating path (+1 PUT +1 HEAD) / a `bases/` manifest name is forked from a volume or snapshot source.
+mut_base_fork_creating = []
+# router: a blank create's head is not born by `create_kernel::step` (a Creating head nothing completes).
+mut_blank_bypasses_step = []
+mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]
@@ -336,6 +371,8 @@ mut_gate_reuses_stale_validation = ["glidefs-kernels/mut_gate_reuses_stale_valid
 mut_ddb_probe_skips_ttl = ["glidefs-kernels/mut_ddb_probe_skips_ttl"]
 mut_ddb_probe_skips_protection = ["glidefs-kernels/mut_ddb_probe_skips_protection"]
 mut_m404_is_lineage_lost = ["glidefs-kernels/mut_m404_is_lineage_lost"]
+mut_ddb_inline_unbounded = ["glidefs-kernels/mut_ddb_inline_unbounded"]
+mut_gauge_reported_without_a_verdict = ["glidefs-kernels/mut_gauge_reported_without_a_verdict"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
 # A head write runs under the configured request bound, not 10 s: `metastore::objects::hygiene_tests::a_head_write_is_bounded_at_ten_seconds` must fail.
@@ -497,9 +534,22 @@ mut_claim_admitted_on_creating = ["glidefs-kernels/mut_claim_admitted_on_creatin
 mut_claim_ignores_inc = ["glidefs-kernels/mut_claim_ignores_inc"]
 mut_commit_accepts_fresh = ["glidefs-kernels/mut_commit_accepts_fresh"]
 mut_commit_conditions_on_fresh_read = ["glidefs-kernels/mut_commit_conditions_on_fresh_read"]
+mut_commit_elided_when_manifest_moved = ["glidefs-kernels/mut_commit_elided_when_manifest_moved"]
 mut_create_takes_caller_inc = ["glidefs-kernels/mut_create_takes_caller_inc"]
+mut_cut_commit_elided = ["glidefs-kernels/mut_cut_commit_elided"]
+mut_commit_elided_when_not_live = ["glidefs-kernels/mut_commit_elided_when_not_live"]
 mut_delete_ignores_fence = ["glidefs-kernels/mut_delete_ignores_fence"]
 mut_cut_names_by_wal_counter = ["glidefs-kernels/mut_cut_names_by_wal_counter"]
+# cut_plan (P7a): kernels/src/cut_plan.rs
+mut_cut_plan_snapshot_before_cut_commit = ["glidefs-kernels/mut_cut_plan_snapshot_before_cut_commit"]
+mut_cut_plan_accepts_a_non_cut_commit = ["glidefs-kernels/mut_cut_plan_accepts_a_non_cut_commit"]
+mut_cut_plan_slot_is_wal = ["glidefs-kernels/mut_cut_plan_slot_is_wal"]
+mut_cut_plan_expired_cut_writes = ["glidefs-kernels/mut_cut_plan_expired_cut_writes"]
+mut_cut_plan_retries_forever = ["glidefs-kernels/mut_cut_plan_retries_forever"]
+mut_cut_plan_unfenced_is_persisted = ["glidefs-kernels/mut_cut_plan_unfenced_is_persisted"]
+mut_cut_plan_refuses_a_cut_commit = ["glidefs-kernels/mut_cut_plan_refuses_a_cut_commit"]
+mut_cut_plan_expires_early = ["glidefs-kernels/mut_cut_plan_expires_early"]
+mut_cut_plan_gives_up_at_once = ["glidefs-kernels/mut_cut_plan_gives_up_at_once"]
 mut_empty_cut_skips_commit = ["glidefs-kernels/mut_empty_cut_skips_commit"]
 mut_fence_admits_older_tok = ["glidefs-kernels/mut_fence_admits_older_tok"]
 mut_head_before_content = ["glidefs-kernels/mut_head_before_content"]

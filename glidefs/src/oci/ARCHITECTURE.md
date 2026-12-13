@@ -341,7 +341,7 @@ glidefs profile --name py --s3-prefix prod -c cfg.toml --cmd 'python3 -c "import
 
 - **Idempotent**: keyed on the base manifest's S3 ETag, written to a
   `bases/{name}.boot-set.meta` sidecar. Re-running on an unchanged base is a no-op;
-  re-blessing (new content → new ETag) re-profiles. `--force` overrides.
+  a changed base (new content under a new name, a new ETag) re-profiles. `--force` overrides.
 - **Atomic publish**: `.boot-set` then `.boot-set.meta` (the commit marker) last.
 - `--cmd` overrides the recorded entrypoint; `--runs 1..3` rank-merges; `--timeout`
   caps a long-running server (its startup reads ARE the boot set).

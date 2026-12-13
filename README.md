@@ -449,7 +449,7 @@ curl -X PUT localhost:8080/api/exports/my-vm-rollback \
 Writes accumulate new packs in S3. Run GC periodically to delete packs no longer referenced by any manifest or snapshot.
 
 ```sh
-glidefs gc --config glidefs.toml
+glidefs gc --config glidefs.toml --collector-id gc-1
 ```
 
 GC reads pack IDs from all current and snapshot manifests, lists packs in S3, and deletes anything unreferenced. State is persisted between runs (default `gc-state.json`) to enforce the grace period.

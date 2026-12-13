@@ -105,7 +105,7 @@ async fn test_handler() -> (Arc<BlockHandler>, TempDir) {
     };
 
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
     let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
@@ -237,7 +237,7 @@ async fn create_test_router(
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await

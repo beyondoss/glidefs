@@ -11,6 +11,8 @@
 //! * P6 a `Creating` head younger than the reap margin is never deleted by the reaper (`Note::Reaped`): a create in flight is not reaped.
 //! * P7 no two cuts of one volume name the same snapshot seq; P8 a cut's seq is above every earlier cut's of its volume, across relocations and
 //!   crashed cuts (`Note::Cut`, the cut's seq is `head_kernel::cut_slot`).
+//! * P9 a wake read is LineageLost for a spilled manifest only when the head read after the `m/` answered 404 still named it (a state predicate, `harness.rs`, over the reader); P10 no
+//!   DynamoDB head holds a manifest over `ddb_meta::INLINE_MAX` inline (`Note::Inlined`). P11 (`harness.rs`, a state predicate): no head names a missing `m/`.
 //! * L1 (liveness hook, `Bounds::liveness`): along every run that ends, no stored pack is left that nothing names, holds or marks.
 use crate::store::{Body, Op, PackSet, Reply, Store};
 use std::collections::BTreeSet;
@@ -21,6 +23,7 @@ pub const P5: u8 = 4;
 pub const P6: u8 = 8;
 pub const P7: u8 = 16;
 pub const P8: u8 = 32;
+pub const P10: u8 = 128;
 
 /// What an actor tells the recorder after an acknowledged step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,6 +38,8 @@ pub enum Note {
     Reaped { age_ms: u64 },
     /// A cut of `vol` committed its W-cut and named its snapshot `seq` (`head_kernel::cut_slot`).
     Cut { vol: u8, seq: u8 },
+    /// A commit naming `packs` was acknowledged for `vol` with its manifest of `len` bytes held inline in the head.
+    AckedInline { vol: u8, packs: PackSet, len: u64 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -68,6 +73,12 @@ impl Recorder {
                     self.violations |= P8;
                 }
                 self.cuts.insert((vol, seq));
+            }
+            Note::AckedInline { vol, packs, len } => {
+                self.acked.extend((0..16u8).filter(|p| packs >> p & 1 == 1).map(|p| (vol, p)));
+                if len > glidefs_kernels::ddb_meta::INLINE_MAX {
+                    self.violations |= P10;
+                }
             }
             Note::Reaped { age_ms } => {
                 if age_ms < glidefs_kernels::gc_liveness::CREATING_REAP_MS {
