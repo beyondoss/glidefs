@@ -687,6 +687,8 @@ mut_zc6_clean_wait_proceeds_at_deadline = []
 # copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
 # A fork commits without re-reading its source.
 mut_g3_no_recheck = []
+# the fork's source read ignores the head reply and assumes a live head (the removed constructor): `a_fork_of_a_purging_source_is_refused`.
+mut_fork_source_read_fabricated = []
 mut_promote_no_recheck = []
 mut_tag_fork_skips_recheck = []
 mut_fork_ignores_tomb = []

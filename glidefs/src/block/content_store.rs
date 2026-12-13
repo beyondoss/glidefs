@@ -364,15 +364,15 @@ pub enum ForkSource<'a> {
     Snapshot(&'a str, u64),
 }
 
-pub use glidefs_kernels::copy_verdict::fork_source_read;
+pub use glidefs_kernels::copy_verdict::{SourceHead, fork_source_read, object_source_read};
 
-/// The recheck of a fork of a manifest (a base or a volume): `copy_verdict::copy_verdict` over [`fork_source_read`].
+/// The recheck of a fork of a manifest object (a base or a tag, no head governs it): `copy_verdict::copy_verdict` over [`object_source_read`].
 pub fn fork_source_verdict(
     read_version: Option<&str>,
     now: &Option<Option<String>>,
 ) -> glidefs_kernels::copy_verdict::Verdict {
     use glidefs_kernels::copy_verdict::{Phase, Via, copy_verdict};
-    copy_verdict(Via::Snapshot, Phase::Recheck, fork_source_read(read_version, now))
+    copy_verdict(Via::Snapshot, Phase::Recheck, object_source_read(read_version, now))
 }
 
 /// Whether a source manifest a fork copied from the cache at `read_version` is the object the store holds after the child's PUT: the
@@ -1315,6 +1315,16 @@ impl ContentStore {
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// A GET of the source volume's head (`P/h/{h}/{vol}`): what a snapshot fork's recheck reads of the source's incarnation (`fork_source_read`).
+    /// Fails the fork on a store error; a head that does not decode is the head's error, never read as absent.
+    pub async fn read_source_head(&self, volume: &str) -> Result<SourceHead, ContentStoreError> {
+        self.check_circuit()?;
+        Ok(match self.heads()?.read(volume).await? {
+            None => SourceHead::Absent,
+            Some(read) => SourceHead::Present { inc: read.head().inc, purging: read.head().life == crate::head::HeadLife::Purging },
+        })
     }
 
     /// List snapshot sequence numbers for an export, sorted ascending.
