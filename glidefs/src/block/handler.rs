@@ -2087,6 +2087,7 @@ pub(crate) mod tests {
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let flushes = Arc::new(AtomicU64::new(0));
         let hook: ZcGapHook = {
@@ -2150,6 +2151,7 @@ pub(crate) mod tests {
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
         // The gap never ends: the write is parked there, pinned, until its future is dropped.
         let hook: ZcGapHook = Arc::new(|_| Box::pin(std::future::pending()));
         let handler = BlockHandler::new(
