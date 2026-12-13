@@ -3626,7 +3626,7 @@ mod tests {
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
             // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
-            node_a.save_image_entry(&crate::block::registry::ImageEntry { name: name.into(), pool: name.into(), manifest: name.into() }).await.unwrap();
+            node_a.save_image_entry(&crate::block::registry::ImageEntry::new(name, name, name)).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
