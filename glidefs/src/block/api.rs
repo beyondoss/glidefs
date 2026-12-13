@@ -5128,11 +5128,12 @@ mod tests {
     /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
+    /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (0, 0, 1, 0, 0)),
+        ("detach clean: tag", (1, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 4)),
@@ -5141,7 +5142,7 @@ mod tests {
         ("create from a base", (4, 1, 3, 0, 0)),
         ("cut, nothing dirty", (1, 1, 4, 0, 0)),
         ("detach clean: drain", (0, 0, 1, 0, 0)),
-        ("detach clean: tag", (0, 0, 1, 0, 0)),
+        ("detach clean: tag", (1, 0, 1, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
         ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 4)),
