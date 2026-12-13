@@ -1302,3 +1302,9 @@ Background syncs continuously overwrite the volume's head `h/{h}/{name}` — the
 Each snapshot gets a unique `snapshots/{name}/{seq:020}` key. The sequence is zero-padded so S3 LIST returns results in chronological order. Background sync never writes to the `snapshots/` prefix — it's a separate namespace.
 
 This also means snapshot retention is the orchestrator's responsibility: each versioned key exists until explicitly deleted via the management API. GC streams snapshot manifests to check for pinned packs — packs referenced by any snapshot are preserved, with memory independent of snapshot count.
+
+## Snapshot keys and the purge (P7b, DESIGN-v5.2 T3)
+
+Snapshot objects are inc-keyed: `s/{h}/{vol}/{inc}/{seq}` (manifest), `so/{h}/{vol}/{inc}/{owner}/{seq|closed}` (owner markers) and `D/ix/{vol}/{inc}/{seq}` (index entry), all built by `key_grammar::build` (`manifest.rs`, `registry::snapshot_index_path`). A snapshot id is `{vol}@{inc:032x}@{seq}`; `SnapshotEntry` carries `inc`, and a fork from a snapshot names `(inc, seq)`. A re-created name therefore never meets the old incarnation's objects.
+
+`ExportRouter::purge_s3_state` performs the requests `purge_plan::step` names and decides nothing else. A head with `cut_hw == 0 && !indexed` is purged by ONE conditional DELETE of the head at the version read (no claim, no LIST, no image GET, no inc tomb); `purge_plan::admit_from` admits a held version or a read the same way. Otherwise: claim, inc tomb `s/{h}/{vol}/{inc}.purged` (create-only), LIST+delete `ix/{vol}/{inc}/`, LIST+delete `so/{h}/{vol}/{inc}/` (each key through `purge_gate_in`, i.e. `key_grammar::purge_allowed_inc`), the image entry when indexed, the head LAST. A purge deletes no snapshot object and no pack (D13): the collector is the only deleter (it skips `.purged`/`.tomb` markers when scanning `s/`). Until gc_pass honours the tomb, dead snapshots keep their packs alive (a leak, never a loss).

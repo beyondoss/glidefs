@@ -2,7 +2,7 @@
 //! `key_grammar` goes red here (`cargo test -p glidefs-kernels --features <m> --test key_grammar`).
 
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
-use glidefs_kernels::purge_gate::purge_gate;
+use glidefs_kernels::purge_gate::{purge_gate, purge_gate_in};
 
 const P: &[u8] = b"db/exports/pool";
 const D: &[u8] = b"db";
@@ -197,4 +197,23 @@ fn the_purge_gate_refuses_a_key_it_does_not_know() {
     ] {
         assert!(purge_gate("db", k).is_none(), "{k}");
     }
+}
+
+/// A purge of one incarnation lists and deletes its owner markers and index entries, and nothing else under the pool: never a snapshot object,
+/// its tomb, the incarnation tomb, a pack, a spill, a head or a manifest (`mut_purge_deletes_snapshot_object`; the liveness partner: the owner
+/// markers and index entries ARE admitted, so a purge can finish).
+#[test]
+fn an_incarnation_purge_deletes_owner_markers_and_index_entries_and_no_snapshot_object() {
+    let key = |fam: Fam| String::from_utf8(build(P, D, &KeyArgs { inc: INC, tok: TOK, seq: 7, cid: 9, ..args(fam, b"vol", b"owner") })).unwrap();
+    for fam in [Fam::Owner, Fam::OwnerClosed, Fam::Ix] {
+        let k = key(fam);
+        assert!(purge_gate_in("db", "db/exports/pool", &k).is_some(), "{fam:?} {k}");
+    }
+    for fam in [Fam::Snap, Fam::Tomb, Fam::IncTomb, Fam::Pack, Fam::Spill, Fam::Head, Fam::Manifest] {
+        let k = key(fam);
+        assert!(purge_gate_in("db", "db/exports/pool", &k).is_none(), "{fam:?} {k}");
+    }
+    // Another pool's owner marker is not this store's: the pool prefix is the store's own.
+    let other = String::from_utf8(build(b"db/exports/other", D, &KeyArgs { inc: INC, seq: 7, ..args(Fam::Owner, b"vol", b"owner") })).unwrap();
+    assert!(purge_gate_in("db", "db/exports/pool", &other).is_none(), "{other}");
 }

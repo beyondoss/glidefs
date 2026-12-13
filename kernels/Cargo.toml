@@ -66,6 +66,8 @@ mut_purge_absent_creates_head = []
 mut_fast_path_with_cut_hw = []
 # A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
 mut_purge_plan_ignores_inc = []
+# A held head's version is dropped at admission: `a_held_head_is_deleted_at_the_version_held`.
+mut_held_version_dropped = []
 # The index is deleted by a cut_hw range, not by LIST: `the_index_is_deleted_by_list`.
 mut_ix_deleted_by_cut_hw_range = []
 # The image-index entry (keyed by name only) is deleted although it names another incarnation: `a_stalled_purge_does_not_delete_a_recreated_incarnations_image_entry`.

@@ -523,7 +523,7 @@ const INDEX_SWEEP_CONCURRENCY: usize = 8;
 /// Packs a pass claims (claim, marker listing, dead-marker deletes) at once; the steps share nothing, and each checks the lease window itself.
 const CLAIM_CONCURRENCY: usize = 16;
 
-/// Sweep the orphaned snapshot index entries: `index/snapshots/{volume}@{sequence}.json` whose manifest `exports/{pool}/snapshots/{volume}/{sequence}`
+/// Sweep the orphaned snapshot index entries: `ix/{volume}/{inc}/{sequence}` whose manifest `exports/{pool}/s/{h}/{volume}/{inc}/{sequence}`
 /// is absent. A delete order older than `purge_index` removed the manifest first, and a crash before the entry left one no purge lists (a purge finds
 /// an entry through its manifest's listing, so the hot path never LISTs the shared index prefix). The decision is `purge_index::sweep_orphan`: only an
 /// entry older than the grace period whose manifest the store answered is absent; an entry or manifest that cannot be read, or an entry that does not
@@ -539,7 +539,7 @@ async fn reconcile_snapshot_index(
     index_delete: Option<&crate::parse_object_store::S3Delete>,
 ) -> Result<GcStats> {
     use glidefs_kernels::purge_index::{ManifestState, sweep_orphan};
-    let root = ObjectPath::from(format!("{db_path}/index/snapshots"));
+    let root = ObjectPath::from(format!("{db_path}/ix"));
     let grace = chrono::Duration::from_std(grace_period).unwrap_or(chrono::Duration::MAX);
     let now = Utc::now();
     let mut stats = GcStats::default();
@@ -566,7 +566,7 @@ async fn reconcile_snapshot_index(
         if !sweep_orphan(state, aged) {
             continue;
         }
-        let Some(target) = glidefs_kernels::purge_gate::purge_gate(db_path, path.as_ref()) else {
+        let Some(target) = glidefs_kernels::purge_gate::purge_gate_in(db_path, db_path, path.as_ref()) else {
             warn!(key = %path, "the snapshot index sweep was refused a key");
             continue;
         };
@@ -674,13 +674,13 @@ async fn snapshot_manifest_state(
         return (ManifestState::Unknown, etag);
     };
     // The entry must be the one its key names, or its fields say nothing about this key.
-    let key_is_its_own = entry_path.as_ref() == crate::block::registry::snapshot_index_path(db_path, &crate::block::registry::snapshot_id(&entry.volume, entry.sequence)).as_ref();
+    let key_is_its_own = crate::block::registry::snapshot_index_path(db_path, &crate::block::registry::snapshot_id(&entry.volume, entry.inc, entry.sequence)).is_some_and(|p| p.as_ref() == entry_path.as_ref());
     if !key_is_its_own || entry.pool.is_empty() || entry.pool.contains('/') {
         error!(key = %entry_path, "a snapshot index entry does not name its own key; it is left");
         return (ManifestState::Unknown, etag);
     }
     let cs = ContentStore::new(Arc::clone(object_store), &format!("{db_path}/exports/{}", entry.pool));
-    match cs.head_snapshot_etag(&entry.volume, entry.sequence).await {
+    match cs.head_snapshot_etag(&entry.volume, entry.inc, entry.sequence).await {
         Ok(StoreHead::Absent) => (ManifestState::Absent, etag),
         Ok(_) => (ManifestState::Present, etag),
         Err(e) => {
@@ -1145,7 +1145,7 @@ async fn total_wipe_refusal(content_store: &ContentStore, pool_drained: bool) ->
             }
         }
         drop(listing);
-        let snapshots = match content_store.object_store().list(Some(&ObjectPath::from(format!("{base}/snapshots/")))).next().await {
+        let snapshots = match content_store.object_store().list(Some(&ObjectPath::from(format!("{base}/s/")))).next().await {
             None => 0,
             Some(Ok(_)) => 1,
             Some(Err(e)) => return Err(format!("the pool's snapshots could not be listed: {e}")),
@@ -2171,7 +2171,7 @@ async fn scan_snapshots(
     packs: &mut HashMap<(u32, PackId), ListedPack>,
     stats: &mut GcStats,
 ) -> bool {
-    let snap_prefix = ObjectPath::from(format!("{}/snapshots/", content_store.base_path()));
+    let snap_prefix = ObjectPath::from(format!("{}/s/", content_store.base_path()));
     let store = std::sync::Arc::clone(content_store.object_store());
     let mut results = content_store
         .object_store()
@@ -2180,6 +2180,10 @@ async fn scan_snapshots(
             let store = std::sync::Arc::clone(&store);
             async move {
                 let path = result.map_err(|e| anyhow::anyhow!("failed to list snapshots: {}", e))?.location;
+                // `s/` also holds tombs (`{inc}.purged`, `{seq}.tomb`): a marker, not a manifest.
+                if path.filename().is_none_or(|f| f.parse::<u64>().is_err()) {
+                    return Ok(None);
+                }
                 let response = match store.get(&path).await {
                     Ok(r) => r,
                     // Deleted between the listing and the read.
@@ -2863,10 +2867,10 @@ mod tests {
         // The source's snapshot 1 names `captured`; the source then wrote `later` (live manifest only); snapshot 2 names `other_snapshot`.
         let mut at_cut = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         at_cut.append_pack(chunk_idx, PackRef::Chunk(captured), None);
-        content_store.put_snapshot("source", 1, at_cut.serialize().unwrap()).await.unwrap();
+        content_store.put_snapshot("source", 0x7e57u128, 1, at_cut.serialize().unwrap()).await.unwrap();
         let mut at_cut_2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         at_cut_2.append_pack(chunk_idx, PackRef::Chunk(other_snapshot), None);
-        content_store.put_snapshot("source", 2, at_cut_2.serialize().unwrap()).await.unwrap();
+        content_store.put_snapshot("source", 0x7e57u128, 2, at_cut_2.serialize().unwrap()).await.unwrap();
         let mut live = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         live.append_pack(chunk_idx, PackRef::Chunk(captured), None);
         live.append_pack(chunk_idx, PackRef::Chunk(later), None);
@@ -2874,16 +2878,18 @@ mod tests {
         // The fork of snapshot 1: the child's manifest is the snapshot's.
         content_store.put_manifest("clone", at_cut.serialize().unwrap(), None).await.unwrap();
 
-        // The source is purged (its manifest and snapshots, never a pack).
+        // The source is purged: its manifest goes and its owner markers; its snapshot objects stay (D13: the collector is the only deleter),
+        // so the packs they name stay too.
         content_store.delete_manifest("test", "source").await.unwrap();
-        content_store.delete_all_snapshots("test", "source").await.unwrap();
+        content_store.delete_owner_markers("test", "source", 0x7e57u128).await.unwrap();
 
         let mut state = new_gc_state_for_test();
         for _ in 0..2 {
             reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
             assert!(content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(captured)).await.unwrap(), "the clone's pack is still readable");
         }
-        for gone in [later, other_snapshot, nobody] {
+        assert!(content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(other_snapshot)).await.unwrap(), "a surviving snapshot still names its pack");
+        for gone in [later, nobody] {
             assert!(!content_store.head_chunk_pack(chunk_idx, PackRef::Chunk(gone)).await.unwrap(), "a pack nothing names is reclaimed");
         }
     }
@@ -3398,7 +3404,7 @@ mod tests {
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap), None);
         content_store
-            .put_snapshot("vm1", 1, vm_snap.serialize().unwrap())
+            .put_snapshot("vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
             .await
             .unwrap();
 
@@ -3693,11 +3699,12 @@ mod tests {
         assert_eq!(stats.claims_undeleted, 1, "the blob claim that stayed is counted");
 
         // The index sweep: an orphaned entry whose delete fails, and one that does not parse.
-        let entry = |v: &str, n: u64| crate::block::registry::SnapshotEntry { id: crate::block::registry::snapshot_id(v, n), pool: "pool1".into(), volume: v.into(), sequence: n, label: None, parent: None };
-        let orphan_path = crate::block::registry::snapshot_index_path(db, "orphan@5");
+        let entry = |v: &str, n: u64| crate::block::registry::SnapshotEntry { id: crate::block::registry::snapshot_id(v, 0x7e57u128, n), pool: "pool1".into(), volume: v.into(), sequence: n, label: None, parent: None, inc: 0x7e57u128 };
+        let idx = |v: &str, n: u64| crate::block::registry::snapshot_index_path(db, &crate::block::registry::snapshot_id(v, 0x7e57u128, n)).unwrap();
+        let orphan_path = idx("orphan", 5);
         s3.put(&orphan_path, serde_json::to_vec(&entry("orphan", 5)).unwrap().into()).await.unwrap();
-        s3.put(&crate::block::registry::snapshot_index_path(db, "junk@1"), b"not json".to_vec().into()).await.unwrap();
-        faulty.fail_delete.lock().unwrap().push("index/snapshots/orphan".into());
+        s3.put(&idx("junk", 1), b"not json".to_vec().into()).await.unwrap();
+        faulty.fail_delete.lock().unwrap().push("ix/orphan".into());
         let stats = reconcile_snapshot_index(&s3, db, Duration::ZERO, &AtomicUsize::new(100), false, None).await.unwrap();
         assert_eq!(stats.index_unreadable, 1, "the entry that does not parse is counted");
         assert_eq!(stats.index_deletes_failed, 1, "the orphan whose delete failed is counted");
@@ -3743,7 +3750,7 @@ mod tests {
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap_only), None);
         content_store
-            .put_snapshot("vm1", 1, vm_snap.serialize().unwrap())
+            .put_snapshot("vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
             .await
             .unwrap();
 
@@ -4755,7 +4762,7 @@ mod tests {
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         snap.append_pack(0, PackRef::Chunk(pack), None);
-        cs.put_snapshot("vm1", 1, snap.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot("vm1", 0x7e57u128, 1, snap.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
@@ -4797,7 +4804,7 @@ mod tests {
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        cs.put_snapshot("vm1", 1, vm.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot("vm1", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
         let gets = faulty.gets.lock().unwrap().clone();
@@ -5183,30 +5190,32 @@ mod tests {
             async move { s3.put(&path, bytes.into()).await.unwrap() }
         };
         let entry = |volume: &str, sequence: u64| SnapshotEntry {
-            id: snapshot_id(volume, sequence),
+            id: snapshot_id(volume, 0x7e57u128, sequence),
             pool: "pool1".to_string(),
             volume: volume.to_string(),
             sequence,
             label: None,
             parent: None,
+            inc: 0x7e57u128,
         };
-        let manifest = |volume: &str, sequence: u64| ObjectPath::from(format!("{db}/exports/pool1/{}", crate::block::manifest::snapshot_s3_key(volume, sequence)));
+        let idx = |volume: &str, sequence: u64| snapshot_index_path(db, &snapshot_id(volume, 0x7e57u128, sequence)).unwrap();
+        let manifest = |volume: &str, sequence: u64| ObjectPath::from(format!("{db}/exports/pool1/{}", crate::block::manifest::snapshot_s3_key(volume, 0x7e57u128, sequence)));
         // live@3: entry and manifest. orphan@5: the entry only (its manifest was deleted first).
         for (volume, sequence, with_manifest) in [("live", 3, true), ("orphan", 5, false)] {
-            put(snapshot_index_path(db, &snapshot_id(volume, sequence)), serde_json::to_vec(&entry(volume, sequence)).unwrap()).await;
+            put(idx(volume, sequence), serde_json::to_vec(&entry(volume, sequence)).unwrap()).await;
             if with_manifest {
                 put(manifest(volume, sequence), b"manifest".to_vec()).await;
             }
         }
         // An entry that does not parse, and one whose fields name another key (and whose own manifest is absent): neither is read as "absent".
-        put(snapshot_index_path(db, "junk@1"), b"not json".to_vec()).await;
-        put(snapshot_index_path(db, "liar@2"), serde_json::to_vec(&entry("someone", 9)).unwrap()).await;
+        put(idx("junk", 1), b"not json".to_vec()).await;
+        put(idx("liar", 2), serde_json::to_vec(&entry("someone", 9)).unwrap()).await;
         let exists = |path: ObjectPath| {
             let s3 = Arc::clone(&s3);
             async move { s3.head(&path).await.is_ok() }
         };
-        let live = snapshot_index_path(db, "live@3");
-        let orphan = snapshot_index_path(db, "orphan@5");
+        let live = idx("live", 3);
+        let orphan = idx("orphan", 5);
         let sweep = |grace: Duration, max: usize, dry_run: bool| {
             let s3 = Arc::clone(&s3);
             async move { reconcile_snapshot_index(&s3, db, grace, &AtomicUsize::new(max), dry_run, None).await.unwrap() }
@@ -5226,8 +5235,8 @@ mod tests {
         assert!(!exists(orphan).await, "the orphaned entry is swept");
         assert!(exists(live).await, "an entry whose manifest exists is never swept");
         assert!(exists(manifest("live", 3)).await);
-        assert!(exists(snapshot_index_path(db, "junk@1")).await, "an unreadable entry is left");
-        assert!(exists(snapshot_index_path(db, "liar@2")).await, "an entry that does not name its own key is left");
+        assert!(exists(idx("junk", 1)).await, "an unreadable entry is left");
+        assert!(exists(idx("liar", 2)).await, "an entry that does not name its own key is left");
         // Idempotent: nothing more to find.
         let again = sweep(Duration::ZERO, 100, false).await;
         assert_eq!((again.index_orphans_found, again.index_orphans_deleted), (0, 0));

@@ -1500,7 +1500,7 @@ where
                     StatusCode::BAD_REQUEST,
                     "snapshot sequence must be a valid u64",
                 ),
-                Ok(sequence) => match router.snapshot_stored_bytes(name, record.as_ref().map_or(name, |r| r.0.as_str()), sequence).await {
+                Ok(sequence) => match router.snapshot_stored_bytes(name, record.as_ref().map_or(name, |r| r.0.as_str()), record.as_ref().map_or(0, |r| r.1), sequence).await {
                     Ok(stored_bytes) => json_response(
                         StatusCode::OK,
                         &SnapshotInfoResponse { name: name.to_string(), sequence, stored_bytes },
@@ -5104,7 +5104,7 @@ mod tests {
             ublk_queues: None,
         };
         let pending = router
-            .create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None)
+            .create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None)
             .await
             .unwrap()
             .expect("a fork into a new name is deferred");
@@ -5142,7 +5142,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
         // The definition the create saves beside its `Live` PUT, so the source resolves by name and the request reaches the source read.
         save_definition(&router, &crate::config::ExportConfig { name: "vol1".to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None }, false).await.unwrap();
         let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
@@ -5154,7 +5154,7 @@ mod tests {
         let child = |n: &str| crate::config::ExportConfig { name: n.to_string(), size_gb: 0.01, s3_prefix: Some("base".to_string()), block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None };
         let e = router.create_export(child("direct"), false, Some("vol1"), None).await.unwrap_err();
         assert!(matches!(e, RouterError::SourceNotLive(_)), "volume source: {e}");
-        let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some(1)).await.unwrap_err();
+        let e = router.create_export(child("direct-snap"), false, Some("vol1"), Some((0x7e57u128, 1))).await.unwrap_err();
         assert!(matches!(e, RouterError::SourceNotLive(_)), "snapshot of the volume: {e}");
         assert!(router.get_export_info("direct").await.is_none() && router.get_export_info("direct-snap").await.is_none());
         // Released with the head still `Creating`: the source is still refused (no hold needed). Acknowledged `Live`: the fork is answered.
@@ -5185,7 +5185,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
         for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
@@ -5234,7 +5234,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
         gate.release.notify_one();
         assert_eq!(put.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE, "the export is in the map with its head Creating");
         drop(pending);
@@ -5265,7 +5265,7 @@ mod tests {
                 kind: None,
                 ublk_queues: None,
             };
-            let pending = router.create_export_deferred(config, false, Some("base"), Some(snap.sequence), None, None).await.unwrap().expect("deferred");
+            let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
             let guard = AttachGuard::new(&router, "vol1", "nbd", false, None, Some(pending));
             (router, guard)
         });
@@ -5515,10 +5515,10 @@ mod tests {
         eprintln!("BENCH fork PUT n=60 {rtt}ms/request: p50 {:.1} ms p95 {:.1} ms", ms[29], ms[56]);
     }
 
-    /// A purge deletes a snapshot's index entry before its manifest (`purge_index::purge_steps`): the order is read off the store's request log.
-    /// `mut_purge_manifest_first` swaps the two and turns this red.
+    /// A purge deletes no snapshot object (D13): after a cut and a purge the snapshot's object is still in the store, its index entry is gone,
+    /// and the incarnation tomb says the snapshots are dead. `mut_purge_deletes_snapshot_object` (the gate) turns the gate red.
     #[tokio::test]
-    async fn a_purge_deletes_a_snapshots_index_entry_before_its_manifest() {
+    async fn a_purge_deletes_no_snapshot_object_and_puts_the_inc_tomb() {
         let temp = TempDir::new().unwrap();
         let store = Arc::new(CountingStore::default());
         let router = create_test_router_with_store(&temp, store.clone()).await;
@@ -5526,16 +5526,32 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let resp = request(&router, Method::POST, "/api/exports/vol/snapshot", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        // The cut's sequence is its W-cut's slot: read it off the snapshot's id.
-        let body: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-        let id = body["snapshot_id"].as_str().unwrap().to_string();
-        let seq: u64 = id.rsplit('@').next().unwrap().parse().unwrap();
         store.reset();
         let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let entry = store.position("DELETE", &format!("index/snapshots/vol@{seq}.json")).unwrap_or_else(|| panic!("no entry delete:\n{}", store.table()));
-        let manifest = store.position("DELETE", &format!("snapshots/vol/{seq:020}")).unwrap_or_else(|| panic!("no manifest delete:\n{}", store.table()));
-        assert!(entry < manifest, "the index entry goes before its manifest (entry at {entry}, manifest at {manifest})");
-        assert_eq!(store.count("LIST", "index/snapshots"), 0, "{}", store.table());
+        use futures::TryStreamExt;
+        let keys: Vec<String> = object_store::ObjectStore::list(store.as_ref(), None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        assert!(keys.iter().any(|k| k.contains("/s/") && !k.ends_with(".purged")), "the snapshot object stays for the collector: {keys:?}");
+        assert!(keys.iter().any(|k| k.ends_with(".purged")), "the incarnation tomb: {keys:?}");
+        assert!(!keys.iter().any(|k| k.contains("/ix/")), "the index entry went: {keys:?}");
+        assert_eq!(store.count("DELETE", "/s/"), 0, "{}", store.table());
+    }
+
+    /// A never-snapshotted volume's purge is one conditional DELETE of its head: no claim PUT, no LIST, no inc tomb
+    /// (`mut_fast_path_claims` makes it claim first and turns this red).
+    #[tokio::test]
+    async fn a_never_snapshotted_volumes_purge_is_one_delete() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(CountingStore::default());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let resp = request(&router, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        store.reset();
+        let resp = request(&router, Method::DELETE, "/api/exports/vol?purge=true", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(store.total("PUT"), 0, "{}", store.table());
+        assert_eq!(store.total("LIST"), 0, "{}", store.table());
+        assert_eq!(store.count("DELETE", "/h/"), 1, "{}", store.table());
+        assert_eq!(store.count("DELETE", ".purged"), 0, "{}", store.table());
     }
 }

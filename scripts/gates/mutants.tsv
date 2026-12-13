@@ -72,6 +72,7 @@ mut_create_unclaimed	-	glidefs:a_purge_of_a_name_being_created_is_refused_and_th
 mut_create_ungated	-	glidefs:a_create_on_a_restored_table_is_refused_with_no_write	-
 mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
+mut_cut_names_by_wal_counter	y	glidefs:a_relocated_volume_cuts_above_every_earlier_slot	head_kernel
 mut_cut_publishes_with_skips	claimed	kernels	GATES-1
 mut_cut_recheck_on_ver	y	kernels	-
 mut_cut_refuses_a_clean_pass	claimed	kernels	GATES-1
@@ -128,7 +129,6 @@ mut_dv3_today	claimed	kernels	GATES-1
 mut_dv4_today	claimed	kernels	GATES-1
 mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
-mut_cut_names_by_wal_counter	y	glidefs:a_relocated_volume_cuts_above_every_earlier_slot	head_kernel
 mut_empty_cut_skips_commit	y	kernels	head_kernel
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
 mut_existing_base_indexed_unchecked	y	kernels	-
@@ -154,6 +154,8 @@ mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
 mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
+mut_fast_delete_unconditional	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	-
+mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
@@ -196,6 +198,7 @@ mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_trailing_bytes_accepted	y	kernels	head_kernel
 mut_head_write_unbounded	-	glidefs:a_head_write_is_bounded_at_ten_seconds	P6b
 mut_heads_in_object_store	-	glidefs:heads_land_in_the_metastore_and_never_in_the_object_store	-
+mut_held_version_dropped	y	kernels	-
 mut_higher_tok_reads_dead	y	kernels	head_kernel
 mut_holder_stamp_all_heads	y	glidefs:test_a_crashed_blesss_markers_are_superseded_by_the_next_bless	-
 mut_hop_bump_before_land	y	glidefs:a_cut_lands_its_snapshot_then_moves_the_epoch_under_the_flush_lock	-

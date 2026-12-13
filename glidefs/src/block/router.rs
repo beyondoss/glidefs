@@ -84,12 +84,12 @@ async fn publish_tag(
     volume_manifest: &Arc<parking_lot::RwLock<VolumeManifest>>,
     name: &str,
     tag: &str,
-    from_snapshot: Option<(Vec<u8>, u64)>,
+    from_snapshot: Option<(Vec<u8>, u128, u64)>,
 ) -> Result<(), RouterError> {
     if tag != name {
-        if let Some((bytes, sequence)) = from_snapshot {
+        if let Some((bytes, snap_inc, sequence)) = from_snapshot {
             content_store.replace_manifest(tag, bytes).await?;
-            let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, sequence)).await {
+            let recheck = match content_store.head_fork_source(crate::block::content_store::ForkSource::Snapshot(name, snap_inc, sequence)).await {
                 Ok(head) => head,
                 Err(e) => {
                     content_store.take_back_tag(tag).await;
@@ -148,8 +148,8 @@ fn def_bytes(config: &ExportConfig) -> bytes::Bytes {
 /// The triple `(s3_prefix, manifest_name, sequence)` is immutable by
 /// construction (sequences are monotonic + never reused for a name),
 /// so the bytes for a given key are byte-identical forever.
-fn snapshot_manifest_cache_key(s3_prefix: &str, manifest_name: &str, sequence: u64) -> String {
-    format!("s:{s3_prefix}:{manifest_name}:{sequence}")
+fn snapshot_manifest_cache_key(s3_prefix: &str, manifest_name: &str, inc: u128, sequence: u64) -> String {
+    format!("s:{s3_prefix}:{manifest_name}:{inc:032x}:{sequence}")
 }
 
 tokio::task_local! {
@@ -886,7 +886,7 @@ pub struct ExportRouter {
     /// The incarnation a purge of a name began on (the caller's record): `resume_claim` adopts a `Purging` head of this incarnation and no other.
     purge_incs: parking_lot::Mutex<std::collections::HashMap<String, u128>>,
     /// A conditional purge's one read of a head with nothing to clean: `purge_head` deletes on it (`HeadRegister::delete_clean_at`), never re-reading.
-    purge_clean_reads: parking_lot::Mutex<std::collections::HashMap<String, crate::head::Read>>,
+    purge_clean_reads: parking_lot::Mutex<std::collections::HashMap<String, (crate::head::Read, bool)>>,
     /// Cleanups of failed creates and purges that could not finish after the store's retries, by name: owed, replayed by [`Self::settle_owed`]
     /// until the store accepts them, shown as `glidefs_owed_cleanups`, and kept in `owed_journal` so a restart resumes them.
     owed: parking_lot::Mutex<HashMap<String, crate::block::owed::Entry>>,
@@ -1775,8 +1775,13 @@ impl ExportRouter {
     }
 
     /// S3 path for a snapshot-index entry.
-    fn index_snapshot_path(&self, id: &str) -> Path {
-        crate::block::registry::snapshot_index_path(&self.db_path, id)
+    fn index_snapshot_path(&self, id: &str) -> Result<Path, RouterError> {
+        crate::block::registry::snapshot_index_path(&self.db_path, id).ok_or_else(|| RouterError::SourceNotFound(format!("snapshot:{id}")))
+    }
+
+    /// The incarnation of the export attached here: the one its snapshots' keys carry (T3.2).
+    pub(crate) fn export_inc(&self, name: &str) -> Result<u128, RouterError> {
+        self.exports.get(name).map(|e| e.value().inc).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))
     }
 
     /// Persist an image-index entry (idempotent).
@@ -1803,7 +1808,7 @@ impl ExportRouter {
 
     /// Persist a snapshot-index entry (idempotent).
     pub async fn save_snapshot_entry(&self, entry: &SnapshotEntry) -> Result<(), RouterError> {
-        let path = self.index_snapshot_path(&entry.id);
+        let path = self.index_snapshot_path(&entry.id)?;
         let json = serde_json::to_vec(entry)?;
         crate::block::content_store::put_json_guarded(self.object_store.as_ref(), &path, json).await?;
         debug!("Saved snapshot index entry: {}", path);
@@ -1815,7 +1820,7 @@ impl ExportRouter {
         &self,
         id: &str,
     ) -> Result<Option<StoreObject<SnapshotEntry>>, RouterError> {
-        let path = self.index_snapshot_path(id);
+        let path = self.index_snapshot_path(id)?;
         Ok(get_json_object(self.object_store.as_ref(), &path).await?)
     }
 
@@ -1865,7 +1870,7 @@ impl ExportRouter {
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.volume),
-                    snapshot_sequence: Some(entry.sequence),
+                    snapshot_sequence: Some((entry.inc, entry.sequence)),
                 })
             }
         }
@@ -1953,79 +1958,168 @@ impl ExportRouter {
     /// retry handle: a purge that fails part-way leaves it in place, so the
     /// next purge finds the volume and runs every step again. `pool` is the export's pool (`cs` is rooted at it).
     async fn purge_s3_state(&self, name: &str, pool: &str, cs: &ContentStore) -> Result<(), RouterError> {
-        // Deletes this disk's manifest, snapshots, snapshot index and, last, its definition. No pack: packs are shared by every disk
-        // forked from the same pool, and only the collector reclaims one (`pack_liveness`), and only one no manifest names.
-        let mut first_err: Option<RouterError> = None;
-        if let Err(e) = cs.delete_all_snapshots(&self.db_path, name).await {
-            warn!("Failed to delete snapshots from S3: {}", e);
-            first_err.get_or_insert(RouterError::ContentStore(e));
-        }
-        if let Err(e) = self.delete_own_image_entry(name, pool).await {
-            warn!("Failed to delete the image index entry from S3: {}", e);
-            first_err.get_or_insert(e);
-        }
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-        // The head goes LAST of the volume's own state (DESIGN-v5.1 s8): while it stands, the name is claimed and its snapshots and index entries
-        // can still be found by a retry. The definition after it is the retry handle for everything before.
-        self.purge_head(cs, name).await?;
-        self.delete_export_definition(name).await
-    }
-
-    /// `W-delete` of the volume's head, ending its purge: the claim this process made, or one a crashed purge left (`resume_claim`), or, for a
-    /// head that was never `Live`, a clean delete. Absent is done. `Ok(false)` from the delete (another version stands) is left for the next purge.
-    async fn purge_head(&self, cs: &ContentStore, name: &str) -> Result<(), RouterError> {
+        // `purge_plan::step` is the only decider (DESIGN-v5.2 T3.1): this loop performs the request `Next` names and feeds the reply back. A fast
+        // purge (`cut_hw == 0`, not indexed) is one conditional DELETE of the head at the version read: no claim, no LIST, no image GET. A slow one
+        // (the head names cuts or an image) goes claim -> incarnation tomb -> LIST+delete `ix/{vol}/{inc}/` -> LIST+delete `so/{h}/{vol}/{inc}/` ->
+        // image entry -> head, LAST. A purge deletes no snapshot object and no pack: the collector is the only deleter of either (D13).
+        use glidefs_kernels::purge_plan::{HeadRead, ImageEntry as PlanImage, Next as P, Obs, PURGING, Req, start, step};
         let heads = cs.heads()?;
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
-        // A conditional purge's own read: delete on it, never re-read. A refusal or a head that moved is `ExpectMismatch` (nothing was written).
-        let clean_read = self.purge_clean_reads.lock().remove(name);
-        if let (Some(on), false) = (clean_read, cfg!(feature = "mut_expect_path_rereads")) {
-            return match heads.delete_clean_at(name, &on, on.head().inc, on.head().tok).await {
-                Ok(true) => Ok(()),
-                Ok(false) | Err(crate::head::Error::Refused(_)) => Err(RouterError::ExpectMismatch(name.to_string())),
-                Err(e) => Err(map_err(e)),
-            };
-        }
-        let owed = self.purge_claims.lock().remove(name);
-        // Taken here, not in the `match` below: a parking_lot guard must not live across the head read (the r200 hang).
+        // What admission already read: a conditional purge's own read (`expect_ver`: deleted on, never re-read), the fast read of an unconditional
+        // one, or the claim a purge made before it ran.
+        let clean = self.purge_clean_reads.lock().remove(name);
+        let mut claim = self.purge_claims.lock().remove(name);
         let purge_inc = self.purge_incs.lock().remove(name);
-        let claim = match owed {
-            Some(c) => Some(c),
-            None => match heads.resume_claim(name, match purge_inc {
-                Some(i) => i,
-                // No purge began on a known incarnation (an owed sweep): the incarnation the head stands at is the one resumed.
-                None => match heads.read(name).await.map_err(map_err)? {
-                    Some(r) => r.head().inc,
-                    None => return Ok(()),
-                },
-            }).await.map_err(map_err)? {
-                Some(c) => Some(c),
-                // The claim is on the version just read (`claim_at`), so it names the incarnation read and no other: a head moved since is
-                // `Raced`, loud, and the redelivered purge decides again.
-                None => match heads.read(name).await.map_err(map_err)? {
-                    None => return Ok(()),
-                    Some(r) => match heads.claim_at(name, r).await {
-                        Ok(c) => Some(c),
-                        Err(crate::head::Error::NotFound) => return Ok(()),
-                        // Not `Live` (a create that never went live): nothing to claim, the head is deleted clean below.
-                        Err(crate::head::Error::Refused(_)) => None,
-                        Err(e) => return Err(map_err(e)),
+        let conditional = clean.as_ref().is_some_and(|(_, c)| *c) && !cfg!(feature = "mut_expect_path_rereads");
+        let mut read: Option<crate::head::Read> = clean.map(|(r, _)| r);
+        let to_read = |h: &crate::head::KernelHead| HeadRead { inc: h.inc, tok: h.tok, ver: h.ver, cut_hw: h.cut_hw, indexed: h.indexed };
+        let first = match (&read, &claim) {
+            (Some(r), _) => Some(to_read(r.head())),
+            (None, Some(c)) => Some(HeadRead { tok: PURGING, ..to_read(c.head()) }),
+            (None, None) => {
+                read = heads.read(name).await.map_err(map_err)?;
+                read.as_ref().map(|r| to_read(r.head()))
+            }
+        };
+        // The incarnation this purge destroys: the one the caller named, else the head's (an owed sweep).
+        let Some(inc) = purge_inc.or(first.map(|h| h.inc)) else { return self.delete_export_definition(name).await };
+        let token = first.map_or(0, |h| h.tok);
+        let (mut plan, _) = start(Req { inc, token });
+        let mut obs = Obs::Head(first);
+        let mut rounds = 0u32;
+        let mut last_err: Option<RouterError> = None;
+        loop {
+            let (p, next) = step(plan, obs);
+            plan = p;
+            obs = match next {
+                P::ReadHead => {
+                    read = heads.read(name).await.map_err(map_err)?;
+                    Obs::Head(read.as_ref().map(|r| to_read(r.head())))
+                }
+                P::Claim { inc, ver } => match &read {
+                    Some(r) if r.head().ver == ver && r.head().inc == inc => match heads.claim_at(name, read.take().expect("matched Some")).await {
+                        Ok(c) => {
+                            let v = c.head().ver;
+                            claim = Some(c);
+                            Obs::Applied(v)
+                        }
+                        // Not `Live` (a create that never went live), or the head moved under the claim: decide again on a fresh read.
+                        Err(crate::head::Error::NotFound | crate::head::Error::Refused(_) | crate::head::Error::Raced) => Obs::Moved,
+                        Err(e) => {
+                            last_err = Some(map_err(e));
+                            Obs::Err
+                        }
                     },
+                    _ => Obs::Moved,
                 },
-            },
-        };
-        let deleted = match claim {
-            Some(c) => heads.delete_claimed(&c, c.head().inc, 0).await,
-            None => match heads.read(name).await.map_err(map_err)? {
-                Some(r) => heads.delete_clean(name, r.head().inc, r.head().tok).await,
-                None => return Ok(()),
-            },
-        };
-        if !deleted.map_err(map_err)? {
-            return Err(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                // The model's range delete of the index: no decision returns it (a mutant's), and no performer does it.
+                P::DeleteIxRange { .. } => {
+                    last_err = Some(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                    Obs::Err
+                }
+                P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc).await {
+                    Ok(()) => Obs::Ok,
+                    Err(e) => {
+                        last_err = Some(RouterError::ContentStore(e));
+                        Obs::Err
+                    }
+                },
+                P::DeleteIx { inc } => match cs.delete_index_entries(&self.db_path, name, inc).await {
+                    Ok(()) => Obs::Ok,
+                    Err(e) => {
+                        last_err = Some(RouterError::ContentStore(e));
+                        Obs::Err
+                    }
+                },
+                P::DeleteSo { inc } => match cs.delete_owner_markers(&self.db_path, name, inc).await {
+                    Ok(()) => Obs::Ok,
+                    Err(e) => {
+                        last_err = Some(RouterError::ContentStore(e));
+                        Obs::Err
+                    }
+                },
+                P::ReadImage => match self.load_image_entry(name).await {
+                    Ok(None) => Obs::Image(None),
+                    Ok(Some(e)) => {
+                        let ours = glidefs_kernels::purge_gate::image_entry_goes(e.pool.as_bytes(), e.manifest.as_bytes(), pool.as_bytes(), name.as_bytes());
+                        Obs::Image(Some(PlanImage { names: ours.then_some(inc), tag: 0 }))
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        Obs::Err
+                    }
+                },
+                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, pool).await {
+                    Ok(()) => Obs::Ok,
+                    Err(e) => {
+                        last_err = Some(e);
+                        Obs::Err
+                    }
+                },
+                P::DeleteHead { inc, ver } => {
+                    let deleted = match (&claim, &read) {
+                        (Some(c), _) if c.head().ver == ver => heads.delete_claimed(c, inc, 0).await,
+                        (None, Some(r)) if r.head().ver == ver && r.head().life != crate::head::HeadLife::Purging => {
+                            if cfg!(feature = "mut_fast_delete_unconditional") {
+                                // Mutant: the delete re-reads and deletes on THAT version, not the one admitted.
+                                heads.delete_clean(name, inc, r.head().tok).await
+                            } else {
+                                heads.delete_clean_at(name, r, inc, r.head().tok).await
+                            }
+                        }
+                        // A head a crashed purge left `Purging`: its claim is adopted for the delete that ends the purge.
+                        (None, _) => match heads.resume_claim(name, inc).await {
+                            Ok(Some(c)) => {
+                                let v = c.head().ver;
+                                let d = if v == ver { heads.delete_claimed(&c, inc, 0).await } else { Ok(false) };
+                                claim = Some(c);
+                                d
+                            }
+                            Ok(None) => Ok(false),
+                            Err(e) => Err(e),
+                        },
+                        _ => Ok(false),
+                    };
+                    match deleted {
+                        Ok(true) => Obs::Ok,
+                        Ok(false) | Err(crate::head::Error::Refused(_)) => {
+                            // A conditional purge decided on the caller's read: a head that moved is a stale read, nothing was written.
+                            if conditional {
+                                return Err(RouterError::ExpectMismatch(name.to_string()));
+                            }
+                            claim = None;
+                            Obs::Moved
+                        }
+                        Err(crate::head::Error::NotFound) => Obs::Ok,
+                        Err(e) => {
+                            last_err = Some(map_err(e));
+                            Obs::Err
+                        }
+                    }
+                }
+                // The head is gone: the definition after it is the retry handle for everything before.
+                P::Done | P::AlreadyGone => return self.delete_export_definition(name).await,
+                P::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: "purge", generation: 0, lease_revision: 0 }),
+                P::Failed => {
+                    // The plan restarts at admission; a failed attempt is loud and bounded (the retry is the caller's).
+                    rounds += 1;
+                    let e = last_err.take().unwrap_or_else(|| RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                    warn!(export = %name, round = rounds, error = %e, "purge attempt failed");
+                    return Err(e);
+                }
+            };
+            // A version that keeps moving is bounded: the caller retries the purge.
+            if matches!(obs, Obs::Moved) {
+                rounds += 1;
+                if rounds > 8 {
+                    return Err(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                }
+                claim = None;
+                read = None;
+                obs = Obs::Moved;
+            }
+            // A `Moved` the plan answers with `ReadHead`; the next iteration performs it.
         }
-        Ok(())
     }
 
     /// Discover ALL exports under the global `{db_path}/exports/` prefix.
@@ -2400,7 +2494,7 @@ impl ExportRouter {
         config: ExportConfig,
         readonly: bool,
         manifest_name: Option<&str>,
-        snapshot_sequence: Option<u64>,
+        snapshot_sequence: Option<(u128, u64)>,
     ) -> Result<(), RouterError> {
         self.create_export_for(config, readonly, manifest_name, snapshot_sequence, None, None).await
     }
@@ -2414,7 +2508,7 @@ impl ExportRouter {
         config: ExportConfig,
         readonly: bool,
         manifest_name: Option<&str>,
-        snapshot_sequence: Option<u64>,
+        snapshot_sequence: Option<(u128, u64)>,
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<(), RouterError> {
@@ -2429,7 +2523,7 @@ impl ExportRouter {
         config: ExportConfig,
         readonly: bool,
         manifest_name: Option<&str>,
-        snapshot_sequence: Option<u64>,
+        snapshot_sequence: Option<(u128, u64)>,
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
@@ -2441,7 +2535,7 @@ impl ExportRouter {
         config: ExportConfig,
         readonly: bool,
         manifest_name: Option<&str>,
-        snapshot_sequence: Option<u64>,
+        snapshot_sequence: Option<(u128, u64)>,
         attempt: Option<&UnsavedAttempt>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
@@ -2465,7 +2559,7 @@ impl ExportRouter {
         config: ExportConfig,
         readonly: bool,
         manifest_name: Option<&str>,
-        snapshot_sequence: Option<u64>,
+        snapshot_sequence: Option<(u128, u64)>,
         stamp: Option<(u64, u64, u128)>,
         who: Option<crate::head::Holder>,
         defer_live: bool,
@@ -2587,8 +2681,8 @@ impl ExportRouter {
             }
             let mut source_cache_key: Option<String> = None;
             let mut source_is_tag = false;
-            let source: StoreObject<Arc<VolumeManifest>> = if let Some(seq) = snapshot_sequence {
-                let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, seq);
+            let source: StoreObject<Arc<VolumeManifest>> = if let Some((snap_inc, seq)) = snapshot_sequence {
+                let snap_key = snapshot_manifest_cache_key(&s3_prefix, manifest_name, snap_inc, seq);
                 source_cache_key = Some(snap_key.clone());
                 if let Some(obj) = self.cached_manifest(&snap_key) {
                     debug!(manifest = %manifest_name, sequence = seq, "snapshot manifest cache hit");
@@ -2596,7 +2690,7 @@ impl ExportRouter {
                     obj
                 } else {
                     manifest_cache_hit = Some(false);
-                    let fetched = match content_store.get_snapshot_object(manifest_name, seq).await {
+                    let fetched = match content_store.get_snapshot_object(manifest_name, snap_inc, seq).await {
                         Ok(Some(fetched)) => fetched,
                         Ok(None) => {
                             return Err(RouterError::Manifest(format!(
@@ -2751,7 +2845,7 @@ impl ExportRouter {
                 // (`copy_verdict::copy_verdict`, `create_kernel`). A head that was already Live passed its recheck when it went live.
                 if child.life != crate::head::HeadLife::Live {
                     let fork_source = match snapshot_sequence {
-                        Some(seq) => ForkSource::Snapshot(manifest_name, seq),
+                        Some((sinc, seq)) => ForkSource::Snapshot(manifest_name, sinc, seq),
                         None if is_base || source_is_tag => ForkSource::Manifest(manifest_name),
                         None => ForkSource::Head(manifest_name),
                     };
@@ -3199,12 +3293,14 @@ impl ExportRouter {
         sequence: u64,
     ) -> Result<SnapshotResponse, RouterError> {
         info!(export = %name, owner = ?owner, sequence, "owned snapshot already cut; answering it");
-        let snapshot_id = crate::block::registry::snapshot_id(name, sequence);
+        let inc = self.export_inc(name)?;
+        let snapshot_id = crate::block::registry::snapshot_id(name, inc, sequence);
         let parent = self.recorded_source(name).await?;
         let entry = SnapshotEntry {
             id: snapshot_id.clone(),
             pool: pool.to_string(),
             volume: name.to_string(),
+            inc,
             sequence,
             label: tag.map(|t| t.to_string()),
             parent,
@@ -3213,7 +3309,7 @@ impl ExportRouter {
         // Persisted is what the store holds, not an assumption: the cut's manifest is there (a HEAD now) and its index entry was just saved
         // (`snapshot_objects::snapshot_reported`, the same verdict a fresh cut reports through).
         let persisted = !matches!(
-            content_store.head_snapshot_etag(name, sequence).await.map_err(RouterError::ContentStore)?,
+            content_store.head_snapshot_etag(name, inc, sequence).await.map_err(RouterError::ContentStore)?,
             crate::block::content_store::StoreHead::Absent
         );
         Ok(SnapshotResponse {
@@ -3346,7 +3442,8 @@ impl ExportRouter {
         // already in memory, so cache hand-off is essentially free.
         // The cache is seeded only with the manifest the store acknowledged (`PutAcked`), never with bytes this node made.
         if let Some(acked) = result.acked_manifest.take() {
-            let snap_key = snapshot_manifest_cache_key(content_store.base_path(), name, result.sequence);
+            let inc = self.export_inc(name)?;
+            let snap_key = snapshot_manifest_cache_key(content_store.base_path(), name, inc, result.sequence);
             if self.manifest_cache.get(&snap_key).is_none() {
                 self.manifest_cache.insert(snap_key, acked);
             }
@@ -3357,7 +3454,7 @@ impl ExportRouter {
         // to ensure the tag is a consistent point-in-time snapshot.
         if let Some(tag) = tag {
             self.refuse_tag_of_export(name, tag).await?;
-            publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), result.sequence))).await?;
+            publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), self.export_inc(name)?, result.sequence))).await?;
             // Make the tag forkable by `from: "image:<tag>"`.
             self.index_image(tag, &pool, tag).await?;
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
@@ -3367,7 +3464,8 @@ impl ExportRouter {
         // a stable id (`snapshot:<id>`) from any node — GlideFS owns the
         // snapshot→location mapping, not the caller. Only index a snapshot whose
         // versioned key was actually persisted.
-        let snapshot_id = crate::block::registry::snapshot_id(name, result.sequence);
+        let inc = self.export_inc(name)?;
+        let snapshot_id = crate::block::registry::snapshot_id(name, inc, result.sequence);
         let mut indexed = false;
         if result.snapshot_persisted {
             // Lineage: the parent volume's own source, if any. A definition that cannot be read leaves the entry unwritten and the snapshot
@@ -3378,6 +3476,7 @@ impl ExportRouter {
                         id: snapshot_id.clone(),
                         pool: pool.clone(),
                         volume: name.to_string(),
+                        inc,
                         sequence: result.sequence,
                         label: tag.map(|t| t.to_string()),
                         parent,
@@ -3489,7 +3588,7 @@ impl ExportRouter {
 
         let manifest_name = format!("bases/{}", base_name);
         let (snapshot_bytes, version) = content_store
-            .get_snapshot_versioned(name, sequence)
+            .get_snapshot_versioned(name, self.export_inc(name)?, sequence)
             .await
             .map_err(RouterError::ContentStore)?
             .ok_or_else(|| {
@@ -3553,7 +3652,7 @@ impl ExportRouter {
                     }
                 }
                 Act::ReadSource => {
-                    let now = content_store.head_fork_source(ForkSource::Snapshot(name, sequence)).await.map_err(RouterError::ContentStore)?;
+                    let now = content_store.head_fork_source(ForkSource::Snapshot(name, self.export_inc(name)?, sequence)).await.map_err(RouterError::ContentStore)?;
                     Ev::Recheck(fork_source_read(version.as_deref(), &now))
                 }
                 Act::IndexCas => {
@@ -4180,9 +4279,10 @@ impl ExportRouter {
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             Arc::clone(&entry.value().content_store)
         };
+        let inc = self.export_inc(name)?;
         match owner {
-            Some(o) => cs.list_snapshots_owned(name, o).await,
-            None => cs.list_snapshots(name).await,
+            Some(o) => cs.list_snapshots_owned(name, inc, o).await,
+            None => cs.list_snapshots(name, inc).await,
         }
         .map_err(RouterError::ContentStore)
     }
@@ -4195,12 +4295,13 @@ impl ExportRouter {
         &self,
         name: &str,
         pool: &str,
+        inc: u128,
         sequence: u64,
     ) -> Result<Option<u64>, RouterError> {
         use crate::block::live_count::{SnapshotSizeError, snapshot_stored_bytes};
         validate_export_name(name)?;
         let cs = self.content_store_for_prefix(pool);
-        match snapshot_stored_bytes(&cs, &self.pack_index_cache, name, sequence).await {
+        match snapshot_stored_bytes(&cs, &self.pack_index_cache, name, inc, sequence).await {
             Ok(b) => Ok(b),
             Err(SnapshotSizeError::NotFound) => Err(RouterError::SnapshotNotFound(name.to_string(), sequence)),
             Err(SnapshotSizeError::Corrupt(m)) => Err(RouterError::Manifest(m)),
@@ -4225,12 +4326,13 @@ impl ExportRouter {
         // The logical index entry written at snapshot time goes first, then the snapshot: an index entry exists only while its manifest does
         // (a purge finds the entry through the manifest's listing). Idempotent: a missing entry is success, any other failure is returned so the
         // caller retries the whole (idempotent) delete.
-        let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, sequence));
+        let inc = self.export_inc(name)?;
+        let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, inc, sequence))?;
         match self.object_store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e.into()),
         }
-        cs.delete_snapshot(name, sequence).await.map_err(RouterError::ContentStore)
+        cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore)
     }
 
     /// Get info for a single export.
@@ -5222,9 +5324,10 @@ impl ExportRouter {
                     // deletes it clean. An absent head has nothing to stamp.
                     let heads = cs.heads()?;
                     let Some(read) = held.read else { return Ok(()) };
-                    // A conditional purge of a head with nothing to clean: the purge deletes on THIS read (`delete_clean_at`), so none is claimed.
-                    if expect.is_some() && read.head().cut_hw == 0 && !read.head().indexed && read.head().life == crate::head::HeadLife::Live {
-                        self.purge_clean_reads.lock().insert(name.to_string(), read);
+                    // A head with nothing to clean (`purge_plan`'s fast path: `cut_hw == 0`, not indexed): the purge deletes on THIS read
+                    // (`delete_clean_at`, conditional on its version), so none is claimed. A never-`Live` head is deleted the same way.
+                    if read.head().cut_hw == 0 && !read.head().indexed && matches!(read.head().life, crate::head::HeadLife::Live | crate::head::HeadLife::Creating) && !cfg!(feature = "mut_fast_path_claims") {
+                        self.purge_clean_reads.lock().insert(name.to_string(), (read, expect.is_some()));
                         return Ok(());
                     }
                     match heads.claim_at(name, read).await {
@@ -8061,15 +8164,15 @@ mod tests {
         let cs = Arc::clone(&router.exports.get("gc-vol").unwrap().value().content_store);
         router.close_snapshot_owner("gc-vol", "cap-a").await.unwrap();
         // Fresh marker: kept at the real bound, removed at a zero bound.
-        assert_eq!(cs.gc_closed_owners("gc-vol", glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await.unwrap(), 0);
-        assert!(cs.owner_closed("gc-vol", "cap-a").await.unwrap());
+        assert_eq!(cs.gc_closed_owners("gc-vol", router.export_inc("gc-vol").unwrap(), glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await.unwrap(), 0);
+        assert!(cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(cs.gc_closed_owners("gc-vol", 0).await.unwrap(), 1);
-        assert!(!cs.owner_closed("gc-vol", "cap-a").await.unwrap());
+        assert_eq!(cs.gc_closed_owners("gc-vol", router.export_inc("gc-vol").unwrap(), 0).await.unwrap(), 1);
+        assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         // The marker goes with its export.
         router.close_snapshot_owner("gc-vol", "cap-b").await.unwrap();
-        cs.delete_all_snapshots("test", "gc-vol").await.unwrap();
-        assert!(!cs.owner_closed("gc-vol", "cap-b").await.unwrap());
+        cs.delete_owner_markers("test", "gc-vol", router.export_inc("gc-vol").unwrap()).await.unwrap();
+        assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-b").await.unwrap());
     }
 
     /// A retry answers the highest sequence the owner has a manifest for (an owner can hold two after a crashed cut and a
@@ -8084,8 +8187,8 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner("high-vol", "cap-a", seq).await.unwrap();
-            cs.put_snapshot("high-vol", seq, vec![1, 2, 3]).await.unwrap();
+            cs.put_snapshot_owner("high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot("high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
         }
         let answer = router.snapshot_export_owned("high-vol", None, Some("cap-a")).await.unwrap();
         assert_eq!(answer.sequence, 9);
@@ -8145,8 +8248,8 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner("crash-vol", "cap-a", 7).await.unwrap();
-        assert!(cs.list_snapshots("crash-vol").await.unwrap().is_empty(), "no manifest was written");
+        cs.put_snapshot_owner("crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 
         // The retry does not mistake the bare marker for a finished cut.
@@ -8154,7 +8257,7 @@ mod tests {
         let listed = router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap();
         assert!(listed.contains(&7) && listed.contains(&retry.sequence));
         assert!(
-            cs.get_snapshot("crash-vol", retry.sequence).await.unwrap().is_some(),
+            cs.get_snapshot("crash-vol", router.export_inc("crash-vol").unwrap(), retry.sequence).await.unwrap().is_some(),
             "the answer is a sequence with a manifest, never the bare marker"
         );
 
@@ -8175,7 +8278,7 @@ mod tests {
         let handler = router.get_handler("snap-idx").await.unwrap();
         handler.write(0, &[0xAA; 4096], false).await.unwrap();
         let snap = router.snapshot_export("snap-idx", None).await.unwrap();
-        let id = crate::block::registry::snapshot_id("snap-idx", snap.sequence);
+        let id = crate::block::registry::snapshot_id("snap-idx", router.export_inc("snap-idx").unwrap(), snap.sequence);
         assert!(
             router.load_snapshot_entry(&id).await.unwrap().is_some(),
             "the snapshot's index entry exists"
@@ -8287,7 +8390,7 @@ mod tests {
         assert!(retry.snapshot_persisted, "the retry saved the index entry and is reported persisted");
 
         let src = node_b.resolve_source(&FromRef::Snapshot(retry.snapshot_id.clone())).await.unwrap();
-        assert_eq!(src.snapshot_sequence, Some(first.sequence), "the second node resolves the snapshot from the store alone");
+        assert_eq!(src.snapshot_sequence, Some((node_a.export_inc("source").unwrap(), first.sequence)), "the second node resolves the snapshot from the store alone");
     }
 
     /// OCI-9: a base whose `image:<name>` index entry could not be written is not published as a success. The base's manifest is durable, the
@@ -8367,8 +8470,8 @@ mod tests {
     /// The pin can fail: a local read placed BEFORE the store read is seen, one after the copy is not the source's.
     #[test]
     fn snapshot_objects_structure_pin_goes_red_on_a_local_read_before_the_store_read() {
-        let before = "let b = std::fs::read(path); let s = get_snapshot(manifest_name, seq); let mut vm = fork_vm;";
-        let clean = "let s = get_snapshot(manifest_name, seq); let mut vm = fork_vm;";
+        let before = "let b = std::fs::read(path); let s = get_snapshot(manifest_name, 0x7e57u128, seq); let mut vm = fork_vm;";
+        let clean = "let s = get_snapshot(manifest_name, 0x7e57u128, seq); let mut vm = fork_vm;";
         let copy = |t: &str| t.find("let mut vm = fork_vm;").unwrap();
         assert_eq!(fork_source_reads_local_disk(&before[..copy(before)]), Some("std::fs"));
         assert_eq!(fork_source_reads_local_disk(&clean[..copy(clean)]), None);
@@ -8404,7 +8507,7 @@ mod tests {
         let create = body(src, "async fn create_export_once(");
         assert!(create.contains("let fork_vm = fork_manifest(source);"), "a fork takes its source manifest through the fork's manifest intake");
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
-        let read = fork.find("get_snapshot_object(manifest_name, seq)").expect("the fork reads the snapshot from the store");
+        let read = fork.find("get_snapshot_object(manifest_name, 0x7e57u128, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
         let put = fork.find("heads.create_as(&name, tok, crate::head::HeadLife::Creating").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
@@ -8437,12 +8540,12 @@ mod tests {
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         let snap = router.snapshot_export("vol1", None).await.unwrap();
         let before = router.get_export_info("vol1").await.unwrap().size;
-        let r = router.create_export(test_export_config("vol1"), false, Some("vol1"), Some(snap.sequence)).await;
+        let r = router.create_export(test_export_config("vol1"), false, Some("vol1"), Some((router.export_inc("vol1").unwrap(), snap.sequence))).await;
         assert!(matches!(r, Err(RouterError::RestoreInPlace(ref n)) if n == "vol1"), "{r:?}");
         assert_eq!(router.get_export_info("vol1").await.unwrap().size, before, "the volume is untouched");
         let mut fork = test_export_config("vol2");
         fork.s3_prefix = Some("vol1".to_string()); // the source's pool, as the API gives a fork
-        router.create_export(fork, false, Some("vol1"), Some(snap.sequence)).await.expect("a restore to a new name");
+        router.create_export(fork, false, Some("vol1"), Some((router.export_inc("vol1").unwrap(), snap.sequence))).await.expect("a restore to a new name");
     }
 
     #[tokio::test]
@@ -8795,10 +8898,10 @@ mod tests {
         let key = store.keys().await.into_iter().find(|k| k.contains("/snapshots/src/")).expect("the take-back should have failed and left the manifest");
         let seq: u64 = key.rsplit('/').next().unwrap().parse().unwrap();
         let cs = router.exports.get("src").unwrap().content_store.clone();
-        assert!(cs.list_snapshots("src").await.unwrap().is_empty(), "a refused snapshot is listed");
-        assert!(cs.get_snapshot_object("src", seq).await.unwrap().is_none(), "a fork reads a refused snapshot");
+        assert!(cs.list_snapshots("src", router.export_inc("src").unwrap()).await.unwrap().is_empty(), "a refused snapshot is listed");
+        assert!(cs.get_snapshot_object("src", router.export_inc("src").unwrap(), seq).await.unwrap().is_none(), "a fork reads a refused snapshot");
         assert!(
-            cs.head_fork_source(crate::block::content_store::ForkSource::Snapshot("src", seq)).await.unwrap().is_none(),
+            cs.head_fork_source(crate::block::content_store::ForkSource::Snapshot("src", router.export_inc("src").unwrap(), seq)).await.unwrap().is_none(),
             "a fork's recheck finds a refused snapshot"
         );
         // The store recovers: the owed delete lands and the manifest is gone, not merely hidden.
@@ -8817,7 +8920,7 @@ mod tests {
         // The crash: the snapshot landed, the process died before `note_copy`.
         let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
         let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
-        cs.put_snapshot("src", 99, bytes).await.unwrap();
+        cs.put_snapshot("src", router.export_inc("src").unwrap(), 99, bytes).await.unwrap();
         assert!(store.position("/copy.epoch").is_none(), "the crash was after the landing, before the bump");
         // A new process opens the head.
         let temp2 = TempDir::new().unwrap();
@@ -8849,7 +8952,7 @@ mod tests {
         // The crash: a snapshot landed, the process died before `note_copy`.
         let cs = ContentStore::new(store.clone() as Arc<dyn ObjectStore>, &format!("{}/exports/src", router.db_path));
         let bytes = router.exports.get("src").unwrap().volume_manifest.read().serialize().unwrap();
-        cs.put_snapshot("src", 99, bytes).await.unwrap();
+        cs.put_snapshot("src", router.export_inc("src").unwrap(), 99, bytes).await.unwrap();
         // A new process retries the fork: its head stands, so it is attached, not created.
         let temp2 = TempDir::new().unwrap();
         let restarted = create_test_router_on(&temp2, store.clone()).await;
@@ -8953,7 +9056,7 @@ mod tests {
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
         let cs = ContentStore::new(Arc::clone(&router.object_store), "test/exports/composed");
-        let bytes = cs.get_snapshot("composed", snap.sequence).await.unwrap().unwrap();
+        let bytes = cs.get_snapshot("composed", router.export_inc("composed").unwrap(), snap.sequence).await.unwrap().unwrap();
         // Another attempt's base: same manifest, its own nonce, no index entry.
         let theirs = crate::block::base_trailer::derived_nonce("composed", "held", "their-request");
         assert!(matches!(cs.create_base("bases/held", &bytes, &theirs).await.unwrap(), BaseCreate::Landed(_)));
@@ -10589,7 +10692,7 @@ mod tests {
         }
     }
 
-    /// The r200 hang (`w1-cutover` 1a953980): `purge_head` held the `purge_claims` guard across a head read, so under concurrent deletes every
+    /// The r200 hang (`w1-cutover` 1a953980): `purge_s3_state` held the `purge_claims` guard across a head read, so under concurrent deletes every
     /// runtime thread parked on the guard while its holder waited for a thread to be woken on: the API stopped, every thread idle. A purge that
     /// holds a synchronous lock across an await deadlocks a runtime with fewer threads than purges; this runs 16 purges on 2 threads and must end.
     /// The runtime is on its own thread so a hang fails the test (it cannot be timed out from inside the stuck runtime).
@@ -10606,7 +10709,7 @@ mod tests {
                 let tasks: Vec<_> = (0..16)
                     .map(|i| {
                         let (router, cs) = (Arc::clone(&router), Arc::clone(&cs));
-                        tokio::spawn(async move { router.purge_head(&cs, &format!("v{i}")).await })
+                        tokio::spawn(async move { router.purge_s3_state(&format!("v{i}"), "p", &cs).await })
                     })
                     .collect();
                 for t in tasks {

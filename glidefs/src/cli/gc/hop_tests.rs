@@ -123,7 +123,7 @@ fn head_key(name: &str) -> String {
 }
 
 fn snapshot_key(name: &str, sequence: u64) -> String {
-    format!("{BASE}/{}", crate::block::manifest::snapshot_s3_key(name, sequence))
+    format!("{BASE}/{}", crate::block::manifest::snapshot_s3_key(name, 0x7e57u128, sequence))
 }
 
 fn epoch_key() -> String {
