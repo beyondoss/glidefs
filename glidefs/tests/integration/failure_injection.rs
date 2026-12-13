@@ -7,6 +7,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration`
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -208,6 +209,7 @@ async fn create_test_cache(
 
     let cache = WriteCache::open(config).expect("Failed to open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, name, &volume_manifest).await;
 
     (
         Arc::new(cache),
@@ -241,7 +243,7 @@ async fn create_reader_from_manifest(
 
     // Fetch VolumeManifest from S3
     let (manifest_bytes, _etag) = content_store
-        .get_manifest(name)
+        .volume_manifest(name)
         .await
         .expect("volume manifest fetch failed")
         .expect("volume manifest should exist in S3");

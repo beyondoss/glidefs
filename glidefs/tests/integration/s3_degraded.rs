@@ -6,6 +6,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration s3_degraded`
 
+use super::StoredVolumeManifest;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -278,6 +279,7 @@ async fn create_cache_with_store(
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, name, &volume_manifest).await;
 
     (
         Arc::new(cache),
@@ -614,7 +616,7 @@ async fn test_s3_download_semaphore_exhaustion() {
     );
 
     let (manifest_bytes, _etag) = cs
-        .get_manifest("sem-exhaust")
+        .volume_manifest("sem-exhaust")
         .await
         .unwrap()
         .expect("manifest should exist");
@@ -693,6 +695,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
 
     let cache = WriteCache::open(config).unwrap();
     let cache = Arc::new(cache.skip_recovery_for_test());
+    super::hold_head(&cache, &cs, "sem-upload", &vm).await;
 
     // Write 50 blocks (enough for multiple packs)
     for i in 0..50usize {
