@@ -590,19 +590,23 @@ impl HeadRegister {
     /// carry a commit, a cut or a live.
     pub async fn resume_claim(&self, name: &str, expected_inc: u128) -> Result<Option<Claim>> {
         let Some(r) = self.read(name).await? else { return Ok(None) };
+        self.adopt_purging(name, &r, expected_inc).await
+    }
+
+    /// [`Self::resume_claim`] on the read the caller decided on (`on`): no GET. The one place both adopt, so the mint site stays one.
+    pub async fn adopt_claim_at(&self, name: &str, on: &Read, expected_inc: u128) -> Result<Option<Claim>> {
+        self.adopt_purging(name, on, expected_inc).await
+    }
+
+    /// The single mint of a purge's claim from a read: only from a `Purging` head, only of `expected_inc`.
+    async fn adopt_purging(&self, name: &str, r: &Read, expected_inc: u128) -> Result<Option<Claim>> {
         if r.head().life != Life::Purging && !cfg!(feature = "mut_resume_claim_adopts_live") {
             return Ok(None);
         }
         if r.head().inc != expected_inc && !cfg!(feature = "mut_resume_claim_ignores_inc") {
             return Err(Error::Refused(Refusal::WrongIncarnation));
         }
-        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag }))
-    }
-
-    /// [`Self::resume_claim`] on the read the caller decided on (`on`): a `Purging` head adopted as the purge's claim, with no GET. `None`: not claimed.
-    pub async fn adopt_claim_at(&self, name: &str, on: &Read) -> Option<Claim> {
-        (on.head().life == Life::Purging).then_some(())?;
-        Some(Claim { key: key_of(name), owned: adopt(&on.fresh).await, etag: on.etag.clone() })
+        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag.clone() }))
     }
 
     /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).

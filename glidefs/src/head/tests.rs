@@ -491,7 +491,7 @@ fn owned_is_minted_only_at_the_designed_sites() {
     let mut here = mint_sites(head_rs);
     assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
     here.sort();
-    assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
+    assert_eq!(here, ["adopt_purging", "attach_as", "create_as"], "the sites that mint an Owned from a read");
 }
 
 /// The walker has teeth: a fourth function that adopts a read is a site.

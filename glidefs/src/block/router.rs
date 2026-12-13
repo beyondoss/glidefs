@@ -5303,7 +5303,7 @@ impl ExportRouter {
             if expect.is_some()
                 && let (Some(read), Some(cs)) = (&held.read, &held.cs)
                 && read.head().life == crate::head::HeadLife::Purging
-                && let Some(claim) = cs.heads()?.adopt_claim_at(name, read).await
+                && let Some(claim) = cs.heads()?.adopt_claim_at(name, read, read.head().inc).await.map_err(|e| RouterError::ContentStore(e.into()))?
             {
                 self.purge_claims.lock().insert(name.to_string(), claim);
                 return Ok(());
