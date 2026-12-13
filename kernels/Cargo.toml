@@ -757,6 +757,8 @@ mut_existing_base_indexed_unchecked = []
 mut_index_refusal_keeps_base = []
 mut_tag_replaces_base_entry = []
 mut_promote_nonce_random = []
+mut_promote_trailer_source_inc_zero = []
+mut_promote_trailer_source_ignores_move = []
 # An attempt's retry loops never give up (liveness: a store that keeps answering ambiguously keeps the promote looping for ever).
 mut_promote_retries_forever = []
 # create_kernel (K4): `kernels/tests/create_kernel.rs` and Verus red under each.
