@@ -267,8 +267,10 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
         }
         Op::Tag => {
             b.tag_export(VOL, "t1").await.map_err(|e| format!("retry tag: {e}"))?;
-            // A tag writes no index entry (it is a movable manifest, never a create source): the retry's proof is the manifest it publishes.
-            ensure(b.head_manifest(VOL, "t1").await.map_err(|e| e.to_string())?, || "the tag's manifest is absent after the retry".into())?;
+            // A tag is a pointer (CT 3.5): an image-index entry naming the snapshot its cut landed, never a manifest copy.
+            let e = b.load_image_entry("t1").await.map_err(|e| e.to_string())?.ok_or("the tag's pointer is absent after the retry")?;
+            ensure(e.manifest.starts_with("snap/"), || format!("the tag names {}, not a snapshot", e.manifest))?;
+            ensure(!b.head_manifest(VOL, "t1").await.map_err(|e| e.to_string())?, || "the tag left a manifest copy".into())?;
             b.tag_export(VOL, "t1").await.map_err(|e| format!("second retry: {e}"))
         }
         Op::ForkOfBase => {
