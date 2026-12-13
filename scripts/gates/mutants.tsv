@@ -395,6 +395,7 @@ mut_slot_lost_ignores_v_own	y	kernels	head_kernel
 mut_slot_lost_keeps_old_keys	y	glidefs:a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot	-
 mut_slot_lost_unbounded	y	kernels	-
 mut_snapshot_refuses_identical	claimed	kernels	GATES-1
+mut_snapshot_removed_untombed	y	kernels	-
 mut_snapshot_removed_while_record_open	y	kernels	-
 mut_start_ignores_s3_heads	y	kernels	-
 mut_step_changes_inc	y	kernels	head_kernel
@@ -406,7 +407,7 @@ mut_sweep_ignores_age	-	kernels	-
 mut_sweep_ignores_manifest	claimed	kernels	GATES-1
 mut_sweep_ignores_version	-	glidefs:the_s3_delete_signs_if_match	-
 mut_tag_fork_skips_recheck	y	kernels	-
-mut_tag_replaces_base_entry	y	kernels	-
+mut_tag_replaces_base_entry	y	glidefs:a_tag_is_a_pointer_to_a_snapshot_not_a_manifest_copy+models:a_tag_never_replaces_a_base_entry	-
 mut_tag_source_accepted	-	glidefs:a_tag_is_not_a_create_source	-
 mut_takeback_forgotten	-	glidefs:a_failed_take_back_is_owed_counted_and_removed_on_retry	-
 mut_teardown_closes_before_delete	y	kernels	-
@@ -505,5 +506,7 @@ mut_snapshot_delete_ix_before_tomb	y	kernels	snapshot_delete
 mut_snapshot_delete_markers_before_ix	y	kernels	snapshot_delete
 mut_snapshot_delete_error_is_done	y	kernels	snapshot_delete
 mut_snapshot_delete_stops_after_the_tomb	y	kernels	snapshot_delete
-mut_head_fmt_unchecked	y	kernels	head_kernel
+mut_head_fmt_unchecked	y	glidefs:a_head_of_another_fmt_is_refused_loudly_and_counted+models:a_head_of_another_fmt_is_never_purged	head_kernel
 mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-
+mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot_it_was_read_from+models:a_promoted_base_names_the_snapshot_it_was_read_from	-
+mut_promote_trailer_source_ignores_move	y	kernels	-

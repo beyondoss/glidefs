@@ -133,15 +133,15 @@ pub(super) async fn collect(
     }
 }
 
-/// One pass: the kernel's loop. Everything the pass decides comes out of `Gc::step`.
+/// One pass: the kernel's loop. Everything the pass decides comes out of `gc_pass::step`.
 pub(super) async fn run_pass(gc: &mut Gc, io: &Io<'_>, quarantine: Vec<Vec<u8>>, pool_drained: bool, buckets: usize, ddb: bool) -> End {
     let start = if ddb { Obs::StartDdb { quarantine, pool_drained, buckets } } else { Obs::Start { quarantine, pool_drained, buckets } };
-    let mut next = gc.step(start);
+    let mut next = glidefs_kernels::gc_pass::step(gc, start);
     loop {
         match next {
             Next::Done { report } => return End::Done(report),
             Next::NoVerdict { reason } => return End::NoVerdict(reason),
-            n => next = gc.step(io.perform(n).await),
+            n => next = glidefs_kernels::gc_pass::step(gc, io.perform(n).await),
         }
     }
 }
