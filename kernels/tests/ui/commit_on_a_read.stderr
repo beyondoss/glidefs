@@ -6,7 +6,11 @@ error[E0277]: the trait bound `glidefs_kernels::head_kernel::Fresh: OwnedPred` i
   |             |
   |             required by a bound introduced by this call
   |
-  = help: the trait `OwnedPred` is implemented for `glidefs_kernels::head_kernel::Owned`
+help: the trait `OwnedPred` is implemented for `glidefs_kernels::head_kernel::Owned`
+ --> src/head_kernel.rs
+  |
+  | impl OwnedPred for Owned {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^
 note: required by a bound in `step_owned`
  --> src/head_kernel.rs
   |
