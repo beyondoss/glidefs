@@ -1849,6 +1849,12 @@ impl ExportRouter {
                     .load_image_entry(name)
                     .await?
                     .ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))?;
+                // Only a base is a create source: its manifest never changes. An entry that names anything else (a tag a release before this one
+                // indexed) is movable, so a retry could meet another manifest: refused, loud.
+                #[cfg(not(feature = "mut_tag_source_accepted"))]
+                if !entry.manifest.starts_with("bases/") {
+                    return Err(RouterError::InvalidFromRef(format!("image:{name} is a tag, not a base: a tag is not a create source")));
+                }
                 Ok(ResolvedSource {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.manifest),
@@ -2082,7 +2088,12 @@ impl ExportRouter {
                     }
                 }
                 // The head is gone: the definition after it is the retry handle for everything before.
-                P::Done | P::AlreadyGone => return self.delete_export_definition(name).await,
+                // A legacy sweep first: a release before this one wrote the volume's image entry on a tag without recording it in the head (`indexed`),
+                // so the plan's fast path never read it. The head is already gone, so a crash here is retried from the definition (idempotent).
+                P::Done | P::AlreadyGone => {
+                    self.delete_own_image_entry(name, pool).await?;
+                    return self.delete_export_definition(name).await;
+                }
                 P::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: "purge", generation: 0, lease_revision: 0 }),
                 P::Failed => {
                     // The plan restarts at admission; a failed attempt is loud and bounded (the retry is the caller's).
@@ -3439,9 +3450,7 @@ impl ExportRouter {
         if let Some(tag) = tag {
             self.refuse_tag_of_export(name, tag).await?;
             publish_tag(&cache, &content_store, &volume_manifest, name, tag, Some((result.manifest_bytes.clone(), self.export_inc(name)?, result.sequence))).await?;
-            // Make the tag forkable by `from: "image:<tag>"`.
-            Self::record_own_image(&content_store, &cache, name, tag).await?;
-            self.index_image(tag, &pool, tag).await?;
+            // No index entry: a tag is not a create source (`resolve_source` refuses one), and a tag has no `index/images` entry of its own.
             info!("Tagged snapshot of '{}' as '{}'", name, tag);
         }
 
@@ -3518,16 +3527,6 @@ impl ExportRouter {
     /// The tag is stored within the export's S3 namespace, so it can be used
     /// as `manifest_name` when forking. Caller should snapshot first if they
     /// want the tag to include all dirty data.
-    /// The head records that an image entry may name this volume (`head.indexed`, `W-promote`: before the index write, DESIGN-v5.1 s2), so a
-    /// purge's plan takes the slow path and removes the volume's own entry (`purge_plan::Next::ReadImage`). Only a tag that carries the volume's
-    /// own name is the entry a purge deletes (`purge_gate::image_entry_goes`); idempotent.
-    async fn record_own_image(content_store: &ContentStore, cache: &WriteCache<Active>, name: &str, tag: &str) -> Result<(), RouterError> {
-        if tag != name {
-            return Ok(());
-        }
-        content_store.heads()?.promote(name, { let (g, l) = cache.held_token(); crate::block::fence::compose_token(g, l) }).await.map_err(|e| RouterError::ContentStore(e.into()))
-    }
-
     pub async fn tag_export(&self, name: &str, tag: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
         validate_export_name(tag)?;
@@ -3544,10 +3543,8 @@ impl ExportRouter {
         };
         self.refuse_tag_of_export(name, tag).await?;
         publish_tag(&cache, &content_store, &volume_manifest, name, tag, None).await?;
-        // A tag is a named, forkable manifest — register it in the image index
-        // so it resolves via `from: "image:<tag>"`.
-        Self::record_own_image(&content_store, &cache, name, tag).await?;
-        self.index_image(tag, &pool, tag).await?;
+        // No index entry: a tag is a movable manifest and never a create source (`resolve_source`), so no `index/images/{tag}` is written
+        // (the entry of a detach's tag of the volume's own name was the "self-tag").
         info!("Tagged export '{}' as '{}'", name, tag);
         Ok(())
     }
@@ -8633,6 +8630,27 @@ mod tests {
         router.tag_export("vol1", "release-1").await.unwrap();
     }
 
+    /// P6a-1: a tag is never a create source and has no index entry. A tag (of the live manifest, of a snapshot, or the detach's tag of the
+    /// volume's own name) writes no `index/images/{tag}`; an entry a release before this one wrote for a tag is refused as a source.
+    /// `mut_tag_source_accepted` forks from it.
+    #[tokio::test]
+    async fn a_tag_is_not_a_create_source() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.tag_export("src", "rel").await.unwrap();
+        router.tag_export("src", "src").await.unwrap();
+        router.snapshot_export("src", Some("rel2")).await.unwrap();
+        for t in ["rel", "src", "rel2"] {
+            assert!(router.load_image_entry(t).await.unwrap().is_none(), "a tag wrote an index entry: {t}");
+        }
+        router.save_image_entry(&ImageEntry { name: "old".into(), pool: "src".into(), manifest: "old".into() }).await.unwrap();
+        let err = router.resolve_source(&FromRef::Image("old".into())).await.unwrap_err();
+        assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
+        router.save_image_entry(&ImageEntry { name: "b".into(), pool: "src".into(), manifest: "bases/b".into() }).await.unwrap();
+        assert!(router.resolve_source(&FromRef::Image("b".into())).await.is_ok(), "a base is a source");
+    }
+
     /// A save of an export definition never repoints an existing definition's pool, and replaces only the version it read.
     #[tokio::test]
     async fn test_save_export_never_repoints_a_definition() {
@@ -9033,7 +9051,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.tag_export("composed", "img").await.unwrap();
+        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
         let before = router.load_image_entry("img").await.unwrap().unwrap();
         assert_eq!(before.manifest, "img", "the tag's entry names the tag");
 
@@ -9080,7 +9098,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.tag_export("composed", "img").await.unwrap();
+        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
         assert!(matches!(router.promote_snapshot_to_base("composed", snap.sequence, "img", Some("r")).await, Err(RouterError::BaseConflict(_))));
         assert_eq!(router.unindexed_bases(), 1);
         assert!(router.head_manifest("composed", "bases/img").await.unwrap(), "the base stays, counted");
@@ -9096,7 +9114,7 @@ mod tests {
         let handler = router.get_handler("composed").await.unwrap();
         handler.write(0, &vec![0xDD; 128 * 1024], false).await.unwrap();
         let snap = router.snapshot_export("composed", None).await.unwrap();
-        router.tag_export("composed", "img").await.unwrap();
+        router.save_image_entry(&ImageEntry { name: "img".into(), pool: "composed".into(), manifest: "img".into() }).await.unwrap(); // a tag entry a release before this one indexed
         assert!(router.promote_snapshot_to_base("composed", snap.sequence, "img", None).await.is_err());
         assert_eq!(router.unindexed_bases(), 0, "the rollback removed the base");
         assert!(!router.head_manifest("composed", "bases/img").await.unwrap(), "the refused promote's base was deleted");

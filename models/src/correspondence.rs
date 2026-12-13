@@ -180,7 +180,7 @@ pub fn info(s: Site) -> SiteInfo {
         V51AdderCommit => s!("v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1)", FL, "match handle.commit(crate::head::Commit {"),
         V51CutHead => s!("v5.1 cut: GET the head (W-cut's predecessor, then the recheck read)", CV, "pub fn cut_recheck"),
         V51CutCommit => s!("v5.1 cut: W-cut, an empty commit with its own `published`", HK, "pub fn step_owned"),
-        V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs", CV, "pub struct CutCommit"),
+        V51CutSnapshotPut => s!("v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs; seq is `cut_slot(W-cut published, WAL counter)`", HK, "pub fn cut_slot"),
         V51CutTomb => s!("v5.1 cut: a refused recheck tombs the snapshot", CV, "pub fn cut_recheck"),
         V51ForkSnapshotGet => s!("v5.1 fork: the source snapshot, first read and recheck (version compared)", CV, "pub fn sameness"),
         V51ForkTombGet => s!("v5.1 fork: the source snapshot's tomb, first read and recheck", CV, "pub struct SourceRead"),
@@ -192,8 +192,8 @@ pub fn info(s: Site) -> SiteInfo {
         V51PurgeClaim => s!("v5.1 purge: the claim, a head CAS to Purging (token MAX)", HK, "pub fn step_fresh"),
         V51PurgeIncTomb => s!("v5.1 purge: the incarnation tomb, create-only, before the head goes", GP, "Fam::IncTomb"),
         V51PurgeHead => s!("v5.1 purge: DELETE the head if it is still the claim", HK, "pub fn step_fresh"),
-        V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "Ok(Some(r)) if gc_liveness::creating_head_reapable("),
-        V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, r.head().inc, r.head().ver).await {"),
+        V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "if !gc_liveness::creating_head_reapable(true, age_ms)"),
+        V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, inc, ver).await {"),
         PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
     }
 }

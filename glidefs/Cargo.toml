@@ -54,6 +54,8 @@ mut_oci1_today = []
 mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
 # OCI-9: an image-index write that fails is only logged (today): `test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it` fails.
 mut_oci9_today = []
+# P6a-1: a create from `image:<tag>` is accepted (a tag is movable): `a_tag_is_not_a_create_source` fails.
+mut_tag_source_accepted = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
@@ -130,6 +132,7 @@ mut_tomb_before_object = ["glidefs-kernels/mut_tomb_before_object"]
 mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots_left"]
 mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
 mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
+mut_pass_margin_ignored = ["glidefs-kernels/mut_pass_margin_ignored"]
 mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
 mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
