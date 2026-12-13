@@ -6,6 +6,7 @@
 //! 3. Shared packs via fork manifest are preserved
 //! 4. Corrupt manifests are handled gracefully
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -84,7 +85,13 @@ async fn test_gc_finds_no_orphans() {
         .unwrap();
 
     assert!(report.manifests_scanned() > 0);
-    assert!(report.live_packs() > 0);
+    // A volume's packs are `p/` objects collected by the pass, not `chunks/` packs: live means a pass with a verdict that deleted none of them.
+    assert_eq!((report.pass_no_verdict(), report.pass_packs_deleted()), (0, 0));
+    let live: Vec<_> = volume_manifest.read().chunks.iter().flat_map(|(&i, e)| e.packs.iter().map(move |p| (i, p.clone()))).collect();
+    assert!(!live.is_empty());
+    for (idx, pack) in &live {
+        assert!(super::pack_on_s3(&cs, pack, *idx).await, "a live pack must still be on S3");
+    }
     assert_eq!(report.dead_found(), 0);
     assert_eq!(report.packs_deleted(), 0);
 }
@@ -283,7 +290,7 @@ async fn test_gc_fork_then_delete_source() {
         .unwrap();
 
     // Get parent volume manifest bytes
-    let (manifest_bytes, _etag) = cs.get_manifest("parent").await.unwrap().unwrap();
+    let (manifest_bytes, _etag) = cs.volume_manifest("parent").await.unwrap().unwrap();
 
     // Copy parent manifest as child manifest (child references same chunks/packs)
     cs.seed_manifest("child", manifest_bytes.clone())

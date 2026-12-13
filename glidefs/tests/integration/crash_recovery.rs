@@ -8,6 +8,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration crash_recovery`
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 
 use object_store::ObjectStore;
@@ -400,6 +401,7 @@ async fn test_write_after_recovery_overwrites() {
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "write_during_recovery", &volume_manifest).await;
         cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
@@ -499,6 +501,7 @@ async fn test_wal_recovery_without_metadata_save() {
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_recovery", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
@@ -631,6 +634,7 @@ async fn test_wal_recovery_multiple_crash_cycles() {
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_multi_crash", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
@@ -698,6 +702,7 @@ async fn test_flush_truncates_wal_before_crash() {
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_trunc", &volume_manifest).await;
 
         // Write blocks 0 and 1
         cache.write(0, &flushed_data_0).unwrap();
@@ -752,8 +757,9 @@ async fn test_flush_truncates_wal_before_crash() {
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_trunc", &volume_manifest).await;
         // Load the manifest saved by session 1's successful flush
-        let manifest_data = content_store.get_manifest("wal_trunc").await;
+        let manifest_data = content_store.volume_manifest("wal_trunc").await;
         if let Ok(Some((data, _etag))) = manifest_data {
             *volume_manifest.write() =
                 VolumeManifest::deserialize(&data).expect("deserialize manifest");
@@ -939,6 +945,7 @@ async fn test_wal_lost_preserves_checkpointed_blocks() {
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_partial_loss", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
