@@ -4,7 +4,7 @@
 //!
 //! These durable, name-keyed index objects
 //! live under `{db_path}/index/` (a sibling of `{db_path}/exports/`, where
-//! `export.json` — the volume index — already lives), and are read on every
+//! the volume's head, which holds its definition, already lives), and are read on every
 //! resolve so any node can locate a volume/image/snapshot from its name alone.
 
 use serde::{Deserialize, Serialize};

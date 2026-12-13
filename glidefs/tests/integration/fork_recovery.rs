@@ -101,8 +101,7 @@ async fn boot_recover(r: &ExportRouter, cache_dir: &Path, names: &[&str]) -> Vec
     out
 }
 
-/// Base with a flushed block, a fork of it (published via save_export like the
-/// API does), and an unflushed write on the fork. Returns the crash-copied
+/// Base with a flushed block, a fork of it (its definition is its head's, like the API makes it), and an unflushed write on the fork. Returns the crash-copied
 /// cache dir plus the shared object store.
 async fn forked_then_crashed(base_data: &[u8], fork_data: &[u8]) -> (TempDir, Arc<dyn ObjectStore>) {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -115,7 +114,6 @@ async fn forked_then_crashed(base_data: &[u8], fork_data: &[u8]) -> (TempDir, Ar
 
     let fork = cfg("fork1", Some("base"), Some("volume:base"));
     r.create_export(fork.clone(), false, Some("base"), None).await.unwrap();
-    r.save_export(&fork).await.unwrap();
     // Unflushed write to a different block than the base's.
     r.get_handler("fork1").await.unwrap().write(BS as u64, fork_data, true).await.unwrap();
 
@@ -180,7 +178,6 @@ async fn blank_volume_without_manifest_still_recovers() {
     let r = router(dir.path(), Arc::clone(&s3)).await;
     let blank = cfg("blank", None, None);
     r.create_export(blank.clone(), false, None, None).await.unwrap();
-    r.save_export(&blank).await.unwrap();
     r.get_handler("blank").await.unwrap().write(0, &[0x42; BS], true).await.unwrap();
     let crashed = TempDir::new().unwrap();
     crash_copy(dir.path(), crashed.path());
@@ -261,7 +258,6 @@ async fn fork_of_base(r: &ExportRouter) {
     r.snapshot_export("base", None).await.unwrap();
     let fork = cfg("fork1", Some("base"), Some("volume:base"));
     r.create_export(fork.clone(), false, Some("base"), None).await.unwrap();
-    r.save_export(&fork).await.unwrap();
 }
 
 #[tokio::test]

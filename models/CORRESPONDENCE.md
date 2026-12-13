@@ -5,31 +5,30 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 
 | step | what it stands for | production site |
 |---|---|---|
-| `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:1119` |
-| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_liveness::scan_after) | `glidefs/src/cli/gc.rs:1907` |
-| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:2392` |
-| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:2405` |
-| `GcListManifests` | collector: LIST manifests/, pages | `glidefs/src/cli/gc.rs:2199` |
-| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:1928` |
-| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1557` |
-| `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1249` |
+| `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:1115` |
+| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_liveness::scan_after) | `glidefs/src/cli/gc.rs:1901` |
+| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:2368` |
+| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:2381` |
+| `GcListManifests` | collector: LIST manifests/, pages | `glidefs/src/cli/gc.rs:2175` |
+| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:1922` |
+| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1552` |
+| `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1245` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1113` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1117` |
-| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:4975` |
+| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:4982` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
-| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2069` |
-| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2078` |
-| `GcMarkerDefGet` | collector: read the holder volume's definition (HEAD; model: GET) | `glidefs/src/cli/gc.rs:2109` |
-| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable) | `glidefs/src/cli/gc.rs:2123` |
-| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1621` |
+| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2062` |
+| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2071` |
+| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable) | `glidefs/src/cli/gc.rs:2108` |
+| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1615` |
 | `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2597` |
-| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1634` |
-| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1705` |
-| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1722` |
-| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1758` |
-| `GcEpochGet` | collector: read the copy epoch (before the second scan's first LIST, and again after its last read) | `glidefs/src/cli/gc.rs:1669` |
-| `GcRelistList` | collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows) | `glidefs/src/cli/gc.rs:1976` |
-| `GcReread` | collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread) | `glidefs/src/cli/gc.rs:2004` |
+| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1628` |
+| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1699` |
+| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1716` |
+| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1752` |
+| `GcEpochGet` | collector: read the copy epoch (before the second scan's first LIST, and again after its last read) | `glidefs/src/cli/gc.rs:1663` |
+| `GcRelistList` | collector: LIST manifests/ again after the last read (gc_hop::relist_next decides what follows) | `glidefs/src/cli/gc.rs:1970` |
+| `GcReread` | collector: GET a manifest the re-LIST shows and the pass has not read at that version (gc_hop::needs_reread) | `glidefs/src/cli/gc.rs:1998` |
 | `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:2119` |
 | `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:2282` |
 | `WrPackProbe` | writer: "already exists": HEAD the key, then pack_put::after_exists decides (stored, create again, fail) | `glidefs/src/block/content_store.rs:2298` |
@@ -45,17 +44,16 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WrBlessPut` | bless: PUT the base If-Match the claim it holds (promote_base::Put::IfMatchClaim); the store refuses it once the claim is deleted | `glidefs/src/block/content_store.rs:991` |
 | `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2886` |
 | `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2354` |
-| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2725` |
-| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2697` |
-| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2737` |
-| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2314` |
+| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2689` |
+| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2658` |
+| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2701` |
+| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2275` |
 | `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:1217` |
 | `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:1300` |
 | `CutFlushLock` | cut: the cut holds its head's flush lock from its read to its epoch bump | `glidefs/src/block/write_cache/flush.rs:2496` |
 | `CutEpochPut` | cut: the copy epoch moves once the snapshot has landed, before the lock is released (gc_hop::epoch_token) | `glidefs/src/block/content_store.rs:2699` |
 | `CutTakeBack` | cut: a bump that fails takes the landed snapshot back, and the cut is not acknowledged | `glidefs/src/block/content_store.rs:2606` |
-| `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1878` |
-| `PurgeDef` | purge: DELETE the export definition, last (the retry handle) | `glidefs/src/block/router.rs:1905` |
+| `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1849` |
 | `V51RecordPut` | v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`) | `kernels/src/gc_pass.rs:929` |
 | `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:772` |
 | `V51Get` | v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`) | `kernels/src/gc_pass.rs:780` |
@@ -83,5 +81,5 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51PurgeClaim` | v5.1 purge: the claim, a head CAS to Purging (token MAX) | `kernels/src/head_kernel.rs:1006` |
 | `V51PurgeIncTomb` | v5.1 purge: the incarnation tomb, create-only, before the head goes | `kernels/src/gc_pass.rs:1424` |
 | `V51PurgeHead` | v5.1 purge: DELETE the head if it is still the claim | `kernels/src/head_kernel.rs:1068` |
-| `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2306` |
-| `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2309` |
+| `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2282` |
+| `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2285` |

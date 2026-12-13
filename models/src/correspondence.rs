@@ -16,7 +16,6 @@ pub enum Site {
     GcAction,
     GcMarkersList,
     GcMarkerStampGet,
-    GcMarkerDefGet,
     GcMarkerReclaimable,
     GcClaimPut,
     GcClaimTakeBack,
@@ -61,7 +60,6 @@ pub enum Site {
     CutTakeBack,
     // purge
     PurgeManifest,
-    PurgeDef,
     // layout v5.1 (`v51.rs`)
     V51RecordPut,
     V51List,
@@ -132,7 +130,6 @@ pub fn info(s: Site) -> SiteInfo {
         GcAction => s!("collector: the first-scan decision for a listed pack (gc_liveness::gc_action)", GC, "let action = gc_liveness::gc_action("),
         GcMarkersList => s!("collector: LIST the markers on one pack key (markers_block)", GC, "content_store.list_markers(chunk_idx, pack_id).await?"),
         GcMarkerStampGet => s!("collector: GET the marker holder's volume manifest for its fence stamp", GC, "content_store.get_manifest(&volume).await?"),
-        GcMarkerDefGet => s!("collector: read the holder volume's definition (HEAD; model: GET)", GC, "definition_of(content_store.object_store().head(&def).await)"),
         GcMarkerReclaimable => s!("collector: may this marker be removed (gc_liveness::marker_reclaimable)", GC, "marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())"),
         GcClaimPut => s!("collector: PUT its own claim, create-only", GC, "content_store.claim_pack(chunk_idx, pack_id, token).await"),
         GcClaimTakeBack => s!("collector: a claim PUT that errored may have landed: DELETE it", CS, "self.take_back(&path, \"pack claim\").await;"),
@@ -164,7 +161,7 @@ pub fn info(s: Site) -> SiteInfo {
         WrMarkerConfirm => s!("writer: the markers go once the manifest naming the pack is published", CS, "PublishTicket { keys: std::mem::take(&mut *self.pending_markers.lock())"),
         WrFlushLock => s!("writer: the manifest commit runs under the volume's flush lock", FL, "pub async fn sync_manifest("),
         ForkSourceGet => s!("fork: GET the source manifest or snapshot, remembering its version", RT, "let fork_source = match snapshot_sequence {"),
-        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await"),
+        ForkChildPut => s!("fork: PUT the child manifest (create-only), naming the source's packs", RT, "heads.create(&name, tok, born_life, def.clone()"),
         ForkRecheck => s!("fork: read the source again (HEAD; model: GET)", RT, "content_store.head_fork_source(fork_source).await"),
         ForkRollback => s!("fork: delete the child it PUT", RT, "async fn rollback_fork_child"),
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn get_manifest("),
@@ -202,7 +199,6 @@ pub fn info(s: Site) -> SiteInfo {
         V51PurgeHead => s!("v5.1 purge: DELETE the head if it is still the claim", HK, "pub fn delete_fresh("),
         V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "if !gc_liveness::creating_head_reapable(true, age_ms)"),
         V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, inc, ver).await {"),
-        PurgeDef => s!("purge: DELETE the export definition, last (the retry handle)", RT, "self.delete_export_definition("),
     }
 }
 
@@ -216,11 +212,11 @@ pub const ALL: &[Site] = &{
     use Site::*;
     [
         GcListChunks, GcScanAfter, GcListSnapshots, GcGetSnapshot, GcListManifests, GcGetManifest,
-        GcAction, GcClockGet, GcBaseClaimGet, GcBaseClaimReap, WrClockGet, Tick, GcMarkersList, GcMarkerStampGet, GcMarkerDefGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
+        GcAction, GcClockGet, GcBaseClaimGet, GcBaseClaimReap, WrClockGet, Tick, GcMarkersList, GcMarkerStampGet, GcMarkerReclaimable, GcClaimPut, GcClaimTakeBack,
         GcReclaimMarkerDelete, GcDeleteDecision, GcDeletePack, GcClearClaim, GcEpochGet, GcRelistList, GcReread, WrMarkerPut, WrPackPut, WrPackProbe, WrMultipartStart,
         WrMultipartComplete, WrClaimsList, WrPackHead, WrMarkerRelease, WrManifestGet, WrManifestPut, WrBaseClaimPut, WrBlessSlotGet, WrBlessPut, WrMarkerConfirm,
         WrFlushLock, ForkSourceGet, ForkChildPut, ForkRecheck, ForkRollback, CutSourceGet, CutSnapshotPut, CutFlushLock, CutEpochPut, CutTakeBack, PurgeManifest,
-        PurgeDef, V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
+        V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
         V51CutSnapshotPut, V51CutTomb, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
     ]
