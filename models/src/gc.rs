@@ -392,7 +392,7 @@ impl Forker {
                     Reply::Got { etag, .. } => Some((!self.blind).then(|| format!("v{etag}"))),
                     _ => None,
                 };
-                let read = copy_verdict::fork_source_read(Some(&version), &now);
+                let read = copy_verdict::fork_source_read(Some(&version), &now, copy_verdict::SourceHead::Present { inc: 1, purging: false });
                 match copy_verdict::copy_verdict(Via::Snapshot, Phase::Recheck, read) {
                     copy_verdict::Verdict::Commit => Forker { ok: true, ..self.done() },
                     copy_verdict::Verdict::Refuse(_) => self.at(Fpc::Rollback { etag: self.put }),

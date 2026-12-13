@@ -3850,7 +3850,7 @@ mod tests {
             let resp = request(&node_a, Method::POST, &format!("/api/exports/{name}/tag"), Some(&format!(r#"{{"tag": "{name}"}}"#))).await;
             assert_eq!(resp.status(), StatusCode::OK);
             // The tag writes no index entry now; the entry a release before this one wrote for it is what the purge still cleans.
-            node_a.save_image_entry(&crate::block::registry::ImageEntry { name: name.into(), pool: name.into(), manifest: name.into() }).await.unwrap();
+            node_a.save_image_entry(&crate::block::registry::ImageEntry::new(name, name, name)).await.unwrap();
             let resp = request(&node_a, Method::DELETE, &format!("/api/exports/{name}"), None).await;
             assert_eq!(resp.status(), StatusCode::OK);
         }
@@ -4765,11 +4765,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "export.json"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 3 GETs (the source's index entry, the base's boot-set, and the source volume's head: a snapshot is read only through
-        // an acknowledged head, `SourceNotLive`), 1 HEAD (the recheck of the snapshot's manifest after the child head is created: the source is
+        // Pin: a fork PUT is 4 GETs (the source's index entry, the base's boot-set, the source volume's head before the child, and that head again with the recheck, P7c), 1 HEAD (the recheck of the snapshot's manifest after the child head is created: the source is
         // served from the cache with no HEAD of its own), 2 PUTs (the child head `Creating`, the child head `Live`), 0 LISTs. T4.1 removed the
-        // name's `export.json` GET (404) and its create-only PUT: was (4, 1, 3, 0).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (3, 1, 2, 0), "{}", store.table());
+        // name's `export.json` GET (404) and its create-only PUT: was (5, 1, 3, 0) with the recheck's second head read (P7c).
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 1, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -4807,7 +4806,7 @@ mod tests {
         let router = create_test_router_with_store(&temp, store.clone()).await;
         let resp = request(&router, Method::PUT, "/api/exports/src", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
-        let entry = serde_json::json!({"name": "old", "pool": "src", "manifest": "old"}).to_string();
+        let entry = serde_json::json!({"name": "old", "pool": "src", "manifest": "old", "kind": "tag"}).to_string();
         store.inner.put(&object_store::path::Path::from("test/index/images/old.json"), entry.into_bytes().into()).await.unwrap();
         store.reset();
         let resp = request(&router, Method::PUT, "/api/exports/kid", Some(r#"{"size_gb": 0.01, "from": "image:old"}"#)).await;
