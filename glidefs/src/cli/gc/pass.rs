@@ -171,13 +171,13 @@ impl Io<'_> {
             Next::Get { key } => self.get(key).await,
             Next::Head { key } => self.head(key).await,
             Next::PairCheck => unreachable!("the DynamoDB pairing check is answered by the DynamoDB pass (Obs::StartDdb is never sent here)"),
-            Next::Delete { kind, keys } => self.delete(kind, keys).await,
+            Next::Delete { kind, keys } => self.send_delete(kind, keys).await,
             Next::Done { .. } | Next::NoVerdict { .. } => unreachable!("the loop ends at Done and NoVerdict"),
         }
     }
 
     /// The pass record: its body is its own key, so a re-GET after an ambiguous PUT can tell it is ours.
-    async fn put_create(&self, key: Vec<u8>) -> Obs {
+    async fn put_create(&self, key: Vec<u8>) -> glidefs_kernels::gc_pass::Obs {
         let Some(p) = path(&key) else { return Obs::Put { key, end: PutEnd::Err } };
         let end = match self.cs.object_store().put_opts(&p, PutPayload::from(key.clone()), PutOptions::from(PutMode::Create)).await {
             Ok(_) => PutEnd::Applied,
@@ -330,7 +330,7 @@ impl Io<'_> {
         }
     }
 
-    async fn delete(&self, kind: DelKind, keys: Vec<Vec<u8>>) -> Obs {
+    async fn send_delete(&self, kind: DelKind, keys: Vec<Vec<u8>>) -> Obs {
         let data = !matches!(kind, DelKind::Stale | DelKind::Record);
         let mut failed: Vec<Vec<u8>> = Vec::new();
         let mut send: Vec<Vec<u8>> = Vec::new();
