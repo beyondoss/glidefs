@@ -5676,6 +5676,54 @@ mod tests {
         assert!(moved.is_empty(), "the request budget moved (exact, in either direction): update the number deliberately and say why:\n{}", moved.join("\n"));
     }
 
+    /// The EPHEMERAL cycle's budget (DESIGN-v5.1 s11: "ephemeral create+delete, from a base": PUT head + DELETE-if = 2 requests, +1 GET if the
+    /// deleter lacks the head's version): create from a blessed base, the boot prefetch, then a purge with no cut and no tag (the sandbox's writes
+    /// never flush: there is no HTTP write path, and a clean volume writes nothing). Exact, warm and cold, like `BUDGET_WARM`.
+    const EPHEMERAL_WARM: &[(&str, Reqs)] = &[
+        ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
+        ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("ephemeral: purge, never cut", (0, 0, 0, 0, 1, 0)),
+    ];
+    const EPHEMERAL_COLD: &[(&str, Reqs)] = &[
+        ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
+        ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("ephemeral: purge, never cut", (0, 0, 0, 0, 1, 0)),
+    ];
+
+    /// One ephemeral sandbox on `router`: create from `image:ubuntu`, its boot prefetch, and the purge, each measured on `store`.
+    async fn drive_ephemeral_life(router: &Arc<ExportRouter>, store: &CountingStore, vol: &str) -> Vec<(&'static str, Reqs)> {
+        let mut out = Vec::new();
+        store.reset();
+        let from = r#"{"size_gb": 0.01, "from": "image:ubuntu", "generation": 2, "lease_revision": 1}"#;
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(from)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "create {vol}:\n{}", store.table());
+        router.settle_boot_prefetch(vol).await;
+        let prefetch = store.take_boot_prefetch();
+        out.push(("ephemeral: create from a base", reqs_of(store)));
+        out.push(("ephemeral: boot prefetch", prefetch));
+        store.reset();
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}?purge=true&generation=2&lease_revision=1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "purge {vol}:\n{}", store.table());
+        out.push(("ephemeral: purge, never cut", reqs_of(store)));
+        eprintln!("{}", store.table());
+        out
+    }
+
+    /// The request budget of the ephemeral cycle: exact counts on a warm node and on a cold one.
+    #[tokio::test]
+    async fn request_budget_ephemeral() {
+        let store = Arc::new(CountingStore::default());
+        let warm = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        assert_eq!(request(&warm, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let seq = body_json(request(&warm, Method::POST, "/api/exports/golden/snapshot", None).await).await["sequence"].as_u64().unwrap();
+        let promote = format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#);
+        assert_eq!(request(&warm, Method::POST, "/api/exports/golden/promote-base", Some(&promote)).await.status(), StatusCode::OK);
+        let mut moved = check_budget("ephemeral, warm node", &drive_ephemeral_life(&warm, &store, "eph-warm").await, EPHEMERAL_WARM);
+        let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        moved.extend(check_budget("ephemeral, cold node", &drive_ephemeral_life(&cold, &store, "eph-cold").await, EPHEMERAL_COLD));
+        assert!(moved.is_empty(), "the ephemeral request budget moved (exact, in either direction):\n{}", moved.join("\n"));
+    }
+
     /// Hermetic bench (run with `-- --ignored --nocapture`): 60 fork PUTs against a store that holds every GET and PUT for 10 ms, as S3 would.
     /// Prints p50 and p95 of the PUT's latency.
     #[tokio::test]
