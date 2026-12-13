@@ -921,6 +921,7 @@ HTTP REST API for orchestrators (scale-to-zero, live migration). (`api.rs`)
 | `/metrics` | `GET` | Prometheus scrape endpoint (all exports) |
 | `/health` | `GET` | Liveness probe (always 200) |
 | `/health/ready` | `GET` | Readiness probe (200 if all exports healthy) |
+| `/api/version` | `GET` | `{"layout": "v5.2", "release": <crate version>}`: the store layout this build implements; instd checks it at start (`require_layout`) and refuses to run against another |
 
 ### Export Persistence & Discovery
 
