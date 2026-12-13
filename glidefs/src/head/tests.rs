@@ -588,6 +588,8 @@ mod spill {
         puts: Mutex<Vec<String>>,
         gets: Mutex<Vec<String>>,
         before_get: tokio::sync::Mutex<Option<BoxFuture<'static, ()>>>,
+        /// A step run before every GET of an `m/` (a head that moves under each re-read).
+        each_get: Mutex<Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>>,
     }
 
     impl std::fmt::Display for Spy {
@@ -617,6 +619,10 @@ mod spill {
             self.gets.lock().unwrap().push(l.to_string());
             if let Some(step) = self.before_get.lock().await.take() {
                 step.await;
+            }
+            let each = self.each_get.lock().unwrap().clone();
+            if let Some(each) = each {
+                each().await;
             }
             self.inner.get_opts(l, o).await
         }
@@ -770,6 +776,31 @@ mod spill {
         *spy.before_get.lock().await = Some(Box::pin(step));
         let read = r.read("vol").await.unwrap().unwrap();
         assert_eq!(read.body.manifest, manifest(9000, 2), "the reader followed the head to the m/ it names now");
+    }
+
+    /// A head that moves to another `m/` under every re-read is waited out to the bound and then unavailable (`after_404`: `Retry`): never a loss.
+    #[tokio::test]
+    async fn a_head_that_moves_under_every_reread_is_unavailable_not_lost() {
+        let (r, spy) = ddb();
+        let h = Arc::new(make(&r, "vol", 10, manifest(9000, 1)).await);
+        let n = Arc::new(std::sync::atomic::AtomicU8::new(2));
+        let each: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync> = {
+            let (h, r, spy, n) = (h.clone(), r.clone(), spy.clone(), n.clone());
+            Arc::new(move || {
+                let (h, r, spy, n) = (h.clone(), r.clone(), spy.clone(), n.clone());
+                Box::pin(async move {
+                    let old = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+                    let k = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    h.commit(Commit { manifest: manifest(9000, k), held: 10, cut: false, keys: vec![] }).await.unwrap();
+                    spy.inner.delete(&object_store::path::Path::from(old)).await.unwrap();
+                })
+            })
+        };
+        let first = HeadRegister::spill_key(&r.read_raw("vol").await.unwrap().unwrap()).unwrap();
+        spy.inner.delete(&object_store::path::Path::from(first)).await.unwrap();
+        *spy.each_get.lock().unwrap() = Some(each);
+        let e = r.read("vol").await.unwrap_err();
+        assert!(matches!(e, Error::Store(_)), "a moving head is unavailable, not lost: {e:?}");
     }
 
     /// A head that is purged between the read and the GET is no head (`after_404`: `Purged`), not an error and not a loss.
