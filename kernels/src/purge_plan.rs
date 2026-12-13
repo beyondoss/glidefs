@@ -48,7 +48,7 @@ verus! {
 pub const PURGING: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
 
 /// What the purge asks for: the incarnation it destroys (required) and the caller's token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Req {
     pub inc: u128,
     pub token: u128,
@@ -64,7 +64,7 @@ pub struct HeadRead {
     pub indexed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
     /// Waiting for the head read.
     Admit,
@@ -88,7 +88,7 @@ pub enum Phase {
     Ended,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Plan {
     pub req: Req,
     pub phase: Phase,
@@ -111,7 +111,7 @@ pub struct ImageEntry {
 }
 
 /// The request the production performs next, and its reply is fed back as an [`Obs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Next {
     /// GET the head. Reply `Obs::Head`.
     ReadHead,

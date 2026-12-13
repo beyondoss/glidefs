@@ -1972,7 +1972,7 @@ impl ExportRouter {
         // purge (`cut_hw == 0`, not indexed) is one conditional DELETE of the head at the version read: no claim, no LIST, no image GET. A slow one
         // (the head names cuts or an image) goes claim -> incarnation tomb -> LIST+delete `ix/{vol}/{inc}/` -> LIST+delete `so/{h}/{vol}/{inc}/` ->
         // image entry -> head, LAST. A purge deletes no snapshot object and no pack: the collector is the only deleter of either (D13).
-        use glidefs_kernels::purge_plan::{HeadRead, ImageEntry as PlanImage, Next as P, Obs, PURGING, Req, start, step};
+        use glidefs_kernels::purge_plan::{HeadRead, ImageEntry as PlanImage, Next as P, Obs, PURGING, Req, admit_from, step, Source};
         let heads = cs.heads()?;
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
         // What admission already read: a conditional purge's own read (`expect_ver`: deleted on, never re-read), the fast read of an unconditional
@@ -1982,6 +1982,7 @@ impl ExportRouter {
         let purge_inc = self.purge_incs.lock().remove(name);
         let conditional = clean.as_ref().is_some_and(|(_, c)| *c) && !cfg!(feature = "mut_expect_path_rereads");
         let mut read: Option<crate::head::Read> = clean.map(|(r, _)| r);
+        let clean_or_claim = read.is_some() || claim.is_some();
         let to_read = |h: &crate::head::KernelHead| HeadRead { inc: h.inc, tok: h.tok, ver: h.ver, cut_hw: h.cut_hw, indexed: h.indexed };
         let first = match (&read, &claim) {
             (Some(r), _) => Some(to_read(r.head())),
@@ -1994,12 +1995,17 @@ impl ExportRouter {
         // The incarnation this purge destroys: the one the caller named, else the head's (an owed sweep).
         let Some(inc) = purge_inc.or(first.map(|h| h.inc)) else { return self.delete_export_definition(name).await };
         let token = first.map_or(0, |h| h.tok);
-        let (mut plan, _) = start(Req { inc, token });
-        let mut obs = Obs::Head(first);
+        let req = Req { inc, token };
+        // The head admission already holds (the clean read or the claim) or has just read is the plan's first input: `admit_from`, no `ReadHead`.
+        let held = clean_or_claim;
+        let admitted = admit_from(req, if held { Source::Held(first.expect("held implies a head")) } else { Source::Read(first) });
+        let mut plan = admitted.0;
+        let mut pending = Some(admitted);
+        let mut obs = Obs::Ok;
         let mut rounds = 0u32;
         let mut last_err: Option<RouterError> = None;
         loop {
-            let (p, next) = step(plan, obs);
+            let (p, next) = pending.take().unwrap_or_else(|| step(plan, obs));
             plan = p;
             obs = match next {
                 P::ReadHead => {
