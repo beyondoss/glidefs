@@ -36,14 +36,13 @@ transport_test! {
         server.shutdown().await;
 
         // Phase 2: List packs in S3 and corrupt the first one.
-        // Packs are stored at {db_path}/exports/{export_name}/chunks/{chunk_idx:04}/{uuid}.pack
-        let prefix = ObjPath::from(format!("{}/exports/vol1/chunks/", db_path));
+        // Packs are stored at {db_path}/exports/{pool}/p/{h}/{vol}/{inc}/{tok}/{seq}.{cid} (storage layout v5.2, key_grammar).
+        let prefix = ObjPath::from(format!("{}/exports/", db_path));
         let mut stream = ctx.object_store.list(Some(&prefix));
         let mut pack_paths = Vec::new();
         while let Some(meta) = stream.next().await {
             let meta = meta.unwrap();
-            // Only include .pack files (skip .meta files)
-            if let Some(filename) = meta.location.filename() && filename.ends_with(".pack") {
+            if meta.location.as_ref().contains("/p/") {
                 pack_paths.push(meta.location);
             }
         }
@@ -117,8 +116,18 @@ transport_test! {
         server.shutdown().await;
 
         // Phase 2: Overwrite the manifest with garbage.
-        // Manifest stored at {db_path}/exports/{export_name}/manifests/{export_name}
-        let manifest_path = ObjPath::from(format!("{}/exports/vol1/manifests/vol1", db_path));
+        // The volume's manifest lives in its head: {db_path}/exports/{pool}/h/{h}/vol1 (storage layout v5.2, key_grammar).
+        let prefix = ObjPath::from(format!("{}/exports/", db_path));
+        let mut heads = Vec::new();
+        let mut stream = ctx.object_store.list(Some(&prefix));
+        while let Some(meta) = stream.next().await {
+            let meta = meta.unwrap();
+            if meta.location.as_ref().contains("/h/") && meta.location.filename() == Some("vol1") {
+                heads.push(meta.location);
+            }
+        }
+        assert_eq!(heads.len(), 1, "expected exactly one head for vol1: {heads:?}");
+        let manifest_path = heads.remove(0);
         ctx.object_store
             .put(&manifest_path, Bytes::from(vec![0xBA, 0xAD]).into())
             .await
