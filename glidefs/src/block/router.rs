@@ -2666,8 +2666,9 @@ impl ExportRouter {
                             crate::head::HeadLife::Live => create_kernel::HLife::Live,
                             crate::head::HeadLife::Purging => create_kernel::HLife::Purging,
                         };
-                        if create_kernel::retry_of(life, read.body.def == def) != create_kernel::Retry::Own {
-                            return Err(RouterError::ContentStore(crate::head::Error::Exists.into()));
+                        let same = read.body.def == def;
+                        if create_kernel::retry_of(life, same) != create_kernel::Retry::Own {
+                            return Err(if same && life == create_kernel::HLife::Purging { RouterError::RetryLater(name.clone()) } else { RouterError::NameExists(name.clone()) });
                         }
                         // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;

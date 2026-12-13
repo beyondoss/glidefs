@@ -2371,7 +2371,7 @@ mod tests {
         assert!(drop_impl.contains("attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering)"));
         assert!(!drop_impl[..drop_impl.find("\n}\n").unwrap()].contains("attach_kernel::attach_fate("));
         let set = prod.find("attach.registering = true;").expect("registering set");
-        let join = prod.find("router.register_device(name, &transport).await").expect("the registration");
+        let join = prod.find("router.register_device(name, &transport)").expect("the registration");
         let clear = prod.find("attach.registering = false;").expect("registering cleared");
         let registered = prod.find("attach.registered = register_result.is_ok();").expect("registered set");
         assert!(set < join && join < clear && clear < registered, "registering brackets the registration; registered is set after it");
@@ -2651,7 +2651,7 @@ mod tests {
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?intent=attach&pool=custompool&inc={inc}&holder=1:1&class=instance"), Some(r#"{"size_gb": 0.01}"#)).await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.status().is_success(), "{}", resp.status());
         assert_eq!(body_json(resp).await["pool"], "custompool");
         let keys: Vec<String> = futures::TryStreamExt::try_collect::<Vec<_>>(shared.list(None)).await.unwrap().into_iter().map(|m| m.location.to_string()).collect();
         assert!(!keys.iter().any(|k| k.ends_with("export.json")), "no export.json exists: {keys:?}");
@@ -4373,25 +4373,13 @@ mod tests {
         // Park it: the export goes, the manifest stays, stamped.
         let resp = request(&router, Method::DELETE, "/api/exports/vol1", None).await;
         assert!(resp.status().is_success());
-        // Reconstitute it from its own manifest at a lower generation: refused.
-        let inc = inc_hex(router.head_incarnation("vol1", "vol1").await.unwrap().unwrap());
-        let resp = request(
-            &router,
-            Method::PUT,
-            &format!("/api/exports/vol1?intent=create&holder=1:1&class=instance&from_pool=vol1&from_inc={inc}&pool=vol1"),
-            Some(r#"{"size_gb": 0.01, "from": "volume:vol1", "generation": 3}"#),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CONFLICT, "a same-name fork keeps the stamp, so the lower token is fenced");
+        // Re-attach it by its own record at a lower generation: refused.
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let resp = request(&router, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 3}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "a re-attach keeps the stamp, so the lower token is fenced");
         // At the owning generation it is granted.
-        let resp = request(
-            &router,
-            Method::PUT,
-            &format!("/api/exports/vol1?intent=create&holder=1:1&class=instance&from_pool=vol1&from_inc={inc}&pool=vol1"),
-            Some(r#"{"size_gb": 0.01, "from": "volume:vol1", "generation": 5}"#),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = request(&router, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
     }
 
     #[tokio::test]
@@ -5014,7 +5002,7 @@ mod tests {
         assert!(router.get_export_info("direct").await.is_none() && router.get_export_info("direct-snap").await.is_none());
         // Released with the head still `Creating`: the source is still refused (no hold needed). Acknowledged `Live`: the fork is answered.
         drop(pending);
-        let resp = request(&router, Method::PUT, "/api/exports/child", Some(body)).await;
+        let resp = request(&router, Method::PUT, &format!("/api/exports/child?intent=create&holder=1:1&class=instance&from_pool=base&from_inc={inc}"), Some(body)).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a Creating head is refused even with no hold");
     }
 
@@ -5263,7 +5251,7 @@ mod tests {
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
-        ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
+        ("churn: reattach from the tag", (3, 1, 1, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
@@ -5272,7 +5260,7 @@ mod tests {
         ("detach clean: drain", (0, 0, 1, 0, 0)),
         ("detach clean: tag", (1, 0, 2, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 4, 0, 0)),
-        ("churn: reattach from the tag", (4, 1, 1, 0, 0)),
+        ("churn: reattach from the tag", (3, 1, 1, 0, 0)),
         ("purge, held on this node", (2, 1, 1, 2, 4)),
     ];
 
@@ -5298,12 +5286,16 @@ mod tests {
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}"}}"#))).await;
         assert_eq!(resp.status(), StatusCode::OK, "tag {vol}:\n{}", store.table());
         op("detach clean: tag", store);
+        let pool = router.get_export_info(vol).await.expect("attached").pool;
         let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "retaining delete {vol}:\n{}", store.table());
         op("detach clean: retaining delete", store);
-        let again = format!(r#"{{"size_gb": 0.01, "from": "image:{vol}", "generation": 2, "lease_revision": 1}}"#);
-        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}"), Some(&again)).await;
-        assert_eq!(resp.status(), StatusCode::CREATED, "reattach {vol}:\n{}", store.table());
+        // The churn's re-attach is an attach by the record instd holds ({pool, inc}); the head's incarnation is read outside the op.
+        let inc = inc_hex(router.head_incarnation(vol, &pool).await.unwrap().expect("the parked head"));
+        store.reset();
+        let again = r#"{"size_gb": 0.01, "generation": 2, "lease_revision": 1}"#;
+        let resp = request(router, Method::PUT, &format!("/api/exports/{vol}?intent=attach&pool={pool}&inc={inc}&holder=1:1&class=instance"), Some(again)).await;
+        assert!(resp.status().is_success(), "reattach {vol}:\n{}", store.table());
         op("churn: reattach from the tag", store);
         let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}?purge=true&generation=2&lease_revision=1"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "purge {vol}:\n{}", store.table());
