@@ -5549,7 +5549,7 @@ mod tests {
         let store = Arc::new(CountingStore::default());
         let router = create_test_router_with_store(&temp, store.clone()).await;
         use object_store::ObjectStore as _;
-        let evil = crate::block::registry::snapshot_id("bases/ubuntu", 1, 1);
+        let evil = crate::block::registry::snapshot_id("evil", 1, 1); // an id cannot carry a slash: the entry names the base
         let entry = crate::block::registry::SnapshotEntry { id: evil.clone(), pool: "golden".into(), volume: "bases/ubuntu".into(), inc: 1, sequence: 1, label: None, parent: None };
         store.inner.put(&crate::block::registry::snapshot_index_path("test", &evil).unwrap(), serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
         store.reset();
