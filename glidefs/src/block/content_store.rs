@@ -391,8 +391,6 @@ pub struct PutAcked {
 pub enum ForkSource<'a> {
     /// A base's manifest object (`manifests/bases/{n}`).
     Manifest(&'a str),
-    /// A volume's head (`h/{h}/{vol}`): its version is the head's ETag.
-    Head(&'a str),
     /// A snapshot: the volume, its incarnation, the sequence.
     Snapshot(&'a str, u128, u64),
 }
@@ -1497,12 +1495,6 @@ impl ContentStore {
             }
         }
         let key = match source {
-            ForkSource::Head(name) => {
-                return match self.heads()?.read(name).await? {
-                    Some(read) => Ok(Some(Some(read.etag))),
-                    None => Ok(None),
-                };
-            }
             ForkSource::Manifest(name) => format!("{}/{}", self.base_path, manifest_s3_key(name)),
             ForkSource::Snapshot(name, inc, sequence) => format!("{}/{}", self.base_path, snapshot_s3_key(name, inc, sequence)),
         };
@@ -3666,7 +3658,6 @@ mod tests {
             let read = match source {
                 ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
                 ForkSource::Snapshot(n, i, q) => cs.get_snapshot_object(n, i, q).await.unwrap().unwrap(),
-                ForkSource::Head(_) => unreachable!("this loop forks objects; a head source is the head register's"),
             };
             let head = cs.head_fork_source(source).await.unwrap();
             assert_eq!(fork_source_verdict(read.version(), &head), Verdict::Commit, "{source:?} unchanged");

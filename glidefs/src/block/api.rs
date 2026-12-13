@@ -929,6 +929,8 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: the fork's source volume has a head its create has not made Live; the retry reads it once acknowledged.
         Err(e @ RouterError::SourceNotLive(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+        // 409: a fork of a live volume cuts it, and only the node that holds the volume can; the caller forks a snapshot of it or asks the holder.
+        Err(e @ RouterError::SourceNotHeld(_)) => error_response(StatusCode::CONFLICT, &format!("fork_source_not_held: {e}")),
         // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
         Err(e @ RouterError::ManifestMissing(_)) => {
             error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
@@ -2031,6 +2033,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_owed_fork_children Child manifests of failed forks whose delete is owed: each pins its packs until the name is created again");
                 let _ = writeln!(output, "# TYPE glidefs_owed_fork_children gauge");
                 let _ = writeln!(output, "glidefs_owed_fork_children {}", router.owed_fork_children());
+                let _ = writeln!(output, "# HELP glidefs_fork_cuts_leaked Cuts a fork of a live volume made of its source whose delete failed: each stays listed as a snapshot of the source until it is deleted");
+                let _ = writeln!(output, "# TYPE glidefs_fork_cuts_leaked counter");
+                let _ = writeln!(output, "glidefs_fork_cuts_leaked {}", router.fork_cuts_leaked());
                 let _ = writeln!(output, "# HELP glidefs_owed_markers Pending-publish markers of failed uploads whose delete the store has not confirmed: each pins its pack until a later publish deletes it");
                 let _ = writeln!(output, "# TYPE glidefs_owed_markers gauge");
                 let _ = writeln!(output, "glidefs_owed_markers {}", crate::block::content_store::owed_markers());
@@ -5262,6 +5267,23 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "a Creating head is refused even with no hold");
     }
 
+    /// A fork of `volume:<name>` cuts the volume, and only its holder can: another node answers 409 `fork_source_not_held` and writes no child.
+    #[tokio::test]
+    async fn a_fork_of_a_live_volume_held_elsewhere_is_409() {
+        let store = Arc::new(CountingStore::default());
+        let holder = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        assert_eq!(request(&holder, Method::PUT, "/api/exports/vol", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let other = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        let resp = request(&other, Method::PUT, "/api/exports/child", Some(r#"{"size_gb": 0.01, "from": "volume:vol"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.contains("fork_source_not_held"), "{body}");
+        assert!(other.get_export_info("child").await.is_none());
+        // The holder forks it: a cut and a fork of that snapshot.
+        let resp = request(&holder, Method::PUT, "/api/exports/child", Some(r#"{"size_gb": 0.01, "from": "volume:vol"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
     /// The gate reads the one segment that carries a volume name: a snapshot sequence or a manifest prefix equal to a held name is not that volume.
     #[tokio::test]
     async fn the_held_name_gate_reads_only_the_volume_name_segment() {
@@ -5639,6 +5661,8 @@ mod tests {
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
@@ -5652,6 +5676,8 @@ mod tests {
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
@@ -5683,6 +5709,18 @@ mod tests {
         let resp = request(router, Method::POST, &format!("/api/exports/{vol}/tag"), Some(&format!(r#"{{"tag": "{vol}-pin"}}"#))).await;
         assert_eq!(resp.status(), StatusCode::OK, "tag a cut {vol}:\n{}", store.table());
         op(&mut out, "tag: a cut and a pointer", store);
+        // A fork of the live volume (CT 3.5): a cut of it and a fork of that snapshot, the cut deleted after. The child is purged unbudgeted.
+        let child = format!("{vol}-fork");
+        let fork = format!(r#"{{"size_gb": 0.01, "from": "volume:{vol}", "generation": 2, "lease_revision": 1}}"#);
+        let resp = request(router, Method::PUT, &format!("/api/exports/{child}"), Some(&fork)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "fork {vol}:\n{}", store.table());
+        router.settle_boot_prefetch(&child).await;
+        let prefetch = store.take_boot_prefetch();
+        op(&mut out, "fork of a live volume: cut + snapshot fork", store);
+        out.push(("fork of a live volume: boot prefetch", prefetch));
+        let resp = request(router, Method::DELETE, &format!("/api/exports/{child}?purge=true&generation=2&lease_revision=1"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "purge the fork of {vol}:\n{}", store.table());
+        store.reset();
         let resp = request(router, Method::DELETE, &format!("/api/exports/{vol}/snapshots/1"), None).await;
         assert_eq!(resp.status(), StatusCode::OK, "snapshot delete {vol}:\n{}", store.table());
         op(&mut out, "snapshot delete: tomb", store);
