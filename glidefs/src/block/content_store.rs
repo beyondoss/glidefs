@@ -1562,7 +1562,7 @@ impl ContentStore {
     /// every failure folds into a `purge_tally`; only a clean pass is `Ok`, and a purge that left objects returns `PurgeIncomplete` for the
     /// retry to run again (`purge_plan`: `Obs::Err` restarts at admission).
     #[instrument(skip(self), fields(prefix = %prefix))]
-    pub async fn delete_listed(&self, db: &str, prefix: &ObjectPath) -> Result<(), ContentStoreError> {
+    pub async fn delete_all_snapshots(&self, db: &str, prefix: &ObjectPath) -> Result<(), ContentStoreError> {
         use glidefs_kernels::purge_tally::{Item as PurgeItem, Verdict as PurgeVerdict, purge_verdict, tally_empty, tally_step};
         self.check_circuit()?;
         let mut tally = tally_empty();
@@ -1598,14 +1598,14 @@ impl ContentStore {
         }
     }
 
-    /// The owner markers of one incarnation: `so/{h}/{vol}/{inc}/` (`purge_plan::Next::DeleteSo`).
-    pub async fn delete_owner_markers(&self, db: &str, name: &str, inc: u128) -> Result<(), ContentStoreError> {
-        self.delete_listed(db, &ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)))).await
+    /// The owner markers of one incarnation: `so/{h}/{vol}/{inc}/` (`purge_plan::Next::DeleteSo`), for [`Self::delete_all_snapshots`].
+    pub fn owner_markers_prefix(&self, name: &str, inc: u128) -> ObjectPath {
+        ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)))
     }
 
-    /// The snapshot index entries of one incarnation: `ix/{vol}/{inc}/` (`purge_plan::Next::DeleteIx`).
-    pub async fn delete_index_entries(&self, db: &str, name: &str, inc: u128) -> Result<(), ContentStoreError> {
-        self.delete_listed(db, &super::registry::snapshot_index_prefix(db, name, inc)).await
+    /// The snapshot index entries of one incarnation: `ix/{vol}/{inc}/` (`purge_plan::Next::DeleteIx`), for [`Self::delete_all_snapshots`].
+    pub fn index_entries_prefix(&self, db: &str, name: &str, inc: u128) -> ObjectPath {
+        super::registry::snapshot_index_prefix(db, name, inc)
     }
 
     /// Fetch a byte range from an S3 key.
@@ -3208,7 +3208,7 @@ mod tests {
         assert_eq!(packs.len(), 1);
         assert!(glidefs_kernels::purge_gate::purge_gate("db", packs[0]).is_none(), "the gate must refuse a pack's key");
         store.delete_manifest("db", "vol").await.unwrap();
-        store.delete_owner_markers("db", "vol", 0x7e57u128).await.unwrap();
+        store.delete_all_snapshots("db", &store.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap();
         store.put_inc_tomb("vol", 0x7e57u128).await.unwrap();
         let after = list().await;
         assert!(after.contains(packs[0]), "the pack is left");
@@ -3228,14 +3228,14 @@ mod tests {
         }
         let router = include_str!("router.rs");
         let purge = body(router, "async fn purge_s3_state");
-        for call in [".put_inc_tomb(", ".delete_index_entries(", ".delete_owner_markers(", ".delete_image_key(", ".delete_export_definition("] {
+        for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry(", ".delete_export_definition("] {
             assert!(purge.contains(call), "purge_s3_state must call {call}");
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
         let deleters = [
-            body(store, "pub async fn delete_listed("),
-            body(router, "async fn delete_image_key("),
+            body(store, "pub async fn delete_all_snapshots("),
+            body(router, "async fn delete_own_image_entry("),
             body(router, "async fn delete_export_definition("),
         ];
         for d in deleters {

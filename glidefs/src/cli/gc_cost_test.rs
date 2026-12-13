@@ -247,7 +247,7 @@ async fn gc_cost_delete_path() {
         store.reset();
         let t0 = tokio::time::Instant::now();
         cs.delete_manifest("db", "vol").await.unwrap();
-        cs.delete_owner_markers("db", "vol", 0x7e57u128).await.unwrap(); // a purge deletes no snapshot object or pack (D13)
+        cs.delete_all_snapshots("db", &cs.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap(); // a purge deletes no snapshot object or pack (D13)
         let s = t0.elapsed().as_secs_f64();
         println!(
             "GCCOST-DEL purge snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {s:.2}s | {}",

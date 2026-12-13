@@ -36,8 +36,3 @@ tracker = "gfs-gc-pass-wiring"
 wired_by = "gc_pass wiring (key_map is gc_pass's set type)"
 since = "2026-12-12"
 
-[[ahead]]
-fn = "purge_plan"
-tracker = "gfs-purge-plan-wiring"
-wired_by = "W4 (layout-v51 cut/tag/purge wiring)"
-since = "2026-12-12"

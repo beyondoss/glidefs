@@ -1917,18 +1917,16 @@ impl ExportRouter {
     /// Delete `index/images/{name}.json` when it is the export's own (`purge_gate::image_entry_goes`: it resolves to `manifests/{name}` in
     /// the export's `pool`, the manifest the purge deletes; a detach tags the volume so). Any other entry under the name (a base a promote
     /// registered) is left. Idempotent: no entry, or one already gone, is `Ok`.
-    async fn delete_own_image_entry(&self, name: &str, pool: &str) -> Result<(), RouterError> {
-        let Some(entry) = self.load_image_entry(name).await? else {
-            return Ok(());
-        };
-        if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
-            return Ok(());
+    /// `decided`: the purge plan already read the entry (`ReadImage`) and named it ours, so it is not read again.
+    async fn delete_own_image_entry(&self, name: &str, pool: &str, decided: bool) -> Result<(), RouterError> {
+        if !decided {
+            let Some(entry) = self.load_image_entry(name).await? else {
+                return Ok(());
+            };
+            if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
+                return Ok(());
+            }
         }
-        self.delete_image_key(name).await
-    }
-
-    /// The image entry's key, through the purge gate. The caller has already decided the entry is the purged volume's own.
-    async fn delete_image_key(&self, name: &str) -> Result<(), RouterError> {
         let path = self.index_image_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
@@ -2016,14 +2014,14 @@ impl ExportRouter {
                         Obs::Err
                     }
                 },
-                P::DeleteIx { inc } => match cs.delete_index_entries(&self.db_path, name, inc).await {
+                P::DeleteIx { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.index_entries_prefix(&self.db_path, name, inc)).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(RouterError::ContentStore(e));
                         Obs::Err
                     }
                 },
-                P::DeleteSo { inc } => match cs.delete_owner_markers(&self.db_path, name, inc).await {
+                P::DeleteSo { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.owner_markers_prefix(name, inc)).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(RouterError::ContentStore(e));
@@ -2042,7 +2040,7 @@ impl ExportRouter {
                     }
                 },
                 // The plan read the entry (`ReadImage`) and names it ours: delete it, no second GET.
-                P::DeleteImageIf { .. } => match self.delete_image_key(name).await {
+                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, pool, true).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(e);
@@ -2094,7 +2092,7 @@ impl ExportRouter {
                 // A legacy sweep first: a release before this one wrote the volume's image entry on a tag without recording it in the head (`indexed`),
                 // so the plan's fast path never read it. The head is already gone, so a crash here is retried from the definition (idempotent).
                 P::Done | P::AlreadyGone => {
-                    self.delete_own_image_entry(name, pool).await?;
+                    self.delete_own_image_entry(name, pool, false).await?;
                     return self.delete_export_definition(name).await;
                 }
                 P::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: "purge", generation: 0, lease_revision: 0 }),
@@ -8189,7 +8187,7 @@ mod tests {
         assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         // The marker goes with its export.
         router.close_snapshot_owner("gc-vol", "cap-b").await.unwrap();
-        cs.delete_owner_markers("test", "gc-vol", router.export_inc("gc-vol").unwrap()).await.unwrap();
+        cs.delete_all_snapshots("test", &cs.owner_markers_prefix("gc-vol", router.export_inc("gc-vol").unwrap())).await.unwrap();
         assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-b").await.unwrap());
     }
 

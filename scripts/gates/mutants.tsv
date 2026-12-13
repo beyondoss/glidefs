@@ -329,7 +329,7 @@ mut_purge_gate_family_set_drifts	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_expect	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	P6b
 mut_purge_ignores_inc	y	kernels	head_kernel
-mut_purge_manifest_first	claimed	glidefs:a_purge_deletes_a_snapshots_index_entry_before_its_manifest	GATES-1
+mut_purge_manifest_first	claimed	kernels	GATES-1
 mut_purge_plan_ignores_inc	y	kernels	-
 mut_purge_prefix_refuses_all	claimed	kernels	GATES-1
 mut_purge_prefix_unchecked	claimed	kernels	GATES-1
