@@ -3114,6 +3114,42 @@ mod tests {
         }
     }
 
+    /// s3.3 through the production upload: a pack over the multipart cutoff and one under it land as the bytes `assemble_pack` makes of
+    /// the same blocks, so a key's bytes do not depend on which path wrote it.
+    #[tokio::test]
+    async fn upload_pack_writes_the_assembled_bytes_on_both_paths() {
+        let mk = |n: u32| -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+            (0..n)
+                .map(|i| {
+                    let mut x = 0x9e37_79b9u32.wrapping_mul(i + 1);
+                    let data: Vec<u8> = (0..128 * 1024)
+                        .map(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            x as u8
+                        })
+                        .collect();
+                    (crate::block::block_map::blake3_128(&data), i, bytes::Bytes::from(data))
+                })
+                .collect()
+        };
+        for (n, multipart) in [(3u32, false), (48, true)] {
+            let blocks = mk(n);
+            let estimated = crate::block::pack::PACK_HEADER_SIZE + blocks.iter().map(|b| b.2.len()).sum::<usize>();
+            assert_eq!(estimated >= ContentStore::MULTIPART_CUTOFF, multipart, "{n} blocks pick the path the test names");
+            let owned = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
+            let (expected, expected_entries) = crate::block::pack::assemble_pack(owned, 131072).unwrap();
+            let store = Arc::new(InMemory::new());
+            let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, "db");
+            let path = ObjectPath::from("db/p/x");
+            let entries = cs.upload_pack(&blocks, 131072, &path).await.unwrap();
+            assert_eq!(entries, expected_entries);
+            let got = store.get(&path).await.unwrap().bytes().await.unwrap();
+            assert_eq!(got.as_ref(), expected.as_slice(), "{n} blocks (multipart: {multipart})");
+        }
+    }
+
     /// A purge deletes no pack (the refusal of `glidefs_kernels::purge_gate::purge_gate`): the keys `ContentStore` writes a pack
     /// under are the keys the gate refuses, and purging a disk leaves its pool's packs in the store.
     #[tokio::test]
