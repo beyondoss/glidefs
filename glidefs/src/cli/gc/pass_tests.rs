@@ -592,3 +592,28 @@ async fn the_pass_counts_what_is_unnamed_and_pending() {
     assert!(w.present(&pending.key(BASE, 0)).await, "pending under its holder: kept");
     assert_eq!((stats.pass_pending_unnamed, stats.pass_pending_unnamed_bytes), (1, 123), "only the pending pack, with its size: the named pack and the deleted orphan are not pending");
 }
+
+/// O1 of `gc_scan` (DESIGN-RULES 5.5): the `chunks/` collector's pass record is one the `p/` pass reads as open. A tombed snapshot first seen
+/// while it stands is not removed while it stands (counted waiting), and is removed by the next run once it ended. Red under
+/// `mut_snapshot_removed_while_record_open` (the kernel's `A(S)`); the record's key and body are `PassRecord`'s, not a copy of them.
+#[tokio::test]
+async fn a_snapshot_waits_for_a_chunks_pass_record() {
+    let w = World::new();
+    w.head("child", &[]).await;
+    let snap = format!("{BASE}/{}", crate::block::manifest::snapshot_s3_key("src", 7, 1));
+    w.put(&snap, manifest_naming(&[])).await;
+    w.put(&format!("{BASE}/{}", crate::block::manifest::snapshot_tomb_s3_key("src", 7, 1)), Vec::new()).await;
+    // Another collector's chunks pass: the `p/` pass reaps only its own id's records at its start.
+    let other = Collector::new("c2", Vec::new()).unwrap();
+    let record = super::PassRecord::begin(&w.cs, &other, 5, DB).await.expect("the chunks record begins");
+    let collector = Collector::new("c1", Vec::new()).unwrap();
+    let stats = w.run_with(&collector, false, 100).await;
+    assert_eq!(stats.pass_no_verdict, 0);
+    assert_eq!(stats.pass_snapshots_removed, 0, "the snapshot waits on the open record");
+    assert!(stats.pass_snapshots_waiting >= 1, "and is counted waiting");
+    assert!(w.present(&snap).await, "a tombed snapshot was removed while a chunks pass record stood");
+    assert!(record.end(&w.cs).await);
+    let stats = w.run_with(&collector, false, 100).await;
+    assert_eq!(stats.pass_snapshots_removed, 1, "the record ended: the snapshot goes");
+    assert!(!w.present(&snap).await);
+}

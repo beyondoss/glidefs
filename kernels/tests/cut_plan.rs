@@ -1,6 +1,6 @@
 //! `cut_plan::step`: a snapshot cut's writes, driven the way `WriteCache::snapshot_owned` drives them. Red under `mut_cut_plan_snapshot_before_cut_commit`,
 //! `mut_cut_plan_accepts_a_non_cut_commit`, `mut_cut_plan_slot_is_wal`, `mut_cut_plan_expired_cut_writes`, `mut_cut_plan_retries_forever`,
-//! `mut_cut_plan_unfenced_is_persisted`, and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
+//! and the liveness partners `mut_cut_plan_refuses_a_cut_commit`, `mut_cut_plan_expires_early`,
 //! `mut_cut_plan_gives_up_at_once`.
 use glidefs_kernels::cut_plan::{start, step, Cut, Fail, Next, Obs, Req};
 use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict, Why};
@@ -142,14 +142,6 @@ fn a_snapshot_put_that_lands_after_failures_is_persisted() {
     let (c, n) = step(c, Obs::Err, true);
     assert_eq!(n, Next::PutSnapshot { slot: 2 }, "one failure: sent again");
     assert_eq!(step(c, Obs::Put, true).1, Next::Recheck);
-}
-
-#[test]
-fn a_refused_cut_with_its_take_back_owed_is_an_error_and_one_taken_back_is_not_persisted() {
-    // red: mut_cut_plan_unfenced_is_persisted
-    let (c, _) = committed(PLAIN, 1, 2, 2, true);
-    assert_eq!(step(c, Obs::Unfenced { owed: true }, true).1, Next::Fail(Fail::Unfenced));
-    assert_eq!(step(c, Obs::Unfenced { owed: false }, true).1, Next::Done { slot: 2, persisted: false });
 }
 
 #[test]

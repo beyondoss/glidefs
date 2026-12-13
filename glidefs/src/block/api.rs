@@ -5594,17 +5594,19 @@ mod tests {
     /// (a create-from-the-tag onto its own head is `name_exists`): it reads the head and one more object and writes nothing (was a create: 4,1,1), and with no
     /// create-from-tag there is no `index/images/{vol}` entry for the purge to delete (D4 -> D3). Those two are the op's change, not T4.1's.
     ///
+    /// Row 5.5 (`gc_scan`): a cut writes no `copy.epoch`, so every op that cuts is one PUT cheaper than before (cut 4 -> 3, tag 5 -> 4, fork of a live volume 8 -> 7).
+    ///
     /// Re-pinned after #308/#314 (the base went red at 337d7c5c): "cut, nothing dirty" is PUT 4 because #314's W-cut (`commit_cut`, CE-11) commits
-    /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is `copy.epoch`, the snapshot
+    /// the head (`h/<hash>/<vol>`, the 4th PUT) even when no block is dirty, so every cut owns a slot; the rest is the snapshot
     /// manifest and its `index/snapshots` entry. "churn: reattach" is LIST 0 because #314 deleted the attach's `cut_sequences` seeding
     /// (`seed_sequence`), the two LISTs of `snapshots/<vol>` and `snapshot-owners/<vol>`.
     /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
-        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (8, 3, 7, 1, 1, 0)),
         ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
@@ -5617,9 +5619,9 @@ mod tests {
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (2, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (2, 1, 4, 0, 0, 0)),
-        ("tag: a cut and a pointer", (6, 1, 5, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (8, 3, 8, 1, 1, 0)),
+        ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (8, 3, 7, 1, 1, 0)),
         ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
