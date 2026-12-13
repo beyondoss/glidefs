@@ -52,6 +52,7 @@ async fn handler_with_ssd_util() -> (BlockHandler, Arc<AtomicU64>, TempDir) {
 
     let cache = WriteCache::open(config).unwrap();
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, "ssd-pressure", &volume_manifest).await;
     let handler = BlockHandler::new(
         Arc::new(cache),
         content_store,

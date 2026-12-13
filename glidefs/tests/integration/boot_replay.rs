@@ -40,6 +40,7 @@
 
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -259,6 +260,7 @@ async fn build_image(s3: Arc<InMemory>, name: &str, device_blocks: u64, blocks: 
         device_size,
         BLOCK as u32,
     )));
+    super::hold_head(&cache, &content_store, name, &vm).await;
 
     for &b in blocks {
         cache.write(b * BLOCK as u64, &block_data(b)).unwrap();
@@ -293,7 +295,7 @@ async fn prewarm_index(
     let content_store = ContentStore::new_for_test(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
     let dir = TempDir::new().unwrap();
     let device_size = device_blocks * BLOCK as u64;
-    let (data, _etag) = content_store.get_manifest(name).await.unwrap().expect("manifest");
+    let (data, _etag) = content_store.volume_manifest(name).await.unwrap().expect("manifest");
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
     let cfg = WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
@@ -320,7 +322,7 @@ async fn prewarm_index(
 /// where a reorder helps: many packs → big win; one pack → no win).
 async fn scatter_stats(s3: &Arc<InMemory>, name: &str, blocks: &[u64]) -> (usize, usize) {
     let content_store = ContentStore::new_for_test(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
-    let (data, _etag) = content_store.get_manifest(name).await.unwrap().expect("manifest");
+    let (data, _etag) = content_store.volume_manifest(name).await.unwrap().expect("manifest");
     let vm = VolumeManifest::deserialize(&data).unwrap();
     let mut chunks = std::collections::HashSet::new();
     let mut packs = std::collections::HashSet::new();
@@ -392,6 +394,7 @@ async fn build_image_from_contents(s3: Arc<InMemory>, name: &str, contents: &[Ve
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as u32)));
+    super::hold_head(&cache, &content_store, name, &vm).await;
     for (i, c) in contents.iter().enumerate() {
         let mut buf = c.clone();
         buf.resize(BLOCK, 0);
@@ -471,7 +474,7 @@ async fn run_trial(
     let dir = TempDir::new().unwrap();
     let device_size = device_blocks * BLOCK as u64;
     let (data, _etag) = content_store
-        .get_manifest(name)
+        .volume_manifest(name)
         .await
         .unwrap()
         .expect("manifest in S3");
@@ -1363,6 +1366,7 @@ async fn packs_are_positional_by_construction() {
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as u32)));
+    super::hold_head(&cache, &content_store, "compact", &vm).await;
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     for &b in &scattered {

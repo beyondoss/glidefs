@@ -247,6 +247,7 @@ async fn test_crash_mid_flush_concurrent_writers_no_data_loss() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "crash_load", &volume_manifest).await;
 
         let flush_cache = Arc::clone(&cache);
         let flush_handle = tokio::spawn(async move {
@@ -387,6 +388,7 @@ async fn test_crash_recover_then_flush_to_s3() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "crash_then_s3", &volume_manifest).await;
         let result = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await;
@@ -413,6 +415,7 @@ async fn test_crash_recover_then_flush_to_s3() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "crash_then_s3", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
