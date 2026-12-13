@@ -2680,7 +2680,7 @@ mod tests {
         let made = cs
             .heads()
             .unwrap()
-            .create("vol1", 0, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), seed.serialize().unwrap().into())
+            .create_unheld("vol1", 0, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), seed.serialize().unwrap().into())
             .await
             .unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));

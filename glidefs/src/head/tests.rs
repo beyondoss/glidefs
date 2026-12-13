@@ -122,7 +122,7 @@ fn b(s: &str) -> Bytes {
 }
 
 async fn created(r: &HeadRegister, name: &str, tok: u128) -> HeadHandle {
-    match r.create(name, tok, Life::Live, b("def0"), b("m0")).await.unwrap() {
+    match r.create_unheld(name, tok, Life::Live, b("def0"), b("m0")).await.unwrap() {
         Created::Created(h) => h,
         _ => panic!("create"),
     }
@@ -179,7 +179,7 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
 async fn create_attach_and_commit_chain_published() {
     let (r, _) = reg();
     let h = created(&r, "vol", 10).await;
-    assert!(matches!(r.create("vol", 10, Life::Live, b("x"), b("y")).await.unwrap(), Created::Exists(_)));
+    assert!(matches!(r.create_unheld("vol", 10, Life::Live, b("x"), b("y")).await.unwrap(), Created::Exists(_)));
     let c1 = h.commit(commit("m1", 10)).await.unwrap();
     let c2 = h.commit(commit("m2", 10)).await.unwrap();
     assert_eq!((c1.published, c2.published, c2.ver), (1, 2, 3));
@@ -215,7 +215,7 @@ async fn an_equal_token_attach_writes_nothing() {
 async fn a_create_on_a_restored_table_is_refused_with_no_write() {
     let (r, m) = reg();
     *m.restored.lock().unwrap() = true;
-    assert!(matches!(r.create("vol", 10, Life::Live, b("def0"), b("m0")).await, Err(Error::Store(Failure::Refused(_)))));
+    assert!(matches!(r.create_unheld("vol", 10, Life::Live, b("def0"), b("m0")).await, Err(Error::Store(Failure::Refused(_)))));
     assert_eq!(*m.writes.lock().unwrap(), 0, "no PutItem reached the store");
 }
 
@@ -317,7 +317,7 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
 #[tokio::test]
 async fn creating_goes_live_once() {
     let (r, _) = reg();
-    let Created::Created(h) = r.create("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
+    let Created::Created(h) = r.create_unheld("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
     h.live().await.unwrap();
     assert!(matches!(h.live().await, Err(Error::Refused(Refusal::BadLife))));
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
@@ -486,8 +486,8 @@ async fn a_resume_never_adopts_another_incarnation() {
     let a = created(&r, "resume-inc", 10).await;
     let inc = a.current().await.0.inc;
     r.claim("resume-inc", inc).await.unwrap();
-    assert!(r.resume_claim("resume-inc", inc).await.unwrap().is_some(), "the purge's own claim resumes");
-    assert!(matches!(r.resume_claim("resume-inc", inc ^ 1).await, Err(Error::Refused(Refusal::WrongIncarnation))));
+    assert!(r.resume_claim("resume-inc", inc, None).await.unwrap().is_some(), "the purge's own claim resumes");
+    assert!(matches!(r.resume_claim("resume-inc", inc ^ 1, None).await, Err(Error::Refused(Refusal::WrongIncarnation))));
 }
 
 /// A resumed purge never adopts a head that is not claimed. Red under `mut_resume_claim_adopts_live`.
@@ -496,7 +496,7 @@ async fn a_resume_never_adopts_a_live_head() {
     let (r, _) = reg();
     let a = created(&r, "resume-live", 10).await;
     let inc = a.current().await.0.inc;
-    assert!(r.resume_claim("resume-live", inc).await.unwrap().is_none());
+    assert!(r.resume_claim("resume-live", inc, None).await.unwrap().is_none());
 }
 
 /// T4.14 r17: an attach writes iff `attach_seize` says so. An equal token from the same holder writes nothing; from another holder it writes
@@ -506,17 +506,17 @@ async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not(
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create_as("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
     let created_ver = r.read("vol").await.unwrap().unwrap().head().ver;
-    r.attach_as("vol", 10, None, Some(a)).await.unwrap();
+    r.attach_on("vol", 10, None, Some(a)).await.unwrap();
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().ver, created_ver, "the same holder at an equal token writes nothing");
-    r.attach_as("vol", 10, None, Some(hb)).await.unwrap();
+    r.attach_on("vol", 10, None, Some(hb)).await.unwrap();
     let h = *r.read("vol").await.unwrap().unwrap().head();
     assert_eq!((h.ver, h.holder, h.class, h.tok), (created_ver + 1, hb.id, Class::DataVolume, 10), "another holder at an equal token writes");
-    assert!(matches!(r.attach_as("vol", 9, None, Some(a)).await, Err(Error::Fenced { .. })));
-    r.attach_as("vol", 11, None, Some(a)).await.unwrap();
+    assert!(matches!(r.attach_on("vol", 9, None, Some(a)).await, Err(Error::Fenced { .. })));
+    r.attach_on("vol", 11, None, Some(a)).await.unwrap();
     let h = *r.read("vol").await.unwrap().unwrap().head();
     assert_eq!((h.holder, h.class, h.tok), (a.id, Class::Instance, 11), "a higher token seizes and stamps the holder");
-    r.attach_as("vol", 11, None, None).await.unwrap();
+    r.attach_on("vol", 11, None, None).await.unwrap();
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().holder, a.id, "a recovery attach keeps the stored holder");
 }

@@ -415,7 +415,7 @@ impl V2Harness {
         // The volume's head, created blank and held at token 0 (a writer that has attached with no token): V_own and V_a.
         let heads = content_store.heads().unwrap();
         let blank = volume_manifest.read().serialize().unwrap();
-        match heads.create("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+        match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
             crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
             _ => panic!("the harness volume already has a head"),
         }
@@ -3762,7 +3762,7 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     let cache = cache.finish_recovery().await.unwrap();
     let heads = content_store.heads().unwrap();
     let blank = volume_manifest.read().serialize().unwrap();
-    match heads.create("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+    match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
         crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
         _ => panic!("fresh volume"),
     }

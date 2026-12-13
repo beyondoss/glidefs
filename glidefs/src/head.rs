@@ -436,14 +436,14 @@ impl HeadRegister {
         HeadHandle { store: self.store.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, unresolved: None }) }
     }
 
-    /// [`Self::create_as`] by a test holder (node 0, incarnation 0, an instance): only tests create a head with no holder of their own.
+    /// [`Self::create`] by a test holder (node 0, incarnation 0, an instance): only tests create a head with no holder of their own.
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
-        self.create_as(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance)).await
+    pub async fn create_unheld(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
+        self.create(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance)).await
     }
 
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
-    pub async fn create_as(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
+    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
         check_name(name)?;
         // CE-D1: a create is a grant: no write reaches a table that is not the paired one.
         if !cfg!(feature = "mut_create_ungated") {
@@ -468,19 +468,14 @@ impl HeadRegister {
     /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
     /// (`W-seize`); equal, nothing is written. A `Creating` head attaches as it is: completing it is the create kernel's (K4).
     pub async fn attach(&self, name: &str, held: u128) -> Result<HeadHandle> {
-        self.attach_on(name, held, None).await
+        self.attach_on(name, held, None, None).await
     }
 
     /// [`Self::attach`] on a read the caller just made (`first`): the first decision uses it, saving the GET a recovering writer would repeat. A
-    /// lost race re-reads, as `attach` does.
-    pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>) -> Result<HeadHandle> {
-        self.attach_as(name, held, first, None).await
-    }
-
-    /// [`Self::attach_on`] as `who` (an API attach): the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored
+    /// lost race re-reads, as `attach` does. As `who` (an API attach): the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored
     /// holder is not `who` (every holder change moves `ver`). With no `who` (a recovery or a collector attach) the stored holder and class are kept: it writes
     /// only when the token rose.
-    pub async fn attach_as(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
+    pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
@@ -588,21 +583,25 @@ impl HeadRegister {
     /// so every purger of the incarnation is the claim's writer in role) and only of `expected_inc`; a `Purging` head of another incarnation is
     /// `Refused(WrongIncarnation)` and nothing is adopted. The `Owned` is sealed inside the [`Claim`]: only `delete_claimed` reads it, so it cannot
     /// carry a commit, a cut or a live.
-    pub async fn resume_claim(&self, name: &str, expected_inc: u128) -> Result<Option<Claim>> {
-        let Some(r) = self.read(name).await? else { return Ok(None) };
+    pub async fn resume_claim(&self, name: &str, expected_inc: u128, on: Option<&Read>) -> Result<Option<Claim>> {
+        let owned_read;
+        let r = match on {
+            Some(r) => r,
+            None => match self.read(name).await? {
+                Some(r) => {
+                    owned_read = r;
+                    &owned_read
+                }
+                None => return Ok(None),
+            },
+        };
         if r.head().life != Life::Purging && !cfg!(feature = "mut_resume_claim_adopts_live") {
             return Ok(None);
         }
         if r.head().inc != expected_inc && !cfg!(feature = "mut_resume_claim_ignores_inc") {
             return Err(Error::Refused(hk::Refusal::WrongIncarnation));
         }
-        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag }))
-    }
-
-    /// [`Self::resume_claim`] on the read the caller decided on (`on`): a `Purging` head adopted as the purge's claim, with no GET. `None`: not claimed.
-    pub async fn adopt_claim_at(&self, name: &str, on: &Read) -> Option<Claim> {
-        (on.head().life == Life::Purging).then_some(())?;
-        Some(Claim { key: key_of(name), owned: adopt(&on.fresh).await, etag: on.etag.clone() })
+        Ok(Some(Claim { key: key_of(name), owned: adopt(&r.fresh).await, etag: r.etag.clone() }))
     }
 
     /// `W-delete` of the purge's claim, last. `Ok(false)`: another version stands (left).

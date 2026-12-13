@@ -2277,7 +2277,7 @@ pub async fn reconcile_prefix_for_test(
         if heads.names().await.map(|n| n.is_empty()).unwrap_or(false) {
             let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
             heads
-                .create("anchor-head", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into())
+                .create_unheld("anchor-head", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into())
                 .await
                 .unwrap();
         }
@@ -2658,7 +2658,7 @@ mod tests {
         let made = written
             .heads()
             .unwrap()
-            .create("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+            .create_unheld("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
             .await
             .unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
@@ -2807,7 +2807,7 @@ mod tests {
         vm.append_pack(0, PackRef::Chunk(live), None);
         cs.heads()
             .unwrap()
-            .create("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+            .create_unheld("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
             .await
             .unwrap();
         let mut state = GcState::default();
@@ -3823,7 +3823,7 @@ mod tests {
         // The volume's head (token 1) exists and its manifest names nothing yet.
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         let tok1 = crate::block::fence::compose_token(1, 0);
-        let handle = match cs.heads().unwrap().create("vm1", tok1, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap() {
+        let handle = match cs.heads().unwrap().create_unheld("vm1", tok1, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap() {
             crate::head::Created::Created(h) => h,
             _ => panic!("fresh volume"),
         };
@@ -3859,7 +3859,7 @@ mod tests {
         let p1: PackId = 0x3131313131313131;
         cs.stream_chunk_pack(0, p1, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
-        let made = cs.heads().unwrap().create("vm1", crate::block::fence::compose_token(2, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let made = cs.heads().unwrap().create_unheld("vm1", crate::block::fence::compose_token(2, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
         // Gone: no head, no definition.
         let p2: PackId = 0x3232323232323232;
@@ -4997,7 +4997,7 @@ mod tests {
             let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
             cs.heads()
                 .unwrap()
-                .create("vm", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
+                .create_unheld("vm", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
                 .await
                 .unwrap();
         }
