@@ -1790,7 +1790,7 @@ impl ExportRouter {
     }
 
     /// The incarnation of the export attached here: the one its snapshots' keys carry (T3.2).
-    pub(crate) fn export_inc(&self, name: &str) -> Result<u128, RouterError> {
+    pub fn export_inc(&self, name: &str) -> Result<u128, RouterError> {
         self.exports.get(name).map(|e| e.value().inc).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))
     }
 
@@ -1951,7 +1951,8 @@ impl ExportRouter {
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
         // What admission already read: a conditional purge's own read (`expect_ver`: deleted on, never re-read), the fast read of an unconditional
         // one, or the claim a purge made before it ran.
-        let clean = self.purge_clean_reads.lock().remove(name);
+        // `mut_expect_path_rereads`: the purge forgets the read admission made and reads the head again.
+        let clean = self.purge_clean_reads.lock().remove(name).filter(|_| !cfg!(feature = "mut_expect_path_rereads"));
         let mut claim = self.purge_claims.lock().remove(name);
         let purge_inc = self.purge_incs.lock().remove(name);
         let conditional = clean.as_ref().is_some_and(|(_, c)| *c) && !cfg!(feature = "mut_expect_path_rereads");
@@ -2051,12 +2052,7 @@ impl ExportRouter {
                     let deleted = match (&claim, &read) {
                         (Some(c), _) if c.head().ver == ver => heads.delete_claimed(c, inc, 0).await,
                         (None, Some(r)) if r.head().ver == ver && r.head().life != crate::head::HeadLife::Purging => {
-                            if cfg!(feature = "mut_fast_delete_unconditional") {
-                                // Mutant: the delete re-reads and deletes on THAT version, not the one admitted.
-                                heads.delete_clean(name, inc, r.head().tok).await
-                            } else {
-                                heads.delete_clean_at(name, r, inc, r.head().tok).await
-                            }
+                            heads.delete_clean_at(name, r, inc, r.head().tok).await
                         }
                         // A head a crashed purge left `Purging`: its claim is adopted for the delete that ends the purge.
                         (None, _) => match heads.resume_claim(name, inc, None).await {

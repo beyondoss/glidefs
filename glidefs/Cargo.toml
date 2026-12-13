@@ -121,7 +121,6 @@ mut_fast_path_with_cut_hw = ["glidefs-kernels/mut_fast_path_with_cut_hw"]
 mut_purge_plan_ignores_inc = ["glidefs-kernels/mut_purge_plan_ignores_inc"]
 mut_held_version_dropped = ["glidefs-kernels/mut_held_version_dropped"]
 # The fast purge deletes the head after a re-read, not on the version admitted: `a_purge_on_a_stale_read_is_409_and_leaves_the_head` must fail.
-mut_fast_delete_unconditional = []
 # An unconditional fast purge claims the head first (a PUT the fast path does not make): `a_never_snapshotted_volumes_purge_is_one_delete` must fail.
 mut_fast_path_claims = []
 mut_ix_deleted_by_cut_hw_range = ["glidefs-kernels/mut_ix_deleted_by_cut_hw_range"]

@@ -158,7 +158,6 @@ mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
 mut_family_name_forgets_ix	y	glidefs:a_volume_named_for_a_key_family_is_refused	-
-mut_fast_delete_unconditional	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	-
 mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
