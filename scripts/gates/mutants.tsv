@@ -450,3 +450,4 @@ mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_re
 mut_resume_claim_ignores_inc	-	glidefs:a_resume_never_adopts_another_incarnation	-
 mut_resume_claim_adopts_live	-	glidefs:a_resume_never_adopts_a_live_head	-
 mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
+mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-

@@ -1292,6 +1292,7 @@ where
                     StatusCode::BAD_REQUEST,
                     "Invalid export or tag name",
                 ),
+                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -3655,6 +3656,32 @@ mod tests {
         // A purge again is idempotent.
         let resp = request(&node_b, Method::DELETE, "/api/exports/vol1?purge=true", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// A holder that was fenced out cannot name a manifest: node B takes the volume at a newer generation, then node A's tag (its own name, which is
+    /// the live manifest, and another name, which nobody CASes) is `409`, counted, and writes nothing; the holder's own tag still lands. Red under
+    /// `mut_tag_unconditional`.
+    #[tokio::test]
+    async fn a_fenced_holders_tag_is_refused_409_and_writes_nothing() {
+        use futures::TryStreamExt;
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
+        assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
+        let before: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        let refused = crate::head::tag_fenced_total();
+        for tag in ["vol1", "rel"] {
+            let resp = request(&node_a, Method::POST, "/api/exports/vol1/tag", Some(&format!(r#"{{"tag": "{tag}"}}"#))).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "a fenced holder's tag `{tag}` is refused");
+        }
+        assert_eq!(crate::head::tag_fenced_total(), refused + 2, "each refusal is counted");
+        let after: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        assert_eq!(before, after, "a refused tag writes nothing");
+        let resp = request(&node_b, Method::POST, "/api/exports/vol1/tag", Some(r#"{"tag": "vol1"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "the holder's own tag lands");
     }
 
     /// A purge carrying the overriding token `(u64::MAX, u64::MAX)` (instd's `datavolume:` delete) claims a volume a zombie still holds on
