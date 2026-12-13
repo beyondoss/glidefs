@@ -13,6 +13,7 @@ mut_any_error_is_unsupported	y	kernels	-
 mut_any_id_failure_asks_again	y	kernels	-
 mut_async_delete_counts_as_deleted	y	kernels	-
 mut_attach_admits_older	y	kernels	-
+mut_attach_answers_before_live	y	kernels	-
 mut_attach_keeps_deviceless	y	kernels	-
 mut_attach_refuses_caught_up	claimed	kernels	GATES-1
 mut_attach_serves_creating	y	kernels	-
@@ -115,6 +116,7 @@ mut_dv3_today	claimed	kernels	GATES-1
 mut_dv4_today	claimed	kernels	GATES-1
 mut_dv6_today	claimed	kernels	GATES-1
 mut_dv7_today	claimed	kernels	GATES-1
+mut_cut_names_by_wal_counter	y	glidefs:a_relocated_volume_cuts_above_every_earlier_slot	head_kernel
 mut_empty_cut_skips_commit	y	kernels	head_kernel
 mut_evict_before_manifest	y	glidefs:an_uncovered_eviction_leaves_the_block_syncing	-
 mut_existing_base_indexed_unchecked	y	kernels	-
@@ -138,10 +140,12 @@ mut_failed_write_marked_written	-	kernels	-
 mut_failloud_cache_read_uncounted	-	glidefs:a_cache_read_error_is_a_counted_miss	-
 mut_failloud_cleanup_swallowed	-	glidefs:a_cleanup_failure_fails_a_success_and_never_replaces_an_error	-
 mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_listed_is_counted	-
-mut_family_name_forgets_ix	y	verus-only	thm_no_volume_name_collides_with_a_family is spec-only: vol_name_ok has no exec twin and no production caller
+mut_family_name_forgets_ix	y	glidefs:a_volume_named_for_a_key_family_is_refused	-
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_flush_unwritten	-	kernels	-
+mut_fork_copies_creating_snapshot_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
+mut_fork_copies_creating_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
 mut_fork_recheck_ignores_source_head	y	kernels	-
@@ -264,6 +268,7 @@ mut_own_conflict_ends_the_drain	-	kernels	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
+mut_cid_no_domain	y	glidefs:a_content_id_is_domain_separated_by_the_pack_format_version	-
 mut_pack_name_passes_held	-	glidefs:a_writer_whose_token_is_not_the_heads_names_nothing	-
 mut_pass_decides_without_own_record	-	kernels	-
 mut_pass_ignores_snapshots	-	kernels	-
@@ -343,7 +348,6 @@ mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the
 mut_scratch_markers_kept_after_drop	y	glidefs:test_a_scratchs_end_releases_the_markers_its_store_holds	-
 mut_scratch_token_shared	y	glidefs:test_two_blesses_of_a_name_write_different_scratch_markers	-
 mut_second_slot_lost_merges	y	kernels	head_kernel
-mut_seed_ignores_store	-	glidefs:test_a_relocated_export_cuts_above_every_earlier_cut	-
 mut_seize_admits_lower	y	kernels	head_kernel
 mut_seize_stamps_the_lower	y	kernels	-
 mut_serial_resolve	-	glidefs:s3_requests_of_a_fork_and_of_its_purge	-
@@ -449,3 +453,4 @@ mut_promote_over_claim	y	kernels	DESIGN-v5.2 T1.5
 mut_base_fork_creating	-	glidefs:a_base_fork_is_born_live	DESIGN-v5.2 T1.6
 mut_blank_bypasses_step	-	glidefs:a_blank_create_is_born_live_through_step	DESIGN-v5.2 T1.2
 mut_born_live_without_base_entry	-	glidefs:a_bases_manifest_name_is_refused	DESIGN-v5.2 T1.6
+mut_pack_trailer_diverges	y	glidefs:the_small_and_the_multipart_path_write_the_same_object	-
