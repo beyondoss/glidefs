@@ -777,13 +777,11 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     h.cache.write(12288, &[0xD4; 4096]).expect("the owner is not fenced: writes are still acked");
 }
 
-/// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no
-/// atomic-flush manifest sync) used to PUT the manifest through the bare
-/// `flush_to_s3` path and surface a raw ETag `PreconditionFailed` -- an
-/// evacuated source's release-time drain looked like a storage fault. It must
-/// classify as `Fenced` exactly like the dirty path, and must not write.
+/// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no manifest change) commits nothing (T7.2, `head_kernel::commit_needed`):
+/// it owes nothing, so it cannot learn that it was fenced, and it must not write. A DIRTY writer still hears `Fenced` (the second half). Before T7.2
+/// the idle drain PUT the manifest unconditionally and surfaced a raw ETag `PreconditionFailed`, then `Fenced`.
 #[tokio::test]
-async fn test_idle_drain_of_superseded_writer_is_fenced() {
+async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     let h = V2Harness::new().await;
     h.attach(5, 0).await;
     h.cache.write(0, b"first").unwrap();
@@ -793,17 +791,19 @@ async fn test_idle_drain_of_superseded_writer_is_fenced() {
     // A newer generation seizes the head.
     let _b = h.rival(6, 0).await;
 
-    // No new writes: nothing dirty, nothing to upload.
-    match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => {
-            assert_eq!((held, superseded_by), (5, 6));
-        }
-        other => panic!("expected Fenced from an idle drain, got {other:?}"),
-    }
-    // Repeatable, and the new owner's manifest is byte-identical.
-    assert!(matches!(h.try_flush().await, Err(CacheError::Fenced { .. })));
+    // No new writes: nothing dirty, nothing to upload, nothing to commit.
+    h.try_flush().await.expect("an idle drain owes nothing and is not refused");
+    h.try_flush().await.expect("repeatable");
     let after = h.stored_head().await;
     assert_eq!(after.body, before.body, "superseded writer must not write");
+
+    // A write makes it owe blocks, and then the fence is heard, as it always was.
+    h.cache.write(4096, b"second").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::Fenced { held, superseded_by }) => assert_eq!((held, superseded_by), (5, 6)),
+        other => panic!("expected Fenced from a dirty drain, got {other:?}"),
+    }
+    assert_eq!(h.stored_head().await.body, before.body, "superseded writer must not write");
 }
 
 #[tokio::test]
