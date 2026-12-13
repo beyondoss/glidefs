@@ -33,6 +33,14 @@ pub enum CacheError {
     #[error("owned cut expired before it wrote")]
     OwnedCutExpired,
 
+    /// The head answered a W-cut commit that is not the cut's (`cut_hw` below its slot, or slot 0): nothing was written (`cut_plan::Fail::NotACut`).
+    #[error("the head's answer to the cut's commit is not a cut: nothing was written")]
+    CutNotCommitted,
+
+    /// `cut_plan` met a reply it did not ask for, or a step after the cut ended: a bug, never a store state; nothing further was written.
+    #[error("the cut plan met an unexpected reply: nothing further was written")]
+    CutPlanProtocol,
+
     #[error("Invalid cache metadata")]
     InvalidMetadata,
 
