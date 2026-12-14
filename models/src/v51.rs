@@ -1968,7 +1968,9 @@ pub fn legacy_head_is_not_purged() -> V51 {
 
 /// Two attaches of one volume at tokens 2 and 3, each deciding on its own read of the head at token 1: whichever order, a seize applies only to the version
 /// it was decided on, so the token the head holds never lowers (P15) and the lower attach that reads after the higher one is refused. Red under
-/// `glidefs-kernels/mut_seize_unconditioned` (the seize names no version and lands over a newer head).
+/// `glidefs-kernels/mut_seize_unconditioned`, by P15: the seize names no version (`cond` 0), which the model reads as a write over whatever the head
+/// holds, so the lower attach lands over the higher one's head. (Production's stores read `cond` 0 as a create and refuse it on an existing head, so
+/// the same mutant there fails closed as `Error::Raced`; the production leg of the stale read is `mut_attach_first_cas_on_fresh`.)
 pub fn attaches_race_on_stale_reads() -> V51 {
     let store = Store::with(volume(1, bit(0)));
     scenario(store, vec![Attacher::new(1, 2), Attacher::new(1, 3)], bounds(false))

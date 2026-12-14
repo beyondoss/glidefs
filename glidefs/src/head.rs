@@ -696,6 +696,7 @@ impl HeadRegister {
         let key = key_of(name);
         let mut tries = 0u32;
         let mut first = first;
+        let decided = first.is_some();
         loop {
             // CE-D1: a grant of an existing head is made against the paired table only (DynamoDB re-validates its TableId; S3: nothing).
             self.store.before_grant().await?;
@@ -721,7 +722,9 @@ impl HeadRegister {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
             let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class) }).map_err(Error::Refused)?;
-            let io = Io::new(&*self.store, &key, vec![(stored.ver, r.etag.clone())], r.body.clone());
+            // `mut_attach_first_cas_on_fresh`: a decision made on the caller's earlier read is stamped with a CAS on the version the head holds NOW.
+            let etag = if cfg!(feature = "mut_attach_first_cas_on_fresh") && decided { self.store.get(&key).await?.map_or_else(|| r.etag.clone(), |v| v.etag) } else { r.etag.clone() };
+            let io = Io::new(&*self.store, &key, vec![(stored.ver, etag)], r.body.clone());
             match hk::write(&io, &c).await? { // attach_on: the seize is one CAS on the read's version
                 Written::Landed(o) => {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied seize left no etag" })?;
