@@ -87,6 +87,16 @@ fn a_rollback_deletes_only_its_own_creating_head() {
     assert_eq!(rollback_plan(None, INC), Rb::Keep);
 }
 
+/// `mut_create_retry_adopts_other`: a head at the name is the create's own only when it records the same definition and is not being purged.
+#[test]
+fn a_retry_adopts_only_a_head_with_its_own_definition() {
+    use glidefs_kernels::create_kernel::{retry_of, Retry};
+    assert_eq!(retry_of(HLife::Live, true), Retry::Own);
+    assert_eq!(retry_of(HLife::Creating, true), Retry::Own);
+    assert_eq!(retry_of(HLife::Live, false), Retry::Other, "another writer's volume is refused");
+    assert_eq!(retry_of(HLife::Creating, false), Retry::Other);
+    assert_eq!(retry_of(HLife::Purging, true), Retry::Other, "a head being purged is not adopted");
+}
 /// `mut_exists_retries_put` (liveness, `lemma_a_an_existing_head_is_adopted_and_decided`): a put that found a head at the name adopts it, and the head found is
 /// decided: never put again, never left for want of a decision.
 #[test]

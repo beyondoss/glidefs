@@ -152,7 +152,7 @@ async fn join_upload(
 ) -> Result<()> {
     if let Some(handle) = in_flight {
         let result = handle.await.context("upload task panicked")??;
-        volume_manifest.append_pack(result.chunk_idx, result.pack_id, Some(result.live_blocks));
+        volume_manifest.append_pack(result.chunk_idx, crate::block::pack_ref::PackRef::Chunk(result.pack_id), Some(result.live_blocks));
         stats.packs_uploaded += 1;
         stats.bytes_uploaded += result.pack_size;
         stats.chunks_written += 1;

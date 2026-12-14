@@ -4,6 +4,8 @@ use std::path::PathBuf;
 pub mod bless;
 pub mod gc;
 pub mod handoff_cmd;
+pub mod metastore;
+pub mod orphan;
 pub mod profile;
 pub mod push;
 pub mod server;
@@ -133,6 +135,46 @@ pub enum Commands {
         /// collects nothing else.
         #[arg(long)]
         abandon_bless: Option<String>,
+        /// Operator-driven (DESIGN-v5.1 s9.2 `PoolDrained{pool}`): this pool's volumes are all purged and its packs and snapshots should be
+        /// reclaimed. Releases the total-wipe guard for the named pool, and only while its head register lists no head. Repeatable.
+        #[arg(long = "pool-drained")]
+        pool_drained: Vec<String>,
+        /// This collector's id (DESIGN-v5.1 s5.1): the segment of its pass records `P/gc.pass/{id}/{boot}/{pass}`. Stable across restarts; two
+        /// collectors never share one. Required for a collection run.
+        #[arg(long)]
+        collector_id: Option<String>,
+        /// Write the run's pending-unnamed-pack gauges (`glidefs_gc_pending_unnamed_packs`, `glidefs_gc_pending_unnamed_pack_bytes`; DESIGN-v5.1 s4.6) to this
+        /// Prometheus textfile (node_exporter's textfile collector), atomically (a temp file, then a rename). Written only when every pool's last pass had a
+        /// verdict; otherwise the file is removed, so a stale number is never read as current.
+        #[arg(long)]
+        metrics_file: Option<PathBuf>,
+        /// Operator-driven (s5.4): declare this root's object key LOST (a head `{pool}/h/..` or snapshot that cannot be read). The pass then holds
+        /// every key under that root's own incarnation and goes on without its names. Repeatable. Asserts the root is unservable.
+        #[arg(long)]
+        quarantine: Vec<String>,
+    },
+    /// Heads nothing has written to (leaks of a create that landed after its caller gave up): list them, purge one on the version read.
+    Orphan {
+        /// Config file (storage URL, credentials and `[metastore]`)
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Print every head that was never written, with its holder and class
+        #[arg(long, conflicts_with = "purge")]
+        list: bool,
+        /// Delete this head, conditional on `--ver`: one GET, then a delete that fails if the head moved
+        #[arg(long, requires_all = ["pool", "ver"])]
+        purge: Option<String>,
+        /// The pool of the head to purge
+        #[arg(long)]
+        pool: Option<String>,
+        /// The head version `--list` printed
+        #[arg(long)]
+        ver: Option<u64>,
+    },
+    /// Metadata store operator acts.
+    Metastore {
+        #[command(subcommand)]
+        command: MetastoreCommand,
     },
     /// Profile a blessed base's boot working set (off the bless critical path).
     ///
@@ -180,6 +222,25 @@ pub enum Commands {
         /// Cap on captured blocks.
         #[arg(long, default_value = "200000")]
         max_blocks: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum MetastoreCommand {
+    /// Pair the configured DynamoDB table with this pool's S3 metastore (run once, before the first `glidefs run`).
+    ///
+    /// Writes the pairing sentinel to the table and to the storage URL's `metastore/store.pair`. Idempotent: a re-run on the same pair changes
+    /// nothing, and a re-run after a crash between the two writes completes the missing one. Refuses (non-zero, reason on stderr) a table or pool
+    /// already paired to something else, a pool whose head store is not empty, and a config that is not `backend = "dynamodb"`.
+    Pair {
+        /// Config file (storage URL, credentials and `[metastore]`)
+        #[arg(short, long)]
+        config: PathBuf,
+        /// The FA-operator re-pair instead: rewrite both sentinels with the table's current id and a new E ("the table was restored, I accept the
+        /// loss"; also the way out of a table whose sentinel has no S3 copy). Refuses a pool whose S3 side holds heads, an unreadable or
+        /// other-backend sentinel and a pool with no sentinel at all (that is the plain `pair`); a pair that already matches is left alone.
+        #[arg(long)]
+        repair: bool,
     },
 }
 

@@ -403,7 +403,7 @@ impl V2Harness {
             block_size,
         };
         let content_store =
-            crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+            crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
@@ -412,6 +412,13 @@ impl V2Harness {
         let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
+        // The volume's head, created blank and held at token 0 (a writer that has attached with no token): V_own and V_a.
+        let heads = content_store.heads().unwrap();
+        let blank = volume_manifest.read().serialize().unwrap();
+        match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+            crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
+            _ => panic!("the harness volume already has a head"),
+        }
         Self {
             cache,
             content_store,
@@ -474,6 +481,24 @@ impl V2Harness {
         stats
     }
 
+    /// This writer attaches at token `(g, l)`: the cache holds it durably and the head is seized to it (`enforce_attach_fence`).
+    async fn attach(&self, g: u64, l: u64) {
+        let heads = self.content_store.heads().unwrap();
+        let handle = heads.attach("test", crate::block::fence::compose_token(g, l)).await.unwrap();
+        self.cache.install_held_token(g, l).unwrap();
+        self.cache.set_head(Arc::new(handle)).await;
+    }
+
+    /// Another writer attaches at token `(g, l)` and holds the head: a newer holder when its token is above this writer's.
+    async fn rival(&self, g: u64, l: u64) -> crate::head::HeadHandle {
+        self.content_store.heads().unwrap().attach("test", crate::block::fence::compose_token(g, l)).await.unwrap()
+    }
+
+    /// The head as the store holds it now.
+    async fn stored_head(&self) -> crate::head::Read {
+        self.content_store.heads().unwrap().read("test").await.unwrap().expect("the volume has a head")
+    }
+
     /// Get the volume manifest (in-memory copy).
     fn manifest(&self) -> VolumeManifest {
         self.volume_manifest.read().clone()
@@ -491,6 +516,11 @@ impl V2Harness {
     }
 }
 
+/// The manifest bytes and version a volume's head holds (the volume's manifest is its head's, DESIGN-v5.1 s2).
+async fn stored_manifest(cs: &crate::block::content_store::ContentStore, name: &str) -> Option<(Vec<u8>, Option<String>)> {
+    cs.heads().unwrap().read(name).await.unwrap().map(|r| (r.body.manifest.to_vec(), Some(r.etag)))
+}
+
 /// Sync-time single-attach fence: an incumbent writer at generation 5 that has
 /// been superseded by a newer generation 6 (which seized the S3 manifest) is
 /// FENCED at its next manifest sync — the flush returns `Fenced` and the write
@@ -500,31 +530,18 @@ async fn test_sync_fence_supersedes_incumbent() {
     let h = V2Harness::new().await;
 
     // Incumbent owns generation 5.
-    *h.cache.inner.current_generation.lock() = 5;
+    h.attach(5, 0).await;
 
-    // First flush commits at generation 5; the S3 manifest now carries gen 5.
+    // First flush commits at generation 5; the head now holds token 5.
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
-    assert_eq!(h.manifest().generation, 5, "in-memory manifest stamped gen 5");
+    assert_eq!(h.stored_head().await.head().tok, crate::block::fence::compose_token(5, 0), "the head holds the incumbent's token");
 
-    // A newer generation (6) seizes the S3 manifest out from under us — this is
-    // what node B's attach does. It bumps the generation and the ETag.
-    let (data, etag) = h
-        .content_store
-        .get_manifest("test")
-        .await
-        .unwrap()
-        .expect("manifest exists in S3");
-    let mut s3_vm = VolumeManifest::deserialize(&data).unwrap();
-    assert_eq!(s3_vm.generation, 5);
-    s3_vm.generation = 6;
-    h.content_store
-        .publish_manifest("test", s3_vm.serialize().unwrap(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
-        .await
-        .expect("newer generation seizes the manifest");
+    // A newer generation (6) seizes the head out from under us — this is what node B's attach does.
+    let _b = h.rival(6, 0).await;
 
-    // The incumbent writes more and flushes → its cached ETag is stale, it
-    // re-reads, sees gen 6 > 5, and is FENCED (terminal, not a transient retry).
+    // The incumbent writes more and flushes → its commit is refused (its version is stale), the kernel sees token 6 > 5, and it is FENCED
+    // (terminal, not a transient retry).
     h.cache.write(8192, b"second").unwrap();
     match h.try_flush().await {
         Err(CacheError::Fenced { held, superseded_by }) => {
@@ -548,10 +565,10 @@ async fn test_sync_fence_supersedes_incumbent() {
 #[tokio::test]
 async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
     let h = V2Harness::new().await;
-    h.cache.install_held_token(1, 0).unwrap();
+    h.attach(1, 0).await;
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at token 1 succeeds");
-    assert_eq!(h.manifest().generation, 1);
+    assert_eq!(h.stored_head().await.head().tok, crate::block::fence::compose_token(1, 0));
     let config = h.cache.inner.config.clone();
 
     // kill -9: no shutdown, no save; the process's state is gone, the files stay. (The WAL lock is the process's: release it by dropping.)
@@ -561,30 +578,25 @@ async fn test_a_restarted_writer_recovers_its_token_and_flushes() {
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(cache.held_token(), (1, 0), "the restarted writer holds the token it held");
-    let (data, etag) = content_store.get_manifest("test").await.unwrap().unwrap();
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
-    cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag.clone()));
+    let heads = content_store.heads().unwrap();
+    cache.attach_head(&heads, None).await.expect("a recovered writer re-attaches to its own head");
+    let r = heads.read("test").await.unwrap().unwrap();
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&r.body.manifest).unwrap()));
     cache.write(8192, b"second").unwrap();
     cache.flush_to_s3(&content_store, &pack_index_cache, &vm).await.expect("a recovered writer owns its export and flushes");
 
-    // Down again; a newer holder (token 2) takes the volume meanwhile: the recovered writer is refused, not stamped over it.
+    // Down again; a newer holder (token 2) takes the volume meanwhile: the recovered writer is fenced, not stamped over it.
     drop(cache);
-    let (data, etag) = content_store.get_manifest("test").await.unwrap().unwrap();
-    let mut theirs = VolumeManifest::deserialize(&data).unwrap();
-    theirs.generation = 2;
-    content_store
-        .publish_manifest("test", theirs.serialize().unwrap(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
-        .await
-        .unwrap();
+    heads.attach("test", crate::block::fence::compose_token(2, 0)).await.unwrap();
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert_eq!(cache.held_token(), (1, 0));
-    let (data, etag) = content_store.get_manifest("test").await.unwrap().unwrap();
-    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
-    cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
-    cache.write(16384, b"third").unwrap();
+    cache.attach_head(&heads, None).await.expect("a fenced attach latches, it is not an error");
+    let r = heads.read("test").await.unwrap().unwrap();
+    let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&r.body.manifest).unwrap()));
+    assert!(matches!(cache.write(16384, b"third"), Err(CacheError::Fenced { held: 1, .. })), "writes that can never commit are not acked");
     match cache.flush_to_s3(&content_store, &pack_index_cache, &vm).await {
-        Err(CacheError::Fenced { held: 1, superseded_by: 2 }) => {}
+        Err(CacheError::Fenced { held: 1, .. }) => {}
         other => panic!("expected Fenced, got {other:?}"),
     }
     drop(dir);
@@ -606,28 +618,35 @@ async fn test_a_torn_token_file_fails_the_open() {
 #[tokio::test]
 async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
     let h = V2Harness::new().await;
-    *h.cache.inner.current_generation.lock() = 5;
+    h.attach(5, 0).await;
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
-    // Another writer replaces the manifest, under a lower token, with other bytes.
-    let (data, etag) = h.content_store.get_manifest("test").await.unwrap().unwrap();
-    let mut theirs = VolumeManifest::deserialize(&data).unwrap();
-    theirs.generation = 4;
+    // Another writer replaces the head, under a lower token, with other bytes.
+    let r = h.stored_head().await;
+    let mut theirs = VolumeManifest::deserialize(&r.body.manifest).unwrap();
     theirs.prefetch_len = Some(7);
-    let theirs_bytes = theirs.serialize().unwrap();
-    h.content_store
-        .publish_manifest("test", theirs_bytes.clone(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
-        .await
-        .unwrap();
+    let theirs_bytes = Bytes::from(theirs.serialize().unwrap());
+    let mut head = r.head().clone();
+    head.tok = crate::block::fence::compose_token(4, 0);
+    head.ver += 1;
+    head.manifest = glidefs_kernels::head_kernel::Manifest::Inline(crate::head::content_id(&theirs_bytes));
+    let body = crate::head::Body { def: r.body.def.clone(), manifest: theirs_bytes.clone(), ..Default::default() };
+    let key = crate::head::key_of("test");
+    let ms = crate::metastore::objects::ObjectMetaStore::new(
+        Arc::clone(h.content_store.object_store()),
+        Arc::new(crate::metastore::StoreCondDelete(Arc::clone(h.content_store.object_store()))),
+        object_store::path::Path::from(h.content_store.base_path()),
+    );
+    use crate::metastore::MetaStore;
+    ms.put_if(&key, &r.etag, crate::head::encode(&head, &body)).await.unwrap();
 
     h.cache.write(8192, b"second").unwrap();
     match h.try_flush().await {
-        Err(CacheError::ContentStore(crate::block::content_store::ContentStoreError::PreconditionFailed(_))) => {}
+        Err(CacheError::ContentStore(_)) | Err(CacheError::Fenced { .. }) => {}
         other => panic!("expected a conflict, got {other:?}"),
     }
-    let (after, _) = h.content_store.get_manifest("test").await.unwrap().unwrap();
-    assert_eq!(after, theirs_bytes, "the other writer's version is not replaced");
+    assert_eq!(&h.stored_head().await.body.manifest[..], &theirs_bytes[..], "the other writer's version is not replaced");
     assert!(matches!(h.cache.write(16384, b"third"), Err(CacheError::Fenced { .. })), "writes that can never commit are no longer acked");
 }
 
@@ -667,7 +686,7 @@ impl object_store::ObjectStore for LostReplyStore {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
-        let manifest_update = location.as_ref().contains("manifests/") && matches!(opts.mode, object_store::PutMode::Update(_));
+        let manifest_update = location.as_ref().contains("/h/") && matches!(opts.mode, object_store::PutMode::Update(_));
         if manifest_update && self.down.load(Ordering::SeqCst) {
             if !self.landed_once.swap(true, Ordering::SeqCst) {
                 self.inner.put_opts(location, payload, opts).await?;
@@ -686,7 +705,7 @@ impl object_store::ObjectStore for LostReplyStore {
     async fn get_opts(&self, location: &object_store::path::Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
         // The connection is down for reads too: the writer cannot re-read after the lost reply to learn that its PUT landed
         // (`manifest_publish::on_ambiguous` would adopt it), so the flush fails and pass 2 meets its own landed bytes through the refusal.
-        if location.as_ref().contains("manifests/") && self.down.load(Ordering::SeqCst) {
+        if location.as_ref().contains("/h/") && self.down.load(Ordering::SeqCst) {
             return Err(object_store::Error::Generic { store: "LostReplyStore", source: "connection down".into() });
         }
         self.inner.get_opts(location, options).await
@@ -733,7 +752,7 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
         landed_once: std::sync::atomic::AtomicBool::new(false),
     });
     let h = V2Harness::with_store(1024 * 1024, 4096, Arc::clone(&store) as Arc<dyn object_store::ObjectStore>).await;
-    *h.cache.inner.current_generation.lock() = 5;
+    h.attach(5, 0).await;
 
     h.cache.write(0, &[0xA1; 4096]).unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
@@ -750,46 +769,41 @@ async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     h.cache.write(8192, &[0xC3; 4096]).unwrap();
     h.try_flush().await.expect("pass 2 rebases onto the writer's own landed manifest and publishes");
     assert_eq!(h.cache.dirty_block_count(), 0, "every dirty block is flushed");
-    let (stored, _) = h.content_store.get_manifest("test").await.unwrap().unwrap();
-    assert_eq!(stored, h.manifest().serialize().unwrap(), "the store holds B2: the manifest naming every flushed block");
+    let stored = h.stored_head().await.body.manifest;
+    assert_eq!(&stored[..], &h.manifest().serialize().unwrap()[..], "the store holds B2: the manifest naming every flushed block");
     for (i, byte) in [(0u64, 0xA1u8), (1, 0xB2), (2, 0xC3)] {
         assert_eq!(&h.read(i * 4096, 4096).await[..], &[byte; 4096][..], "block {i} reads back");
     }
     h.cache.write(12288, &[0xD4; 4096]).expect("the owner is not fenced: writes are still acked");
 }
 
-/// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no
-/// atomic-flush manifest sync) used to PUT the manifest through the bare
-/// `flush_to_s3` path and surface a raw ETag `PreconditionFailed` -- an
-/// evacuated source's release-time drain looked like a storage fault. It must
-/// classify as `Fenced` exactly like the dirty path, and must not write.
+/// The drain of an IDLE superseded writer (no dirty blocks, so no packs and no manifest change) commits nothing (T7.2, `head_kernel::commit_needed`):
+/// it owes nothing, so it cannot learn that it was fenced, and it must not write. A DIRTY writer still hears `Fenced` (the second half). Before T7.2
+/// the idle drain PUT the manifest unconditionally and surfaced a raw ETag `PreconditionFailed`, then `Fenced`.
 #[tokio::test]
-async fn test_idle_drain_of_superseded_writer_is_fenced() {
+async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     let h = V2Harness::new().await;
-    *h.cache.inner.current_generation.lock() = 5;
+    h.attach(5, 0).await;
     h.cache.write(0, b"first").unwrap();
     h.try_flush().await.expect("first flush at gen 5 succeeds");
 
-    let (data, etag) = h.content_store.get_manifest("test").await.unwrap().unwrap();
-    let mut s3_vm = VolumeManifest::deserialize(&data).unwrap();
-    s3_vm.generation = 6;
-    let newer = s3_vm.serialize().unwrap();
-    h.content_store
-        .publish_manifest("test", newer.clone(), &crate::block::content_store::ManifestSeen::read(true, etag), 0)
-        .await
-        .expect("newer generation seizes the manifest");
+    let before = h.stored_head().await;
+    // A newer generation seizes the head.
+    let _b = h.rival(6, 0).await;
 
-    // No new writes: nothing dirty, nothing to upload.
+    // No new writes: nothing dirty, nothing to upload, nothing to commit.
+    h.try_flush().await.expect("an idle drain owes nothing and is not refused");
+    h.try_flush().await.expect("repeatable");
+    let after = h.stored_head().await;
+    assert_eq!(after.body, before.body, "superseded writer must not write");
+
+    // A write makes it owe blocks, and then the fence is heard, as it always was.
+    h.cache.write(4096, b"second").unwrap();
     match h.try_flush().await {
-        Err(CacheError::Fenced { held, superseded_by }) => {
-            assert_eq!((held, superseded_by), (5, 6));
-        }
-        other => panic!("expected Fenced from an idle drain, got {other:?}"),
+        Err(CacheError::Fenced { held, superseded_by }) => assert_eq!((held, superseded_by), (5, 6)),
+        other => panic!("expected Fenced from a dirty drain, got {other:?}"),
     }
-    // Repeatable, and the new owner's manifest is byte-identical.
-    assert!(matches!(h.try_flush().await, Err(CacheError::Fenced { .. })));
-    let (after, _) = h.content_store.get_manifest("test").await.unwrap().unwrap();
-    assert_eq!(&after[..], &newer[..], "superseded writer must not write");
+    assert_eq!(h.stored_head().await.body, before.body, "superseded writer must not write");
 }
 
 #[tokio::test]
@@ -1374,7 +1388,7 @@ async fn test_concurrent_flush_and_writes() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-conc",
     ));
@@ -1387,6 +1401,7 @@ async fn test_concurrent_flush_and_writes() {
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
 
     // Seed some initial dirty blocks
     for i in 0u8..10 {
@@ -1537,7 +1552,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-converge",
     ));
@@ -1550,6 +1565,7 @@ async fn test_concurrent_flush_write_s3_convergence() {
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
 
     // Seed blocks with initial data
     for i in 0u8..10 {
@@ -1791,7 +1807,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
         block_size: 4096,
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = Arc::new(crate::block::content_store::ContentStore::new(
+    let content_store = Arc::new(crate::block::content_store::ContentStore::new_for_test(
         Arc::clone(&object_store),
         "test-crc32-conc",
     ));
@@ -1804,6 +1820,7 @@ async fn test_crc32_concurrent_writes_never_false_corruption() {
 
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = Arc::new(cache.finish_recovery().await.unwrap());
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
 
     // Seed blocks with initial data.
     for i in 0u8..10 {
@@ -1955,7 +1972,7 @@ impl BottomlessHarness {
             };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store =
-            crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+            crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
         let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size,
@@ -1964,6 +1981,7 @@ impl BottomlessHarness {
         let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = cache.finish_recovery().await.unwrap();
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
         Self {
             cache,
             content_store,
@@ -2536,7 +2554,7 @@ async fn test_bottomless_clean_cache_warming() {
     };
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let content_store =
-        crate::block::content_store::ContentStore::new(object_store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -2548,6 +2566,7 @@ async fn test_bottomless_clean_cache_warming() {
         Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
 
     // Write 3 non-zero blocks
     for i in 0u8..3 {
@@ -2745,7 +2764,7 @@ async fn test_bottomless_flush_failure_recovery() {
     let config = bottomless_config(dir.path());
     let failing_store: Arc<dyn object_store::ObjectStore> = Arc::new(AlwaysFailStore);
     let content_store =
-        crate::block::content_store::ContentStore::new(failing_store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(failing_store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -3609,7 +3628,7 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
     });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
     let content_store =
-        crate::block::content_store::ContentStore::new(store, "test-bucket");
+        crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         1024 * 1024,
@@ -3618,6 +3637,7 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
 
     // Write 3 blocks.
     for i in 0u8..3 {
@@ -3702,7 +3722,7 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     #[async_trait]
     impl ObjStore for ManifestToggleStore {
         async fn put_opts(&self, p: &object_store::path::Path, d: PutPayload, o: PutOptions) -> ObjectStoreResult<PutResult> {
-            if self.fail.load(Ordering::Relaxed) && p.as_ref().contains("manifests/") {
+            if self.fail.load(Ordering::Relaxed) && p.as_ref().contains("/h/") {
                 Err(object_store::Error::Generic { store: "ManifestToggleStore", source: "fail".into() })
             } else {
                 self.inner.put_opts(p, d, o).await
@@ -3733,13 +3753,20 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
-    let toggle = Arc::new(ManifestToggleStore { inner: InMemory::new(), fail: AtomicBool::new(true) });
+    let toggle = Arc::new(ManifestToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
+    let heads = content_store.heads().unwrap();
+    let blank = volume_manifest.read().serialize().unwrap();
+    match heads.create_unheld("test", 0, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.unwrap() {
+        crate::head::Created::Created(handle) => cache.set_head(Arc::new(handle)).await,
+        _ => panic!("fresh volume"),
+    }
+    toggle.fail.store(true, Ordering::Relaxed);
     for i in 0u8..3 {
         cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
     }
@@ -3748,7 +3775,7 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     for round in 0..2 {
         let r = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await;
         assert!(r.is_err(), "round {round}: the manifest PUT fails, so the flush fails");
-        let stored_packs: usize = match content_store.get_manifest("test").await.unwrap() {
+        let stored_packs: usize = match stored_manifest(&content_store, "test").await {
             Some((data, _)) => VolumeManifest::deserialize(&data).unwrap().chunks.values().map(|e| e.packs.len()).sum(),
             None => 0,
         };
@@ -3769,7 +3796,7 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
         .await
         .expect("the flush lands once the manifest PUT does");
     assert!(!cache.manifest_ahead(&volume_manifest));
-    let (data, _) = content_store.get_manifest("test").await.unwrap().expect("the manifest is stored");
+    let (data, _) = stored_manifest(&content_store, "test").await.expect("the manifest is stored");
     let stored = VolumeManifest::deserialize(&data).unwrap();
     assert_eq!(stored.chunks, volume_manifest.read().chunks, "the stored manifest names every pack the in-memory one does");
     for i in 0usize..3 {
@@ -3840,7 +3867,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
     let config = bottomless_config(dir.path());
     let toggle = Arc::new(ToggleStore { inner: InMemory::new(), fail: AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let clean_cache = crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024);
@@ -3848,6 +3875,7 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
 
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
     for i in 0u8..3 {
         cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
     }
@@ -4230,7 +4258,7 @@ async fn publish_flush_fails_on_unexplained_crc_skip() {
     );
     assert_eq!(h.cache.dirty_block_count(), 1, "skipped block stays dirty");
     assert!(
-        h.content_store.list_snapshots(&h.cache.inner().export_name).await.unwrap().is_empty(),
+        h.content_store.list_snapshots(&h.cache.inner().export_name, 0x7e57u128).await.unwrap().is_empty(),
         "nothing published"
     );
 }
@@ -4337,7 +4365,7 @@ impl CrashDir {
         let dir = TempDir::new().unwrap();
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         Self {
-            content_store: crate::block::content_store::ContentStore::new(object_store, "test-bucket"),
+            content_store: crate::block::content_store::ContentStore::new_for_test(object_store, "test-bucket"),
             pack_index_cache: Arc::new(PackIndexCache::open(dir.path()).await.unwrap()),
             volume_manifest: Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
                 1024 * 1024,
@@ -4349,7 +4377,9 @@ impl CrashDir {
 
     async fn open(&self) -> WriteCache<Active> {
         let cache = WriteCache::<Initializing>::open(test_config(self.dir.path())).unwrap();
-        cache.finish_recovery().await.unwrap()
+        let cache = cache.finish_recovery().await.unwrap();
+        cache.hold_blank_head(&self.content_store, &self.volume_manifest).await;
+        cache
     }
 
     /// After a crash: block `idx` holds `byte`, is DIRTY, and a flush uploads it.
@@ -5180,10 +5210,11 @@ fn the_counter_kernel_names_the_block_phases() {
 async fn lifecycle_cache(dir: &Path, n: u8) -> (WriteCache<Active>, V2Parts) {
     let config = bottomless_config(dir);
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
     for i in 0..n {
         cache.write(i as u64 * 4096, &vec![i + 0x31; 4096]).unwrap();
     }
@@ -5284,10 +5315,11 @@ async fn test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded() 
     let config = bottomless_config(dir.path());
     let failing = Arc::new(FailingStore { inner: InMemory::new(), fail: std::sync::atomic::AtomicBool::new(false) });
     let store: Arc<dyn object_store::ObjectStore> = failing.clone();
-    let content_store = crate::block::content_store::ContentStore::new(store, "test-bucket");
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
     let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
     for i in 0u8..3 {
         cache.write(i as u64 * 4096, &vec![i + 0xA0; 4096]).unwrap();
     }
@@ -5674,4 +5706,255 @@ async fn a_materialization_takes_its_steps_in_the_kernels_order() {
     claim.set_phase_for_test(Aph::Fetched);
     assert!(matches!(claim.advance(MEv::Claim), Err(CacheError::MaterializationOrder)), "a claim after the fetch pins a stale pre-image");
     claim.advance(MEv::Land).unwrap();
+}
+
+/// A volume's flush names its pack `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1, s3.1): the key parses back through `key_grammar`, the
+/// manifest it publishes names that ref, and the next flush is the next slot.
+#[tokio::test]
+async fn a_flush_names_its_pack_at_the_next_slot_of_the_held_token() {
+    use crate::block::pack_ref::PackRef;
+    use glidefs_kernels::key_grammar::{Fam, parse};
+    let h = V2Harness::new().await;
+    h.attach(3, 2).await;
+    let tok = crate::block::fence::compose_token(3, 2);
+    let inc = h.stored_head().await.head().inc;
+    h.cache.write(0, b"first").unwrap();
+    h.flush().await;
+    h.cache.write(4096, b"second").unwrap();
+    h.flush().await;
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 2);
+    for (pack, seq) in packs.iter().zip([1u64, 2]) {
+        let PackRef::Vol { src, seq: s, .. } = pack else { panic!("a volume pack is a p/ ref: {pack}") };
+        assert_eq!((&*src.vol, src.inc, src.tok, *s), ("test", inc, tok, seq));
+        let key = pack.key("test-bucket", 0);
+        let parsed = parse(b"test-bucket", b"db", key.as_bytes());
+        assert!(matches!(parsed.fam, Fam::Pack), "{key}");
+        assert!(h.content_store.head_chunk_pack(0, *pack).await.unwrap(), "the pack is stored at {key}");
+    }
+}
+
+/// A dead same-token predecessor's one last commit lands after this writer attached (`SlotLost`, s4.3): this writer's pack sits at a slot the
+/// head has passed, so the flush fails as `SlotLost` (not as a fence: the writer is not halted), the in-memory manifest is rebuilt from the
+/// stored head, the blocks are re-staged, and the next flush names its pack at the slot after the predecessor's and commits. No acknowledged
+/// write of either writer is lost: the stored manifest names the predecessor's pack and this writer's.
+#[tokio::test]
+async fn a_slot_lost_flush_rebuilds_from_the_stored_head_and_restages_at_the_next_slot() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    let peer = h.rival(0, 0).await;
+    let inc = h.stored_head().await.head().inc;
+    // The predecessor's last flush: its pack (one block, 100) at slot 1 of the shared token, stored and named by its commit.
+    let their_data = vec![0x77u8; 4096];
+    let their_blocks = vec![(crate::block::block_map::blake3_128(&their_data), 100u32, Bytes::from(crate::block::block_map::lz4_compress(&their_data)))];
+    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&their_blocks));
+    h.content_store.put_volume_pack(theirs, &their_blocks, 4096).await.unwrap();
+    let mut m = h.manifest();
+    m.append_pack(0, theirs, None);
+    let (head, _) = peer.current().await;
+    let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
+    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    // This writer's flush: its pack is named at slot 1, which the head has passed.
+    h.cache.write(4096, b"mine").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::SlotLost { restage }) => assert_eq!(restage, vec![1], "the one block this pass claimed (block 1) is re-staged: its pack is unnamed by the stored head"),
+        other => panic!("expected SlotLost, got {other:?}"),
+    }
+    assert_eq!(h.stored_head().await.head().published, 1, "nothing of this pass was published");
+    assert_eq!(h.manifest().chunks[&0].packs, vec![theirs], "the manifest is the stored head's: the predecessor's pack, none of this pass's");
+    assert_eq!(h.cache.dirty_block_count(), 1, "the block is given back to the flush");
+    // Eviction needs a head that names the block's data: the stored head names none of this writer's packs, so the block is still on the SSD.
+    assert_eq!(h.cache.inner.state_map.get(1), SparseBlockState::DIRTY, "an unnamed block is never evicted");
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "and still readable");
+    // The next flush names its pack at slot 2 and commits.
+    h.flush().await;
+    let stored = h.stored_head().await;
+    assert_eq!(stored.head().published, 2);
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 2);
+    assert_eq!(packs[0], theirs);
+    let PackRef::Vol { seq, .. } = packs[1] else { panic!("a volume pack: {}", packs[1]) };
+    assert_eq!(seq, 2, "the slot after the predecessor's commit");
+    assert_eq!(crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest).unwrap().chunks[&0].packs, packs);
+    assert_eq!(h.cache.dirty_block_count(), 0);
+    assert_eq!(h.cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT, "evicted only once the committed head names its pack");
+    assert!(h.content_store.head_chunk_pack(0, packs[1]).await.unwrap(), "and that pack is stored");
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+    assert_eq!(h.read(100 * 4096, 4096).await.as_ref(), their_data.as_slice(), "the predecessor's acknowledged write is kept");
+}
+
+/// A block the stored head already names (the predecessor flushed the same bytes at the same slot: one key) is durable: `restage_plan` does not
+/// re-stage it (`mut_restage_everything` does), the failed pass gives back nothing, and the next pass settles the block without losing it.
+#[tokio::test]
+async fn a_slot_lost_flush_does_not_restage_a_block_the_stored_head_names() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    h.cache.set_compression_level(1);
+    let peer = h.rival(0, 0).await;
+    let inc = h.stored_head().await.head().inc;
+    let mut data = vec![0u8; 4096];
+    data[..4].copy_from_slice(b"mine");
+    let blocks = vec![(crate::block::block_map::blake3_128(&data), 1u32, Bytes::from(crate::block::block_map::compress_block(&data, 1)))];
+    let theirs = PackRef::vol("test", inc, 0, 1, crate::block::pack::content_pack_id(&blocks));
+    h.content_store.put_volume_pack(theirs, &blocks, 4096).await.unwrap();
+    let mut m = h.manifest();
+    m.append_pack(0, theirs, None);
+    let (head, _) = peer.current().await;
+    let keys = crate::head::new_pack_keys("test", &head, [theirs].iter());
+    peer.commit(crate::head::Commit { manifest: m.serialize().unwrap().into(), held: 0, cut: false, keys }).await.unwrap();
+    h.cache.write(4096, b"mine").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::SlotLost { restage }) => assert!(restage.is_empty(), "the stored head names this block's pack: {restage:?}"),
+        other => panic!("expected SlotLost, got {other:?}"),
+    }
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+    h.flush().await;
+    assert_eq!(h.cache.dirty_block_count(), 0);
+    assert_eq!(h.cache.syncing_block_count(), 0, "the next pass settled the block");
+    assert_eq!(h.manifest().chunks[&0].packs, vec![theirs]);
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine");
+}
+
+/// A `SlotLost` whose stored manifest cannot be read: the head handle adopted it, the manifest was not rebuilt, so the pass fails as
+/// `SlotLostUnreadable` (never retried in place against the old manifest), the writer is fenced, and nothing more is committed.
+#[tokio::test]
+async fn a_slot_lost_with_an_unreadable_stored_manifest_fences_and_commits_nothing() {
+    let h = V2Harness::new().await;
+    let peer = h.rival(0, 0).await;
+    let (head, _) = peer.current().await;
+    peer.commit(crate::head::Commit { manifest: Bytes::from_static(b"not a manifest"), held: 0, cut: false, keys: vec![] }).await.unwrap();
+    let _ = head;
+    let before = h.stored_head().await.head().ver;
+    h.cache.write(4096, b"mine").unwrap();
+    let unreadable_before = crate::block::content_store::slot_lost_unreadable();
+    assert!(matches!(h.try_flush().await, Err(CacheError::SlotLostUnreadable(_))));
+    assert!(crate::block::content_store::slot_lost_unreadable() > unreadable_before, "the unreadable manifest is counted");
+    assert!(h.cache.inner.fenced.load(std::sync::atomic::Ordering::Acquire), "the writer is fenced");
+    assert_eq!(h.stored_head().await.head().ver, before, "nothing was committed on the old manifest");
+    assert_eq!(h.read(4096, 4).await.as_ref(), b"mine", "the write is still on the SSD");
+}
+
+/// With no V_own to name a pack under, a flush uploads nothing and says so.
+#[tokio::test]
+async fn a_flush_without_a_pack_slot_fails_loudly_and_uploads_nothing() {
+    let store = Arc::new(InMemory::new());
+    let h = V2Harness::with_store(1024 * 1024, 4096, store.clone()).await;
+    *h.cache.inner.pack_slot.lock() = None;
+    *h.cache.inner.head.lock() = None;
+    h.cache.write(0, b"x").unwrap();
+    match h.try_flush().await {
+        Err(CacheError::NoPackSlot) => {}
+        other => panic!("expected NoPackSlot, got {other:?}"),
+    }
+    use futures::TryStreamExt;
+    use object_store::ObjectStore as _;
+    let keys: Vec<_> = store.list(None).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|m| !m.location.as_ref().contains("/h/")).collect();
+    assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
+}
+
+/// A writer whose held token is not the head's names nothing, whatever the slot: the flush fails and uploads nothing.
+#[tokio::test]
+async fn a_flush_whose_token_is_not_the_heads_uploads_nothing() {
+    let store = Arc::new(InMemory::new());
+    let h = V2Harness::with_store(1024 * 1024, 4096, store.clone()).await;
+    // The cache holds (3,2) but its head handle is at the harness's token 0: the head's token is not the held one.
+    h.cache.install_held_token(3, 2).unwrap();
+    h.cache.write(0, b"x").unwrap();
+    assert!(matches!(h.try_flush().await, Err(CacheError::NoPackSlot)));
+    use futures::TryStreamExt;
+    use object_store::ObjectStore as _;
+    let keys: Vec<_> = store.list(None).try_collect::<Vec<_>>().await.unwrap().into_iter().filter(|m| !m.location.as_ref().contains("/h/")).collect();
+    assert!(keys.is_empty(), "nothing was uploaded: {keys:?}");
+}
+
+/// A cache that writes a base image (bless, OCI import) names its packs `chunks/{idx:04}/{id:016x}.pack`, never `p/` (layout v5.1 s1), and
+/// they are stored there.
+#[tokio::test]
+async fn a_base_writing_cache_stores_chunks_packs() {
+    use crate::block::pack_ref::PackRef;
+    let h = V2Harness::new().await;
+    h.cache.write_base_packs();
+    h.cache.write(0, b"base block").unwrap();
+    h.flush().await;
+    let packs = h.manifest().chunks[&0].packs.clone();
+    assert_eq!(packs.len(), 1);
+    let PackRef::Chunk(id) = packs[0] else { panic!("a base's pack is a chunks/ ref: {}", packs[0]) };
+    let key = packs[0].key("test-bucket", 0);
+    assert_eq!(key, format!("test-bucket/chunks/0000/{id:016x}.pack"));
+    assert!(h.content_store.head_chunk_pack(0, packs[0]).await.unwrap(), "stored at {key}");
+}
+
+/// An object store that counts its PUTs and DELETEs by key, over an in-memory one: the requests of one flush, as the bill sees them.
+#[derive(Debug, Default)]
+struct PutCounter {
+    inner: InMemory,
+    puts: parking_lot::Mutex<Vec<String>>,
+    deletes: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Display for PutCounter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PutCounter")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for PutCounter {
+    async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+        self.puts.lock().push(l.to_string());
+        self.inner.put_opts(l, p, o).await
+    }
+    async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.puts.lock().push(l.to_string());
+        self.inner.put_multipart_opts(l, o).await
+    }
+    async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(l, o).await
+    }
+    async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
+        self.deletes.fetch_add(1, Ordering::Relaxed);
+        self.inner.delete(l).await
+    }
+    fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.copy(a, b).await
+    }
+    async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(a, b).await
+    }
+}
+
+/// DESIGN-v5.1 s11: a flush of N dirty chunks is N pack PUTs and one head CAS, W(N+1): no pending-publish marker, no claim, no manifest object. The
+/// requests are counted at the store, by key family.
+#[tokio::test]
+async fn a_flush_of_n_chunks_is_n_pack_puts_and_one_head_cas() {
+    const N: usize = 3;
+    let chunk = crate::block::volume_manifest::DEFAULT_CHUNK_SIZE;
+    let store = Arc::new(PutCounter::default());
+    let h = V2Harness::with_store(chunk * N as u64, 4096, store.clone()).await;
+    for c in 0..N as u64 {
+        h.cache.write(c * chunk, &[0xD0 + c as u8; 4096]).unwrap();
+    }
+    let (puts_before, deletes_before) = (store.puts.lock().len(), store.deletes.load(Ordering::Relaxed));
+    h.flush().await;
+    let puts: Vec<String> = store.puts.lock()[puts_before..].to_vec();
+    let packs = puts.iter().filter(|k| k.contains("/p/")).count();
+    let heads = puts.iter().filter(|k| k.contains("/h/")).count();
+    assert_eq!((packs, heads, puts.len()), (N, 1, N + 1), "N pack PUTs and one head CAS, nothing else: {puts:?}");
+    assert_eq!(store.deletes.load(Ordering::Relaxed), deletes_before, "no marker or claim to delete: {puts:?}");
+    assert_eq!(h.stored_head().await.head().published, 1);
+}
+
+/// A slot-lost failure is never retried in place by the publish loop, whichever arm would otherwise catch it.
+#[test]
+fn a_slot_lost_publish_error_never_retries_in_place() {
+    use super::flush::publish_error_retries_in_place as retries;
+    assert!(!retries(&CacheError::SlotLost { restage: vec![1] }));
+    assert!(!retries(&CacheError::SlotLostUnreadable("x".into())));
+    assert!(retries(&CacheError::NoPackSlot));
 }

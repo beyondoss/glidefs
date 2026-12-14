@@ -72,7 +72,7 @@ mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn crate::block::cache::BlockCache> =
             Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());

@@ -47,7 +47,7 @@ impl BenchHarness {
             block_size: BLOCK_SIZE,
         };
 
-        let content_store = ContentStore::new(Arc::clone(&s3), "bench");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3), "bench");
         let volume_manifest = Arc::new(RwLock::new(
             VolumeManifest::new(device_size, BLOCK_SIZE as u32),
         ));
@@ -55,6 +55,13 @@ impl BenchHarness {
 
         let cache = WriteCache::open(config).expect("Failed to open cache");
         let cache = cache.skip_recovery_for_test();
+        // A flush names its packs under the head this writer holds (layout v5.2): create the volume's blank head first. A scoped thread, so
+        // this works whether or not the caller is inside a runtime.
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(cache.hold_blank_head(&content_store, &volume_manifest));
+            });
+        });
 
         Self {
             cache,

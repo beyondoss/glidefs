@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""gate-correspondence.py <tree> [--self-test]: DESIGN-v5.2-delta rule 6.3 (models/CORRESPONDENCE.md).
+Every model transition (a `Site::X` a model names in models/src or models/tests) has exactly one row in models/CORRESPONDENCE.md, and each row
+is exactly one production transition (a distinct `file:line`). Red when:
+  NO-ROW      a Site a model names is not in `ALL` (models/src/correspondence.rs) or has no row in the doc
+  ORPHAN-ROW  a row (or an `ALL` entry) no model names, or an enum variant missing from `ALL`
+  SHARED-LINE two rows name the same production line (two transitions, one site)
+  STALE-DOC   the doc's row set differs from `ALL`
+The anchor text and line numbers are checked by `cargo test -p glidefs-models --test correspondence` (it renders the doc); this gate is the
+set check that needs no build."""
+import sys, os, re, subprocess
+sys.dont_write_bytecode = True
+if "--self-test" in sys.argv:
+    sys.exit(subprocess.call(["bash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-gate-correspondence.sh")]))
+tree = sys.argv[1]
+rd = lambda f: open(os.path.join(tree, f), errors="replace").read()
+corr = rd("models/src/correspondence.rs")
+enum = re.search(r"pub enum Site \{(.*?)\n\}", corr, re.S).group(1)
+variants = set(re.findall(r"^\s+([A-Z][A-Za-z0-9]*),", re.sub(r"//[^\n]*", "", enum), re.M))
+allb = re.search(r"pub const ALL: &\[Site\] = &\{(.*?)\n\};", corr, re.S).group(1)
+all_sites = set(re.findall(r"\b([A-Z][A-Za-z0-9]*)\b", re.sub(r"use Site::\*;", "", allb)))
+used = set()
+for d in ("models/src", "models/tests"):
+    for f in sorted(os.listdir(os.path.join(tree, d))):
+        if f.endswith(".rs") and f != "correspondence.rs":
+            used |= set(re.findall(r"\bSite::([A-Z][A-Za-z0-9]*)", rd(f"{d}/{f}")))
+rows = re.findall(r"^\| `([A-Za-z0-9]+)` \|.*\| `([^`:]+:\d+)` \|$", rd("models/CORRESPONDENCE.md"), re.M)
+doc = {n for n, _ in rows}
+bad = []
+for n in sorted(used - variants): bad.append(f"NO-ROW {n}: named by a model, not a Site variant")
+for n in sorted((used & variants) - all_sites): bad.append(f"NO-ROW {n}: named by a model, not in correspondence::ALL")
+for n in sorted(used - doc): bad.append(f"NO-ROW {n}: named by a model, no row in models/CORRESPONDENCE.md")
+for n in sorted(variants - all_sites): bad.append(f"ORPHAN-ROW {n}: a Site variant missing from correspondence::ALL")
+for n in sorted(all_sites - used): bad.append(f"ORPHAN-ROW {n}: in ALL, named by no model")
+for n in sorted(doc ^ all_sites): bad.append(f"STALE-DOC {n}: the doc and ALL disagree")
+by = {}
+for n, site in rows: by.setdefault(site, []).append(n)
+for site, ns in sorted(by.items()):
+    if len(ns) > 1: bad.append(f"SHARED-LINE {site}: {', '.join(ns)} (one production transition per row)")
+if bad:
+    print("\n".join(bad)); print(f"gate-correspondence RED ({len(bad)})"); sys.exit(1)
+print(f"gate-correspondence OK ({len(rows)} rows, {len(used)} model sites)")

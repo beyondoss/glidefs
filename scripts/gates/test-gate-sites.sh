@@ -85,6 +85,27 @@ git commit -qam "list old debt"
 sed -i 's|delete(&m)|delete(\&other)|' glidefs/src/a.rs
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' && echo "green (documented key limit): a changed argument in the same fn/kind/count is not seen" || { echo "FAIL: key limit changed; update the docstring"; exit 1; }
 git checkout -q -- .
+# pass-through and kernel-performer effect sites (the two narrow gate exceptions)
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'impl Store for W {\n  async fn delete(&self, loc: &Path) -> R {\n    // forwarded\n    self.inner.delete(loc).await\n  }\n}\n' > glidefs/src/p.rs
+git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a pure pass-through must not be a site"; exit 1; }; echo "green ok: pass-through"
+printf 'impl Store for W {\n  async fn delete(&self, loc: &Path) -> R {\n    self.inner.delete(loc).await?;\n    log();\n    Ok(())\n  }\n}\n' > glidefs/src/p.rs
+git add -A; red "pass-through with an extra statement" 'NEW-SITE glidefs/src/p.rs.*store_delete'
+printf 'impl Store for W {\n  async fn copy(&self, a: &Path, b: &Path) -> R {\n    self.inner.delete(b, a).await\n  }\n}\n' > glidefs/src/p.rs
+git add -A; red "pass-through with another method name" 'NEW-SITE glidefs/src/p.rs.*store_delete'
+printf 'impl Store for W {\n  async fn delete_stream(&self, a: S, b: S) -> R {\n    self.inner.delete_stream(b, a).await\n  }\n}\n' > glidefs/src/p.rs
+git add -A; red "pass-through with swapped args" 'NEW-SITE glidefs/src/p.rs.*store_delete'
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'pub struct Decided;\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs
+printf 'Decided\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt
+printf 'fn perform(s: &S, d: &Decided) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
+git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer of a listed kernels/src type must be guarded"; exit 1; }; echo "green ok: kernel performer"
+printf 'fn perform(s: &S, d: &Other) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
+git add -A; red "performer of an unlisted type" 'NEW-SITE glidefs/src/q.rs.*store_delete'
+printf 'pub struct Elsewhere;\n' > glidefs/src/types.rs
+printf 'Elsewhere\tdec::decide\tdefined outside kernels so it must not count\n' > scripts/gates/performer-types.txt
+printf 'fn perform(s: &S, d: &Elsewhere) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
+git add -A; red "listed type defined outside kernels/src" 'NEW-SITE glidefs/src/q.rs.*store_delete'
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
 # a base whose sites cannot be scanned fails closed (BAD-BASE, never a pass): its tree lists a source file whose blob is gone

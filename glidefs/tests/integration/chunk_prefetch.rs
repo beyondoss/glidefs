@@ -35,7 +35,7 @@ async fn test_prefetch_chunk_metas_cold_start() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -73,9 +73,6 @@ async fn test_prefetch_chunk_metas_cold_start() {
     // Drain to S3 (creates chunks/ and manifests/)
     router1.drain_all().await;
 
-    // Save export config so router2 can discover it
-    router1.save_export(&config).await.unwrap();
-
     // Shut down router1
     drop(router1);
 
@@ -95,21 +92,15 @@ async fn test_prefetch_chunk_metas_cold_start() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
     .unwrap();
 
-    // Discover and recover exports from S3 (loads VolumeManifests)
-    let discovered = router2.discover_exports().await.unwrap();
-    assert_eq!(discovered.len(), 1, "should discover 1 export");
-    for export_config in discovered {
-        router2
-            .create_export(export_config, false, None, None)
-            .await
-            .unwrap();
-    }
+    // Recover the export from its head (the definition rides in it; the pool is the caller's record)
+    let export_config = router2.read_definition("vm1", "vm1").await.unwrap().expect("the head holds the definition");
+    router2.create_export(export_config, false, None, None).await.unwrap();
 
     // Prefetch chunk metas — should fetch from S3 since cache dir is fresh
     let prefetched = router2.prefetch_chunk_metas().await;
@@ -162,7 +153,7 @@ async fn test_prefetch_empty_router() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await

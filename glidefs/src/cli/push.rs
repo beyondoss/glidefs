@@ -53,7 +53,13 @@ pub async fn run_push(
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Load target manifest from S3 ---
     info!(manifest = %manifest_name, "loading volume manifest from S3");

@@ -143,3 +143,12 @@ fn every_retry_loop_gives_up_after_its_tries() {
     assert_eq!(act, Act::ReadBase);
     assert_eq!(step(ph, Ev::Put(PutOut::Landed)).1, Act::ReadSource);
 }
+
+/// `mut_promote_trailer_source_inc_zero`, `mut_promote_trailer_source_ignores_move`: a trailer names the snapshot that was read, and nothing when the
+/// volume's incarnation moved since (a re-created volume's manifest is not the one in hand).
+#[test]
+fn a_trailer_names_the_snapshot_that_was_read() {
+    let read = SnapId { inc: INC, seq: 9 };
+    assert_eq!(trailer_source(read, INC), Some(read));
+    assert_eq!(trailer_source(read, INC + 1), None);
+}

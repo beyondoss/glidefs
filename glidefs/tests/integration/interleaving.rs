@@ -129,7 +129,7 @@ async fn setup_cold_fork_with_sync(
     );
 
     // ContentStore is moved into the handler, so create another for direct use.
-    let cs_direct = ContentStore::new(s3, "test");
+    let cs_direct = ContentStore::new_for_test(s3, "test");
 
     (
         handler,
@@ -843,11 +843,12 @@ async fn crash_recover_flush_cold_read() {
             WriteCache::open(config).unwrap()
                 .finish_recovery().await.unwrap()
         );
-        let cs = ContentStore::new(Arc::clone(&s3), "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
         let vm = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &cs, "crash-e2e", &vm).await;
 
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
         cache.sync_manifest(&cs, &vm).await.unwrap();
@@ -1619,7 +1620,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
             device_size: DEVICE_SIZE,
             block_size: BLOCK_SIZE,
         };
-        let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
         let vm = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -1628,6 +1629,7 @@ async fn ms1_manifest_sync_retry_after_failure() {
         let m = Arc::new(ExportMetrics::new());
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
+        super::hold_head(&cache, &cs, "ms1", &vm).await;
         (Arc::new(cache), cs, pic, vm, cc, m)
     };
 
@@ -1725,7 +1727,7 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
             // put_multipart_opts. Fail chunk pack uploads when
             // fail_multipart is set so failure injection works for both paths.
             if self.fail_multipart.load(std::sync::atomic::Ordering::SeqCst)
-                && location.as_ref().contains("chunks/")
+                && (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/"))
             {
                 return Err(object_store::Error::Generic {
                     store: "FailMultipart",
@@ -1775,12 +1777,13 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
         device_size: DEVICE_SIZE,
         block_size: BLOCK_SIZE,
     };
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
     ));
     let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+    super::hold_head(&cache, &cs, "wf9", &vm).await;
 
     // Write data.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
@@ -1812,102 +1815,32 @@ async fn wf9_flush_s3_failure_recovers_blocks() {
     assert_eq!(cache.dirty_block_count(), 0, "all blocks flushed after retry");
 }
 
-/// MS-4: ETag conflict — another host modified the manifest. sync_manifest
-/// should return an error indicating the manifest was taken over.
+/// MS-4: another host took the volume. Every manifest publish is a commit through the volume's head (DESIGN-v5.1 s2): a newer token seizes the
+/// head, and this writer's next publish is refused as `Fenced` (an abandon), not retried or reported as a transient store error.
 #[tokio::test]
 async fn ms4_etag_conflict_detected() {
-    use std::sync::atomic::AtomicU32;
-    use async_trait::async_trait;
-    use object_store::{GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-                       PutMultipartOptions, PutOptions, PutPayload, PutResult};
-    use futures::stream::BoxStream;
-    use object_store::path::Path;
-
-    /// Object store that returns Precondition error on conditional PUTs.
-    #[derive(Debug)]
-    struct PreconditionFail {
-        inner: object_store::memory::InMemory,
-        conditional_put_count: AtomicU32,
-    }
-
-    impl std::fmt::Display for PreconditionFail {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "PreconditionFail")
-        }
-    }
-
-    #[async_trait]
-    impl ObjectStore for PreconditionFail {
-        async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
-            // If opts has an update mode (conditional PUT), fail with Precondition.
-            if matches!(opts.mode, object_store::PutMode::Update(_)) {
-                self.conditional_put_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(object_store::Error::Precondition {
-                    path: location.to_string(),
-                    source: "ETag mismatch (simulated failover)".into(),
-                });
-            }
-            self.inner.put_opts(location, payload, opts).await
-        }
-        async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(location, opts).await
-        }
-        async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-            self.inner.get_opts(location, options).await
-        }
-        async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            self.inner.delete(location).await
-        }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list(prefix)
-        }
-        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(prefix).await
-        }
-        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
-        }
-    }
-
-    let s3 = Arc::new(PreconditionFail {
-        inner: object_store::memory::InMemory::new(),
-        conditional_put_count: AtomicU32::new(0),
-    });
-
+    let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let config = WriteCacheConfig {
-        cache_dir: dir.path().to_path_buf(),
-        device_name: "ms4".to_string(),
-        device_size: DEVICE_SIZE,
-        block_size: BLOCK_SIZE,
-    };
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
-    let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
-    let vm = Arc::new(parking_lot::RwLock::new(
-        VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
-    ));
-    let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+    let (cache, cs, pic, vm, _cc, _m) = super::create_test_cache(&dir, "ms4", Arc::clone(&s3)).await;
 
-    // Write + flush to establish an ETag.
+    // Write + flush: the first publish commits through the head this writer holds.
     cache.write(0, &vec![0xAA; BLOCK_SIZE]).unwrap();
-    // First flush_to_s3: unconditional PUT (no ETag yet) succeeds.
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
-    // Write more data and try to flush again. This time sync_manifest
-    // uses the stored ETag for a conditional PUT → Precondition error.
+    // Another host attaches at a newer token and holds the head.
+    let rival = cs.heads().unwrap().attach("ms4", glidefs::block::fence::compose_token(1, 0)).await.unwrap();
+
+    // Write more data and try to flush again: the publish is refused.
     cache.write(0, &vec![0xBB; BLOCK_SIZE]).unwrap();
     let result = cache.flush_to_s3(&cs, &pic, &vm).await;
-
-    // flush_to_s3 retries manifest 3 times, all fail with Precondition.
-    assert!(result.is_err(), "flush should fail on ETag conflict");
+    assert!(result.is_err(), "flush should fail once a newer token holds the head");
     let err = result.unwrap_err();
-    assert!(
-        err.publish_ending().is_some(),
-        "error should be a refused manifest publish. got: {err}"
+    assert_eq!(
+        err.publish_ending(),
+        Some(glidefs_kernels::manifest_publish::Ending::Abandon),
+        "a newer token owns the volume: the writer abandons. got: {err}"
     );
+    drop(rival);
 }
 
 // ============================================================================
@@ -1979,7 +1912,7 @@ async fn state_clean_then_evicted_to_np() {
     let ssd_util = Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits()));
     let handler = BlockHandler::new(
         Arc::clone(&cache),
-        Arc::new(ContentStore::new(Arc::clone(&s3), "test")),
+        Arc::new(ContentStore::new_for_test(Arc::clone(&s3), "test")),
         Arc::clone(&cc) as Arc<dyn glidefs::block::cache::BlockCache>,
         Arc::clone(&pic),
         Arc::clone(&vm),
@@ -2017,7 +1950,7 @@ async fn state_clean_then_evicted_to_np() {
 async fn probe_foyer_insert_get_visibility() {
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
 
-    let pack_id: u64 = rand::random();
+    let pack_id = glidefs::block::pack_ref::PackRef::Chunk(rand::random());
     let entries = vec![glidefs::block::pack::PackIndexEntry {
         hash: glidefs::block::block_map::Blake3Hash::from_bytes([0xAA; 16]),
         chunk_offset: 0,
@@ -2031,7 +1964,7 @@ async fn probe_foyer_insert_get_visibility() {
     let got = pic.get_entries(pack_id).await;
     assert!(
         got.is_some(),
-        "foyer insert→get should be immediately visible. pack_id={pack_id:016x}"
+        "foyer insert→get should be immediately visible. pack_id={pack_id}"
     );
     let got = got.unwrap();
     assert_eq!(got.len(), 1);
@@ -2124,7 +2057,7 @@ async fn wf_write_during_syncing_with_flush_gate() {
 
     // Spawn flush in background.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2198,7 +2131,7 @@ async fn wf13_write_between_crc_and_rotation() {
 
     // Spawn flush.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2412,7 +2345,7 @@ async fn rf03_read_syncing_during_compute() {
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2575,7 +2508,7 @@ async fn wf01_write_during_crc_prepass() {
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2630,7 +2563,7 @@ async fn wf06_promote_concurrent_with_compute() {
     cache.set_flush_sync(std::sync::Arc::new(flush_sp));
 
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let flush_handle = tokio::spawn(async move {
@@ -2684,7 +2617,7 @@ async fn wf12_transition_to_dirty_during_crc() {
     // Flush + write concurrently. The write may land during CRC pre-pass.
     // No gates needed — just verify data integrity after flush.
     let cache_f = Arc::clone(&cache);
-    let cs_f = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_f = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_f = Arc::clone(&pic);
     let vm_f = Arc::clone(&vm);
     let cache_w = Arc::clone(&cache);
@@ -2860,8 +2793,8 @@ async fn ms3_concurrent_flush_to_s3_serialized() {
 
     let cache1 = Arc::clone(&cache);
     let cache2 = Arc::clone(&cache);
-    let cs1 = ContentStore::new(Arc::clone(&s3), "test");
-    let cs2 = ContentStore::new(Arc::clone(&s3), "test");
+    let cs1 = ContentStore::new_for_test(Arc::clone(&s3), "test");
+    let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic1 = Arc::clone(&pic);
     let pic2 = Arc::clone(&pic);
     let vm1 = Arc::clone(&vm);

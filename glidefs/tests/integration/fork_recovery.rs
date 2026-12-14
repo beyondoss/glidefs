@@ -21,7 +21,8 @@ use object_store::memory::InMemory;
 use tempfile::TempDir;
 
 use glidefs::block::cache::{BlockCache, SimpleBlockCache};
-use glidefs::block::router::{DEFAULT_MANIFEST_CACHE_BYTES, ExportRouter, RouterConfig, RouterError};
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
 use glidefs::config::ExportConfig;
 
 const BS: usize = 128 * 1024;
@@ -53,7 +54,7 @@ async fn router(cache_dir: &Path, s3: Arc<dyn ObjectStore>) -> ExportRouter {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 100,
-        manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -100,8 +101,7 @@ async fn boot_recover(r: &ExportRouter, cache_dir: &Path, names: &[&str]) -> Vec
     out
 }
 
-/// Base with a flushed block, a fork of it (published via save_export like the
-/// API does), and an unflushed write on the fork. Returns the crash-copied
+/// Base with a flushed block, a fork of it (its definition is its head's, like the API makes it), and an unflushed write on the fork. Returns the crash-copied
 /// cache dir plus the shared object store.
 async fn forked_then_crashed(base_data: &[u8], fork_data: &[u8]) -> (TempDir, Arc<dyn ObjectStore>) {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -114,7 +114,6 @@ async fn forked_then_crashed(base_data: &[u8], fork_data: &[u8]) -> (TempDir, Ar
 
     let fork = cfg("fork1", Some("base"), Some("volume:base"));
     r.create_export(fork.clone(), false, Some("base"), None).await.unwrap();
-    r.save_export(&fork).await.unwrap();
     // Unflushed write to a different block than the base's.
     r.get_handler("fork1").await.unwrap().write(BS as u64, fork_data, true).await.unwrap();
 
@@ -156,18 +155,24 @@ async fn fork_recovers_with_base_lineage_and_dirty_data_after_crash() {
 async fn fork_with_lost_manifest_is_refused_not_recovered_empty() {
     let (crashed, s3) = forked_then_crashed(&[0xBA; BS], &[0xF0; BS]).await;
 
-    // Simulate the pre-fix world / S3 loss: the fork's own manifest is absent.
+    // Simulate the pre-fix world / S3 loss: the fork's own manifest is absent. A volume's manifest is its head's (DESIGN-v5.1 s2), so the head goes.
     use futures::TryStreamExt;
+    let head_key = glidefs::head::key_of("fork1");
     let metas: Vec<_> = s3.list(None).try_collect().await.unwrap();
-    for m in metas.iter().filter(|m| m.location.as_ref().ends_with("manifests/fork1")) {
+    let doomed: Vec<_> = metas.iter().filter(|m| m.location.as_ref().ends_with(&head_key)).collect();
+    assert_eq!(doomed.len(), 1, "the fork has exactly one head object");
+    for m in doomed {
         s3.delete(&m.location).await.unwrap();
     }
 
+    // The head is the volume's only record (definition and manifest are one object, DESIGN-v5.2 T4.1: no export.json): with it gone there is no
+    // definition to recover from, and the device-map entry is skipped as a purged volume. Nothing comes up and nothing serves I/O: the WAL on this
+    // node's disk is never "recovered" over an empty volume. (`LineageLost` is the answer for a head whose spilled manifest is gone, which a
+    // DynamoDB store can arrange and an S3 one cannot: the spill's own test is in `head.rs`.)
     let r = router(crashed.path(), s3).await;
     let results = boot_recover(&r, crashed.path(), &["fork1"]).await;
-    let err = results[0].1.as_ref().expect_err("a fork with no manifest must not come up");
-    assert!(matches!(err, RouterError::LineageLost { .. }), "unexpected error: {err}");
-    assert!(r.get_handler("fork1").await.is_none(), "refused export must not serve I/O");
+    assert!(results.is_empty(), "a fork with no head must not come up: {:?}", results.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    assert!(r.get_handler("fork1").await.is_none(), "an unrecovered export must not serve I/O");
 }
 
 /// A blank (never-forked, never-flushed) volume legitimately has no manifest
@@ -179,7 +184,6 @@ async fn blank_volume_without_manifest_still_recovers() {
     let r = router(dir.path(), Arc::clone(&s3)).await;
     let blank = cfg("blank", None, None);
     r.create_export(blank.clone(), false, None, None).await.unwrap();
-    r.save_export(&blank).await.unwrap();
     r.get_handler("blank").await.unwrap().write(0, &[0x42; BS], true).await.unwrap();
     let crashed = TempDir::new().unwrap();
     crash_copy(dir.path(), crashed.path());
@@ -260,7 +264,6 @@ async fn fork_of_base(r: &ExportRouter) {
     r.snapshot_export("base", None).await.unwrap();
     let fork = cfg("fork1", Some("base"), Some("volume:base"));
     r.create_export(fork.clone(), false, Some("base"), None).await.unwrap();
-    r.save_export(&fork).await.unwrap();
 }
 
 #[tokio::test]

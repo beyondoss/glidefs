@@ -68,6 +68,18 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn moves(&self) -> Vec<Move<Self>>;
     fn on_reply(&self, op: &Op, reply: &Reply) -> Reacted<Self>;
     fn on_ambiguous(&self, op: &Op) -> Self;
+    /// This actor starts only once the actor in that slot has ended, whatever its outcome (`finished`): a retry of a cut that was given up on.
+    fn after_finished(&self) -> Option<usize> {
+        None
+    }
+    /// This actor has ended, committed or not.
+    fn finished(&self) -> bool {
+        false
+    }
+    /// Whether a call of this actor may time out when the world restricts timeouts to flagged calls (`World::only_flagged_timeouts`).
+    fn may_time_out(&self, _op: &Op) -> bool {
+        false
+    }
     /// The next incarnation after a kill; `n` counts the restarts of this actor so far.
     fn restart(&self, n: u8) -> Self;
     fn name(&self) -> String;
@@ -89,9 +101,26 @@ pub trait Actor: Clone + Debug + Hash + PartialEq + Eq {
     fn provisional(&self) -> Option<u8> {
         None
     }
+    /// A wake read of this actor answered LineageLost for an `m/` the head it read afterwards no longer named (or could not read): P9.
+    fn lost_unnamed(&self) -> bool {
+        false
+    }
     /// The fence token of a writer.
     fn writer_token(&self) -> Option<(u8, u8)> {
         None
+    }
+    /// This actor cuts snapshots (layout v5.1): a snapshot object is a root a pack is owed to only once its cut has passed its recheck
+    /// (`committed_snapshot`), because only then is its id reported, so only then can a fork or a tag name it.
+    fn cuts_snapshots(&self) -> bool {
+        false
+    }
+    /// The snapshot `(volume, seq)` whose cut this actor has committed.
+    fn committed_snapshot(&self) -> Option<(u8, u8)> {
+        None
+    }
+    /// This actor as it starts once `src` (the actor in its `needs()` slot) has committed: a fork names the snapshot id the cut returned.
+    fn sees(&self, _src: &Self) -> Self {
+        self.clone()
     }
     /// The volume whose flush lock this actor holds in its current state (a flush that commits a manifest, a cut, a live tag). The lock is
     /// in-process: a killed actor holds none.
@@ -138,7 +167,7 @@ pub struct Bounds {
     /// Keys per LIST page.
     pub page: usize,
     pub liveness: bool,
-    /// Check P1 alone: a run that looks for a counterexample of one property need not exhaust the space for the others.
+    /// Check P1 (and P6) alone: a run that looks for a counterexample of one property need not exhaust the space for the others.
     pub only_p1: bool,
 }
 
@@ -149,6 +178,8 @@ pub struct World<A> {
     pub slots: Vec<Slot<A>>,
     pub kills_left: u8,
     pub timeouts_left: u8,
+    /// Only calls an actor says may time out (`Actor::may_time_out`) do: a run that looks at one actor's lost answers keeps the state space to them.
+    pub only_flagged_timeouts: bool,
     pub rec: Recorder,
 }
 
@@ -167,6 +198,11 @@ pub enum Act {
     Restart(usize),
 }
 
+/// Whether slot `i`'s call `op` may time out now.
+fn times_out<A: Actor>(w: &World<A>, i: usize, op: &Op) -> bool {
+    w.timeouts_left > 0 && (!w.only_flagged_timeouts || w.slots[i].actor.may_time_out(op))
+}
+
 pub struct GcModel<A: Actor> {
     pub init: World<A>,
     pub bounds: Bounds,
@@ -174,13 +210,16 @@ pub struct GcModel<A: Actor> {
 
 impl<A: Actor> World<A> {
     pub fn new(store: Store, actors: Vec<A>, b: Bounds) -> World<A> {
+        let mut rec = Recorder::default();
+        rec.seed(&store);
         World {
             store,
             reqs: BTreeMap::new(),
             slots: actors.into_iter().map(|actor| Slot { actor, phase: Phase::Idle, restarts: 0, sent: 0 }).collect(),
             kills_left: b.kills,
             timeouts_left: b.timeouts,
-            rec: Recorder::default(),
+            only_flagged_timeouts: false,
+            rec,
         }
     }
 
@@ -190,13 +229,32 @@ impl<A: Actor> World<A> {
         self.reqs.values().fold(live, |acc, r| acc | op_names(&r.op))
     }
 
-    /// The packs the committed roots name: every snapshot, every manifest but a fork child that has not passed its recheck.
+    /// The packs the committed roots name: every head (a fork child that has not passed its recheck is not committed) and every snapshot
+    /// (in a world whose actors cut snapshots, only a snapshot whose cut passed its recheck and that nothing tombed).
     pub fn committed_named(&self) -> PackSet {
+        use crate::store::Class;
         let provisional: Vec<u8> = self.slots.iter().filter_map(|s| s.actor.provisional()).collect();
+        let cuts = self.slots.iter().any(|s| s.actor.cuts_snapshots());
         self.store
             .iter()
-            .filter(|(k, _)| !(k.class == crate::store::Class::Manifest && provisional.contains(&k.a)))
+            .filter(|(k, _)| !(matches!(k.class, Class::Manifest | Class::Head | Class::Base) && provisional.contains(&k.a)))
+            .filter(|(k, _)| {
+                k.class != Class::Snapshot
+                    || !cuts
+                        || (self.slots.iter().any(|s| s.actor.committed_snapshot() == Some((k.a, k.b)))
+                            && self.store.get(&crate::store::Key::tomb_at(k.a, k.b)).is_none()
+                            && self.store.get(&crate::store::Key::inc_tomb(k.a)).is_none())
+            })
             .fold(0, |acc, (_, o)| acc | o.body.names())
+    }
+
+    /// Slot `i`'s actor as it moves: one that needs another's commit sees what that commit returned.
+    pub fn view(&self, i: usize) -> A {
+        let a = &self.slots[i].actor;
+        match a.needs() {
+            Some(j) if self.slots[j].actor.committed() => a.sees(&self.slots[j].actor),
+            _ => a.clone(),
+        }
     }
 
     fn settle(&mut self, before: &Store) {
@@ -262,12 +320,15 @@ impl<A: Actor> Model for GcModel<A> {
                     let free = s.actor.wants_lock().is_none_or(|v| {
                         !w.slots.iter().enumerate().any(|(j, o)| j != i && o.phase != Phase::Dead && o.actor.holds_lock() == Some(v))
                     });
-                    let ready = free && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed());
-                    for m in 0..s.actor.moves().len() {
+                    let ready = free
+                        && s.actor.needs().is_none_or(|j| w.slots[j].actor.committed())
+                        && s.actor.after_finished().is_none_or(|j| w.slots[j].actor.finished());
+                    let actor = w.view(i);
+                    for m in 0..actor.moves().len() {
                         if !ready {
                             break;
                         }
-                        if let Some((_, label)) = chain(&s.actor, m) {
+                        if let Some((_, label)) = chain(&actor, m) {
                             out.push(Act::Step(i, m, format!("{}: {}", s.actor.name(), label)));
                         }
                     }
@@ -298,12 +359,12 @@ impl<A: Actor> Model for GcModel<A> {
             for c in 0..n {
                 out.push(Act::Land(id, c, false, what.clone()));
                 let beginning = matches!(&r.op, Op::ListPage { token: None, .. }) && r.open.is_none();
-                if r.by.is_some() && w.timeouts_left > 0 && !beginning {
+                if r.by.is_some_and(|i| times_out(w, i, &r.op)) && !beginning {
                     out.push(Act::Land(id, c, true, format!("{what}, THE REPLY IS LOST")));
                 }
             }
             match r.by {
-                Some(_) if w.timeouts_left > 0 => out.push(Act::Timeout(id, format!("store: {who}: gives up on {}", r.op.short()))),
+                Some(i) if times_out(w, i, &r.op) => out.push(Act::Timeout(id, format!("store: {who}: gives up on {}", r.op.short()))),
                 None => out.push(Act::Drop(id, format!("store: {} is never applied", r.op.short()))),
                 _ => {}
             }
@@ -315,7 +376,7 @@ impl<A: Actor> Model for GcModel<A> {
         let before = w.store.clone();
         match act {
             Act::Step(i, m, _) => {
-                let (mv, _) = chain(&n.slots[i].actor, m)?;
+                let (mv, _) = chain(&w.view(i), m)?;
                 match mv {
                     Move::Local { to, .. } => n.slots[i].actor = to,
                     Move::Call { op, to, .. } => {
@@ -402,9 +463,24 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P3 at most one live writer per token", |_, w: &World<A>| w.rec.violations & crate::recorder::P3 == 0),
             Property::always("P4 a dead pack stays dead", |_, w: &World<A>| w.rec.violations & crate::recorder::P4 == 0),
             Property::always("P5 counters are monotone", |_, w: &World<A>| w.rec.violations & crate::recorder::P5 == 0),
+            Property::always("P6 a Creating head inside the reap margin is never reaped", |_, w: &World<A>| w.rec.violations & crate::recorder::P6 == 0),
+            Property::always("P7 no two cuts of one volume share a seq", |_, w: &World<A>| w.rec.violations & crate::recorder::P7 == 0),
+            Property::always("P8 a cut's seq is above every earlier cut's of its volume", |_, w: &World<A>| w.rec.violations & crate::recorder::P8 == 0),
+            Property::always("P9 a wake read is LineageLost only if the head still names the m/", |_, w: &World<A>| !w.slots.iter().any(|s| s.actor.lost_unnamed())),
+            Property::always("P10 no DynamoDB head holds a manifest over 8 KB inline", |_, w: &World<A>| w.rec.violations & crate::recorder::P10 == 0),
+            Property::always("P11 no head names a missing m/", |_, w: &World<A>| {
+                w.store.iter().all(|(k, o)| match &o.body {
+                    crate::store::Body::SpillHead { spill, .. } => w.store.get(&crate::store::Key::spill(k.a, *spill)).is_some(),
+                    _ => true,
+                })
+            }),
+            Property::always("P12 an image-index entry never changes kind", |_, w: &World<A>| w.rec.violations & crate::recorder::P12 == 0),
+            Property::always("P13 a base's trailer names the snapshot it was copied from", |_, w: &World<A>| w.rec.violations & crate::recorder::P13 == 0),
+            Property::always("P14 a head of another fmt is never served, claimed or deleted", |_, w: &World<A>| w.rec.violations & crate::recorder::P14 == 0),
         ];
         if self.bounds.only_p1 {
-            p.truncate(1);
+            // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
+            p.retain(|q| q.name.starts_with("P1") || q.name.starts_with("P6") || q.name.starts_with("P7") || q.name.starts_with("P8") || q.name.starts_with("P9") || q.name.starts_with("P12") || q.name.starts_with("P13") || q.name.starts_with("P14"));
         }
         if self.bounds.liveness {
             p.push(Property::eventually("L1 a pack nothing names, holds or marks is deleted", |_, w: &World<A>| w.rec.no_garbage(&w.store, w.held())));

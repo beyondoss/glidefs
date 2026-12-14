@@ -29,6 +29,11 @@ pub struct Settings {
     /// `bless --profile`). Optional; absent = namespace backend with defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileConfig>,
+    /// The metadata store backend (`[metastore] backend = "s3"` or `"dynamodb"`): where every volume's head lives. Absent: S3 Standard. The
+    /// daemon (and the collector) builds it once and refuses to start when its pairing or startup probe finds a contract clause broken; there is
+    /// no fallback to another backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metastore: Option<crate::metastore::MetaStoreConfig>,
 }
 
 impl Settings {
@@ -445,7 +450,7 @@ pub struct ExportConfig {
     pub source: Option<String>,
 
     /// What the export is, as its creator declared it: `Some(DataVolume)` for a volume a caller created as a data volume (instd's
-    /// `VolumeManager`). Recorded in the definition (`export.json`) and answered by `GET /api/resolve/{name}`, so a caller that deletes data
+    /// `VolumeManager`). Recorded in the definition (`head.def`) and answered by `GET /api/exports/{name}`, so a caller that deletes data
     /// volumes by name (instd's `datavolume:` delete) can refuse an export that is not one. Sticky: a re-attach keeps it
     /// (`ExportKind::on_reattach`). `None`: undeclared (an instance's disk, a snapshot fork, a base).
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -513,8 +518,6 @@ impl ExportConfig {
 
 impl NbdConfig {
     pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
-    pub const DEFAULT_DEVICE_SIZE_GB: f64 = 100.0;
-    pub const DEFAULT_DEVICE_NAME: &'static str = "glidefs";
 
     pub fn block_size(&self) -> usize {
         self.block_size.unwrap_or(Self::DEFAULT_BLOCK_SIZE)
@@ -625,20 +628,9 @@ impl NbdConfig {
             }];
         }
 
-        // Default: single export with default values
-        vec![ExportConfig {
-            name: Self::DEFAULT_DEVICE_NAME.to_string(),
-            size_gb: Self::DEFAULT_DEVICE_SIZE_GB,
-            s3_prefix: None,
-            block_size: None,
-            flush_threshold: None,
-            flush_mode: None,
-            transport: None,
-            compaction_cooldown: None,
-            source: None,
-            kind: None,
-            ublk_queues: None,
-        }]
+        // No static export: exports are created through the API or discovered from S3. A phantom default would be created at
+        // every start, and a v5.2 create must name its holder, so it would fail forever.
+        Vec::new()
     }
 }
 
@@ -983,6 +975,7 @@ impl Settings {
             aws: Some(AwsConfig(aws_config)),
             azure: None,
             gcp: None,
+            metastore: None,
             profile: None,
         }
     }
@@ -1016,11 +1009,18 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    /// A config naming no export has none: the daemon creates none at start (a phantom `glidefs` export 503'd every 30 s on a v5.2 node).
+    #[test]
+    fn no_configured_export_means_no_static_export() {
+        let nbd: NbdConfig = toml::from_str("").expect("an empty [servers.nbd] parses");
+        assert!(nbd.get_exports().is_empty());
+    }
+
     use super::*;
     use std::env;
     use tempfile::NamedTempFile;
 
-    /// An export's ublk queues are part of its definition: written to `export.json`, read back for the device a restart registers, and
+    /// An export's ublk queues are part of its definition: written to the head's definition, read back for the device a restart registers, and
     /// absent (not `null`) for an export that names none, so a definition written before the field existed reads as the server's default.
     #[test]
     fn an_exports_ublk_queues_survive_its_definition() {

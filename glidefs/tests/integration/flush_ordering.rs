@@ -8,6 +8,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration flush_ordering`
 
+use super::StoredVolumeManifest;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -51,7 +52,7 @@ fn create_router_config(s3: Arc<dyn ObjectStore>, dir: &TempDir) -> RouterConfig
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     }
 }
@@ -290,9 +291,9 @@ async fn test_flush_concurrent_with_pressure_flush() {
     router.drain_export("vm1").await.unwrap();
 
     // Verify via cold reader — router stores at "test/exports/vm1"
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
     let (manifest_data, _etag) = cs
-        .get_manifest("vm1")
+        .volume_manifest("vm1")
         .await
         .expect("should succeed")
         .expect("manifest should exist after concurrent flush + drain");
@@ -404,7 +405,7 @@ async fn test_manifest_consistency_after_partial_drain() {
             // Small packs (< 5 MB) go through put_opts instead of
             // put_multipart_opts. Apply the same crash counter for
             // chunk pack uploads so failure injection works for both paths.
-            if location.as_ref().contains("chunks/") {
+            if (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/")) {
                 let count = self.put_count.fetch_add(1, Ordering::SeqCst);
                 if count >= self.puts_before_crash.load(Ordering::SeqCst) {
                     self.crashed.store(true, Ordering::SeqCst);
@@ -498,12 +499,13 @@ async fn test_manifest_consistency_after_partial_drain() {
         // Flush will fail on the first pack upload (simulates crash mid-drain)
         let crash_s3 = Arc::new(CrashingObjectStore::new(0));
         let content_store =
-            ContentStore::new(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
+            ContentStore::new_for_test(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "partial_drain", &volume_manifest).await;
 
         let result = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
@@ -526,12 +528,13 @@ async fn test_manifest_consistency_after_partial_drain() {
         );
 
         // Flush to working S3
-        let content_store = ContentStore::new(Arc::clone(&s3_good), "test");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3_good), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "partial_drain", &volume_manifest).await;
 
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)

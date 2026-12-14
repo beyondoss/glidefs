@@ -2939,6 +2939,111 @@ pub open spec fn vol_name_ok(s: Seq<u8>) -> bool {
     crate::manifest_names::name_ok_spec(s) && !family_name(s)
 }
 
+/// `n` is exactly `lit`.
+fn is_lit(n: &[u8], lit: &[u8]) -> (r: bool)
+    ensures r == (n@ =~= lit@),
+{
+    let r = seg_is(n, 0, n.len(), lit);
+    proof { assert(n@.subrange(0, n.len() as int) =~= n@); }
+    r
+}
+
+/// `family_name` over bytes.
+#[cfg(not(feature = "mut_family_name_forgets_ix"))]
+pub fn family_name_exec(n: &[u8]) -> (r: bool)
+    ensures r == family_name(n@),
+{
+    let h: [u8; 1] = [104u8];
+    let m: [u8; 1] = [109u8];
+    let p: [u8; 1] = [112u8];
+    let s: [u8; 1] = [115u8];
+    let so: [u8; 2] = [115u8, 111u8];
+    let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
+    let index: [u8; 5] = [105u8, 110u8, 100u8, 101u8, 120u8];
+    let chunks: [u8; 6] = [99u8, 104u8, 117u8, 110u8, 107u8, 115u8];
+    let gc_pass: [u8; 7] = [103u8, 99u8, 46u8, 112u8, 97u8, 115u8, 115u8];
+    let gc_lease: [u8; 8] = [103u8, 99u8, 46u8, 108u8, 101u8, 97u8, 115u8, 101u8];
+    let store_pair: [u8; 10] = [115u8, 116u8, 111u8, 114u8, 101u8, 46u8, 112u8, 97u8, 105u8, 114u8];
+    let ix: [u8; 2] = [105u8, 120u8];
+    proof {
+        lemma_lits();
+        assert(h@ =~= lit_h());
+        assert(m@ =~= lit_m());
+        assert(p@ =~= lit_p());
+        assert(s@ =~= lit_s());
+        assert(so@ =~= lit_so());
+        assert(manifests@ =~= name_manifests());
+        assert(index@ =~= lit_index());
+        assert(chunks@ =~= name_chunks());
+        assert(gc_pass@ =~= lit_gc_pass());
+        assert(gc_lease@ =~= lit_gc_lease());
+        assert(store_pair@ =~= lit_store_pair());
+        assert(ix@ =~= lit_ix());
+    }
+    is_lit(n, h.as_slice())
+        || is_lit(n, m.as_slice())
+        || is_lit(n, p.as_slice())
+        || is_lit(n, s.as_slice())
+        || is_lit(n, so.as_slice())
+        || is_lit(n, manifests.as_slice())
+        || is_lit(n, index.as_slice())
+        || is_lit(n, chunks.as_slice())
+        || is_lit(n, gc_pass.as_slice())
+        || is_lit(n, gc_lease.as_slice())
+        || is_lit(n, store_pair.as_slice())
+        || is_lit(n, ix.as_slice())
+}
+
+/// Mutation `mut_family_name_forgets_ix`: `ix` is a free volume name (the exec twin of the mutated spec).
+#[cfg(feature = "mut_family_name_forgets_ix")]
+pub fn family_name_exec(n: &[u8]) -> (r: bool)
+    ensures r == family_name(n@),
+{
+    let h: [u8; 1] = [104u8];
+    let m: [u8; 1] = [109u8];
+    let p: [u8; 1] = [112u8];
+    let s: [u8; 1] = [115u8];
+    let so: [u8; 2] = [115u8, 111u8];
+    let manifests: [u8; 9] = [109u8, 97u8, 110u8, 105u8, 102u8, 101u8, 115u8, 116u8, 115u8];
+    let index: [u8; 5] = [105u8, 110u8, 100u8, 101u8, 120u8];
+    let chunks: [u8; 6] = [99u8, 104u8, 117u8, 110u8, 107u8, 115u8];
+    let gc_pass: [u8; 7] = [103u8, 99u8, 46u8, 112u8, 97u8, 115u8, 115u8];
+    let gc_lease: [u8; 8] = [103u8, 99u8, 46u8, 108u8, 101u8, 97u8, 115u8, 101u8];
+    let store_pair: [u8; 10] = [115u8, 116u8, 111u8, 114u8, 101u8, 46u8, 112u8, 97u8, 105u8, 114u8];
+    proof {
+        lemma_lits();
+        assert(h@ =~= lit_h());
+        assert(m@ =~= lit_m());
+        assert(p@ =~= lit_p());
+        assert(s@ =~= lit_s());
+        assert(so@ =~= lit_so());
+        assert(manifests@ =~= name_manifests());
+        assert(index@ =~= lit_index());
+        assert(chunks@ =~= name_chunks());
+        assert(gc_pass@ =~= lit_gc_pass());
+        assert(gc_lease@ =~= lit_gc_lease());
+        assert(store_pair@ =~= lit_store_pair());
+    }
+    is_lit(n, h.as_slice())
+        || is_lit(n, m.as_slice())
+        || is_lit(n, p.as_slice())
+        || is_lit(n, s.as_slice())
+        || is_lit(n, so.as_slice())
+        || is_lit(n, manifests.as_slice())
+        || is_lit(n, index.as_slice())
+        || is_lit(n, chunks.as_slice())
+        || is_lit(n, gc_pass.as_slice())
+        || is_lit(n, gc_lease.as_slice())
+        || is_lit(n, store_pair.as_slice())
+}
+
+/// Whether a name may become a volume (a disk, base or snapshot name): `vol_name_ok` over bytes. The one admission every volume name passes.
+pub fn vol_name_admitted(n: &[u8]) -> (ok: bool)
+    ensures ok == vol_name_ok(n@),
+{
+    crate::manifest_names::export_name_admitted(n) && !family_name_exec(n)
+}
+
 proof fn lemma_name_no_slash(s: Seq<u8>)
     requires crate::manifest_names::name_ok_spec(s),
     ensures no_slash(s), s.len() > 0,
@@ -3404,6 +3509,51 @@ proof fn lemma_shape_tree(db: Seq<u8>, pool: Seq<u8>, name: Seq<u8>, rest: Seq<u
     } else {
         assert(sg.len() == 5);
     }
+}
+
+/// The families a purge deletes by LIST of one incarnation's prefix (T3.1): the owner markers `so/{h}/{vol}/{inc}/...` and the index entries
+/// `ix/{vol}/{inc}/{seq}`. `Snap` is named so the denylist is the layer that refuses it (a snapshot object is never one of these: D13).
+pub open spec fn purge_inc_scope(f: Fam) -> bool {
+    !purge_refused(f) && (f == Fam::Owner || f == Fam::OwnerClosed || f == Fam::Ix || f == Fam::Snap)
+}
+
+/// `true` exactly when the grammar reads `key` (under the pool prefix `p` or the database prefix `d`) as an owner marker or an index entry.
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
+pub fn purge_allowed_inc(p: &[u8], d: &[u8], key: &[u8]) -> (r: bool)
+    ensures r == purge_inc_scope(key_of(p@, d@, key@).fam),
+{
+    let k = parse(p, d, key);
+    proof {
+        assert(view(k, key@).fam == k.fam);
+    }
+    !is_refused_fam(k.fam) && match k.fam {
+        Fam::Owner | Fam::OwnerClosed | Fam::Ix | Fam::Snap => true,
+        _ => false,
+    }
+}
+
+/// A purge of an incarnation's owner markers and index entries deletes no pack, spill, chunk or snapshot object, and no head or manifest.
+pub proof fn thm_an_incarnation_purge_deletes_only_owner_markers_and_index_entries(p: Seq<u8>, d: Seq<u8>, key: Seq<u8>)
+    requires
+        purge_inc_scope(key_of(p, d, key).fam),
+    ensures
+        key_of(p, d, key).fam != Fam::Snap,
+        key_of(p, d, key).fam != Fam::Tomb,
+        key_of(p, d, key).fam != Fam::IncTomb,
+        key_of(p, d, key).fam != Fam::Pack,
+        key_of(p, d, key).fam != Fam::Spill,
+        key_of(p, d, key).fam != Fam::Head,
+        key_of(p, d, key).fam != Fam::Manifest,
+{
+}
+
+/// Liveness partner: the owner markers and index entries of an incarnation are admitted (a purge that lists them can delete them).
+pub proof fn lemma_the_owner_markers_and_index_entries_are_admitted(p: Seq<u8>, d: Seq<u8>, key: Seq<u8>)
+    requires
+        key_of(p, d, key).fam == Fam::Owner || key_of(p, d, key).fam == Fam::OwnerClosed || key_of(p, d, key).fam == Fam::Ix,
+    ensures
+        purge_inc_scope(key_of(p, d, key).fam),
+{
 }
 
 /// `is_refused` over bytes: `key` is a refused family's key (a pack, spill, chunk or snapshot object), whatever its shape.

@@ -223,11 +223,11 @@ async fn bless_image_to_s3(
     // Upload each chunk's pack
     for (chunk_idx, blocks) in chunks {
         let pack_id = content_pack_id(&blocks);
-        content_store
+        let (pack_id, _) = content_store
             .stream_chunk_pack(chunk_idx, pack_id, blocks, block_size, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
             .await
             .expect("pack upload failed");
-        volume_manifest.append_pack(chunk_idx, pack_id, None);
+        volume_manifest.append_pack(chunk_idx, glidefs::block::pack_ref::PackRef::Chunk(pack_id), None);
     }
 
     // Save manifest as base (index warming on fork comes from the manifest's
@@ -279,7 +279,7 @@ async fn bless_fork_block_integrity() {
     }
 
     // --- Phase 2: Bless image to S3 (same pipeline as cli::bless::run_bless) ---
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&ctx.object_store),
         &format!("{}/exports/{}", db_path, base_prefix),
     );
@@ -411,7 +411,7 @@ async fn bless_fork_write_integrity() {
         expected_hashes.push(blake3_hash(&image[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE]));
     }
 
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&ctx.object_store),
         &format!("{}/exports/{}", db_path, base_prefix),
     );
@@ -556,7 +556,7 @@ async fn bless_duplicate_block_integrity() {
         .collect();
 
     // Bless
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&ctx.object_store),
         &format!("{}/exports/{}", db_path, base_prefix),
     );

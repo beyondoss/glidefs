@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Wire-format version. Bump when adding *non-extensible* changes.
 /// Capability-bit additions (extensible) don't require a bump.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Default handoff socket path. Configurable via CLI / config in case
 /// multiple daemons share a host. This is the `AF_UNIX SOCK_SEQPACKET`
@@ -102,6 +102,8 @@ impl Capabilities {
 pub struct ExportSnapshot {
     /// Stable export name (used as key in the router).
     pub name: String,
+    /// The pool the export's head lives in (T4.1): the successor reads the definition from the head there, never from a name.
+    pub pool: String,
     /// Device size in bytes.
     pub size_bytes: u64,
     /// Whether this export is currently readonly.
@@ -127,7 +129,7 @@ pub enum AbortReason {
     /// No common cutover strategy in negotiated capabilities.
     NoCommonStrategy,
     /// The successor could not warm some export the predecessor lists (its
-    /// `export.json` is missing or unreadable in S3). Exports created or
+    /// head is missing or unreadable in S3). Exports created or
     /// removed during the successor's warm-up are not a mismatch: the
     /// successor reconciles them (see `HandoffCoordinator::adopt_snapshot`).
     ExportMismatch { missing: Vec<String> },
@@ -276,6 +278,7 @@ mod tests {
                 strategy: "crh".to_string(),
                 exports: vec![ExportSnapshot {
                     name: "test".to_string(),
+                    pool: "test".to_string(),
                     size_bytes: 1 << 30,
                     readonly: false,
                     last_wal_seq: 42,

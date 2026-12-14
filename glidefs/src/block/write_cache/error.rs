@@ -24,14 +24,26 @@ pub enum CacheError {
     #[error("owner_closed: owner tag '{0}' is closed")]
     OwnerClosed(String),
 
-    /// A cut landed its snapshot and the copy epoch could not be moved (`gc_hop`, Theorem H): the snapshot was taken back (or its delete is
-    /// owed) and the cut is not acknowledged; a retry cuts again.
-    #[error("cut {sequence} was not fenced against the collector: the copy epoch could not be moved")]
-    CutUnfenced { sequence: u64 },
-
     /// The owned cut's request outlived the bound before it wrote: nothing was written (`snapshot_owner::cut_may_write`).
     #[error("owned cut expired before it wrote")]
     OwnedCutExpired,
+
+    /// The head answered a W-cut commit that is not the cut's (`cut_hw` below its slot, or slot 0): nothing was written (`cut_plan::Fail::NotACut`).
+    #[error("the head's answer to the cut's commit is not a cut: nothing was written")]
+    CutNotCommitted,
+
+    /// The head moved, was purged or is gone between the cut's commit and its recheck (or the entry could not be written): the snapshot is tombed and the cut is
+    /// not acknowledged; a retry cuts again (`cut_plan::Fail::CutRefused`).
+    #[error("cut {sequence} was refused: the head no longer names its commit; the snapshot is tombed")]
+    CutRefused { sequence: u64 },
+
+    /// The tomb of a refused cut's snapshot could not be written: the unindexed object stays and is counted (`cut_plan::Fail::TombOwed`).
+    #[error("cut {sequence} was refused and its snapshot could not be tombed")]
+    CutTombOwed { sequence: u64 },
+
+    /// `cut_plan` met a reply it did not ask for, or a step after the cut ended: a bug, never a store state; nothing further was written.
+    #[error("the cut plan met an unexpected reply: nothing further was written")]
+    CutPlanProtocol,
 
     #[error("Invalid cache metadata")]
     InvalidMetadata,
@@ -91,6 +103,26 @@ pub enum CacheError {
     /// (`flushing_file::fresh_open_verdict`).
     #[error("cache directory holds an earlier export's {what} ({path}); not opening a fresh cache over it")]
     StaleCacheState { what: &'static str, path: std::path::PathBuf },
+
+    /// The writer holds no head to commit through (`WriteCache::set_head` was never called): nothing was published.
+    #[error("no head: the writer holds no head register handle, so it commits nothing")]
+    NoHead,
+
+    /// The writer holds no head to name its packs under (`WriteCache::set_head` was never called) or the kernel refused the slot
+    /// (`pack_window::may_name`). Nothing was uploaded.
+    #[error("no pack slot: the writer cannot name a pack (no V_own, or the slot is exhausted)")]
+    NoPackSlot,
+
+    /// The head moved by one foreign commit while this writer's pack sat at the slot after it (`manifest_publish::on_conflict` `SlotLost`): the
+    /// manifest was rebuilt from the stored head and `restaged` blocks will be uploaded again at the next slot. Not a publish ending: the flush
+    /// retries (s4.3).
+    #[error("the head moved by one foreign commit: rebuilt from it, {} block(s) re-staged at the next slot", restage.len())]
+    SlotLost { restage: Vec<u64> },
+
+    /// A `SlotLost` whose stored head could not be read as a manifest: the head handle adopted it but the in-memory manifest was not rebuilt, so
+    /// nothing may commit on it. Never retried in place; the writer is fenced and re-attaching reads the head again.
+    #[error("the head moved by one foreign commit and its manifest is unreadable: {0}")]
+    SlotLostUnreadable(String),
 
     #[error("Volume manifest error: {0}")]
     VolumeManifest(#[from] crate::block::volume_manifest::VolumeManifestError),

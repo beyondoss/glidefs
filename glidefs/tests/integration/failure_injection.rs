@@ -7,6 +7,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration`
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -198,7 +199,7 @@ async fn create_test_cache(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -208,6 +209,7 @@ async fn create_test_cache(
 
     let cache = WriteCache::open(config).expect("Failed to open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, name, &volume_manifest).await;
 
     (
         Arc::new(cache),
@@ -237,11 +239,11 @@ async fn create_reader_from_manifest(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test/exports/pool");
 
     // Fetch VolumeManifest from S3
     let (manifest_bytes, _etag) = content_store
-        .get_manifest(name)
+        .volume_manifest(name)
         .await
         .expect("volume manifest fetch failed")
         .expect("volume manifest should exist in S3");
@@ -885,60 +887,4 @@ async fn test_partial_pack_upload_preserves_dirty() {
             i
         );
     }
-}
-
-// =============================================================================
-// DELETE_ALL_SNAPSHOTS PARTIAL FAILURE
-// =============================================================================
-
-/// Test: delete_all_snapshots reports `PurgeIncomplete` when a delete fails (`purge_tally`: done means every object was removed), and a
-/// retry without the fault completes.
-#[tokio::test]
-async fn test_delete_all_snapshots_reports_incomplete_on_partial_failure() {
-    let s3 = Arc::new(FailingObjectStore::new());
-    let temp_dir = TempDir::new().unwrap();
-    let (cache, content_store, pack_index_cache, volume_manifest, _clean_cache, _metrics) =
-        create_test_cache(&temp_dir, "vol1", Arc::clone(&s3)).await;
-
-    // Write data and create two snapshots
-    let data = vec![0xAA; BLOCK_SIZE];
-    cache.write(0, &data).unwrap();
-    cache
-        .snapshot(&content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
-
-    let data = vec![0xBB; BLOCK_SIZE];
-    cache
-        .write(BLOCK_SIZE as u64, &data)
-        .unwrap();
-    cache
-        .snapshot(&content_store, &pack_index_cache, &volume_manifest)
-        .await
-        .unwrap();
-
-    let snapshots = content_store.list_snapshots("vol1").await.unwrap();
-    assert_eq!(snapshots.len(), 2, "should have 2 snapshots");
-
-    // Enable delete failures: the purge must not report done while objects remain
-    s3.set_fail_deletes(true);
-    let result = content_store.delete_all_snapshots("test", "vol1").await;
-    assert!(
-        matches!(result, Err(glidefs::block::content_store::ContentStoreError::PurgeIncomplete(_))),
-        "a purge that left snapshots behind must fail: {result:?}"
-    );
-
-    // Snapshots should still exist (deletes failed)
-    s3.set_fail_deletes(false);
-    let remaining = content_store.list_snapshots("vol1").await.unwrap();
-    assert_eq!(
-        remaining.len(),
-        2,
-        "snapshots should survive failed delete_all_snapshots"
-    );
-
-    // Retry without failures — should succeed
-    content_store.delete_all_snapshots("test", "vol1").await.unwrap();
-    let remaining = content_store.list_snapshots("vol1").await.unwrap();
-    assert_eq!(remaining.len(), 0, "all snapshots should be deleted on retry");
 }

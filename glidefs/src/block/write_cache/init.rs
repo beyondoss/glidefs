@@ -413,10 +413,13 @@ impl WriteCache<Initializing> {
             ),
 
             flush_lock: tokio::sync::Mutex::new(()),
-            manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
+            head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(held_token.0),
             current_lease_revision: parking_lot::Mutex::new(held_token.1),
+            pack_slot: parking_lot::Mutex::new(None),
+            staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
@@ -622,10 +625,13 @@ impl WriteCache<Initializing> {
             ),
 
             flush_lock: tokio::sync::Mutex::new(()),
-            manifest_seen: parking_lot::Mutex::new(crate::block::content_store::ManifestSeen::Absent),
+            head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),
             current_lease_revision: parking_lot::Mutex::new(0),
+            pack_slot: parking_lot::Mutex::new(None),
+            staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
+            chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();

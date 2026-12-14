@@ -65,7 +65,8 @@ jobs:
           workspaces: ". -> target"
       # The models drive the real kernels. `bug_repro_*` tests pass while today's collector still loses the pack they name.
       - name: Test (glidefs-models)
-        run: cargo test -p glidefs-models --profile ci
+        # One test at a time: each explores up to ~150M states on 8 threads, and the sum of several in one process does not fit the runner.
+        run: cargo test -p glidefs-models --profile ci -- --test-threads=1
 
   vm-init:
     name: VM profiling initramfs
@@ -351,10 +352,11 @@ jobs:
           sudo udevadm control --reload-rules
       - name: Report kernel version
         run: uname -r
-      - name: zc_glidefs (${{ matrix.transport }})
-        run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,test-utils --test zc_glidefs -- --nocapture
+      # The unprivileged build goes first: a sudo cargo that runs first creates target/ owned by root, and the next plain cargo cannot write target/debug.
       - name: ublk reserve/register/commit (router, ${{ matrix.transport }})
         run: cargo test -p glidefs --features ublk,test-utils --lib ublk_reserve_
+      - name: zc_glidefs (${{ matrix.transport }})
+        run: sudo -E env "PATH=$PATH" cargo test -p glidefs --release --features ublk,test-utils --test zc_glidefs -- --nocapture
       - name: Kernel logs (on failure)
         if: failure()
         run: sudo dmesg --color=never | tail -200
@@ -555,6 +557,9 @@ jobs:
           bash scripts/gates/test-gate-sites.sh
           bash scripts/gates/test-gate-mutants.sh
           bash scripts/gates/test-gate-unsafe.sh
+          bash scripts/gates/test-gate-design.sh
+          bash scripts/gates/test-gate-design.sh --mutants
+          bash scripts/gates/test-gate-correspondence.sh
       - name: Site ratchet (effects, fail-loud, give-up bounds)
         run: python3 scripts/gates/gate-sites.py . "${BASE_REF:-origin/main}"
         env:
@@ -563,6 +568,12 @@ jobs:
         run: python3 scripts/gates/gate-mutants.py . "${BASE_REF:-origin/main}"
         env:
           BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+      - name: Design rules and request budget (T8)
+        run: python3 scripts/gates/gate-design.py . "${BASE_REF:-origin/main}"
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+      - name: Model correspondence (every model transition has one row, one production line)
+        run: python3 scripts/gates/gate-correspondence.py .
       - name: Unsafe audit (every unsafe site carries a SAFETY comment)
         run: python3 scripts/gates/gate-unsafe.py . "${BASE_REF:-origin/main}"
         env:
@@ -575,13 +586,26 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prove the kernels
         run: scripts/verify-kernels.sh
-      # The mutants a Verus proof must go red under are the registry's `y` rows (scripts/gates/mutants.tsv), never a list written here
-      # (gate-mutants.py CI-HAND-LIST). The Rust-test half of each mutant is scripts/gates/sweep-mutants.sh, on AWS before a PR lands.
-      - name: Each Verus-swept mutation goes red
-        run: |
-          awk -F'\t' '!/^#/ && $2=="y" {print $1}' scripts/gates/mutants.tsv | while read -r f; do
-            if scripts/verify-kernels.sh --features "$f"; then echo "mutation $f verified: the proof is vacuous"; exit 1; fi
-          done
-      - uses: dtolnay/rust-toolchain@stable
+      # The compile-fail snapshots (kernels/tests/ui/*.stderr) are rustc's own wording, which changes between releases: the kernel tests run on
+      # the toolchain the snapshots were written on (the one the AWS gate, gfs-ready.sh, builds with), not on whatever `stable` is this month.
+      - uses: dtolnay/rust-toolchain@1.92.0
       - name: Kernel tests
         run: cargo test -p glidefs-kernels
+
+  # The mutants a Verus proof must go red under are the registry's `y` rows (scripts/gates/mutants.tsv), never a list written here
+  # (gate-mutants.py CI-HAND-LIST). One verification per mutant, so the rows are dealt out over shards (row N goes to shard N mod 8) to keep the
+  # wall time down; every row is checked by exactly one shard. The Rust-test half of each mutant is scripts/gates/sweep-mutants.sh, on AWS before a PR lands.
+  verus-mutants:
+    name: Verus mutants (shard ${{ matrix.shard }} of 8)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Each Verus-swept mutation goes red
+        run: |
+          awk -F'\t' -v shard=${{ matrix.shard }} '!/^#/ && $2=="y" { if (n++ % 8 == shard) print $1 }' scripts/gates/mutants.tsv | while read -r f; do
+            if scripts/verify-kernels.sh --features "$f"; then echo "mutation $f verified: the proof is vacuous"; exit 1; fi
+          done

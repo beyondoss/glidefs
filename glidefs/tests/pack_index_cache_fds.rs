@@ -86,11 +86,11 @@ async fn drop_flushes_the_ssd_tier() {
     let pack_id: u64 = 0x5eed_1234;
     let entries = [PackIndexEntry { hash: glidefs::block::block_map::Blake3Hash::from_bytes([7; 16]), chunk_offset: 3, offset: 3000, comp_length: 65536 }];
     let c = PackIndexCache::open_with_sizes(dir.path(), 1 << 20, 64 << 20, false, false).await.unwrap();
-    c.insert_entries(pack_id, &entries);
+    c.insert_entries(glidefs::block::pack_ref::PackRef::Chunk(pack_id), &entries);
     drop(c);
     // The closer thread shuts the runtime down only after the close: the fds are back then.
     until_back_to(f0).await;
     let c = PackIndexCache::open_with_sizes(dir.path(), 1 << 20, 64 << 20, false, false).await.unwrap();
-    let got = c.get_entries(pack_id).await.expect("the dropped cache flushed its entry to the SSD tier");
+    let got = c.get_entries(glidefs::block::pack_ref::PackRef::Chunk(pack_id)).await.expect("the dropped cache flushed its entry to the SSD tier");
     assert_eq!(got.len(), 1);
 }

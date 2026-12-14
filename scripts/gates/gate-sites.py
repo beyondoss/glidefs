@@ -15,6 +15,13 @@ behind an old listing. The row's status:
         now guarded or gone is STALE).
   ok    reviewed and fine: why = what makes it fine (>= 20 chars). effect rows are as strict as beyond's (a new `ok` vs <base-ref>
         is ALLOW-GREW unless it was a gap there: guard the site); a new failloud/bound `ok` row (or a gap flipped to ok) must carry why = `visible: metric|error ...`, the outcome a reviewer sees.
+Two narrow effect exceptions, nothing broader:
+  pass-through  a method whose whole body (comments/whitespace stripped) is exactly one call `self.<field>.<its own name>(<its own params, same
+                order>)`, optionally `.await`, is not an effect site: the effect is the inner store's call site, guarded or tracked where its
+                caller is. A branch, another call, or changed/reordered args keeps it a normal site.
+  performer     an effect site is GUARDED, no lock/CAS word needed, when its fn takes a parameter whose type is listed in the reviewed
+                allow-list scripts/gates/performer-types.txt (`type<TAB>kernel fn that produces it<TAB>why >= 20 chars`) AND that type is
+                defined (struct/enum/type) under kernels/src. An unlisted type, or one defined outside kernels/src, stays NEW.
 log_only (failloud) covers every Err arm shape: Err(e), Err(_), Err(P::V(..)), Err(e @ P { .. }), Err(A(x) | B(y)), `Err(e) if guard`, and `if let Err(<pattern>) = ..`; the arm's match scrutinee is found by walking back to its block, not by a text window.
 Limits (documented, not hidden; the reviewer reads the fn): the key is a COUNT of calls per fn, so it cannot see an argument: swapping what a
 `delete(..)` deletes, in a fn that keeps the same kind and count, keeps its row and its verdict (test-gate-sites.sh "key limit"). GUARDED is a
@@ -57,12 +64,6 @@ def kernel_modules(names):  # kernels/src/*.rs file names -> module names
 def kernel_re(mods): return re.compile(r"\bglidefs_kernels\b|\b(?:" + "|".join(mods or ["_no_kernels_"]) + r")::\w+")
 LOCK = re.compile(r"\.lock\(|\block_(?:owned|for|shared|write|read)\w*|\b(?:read|write)_lock\b|_lock\b|\.(?:read|write)\(\)\.await|\bcas\w*\(|compare_and|\bPutMode::(?:Update|Create)|"
                   r"\bif_match|\bIfMatch|\betag\b|\be_tag\b|\bfence\w*|\bexpected_\w+|\bSemaphore|\.acquire\(")
-TOK = re.compile(r"""//[^\n]*|/\*.*?\*/|(?<![\w])b?r(#*)".*?"\1|b?"(?:[^"\\]|\\.)*"|b?'(?:[^'\\\n]|\\u\{[0-9a-fA-F_]+\}|\\x[0-9a-fA-F]{2}|\\.)'""", re.S)
-def code(t):  # text without comments and string/char literals, line numbers kept (one pass: a quote in a comment or a '"' char is not a string)
-    def sub(m):
-        x = m.group(0)
-        return "\n" * x.count("\n") if x.startswith("/") else '""' + "\n" * x.count("\n") if '"' in x[:3] or x.startswith(("r", "b")) else "''"
-    return TOK.sub(sub, t)
 def strip_logs(b):  # the body without its log macro calls (their `error = ?e` arguments are not an escape)
     while True:
         m = LOGMAC.search(b)
@@ -70,18 +71,44 @@ def strip_logs(b):  # the body without its log macro calls (their `error = ?e` a
         d, j = 1, m.end()
         while j < len(b) and d: d += (b[j] == "(") - (b[j] == ")"); j += 1
         b = b[:m.start()] + b[j:]
-def span(t, i):
-    d = 1
-    while i < len(t) and d: d += (t[i] == "{") - (t[i] == "}"); i += 1
-    return i
-def drop_tests(t):  # blank `#[cfg(test)] mod x { .. }`, #[test] and #[tokio::test] fns
-    for pat in (r"#\[cfg\(test\)\]\s*(?:pub(?:\([a-z]+\))?\s+)?mod\s+\w+\s*\{", r"#\[(?:tokio::)?test[^\]]*\](?:\s*#\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?fn\s+\w+[^{;]*\{"):
-        while True:
-            m = re.search(pat, t)
-            if not m: break
-            e = span(t, m.end()); t = t[:m.start()] + "\n" * t[m.start():e].count("\n") + t[e:]
-    return t
-FNRE = re.compile(r"\bfn\s+([A-Za-z_0-9]+)[^{;]*\{")
+sys.dont_write_bytecode = True   # the shared parser is imported, never compiled into the tree
+from _parse import TOK, code, span, drop_tests, FNRE  # noqa: E402 (shared with gate-design.py)
+PERF = "scripts/gates/performer-types.txt"
+def split_top(x):  # split on top-level commas
+    out, d, cur = [], 0, ""
+    for c in x:
+        if c in "([{<": d += 1
+        elif c in ")]}>": d -= 1
+        if c == "," and d == 0: out.append(cur); cur = ""
+        else: cur += c
+    if cur.strip(): out.append(cur)
+    return [o.strip() for o in out]
+def sig_params(sig):  # -> [(name, type)] of a fn signature text (`fn name<..>(..) -> R`), self excluded; None if unparsable
+    i = sig.find("(")
+    if i < 0: return None
+    d, j = 1, i + 1
+    while j < len(sig) and d: d += (sig[j] == "(") - (sig[j] == ")"); j += 1
+    ps = []
+    for p in split_top(sig[i + 1:j - 1]):
+        if re.fullmatch(r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self(?:\s*:.*)?|mut\s+self", p, re.S): continue
+        m = re.fullmatch(r"(?:mut\s+)?(\w+)\s*:\s*(.+)", p, re.S)
+        if not m: return None
+        ps.append((m.group(1), m.group(2)))
+    return ps
+def passthrough(name, sig, body):
+    ps = sig_params(sig)
+    if ps is None: return False
+    m = re.fullmatch(r"\s*self\s*\.\s*\w+\s*\.\s*" + re.escape(name.split("#")[0]) + r"\s*\((.*?)\)\s*(?:\.\s*await)?\s*;?\s*", body, re.S)
+    return bool(m) and [a.strip() for a in split_top(m.group(1))] == [n for n, _ in ps]
+def performers(read, files):  # listed types that are defined under kernels/src
+    try: txt = read(PERF)
+    except Exception: return set()
+    listed = {r[0].strip() for r in tab(txt) if len(r) >= 3 and len(r[2].strip()) >= 20}
+    defd = set()
+    for f in files:
+        if f.startswith("kernels/src/") and f.endswith(".rs"):
+            defd |= {m.group(1) for m in re.finditer(r"\b(?:struct|enum|type|union)\s+(\w+)", code(read(f)))}
+    return listed & defd
 class _M:  # a match-like record for one Err arm: start, end (after `=>` / `{`), group(1) = the `if let` scrutinee or None, group(2) = `{` or None
     def __init__(s, a, b, g1, g2): s.a, s.b, s.g = a, b, (g1, g2)
     def start(s): return s.a
@@ -114,7 +141,7 @@ def match_scrutinee(t, i):  # the `match <scrutinee>` whose block holds the arm 
     head = t[max(0, j - 600):j]; k = head.rfind("match ")
     return head[k:] if k >= 0 and not re.search(r"[;{}]", head[k:]) else None
 def scan(read, files, MODS):
-    KERNEL = kernel_re(MODS)
+    KERNEL = kernel_re(MODS); PERFT = performers(read, files)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
     out = {}
     for f in files:
@@ -155,7 +182,12 @@ def scan(read, files, MODS):
                 hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0)))
         for (fam, fname, kind, s, e), ms in hits.items():
             body = t[s:e]
-            if fam == "effect": v = "GUARDED" if KERNEL.search(body) and LOCK.search(body) else "OPEN"
+            fm = FNRE.match(t, s); sig = fm.group(0) if fm else ""; inner = t[fm.end():e - 1] if fm else ""
+            if fam == "effect" and passthrough(fname, sig, inner): continue
+            if fam == "effect":
+                ps = sig_params(sig) or []
+                perf = any(re.search(r"\b" + re.escape(x) + r"\b", ty) for _, ty in ps for x in PERFT)
+                v = "GUARDED" if perf or (KERNEL.search(body) and LOCK.search(body)) else "OPEN"
             elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
             else: v = "OPEN"
             out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))

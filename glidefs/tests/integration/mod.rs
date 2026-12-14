@@ -69,6 +69,51 @@ static SHARED_PACK_INDEX_CACHE: LazyLock<Arc<PackIndexCache>> = LazyLock::new(||
     Arc::new(cache)
 });
 
+/// A volume's manifest is its head's (DESIGN-v5.1 s2): the stored bytes and version, as `ContentStore::get_manifest` answers for a base.
+pub trait StoredVolumeManifest {
+    async fn volume_manifest(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>)>, glidefs::head::Error>;
+}
+
+impl StoredVolumeManifest for ContentStore {
+    async fn volume_manifest(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>)>, glidefs::head::Error> {
+        let heads = self.heads().expect("the test store has a head register");
+        Ok(heads.read(name).await?.map(|r| (r.body.manifest.to_vec(), Some(r.etag))))
+    }
+}
+
+/// The incarnation a volume's head holds: a volume's snapshots and owner markers are keyed by it (`snap_inc`, DESIGN-v5.2 P7b).
+pub async fn head_inc(content_store: &ContentStore, name: &str) -> u128 {
+    let heads = content_store.heads().unwrap();
+    heads.read(name).await.unwrap().expect("the volume has a head").head().inc
+}
+
+/// Whether a pack a manifest names is on S3: a volume's packs are `p/` objects named by their `PackRef` (layout v5.1), not `chunks/` ones.
+pub async fn pack_on_s3(content_store: &ContentStore, pack: &glidefs::block::pack_ref::PackRef, chunk_idx: u32) -> bool {
+    let key = object_store::path::Path::from(pack.key(content_store.base_path(), chunk_idx));
+    content_store.object_store().head(&key).await.is_ok()
+}
+
+/// Hold the volume's head (V_own and V_a, DESIGN-v5.1 s2.3) as the lib harness does: a flush names its packs at the head's next slot and
+/// fails loudly (`NoPackSlot`) with none. The head is created blank at token 0, or attached at token 0 when the volume already has one.
+pub async fn hold_head(
+    cache: &WriteCache<Active>,
+    content_store: &ContentStore,
+    name: &str,
+    volume_manifest: &parking_lot::RwLock<VolumeManifest>,
+) {
+    let heads = content_store.heads().unwrap();
+    let blank = volume_manifest.read().serialize().unwrap();
+    let handle = match heads
+        .create_unheld(name, 0, glidefs::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), blank.into())
+        .await
+        .unwrap()
+    {
+        glidefs::head::Created::Created(handle) => handle,
+        _ => heads.attach(name, 0).await.unwrap(),
+    };
+    cache.set_head(Arc::new(handle)).await;
+}
+
 /// Shared test harness: creates a WriteCache with ContentStore + PackIndexCache + VolumeManifest + SimpleBlockCache.
 ///
 /// Returns all components needed for the flush/read API.
@@ -93,7 +138,7 @@ pub async fn create_test_cache(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(s3, "test");
+    let content_store = ContentStore::new_for_test(s3, "test");
     let pack_index_cache = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -102,6 +147,7 @@ pub async fn create_test_cache(
 
     let cache = WriteCache::open(config).expect("Failed to open cache");
     let cache = cache.skip_recovery_for_test();
+    hold_head(&cache, &content_store, name, &volume_manifest).await;
 
     (
         Arc::new(cache),
@@ -130,10 +176,10 @@ pub async fn create_cold_reader(
     Arc<SimpleBlockCache>,
     Arc<ExportMetrics>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(&s3), "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     // Fetch VolumeManifest from S3
-    let volume_manifest = match content_store.get_manifest(name).await {
+    let volume_manifest = match content_store.volume_manifest(name).await {
         Ok(Some((data, _etag))) => Arc::new(parking_lot::RwLock::new(
             VolumeManifest::deserialize(&data).expect("failed to deserialize volume manifest"),
         )),
@@ -164,4 +210,13 @@ pub async fn create_cold_reader(
         clean_cache,
         metrics,
     )
+}
+
+/// What a snapshot delete and the collector's removal of its object leave: the snapshot's tomb, no object, no owner markers. Production deletes
+/// only the tomb and the markers (`ExportRouter::delete_export_snapshot`); the collector removes the object (`gc_pass`).
+pub async fn delete_snapshot_and_object(cs: &ContentStore, s3: &Arc<dyn ObjectStore>, name: &str, inc: u128, sequence: u64) {
+    cs.put_snapshot_tomb(name, inc, sequence).await.unwrap();
+    let key = glidefs::block::manifest::snapshot_s3_key(name, inc, sequence);
+    s3.delete(&object_store::path::Path::from(format!("test/{key}"))).await.unwrap();
+    cs.delete_snapshot(name, inc, sequence).await.unwrap();
 }

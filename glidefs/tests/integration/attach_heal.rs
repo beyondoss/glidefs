@@ -22,11 +22,12 @@ use object_store::{
 use tempfile::TempDir;
 
 use glidefs::block::cache::SimpleBlockCache;
-use glidefs::block::router::{DEFAULT_MANIFEST_CACHE_BYTES, ExportRouter, RouterConfig};
+use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
+use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::config::ExportConfig;
 
 
-/// An in-memory store whose `export.json` PUT takes `delay`: the step between `create_export` and the
+/// An in-memory store whose head PUTs (`Creating`, then `Live`) take `delay`: the step between `create_export` and the
 /// end of the create, where hyper drops the handler when the client's connection closes.
 #[derive(Debug)]
 struct SlowIndexStore {
@@ -43,7 +44,7 @@ impl std::fmt::Display for SlowIndexStore {
 #[async_trait]
 impl ObjectStore for SlowIndexStore {
     async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> StoreResult<PutResult> {
-        if location.as_ref().ends_with("export.json") {
+        if location.as_ref().contains("/h/") {
             tokio::time::sleep(self.delay).await;
         }
         self.inner.put_opts(location, payload, opts).await
@@ -87,7 +88,7 @@ async fn router(dir: &TempDir, s3: Arc<dyn ObjectStore>) -> Arc<ExportRouter> {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 100,
-            manifest_cache_bytes: DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -98,14 +99,14 @@ async fn router(dir: &TempDir, s3: Arc<dyn ObjectStore>) -> Arc<ExportRouter> {
 fn put(name: &str) -> Request<Full<Bytes>> {
     Request::builder()
         .method(Method::PUT)
-        .uri(format!("/api/exports/{name}"))
+        .uri(format!("/api/exports/{name}?intent=create&holder=1:1&class=instance"))
         .body(Full::new(Bytes::from(r#"{"size_gb": 1}"#)))
         .unwrap()
 }
 
 /// The client goes away right after sending the PUT: the handler future is polled once, then
-/// dropped, as hyper does when the connection closes. The create must still finish: the export's
-/// definition reaches S3, which is the step the dropped request used to skip.
+/// dropped, as hyper does when the connection closes. The create must still finish: the export's head
+/// (its only record, definition included) reaches S3.
 #[tokio::test]
 async fn a_put_whose_client_goes_away_still_completes() {
     let s3 = Arc::new(SlowIndexStore { inner: InMemory::new(), delay: Duration::from_millis(300) });
@@ -120,15 +121,16 @@ async fn a_put_whose_client_goes_away_still_completes() {
     let _ = futures::poll!(fut.as_mut());
     drop(fut);
 
-    let key = Path::from("test/exports/ghost/export.json");
+    let key = Path::from(format!("test/exports/ghost/{}", glidefs::head::key_of("ghost")));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if s3.head(&key).await.is_ok() {
+        // The head lands first and the attach after it: wait for both, not the first.
+        if s3.head(&key).await.is_ok() && router.get_export_info("ghost").await.is_some() {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the export was left half-created: export.json never reached S3 after the client dropped the PUT"
+            "the export was left half-created: its head or its attach never finished after the client dropped the PUT"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -175,7 +177,7 @@ mod ublk {
 
         let req = Request::builder()
             .method(Method::PUT)
-            .uri(format!("/api/exports/{name}"))
+            .uri(format!("/api/exports/{name}?intent=create&holder=1:1&class=instance"))
             .body(Full::new(Bytes::from(format!(r#"{{"size_gb": {put_size_gb}, "transport": "ublk"}}"#))))
             .unwrap();
         let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req).await.unwrap();

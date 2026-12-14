@@ -128,6 +128,7 @@ impl HandoffCoordinator {
             let (generation, lease_revision) = state.cache.held_token();
             out.push(ExportSnapshot {
                 name: name.clone(),
+                pool: state.pool.clone(),
                 size_bytes: state.handler.device_size(),
                 readonly: state.readonly,
                 last_wal_seq,
@@ -150,7 +151,7 @@ impl HandoffCoordinator {
     /// final and this is the only reconcile there is:
     ///
     /// - listed, not warmed (created in the window): warm it now, from the
-    ///   `export.json` the create persisted before releasing the fence.
+    ///   head (at the listed pool) the create wrote before releasing the fence.
     /// - warmed, not listed (removed in the window): forget it, writing
     ///   nothing. Left in, the serve loop would register a fresh device for it.
     /// - listed with a different size (resized in the window): forget and
@@ -165,20 +166,20 @@ impl HandoffCoordinator {
         let listed: HashMap<&str, &ExportSnapshot> =
             snapshot.iter().map(|e| (e.name.as_str(), e)).collect();
 
-        let warmed: Vec<(String, u64)> = self
+        let warmed: Vec<(String, String, u64)> = self
             .router
             .exports_map()
             .iter()
-            .map(|e| (e.key().clone(), e.value().handler.device_size()))
+            .map(|e| (e.key().clone(), e.value().pool.clone(), e.value().handler.device_size()))
             .collect();
         let mut stale = Vec::new();
-        for (name, size) in warmed {
+        for (name, pool, size) in warmed {
             match listed.get(name.as_str()) {
                 None => {
                     info!(export = %name, "handoff: export removed on predecessor during warming");
-                    // No export.json means a purge: the local files go too.
+                    // No head at its pool means a purge: the local files go too.
                     // "Can't tell" keeps them.
-                    let purged = matches!(self.router.export_defined(&name).await, Ok(false));
+                    let purged = matches!(self.router.head_incarnation(&name, &pool).await, Ok(None));
                     self.router.forget_export(&name, purged).await;
                 }
                 Some(snap) if snap.size_bytes != size => {
@@ -204,10 +205,10 @@ impl HandoffCoordinator {
         let failed: Vec<String> = stream::iter(to_warm)
             .map(|snap| async move {
                 let attach = async {
-                    let config = match router.resolve_export(&snap.name).await {
+                    let config = match router.read_definition(&snap.name, &snap.pool).await {
                         Ok(Some(config)) => config,
                         Ok(None) => {
-                            warn!(export = %snap.name, "handoff: the export the predecessor gained has no definition");
+                            warn!(export = %snap.name, "handoff: the export the predecessor gained has no head");
                             return None;
                         }
                         Err(e) => {
@@ -468,26 +469,41 @@ impl HandoffCoordinator {
 
             // The manifest loaded at WARMING predates the predecessor's freeze: it may have synced packs since. Reload it, and read the verdict
             // from what the reload found.
-            let (fetch, fetched) = match cs.get_manifest(&snap.name).await {
-                Ok(Some((data, etag))) => match crate::block::volume_manifest::VolumeManifest::deserialize(&data) {
-                    Ok(new_vm) => (Fetch::Fetched, Some((new_vm, etag))),
+            // The successor holds the head the predecessor's last commit left: attached again at the token it took over (equal to the head's:
+            // nothing is written), so V_own and V_a are that commit's and the next commit is conditioned on it (`HeadRegister::attach`).
+            let held = {
+                let (g, l) = cache.held_token();
+                crate::block::fence::compose_token(g, l)
+            };
+            let (fetch, fetched) = match cs.heads() {
+                Ok(_) => match cs.attach_head(&snap.name, held).await {
+                    Ok(handle) => {
+                        let (_, body) = handle.current().await;
+                        match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+                            Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
+                            Err(e) => {
+                                tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                                (Fetch::Failed, None)
+                            }
+                        }
+                    }
+                    Err(crate::head::Error::NotFound) => (Fetch::Absent, None),
                     Err(e) => {
-                        tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                        tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
                         (Fetch::Failed, None)
                     }
                 },
-                Ok(None) => (Fetch::Absent, None),
                 Err(e) => {
-                    tracing::warn!(export = %snap.name, error = %e, "handoff: the manifest fetch failed");
+                    tracing::warn!(export = %snap.name, error = %e, "handoff: no head register");
                     (Fetch::Failed, None)
                 }
             };
             let local_manifest_empty = vm.read().all_pack_ids().is_empty();
             match takeover_verdict(cache.last_persisted_seq(), snap.last_wal_seq, fetch, local_manifest_empty) {
                 Takeover::Adopt => {
-                    if let Some((new_vm, etag)) = fetched {
+                    if let Some((new_vm, handle)) = fetched {
                         *vm.write() = new_vm;
-                        cache.set_manifest_seen(crate::block::content_store::ManifestSeen::read(true, etag));
+                        cache.set_head(Arc::new(handle)).await;
                         info!(export = %snap.name, "handoff: reloaded volume manifest from the store");
                     }
                 }
@@ -610,6 +626,7 @@ mod tests {
     fn listed(name: &str, size_gb: f64) -> ExportSnapshot {
         ExportSnapshot {
             name: name.to_string(),
+            pool: name.to_string(),
             size_bytes: (size_gb * 1_073_741_824.0) as u64,
             readonly: false,
             last_wal_seq: 0,
@@ -624,14 +641,17 @@ mod tests {
     /// sizes, and report an export it cannot warm instead of skipping it.
     #[tokio::test]
     async fn adopt_snapshot_matches_the_listed_set() {
-        let router = Arc::new(ExportRouter::new_for_test().await);
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
         for (n, gb) in [("kept", 0.01), ("gone", 0.01), ("grown", 0.01)] {
             router.create_export(config(n, gb), false, None, None).await.unwrap();
-            router.save_export(&config(n, gb)).await.unwrap();
         }
-        // The predecessor created `born` and grew `grown` after we warmed.
-        router.save_export(&config("born", 0.01)).await.unwrap();
-        router.save_export(&config("grown", 0.02)).await.unwrap();
+        // The predecessor (another node of the same bucket) created `born` after we warmed, and grew `grown`: both definitions are in their
+        // heads (T4.1), which the successor reads at the pool the predecessor lists.
+        let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
+        pred.create_export(config("born", 0.01), false, None, None).await.unwrap();
+        router.resize_export("grown", 0.02).await.unwrap();
+        router.forget_export("grown", false).await;
         let coord = HandoffCoordinator::new(Arc::clone(&router));
 
         let failed = coord
@@ -639,7 +659,7 @@ mod tests {
                 listed("kept", 0.01),
                 listed("grown", 0.02),
                 listed("born", 0.01),
-                listed("undefined", 0.01), // no export.json anywhere
+                listed("undefined", 0.01), // no head anywhere
             ])
             .await;
 

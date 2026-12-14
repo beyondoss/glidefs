@@ -76,6 +76,14 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         Some(settings.storage.request_timeout()),
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    // S3's conditional DELETE: the head register, the bless claims and the sweeps all rely on it. A store without one is refused here, at startup.
+    let cond_delete = crate::parse_object_store::s3_conditional_delete(
+        &url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?
+    .ok_or_else(|| anyhow::anyhow!("this store has no conditional DELETE: the server needs S3's `If-Match` DELETE"))?;
 
     let db_path = path_from_url.to_string();
 
@@ -91,7 +99,28 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     // yet (see `wait_for_if_match_support`).
     crate::storage_compatibility::wait_for_if_match_support(
         &object_store,
+        Some(&cond_delete as &dyn crate::metastore::CondDelete),
+        // S3 Std packs are multipart objects: the completion must be create-only (DESIGN-v5.1 s3.4, C1-mp), or the daemon does not start.
+        Some(&cond_delete as &dyn crate::metastore::CreateOnlyMultipart),
         &db_path,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+
+    // The one metadata store the data path uses: `[metastore]`, S3 Standard when absent. It must keep the contract (and, on DynamoDB, the table's
+    // pairing and the before_grant gate) before anything is built on it; every pool's head register lives in it (`ContentStore::heads`).
+    let metastore = crate::metastore::open(
+        &settings.metastore.clone().unwrap_or_default(),
+        &url.parse()?,
+        settings.cloud_provider_env_vars(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )
+    .await?;
+    crate::metastore::probe::startup(
+        metastore.as_ref(),
+        ".glidefs_probe",
         std::time::Duration::from_secs(1),
         std::time::Duration::from_secs(30),
     )
@@ -142,7 +171,6 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         .context("Failed to open pack index cache")?,
     );
 
-    let db_path_for_prewarm = db_path.clone();
     let router = Arc::new(
         ExportRouter::new(crate::block::router::RouterConfig {
             object_store: Arc::clone(&object_store),
@@ -158,11 +186,13 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             ublk_max_devices: settings.ublk_max_devices(),
             nbd_dead_conn_timeout: nbd_config.nbd_dead_conn_timeout(),
             max_exports: nbd_config.max_exports(),
-            manifest_cache_bytes: crate::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: crate::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: settings.profile.clone(),
         })
         .await
-        .context("Failed to initialize export router")?,
+        .context("Failed to initialize export router")?
+        .with_cond_delete(Some(Arc::new(cond_delete.clone())))
+        .with_metastore(Arc::clone(&metastore)),
     );
 
     let nbd_connection_limiter = Arc::new(Semaphore::new(nbd_config.max_connections()));
@@ -175,7 +205,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
     );
 
     // Recover only THIS node's working set — the exports it owns a device for
-    // (per the local device maps), not every export.json in the shared bucket.
+    // (per the local device maps and the pool each was attached at), not every head in the shared bucket.
     // Anything else attaches on demand by name (resolve-by-name).
     info!("Recovering this node's exports from local device map...");
     // Per export (`export_lifecycle::boot_fate`): an export whose recovery failed, or whose static definition could not be saved, is not served;
@@ -194,25 +224,16 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             let total = discovered.len();
             info!("Found {} local export(s), recovering in parallel...", total);
 
-            let s3_prefixes: std::collections::HashSet<String> = discovered
-                .iter()
-                .map(|c| format!("{}/exports/{}", &db_path_for_prewarm, c.s3_prefix()))
-                .collect();
-
             let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(discovered)
                 .map(|config| {
                     let router = Arc::clone(&router);
-                    async move { router.boot_recover(config, false).await }
+                    async move { router.boot_recover(config).await }
                 })
                 .buffer_unordered(16)
                 .collect()
                 .await;
             let count = fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
             info!("Discovered {}/{} export(s) from S3", count, total);
-
-            for prefix in &s3_prefixes {
-                router.prewarm_base_caches(prefix).await;
-            }
 
             count
         }
@@ -225,11 +246,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
     // Load static exports from config.
     let exports = nbd_config.get_exports();
-    if exports.is_empty() && discovered_count == 0 && router.withheld_count() == 0 {
-        return Err(anyhow::anyhow!(
-            "No exports configured or discovered. Add exports to your config file or use the API to create them."
-        ));
-    }
+    // A node with no static and no discovered export is valid: exports are created through the API.
 
     {
         use futures::stream::{self, StreamExt};
@@ -238,7 +255,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
                 let router = Arc::clone(&router);
                 async move {
                     info!("Loading static export '{}' ({}GB)", config.name, config.size_gb);
-                    router.boot_recover(config, true).await
+                    router.boot_recover(config).await
                 }
             })
             .buffer_unordered(16)
@@ -842,8 +859,8 @@ async fn dispatch_handoff(
         // systemd resolves that stall by SIGKILLing us at
         // `TimeoutStartSec` (600s in the shipped unit) and cold-restarting
         // the service. Cold start re-derives exports from the local device
-        // map plus each export's S3 `export.json`, so an export that isn't
-        // S3-discoverable is dropped outright — along with the guest whose
+        // map plus each export's pool record and head, so an export that isn't
+        // in the store is dropped outright — along with the guest whose
         // block device it backed. Without this line, a deliberately safe,
         // non-destructive abort escalates into an outage ten minutes later.
         //

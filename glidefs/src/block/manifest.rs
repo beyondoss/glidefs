@@ -5,29 +5,53 @@
 
 /// Generate S3 key for a manifest: "manifests/{name}"
 pub fn manifest_s3_key(name: &str) -> String {
-    format!("manifests/{name}")
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Manifest, h: 0, vol: b"", inc: 0, tok: 0, seq: 0, cid: 0, x: name.as_bytes() })
 }
 
-/// Generate S3 key for a versioned snapshot: "snapshots/{name}/{sequence:020}"
+/// The snapshot's key below the pool (T3.2): `s/{h}/{vol}/{inc}/{seq:020}`, built by `key_grammar` like every key. The incarnation is in the
+/// key, so a re-created name's first cut never meets the old incarnation's object (a snapshot PUT is create-only) and a purge deletes none.
 ///
 /// Zero-padded to 20 digits so S3 LIST returns lexicographic = numeric order.
-pub fn snapshot_s3_key(name: &str, sequence: u64) -> String {
-    format!("snapshots/{name}/{sequence:020}")
+pub fn snapshot_s3_key(name: &str, inc: u128, sequence: u64) -> String {
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Snap, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: b"" })
 }
 
-/// Generate S3 key for a snapshot's owner marker: "snapshot-owners/{name}/{owner}/{sequence:020}"
+/// The tomb of a snapshot: `s/{h}/{vol}/{inc}/{seq}.tomb` (`key_grammar::Fam::Tomb`).
+pub fn snapshot_tomb_s3_key(name: &str, inc: u128, sequence: u64) -> String {
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Tomb, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: b"" })
+}
+
+/// The prefix every snapshot of one incarnation lists under: `s/{h}/{vol}/{inc}/`.
+pub fn snapshot_prefix(name: &str, inc: u128) -> String {
+    let k = snapshot_s3_key(name, inc, 1);
+    k[..k.rfind('/').expect("a snapshot key has a directory") + 1].to_string()
+}
+
+/// A snapshot's owner marker: `so/{h}/{vol}/{inc}/{owner}/{seq:020}`.
 ///
 /// A cut that carries an owner tag writes this empty object before its manifest, so the sequence is listed under
 /// the tag from the first instant it can exist. Several owners can hold the same sequence (the sequence is the
 /// write counter, so two cuts with no write between share it).
-pub fn snapshot_owner_s3_key(name: &str, owner: &str, sequence: u64) -> String {
-    format!("snapshot-owners/{name}/{owner}/{sequence:020}")
+pub fn snapshot_owner_s3_key(name: &str, inc: u128, owner: &str, sequence: u64) -> String {
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::Owner, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: sequence, cid: 0, x: owner.as_bytes() })
+}
+
+/// The prefix of one incarnation's owner markers: `so/{h}/{vol}/{inc}/`.
+pub fn snapshot_owners_prefix(name: &str, inc: u128) -> String {
+    let k = snapshot_owner_s3_key(name, inc, "o", 1);
+    let up = k[..k.rfind('/').expect("an owner key has a directory")].to_string();
+    up[..up.rfind('/').expect("an owner key has an owner directory") + 1].to_string()
 }
 
 /// The fence of an owner tag: once it exists, a cut under that tag that cut nothing is refused (`snapshot_owner::owned_cut_decision`).
 /// Its name is not a sequence, so the owner's listing never reads it.
-pub fn snapshot_owner_closed_s3_key(name: &str, owner: &str) -> String {
-    format!("snapshot-owners/{name}/{owner}/closed")
+pub fn snapshot_owner_closed_s3_key(name: &str, inc: u128, owner: &str) -> String {
+    use glidefs_kernels::key_grammar::{Fam, KeyArgs};
+    super::pack_ref::rel_key(&KeyArgs { fam: Fam::OwnerClosed, h: super::pack_ref::vol_h(name), vol: name.as_bytes(), inc, tok: 0, seq: 0, cid: 0, x: owner.as_bytes() })
 }
 
 /// Magic for the boot block-list codec (a base's precise boot working set).
@@ -76,6 +100,17 @@ mod tests {
     #[test]
     fn test_manifest_s3_key() {
         assert_eq!(manifest_s3_key("my-vm"), "manifests/my-vm");
+        assert_eq!(manifest_s3_key("bases/b1.boot-set"), "manifests/bases/b1.boot-set");
+    }
+
+    /// A manifest key is the key `key_grammar` parses back to its family and name.
+    #[test]
+    fn a_manifest_key_parses_back_through_the_grammar() {
+        use glidefs_kernels::key_grammar::{Fam, parse};
+        let k = format!("db/{}", manifest_s3_key("my-vm"));
+        let p = parse(b"db", b"db", k.as_bytes());
+        assert!(matches!(p.fam, Fam::Manifest), "{k}");
+        assert_eq!(p.x_of(k.as_bytes()), b"my-vm");
     }
 
     #[test]
@@ -109,7 +144,7 @@ mod tests {
         // No other function builds a manifest key and PUTs it.
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         let writers = prod.matches("manifest_s3_key(name)").count();
-        let reads_or_head = ["get_manifest(", "head_manifest(", "head_manifest_seen(", "head_fork_source(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
+        let reads_or_head = ["get_manifest(", "get_base_object(", "create_base(", "delete_base_if(", "head_manifest(", "head_manifest_seen(", "head_fork_source(", "get_bless_slot(", "delete_manifest(", "publish_manifest(", "seed_manifest("];
         let accounted: usize = reads_or_head.iter().map(|f| usize::from(body(&format!("pub async fn {f}")).contains("manifest_s3_key(name)"))).sum();
         assert_eq!(writers, accounted, "a function builds a manifest key outside the accounted readers and the publish path");
         let seed = body("pub async fn seed_manifest(");

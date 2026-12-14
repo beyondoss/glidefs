@@ -9,14 +9,16 @@ suite (`checker.rs`, `suite.rs`) against any backend that implements `ContractSt
 * **Suite**: concurrent clients run random ops, the history is recorded, `checker.rs` (Wing-Gong-Luchangco with memoization, nondeterministic
   for ambiguous calls: Stateright's tester needs a deterministic spec) decides linearizability. `conformance(cfg, fresh)` is the one entry
   point; a new backend implements `ContractStore::call`.
-* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`) and S3 Standard (our AWS lane, not GitHub: `scripts/store-contract-aws.sh`,
-  which writes `~/.cache/tmp/pgfs/store-contract/<sha9>.pass`; `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`). A live leg fails, never skips, without its resource.
-  There is no live DynamoDB leg on main (the backend is #285 on layout-v51, with its own leg), but the DynamoDB adapter's request builders and page loop are pure and CI runs `the_ddb_adapter_is_sound_and_each_of_its_mutants_is_caught` (no AWS: `DropsInc`, `EventualRead`, `StopsAtFirstPage` must each be caught). The S3 leg is at most
-  20 histories of 4 clients x 9 calls, no ramp, and a HARD request budget in code (`live::BUDGET` 1,200; every S3 request is spent, cleanup and the
-  stale-incarnation check included, and the leg panics past it; the S3 store is built with `max_retries` 0, so one call is one request). The env may
-  only lower the history count. The leg also fails if too few writes of any kind were ANSWERED YES (`Summary::landed`): C14 lets S3 409 any
-  conditional write, so a store that always does would otherwise pass. Infra, not code: the S3 bucket needs a lifecycle rule (expire
-  `glidefs-store-contract/` after 1 day, `AbortIncompleteMultipartUpload` after 1 day), since a Complete whose answer is lost leaves an upload `list` never shows.
+* **Legs**: in-memory (CI: `cargo test -p glidefs --test store_contract`), S3 Standard and DynamoDB (our AWS lane, never GitHub: no AWS credential lives there; S3 by
+  `scripts/store-contract-aws.sh`, which writes `~/.cache/tmp/pgfs/store-contract/<sha9>.pass`; DynamoDB by hand from the homelab host;
+  `-- --ignored`, env `BEYOND_S3_TEST_BUCKET`, `BEYOND_DDB_TEST_TABLE`; Express is out of this build, D17: the adapter seam takes it back unchanged). A live leg fails, never skips, without its resource.
+  Each leg is at most 25 histories (S3 20, DynamoDB scan 20: a Scan pages) of 4 clients x 9 calls, no ramp, and a HARD request budget in
+  code (`live::BUDGET` 1,200 per leg; every S3 and DynamoDB request is spent, cleanup and the stale-incarnation check included, and the
+  leg panics past it; the S3 store is built with `max_retries` 0, so one call is one request). The env may only lower the history count. The DynamoDB legs need a DEDICATED empty table (a 1-page Scan precheck fails the
+  leg otherwise) and clean each history's items right after it ran, so a Scan (which reads the whole table) costs at most 4 pages. A leg also
+  fails if too few writes of any kind were ANSWERED YES (`Summary::landed`): C14 lets S3 409 any conditional write, so a store that always
+  does would otherwise pass. Infra, not code: the S3 bucket needs a lifecycle rule (expire `glidefs-store-contract/` after 1 day,
+  `AbortIncompleteMultipartUpload` after 1 day), since a Complete whose answer is lost leaves an upload `list` never shows.
 
 ## Clauses and who relies on them
 
@@ -27,10 +29,10 @@ Axiom names are the ones in `kernels/`. `file:line` is glidefs `origin/main` at 
 | C1 create-only | `If-None-Match:*` applies iff the key is absent; else `AlreadyExists`, nothing changes. On S3 `AlreadyExists` is a sufficient reading only: a create-only PUT may answer 409 (`ConditionalRequestConflict`) when a concurrent DELETE of the key succeeded before the PUT completed (S3 user guide, conditional writes (If-None-Match): "You can also receive a 409 Conflict response in the case of concurrent requests if a delete request to an object succeeds before a conditional write operation on that object completes."); object_store does NOT retry it and maps it to `AlreadyExists`, so the key may be ABSENT afterwards (C14) | `put_json_guarded`/`put_json_create` content_store.rs:321,345; `publish_manifest` CreateOnly :524; pack PUT :1685; snapshot PUT :771; collector lease first take gc.rs:1071; claims `put_claim` gc.rs:682,1190 | `E-s3-cond`: `store_probe`, `manifest_publish` (M-1), `snapshot_put`, `gc_liveness` |
 | C2 If-Match PUT | applies iff the key holds the version named; else `Precondition` (an absent key too: object_store folds S3's 404) | `publish_manifest` :525,562; `put_json_guarded` :335; `acquire_lease` gc.rs:1047,1061; fence seize and purge claim through `publish_manifest` | `E-s3-cond`: `store_probe`, `manifest_publish` (M), `fence_kernel` ("manifest's If-Match makes each step read-compare-write one step") |
 | C3 atomic | C1/C2 are one step | all of the above | `E-s3-cond` ("applied atomically") |
-| C4 current reads | GET/HEAD/ranged GET answer the object at their linearization point | `publish_manifest` conflict re-read; `head_manifest_seen` :661; fork source recheck; `cache_verdict` | `E-s3-head-current` (`manifest_publish`), `gc_liveness` fork_verdict |
-| C5 ETag names content | one ETag, one version | `on_conflict` Adopt/Rebase, `cache_verdict` ETag equality | `E-s3-etag-content` (`manifest_publish`) |
+| C4 current reads | GET/HEAD/ranged GET answer the object at their linearization point | `publish_manifest` conflict re-read; `head_manifest_seen` :661; fork source recheck; `cache_kernel::serve` | `E-s3-head-current` (`manifest_publish`), `gc_liveness` fork_verdict |
+| C5 ETag names content | one ETag, one version | `on_conflict` Adopt/Rebase, `cache_kernel::serve` ETag equality | `E-s3-etag-content` (`manifest_publish`) |
 | C6 delete idempotent | `Ok` whether or not present | `delete_manifest` :712, `delete_marker` :2052, `clear_own_claim` :2011 (all accept `Ok` and `NotFound`) | `purge_tally` ("an absent object counts as gone") |
-| C7 If-Match DELETE | removes iff at the version; 404 is gone (`true`: an adapter mapping, `S3Delete` maps 204 and 404 to true; the S3 docs say nothing of If-Match on an absent key); 412 is `false` | `S3Delete::delete_if_match` parse_object_store.rs, used by `delete_index_entry` gc.rs:530 | NONE: no kernel names it (finding F2) |
+| C7 If-Match DELETE | removes iff at the version; 404 is gone (`true`: an adapter mapping, `S3Delete` maps 204 and 404 to true; the S3 docs say nothing of If-Match on an absent key); 412 is `false` | `S3Delete::delete_if_match` parse_object_store.rs (a 5xx or no answer within the request timeout is repeated with jittered backoff, `attempts::Site::ConditionalDelete` tries, then an error; 412 and 409 are never repeated), used by `delete_index_entry` gc.rs:530 | NONE: no kernel names it (finding F2) |
 | C8a list current | the DOCUMENTED guarantee, not a snapshot: a key that exists for the whole LIST is included, a key deleted before the LIST began is excluded, a key created or deleted during it may or may not appear. The checker splits each LIST into one per-key probe at an instant inside the call. Any call site that reads a LIST as an atomic snapshot is a finding (the same assumption made Theorem G false, V4-REVIEW s2) | marker/claim handshake content_store.rs:1919,2033, gc.rs:697,1205; owners :1191; scans gc.rs | `E-s3-list-current` (stated in `spec.rs`, was unnamed: finding F1); `gc_liveness` "one sees the other" |
 | C8b list order | ascending byte order | `list_claims`/`list_markers` stop at the first key past the prefix (:1919,2033) | none (finding F3) |
 | C9 ranged GET | `[start,end)` of the version answered | `get_range_from_key` :1305, `get_suffix_from_key` :1346 | pack index math (`read_locate`) |
@@ -59,3 +61,18 @@ majority-of-three-replicas ack. Citations in `spec.rs`.
 Review round (HOLD #237): ETags seen only by HEAD now bind to the value they name for ever (`State.bound`), so a stale-incarnation CAS and one ETag naming two versions are rejected (tests `an_etag_seen_only_by_head_cannot_name_a_later_incarnation`). DynamoDB legs: random run id, cleanup on any outcome, consistent paginated Scan (`E-ddb-scan-current`: ConsistentRead on every page), adapter mutants `DropsInc`, `EventualRead`, `StopsAtFirstPage` red in CI. The nightly S3 leg passes the runner's environment credentials as options (the production builder reads no environment).
 
 Checker, second door (review of 8101ebb): an ETag a CONDITION resolved (an If-Match PutOk, a CondDeleted(true), a landed lost write) is bound to the version it matched, like a shown one; crafted histories a, b, c are rejected (`an_etag_a_condition_resolved_names_one_version_for_ever`).
+
+## G4 live run (layout-v51, 2026-12-12)
+
+`scripts/g4-conformance/live.sh <worktree>` creates a tagged bucket, an on-demand DynamoDB table, a role and a spot runner, runs every `live_*` leg, and `down.sh` removes all of it (verified: bucket, table, role, security group, instance gone). Every leg is under `live::BUDGET` (1,200 requests).
+
+| leg | result |
+|---|---|
+| S3 Standard (`tests::live_tests::live_s3_standard_conforms`) | pass, 20 histories, 720 calls, 0 ambiguous, stale incarnation refused |
+| S3 Standard through the production `ObjectMetaStore` (`meta_tests::live_tests::live_s3_standard_conforms`) | pass, 20 histories, 720 calls |
+| startup probe on S3 Standard | pass |
+| C16 multipart create-only | pass (412 over an existing key, race refused, key intact) |
+| DynamoDB, unique version, Query LIST (`live_dynamodb_conforms`) | pass, 25 histories, 900 calls, 0 ambiguous, C13 oversized refused |
+| DynamoDB, version counter + incarnation, paginated Scan (`live_dynamodb_counter_scan_conforms`) | pass, 20 histories, 720 calls, stale incarnation refused |
+
+The DynamoDB leg now runs the PRODUCTION `DdbMetaStore` (`dynamo.rs`) on the standing table (`scripts/ddb-table/up.sh`, hash key `pk` only), through `MetaBackend` like every MetaStore; the suite's own adapter (pk+sk) and its counter/Scan variant are gone. In CI the same store runs over `MemDdb` (`tests/store_contract/mem_ddb.rs`: DynamoDB's conditional PutItem/DeleteItem with `ALL_OLD`, `ConsistentRead`, a paginated filtered Scan, DescribeTable, seeded faults before and after the apply). `GFS_DDB_TABLE=<name> live.sh <worktree>` uses the standing table as it is and never deletes it.

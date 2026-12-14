@@ -48,7 +48,7 @@ verus! {
 pub const PURGING: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
 
 /// What the purge asks for: the incarnation it destroys (required) and the caller's token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Req {
     pub inc: u128,
     pub token: u128,
@@ -64,7 +64,7 @@ pub struct HeadRead {
     pub indexed: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Phase {
     /// Waiting for the head read.
     Admit,
@@ -88,7 +88,7 @@ pub enum Phase {
     Ended,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Plan {
     pub req: Req,
     pub phase: Phase,
@@ -111,7 +111,7 @@ pub struct ImageEntry {
 }
 
 /// The request the production performs next, and its reply is fed back as an [`Obs`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Next {
     /// GET the head. Reply `Obs::Head`.
     ReadHead,
@@ -998,6 +998,79 @@ pub proof fn lemma_admission_is_total(p: Plan, h: Option<HeadRead>)
         p.phase == Phase::Admit,
     ensures
         step_spec(p, Obs::Head(h)).0.phase != Phase::Admit,
+{
+}
+
+
+// ---- Admission from the holder's own version (design v5.2 T3.1, T3.7) ----
+
+/// Where the admission's head read came from: the holder's own version (`HeadHandle::current`, held by this process after its teardown took
+/// the flush lock), or a read of the store. A held version may be stale; that is safe because every write the plan makes is conditioned on exactly
+/// that version, so a stale one is a refusal (`Obs::Moved`) and the plan re-reads ([`lemma_a_moved_version_re_reads`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Held(HeadRead),
+    Read(Option<HeadRead>),
+}
+
+/// The head the source admits, as the caller observed it.
+pub open spec fn source_head_spec(src: Source) -> Option<HeadRead> {
+    match src {
+        Source::Held(h) => Some(h),
+        Source::Read(r) => r,
+    }
+}
+
+/// What the plan is given: the observed head, except that a mutant drops the version of a held one.
+pub open spec fn admitted_obs(src: Source) -> Obs {
+    match src {
+        Source::Held(h) => Obs::Head(Some(if cfg!(feature = "mut_held_version_dropped") { HeadRead { ver: 0, ..h } } else { h })),
+        Source::Read(r) => Obs::Head(r),
+    }
+}
+
+/// The plan and its first request, from a head the caller already holds or has read: [`start`] followed by [`step`] on that head, with no
+/// `ReadHead` request in between (a fast purge of a held head is one conditional delete).
+pub open spec fn admit_from_spec(req: Req, src: Source) -> (Plan, Next) {
+    step_spec(start_spec(req), admitted_obs(src))
+}
+
+pub fn admit_from(req: Req, src: Source) -> (r: (Plan, Next))
+    ensures
+        r == admit_from_spec(req, src),
+{
+    let (p, _) = start(req);
+    let o = match src {
+        Source::Held(h) => Obs::Head(Some(if cfg!(feature = "mut_held_version_dropped") { HeadRead { ver: 0, ..h } } else { h })),
+        Source::Read(r) => Obs::Head(r),
+    };
+    step(p, o)
+}
+
+/// The plan's first write is conditioned on the version the decision read: a claim or a delete the admission requests names the observed head's
+/// version and incarnation, whichever source gave it (no write is conditioned on a version other than the one admitted).
+pub proof fn thm_the_first_write_is_conditioned_on_the_version_admitted(req: Req, src: Source)
+    ensures
+        match (admit_from_spec(req, src).1, source_head_spec(src)) {
+            (Next::DeleteHead { inc, ver }, Some(h)) => ver == h.ver && inc == h.inc,
+            (Next::Claim { inc, ver }, Some(h)) => ver == h.ver && inc == h.inc,
+            (Next::DeleteHead { .. }, None) => false,
+            (Next::Claim { .. }, None) => cfg!(feature = "mut_purge_absent_creates_head"),
+            _ => true,
+        },
+{
+}
+
+/// A head of this incarnation, admitted by the token (or a `Purging` one), makes progress from either source: the plan neither refuses nor
+/// fails it (the liveness partner of the refusals above: a clean admission is never turned away).
+pub proof fn lemma_an_admitted_head_makes_progress(req: Req, h: HeadRead, held: bool)
+    requires
+        h.inc == req.inc,
+        h.tok == PURGING || req.token >= h.tok,
+    ensures
+        admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::Failed,
+        admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::Stale,
+        admit_from_spec(req, if held { Source::Held(h) } else { Source::Read(Some(h)) }).1 != Next::AlreadyGone,
 {
 }
 

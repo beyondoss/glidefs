@@ -46,11 +46,13 @@ async fn export(name: &str) -> Export {
         block_size: BLOCK as u32 as _,
     };
     let s3 = Arc::new(InMemory::new());
-    let content_store = Arc::new(ContentStore::new(s3.clone() as _, "test"));
+    let content_store = Arc::new(ContentStore::new_for_test(s3.clone() as _, "test"));
     let pic = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as _)));
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
     let cache = Arc::new(WriteCache::<Initializing>::open(config).unwrap().skip_recovery_for_test());
+    // A flush names its packs under the head this writer holds (layout v5.2).
+    cache.hold_blank_head(&content_store, &vm).await;
     let notify = Arc::new(Notify::new());
     let (tx, rx) = watch::channel(false);
     tokio::spawn(flush_scheduler(

@@ -12,6 +12,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration data_safety`
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -93,7 +94,7 @@ impl ObjectStore for CorruptingObjectStore {
         let result = self.inner.get_opts(location, options).await?;
 
         if self.corrupt_gets.load(Ordering::SeqCst)
-            && location.to_string().contains("/chunks/")
+            && (location.to_string().contains("/chunks/") || location.to_string().contains("/p/"))
         {
             // Corrupt chunk pack data: read the full response, flip a byte, return new response.
             let meta = result.meta.clone();
@@ -205,7 +206,7 @@ impl ObjectStore for FinishFailingObjectStore {
         // Small packs (< 5 MB) go through put_opts instead of
         // put_multipart_opts. Fail chunk pack uploads when fail_finish
         // is set so failure injection works for both paths.
-        if self.fail_finish.load(Ordering::SeqCst) && location.as_ref().contains("chunks/") {
+        if self.fail_finish.load(Ordering::SeqCst) && (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/")) {
             return Err(object_store::Error::Generic {
                 store: "FinishFailingObjectStore",
                 source: Box::new(std::io::Error::new(
@@ -586,12 +587,13 @@ async fn test_ssd_corruption_detected_during_flush() {
     let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
     let cache = cache.skip_recovery_for_test();
 
-    let cs = ContentStore::new(Arc::clone(&s3), "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
+    super::hold_head(&cache, &cs, "ssd-corrupt", &vm).await;
 
     // Write 3 blocks with distinct data
     let data0 = vec![0x11; BLOCK_SIZE];
@@ -665,7 +667,7 @@ async fn test_pack_index_corruption_returns_error() {
     cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
 
     // Find the pack file in S3 and corrupt the GLIX trailer
-    let pack_ids: Vec<u64> = {
+    let pack_ids: Vec<glidefs::block::pack_ref::PackRef> = {
         let vm_guard = vm.read();
         vm_guard
             .chunk_pack_ids(0)
@@ -676,8 +678,8 @@ async fn test_pack_index_corruption_returns_error() {
 
     // Corrupt the pack: overwrite with garbage that has bad trailer
     let pack_path = object_store::path::Path::from(format!(
-        "test/chunks/0000/{:016x}.pack",
-        pack_ids[0]
+        "{}",
+        pack_ids[0].key("test", 0)
     ));
     let garbage = PutPayload::from(vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x00, 0x00]);
     s3.put(&pack_path, garbage).await.unwrap();
@@ -700,11 +702,11 @@ async fn test_pack_index_corruption_returns_error() {
         .unwrap()
     });
 
-    let reader_cs = ContentStore::new(Arc::clone(&s3) as _, "test");
+    let reader_cs = ContentStore::new_for_test(Arc::clone(&s3) as _, "test");
 
     // Fetch the manifest to get the VolumeManifest
     let (manifest_data, _etag) = reader_cs
-        .get_manifest("idx-corrupt")
+        .volume_manifest("idx-corrupt")
         .await
         .unwrap()
         .unwrap();
@@ -789,12 +791,12 @@ async fn test_concurrent_compaction_and_flush() {
 
     // Run compaction and flush concurrently
     let cache_clone = Arc::clone(&cache);
-    let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_clone = Arc::clone(&pic);
     let vm_clone = Arc::clone(&vm);
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
     let no_cooldown = std::collections::HashMap::new();
-    let test_owner = glidefs::block::content_store::PublishOwner::new("test", 0, 0);
+    let test_owner = glidefs::block::write_cache::compact::test_namer("test");
     let (compact_result, flush_result) = tokio::join!(
         compact_if_needed(16, 0.5, 0, &no_cooldown, &cs, &pic, &vm, &compact_cc, &test_owner),
         async {
@@ -932,12 +934,13 @@ async fn test_multipart_finish_failure_preserves_dirty() {
     let cache = cache.skip_recovery_for_test();
 
     let _clean = Arc::new(SimpleBlockCache::new(1024));
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
         BLOCK_SIZE as u32,
     )));
+    super::hold_head(&cache, &cs, "finish-fail", &vm).await;
 
     // Write some blocks
     for i in 0..5 {
@@ -1043,7 +1046,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     }
 
     // Snapshot pack list — both "compactions" start from this same stale view
-    let pack_ids: Vec<u64> = {
+    let pack_ids: Vec<glidefs::block::pack_ref::PackRef> = {
         let vm_guard = vm.read();
         vm_guard
             .chunk_pack_ids(0)
@@ -1062,24 +1065,21 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
 
     // First compaction succeeds — replaces [A,B,C,D] with [base_1]
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let result1 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+    let result1 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
     assert!(
         result1.is_ok(),
         "first compaction should succeed: {:?}",
         result1.err()
     );
 
-    // Upload manifest so GC can read it
-    {
-        let manifest_bytes = vm.read().serialize().unwrap();
-        cs.put_manifest("orphan-gc", manifest_bytes, None).await.unwrap();
-    }
+    // Publish the compacted manifest through the volume's head so GC reads [base_1], not [A,B,C,D]
+    cache.sync_manifest(&cs, &vm).await.unwrap();
 
     // Second compaction with SAME stale pack_ids — CAS fails because
     // the manifest now has [base_1], not [A,B,C,D].
     // compact_chunk uploads a new pack to S3 BEFORE the CAS check,
     // so the uploaded pack becomes an orphan when CAS fails.
-    let result2 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+    let result2 = compact_chunk(0, &pack_ids, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
     assert!(
         result2.is_err(),
         "second compaction should fail: pack list prefix diverged"
@@ -1111,7 +1111,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     );
 
     // Run GC — should find dead packs (old packs replaced by compaction + orphan from failed compaction)
-    let gc_cs = ContentStore::new(Arc::clone(&s3), "test");
+    let gc_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let mut gc_state = new_gc_state_for_test();
     let report =
         reconcile_prefix_for_test(&gc_cs, &mut gc_state, Duration::ZERO, 10000, false)
@@ -1121,7 +1121,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
     // The old packs [A,B,C,D] + the orphaned base pack from the failed second
     // compaction should all be identified as dead (not referenced by any manifest).
     assert!(
-        report.dead_found() > 0,
+        report.pass_packs_deleted() > 0,
         "GC should find dead packs (old replaced packs + orphan from failed compaction)"
     );
 }
@@ -1132,7 +1132,7 @@ async fn test_compaction_abort_leaves_orphan_gc_identifies() {
 
 /// Object store that allows pack uploads but fails manifest PUT.
 ///
-/// `put_opts` fails for paths containing "manifests/" when `fail_manifest` is set.
+/// `put_opts` fails for a volume's head (the key family `h/`: a volume's manifest is its head's, DESIGN-v5.1 s2) when `fail_manifest` is set.
 /// `put_multipart_opts` always succeeds (pack uploads go through multipart).
 #[derive(Debug)]
 struct ManifestFailingObjectStore {
@@ -1170,7 +1170,7 @@ impl ObjectStore for ManifestFailingObjectStore {
         opts: PutOptions,
     ) -> ObjectStoreResult<PutResult> {
         if self.fail_manifest.load(Ordering::SeqCst)
-            && location.to_string().contains("manifests/")
+            && location.to_string().contains("/h/")
         {
             self.manifest_put_attempts.fetch_add(1, Ordering::SeqCst);
             return Err(object_store::Error::Generic {
@@ -1231,7 +1231,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
     let config = test_config_flushed(dir.path(), "manifest-drain-fail");
 
     let _clean = Arc::new(SimpleBlockCache::new(1024));
-    let cs = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let cs = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -1242,6 +1242,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
     {
         let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
+    super::hold_head(&cache, &cs, "manifest-drain-fail", &vm).await;
 
         let data0 = vec![0xAA; BLOCK_SIZE];
         let data1 = vec![0xBB; BLOCK_SIZE];
@@ -1288,6 +1289,7 @@ async fn test_manifest_failure_in_drain_preserves_dirty_after_crash() {
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &cs, "manifest-drain-fail", &vm2).await;
         let result = cache.flush_to_s3(&cs, &pic, &vm2).await;
         assert!(
             result.is_ok(),
@@ -1407,12 +1409,13 @@ async fn test_wal_replay_same_block_last_write_wins() {
             "3 writes to same block: WAL replay should give the last one"
         );
 
-        let cs = ContentStore::new(Arc::clone(&s3), "test");
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &cs, "wal-dup-3", &vm).await;
 
         cache.flush_to_s3(&cs, &pic, &vm).await.unwrap();
         drop(cache);
@@ -1655,7 +1658,7 @@ async fn test_compaction_during_active_writes() {
 
     // Run compaction concurrently
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let compact_result = compact_if_needed(16, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await;
+    let compact_result = compact_if_needed(16, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await;
 
     write_handle.await.unwrap();
 
@@ -1726,13 +1729,13 @@ async fn test_compaction_crash_midway() {
     cache.sync_manifest(&cs, &vm).await.unwrap();
 
     // Snapshot the pack list before compaction
-    let packs_before: Vec<u64> = vm.read().chunk_pack_ids(0).unwrap().to_vec();
+    let packs_before: Vec<glidefs::block::pack_ref::PackRef> = vm.read().chunk_pack_ids(0).unwrap().to_vec();
     assert_eq!(packs_before.len(), 3);
 
     // Run compaction — this uploads a new base pack and updates the manifest
     let blocks_per_chunk = vm.read().blocks_per_chunk();
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let result = compact_chunk(0, &packs_before, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    let result = compact_chunk(0, &packs_before, blocks_per_chunk, &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
         .await
         .unwrap();
 
@@ -1758,10 +1761,10 @@ async fn test_compaction_crash_midway() {
     );
 
     // Also verify: the NEW base pack uploaded by compaction is on S3
-    let new_pack_id = result.new_pack_id;
-    let chunk_packs = cs.list_chunk_packs(0).await.unwrap();
+    let new_pack = result.new_pack.expect("a compacted chunk has a new pack");
+    let stored = s3.head(&object_store::path::Path::from(new_pack.key("test", 0))).await.is_ok();
     assert!(
-        chunk_packs.iter().any(|p| p.contains(&format!("{new_pack_id:016x}"))),
+        stored,
         "new base pack from compaction should exist on S3 (orphaned but not lost)"
     );
 
@@ -1831,7 +1834,7 @@ async fn test_compaction_dedup_correctness() {
 
     // Compact
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
-    let results = compact_if_needed(1, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    let results = compact_if_needed(1, 0.5, 0, &std::collections::HashMap::new(), &cs, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(
         !results.is_empty(),
         "compaction should have run (threshold=1, have {} packs)",
@@ -1928,13 +1931,13 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 
     // Run compaction and flush concurrently
     let cache_clone = Arc::clone(&cache);
-    let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic_clone = Arc::clone(&pic);
     let vm_clone = Arc::clone(&vm);
     let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = cc.clone();
     let no_cooldown = std::collections::HashMap::new();
 
-    let test_owner = glidefs::block::content_store::PublishOwner::new("test", 0, 0);
+    let test_owner = glidefs::block::write_cache::compact::test_namer("test");
     let (compact_result, flush_result) = tokio::join!(
         compact_if_needed(16, 0.5, 0, &no_cooldown, &cs, &pic, &vm, &compact_cc, &test_owner),
         async {
@@ -1970,7 +1973,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 
     // === Assertion 2: No duplicate chunk_offset entries within any pack ===
     {
-        let chunks_snapshot: Vec<(u32, Vec<glidefs::block::pack::PackId>)> = {
+        let chunks_snapshot: Vec<(u32, Vec<glidefs::block::pack_ref::PackRef>)> = {
             let guard = vm.read();
             guard.chunks.iter().map(|(&k, v)| (k, v.packs.clone())).collect()
         };
@@ -2037,7 +2040,7 @@ async fn test_concurrent_compaction_flush_no_duplicate_block_refs() {
 /// is in the core write→flush→manifest→cold-read path.
 #[tokio::test]
 async fn test_full_chunk_cold_wake() {
-    use super::BLOCK_SIZE;
+use super::BLOCK_SIZE;
     use glidefs::block::cache::SimpleBlockCache;
     use glidefs::block::content_store::ContentStore;
     use glidefs::block::metrics::ExportMetrics;
@@ -2060,7 +2063,7 @@ async fn test_full_chunk_cold_wake() {
         block_size: BLOCK_SIZE,
     };
 
-    let content_store = ContentStore::new(Arc::clone(&s3), "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(
         VolumeManifest::new(FULL_CHUNK_DEVICE_SIZE, BLOCK_SIZE as u32),
@@ -2070,6 +2073,7 @@ async fn test_full_chunk_cold_wake() {
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = Arc::new(cache.skip_recovery_for_test());
+    super::hold_head(&cache, &content_store, "full-chunk", &volume_manifest).await;
 
     // Write each block with a unique pattern using 4K sub-block writes (like fio).
     // Block N gets filled with (N+1) as u8, written in 32 × 4K chunks.
@@ -2105,9 +2109,9 @@ async fn test_full_chunk_cold_wake() {
     let reader_dir = TempDir::new().unwrap();
 
     // Fetch manifest from S3
-    let reader_cs = ContentStore::new(Arc::clone(&s3), "test");
+    let reader_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let (manifest_data, _etag) = reader_cs
-        .get_manifest("full-chunk")
+        .volume_manifest("full-chunk")
         .await
         .expect("get_manifest failed")
         .expect("manifest not found in S3");
@@ -2206,7 +2210,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2280,7 +2284,7 @@ async fn test_cold_wake_stress_concurrent_writes() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2354,7 +2358,7 @@ async fn test_c1_flushing_file_deleted_before_manifest_sync_causes_data_loss() {
         block_size: BLOCK_SIZE,
     };
 
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&s3) as Arc<dyn ObjectStore>,
         "test",
     );
@@ -2366,6 +2370,7 @@ async fn test_c1_flushing_file_deleted_before_manifest_sync_causes_data_loss() {
 
     let cache = WriteCache::open(config.clone()).expect("open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, "c1-test", &volume_manifest).await;
 
     // Write known data pattern (0xAA) to 5 blocks.
     let original_data = vec![0xAA; BLOCK_SIZE];
@@ -2447,7 +2452,7 @@ async fn test_c2_flush_error_recovery_preserves_data() {
         block_size: BLOCK_SIZE,
     };
 
-    let content_store = ContentStore::new(
+    let content_store = ContentStore::new_for_test(
         Arc::clone(&s3) as Arc<dyn ObjectStore>,
         "test",
     );
@@ -2459,6 +2464,7 @@ async fn test_c2_flush_error_recovery_preserves_data() {
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, "c2-test", &volume_manifest).await;
 
     // Write known data.
     let original_data = vec![0xBB; BLOCK_SIZE];
@@ -2562,7 +2568,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2624,7 +2630,7 @@ async fn test_concurrent_sub_block_writes_same_not_present_block() {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -2785,7 +2791,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &HashMap::new(),
         &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(r.is_empty(), "unknown chunk (age 0) must defer under cooldown");
     assert_eq!(vm.read().chunk_pack_ids(0).unwrap().len(), packs);
 
@@ -2794,7 +2800,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     age.insert(0, 7);
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &age, &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(r.is_empty(), "age 7 < cooldown 8 must defer");
     assert_eq!(vm.read().chunk_pack_ids(0).unwrap().len(), packs);
 
@@ -2802,7 +2808,7 @@ async fn test_cooldown_compaction_defers_hot_chunk() {
     age.insert(0, 8);
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &age, &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(!r.is_empty(), "age 8 >= cooldown 8 must compact");
     let after = vm.read().chunk_pack_ids(0).unwrap().len();
     assert!(after < packs, "compaction should reduce packs {packs} -> {after}");
@@ -2848,7 +2854,7 @@ async fn test_cooldown_pack_cap_overrides_hot_chunk() {
     let r = compact_if_needed(
         DEFAULT_COMPACTION_THRESHOLD, 0.5, 8, &HashMap::new(),
         &cs, &pic, &vm, &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0)).await.unwrap();
+    &glidefs::block::write_cache::compact::test_namer("test")).await.unwrap();
     assert!(!r.is_empty(), "pack-count cap must override cooldown for a hot chunk");
     assert!(vm.read().chunk_pack_ids(0).unwrap().len() <= DEFAULT_COMPACTION_THRESHOLD);
 

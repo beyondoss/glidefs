@@ -10,6 +10,7 @@
 //! 7. Purging an export deletes all snapshots
 //! 8. HTTP API list/delete round-trips work
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +29,14 @@ const BLOCK_SIZE: usize = 128 * 1024;
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The `(inc, sequence)` of the snapshot a tag points at: its image-index entry names `snap/{volume}@{inc}@{sequence}`.
+async fn tag_target(router: &glidefs::block::router::ExportRouter, tag: &str) -> (u128, u64) {
+    let entry = router.load_image_entry(tag).await.unwrap().expect("the tag has an index entry");
+    let id = entry.manifest.strip_prefix("snap/").unwrap_or_else(|| panic!("a tag points at a snapshot, got {}", entry.manifest));
+    let (_, inc, seq) = glidefs::block::registry::parse_snapshot_id(id).expect("a snapshot id");
+    (inc, seq)
+}
 
 fn write_blocks(
     cache: &glidefs::block::write_cache::WriteCache<glidefs::block::state::Active>,
@@ -65,12 +74,12 @@ async fn test_snapshot_persists_versioned_key() {
     let result = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
     // Snapshot sequence should be listed
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap();
     assert_eq!(snapshots, vec![result.sequence]);
 
     // Snapshot bytes should deserialize to a valid volume manifest
     let data = cs
-        .get_snapshot("vm1", result.sequence)
+        .get_snapshot("vm1", super::head_inc(&cs, "vm1").await, result.sequence)
         .await
         .unwrap()
         .expect("snapshot should exist");
@@ -96,7 +105,7 @@ async fn test_multiple_snapshots_accumulate() {
     write_blocks(&cache, 4, 2, 3, cc.as_ref());
     let r3 = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap();
     assert_eq!(snapshots, vec![r1.sequence, r2.sequence, r3.sequence]);
 }
 
@@ -115,7 +124,7 @@ async fn test_sync_manifest_does_not_create_snapshots() {
     cache.sync_manifest(&cs, &volume_manifest).await.unwrap();
 
     // No snapshot should be created by sync_manifest
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap();
     assert!(snapshots.is_empty(), "sync_manifest should not create snapshot keys");
 }
 
@@ -142,7 +151,7 @@ async fn test_fork_from_snapshot() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -190,7 +199,7 @@ async fn test_fork_from_snapshot() {
         ublk_queues: None,
     };
     router
-        .create_export(fork_config, false, Some("vm1"), Some(snap1.sequence))
+        .create_export(fork_config, false, Some("vm1"), Some((super::head_inc(&glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1"), "vm1").await, snap1.sequence)))
         .await
         .unwrap();
 
@@ -233,24 +242,21 @@ async fn test_gc_respects_snapshot_packs() {
 
     // Verify the snapshot's chunk packs are still live
     let snapshot_data = cs
-        .get_snapshot("vm1", snap.sequence)
+        .get_snapshot("vm1", super::head_inc(&cs, "vm1").await, snap.sequence)
         .await
         .unwrap()
         .expect("snapshot should still exist");
     let vm = VolumeManifest::deserialize(&snapshot_data).unwrap();
     // Verify referenced packs still exist in S3 (v4: pack IDs are in the manifest directly)
     for (&chunk_idx, entry) in &vm.chunks {
-        let packs = cs.list_chunk_packs(chunk_idx).await.unwrap();
-        for &pack_id in &entry.packs {
-            assert!(
-                packs.iter().any(|p| p.contains(&format!("{pack_id:016x}"))),
-                "pack referenced by snapshot should not be deleted"
-            );
+        for pack in &entry.packs {
+            assert!(super::pack_on_s3(&cs, pack, chunk_idx).await, "pack referenced by snapshot should not be deleted");
         }
     }
 
     // No packs should have been deleted (both snap1 and snap2 reference their packs)
-    assert_eq!(report.packs_deleted(), 0, "GC should not delete packs referenced by snapshots");
+    assert_eq!((report.packs_deleted(), report.pass_packs_deleted()), (0, 0), "GC should not delete packs referenced by snapshots");
+    assert_eq!(report.pass_no_verdict(), 0, "the p/ pass must reach a verdict");
 }
 
 /// Deleting a snapshot allows GC to free packs only referenced by that snapshot.
@@ -280,9 +286,9 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
 
     // Build a snapshot manifest that includes the orphan pack along with live packs
     let mut snap_vm = volume_manifest.read().clone();
-    snap_vm.append_pack(0, orphan_pack_id, None);
+    snap_vm.append_pack(0, glidefs::block::pack_ref::PackRef::Chunk(orphan_pack_id), None);
     let snap_seq = 1u64;
-    cs.put_snapshot("vm1", snap_seq, snap_vm.serialize().unwrap())
+    cs.put_snapshot("vm1", super::head_inc(&cs, "vm1").await, snap_seq, snap_vm.serialize().unwrap())
         .await
         .unwrap();
 
@@ -294,10 +300,10 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     assert_eq!(report.dead_found(), 0, "orphan pack should be live via snapshot");
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", snap_seq).await.unwrap();
+    super::delete_snapshot_and_object(&cs, &s3, "vm1", super::head_inc(&cs, "vm1").await, snap_seq).await;
 
     // Delete again — must be idempotent
-    cs.delete_snapshot("vm1", snap_seq).await.unwrap();
+    super::delete_snapshot_and_object(&cs, &s3, "vm1", super::head_inc(&cs, "vm1").await, snap_seq).await;
 
     // GC should now find the orphan pack as dead (no manifest references it)
     let report2 = reconcile_prefix_for_test(&cs, &mut gc_state, Duration::ZERO, 1000, false)
@@ -334,7 +340,7 @@ async fn test_purge_export_deletes_snapshots() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -362,14 +368,18 @@ async fn test_purge_export_deletes_snapshots() {
     router.snapshot_export("vm1", None).await.unwrap();
 
     // Verify snapshot exists
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
-    assert!(!cs.list_snapshots("vm1").await.unwrap().is_empty());
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+    assert!(!cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap().is_empty());
 
-    // Remove with purge
+    // Remove with purge: a purge deletes no snapshot object (D13: the collector is the only deleter). It puts the incarnation's tomb, which
+    // says its snapshots are dead, so no fork reads them.
     router.purge_export("vm1", 0, 0).await.unwrap();
 
-    // Snapshots should be gone
-    assert!(cs.list_snapshots("vm1").await.unwrap().is_empty());
+    use futures::TryStreamExt;
+    let keys: Vec<String> = s3.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+    assert!(keys.iter().any(|k| k.contains("/s/") && !k.ends_with(".purged")), "the snapshot object stays for the collector: {keys:?}");
+    assert!(keys.iter().any(|k| k.ends_with(".purged")), "the incarnation tomb: {keys:?}");
+    assert!(!keys.iter().any(|k| k.contains("/ix/")), "the index entry went: {keys:?}");
 }
 
 /// Purging an export deletes its `index/snapshots/{name}@*` entries (and only
@@ -399,7 +409,7 @@ async fn test_purge_deletes_snapshot_index_entries() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -420,7 +430,6 @@ async fn test_purge_deletes_snapshot_index_entries() {
     };
     for name in ["vm1", "vm10", "vm2"] {
         router.create_export(cfg(name), false, None, None).await.unwrap();
-        router.save_export(&cfg(name)).await.unwrap();
         for seed in [0xA1u8, 0xB2] {
             // A flush between snapshots gives each its own sequence.
             let handler = router.get_handler(name).await.unwrap();
@@ -431,10 +440,14 @@ async fn test_purge_deletes_snapshot_index_entries() {
     }
 
     async fn index_keys(s3: &Arc<dyn ObjectStore>) -> Vec<String> {
-        let prefix = object_store::path::Path::from("test/index/snapshots");
+        // A snapshot's index entry is `{db}/ix/{vol}/{inc}/{seq}` (key_grammar's `Ix`, DESIGN-v5.1): named `{vol}@{inc}@{seq}` as a snapshot id is.
+        let prefix = object_store::path::Path::from("test/ix");
         let mut keys: Vec<String> = s3
             .list(Some(&prefix))
-            .map_ok(|m| m.location.filename().unwrap().to_string())
+            .map_ok(|m| {
+                let parts: Vec<_> = m.location.parts().map(|p| p.as_ref().to_string()).collect();
+                format!("{}@{}@{}", parts[2], parts[3], parts[4])
+            })
             .try_collect()
             .await
             .unwrap();
@@ -456,14 +469,16 @@ async fn test_purge_deletes_snapshot_index_entries() {
     assert!(keys.iter().all(|k| !k.starts_with("vm10@")), "vm10 entries remain: {keys:?}");
     assert_eq!(keys.len(), 2, "vm2 keeps its entries: {keys:?}");
 
-    // An orphaned entry (its volume's definition is already gone) is still swept,
-    // and purging again is a no-op success.
-    let orphan = object_store::path::Path::from("test/index/snapshots/vm1@9.json");
+    // An index entry no live incarnation owns (its volume's head is already gone) is not a purge's to sweep: entries are keyed by incarnation
+    // (`{db}/ix/{vol}/{inc}/{seq}`, DESIGN-v5.1), a purge deletes the entries of the incarnation it purges (D13), and `reconcile_snapshot_index`
+    // (gc.rs, the collector) sweeps one whose snapshot object is gone. Purging again, with or without the incarnation named, is a no-op success.
+    let orphan = glidefs::block::registry::snapshot_index_path("test", &glidefs::block::registry::snapshot_id("vm1", 0xdead, 9)).unwrap();
     s3.put(&orphan, bytes::Bytes::from_static(b"{}").into()).await.unwrap();
     router.purge_export("vm1", 0, 0).await.unwrap();
-    router.purge_export("vm1", 0, 0).await.unwrap();
+    router.purge_export_at("vm1", "vm1", 0, 0, None, Some(0xdead)).await.unwrap();
     let keys = index_keys(&s3).await;
-    assert_eq!(keys.len(), 2, "orphan swept, vm2 untouched: {keys:?}");
+    assert_eq!(keys.len(), 3, "the orphan stays for the collector, vm2 untouched: {keys:?}");
+    assert!(keys.iter().any(|k| k.starts_with("vm1@")) && keys.iter().filter(|k| k.starts_with("vm2@")).count() == 2, "{keys:?}");
 }
 
 /// HTTP API: list snapshots and delete a snapshot.
@@ -492,7 +507,7 @@ async fn test_api_list_and_delete_snapshots() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -502,18 +517,20 @@ async fn test_api_list_and_delete_snapshots() {
     // Create export via API
     let req = Request::builder()
         .method(Method::PUT)
-        .uri("/api/exports/vm1")
+        .uri("/api/exports/vm1?intent=create&holder=1:1&class=instance")
         .body(Full::new(Bytes::from(r#"{"size_gb": 0.01}"#)))
         .unwrap();
     let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req)
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
+    // Every route after the create names the volume's record: its pool and incarnation.
+    let inc = glidefs::block::api::inc_hex(router.head_incarnation("vm1", "vm1").await.unwrap().expect("the create made a head"));
 
     // Snapshot via API
     let req = Request::builder()
         .method(Method::POST)
-        .uri("/api/exports/vm1/snapshot")
+        .uri(format!("/api/exports/vm1/snapshot?pool=vm1&inc={inc}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req)
@@ -527,7 +544,7 @@ async fn test_api_list_and_delete_snapshots() {
     // List snapshots via API
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/api/exports/vm1/snapshots")
+        .uri(format!("/api/exports/vm1/snapshots?pool=vm1&inc={inc}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req)
@@ -541,7 +558,7 @@ async fn test_api_list_and_delete_snapshots() {
     // Delete snapshot via API
     let req = Request::builder()
         .method(Method::DELETE)
-        .uri(format!("/api/exports/vm1/snapshots/{}", seq))
+        .uri(format!("/api/exports/vm1/snapshots/{seq}?pool=vm1&inc={inc}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req)
@@ -552,7 +569,7 @@ async fn test_api_list_and_delete_snapshots() {
     // List should be empty now
     let req = Request::builder()
         .method(Method::GET)
-        .uri("/api/exports/vm1/snapshots")
+        .uri(format!("/api/exports/vm1/snapshots?pool=vm1&inc={inc}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req)
@@ -575,12 +592,12 @@ async fn test_snapshot_empty_export() {
     // Snapshot immediately — no writes. Sequence may be 0 (no flushes yet).
     let result = cache.snapshot(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
 
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
+    let snapshots = cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap();
     assert_eq!(snapshots, vec![result.sequence]);
 
     // Snapshot manifest should be valid (empty volume manifest)
     let data = cs
-        .get_snapshot("vm1", result.sequence)
+        .get_snapshot("vm1", super::head_inc(&cs, "vm1").await, result.sequence)
         .await
         .unwrap()
         .expect("snapshot should exist");
@@ -611,7 +628,7 @@ async fn test_remove_without_purge_preserves_snapshots() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -637,15 +654,15 @@ async fn test_remove_without_purge_preserves_snapshots() {
 
     router.snapshot_export("vm1", None).await.unwrap();
 
-    let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1");
-    assert_eq!(cs.list_snapshots("vm1").await.unwrap().len(), 1);
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+    assert_eq!(cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap().len(), 1);
 
     // Remove WITHOUT purge
     router.detach_export("vm1").await.unwrap();
 
     // Snapshots should still be in S3
     assert_eq!(
-        cs.list_snapshots("vm1").await.unwrap().len(),
+        cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap().len(),
         1,
         "non-purge remove should preserve snapshots in S3"
     );
@@ -674,7 +691,7 @@ async fn test_snapshot_tag_and_fork() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -702,9 +719,11 @@ async fn test_snapshot_tag_and_fork() {
     let snap = router.snapshot_export("vm1", Some("setup-abc123")).await.unwrap();
     assert_eq!(snap.tag.as_deref(), Some("setup-abc123"));
 
-    // Head check: tagged manifest exists, nonexistent doesn't
-    assert!(router.head_manifest("vm1", "setup-abc123").await.unwrap());
-    assert!(!router.head_manifest("vm1", "nonexistent").await.unwrap());
+    // A tag is a pointer (P7d, CT 3.5): its image-index entry names the snapshot, and there is no manifest copy to HEAD (g4_crash_replay's Tag
+    // op asserts the same). A name that was never tagged has no entry.
+    assert!(router.load_image_entry("setup-abc123").await.unwrap().is_some_and(|e| e.manifest.starts_with("snap/")));
+    assert!(router.load_image_entry("nonexistent").await.unwrap().is_none());
+    assert!(!router.head_manifest("vm1", "setup-abc123").await.unwrap(), "a tag is never a manifest copy");
 
     // Fork from tag — should see 0xCC
     let fork_config = ExportConfig {
@@ -720,8 +739,11 @@ async fn test_snapshot_tag_and_fork() {
         kind: None,
         ublk_queues: None,
     };
+    // A tag is a pointer to a snapshot (P7d, T2.2: the image-index entry names `{vol, inc, seq}`), and a tag is not a create source: the fork
+    // names the snapshot the tag points at.
+    let (inc, seq) = tag_target(&router, "setup-abc123").await;
     router
-        .create_export(fork_config, false, Some("setup-abc123"), None)
+        .create_export(fork_config, false, Some("vm1"), Some((inc, seq)))
         .await
         .unwrap();
 
@@ -753,7 +775,7 @@ async fn test_standalone_tag() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -781,8 +803,9 @@ async fn test_standalone_tag() {
     router.snapshot_export("vm1", None).await.unwrap();
     router.tag_export("vm1", "my-tag").await.unwrap();
 
-    // Tag should exist
-    assert!(router.head_manifest("vm1", "my-tag").await.unwrap());
+    // Tag should exist, as a pointer to a snapshot, not as a manifest copy
+    assert!(router.load_image_entry("my-tag").await.unwrap().is_some_and(|e| e.manifest.starts_with("snap/")));
+    assert!(!router.head_manifest("vm1", "my-tag").await.unwrap(), "a tag is never a manifest copy");
 
     // Fork from standalone tag
     let fork_config = ExportConfig {
@@ -798,8 +821,11 @@ async fn test_standalone_tag() {
         kind: None,
         ublk_queues: None,
     };
+    // A tag is a pointer to a snapshot (P7d, T2.2: the image-index entry names `{vol, inc, seq}`), and a tag is not a create source: the fork
+    // names the snapshot the tag points at.
+    let (inc, seq) = tag_target(&router, "my-tag").await;
     router
-        .create_export(fork_config, false, Some("my-tag"), None)
+        .create_export(fork_config, false, Some("vm1"), Some((inc, seq)))
         .await
         .unwrap();
 
@@ -821,7 +847,7 @@ async fn test_standalone_tag() {
 /// 7. Delete the snapshot → GC should find A and B as dead
 #[tokio::test]
 async fn test_compaction_old_packs_gc_respects_snapshots() {
-    use glidefs::block::pack::PackId;
+    use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
     use glidefs::cli::gc::{new_gc_state_for_test, reconcile_prefix_for_test};
 
@@ -837,7 +863,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
 
-    let packs_after_flush1: Vec<PackId> = volume_manifest
+    let packs_after_flush1: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -851,7 +877,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
 
-    let packs_after_flush2: Vec<PackId> = volume_manifest
+    let packs_after_flush2: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -876,7 +902,7 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await
     .unwrap();
 
@@ -890,12 +916,12 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
     assert_eq!(
-        report.dead_found(), 0,
+        (report.dead_found(), report.pass_packs_deleted(), report.pass_no_verdict()), (0, 0, 0),
         "old packs should be live via snapshot manifest"
     );
 
     // Delete the snapshot
-    cs.delete_snapshot("vm1", snap.sequence).await.unwrap();
+    super::delete_snapshot_and_object(&cs, &s3, "vm1", super::head_inc(&cs, "vm1").await, snap.sequence).await;
 
     // GC again: now old packs are dead (no manifest references them).
     // With content-addressed pack IDs, compacting [A, B] where B has the
@@ -905,17 +931,15 @@ async fn test_compaction_old_packs_gc_respects_snapshots() {
         .await
         .unwrap();
     assert!(
-        report2.dead_found() >= 1,
-        "old packs should be dead after snapshot deletion, got {} dead",
-        report2.dead_found()
+        report2.pass_packs_deleted() >= 1,
+        "old packs should be dead after snapshot deletion, got {} deleted",
+        report2.pass_packs_deleted()
     );
 }
 
-/// Calling snapshot() twice with no writes in between is idempotent.
+/// Calling snapshot() twice with no writes in between takes two cuts (DESIGN-v5.2-delta E3/T2.2).
 ///
-/// The sequence number only advances on writes, so a second snapshot with no
-/// intervening writes returns the same sequence and overwrites the same S3 key
-/// with identical content. The list shows a single entry, not a duplicate.
+/// A snapshot's sequence is its W-cut commit's slot, and a cut is always written: the second snapshot is the next slot, naming the same chunks.
 #[tokio::test]
 async fn test_snapshot_idempotent_when_no_writes() {
     let s3 = Arc::new(InMemory::new());
@@ -936,25 +960,26 @@ async fn test_snapshot_idempotent_when_no_writes() {
         .await
         .unwrap();
 
-    // Same sequence — sequence only advances on writes.
-    assert_eq!(
-        r1.sequence, r2.sequence,
-        "snapshot with no writes should return same sequence"
-    );
+    // DESIGN-v5.2-delta E3/T2.2 (CE-11): a cut is its own W-cut commit, always written even with nothing dirty, and a snapshot's sequence IS that
+    // commit's slot: one slot per cut. A cut with no writes in between is a new snapshot of the same content, not the earlier one again.
+    assert_eq!(r2.sequence, r1.sequence + 1, "a cut with no writes takes the next slot");
 
-    // Only one entry in the list (same S3 key, overwritten idempotently).
-    let snapshots = cs.list_snapshots("vm1").await.unwrap();
-    assert_eq!(snapshots.len(), 1);
-    assert_eq!(snapshots[0], r1.sequence);
+    let snapshots = cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap();
+    assert_eq!(snapshots, vec![r1.sequence, r2.sequence]);
 
-    // Manifest is still valid and has the same chunk content.
-    let data = cs
-        .get_snapshot("vm1", r1.sequence)
-        .await
-        .unwrap()
-        .expect("snapshot should exist");
-    let vm = VolumeManifest::deserialize(&data).unwrap();
-    assert!(!vm.chunks.is_empty(), "snapshot should have chunk entries");
+    // Both manifests are valid and name the same chunk content.
+    let mut seen = Vec::new();
+    for seq in [r1.sequence, r2.sequence] {
+        let data = cs
+            .get_snapshot("vm1", super::head_inc(&cs, "vm1").await, seq)
+            .await
+            .unwrap()
+            .expect("snapshot should exist");
+        let vm = VolumeManifest::deserialize(&data).unwrap();
+        assert!(!vm.chunks.is_empty(), "snapshot should have chunk entries");
+        seen.push(vm.chunks.keys().copied().collect::<Vec<u32>>());
+    }
+    assert_eq!(seen[0], seen[1], "no writes in between: the same chunks");
 }
 
 /// Concurrent compaction and fork from the same manifest.
@@ -965,7 +990,7 @@ async fn test_snapshot_idempotent_when_no_writes() {
 /// correct data.
 #[tokio::test]
 async fn test_fork_during_compaction_sees_consistent_data() {
-    use glidefs::block::pack::PackId;
+    use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
     use glidefs::block::metrics::ExportMetrics;
 
@@ -988,7 +1013,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
         .await
         .unwrap();
 
-    let packs_before: Vec<PackId> = volume_manifest
+    let packs_before: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -1000,16 +1025,16 @@ async fn test_fork_during_compaction_sees_consistent_data() {
 
     // Run compaction and "fork" (manifest load from S3) concurrently
     let blocks_per_chunk = volume_manifest.read().blocks_per_chunk();
-    let cs2 = ContentStore::new(Arc::clone(&s3), "test");
+    let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     let compact_handle = {
         let packs = packs_before.clone();
         let pic = Arc::clone(&pack_index_cache);
         let vm = Arc::clone(&volume_manifest);
-        let cs_clone = ContentStore::new(Arc::clone(&s3), "test");
+        let cs_clone = ContentStore::new_for_test(Arc::clone(&s3), "test");
         tokio::spawn(async move {
             let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
-            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+            compact::compact_chunk(0, &packs, blocks_per_chunk, &cs_clone, &pic, &vm, &compact_cc, &glidefs::block::write_cache::compact::test_namer("test"))
                 .await
                 .unwrap();
             // Sync the compacted manifest to S3
@@ -1020,7 +1045,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
     let fork_handle = tokio::spawn(async move {
         // Simulate fork: load manifest from S3 (may be pre- or post-compaction)
         let (data, _etag) = cs2
-            .get_manifest("vm1")
+            .volume_manifest("vm1")
             .await
             .unwrap()
             .expect("manifest should exist");
@@ -1034,7 +1059,7 @@ async fn test_fork_during_compaction_sees_consistent_data() {
     // Regardless of timing, the fork manifest should produce correct reads.
     // Create a cold reader using the fork manifest.
     let fork_dir = TempDir::new().unwrap();
-    let fork_cs = ContentStore::new(Arc::clone(&s3), "test");
+    let fork_cs = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let fork_vm = Arc::new(parking_lot::RwLock::new(fork_manifest));
     let fork_cc = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
     let fork_config = glidefs::block::write_cache::WriteCacheConfig {
@@ -1107,7 +1132,7 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
 
     // Spawn concurrent flush_to_s3 (triggers compact_if_needed) + snapshot
     let cache2 = Arc::clone(&cache);
-    let cs2 = ContentStore::new(Arc::clone(&s3), "test");
+    let cs2 = ContentStore::new_for_test(Arc::clone(&s3), "test");
     let pic2 = Arc::clone(&pack_index_cache);
     let vm2 = Arc::clone(&volume_manifest);
 
@@ -1119,7 +1144,7 @@ async fn test_snapshot_concurrent_with_flush_and_compaction() {
 
     let snapshot_handle = {
         let cache3 = Arc::clone(&cache);
-        let cs3 = ContentStore::new(Arc::clone(&s3), "test");
+        let cs3 = ContentStore::new_for_test(Arc::clone(&s3), "test");
         let pic3 = Arc::clone(&pack_index_cache);
         let vm3 = Arc::clone(&volume_manifest);
         tokio::spawn(async move {
@@ -1253,7 +1278,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1315,7 +1340,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_queues: None,
     };
     router
-        .create_export(fork_config, false, Some("vm1"), Some(snap1.sequence))
+        .create_export(fork_config, false, Some("vm1"), Some((super::head_inc(&glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1"), "vm1").await, snap1.sequence)))
         .await
         .unwrap();
 
@@ -1348,7 +1373,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
         ublk_queues: None,
     };
     router
-        .create_export(fork2_config, false, Some("vm1"), Some(_snap2.sequence))
+        .create_export(fork2_config, false, Some("vm1"), Some((super::head_inc(&glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1"), "vm1").await, _snap2.sequence)))
         .await
         .unwrap();
 
@@ -1375,7 +1400,7 @@ async fn test_fork_from_snapshot_zero_overwrite_sees_original() {
 /// GC finds A, B, D as dead and deletes them. Data stays intact via pack C.
 #[tokio::test]
 async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
-    use glidefs::block::pack::PackId;
+    use glidefs::block::pack_ref::PackRef;
     use glidefs::block::write_cache::compact;
     use glidefs::cli::gc::{new_gc_state_for_test, reconcile_prefix_for_test};
 
@@ -1398,7 +1423,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         .await
         .unwrap();
 
-    let stale_packs: Vec<PackId> = volume_manifest
+    let stale_packs: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -1416,12 +1441,12 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await
     .unwrap();
 
     // Manifest now has [C]
-    let packs_after_compact: Vec<PackId> = volume_manifest
+    let packs_after_compact: Vec<PackRef> = volume_manifest
         .read()
         .chunk_pack_ids(0)
         .unwrap()
@@ -1440,7 +1465,7 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         &pack_index_cache,
         &volume_manifest,
         &compact_cc,
-    &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    &glidefs::block::write_cache::compact::test_namer("test"))
     .await;
     assert!(
         result.is_err(),
@@ -1458,15 +1483,12 @@ async fn test_compaction_cas_failure_orphan_cleaned_by_gc() {
         .unwrap();
 
     // Dead packs: at least A (pre-compaction, replaced by C which has same id as B)
+    // A volume's packs are collected by the `p/` pass (two passes, the last deletes): the dead one is deleted.
+    assert_eq!(report.pass_no_verdict(), 0, "the p/ pass must reach a verdict");
     assert!(
-        report.dead_found() >= 1,
-        "should find at least 1 dead pack (A), got {}",
-        report.dead_found()
-    );
-    assert!(
-        report.packs_deleted() >= 1,
-        "should delete at least 1 dead pack with grace_period=0, got {}",
-        report.packs_deleted()
+        report.pass_packs_deleted() >= 1,
+        "should delete at least 1 dead pack (A), got {}",
+        report.pass_packs_deleted()
     );
 
     // Data integrity: cold reader reads through pack C
@@ -1517,7 +1539,7 @@ async fn test_head_manifest_not_found() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1555,7 +1577,7 @@ async fn test_fork_parent_deleted_child_survives() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1649,7 +1671,7 @@ async fn test_fork_parent_deleted_child_survives() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1738,7 +1760,7 @@ async fn test_fork_concurrent_parent_write_during_fork() {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: 0,
             max_exports: 10_000,
-            manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+            base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         })
         .await
@@ -1858,7 +1880,7 @@ async fn test_fork_inherit_then_overwrite_all() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -1941,7 +1963,7 @@ async fn test_fork_inherit_then_overwrite_all() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -2004,7 +2026,7 @@ async fn test_fork_from_snapshot_during_active_writes() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -2063,7 +2085,7 @@ async fn test_fork_from_snapshot_during_active_writes() {
         ublk_queues: None,
     };
     router
-        .create_export(fork_config, false, Some("vm1"), Some(snap.sequence))
+        .create_export(fork_config, false, Some("vm1"), Some((super::head_inc(&glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1"), "vm1").await, snap.sequence)))
         .await
         .unwrap();
 
@@ -2110,7 +2132,7 @@ async fn test_fork_both_children_from_same_parent() {
         ublk_max_devices: None,
         nbd_dead_conn_timeout: 0,
         max_exports: 10_000,
-        manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+        base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
         profile: None,
     })
     .await
@@ -2230,8 +2252,10 @@ async fn test_snapshot_gc_race() {
         .unwrap();
 
     // Start GC and delete the snapshot concurrently
-    let cs_delete = ContentStore::new(Arc::clone(&s3), "test");
-    let cs_gc = ContentStore::new(Arc::clone(&s3), "test");
+    let cs_delete = ContentStore::new_for_test(Arc::clone(&s3), "test");
+    let s3_delete = Arc::clone(&s3);
+    let inc = super::head_inc(&cs_delete, "vm1").await;
+    let cs_gc = ContentStore::new_for_test(Arc::clone(&s3), "test");
 
     let mut gc_state = new_gc_state_for_test();
 
@@ -2239,10 +2263,8 @@ async fn test_snapshot_gc_race() {
     let delete_handle = tokio::spawn(async move {
         // Small yield to let GC start its scan
         tokio::task::yield_now().await;
-        cs_delete
-            .delete_snapshot("vm1", snap.sequence)
-            .await
-            .unwrap();
+        super::delete_snapshot_and_object(&cs_delete, &s3_delete, "vm1", inc, snap.sequence)
+            .await;
     });
 
     let gc_handle = tokio::spawn(async move {
@@ -2317,7 +2339,7 @@ async fn test_snapshot_manifest_growth() {
     }
 
     // All snapshots should be listed
-    let listed = cs.list_snapshots("vm1").await.unwrap();
+    let listed = cs.list_snapshots("vm1", super::head_inc(&cs, "vm1").await).await.unwrap();
     assert_eq!(
         listed.len(),
         sequences.len(),
@@ -2328,7 +2350,7 @@ async fn test_snapshot_manifest_growth() {
     let mut total_manifest_bytes = 0u64;
     for &seq in &sequences {
         let data = cs
-            .get_snapshot("vm1", seq)
+            .get_snapshot("vm1", super::head_inc(&cs, "vm1").await, seq)
             .await
             .unwrap()
             .expect("snapshot should exist");
@@ -2337,7 +2359,7 @@ async fn test_snapshot_manifest_growth() {
 
     // Current manifest size for reference
     let (current, _etag) = cs
-        .get_manifest("vm1")
+        .volume_manifest("vm1")
         .await
         .unwrap()
         .expect("current manifest should exist");
@@ -2357,7 +2379,7 @@ async fn test_snapshot_manifest_growth() {
     let max_snapshot_size = current_size * 3;
     for &seq in &sequences {
         let data = cs
-            .get_snapshot("vm1", seq)
+            .get_snapshot("vm1", super::head_inc(&cs, "vm1").await, seq)
             .await
             .unwrap()
             .expect("snapshot should exist");

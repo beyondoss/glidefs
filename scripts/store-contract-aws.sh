@@ -8,8 +8,7 @@
 # Env: STORE_CONTRACT_S3_BUCKET   default beyond-proof-bpool-696687216786 (the bucket the builder role may use; objects live under
 #                                 glidefs-store-contract/<run>/ and are deleted by the test; an unfinished multipart upload needs the bucket's abort rule)
 #
-# Legs: S3 Standard only. Main has no DynamoDB code, so its pk+sk DynamoDB legs were deleted (a layout nothing ships). The DynamoDB backend
-# is #285 on layout-v51; its leg against glidefs-meta-test (pk only) belongs there, run from the homelab host (no IAM change to the builder role).
+# Legs: S3 Standard. The DynamoDB leg (BEYOND_DDB_TEST_TABLE, glidefs-meta-test, pk only) is run by hand from the homelab host (no IAM change to the builder role).
 #
 # Request budget (never load AWS): 20 histories x 4 clients x 9 calls = 720 nominal, plus cleanup (1 LIST + 1 DELETE per key + 1 LIST) and the
 # stale-incarnation probe; the multipart probe is ~10. The leg PANICS past live::BUDGET = 1,200 requests (code, not convention). The count is

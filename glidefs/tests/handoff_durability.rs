@@ -313,6 +313,9 @@ impl MinioFixture {
             "creating bucket {}",
             Self::BUCKET
         );
+        // MinIO ignores `If-Match` on DELETE (checked against RELEASE.2026-12-10), and the daemon refuses to start on a store that does
+        // (storage layout v5.2, clause C3). The daemons talk to MinIO through a proxy that gives its DELETE the clause.
+        fixture.endpoint = cond_delete_proxy::spawn(&fixture.endpoint)?;
         Ok(fixture)
     }
 
@@ -323,6 +326,123 @@ impl MinioFixture {
             bucket = Self::BUCKET,
             endpoint = self.endpoint
         )
+    }
+}
+
+/// A proxy in front of MinIO that enforces `If-Match` on DELETE (clause C3): the DELETE goes through only when the object's ETag is the one
+/// named, else 412 and the object stays. Every other request is forwarded as it came (the client's SigV4 signature covers its own `Host`,
+/// which is kept). The check is a HEAD then a DELETE, not one atomic step: enough for a fixture with one writer per key, which is all the
+/// handoff tests have. It runs on its own thread and runtime, so a test that blocks its own runtime does not stall the daemons.
+mod cond_delete_proxy {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    const KEY: &str = "minioadmin";
+    const SECRET: &str = "minioadmin";
+
+    struct Upstream {
+        base: String,
+        client: reqwest::Client,
+    }
+
+    /// Serve on a free loopback port; the returned URL is the proxy's.
+    pub fn spawn(upstream: &str) -> anyhow::Result<String> {
+        let up = Arc::new(Upstream { base: upstream.trim_end_matches('/').to_string(), client: reqwest::Client::new() });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        std::thread::Builder::new().name("cond-delete-proxy".into()).spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("proxy runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("proxy listener");
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else { continue };
+                    let up = Arc::clone(&up);
+                    tokio::spawn(async move {
+                        let svc = service_fn(move |req| handle(Arc::clone(&up), req));
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
+                    });
+                }
+            });
+        })?;
+        Ok(format!("http://{addr}"))
+    }
+
+    fn reply(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+        Response::builder().status(status).body(Full::new(Bytes::from_static(body.as_bytes()))).expect("response")
+    }
+
+    async fn handle(up: Arc<Upstream>, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+        Ok(forward(&up, req).await.unwrap_or_else(|e| {
+            eprintln!("cond-delete-proxy: {e}");
+            reply(StatusCode::BAD_GATEWAY, "proxy error")
+        }))
+    }
+
+    /// The ETag of `path`, by a HEAD signed with the fixture's credentials; `None` when the object is absent.
+    async fn etag_of(up: &Upstream, path_and_query: &str) -> anyhow::Result<Option<String>> {
+        let url = format!("{}{}", up.base, path_and_query);
+        let mut head = object_store::client::HttpRequest::new(object_store::client::HttpRequestBody::empty());
+        *head.method_mut() = http::Method::HEAD;
+        *head.uri_mut() = url.parse()?;
+        let cred = object_store::aws::AwsCredential { key_id: KEY.into(), secret_key: SECRET.into(), token: None };
+        object_store::aws::AwsAuthorizer::new(&cred, "s3", "us-east-1").authorize(&mut head, None);
+        let mut rb = up.client.head(&url);
+        for (k, v) in head.headers() {
+            rb = rb.header(k, v);
+        }
+        let resp = rb.send().await?;
+        match resp.status() {
+            s if s == StatusCode::NOT_FOUND => Ok(None),
+            s if s.is_success() => Ok(resp.headers().get(http::header::ETAG).and_then(|v| v.to_str().ok()).map(|v| v.trim_matches('"').to_string())),
+            s => anyhow::bail!("HEAD {path_and_query}: {s}"),
+        }
+    }
+
+    async fn forward(up: &Upstream, req: Request<Incoming>) -> anyhow::Result<Response<Full<Bytes>>> {
+        let (parts, body) = req.into_parts();
+        let body = body.collect().await?.to_bytes();
+        let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+        if parts.method == http::Method::DELETE
+            && let Some(want) = parts.headers.get(http::header::IF_MATCH).and_then(|v| v.to_str().ok())
+        {
+            let want = want.trim_matches('"');
+            if let Some(have) = etag_of(up, &path_and_query).await?
+                && have != want
+            {
+                return Ok(reply(StatusCode::PRECONDITION_FAILED, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you specified did not hold</Message></Error>"));
+            }
+        }
+        let mut rb = up.client.request(parts.method.clone(), format!("{}{}", up.base, path_and_query));
+        for (k, v) in &parts.headers {
+            if k == http::header::CONNECTION || k == http::header::TRANSFER_ENCODING || k == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            rb = rb.header(k, v);
+        }
+        let resp = rb.body(body).send().await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await?;
+        let mut out = Response::builder().status(status);
+        for (k, v) in &headers {
+            if k == http::header::CONNECTION || k == http::header::TRANSFER_ENCODING || k == http::header::CONTENT_LENGTH {
+                continue;
+            }
+            out = out.header(k, v);
+        }
+        // A HEAD's body is empty but its Content-Length is the object's: hyper sets it from the body, so a HEAD keeps the header only through this one.
+        if parts.method == http::Method::HEAD
+            && let Some(len) = headers.get(http::header::CONTENT_LENGTH)
+        {
+            out = out.header(http::header::CONTENT_LENGTH, len);
+        }
+        Ok(out.body(Full::new(bytes))?)
     }
 }
 
@@ -1222,7 +1342,8 @@ async fn handoff_during_snapshot_crh() {
     let export_name = &body[name_start..name_start + name_end];
 
     // Fire snapshot API call (returns 202 Accepted, snapshot runs async).
-    let snapshot_url = format!("/api/exports/{export_name}/snapshot");
+    let record = p.record(export_name).await.unwrap().expect("the export is listed");
+    let snapshot_url = format!("/api/exports/{export_name}/snapshot?{record}");
     let snapshot_handle = {
         let p_addr = p.api_addr;
         let url = snapshot_url.clone();
@@ -1379,15 +1500,32 @@ impl DaemonHandle {
 
     async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
         let (code, body) = self
-            .api("PUT", &format!("/api/exports/{name}"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
+            .api("PUT", &format!("/api/exports/{name}?{CREATE_QUERY}"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
             .await?;
         anyhow::ensure!(code == 200 || code == 201, "PUT {name}: HTTP {code}: {body}");
         device_of(&body)
     }
 
+    /// The export as the daemon lists it, or `None` if the daemon serves no such export. The list is
+    /// the one route that takes no record, so it is how a test learns an export's record.
+    async fn listed(&self, name: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        let (code, body) = self.api("GET", "/api/exports", None).await?;
+        anyhow::ensure!(code == 200, "GET /api/exports: HTTP {code}: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+        let exports = v["exports"].as_array().ok_or_else(|| anyhow::anyhow!("no exports array in {body}"))?;
+        Ok(exports.iter().find(|e| e["name"] == name).cloned())
+    }
+
+    /// The caller's record of an export (`pool=..&inc=..`), which every name-addressed route but the PUT
+    /// takes (T4.12); `None` if the daemon serves no such export.
+    async fn record(&self, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.listed(name).await?.map(|e| record_query(&e)).transpose()?)
+    }
+
     /// The export's device, or `None` if the daemon has no such export.
     async fn volume_device(&self, name: &str) -> anyhow::Result<Option<PathBuf>> {
-        let (code, body) = self.api("GET", &format!("/api/exports/{name}"), None).await?;
+        let Some(record) = self.record(name).await? else { return Ok(None) };
+        let (code, body) = self.api("GET", &format!("/api/exports/{name}?{record}"), None).await?;
         match code {
             404 => Ok(None),
             200 => Ok(Some(device_of(&body)?)),
@@ -1395,8 +1533,10 @@ impl DaemonHandle {
         }
     }
 
+    /// Purge the export. One the daemon no longer serves is already gone (the 404 of an absent export).
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()> {
-        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true"), None).await?;
+        let Some(record) = self.record(name).await? else { return Ok(()) };
+        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true&{record}"), None).await?;
         anyhow::ensure!(code == 200 || code == 404, "DELETE {name}: HTTP {code}: {body}");
         Ok(())
     }
@@ -1411,6 +1551,17 @@ impl DaemonHandle {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         anyhow::bail!("API not answering after {timeout:?}")
+    }
+}
+
+/// A PUT's query: it creates (the intent), and names the node and incarnation holding the volume and its class.
+const CREATE_QUERY: &str = "intent=create&holder=1:1&class=instance";
+
+/// The record query of a listed export: its pool and incarnation.
+fn record_query(export: &serde_json::Value) -> anyhow::Result<String> {
+    match (export["pool"].as_str(), export["inc"].as_str()) {
+        (Some(pool), Some(inc)) => Ok(format!("pool={pool}&inc={inc}")),
+        _ => anyhow::bail!("no pool/inc in listed export {export}"),
     }
 }
 
@@ -1559,13 +1710,14 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
     wait_for(&pause.join("s_pause_before_ready.reached"), Duration::from_secs(120), "successor to hold the export set").await?;
 
     let url = |n: &str| format!("http://{}/api/exports/{n}", p.api_addr);
+    let doomed_record = p.record("doomed").await?.ok_or_else(|| anyhow::anyhow!("doomed is not listed"))?;
     let mut create = tokio::process::Command::new("curl")
         .args(["--silent", "--max-time", "120", "-X", "PUT", "-H", "Content-Type: application/json"])
-        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &url("late")])
+        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &format!("{}?{CREATE_QUERY}", url("late"))])
         .stdout(Stdio::null())
         .spawn()?;
     let mut remove = tokio::process::Command::new("curl")
-        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true", url("doomed"))])
+        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true&{doomed_record}", url("doomed"))])
         .stdout(Stdio::null())
         .spawn()?;
     tokio::time::sleep(Duration::from_secs(3)).await;

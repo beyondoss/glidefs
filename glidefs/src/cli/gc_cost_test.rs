@@ -175,18 +175,19 @@ const POOL: &str = "db/exports/p";
 
 /// V volumes of L live packs each, a snapshot on every `snap_every`th volume (naming the volume's packs), D dead packs.
 async fn seed(inner: &Arc<InMemory>, v: usize, dead: usize, snap_every: usize) {
-    let cs = ContentStore::new(Arc::clone(inner) as Arc<dyn ObjectStore>, POOL);
+    let cs = ContentStore::new_for_test(Arc::clone(inner) as Arc<dyn ObjectStore>, POOL);
     for vol in 0..v {
         let mut vm = VolumeManifest::new(1 << 30, 131072);
         for i in 0..L {
             let id = 0x1000_0000u64 + (vol * L + i) as u64;
             cs.put_chunk_pack((i % 4) as u32, id, vec![0u8; 16]).await.unwrap();
-            vm.append_pack((i % 4) as u32, id, None);
+            vm.append_pack((i % 4) as u32, crate::block::pack_ref::PackRef::Chunk(id), None);
         }
         let bytes = vm.serialize().unwrap();
-        cs.put_manifest(&format!("vol{vol}"), bytes.clone(), None).await.unwrap();
+        let made = cs.heads().unwrap().create_unheld(&format!("vol{vol}"), crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), bytes.clone().into()).await.unwrap();
+        assert!(matches!(made, crate::head::Created::Created(_)));
         if snap_every > 0 && vol % snap_every == 0 {
-            cs.put_snapshot(&format!("vol{vol}"), 1, bytes).await.unwrap();
+            cs.put_snapshot(&format!("vol{vol}"), 0x7e57u128, 1, bytes).await.unwrap();
         }
     }
     for k in 0..dead {
@@ -206,7 +207,7 @@ async fn gc_cost_pass() {
         let mut state = new_gc_state_for_test();
         store.reset();
         let t0 = tokio::time::Instant::now();
-        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None).await.unwrap();
+        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None, None, &[], &crate::block::content_store::test_cond_delete(&dynstore), &test_collector()).await.unwrap();
         let secs = t0.elapsed().as_secs_f64();
         assert_eq!(stats.packs_deleted, dead, "every dead pack reclaimed in the pass (grace 0)");
         let (list, get, head, put, del, bulk) = (store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.verb("DELETE_BULK"));
@@ -231,22 +232,22 @@ async fn gc_cost_delete_path() {
     for (snaps, owners) in [(0usize, 0usize), (0, 1), (1, 1), (4, 2), (16, 4)] {
         let inner = Arc::new(InMemory::new());
         let store = Arc::new(Counting::new(Arc::clone(&inner)));
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
         let mut vm = VolumeManifest::new(1 << 30, 131072);
-        vm.append_pack(0, 1, None);
+        vm.append_pack(0, crate::block::pack_ref::PackRef::Chunk(1), None);
         let bytes = vm.serialize().unwrap();
         cs.put_manifest("vol", bytes.clone(), None).await.unwrap();
         for s in 1..=snaps as u64 {
-            cs.put_snapshot("vol", s, bytes.clone()).await.unwrap();
+            cs.put_snapshot("vol", 0x7e57u128, s, bytes.clone()).await.unwrap();
             for o in 0..owners {
-                cs.put_snapshot_owner("vol", &format!("own{o}"), s).await.unwrap();
+                cs.put_snapshot_owner("vol", 0x7e57u128, &format!("own{o}"), s).await.unwrap();
             }
         }
-        // (a) a volume purge: manifest + all snapshots + owner markers (the router adds the image-index entry and the definition: 2 more DELETEs)
+        // (a) a volume purge: manifest + owner markers (snapshot objects and packs are the collector's) (the router adds the image-index entry and the definition: 2 more DELETEs)
         store.reset();
         let t0 = tokio::time::Instant::now();
         cs.delete_manifest("db", "vol").await.unwrap();
-        cs.delete_all_snapshots("db", "vol").await.unwrap();
+        cs.delete_all_snapshots("db", &cs.owner_markers_prefix("vol", 0x7e57u128)).await.unwrap(); // a purge deletes no snapshot object or pack (D13)
         let s = t0.elapsed().as_secs_f64();
         println!(
             "GCCOST-DEL purge snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {s:.2}s | {}",
@@ -256,17 +257,19 @@ async fn gc_cost_delete_path() {
         if snaps > 0 {
             let inner = Arc::new(InMemory::new());
             let store = Arc::new(Counting::new(Arc::clone(&inner)));
-            let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
+            let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
             for s in 1..=snaps as u64 {
-                cs.put_snapshot("vol", s, bytes.clone()).await.unwrap();
+                cs.put_snapshot("vol", 0x7e57u128, s, bytes.clone()).await.unwrap();
                 for o in 0..owners {
-                    cs.put_snapshot_owner("vol", &format!("own{o}"), s).await.unwrap();
+                    cs.put_snapshot_owner("vol", 0x7e57u128, &format!("own{o}"), s).await.unwrap();
                 }
             }
             store.reset();
-            cs.delete_snapshot("vol", 1).await.unwrap();
+            // What production sends for one snapshot delete, less the index entry (the router's): the tomb PUT and the owner markers; the collector removes the object.
+            cs.put_snapshot_tomb("vol", 0x7e57u128, 1).await.unwrap();
+            cs.delete_snapshot("vol", 0x7e57u128, 1).await.unwrap();
             println!(
-                "GCCOST-DEL delete_snapshot snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
+                "GCCOST-DEL delete_snapshot_tomb_and_markers snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
                 store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.detail()
             );
         }
@@ -280,7 +283,7 @@ async fn gc_cost_writer() {
     for n in [1usize, 16, 64] {
         let inner = Arc::new(InMemory::new());
         let store = Arc::new(Counting::new(Arc::clone(&inner)));
-        let cs = ContentStore::new(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
         let owner = crate::block::content_store::PublishOwner::new("vol", 1, 0);
         let ticket_before = cs.begin_publish();
         drop(ticket_before);
@@ -293,7 +296,7 @@ async fn gc_cost_writer() {
         }
         let before = (store.verb("LIST"), store.verb("PUT"));
         let ticket = cs.begin_publish();
-        cs.end_publish(ticket, &named).await;
+        cs.end_publish(ticket, &named.iter().map(|&(c, id)| (c, crate::block::pack_ref::PackRef::Chunk(id))).collect::<Vec<_>>()).await;
         println!(
             "GCCOST-W {n} | {} {} {} {} {} {} | before-publish LIST={} PUT(pack+marker)={} | {}",
             store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.verb("DELETE_BULK"), before.0, before.1, store.detail()

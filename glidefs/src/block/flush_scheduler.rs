@@ -361,7 +361,7 @@ pub async fn flush_scheduler(
                         &pack_index_cache,
                         &volume_manifest,
                         &clean_cache,
-                        &cache.publish_owner(),
+                        &|cid| cache.name_pack(cid),
                     )
                     .await
                     {
@@ -369,7 +369,7 @@ pub async fn flush_scheduler(
                             for r in &compaction_results {
                                 info!(
                                     chunk_idx = r.chunk_idx,
-                                    new_pack_id = r.new_pack_id,
+                                    new_pack = ?r.new_pack,
                                     live_blocks = r.live_blocks,
                                     new_pack_bytes = r.new_pack_size,
                                     old_packs = r.old_pack_ids.len(),
@@ -547,10 +547,10 @@ mod tests {
                     )),
                 });
             }
-            // fail_single_puts: only fail manifest paths, not pack uploads.
+            // fail_single_puts: only fail head (volume manifest) paths, not pack uploads.
             // Pack uploads now use single PUT for small packs (content-addressed).
             if self.fail_single_puts.load(Ordering::SeqCst)
-                && location.as_ref().contains("manifests/")
+                && location.parts().any(|p| p.as_ref() == "h")
             {
                 return Err(object_store::Error::Generic {
                     store: "FailingObjectStore",
@@ -663,7 +663,7 @@ mod tests {
         };
 
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new(s3, "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(s3, "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size(),
@@ -674,6 +674,7 @@ mod tests {
 
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let flush_notify = Arc::new(Notify::new());
@@ -716,7 +717,7 @@ mod tests {
             block_size: 128 * 1024,
         };
 
-        let content_store = Arc::new(ContentStore::new(s3, "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(s3, "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             device_size(),
@@ -727,6 +728,7 @@ mod tests {
 
         let cache = WriteCache::<Initializing>::open(config).unwrap();
         let cache = Arc::new(cache.skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let flush_notify = Arc::new(Notify::new());
@@ -998,7 +1000,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_flush_backoff_on_failure() {
         let failing_s3 = Arc::new(FailingObjectStore::new());
-        failing_s3.set_fail_puts(true);
 
         let (
             cache,
@@ -1012,6 +1013,7 @@ mod tests {
             clean_cache,
             _temp,
         ) = test_scheduler_components_with_store(failing_s3.clone() as _).await;
+        failing_s3.set_fail_puts(true); // after the head exists
 
         let metrics_check = Arc::clone(&metrics);
         let flush_notify_clone = Arc::clone(&flush_notify);
@@ -1086,7 +1088,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_flush_backoff_resets_on_success() {
         let failing_s3 = Arc::new(FailingObjectStore::new());
-        failing_s3.set_fail_puts(true);
 
         let (
             cache,
@@ -1100,6 +1101,7 @@ mod tests {
             clean_cache,
             _temp,
         ) = test_scheduler_components_with_store(failing_s3.clone() as _).await;
+        failing_s3.set_fail_puts(true); // after the head exists
 
         let metrics_check = Arc::clone(&metrics);
         let cache_check = Arc::clone(&cache);
@@ -1175,7 +1177,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_shutdown_during_backoff() {
         let failing_s3 = Arc::new(FailingObjectStore::new());
-        failing_s3.set_fail_puts(true);
 
         let (
             cache,
@@ -1188,7 +1189,8 @@ mod tests {
             metrics,
             clean_cache,
             _temp,
-        ) = test_scheduler_components_with_store(failing_s3 as _).await;
+        ) = test_scheduler_components_with_store(failing_s3.clone() as _).await;
+        failing_s3.set_fail_puts(true); // after the head exists
 
         let flush_notify_clone = Arc::clone(&flush_notify);
 
@@ -1245,8 +1247,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_manifest_sync_failure_preserves_dirty_after_crash() {
         let failing_s3 = Arc::new(FailingObjectStore::new());
-        // Only fail single-object puts (manifest) — multipart (packs) succeeds.
-        failing_s3.set_fail_single_puts(true);
+        // Only fail single-object puts (the head commit) — multipart (packs) succeeds. Armed after the volume's head exists.
 
         let (
             cache,
@@ -1259,7 +1260,8 @@ mod tests {
             metrics,
             clean_cache,
             temp,
-        ) = test_scheduler_components_with_store(failing_s3 as _).await;
+        ) = test_scheduler_components_with_store(failing_s3.clone() as _).await;
+        failing_s3.set_fail_single_puts(true);
 
         let cache_check = Arc::clone(&cache);
         let metrics_check = Arc::clone(&metrics);

@@ -94,7 +94,7 @@ impl ObjectStore for CrashingObjectStore {
         // Count pack uploads (single PUT path) toward the crash counter,
         // same as multipart. Small packs now use put_opts instead of
         // multipart — the crash simulation must cover both paths.
-        if location.as_ref().contains("chunks/") {
+        if (location.as_ref().contains("chunks/") || location.as_ref().contains("/p/")) {
             let count = self.put_count.fetch_add(1, Ordering::SeqCst);
             if count >= self.puts_before_crash.load(Ordering::SeqCst) {
                 self.crashed.store(true, Ordering::SeqCst);
@@ -241,12 +241,13 @@ async fn test_crash_mid_flush_concurrent_writers_no_data_loss() {
 
         // Start flush (will fail on first S3 put) AND more concurrent writers
         let content_store =
-            ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+            ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "crash_load", &volume_manifest).await;
 
         let flush_cache = Arc::clone(&cache);
         let flush_handle = tokio::spawn(async move {
@@ -381,12 +382,13 @@ async fn test_crash_recover_then_flush_to_s3() {
 
         // Try to flush — will fail immediately
         let content_store =
-            ContentStore::new(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
+            ContentStore::new_for_test(Arc::clone(&crash_s3) as Arc<dyn ObjectStore>, "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "crash_then_s3", &volume_manifest).await;
         let result = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await;
@@ -407,12 +409,13 @@ async fn test_crash_recover_then_flush_to_s3() {
         );
 
         // Flush to the real (working) S3 backend
-        let content_store = ContentStore::new(Arc::clone(&s3_backend), "test");
+        let content_store = ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
             DEVICE_SIZE,
             BLOCK_SIZE as u32,
         )));
+        super::hold_head(&cache, &content_store, "crash_then_s3", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await

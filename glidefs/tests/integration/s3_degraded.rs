@@ -6,6 +6,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration s3_degraded`
 
+use super::StoredVolumeManifest;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -268,7 +269,7 @@ async fn create_cache_with_store(
     };
 
     let metrics = Arc::new(ExportMetrics::new());
-    let content_store = ContentStore::new(s3, "test");
+    let content_store = ContentStore::new_for_test(s3, "test");
     let pack_index_cache = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         DEVICE_SIZE,
@@ -278,6 +279,7 @@ async fn create_cache_with_store(
 
     let cache = WriteCache::open(config).expect("open cache");
     let cache = cache.skip_recovery_for_test();
+    super::hold_head(&cache, &content_store, name, &volume_manifest).await;
 
     (
         Arc::new(cache),
@@ -609,12 +611,12 @@ async fn test_s3_download_semaphore_exhaustion() {
     };
 
     let cs = Arc::new(
-        ContentStore::new(Arc::clone(&s3), "test")
+        ContentStore::new_for_test(Arc::clone(&s3), "test")
             .with_download_semaphore(Arc::new(tokio::sync::Semaphore::new(2))),
     );
 
     let (manifest_bytes, _etag) = cs
-        .get_manifest("sem-exhaust")
+        .volume_manifest("sem-exhaust")
         .await
         .unwrap()
         .expect("manifest should exist");
@@ -680,7 +682,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
     };
 
     // ContentStore with tiny upload semaphore (1 concurrent upload)
-    let cs = ContentStore::new(Arc::clone(&s3), "test")
+    let cs = ContentStore::new_for_test(Arc::clone(&s3), "test")
         .with_upload_semaphore(Arc::new(tokio::sync::Semaphore::new(1)));
 
     let pic = Arc::clone(&*SHARED_PACK_INDEX_CACHE);
@@ -693,6 +695,7 @@ async fn test_s3_upload_semaphore_exhaustion() {
 
     let cache = WriteCache::open(config).unwrap();
     let cache = Arc::new(cache.skip_recovery_for_test());
+    super::hold_head(&cache, &cs, "sem-upload", &vm).await;
 
     // Write 50 blocks (enough for multiple packs)
     for i in 0..50usize {

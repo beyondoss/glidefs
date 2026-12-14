@@ -82,12 +82,12 @@ async fn drop_scratch_manifest<T>(content_store: &ContentStore, db_path: &str, d
     crate::failloud::settle(outcome, cleanup, crate::failloud::Leak::ScratchManifest, device_name)
 }
 
-/// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`).
+/// A base's name becomes the manifest key `bases/{name}`: refuse one the collector would skip as a sidecar (`manifest_names`) or one that reads as a key family: the router's rule (`validate_export_name`).
 fn check_base_name(name: &str) -> Result<()> {
-    if !glidefs_kernels::manifest_names::export_name_admitted(name.as_bytes()) {
+    if !glidefs_kernels::key_grammar::vol_name_admitted(name.as_bytes()) {
         anyhow::bail!(
             "invalid base name {name:?}: 1-128 letters, digits, '-', '_' or '.', starting with a letter or digit, \
-             not ending in .boot-set, .boot-set.meta, .runspec or .hot-set"
+             not ending in .boot-set, .boot-set.meta, .runspec or .hot-set, not a key family's name"
         );
     }
     Ok(())
@@ -139,9 +139,9 @@ async fn record_profile_sidecars(
 
 /// Publish a blessed base through `ContentStore::publish_base`: a base another writer published under the name is never replaced (a bless
 /// of other content under a taken name fails; the same content is already there). Returns the base's version in the store.
-async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>) -> Result<Option<String>> {
+async fn publish_base(content_store: &ContentStore, name: &str, manifest_key: &str, data: Vec<u8>, scratch_token: Option<u64>) -> Result<Option<String>> {
     use glidefs_kernels::promote_base::Promote;
-    match content_store.publish_base(manifest_key, data).await.context("failed to upload manifest")? {
+    match content_store.publish_base_as(manifest_key, data, scratch_token).await.context("failed to upload manifest")? {
         (Promote::Conflict, _) => anyhow::bail!("base '{name}' already exists with different content: bless under a new name or delete it first"),
         (_, etag) => Ok(etag),
     }
@@ -156,12 +156,8 @@ async fn register_image_index(
     s3_prefix: &str,
     manifest_key: &str,
 ) -> Result<()> {
-    let entry = crate::block::registry::ImageEntry {
-        name: name.to_string(),
-        pool: s3_prefix.to_string(),
-        manifest: manifest_key.to_string(),
-    };
-    crate::block::registry::put_image_entry(object_store, db_path, &entry)
+    let entry = crate::block::registry::ImageEntry::new(name, s3_prefix, manifest_key);
+    crate::block::registry::index_image_entry(object_store, db_path, &entry)
         .await
         .with_context(|| format!("image index entry for '{name}' not written (the base is published; re-run the bless to register it)"))
 }
@@ -199,7 +195,13 @@ pub async fn run_bless(
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     info!(image = %image_path.display(), name = %name, "starting bless");
 
@@ -227,7 +229,7 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
-    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?).await?;
+    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?, None).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     let elapsed = start.elapsed();
@@ -301,7 +303,13 @@ pub async fn run_bless_oci(
     let db_path = path_from_url.to_string();
 
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Resolve OCI image to get layer sizes for device size estimation ---
     let registry_client = RegistryClient::new();
@@ -347,6 +355,9 @@ pub async fn run_bless_oci(
     let outcome: Result<()> = async {
     let cache = Arc::new(WriteCache::open_fresh_active(cache_config)?);
     crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
+    // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
+    // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
+    content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
     // Bless is offline + write-once/read-many: use the highest zstd level.
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
 
@@ -452,7 +463,8 @@ pub async fn run_bless_oci(
     // ext4 can't reorder it into a contiguous prefix the way EROFS does. ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
+    crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -574,7 +586,13 @@ pub async fn run_bless_oci_erofs(
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
     let db_path = path_from_url.to_string();
     let base = format!("{}/exports/{}", db_path, s3_prefix);
-    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base));
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
+    let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
     // --- Resolve image + estimate device size (same headroom as ext4 path) ---
     let registry_client = RegistryClient::new();
@@ -618,6 +636,9 @@ pub async fn run_bless_oci_erofs(
         block_size: BLOCK_SIZE as usize,
     })?);
     crate::block::lease::install_scratch_token(&object_store, &db_path, &name, &cache).await?;
+    // The name is claimed before anything is uploaded: the base is published `If-Match` on this claim, and the collector deletes it before it
+    // reclaims this scratch's markers (`ContentStore::claim_base`), so a PUT that lands late is refused. `end_scratch` drops it.
+    content_store.claim_base(&format!("bases/{name}"), cache.held_token().0).await.map_err(|e| anyhow::anyhow!("cannot take base '{name}': {e}"))?;
     cache.set_compression_level(crate::block::block_map::COMPRESSION_BLESS);
     let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         device_size, BLOCK_SIZE,
@@ -711,7 +732,8 @@ pub async fn run_bless_oci_erofs(
     // --- Save manifest as base ---
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data).await?;
+    crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
     register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
@@ -820,6 +842,12 @@ pub async fn run_bless_oci_layered(
         Some(settings.storage.request_timeout()),
     )?;
     let object_store: Arc<dyn object_store::ObjectStore> = Arc::from(object_store);
+    let cond_delete = crate::parse_object_store::required_cond_delete(
+        &settings.storage.url.parse()?,
+        settings.cloud_provider_env_vars().into_iter(),
+        Some(settings.storage.connect_timeout()),
+        Some(settings.storage.request_timeout()),
+    )?;
     let db_path = path_from_url.to_string();
 
     // --- Resolve image ---
@@ -849,7 +877,7 @@ pub async fn run_bless_oci_layered(
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await
                 .with_context(|| format!("pull layer {}", layer.digest))?;
-        let stored = ensure_layer_stored(&object_store, &db_path, &layer.digest, decompressed)
+        let stored = ensure_layer_stored(&object_store, &db_path, &layer.digest, decompressed, Arc::clone(&cond_delete))
             .await
             .with_context(|| format!("store layer {}", layer.digest))?;
         if stored.already_present {
@@ -893,6 +921,19 @@ mod tests {
     use object_store::path::Path as ObjectPath;
     use object_store::ObjectStore;
 
+    /// A base name the router refuses is refused by the CLI bless (one rule, `key_grammar::vol_name_admitted`).
+    #[test]
+    fn a_name_the_router_refuses_is_refused_by_cli_bless() {
+        for name in ["h", "p", "manifests", "ix", "gc.pass", "x.boot-set", "bless-oci-x", "", "a/b", ".a"] {
+            assert!(crate::block::router::validate_export_name(name).is_err(), "{name}: the router refuses it");
+            assert!(check_base_name(name).is_err(), "{name}: CLI bless must refuse it too");
+        }
+        for name in ["alpine", "ubuntu-22.04", "ixx", "base_1"] {
+            assert!(crate::block::router::validate_export_name(name).is_ok(), "{name}");
+            assert!(check_base_name(name).is_ok(), "{name}");
+        }
+    }
+
     #[test]
     fn deterministic_uuid_is_stable_and_content_addressed() {
         let digest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
@@ -925,7 +966,7 @@ mod tests {
         image_data: &[u8],
     ) -> Result<crate::oci::ext4_store::StoreStats> {
         let device_size = image_data.len() as u64;
-        let content_store = Arc::new(ContentStore::new(
+        let content_store = Arc::new(ContentStore::new_for_test(
             content_store.object_store().clone(),
             content_store.base_path(),
         ));
@@ -941,7 +982,7 @@ mod tests {
 
     fn test_store() -> (Arc<InMemory>, ContentStore) {
         let store = Arc::new(InMemory::new());
-        let cs = ContentStore::new(store.clone(), "test");
+        let cs = ContentStore::new_for_test(store.clone(), "test");
         (store, cs)
     }
 
@@ -950,9 +991,9 @@ mod tests {
         store: &Arc<InMemory>,
         base_path: &str,
         chunk_idx: u32,
-        pack_id: PackId,
+        pack_id: crate::block::pack_ref::PackRef,
     ) -> Vec<crate::block::pack::PackIndexEntry> {
-        let key = format!("{}/chunks/{:04}/{:016x}.pack", base_path, chunk_idx, pack_id);
+        let key = pack_id.key(base_path, chunk_idx);
         let path = ObjectPath::from(key);
         let response = store.get(&path).await.unwrap();
         let bytes = response.bytes().await.unwrap();
@@ -965,9 +1006,9 @@ mod tests {
         store: &Arc<InMemory>,
         base_path: &str,
         chunk_idx: u32,
-        pack_id: PackId,
+        pack_id: crate::block::pack_ref::PackRef,
     ) -> Vec<u8> {
-        let key = format!("{}/chunks/{:04}/{:016x}.pack", base_path, chunk_idx, pack_id);
+        let key = pack_id.key(base_path, chunk_idx);
         let path = ObjectPath::from(key);
         let response = store.get(&path).await.unwrap();
         response.bytes().await.unwrap().to_vec()
@@ -987,7 +1028,7 @@ mod tests {
         use std::sync::atomic::AtomicU64;
 
         let store = Arc::new(InMemory::new());
-        let cs = Arc::new(ContentStore::new(store.clone(), "test"));
+        let cs = Arc::new(ContentStore::new_for_test(store.clone(), "test"));
         let device_size = 16 * 1024 * 1024u64;
         let temp = tempfile::TempDir::new().unwrap();
 
@@ -1000,6 +1041,7 @@ mod tests {
             })
             .unwrap(),
         );
+        cache.write_base_packs(); // a bless writes a base: `chunks/` packs, no head
         let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK_SIZE)));
         let pic = Arc::new(PackIndexCache::open(temp.path()).await.unwrap());
         let clean: Arc<dyn BlockCache> = Arc::new(crate::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
@@ -1349,7 +1391,7 @@ mod tests {
     async fn a_scratch_manifest_that_cannot_be_removed_fails_a_successful_bless() {
         use crate::failloud::{Leak, count, test_store::DeleteFailing};
         let fail = Arc::new(DeleteFailing::new("bless-oci-"));
-        let cs = ContentStore::new(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let cs = ContentStore::new_for_test(Arc::clone(&fail) as Arc<dyn ObjectStore>, "db/exports/pfx");
         cs.put_manifest("bless-oci-x", b"scratch".to_vec(), None).await.unwrap();
         let before = count(Leak::ScratchManifest);
         let r = drop_scratch_manifest(&cs, "db", "bless-oci-x", Ok(())).await;
@@ -1362,50 +1404,12 @@ mod tests {
         assert!(!cs.head_manifest("bless-oci-x").await.unwrap(), "removed once the store heals");
     }
 
-    /// A live bless is fenced against a newer bless of the same base (row `gfs-bless-scratch-flush-fence`). Both write the scratch manifest
-    /// `manifests/bless-oci-{name}` under their own bless token (`install_scratch_token`). The newer bless's manifest is the stamp that makes
-    /// the older one's markers reclaimable (`marker_reclaimable`), so the older bless must not be able to commit after it: its flush's manifest
-    /// publish is `Fenced` (`Abandon`), its drain fails, and `run_bless_oci` never reaches `publish_base`, so no live base names a pack the
-    /// collector may then delete. Red under `mut_scratch_token_shared` (two blesses share a token, so the publish is a conflict that `Halt`s, not a fence).
-    #[tokio::test]
-    async fn a_bless_superseded_by_a_newer_one_cannot_publish_its_flush() {
-        use crate::block::pack_index_cache::PackIndexCache;
-        use crate::block::write_cache::{WriteCache, WriteCacheConfig};
-        use glidefs_kernels::manifest_publish::Ending;
-
-        let store = Arc::new(InMemory::new());
-        let cs = Arc::new(ContentStore::new(store.clone(), "test"));
-        let device_size = 4 * 1024 * 1024u64;
-        let mut flushers = Vec::new();
-        for bless_token in [5u64, 6] {
-            let temp = tempfile::TempDir::new().unwrap();
-            let cache = WriteCache::open_fresh_active(WriteCacheConfig {
-                cache_dir: temp.path().to_path_buf(),
-                device_name: "bless-oci-img".into(),
-                device_size,
-                block_size: BLOCK_SIZE as usize,
-            })
-            .unwrap();
-            let (g, l) = glidefs_kernels::gc_liveness::scratch_token(bless_token);
-            cache.install_held_token(g, l).unwrap();
-            let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK_SIZE)));
-            let pic = Arc::new(PackIndexCache::open(temp.path()).await.unwrap());
-            cache.write(0, &vec![bless_token as u8; BLOCK_SIZE as usize]).unwrap();
-            flushers.push((temp, cache, vm, pic));
-        }
-        let (_, newer, newer_vm, newer_pic) = &flushers[1];
-        newer.flush_to_s3(&cs, newer_pic, newer_vm).await.expect("the newer bless publishes its scratch manifest");
-        let (_, older, older_vm, older_pic) = &flushers[0];
-        let err = older.flush_to_s3(&cs, older_pic, older_vm).await.expect_err("the older bless is fenced by the newer one's manifest");
-        assert_eq!(err.publish_ending(), Some(Ending::Abandon), "fenced: its drain ends, nothing it uploaded is ever named: {err:?}");
-    }
-
     /// A sidecar that does not land fails the bless.
     #[tokio::test]
     async fn a_sidecar_that_does_not_land_fails_the_bless() {
         use crate::failloud::{Leak, count};
         let store = Arc::new(PutFailing { inner: InMemory::new() });
-        let cs = ContentStore::new(store as Arc<dyn ObjectStore>, "db/exports/pfx");
+        let cs = ContentStore::new_for_test(store as Arc<dyn ObjectStore>, "db/exports/pfx");
         let before = count(Leak::Sidecar);
         let r = record_profile_sidecars(&cs, "base", Some("fp"), "ext4", 0, &[], &[], "/", &[], None).await;
         assert!(r.is_err(), "the runspec could not be written");

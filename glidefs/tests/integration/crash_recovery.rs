@@ -8,6 +8,7 @@
 //!
 //! Run with: `cargo test --features test-utils --test integration crash_recovery`
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 
 use object_store::ObjectStore;
@@ -395,11 +396,12 @@ async fn test_write_after_recovery_overwrites() {
 
         // Flush to S3 via pack path
         let content_store =
-            glidefs::block::content_store::ContentStore::new(Arc::clone(&s3_backend), "test");
+            glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "write_during_recovery", &volume_manifest).await;
         cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
@@ -494,11 +496,12 @@ async fn test_wal_recovery_without_metadata_save() {
         // Flush to S3 — WAL-replayed blocks have FLAG_DIRTY in the block map,
         // so flush_dirty_inner picks them up even though v1 block_states says Clean.
         let content_store =
-            glidefs::block::content_store::ContentStore::new(Arc::clone(&s3_backend), "test");
+            glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_recovery", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
@@ -626,11 +629,12 @@ async fn test_wal_recovery_multiple_crash_cycles() {
         // Both should flush to S3 — block 0 from metadata + WAL,
         // block 1 from WAL only (both have FLAG_DIRTY in block map).
         let content_store =
-            glidefs::block::content_store::ContentStore::new(Arc::clone(&s3_backend), "test");
+            glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_multi_crash", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await
@@ -693,11 +697,12 @@ async fn test_flush_truncates_wal_before_crash() {
         let _clean_cache = SimpleBlockCache::new(64 * 1024 * 1024);
 
         let content_store =
-            glidefs::block::content_store::ContentStore::new(Arc::clone(&s3_backend), "test");
+            glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_trunc", &volume_manifest).await;
 
         // Write blocks 0 and 1
         cache.write(0, &flushed_data_0).unwrap();
@@ -747,13 +752,14 @@ async fn test_flush_truncates_wal_before_crash() {
         // Blocks 0,1 were flushed to S3 and evicted (NOT_PRESENT) — verify
         // they are readable through the full read path (S3 resolution).
         let content_store =
-            glidefs::block::content_store::ContentStore::new(Arc::clone(&s3_backend), "test");
+            glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_trunc", &volume_manifest).await;
         // Load the manifest saved by session 1's successful flush
-        let manifest_data = content_store.get_manifest("wal_trunc").await;
+        let manifest_data = content_store.volume_manifest("wal_trunc").await;
         if let Ok(Some((data, _etag))) = manifest_data {
             *volume_manifest.write() =
                 VolumeManifest::deserialize(&data).expect("deserialize manifest");
@@ -934,11 +940,12 @@ async fn test_wal_lost_preserves_checkpointed_blocks() {
         // Block 2's WAL entry was lost, so it's not tracked.
         // Verify only the 2 checkpointed blocks flush to S3.
         let content_store =
-            glidefs::block::content_store::ContentStore::new(Arc::clone(&s3_backend), "test");
+            glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&s3_backend), "test");
         let pack_index_cache = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
             VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32),
         ));
+        super::hold_head(&cache, &content_store, "wal_partial_loss", &volume_manifest).await;
         let stats = cache
             .flush_to_s3(&content_store, &pack_index_cache, &volume_manifest)
             .await

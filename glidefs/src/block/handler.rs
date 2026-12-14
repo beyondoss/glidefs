@@ -1973,7 +1973,7 @@ pub(crate) mod tests {
         // Create in-memory S3 store for tests
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
 
-        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
@@ -2082,11 +2082,12 @@ pub(crate) mod tests {
         let temp_dir = TempDir::new().unwrap();
         let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let flushes = Arc::new(AtomicU64::new(0));
         let hook: ZcGapHook = {
@@ -2146,10 +2147,11 @@ pub(crate) mod tests {
     async fn a_dropped_zc_prepare_releases_its_pin() {
         let temp_dir = TempDir::new().unwrap();
         let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
-        let content_store = Arc::new(ContentStore::new(Arc::new(InMemory::new()), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::new(InMemory::new()), "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
         // The gap never ends: the write is parked there, pinned, until its future is dropped.
         let hook: ZcGapHook = Arc::new(|_| Box::pin(std::future::pending()));
         let handler = BlockHandler::new(
@@ -2181,7 +2183,7 @@ pub(crate) mod tests {
     async fn slot_held_handler(deadline_ms: u64) -> (BlockHandler, Arc<WriteCache<crate::block::state::Active>>, Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
-        let content_store = Arc::new(ContentStore::new(Arc::new(InMemory::new()), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::new(InMemory::new()), "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
@@ -2271,10 +2273,11 @@ pub(crate) mod tests {
         let temp_dir = TempDir::new().unwrap();
         let s3 = Arc::new(FailingObjectStore::new());
         let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
-        let content_store = Arc::new(ContentStore::new(Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>, "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>, "test"));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
         let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
         let handler = Arc::new(
             BlockHandler::new(
                 Arc::clone(&cache),
@@ -2687,7 +2690,7 @@ pub(crate) mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
@@ -2799,7 +2802,7 @@ pub(crate) mod tests {
         };
 
         let object_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), "test"));
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::clone(&object_store), "test"));
         let clean_cache: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
         let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
         let volume_manifest = Arc::new(parking_lot::RwLock::new(
@@ -2952,7 +2955,7 @@ pub(crate) mod tests {
             block_size: 4096,
         };
 
-        let content_store = Arc::new(ContentStore::new(
+        let content_store = Arc::new(ContentStore::new_for_test(
             Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
             "test",
         ));
@@ -2967,6 +2970,7 @@ pub(crate) mod tests {
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
         let cache = Arc::new(cache);
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let handler = BlockHandler::new(
             Arc::clone(&cache),
@@ -3031,7 +3035,7 @@ pub(crate) mod tests {
             block_size: 4096,
         };
 
-        let content_store = Arc::new(ContentStore::new(
+        let content_store = Arc::new(ContentStore::new_for_test(
             Arc::clone(&s3) as Arc<dyn object_store::ObjectStore>,
             "test",
         ));
@@ -3046,6 +3050,7 @@ pub(crate) mod tests {
         let cache = WriteCache::open(config).unwrap();
         let cache = cache.skip_recovery_for_test();
         let cache = Arc::new(cache);
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
 
         let handler = BlockHandler::new(
             Arc::clone(&cache),

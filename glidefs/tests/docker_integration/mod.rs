@@ -536,7 +536,7 @@ impl TestServer {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -632,7 +632,7 @@ impl TestServer {
                 ublk_max_devices: None,
                 nbd_dead_conn_timeout: 0,
                 max_exports: 10_000,
-                manifest_cache_bytes: glidefs::block::router::DEFAULT_MANIFEST_CACHE_BYTES,
+                base_cache_bytes: glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES,
                 profile: None,
             })
             .await
@@ -799,24 +799,6 @@ impl TestServer {
         self.register_ublk_device(name).await;
     }
 
-    /// Persist an export definition to S3 (for discovery by other servers).
-    pub async fn save_export(&self, name: &str, size_gb: f64) {
-        let config = ExportConfig {
-            name: name.to_string(),
-            size_gb,
-            s3_prefix: None,
-            block_size: None,
-            flush_threshold: None,
-            flush_mode: None,
-            transport: None,
-            compaction_cooldown: None,
-            source: None,
-            kind: None,
-            ublk_queues: None,
-        };
-        self.router.save_export(&config).await.unwrap();
-    }
-
     /// Restore an export from its S3 manifest (after drain/restart).
     pub async fn restore_export(&self, name: &str, size_gb: f64) {
         let config = ExportConfig {
@@ -913,7 +895,7 @@ impl TestServer {
             ublk_queues: None,
         };
         self.router
-            .create_export(config, false, Some(source_manifest), Some(snapshot_sequence))
+            .create_export(config, false, Some(source_manifest), Some((self.router.export_inc(source_manifest).expect("the source export"), snapshot_sequence)))
             .await
             .unwrap();
         self.register_nbd_kernel_device(name).await;

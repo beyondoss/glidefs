@@ -40,6 +40,7 @@
 
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
+use super::StoredVolumeManifest;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -252,13 +253,14 @@ async fn build_image(s3: Arc<InMemory>, name: &str, device_blocks: u64, blocks: 
         block_size: BLOCK,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh cache");
-    let content_store = ContentStore::new(s3 as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new_for_test(s3 as Arc<dyn ObjectStore>, "test");
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(
         device_size,
         BLOCK as u32,
     )));
+    super::hold_head(&cache, &content_store, name, &vm).await;
 
     for &b in blocks {
         cache.write(b * BLOCK as u64, &block_data(b)).unwrap();
@@ -290,10 +292,10 @@ async fn prewarm_index(
     blocks: &[u64],
     pic: &Arc<PackIndexCache>,
 ) {
-    let content_store = ContentStore::new(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
     let dir = TempDir::new().unwrap();
     let device_size = device_blocks * BLOCK as u64;
-    let (data, _etag) = content_store.get_manifest(name).await.unwrap().expect("manifest");
+    let (data, _etag) = content_store.volume_manifest(name).await.unwrap().expect("manifest");
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
     let cfg = WriteCacheConfig {
         cache_dir: dir.path().to_path_buf(),
@@ -319,8 +321,8 @@ async fn prewarm_index(
 /// distinct pack, so `distinct_packs` largely PREDICTS its GET count (and thus
 /// where a reorder helps: many packs → big win; one pack → no win).
 async fn scatter_stats(s3: &Arc<InMemory>, name: &str, blocks: &[u64]) -> (usize, usize) {
-    let content_store = ContentStore::new(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
-    let (data, _etag) = content_store.get_manifest(name).await.unwrap().expect("manifest");
+    let content_store = ContentStore::new_for_test(Arc::clone(s3) as Arc<dyn ObjectStore>, "test");
+    let (data, _etag) = content_store.volume_manifest(name).await.unwrap().expect("manifest");
     let vm = VolumeManifest::deserialize(&data).unwrap();
     let mut chunks = std::collections::HashSet::new();
     let mut packs = std::collections::HashSet::new();
@@ -349,7 +351,7 @@ async fn read_blocks_content(
     blocks: &[u64],
     pic: &Arc<PackIndexCache>,
 ) -> Vec<Vec<u8>> {
-    let content_store = ContentStore::new(store, base);
+    let content_store = ContentStore::new_for_test(store, base);
     let (data, _e) = content_store.get_manifest(manifest_key).await.unwrap().expect("manifest");
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
     let dir = TempDir::new().unwrap();
@@ -388,10 +390,11 @@ async fn build_image_from_contents(s3: Arc<InMemory>, name: &str, contents: &[Ve
         block_size: BLOCK,
     };
     let cache = WriteCache::open_fresh_active(cfg).expect("open fresh cache");
-    let content_store = ContentStore::new(s3 as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new_for_test(s3 as Arc<dyn ObjectStore>, "test");
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as u32)));
+    super::hold_head(&cache, &content_store, name, &vm).await;
     for (i, c) in contents.iter().enumerate() {
         let mut buf = c.clone();
         buf.resize(BLOCK, 0);
@@ -465,13 +468,13 @@ async fn run_trial(
     throughput: u64,
 ) -> TrialResult {
     let latency = Arc::new(LatencyStore::new(Arc::clone(s3) as Arc<dyn ObjectStore>, rtt, throughput));
-    let content_store = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, "test");
 
     // Fresh cold reader: empty local cache, manifest from S3.
     let dir = TempDir::new().unwrap();
     let device_size = device_blocks * BLOCK as u64;
     let (data, _etag) = content_store
-        .get_manifest(name)
+        .volume_manifest(name)
         .await
         .unwrap()
         .expect("manifest in S3");
@@ -590,7 +593,7 @@ async fn run_trial_real(
     throughput: u64,
 ) -> TrialResult {
     let latency = Arc::new(LatencyStore::new(Arc::clone(&store), rtt, throughput));
-    let content_store = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
+    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
     let (data, _etag) = content_store
         .get_manifest(manifest_key)
         .await
@@ -649,7 +652,7 @@ async fn run_warm_parallel(
     throughput: u64,
 ) -> TrialResult {
     let latency = Arc::new(LatencyStore::new(Arc::clone(&store), rtt, throughput));
-    let content_store = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
+    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, base);
     let (data, _e) = content_store.get_manifest(manifest_key).await.unwrap().expect("manifest");
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&data).unwrap()));
     let dir = TempDir::new().unwrap();
@@ -748,7 +751,7 @@ async fn real_trace_study() {
             .filter_map(|l| l.trim().parse().ok())
             .collect();
 
-        let cs = ContentStore::new(Arc::clone(&store), &base);
+        let cs = ContentStore::new_for_test(Arc::clone(&store), &base);
         let (data, _e) = cs.get_manifest(&format!("bases/{name}")).await.unwrap().expect("manifest");
         let vm = VolumeManifest::deserialize(&data).unwrap();
         let (device_size, block_size) = (vm.size, vm.block_size);
@@ -823,7 +826,7 @@ async fn prefetch_warm_real() {
     let store: Arc<dyn ObjectStore> = Arc::from(store);
     let base = format!("{path_from_url}/exports/{prefix}");
     let latency = Arc::new(LatencyStore::new(Arc::clone(&store), Duration::ZERO, 0));
-    let content_store = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+    let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
 
     let mkey = format!("bases/{name}");
     let (data, _e) = content_store.get_manifest(&mkey).await.unwrap().expect("manifest");
@@ -987,7 +990,7 @@ async fn prefetch_precise_warm_real() {
     let base = format!("{path_from_url}/exports/{prefix}");
 
     // Load the manifest (for size/block) and the .boot-set sidecar.
-    let cs0 = ContentStore::new(Arc::clone(&store), &base);
+    let cs0 = ContentStore::new_for_test(Arc::clone(&store), &base);
     let (mdata, _e) = cs0.get_manifest(&format!("bases/{name}")).await.unwrap().expect("manifest");
     let vm0 = VolumeManifest::deserialize(&mdata).unwrap();
     let (device_size, block_size) = (vm0.size, vm0.block_size);
@@ -999,7 +1002,7 @@ async fn prefetch_precise_warm_real() {
     // Arm A — baseline: cold cache, production readahead, replay the boot blocks.
     let a = {
         let latency = Arc::new(LatencyStore::new(Arc::clone(&store), Duration::ZERO, 0));
-        let content_store = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+        let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
         let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&mdata).unwrap()));
         let dir = TempDir::new().unwrap();
         let cache = WriteCache::open_fresh_active(WriteCacheConfig {
@@ -1023,7 +1026,7 @@ async fn prefetch_precise_warm_real() {
     // Arm B — the precise parallel warm (what the router runs at device open).
     let b = {
         let latency = Arc::new(LatencyStore::new(Arc::clone(&store), Duration::ZERO, 0));
-        let content_store = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+        let content_store = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
         let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&mdata).unwrap()));
         let dir = TempDir::new().unwrap();
         let cache = WriteCache::open_fresh_active(WriteCacheConfig {
@@ -1081,7 +1084,7 @@ async fn prefetch_precise_warm_real() {
             let name = name.clone();
             async move {
                 let latency = Arc::new(LatencyStore::new(store, Duration::ZERO, 0));
-                let cs = ContentStore::new(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
+                let cs = ContentStore::new_for_test(Arc::clone(&latency) as Arc<dyn ObjectStore>, &base);
                 let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::deserialize(&mdata).unwrap()));
                 let dir = TempDir::new().unwrap();
                 let cache = WriteCache::open_fresh_active(WriteCacheConfig {
@@ -1179,7 +1182,7 @@ async fn layered_study() {
             continue;
         }
         let base = layer_base_path(&db_path, digest);
-        let cs = ContentStore::new(Arc::clone(&store), &base);
+        let cs = ContentStore::new_for_test(Arc::clone(&store), &base);
         let (data, _e) = cs.get_manifest("layer").await.unwrap().expect("layer manifest");
         let vm = VolumeManifest::deserialize(&data).unwrap();
         let (device_size, block_size) = (vm.size, vm.block_size);
@@ -1359,10 +1362,11 @@ async fn packs_are_positional_by_construction() {
         block_size: BLOCK,
     })
     .unwrap();
-    let content_store = ContentStore::new(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
+    let content_store = ContentStore::new_for_test(Arc::clone(&s3) as Arc<dyn ObjectStore>, "test");
     let pic_dir = TempDir::new().unwrap();
     let pic = Arc::new(PackIndexCache::open(pic_dir.path()).await.unwrap());
     let vm = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(device_size, BLOCK as u32)));
+    super::hold_head(&cache, &content_store, "compact", &vm).await;
     let clean: Arc<dyn BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
 
     for &b in &scattered {
@@ -1376,13 +1380,13 @@ async fn packs_are_positional_by_construction() {
     let pack_ids = vm.read().chunk_pack_ids(0).map(|p| p.to_vec()).unwrap();
     assert!(pack_ids.len() >= 2);
     let blocks_per_chunk = vm.read().blocks_per_chunk();
-    let res = compact_chunk(0, &pack_ids, blocks_per_chunk, &content_store, &pic, &vm, &clean, &glidefs::block::content_store::PublishOwner::new("test", 0, 0))
+    let res = compact_chunk(0, &pack_ids, blocks_per_chunk, &content_store, &pic, &vm, &clean, &glidefs::block::write_cache::compact::test_namer("test"))
         .await
         .unwrap();
 
     // The compacted pack's offsets are MONOTONIC in chunk_offset — positional,
     // regardless of write/access order. There is no way to front-load a boot set.
-    let mut entries = pic.get_entries(res.new_pack_id).await.expect("index").to_vec();
+    let mut entries = pic.get_entries(res.new_pack.expect("a compacted chunk has a new pack")).await.expect("index").to_vec();
     entries.sort_by_key(|e| e.chunk_offset);
     let mut prev = 0u32;
     for e in &entries {

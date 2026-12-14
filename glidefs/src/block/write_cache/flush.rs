@@ -258,13 +258,8 @@ fn drain_page_crcs(inner: &CacheInner) -> HashMap<usize, Box<[u32]>> {
 const PUBLISH_FLUSH_PASSES: usize = 3;
 
 
-/// Why a cut's manifest write failed: the PUT (retried), or the copy epoch that fences the cut against the collector (not retried: the
-/// cut holds the head's flush lock, and the snapshot was taken back).
-enum CutPutError {
-    Put(crate::block::content_store::ContentStoreError),
-    /// The epoch could not be moved and the snapshot was taken back; `owed`: the store did not confirm the take-back delete.
-    Unfenced { error: crate::block::content_store::ContentStoreError, owed: bool },
-}
+/// Mutant `mut_hop_snapshot_before_head`: set while a cut flushes, so the flush commits no head.
+static DEFER_HEAD_COMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
@@ -444,6 +439,80 @@ impl WriteCache<Active> {
         (*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock())
     }
 
+    /// Hold `handle` as this writer's head: V_own and V_a (DESIGN-v5.1 s2.3). The flush names its packs at the slot after the head's `published`
+    /// (s3.1), under the token the head holds. The owner of V_own calls this (the attach, the create, the handoff successor's adopt); every
+    /// publish through this cache then commits through the handle and advances the slot.
+    pub async fn set_head(&self, handle: Arc<crate::head::HeadHandle>) {
+        let (h, _) = handle.current().await;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        *self.inner.head.lock() = Some(handle);
+    }
+
+    /// Settle a commit that may have landed unanswered, and name the next packs after it (`HeadHandle::resolve`). Called under `flush_lock` before
+    /// any pack is named: a pack is named at the slot after the head's `published`, and that is only known once the question is closed.
+    pub(crate) async fn resolve_head(&self) -> Result<(), CacheError> {
+        let Some(handle) = self.head_handle() else { return Ok(()) };
+        let held = crate::block::fence::compose_token(*self.inner.current_generation.lock(), *self.inner.current_lease_revision.lock());
+        let h = handle.resolve(held).await.map_err(|e| CacheError::ContentStore(e.into()))?;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: h.inc, published: h.published, tok: h.tok });
+        Ok(())
+    }
+
+    /// Attach to the volume's head at the token this cache holds (`HeadRegister::attach`) and hold it ([`Self::set_head`]): a process (re)starting on
+    /// an existing volume, or a successor taking over. A token below the stored one means a newer holder owns the volume: the cache latches
+    /// fenced (reads still serve, every guest write is refused) and holds no head, so it commits nothing.
+    pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        match heads.attach_on(&self.inner.export_name, held, read, None).await {
+            Ok(handle) => {
+                self.set_head(Arc::new(handle)).await;
+                Ok(())
+            }
+            Err(crate::head::Error::Fenced { stored }) => {
+                warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
+                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Test fixture: create the volume's head blank and Live at this cache's held token, and hold it (what a router's first attach of a new
+    /// volume does). Idempotent: a head that exists is attached instead.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn hold_blank_head(&self, content_store: &crate::block::content_store::ContentStore, vm: &parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>) {
+        let heads = content_store.heads().expect("test content store has a conditional DELETE");
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        let blank = vm.read().serialize().expect("blank manifest serializes");
+        match heads.create_unheld(&self.inner.export_name, held, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.expect("create the test head") {
+            crate::head::Created::Created(handle) => self.set_head(Arc::new(handle)).await,
+            _ => self.attach_head(&heads, None).await.expect("attach the test head"),
+        }
+    }
+
+    /// The head this writer holds, if any.
+    pub fn head_handle(&self) -> Option<Arc<crate::head::HeadHandle>> {
+        self.inner.head.lock().clone()
+    }
+
+    /// This cache writes a base image: every pack it uploads is a `chunks/` pack (a bless or OCI import; layout v5.1 s1).
+    pub fn write_base_packs(&self) {
+        self.inner.chunk_packs.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The ref a pack of these blocks is named by, or `NoPackSlot`.
+    pub(crate) fn name_pack(&self, cid: crate::block::pack::PackId) -> Result<crate::block::pack_ref::PackRef, CacheError> {
+        if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(crate::block::pack_ref::PackRef::Chunk(cid));
+        }
+        let (gen_, lease) = self.held_token();
+        let held = crate::block::fence::compose_token(gen_, lease);
+        let slot = (*self.inner.pack_slot.lock()).ok_or(CacheError::NoPackSlot)?;
+        slot.name(&self.inner.export_name, held, cid).ok_or(CacheError::NoPackSlot)
+    }
+
     /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
     pub fn seed_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
         self.install_held_token(generation, lease_revision)
@@ -502,91 +571,150 @@ impl WriteCache<Active> {
         let _g = self.inner.flush_lock.lock().await;
     }
 
-    /// Set what the cache holds of the manifest object: the version the handoff successor read when it reloaded the volume manifest from S3
-    /// in `recover_handoff_devices`, so its next publish replaces that version. The `pub(crate)` visibility lets the handoff coordinator set
-    /// this from a sibling module without exposing `inner`.
-    pub(crate) fn set_manifest_seen(&self, seen: crate::block::content_store::ManifestSeen) {
-        *self.inner.manifest_seen.lock() = seen;
-    }
-
-    /// What the cache holds of the manifest object.
-    pub(crate) fn manifest_seen(&self) -> crate::block::content_store::ManifestSeen {
-        self.inner.manifest_seen.lock().clone()
-    }
-
-    /// Publish the live manifest as the export's manifest, replacing the version this writer holds and no other
-    /// (`ContentStore::publish_manifest`), and hold the version the store then has. The writer's composite fence token rides along so a
+    /// Publish the live manifest as the volume's head commit (`HeadHandle::commit`, `W-commit`): the head's CAS is conditioned on this writer's own
+    /// version (V_own) and no other, and the kernel decides the token the head then holds. The writer's composite fence token rides along so a
     /// strictly newer owner is told apart from a plain conflict. The manifest is serialized and its `pack_epoch` read under one read guard, and
-    /// that epoch is what the store holds once the PUT lands. Callers hold `flush_lock`: the held version is read and written under it.
+    /// that epoch is what the store holds once the commit lands. The new pack keys the manifest names (this writer's, at slots after the head's
+    /// `published`) go to the kernel's slot rule with the commit. Callers hold `flush_lock`: V_own is advanced under it.
     pub(crate) async fn publish_live(
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(), CacheError> {
-        match self.publish_live_unlatched(content_store, volume_manifest).await {
+        match self.commit_head(content_store, volume_manifest, false).await {
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
-            other => other,
+            other => other.map(|_| ()),
         }
     }
 
-    /// [`Self::publish_live`] that also hands back the exact bytes it PUT, set before the PUT is made (one serialization): a caller that must
-    /// later tell whether the object in the store is its own (a failed fork's rollback, `object_owner::child_rollback`) compares with these.
-    /// `sent` stays empty when the manifest could not be serialized (nothing was PUT).
-    pub(crate) async fn publish_live_capturing(
+    /// The cut's final commit (`W-cut`, DESIGN-v5.1 s7.1): a commit of the live manifest that sets `cut_hw`, made even when no block is dirty
+    /// (CE-11). Returns the head's `published` and `cut_hw` after it; `cut_plan` names the cut by the slot it licenses
+    /// (`head_kernel::cut_slot`) and refuses a commit whose `cut_hw` is below it. Callers hold `flush_lock`.
+    async fn commit_cut(
         &self,
+        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-        sent: &mut Vec<u8>,
-    ) -> Result<(), CacheError> {
-        match self.publish_live_as(content_store, volume_manifest, self.manifest_seen(), Some(sent)).await {
+    ) -> Result<(u64, u64), CacheError> {
+        // Mutant `mut_hop_snapshot_before_head`: the cut commits nothing here; it names the slot its late commit will take.
+        if cfg!(feature = "mut_hop_snapshot_before_head") {
+            let slot = self.inner.pack_slot.lock().as_ref().map_or(0, |s| s.published) + 1;
+            return Ok((slot, slot));
+        }
+        match self.commit_head(content_store, volume_manifest, true).await {
+            Ok(Some(done)) => Ok((done.published, done.cut_hw)),
+            Ok(None) => Err(CacheError::NoHead),
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
-            other => other,
+            Err(e) => Err(e),
         }
     }
 
-    /// [`Self::publish_live`] without the fence latch: a refusal comes back as the store's error and nothing is latched. The attach fence's
-    /// seize uses it: a conflict there is answered by a reload and another try, not by fencing the writer.
-    pub(crate) async fn publish_live_unlatched(
+    /// `Ok(None)`: nothing was committed (a cache that holds no head and writes a base image).
+    async fn commit_head(
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-    ) -> Result<(), CacheError> {
-        self.publish_live_as(content_store, volume_manifest, self.manifest_seen(), None).await
-    }
-
-    /// [`Self::publish_live_unlatched`] replacing the version `seen` names rather than the one the cache holds: the attach fence's seize stamps
-    /// with the mode its verdict names (`Create` when it read no manifest).
-    pub(crate) async fn publish_live_as(
-        &self,
-        content_store: &ContentStore,
-        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-        seen: crate::block::content_store::ManifestSeen,
-        capture: Option<&mut Vec<u8>>,
-    ) -> Result<(), CacheError> {
+        cut: bool,
+    ) -> Result<Option<crate::head::Committed>, CacheError> {
+        let Some(handle) = self.head_handle() else {
+            // A cache that writes a base image (bless, OCI import) holds no head: its packs are `chunks/` packs and its manifest is published once,
+            // by the caller, as the base (create-only). Nothing to commit; the in-memory manifest is the truth the caller reads.
+            if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) {
+                let epoch = volume_manifest.read().pack_epoch.0;
+                self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                return Ok(None);
+            }
+            // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
+            return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
+                CacheError::Fenced { held: *self.inner.current_generation.lock(), superseded_by: 0 }
+            } else {
+                CacheError::NoHead
+            });
+        };
+        // Mutant `mut_hop_snapshot_before_head`: a cut's flush commits nothing; the cut commits after its snapshot lands.
+        if cfg!(feature = "mut_hop_snapshot_before_head") && DEFER_HEAD_COMMIT.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
         // The collector's publish ticket: taken before the manifest is serialized (it takes the markers of every pack uploaded so far), ended once
         // the manifest is in the store, which removes the markers of the packs it names; a publish that fails drops the ticket and the markers
         // stay (`ContentStore::begin_publish`, theorem G).
         let ticket = content_store.begin_publish();
-        let (bytes, epoch, named) = {
+        let (bytes, epoch, named, refs) = {
             let vm = volume_manifest.read();
-            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids())
+            (vm.serialize()?, vm.pack_epoch.0, vm.all_pack_ids(), vm.all_pack_ids())
         };
-        if let Some(out) = capture {
-            out.clone_from(&bytes);
-        }
         let held = crate::block::fence::compose_token(
             *self.inner.current_generation.lock(),
             *self.inner.current_lease_revision.lock(),
         );
-        match content_store.publish_manifest(&self.inner.export_name, bytes, &seen, held).await {
-            Ok(now) => {
-                *self.inner.manifest_seen.lock() = now;
+        let (head, _) = handle.current().await;
+        let keys = crate::head::new_pack_keys(&self.inner.export_name, &head, refs.iter().map(|(_, r)| r));
+        match handle.commit(crate::head::Commit { manifest: bytes.into(), held, cut, keys }).await {
+            Ok(done) => {
+                self.inner.staged_keys.lock().clear();
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
+                // Every commit is one slot (`published' = published + 1`): the next pack is named after it, under the token the head holds.
+                *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: done.published, tok: done.tok });
+                let named: Vec<_> = named;
                 content_store.end_publish(ticket, &named).await;
-                Ok(())
+                Ok(Some(done))
             }
-            Err(e) => Err(CacheError::ContentStore(e)),
+            // One foreign commit on the attach version (`head_kernel::on_conflict`, `SlotLost`): the head adopted it. This pass's packs sit at a slot the
+            // head has passed, so they cannot be named (`may_name`); rebuild from the stored head and re-stage (s4.3).
+            Err(crate::head::Error::SlotLost(stored)) => Err(self.restage_after_slot_lost(volume_manifest, &stored)),
+            Err(e) => Err(CacheError::ContentStore(e.into())),
         }
+    }
+
+    /// `SlotLost` (s4.3): rebuild the in-memory manifest from the stored head (it carries the one foreign commit: the dead predecessor's last
+    /// flush, whose acknowledged writes are kept), name the next pack at the slot after it, and re-stage exactly the blocks
+    /// `manifest_publish::restage_plan` returns: the failed pass gives those back to the flush (`flush_dirty_inner` requeues the plan, nothing
+    /// else) and the next pass uploads them at the new slot. Every block this writer holds that is not Clean is on the SSD (`manifest_cover`:
+    /// eviction needs the stored head to name the block), so none is lost. A block's key is the pack its data was last uploaded in and no commit
+    /// has named (`staged_keys`); one the stored head names is durable and is not re-staged.
+    ///
+    /// Returns the error the failed commit ends in: [`CacheError::SlotLost`] with the plan, or, when the stored head cannot be read as a
+    /// manifest, [`CacheError::SlotLostUnreadable`] with the writer fenced (the head handle has adopted it and the manifest is not rebuilt).
+    fn restage_after_slot_lost(
+        &self,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        stored: &crate::head::Read,
+    ) -> CacheError {
+        use crate::block::block_map::SparseBlockState;
+        use glidefs_kernels::manifest_publish::{BlockState, LocalBlock, restage_plan};
+        let stored_vm = match crate::block::volume_manifest::VolumeManifest::deserialize(&stored.body.manifest) {
+            Ok(vm) => vm,
+            Err(e) => {
+                self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                crate::block::content_store::count_slot_lost_unreadable();
+                tracing::error!(export = %self.inner.export_name, error = %e, "SlotLost: the stored head's manifest is unreadable; the writer is fenced");
+                return CacheError::SlotLostUnreadable(e.to_string());
+            }
+        };
+        let mut stored_keys: Vec<u128> = stored_vm.all_pack_ids().iter().map(|(_, r)| r.cache_key()).collect();
+        stored_keys.sort_unstable();
+        stored_keys.dedup();
+        let local: Vec<LocalBlock> = {
+            let staged = self.inner.staged_keys.lock();
+            let mk = |b: usize, state| LocalBlock { block: b as u64, state, key: staged.get(&b).copied() };
+            self.inner
+                .state_map
+                .iter_with_state(SparseBlockState::DIRTY)
+                .map(|b| mk(b, BlockState::Dirty))
+                .chain(self.inner.state_map.iter_with_state(SparseBlockState::SYNCING).map(|b| mk(b, BlockState::Syncing)))
+                .collect()
+        };
+        let restage = restage_plan(&stored_keys, &local);
+        let head = stored.head();
+        *volume_manifest.write() = stored_vm;
+        *self.inner.pack_slot.lock() = Some(crate::block::pack_ref::PackSlot { inc: head.inc, published: head.published, tok: head.tok });
+        warn!(
+            export = %self.inner.export_name,
+            published = head.published,
+            restaged = restage.len(),
+            "the head moved by one foreign commit: rebuilt the manifest from it, this pass's packs are unnamed, its blocks are re-staged at the next slot"
+        );
+        CacheError::SlotLost { restage }
     }
 
     /// Whether the in-memory manifest names packs the stored one does not (a flush appended them and its PUT failed, or a compaction replaced
@@ -1357,6 +1485,7 @@ impl WriteCache<Active> {
         // The one gate every flush path takes (the background `flush_packs`, and the snapshot / drain passes `flush_until_no_skips`): while a
         // handoff has the flush gate frozen or cut, no rotation runs and nothing is PUT.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
+        self.resolve_head().await?;
         let seq_cutpoint = self.inner.sequence.current();
 
         // Guard: if a flushing file exists on disk from a previous flush whose
@@ -1469,7 +1598,16 @@ impl WriteCache<Active> {
             .await;
 
         if let Err(flush_err) = &result {
-            let (recovered, stranded) = self.requeue_claimed(&snapshot);
+            // A `SlotLost` gives back exactly the blocks `restage_plan` returned; a block the stored head names stays as the pass left it
+            // (SYNCING, with the flushing file) and the next pass's flushing-file recovery settles it. Any other failure gives back every claim.
+            let give_back: Vec<usize> = match flush_err {
+                CacheError::SlotLost { restage } => {
+                    let plan: std::collections::HashSet<u64> = restage.iter().copied().collect();
+                    snapshot.iter().copied().filter(|b| plan.contains(&(*b as u64))).collect()
+                }
+                _ => snapshot.clone(),
+            };
+            let (recovered, stranded) = self.requeue_claimed(&give_back);
             if !stranded.is_empty() {
                 // Both the upload failed and the SSD copy of these blocks failed: their data exists only in the flushing file. They stay
                 // SYNCING and the flushing file stays, owned by the cache (`flush_kernel::Event::Stranded`: a stranded block never leaves
@@ -1673,7 +1811,7 @@ impl WriteCache<Active> {
         {
             use futures::stream::{self, StreamExt};
 
-            let packs_to_warm: Vec<(u32, crate::block::pack::PackId)> = {
+            let packs_to_warm: Vec<(u32, crate::block::pack_ref::PackRef)> = {
                 let vm = volume_manifest.read();
                 per_chunk
                     .keys()
@@ -1698,7 +1836,7 @@ impl WriteCache<Active> {
                         }
                         Err(e) => {
                             warn!(
-                                chunk_idx, pack_id = pid,
+                                chunk_idx, pack = %pid,
                                 error = %e,
                                 "failed to warm pack index cache from S3"
                             );
@@ -1715,7 +1853,7 @@ impl WriteCache<Active> {
 
         let mut total_stats = FlushStats::default();
         let mut flushed_blocks: Vec<usize> = Vec::new();
-        let mut staged_appends: Vec<(u32, crate::block::pack::PackId, Option<u32>)> = Vec::new();
+        let mut staged_appends: Vec<(u32, crate::block::pack_ref::PackRef, Option<u32>)> = Vec::new();
         let crcs = Arc::new(crcs);
 
         // Pipelined flush: compute batches sequentially (needs flushing file),
@@ -1726,7 +1864,7 @@ impl WriteCache<Active> {
         use futures::FutureExt;
 
         type UploadResult = Result<
-            (u32, crate::block::pack::PackId, Option<u32>, Vec<crate::block::pack::PackIndexEntry>),
+            (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>),
             CacheError,
         >;
         let mut in_flight: FuturesUnordered<std::pin::Pin<Box<dyn std::future::Future<Output = UploadResult> + Send + '_>>> =
@@ -1923,15 +2061,22 @@ impl WriteCache<Active> {
                 )
             });
 
-            // Content-addressed pack ID: deterministic from block content.
-            let pack_id = crate::block::pack::content_pack_id(&blocks_for_pack);
+            // The pack's name: the volume's next slot and the content id of its blocks (`PackSlot::name`, `pack_window::may_name`).
+            let pack_ref = self.name_pack(crate::block::pack::content_pack_id(&blocks_for_pack))?;
+            {
+                let key = pack_ref.cache_key();
+                let mut staged = self.inner.staged_keys.lock();
+                for &b in &packed_indices {
+                    staged.insert(b, key);
+                }
+            }
 
             // Per-export dedup: if this exact pack is already in the manifest
             // (same content → same pack_id), skip upload entirely.
             {
                 let vm = volume_manifest.read();
                 if let Some(pack_ids) = vm.chunk_pack_ids(chunk_idx)
-                    && pack_ids.contains(&pack_id) {
+                    && pack_ids.contains(&pack_ref) {
                         total_stats.packs_skipped += 1;
                         continue;
                     }
@@ -1947,16 +2092,13 @@ impl WriteCache<Active> {
             let cs = &content_store;
             let owner = self.publish_owner();
             in_flight.push(Box::pin(async move {
-                // The id the store used: the content id, or a fresh one if a collector had claimed that key.
-                let (pack_id, entries) = cs
-                    .stream_chunk_pack(chunk_idx, pack_id, blocks_for_pack, blocks_per_chunk, &owner)
-                    .await?;
-                Ok((chunk_idx, pack_id, live_blocks, entries))
+                let (pack_ref, entries) = cs.put_pack(pack_ref, chunk_idx, blocks_for_pack, blocks_per_chunk, &owner).await?;
+                Ok((chunk_idx, pack_ref, live_blocks, entries))
             }));
 
             // Drain completed uploads to bound memory (don't block compute).
             while let Some(result) = in_flight.next().now_or_never().flatten() {
-                let (ci, pid, live, index_entries): (u32, crate::block::pack::PackId, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
+                let (ci, pid, live, index_entries): (u32, crate::block::pack_ref::PackRef, Option<u32>, Vec<crate::block::pack::PackIndexEntry>) = result?;
                 total_stats.packs_uploaded += 1;
                 total_stats.bytes_uploaded += index_entries
                     .iter()
@@ -1992,36 +2134,12 @@ impl WriteCache<Active> {
         let need_sync = !staged_appends.is_empty();
         if need_sync {
             let mut vm = volume_manifest.write();
-            // The token the manifest carries after this sync is the proven kernel's (`fence_kernel::sync_stamp`): our composite fencing token
-            // (generation + lease_revision) when it is at least the stored one, so a strictly-older incumbent's sync is rejected and a fresh
-            // node learns the owner token; a refusal when the stored token is higher (a restarted writer holding `0/0`, or one a newer holder
-            // fenced) latches fenced and syncs nothing: it never lowers the stored token. 0/0 against 0/0 = un-fenced (zero churn: the
-            // manifest stays v5/v6); a generation-only token (lease_revision 0) stays v7/v8.
-            let (held_gen, held_lease) = self.held_token();
-            match crate::block::fence::sync_stamp(vm.generation, vm.lease_revision, held_gen, held_lease) {
-                crate::block::fence::SyncStamp::Stamp { generation, lease_revision } => {
-                    for (chunk_idx, pack_id, live) in staged_appends {
-                        total_stats.touched_chunks.insert(chunk_idx);
-                        vm.append_pack(chunk_idx, pack_id, live);
-                    }
-                    vm.generation = generation;
-                    vm.lease_revision = lease_revision;
-                }
-                crate::block::fence::SyncStamp::Fenced => {
-                    let superseded_by = vm.generation;
-                    drop(vm);
-                    self.inner
-                        .fenced
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    warn!(
-                        export = %self.inner.export_name,
-                        held = held_gen,
-                        held_lease,
-                        superseded_by,
-                        "manifest sync FENCED: the stored token is above the one this writer holds"
-                    );
-                    return Err(CacheError::Fenced { held: held_gen, superseded_by });
-                }
+            // The token the head carries after this sync is the kernel's (`head_kernel::step_owned` `W-commit`, `fence_kernel::sync_spec`): the
+            // writer's held token when it is at least the stored one, a refusal (the writer latches fenced and nothing is replaced) when the
+            // stored one is higher. The manifest names the packs; the token is the head's, never the manifest's.
+            for (chunk_idx, pack_id, live) in staged_appends {
+                total_stats.touched_chunks.insert(chunk_idx);
+                vm.append_pack(chunk_idx, pack_id, live);
             }
         }
 
@@ -2056,7 +2174,10 @@ impl WriteCache<Active> {
                     }
                     // Another writer's version stands (it is never replaced), a strictly newer token owns the volume, the manifest was
                     // purged, or the backend names no version: none retries here. A plain conflict returns Err and the outer
-                    // flush_dirty_inner re-dirties the SYNCING blocks via flushing-file recovery.
+                    // flush_dirty_inner re-dirties the SYNCING blocks via flushing-file recovery. `SlotLost` never retries in place either: the
+                    // manifest was rebuilt from the stored head, so a second commit here would land a manifest that does not name this pass's
+                    // blocks and the eviction below would drop them from the SSD; the pass fails and the next one uploads them at the new slot.
+                    Err(e) if !publish_error_retries_in_place(&e) => return Err(e),
                     Err(
                         e @ (CacheError::Fenced { .. }
                         | CacheError::ContentStore(
@@ -2344,7 +2465,7 @@ impl WriteCache<Active> {
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<SnapshotResult, CacheError> {
-        self.snapshot_owned(content_store, pack_index_cache, volume_manifest, None, std::time::Instant::now()).await
+        self.snapshot_owned(content_store, pack_index_cache, volume_manifest, None, std::time::Instant::now(), None).await
     }
 
     /// [`Self::snapshot`] for an owner: when `owner` is set, its marker for the cut sequence is written before the
@@ -2358,10 +2479,12 @@ impl WriteCache<Active> {
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
         owner: Option<&str>,
         started: std::time::Instant,
+        index: Option<&super::CutIndex>,
     ) -> Result<SnapshotResult, CacheError> {
         // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
-        let _flush_guard = self.inner.flush_lock.lock().await;
+        // Mutant `mut_hop_cut_unlocked`: the cut reads and lands without the head's flush lock.
+        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(self.inner.flush_lock.lock().await) };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
         let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
@@ -2372,13 +2495,12 @@ impl WriteCache<Active> {
         #[cfg(not(feature = "mut_owner_check_outside_lock"))]
         if let Some(owner) = owner {
             let view = self.owned_cut_view(&hold, content_store, owner).await?;
-            let closed = content_store.owner_closed(&self.inner.export_name, owner).await?;
+            let closed = content_store.owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
             match glidefs_kernels::snapshot_owner::owned_cut_plan(&view, closed) {
                 glidefs_kernels::snapshot_owner::CutDecision::Answer(sequence) => {
-                    // A cut whose epoch could not be moved and whose take-back delete is still owed is not answered (`gc_hop`, Theorem H).
-                    if content_store.snapshot_owed(&self.inner.export_name, sequence).await {
-                        return Err(CacheError::CutUnfenced { sequence });
-                    }
+                    // A snapshot with no index entry never passed its recheck (its cut gave up and the PUT landed late, or the cut crashed before the entry):
+                    // it is answered only if the recheck commits now, else it is tombed and this retry cuts again above its slot (`cut_plan::retry_plan`).
+                    if self.retry_answers(&hold, content_store, index, sequence).await? {
                     return Ok(SnapshotResult {
                         manifest_etag: None,
                         sequence,
@@ -2389,6 +2511,7 @@ impl WriteCache<Active> {
                         already_cut: true,
                     });
                 }
+}
                 glidefs_kernels::snapshot_owner::CutDecision::Refuse => {
                     return Err(CacheError::OwnerClosed(owner.to_string()));
                 }
@@ -2396,80 +2519,191 @@ impl WriteCache<Active> {
             }
         }
 
-        let (stats, seq_cutpoint) = self
-            .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
-            .await?;
-
-        let manifest_bytes = volume_manifest.read().serialize()?;
-        let manifest_etag = self.manifest_seen().etag().map(str::to_string);
-
-        // An owned cut writes only while its request is younger than the bound, checked here under the lock before each write: a closed
-        // tag's marker is removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
+        // The cut's writes are decided by `cut_plan` (DESIGN-v5.2-delta T2.2): this loop issues what it says and feeds back what the store said.
+        // An owned cut writes only while its request is younger than the bound, checked under the lock before each write: a closed tag's marker is
+        // removed once older than the bound plus a store write's slack, so no cut that began before the close can still write
         // (`glidefs_kernels::snapshot_owner::a_removed_closed_marker_has_no_late_cut_to_stop`).
-        let may_write = |started: std::time::Instant| {
-            owner.is_none()
-                || glidefs_kernels::snapshot_owner::cut_may_write(
-                    started.elapsed().as_secs(),
-                    glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS,
-                )
-        };
-        if !may_write(started) {
-            return Err(CacheError::OwnedCutExpired);
-        }
-        if let Some(owner) = owner {
-            self.put_cut_marker(&hold, content_store, owner, seq_cutpoint).await?;
-        }
-        if !may_write(started) {
-            return Err(CacheError::OwnedCutExpired);
-        }
-
-        let snapshot_persisted = {
-            let mut persisted = false;
-            let mut acked = None;
-            for attempt in 0..3u32 {
-                if !may_write(started) {
-                    return Err(CacheError::OwnedCutExpired);
-                }
-                match self.put_cut_manifest(&hold, content_store, seq_cutpoint, manifest_bytes.clone()).await {
-                    Ok(put) => {
-                        persisted = true;
-                        acked = put.manifest;
-                        break;
+        use glidefs_kernels::cut_plan::{start, step, Fail, Next, Obs, Req};
+        use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead};
+        let mut stats = FlushStats::default();
+        let mut manifest_bytes = Vec::new();
+        let mut manifest_etag = None;
+        let mut acked_manifest = None;
+        let mut error: Option<CacheError> = None;
+        // What the cut's W-cut left in the head: the recheck judges the fresh head against it.
+        let mut commit = CutCommit { inc: 0, published: 0, man: 0, ver: 0 };
+        let (mut cut, mut next) = start(Req { owned: owner.is_some() });
+        loop {
+            let obs = match next {
+                Next::Flush => {
+                    if cfg!(feature = "mut_hop_snapshot_before_head") {
+                        DEFER_HEAD_COMMIT.store(true, Ordering::SeqCst);
                     }
-                    // A refused cut whose take-back is owed fails loudly (the snapshot is hidden from list and fork until the delete lands, and
-                    // `glidefs_take_back_failed_total` counts it); one whose take-back landed is a visible, cleaned-up failure: not persisted.
-                    Err(CutPutError::Unfenced { owed: true, error }) => {
-                        tracing::error!(sequence = seq_cutpoint, error = %error, "cut refused and its snapshot could not be taken back");
-                        return Err(CacheError::CutUnfenced { sequence: seq_cutpoint });
-                    }
-                    Err(CutPutError::Unfenced { .. }) => break,
-                    Err(CutPutError::Put(e)) => {
-                        warn!(
-                            error = %e, sequence = seq_cutpoint, attempt = attempt + 1,
-                            "failed to persist versioned snapshot, retrying"
-                        );
-                        if attempt < 2 {
-                            tokio::time::sleep(std::time::Duration::from_millis(
-                                100 * (1 << attempt),
-                            ))
-                            .await;
+                    let flushed = self
+                        .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
+                        .await;
+                    DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
+                    match flushed {
+                        Ok((s, wal)) => {
+                            stats = s;
+                            Obs::Flushed { wal }
+                        }
+                        Err(e) => {
+                            error = Some(e);
+                            Obs::Err
                         }
                     }
                 }
-            }
-            (persisted, acked)
-        };
-        let (snapshot_persisted, acked_manifest) = snapshot_persisted;
+                Next::Commit => match self.commit_cut(&hold, content_store, volume_manifest).await {
+                    Ok((published, cut_hw)) => match serialized(volume_manifest) {
+                        Ok(bytes) => {
+                            manifest_bytes = bytes;
+                            // What the W-cut left in the head: the recheck compares the fresh head with it (`copy_verdict::cut_recheck`).
+                            if let Some(h) = self.head_handle() {
+                                manifest_etag = Some(h.etag().await);
+                                let (head, _) = h.current().await;
+                                commit = CutCommit { inc: head.inc, published, man: crate::head::manifest_id(&head.manifest), ver: head.ver };
+                            }
+                            Obs::Committed { published, cut_hw }
+                        }
+                        Err(e) => {
+                            error = Some(e.into());
+                            Obs::Err
+                        }
+                    },
+                    Err(e) => {
+                        error = Some(e);
+                        Obs::Err
+                    }
+                },
+                Next::PutMarker { slot } => {
+                    // `owner` is set: the plan emits a marker only for an owned cut.
+                    let put = match owner {
+                        Some(owner) => self.put_cut_marker(&hold, content_store, owner, slot).await,
+                        None => Err(CacheError::CutPlanProtocol),
+                    };
+                    match put {
+                        Ok(()) => Obs::Put,
+                        Err(e) => {
+                            error = Some(e);
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::PutSnapshot { slot } => {
+                    // A failed PUT is sent again after a doubling wait (100 ms, 200 ms).
+                    if cut.failed > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
+                    }
+                    match self.put_cut_manifest(&hold, content_store, slot, manifest_bytes.clone()).await {
+                        Ok(put) => {
+                            acked_manifest = put.manifest;
+                            Obs::Put
+                        }
+                        Err(e) => {
+                            warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to persist versioned snapshot");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::Recheck => {
+                    // A fresh GET of the head, after the snapshot landed: the cut is acknowledged only if the head still names its commit.
+                    let read = match self.head_handle() {
+                        Some(h) => h.read_stored().await.map_err(|e| e.to_string()),
+                        None => Err("no head handle".to_string()),
+                    };
+                    match read {
+                        // `copy_verdict::cut_recheck` judges the fresh head against the cut's own commit; the plan acts on its verdict.
+                        Ok(r) => Obs::Rechecked(cut_recheck(
+                            commit,
+                            match r {
+                                None => CutHead::Absent,
+                                Some(r) => CutHead::Present {
+                                    inc: r.head().inc,
+                                    purging: r.head().life == crate::head::HeadLife::Purging,
+                                    published: r.head().published,
+                                    man: crate::head::manifest_id(&r.head().manifest),
+                                    ver: r.head().ver,
+                                },
+                            },
+                        )),
+                        Err(e) => {
+                            warn!(error = %e, "the cut's recheck could not read the head: the snapshot is tombed");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::PutIx { slot } => {
+                    // A cache with no index to write (a test's direct cut) has nothing to put: the router always passes its entry.
+                    let put = match index {
+                        Some(ix) => self.put_cut_index(&hold, content_store, ix, slot).await,
+                        None => Ok(()),
+                    };
+                    match put {
+                        Ok(()) => Obs::Put,
+                        Err(e) => {
+                            warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to persist the snapshot's index entry");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::PutTomb { slot } => {
+                    // A take-back is not bound by the request's age; a failed one is sent again after a doubling wait, as the snapshot PUT is.
+                    if cut.failed > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(100 * (1 << (cut.failed - 1)))).await;
+                    }
+                    match content_store.put_snapshot_tomb(&self.inner.export_name, self.snap_inc()?, slot).await {
+                        Ok(()) => Obs::Put,
+                        Err(e) => {
+                            warn!(error = %e, sequence = slot, attempt = cut.failed + 1, "failed to tomb a refused snapshot");
+                            Obs::Err
+                        }
+                    }
+                }
+                Next::Done { slot, persisted } => {
+                    if !persisted {
+                        acked_manifest = None;
+                    }
+                    // Mutant `mut_hop_snapshot_before_head`: the head commits only now, after the snapshot that names its packs has landed.
+                    if cfg!(feature = "mut_hop_snapshot_before_head") {
+                        self.publish_live(content_store, volume_manifest).await?;
+                    }
+                    return Ok(SnapshotResult {
+                        manifest_etag,
+                        sequence: slot,
+                        snapshot_persisted: persisted,
+                        acked_manifest,
+                        stats,
+                        manifest_bytes,
+                        already_cut: false,
+                    });
+                }
+                Next::Fail(f) => {
+                    return Err(error.take().unwrap_or(match f {
+                        Fail::Expired => CacheError::OwnedCutExpired,
+                        Fail::NotACut => CacheError::CutNotCommitted,
+                        Fail::CutRefused => CacheError::CutRefused { sequence: cut.slot },
+                        Fail::TombOwed => {
+                            crate::block::content_store::note_tombs_owed();
+                            tracing::error!(sequence = cut.slot, "a refused cut's snapshot could not be tombed: it stays, unindexed");
+                            CacheError::CutTombOwed { sequence: cut.slot }
+                        }
+                        Fail::Flush | Fail::Commit | Fail::Marker | Fail::Protocol | Fail::Ended => CacheError::CutPlanProtocol,
+                    }));
+                }
+            };
+            let may_write = owner.is_none()
+                || glidefs_kernels::snapshot_owner::cut_may_write(
+                    started.elapsed().as_secs(),
+                    glidefs_kernels::snapshot_owner::OWNED_CUT_REQUEST_BOUND_SECS,
+                );
+            (cut, next) = step(cut, obs, may_write);
+        }
+    }
 
-        Ok(SnapshotResult {
-            manifest_etag,
-            sequence: seq_cutpoint,
-            snapshot_persisted,
-            acked_manifest,
-            stats,
-            manifest_bytes,
-            already_cut: false,
-        })
+    /// The incarnation a snapshot's keys carry (T3.2): the pack slot's, set when the head is read or created.
+    pub(crate) fn snap_inc(&self) -> Result<u128, CacheError> {
+        (*self.inner.pack_slot.lock()).map(|s| s.inc).ok_or(CacheError::NoPackSlot)
     }
 
     /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
@@ -2477,18 +2711,11 @@ impl WriteCache<Active> {
     /// removes the export's closed markers older than the request bound.
     pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        content_store.put_owner_closed(&self.inner.export_name, owner).await?;
+        content_store.put_owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
         content_store
-            .gc_closed_owners(&self.inner.export_name, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
+            .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
             .await?;
         Ok(())
-    }
-
-    /// Raise the write counter above every sequence the export has cut (`cuts`, from the store): the seed a node with no local state file needs
-    /// (`glidefs_kernels::seq_counter::seeded_value`).
-    pub fn seed_sequence(&self, cuts: &[u64]) {
-        let seed = glidefs_kernels::seq_counter::seeded_value(self.inner.sequence.current(), cuts);
-        self.inner.sequence.advance_to(seed);
     }
 
     /// What `owner` cut of this export: one entry per owner marker, with whether its manifest exists.
@@ -2500,11 +2727,61 @@ impl WriteCache<Active> {
     ) -> Result<Vec<(u64, bool)>, CacheError> {
         let name = &self.inner.export_name;
         let mut owned = Vec::new();
-        for sequence in content_store.list_snapshots_owned(name, owner).await? {
-            // Existence, not visibility: a refused cut whose take-back is owed has a manifest the retry must not answer (`snapshot_owed`).
-            owned.push((sequence, content_store.head_snapshot_etag(name, sequence).await? != crate::block::content_store::StoreHead::Absent));
+        for sequence in content_store.list_snapshots_owned(name, self.snap_inc()?, owner).await? {
+            // Existence, not visibility.
+            // A tombed snapshot (a cut the recheck refused) is not one the owner cut: the retry cuts again above its slot.
+            let there = content_store.head_snapshot_etag(name, self.snap_inc()?, sequence).await? != crate::block::content_store::StoreHead::Absent;
+            owned.push((sequence, there && !content_store.snapshot_tombed(name, self.snap_inc()?, sequence).await?));
         }
         Ok(owned)
+    }
+
+    /// Whether an owned retry answers the snapshot an earlier cut left at `sequence`: `cut_plan::retry_plan` over its index entry and, with none, the recheck of its
+    /// manifest against the fresh head (`copy_verdict::cut_recheck`, as the cut's own). A refused snapshot is tombed (the retry then cuts again); a head or a
+    /// manifest that cannot be read fails the retry loudly, nothing answered.
+    async fn retry_answers(
+        &self,
+        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        content_store: &ContentStore,
+        index: Option<&super::CutIndex>,
+        sequence: u64,
+    ) -> Result<bool, CacheError> {
+        use glidefs_kernels::copy_verdict::{cut_recheck, CutCommit, CutHead, Verdict};
+        use glidefs_kernels::cut_plan::{retry_plan, Retry2};
+        let name = &self.inner.export_name;
+        let inc = self.snap_inc()?;
+        let indexed = match index {
+            Some(ix) => content_store.snapshot_indexed(&ix.db_path, &crate::block::registry::snapshot_id(name, inc, sequence)).await?,
+            None => false,
+        };
+        let verdict = if indexed {
+            Verdict::Commit
+        } else {
+            let bytes = content_store.get_snapshot(name, inc, sequence).await?.ok_or(CacheError::CutPlanProtocol)?;
+            let handle = self.head_handle().ok_or(CacheError::NoHead)?;
+            let read = handle.read_stored().await.map_err(|e| {
+                tracing::error!(sequence, error = %e, "an owned retry could not read the head to recheck the snapshot it would answer");
+                CacheError::Io(std::io::Error::other(e.to_string()))
+            })?;
+            let head = match read {
+                None => CutHead::Absent,
+                Some(r) => CutHead::Present {
+                    inc: r.head().inc,
+                    purging: r.head().life == crate::head::HeadLife::Purging,
+                    published: r.head().published,
+                    man: crate::head::manifest_id(&r.head().manifest),
+                    ver: r.head().ver,
+                },
+            };
+            cut_recheck(CutCommit { inc, published: sequence, man: crate::head::content_id(&bytes), ver: 0 }, head)
+        };
+        match retry_plan(indexed, verdict) {
+            Retry2::Answer => Ok(true),
+            Retry2::TombAndCut => {
+                content_store.put_snapshot_tomb(name, inc, sequence).await?;
+                Ok(false)
+            }
+        }
     }
 
     /// A cut's marker write: the only caller of `ContentStore::put_snapshot_owner`, and only with the cut's hold of the flush lock.
@@ -2515,7 +2792,24 @@ impl WriteCache<Active> {
         owner: &str,
         sequence: u64,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(&self.inner.export_name, owner, sequence).await?;
+        content_store.put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
+        Ok(())
+    }
+
+    /// A cut's index entry write (`D/ix/{vol}/{inc}/{seq}`): after the snapshot and the recheck that committed it, with the cut's hold of the flush lock.
+    async fn put_cut_index(
+        &self,
+        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        content_store: &ContentStore,
+        index: &super::CutIndex,
+        sequence: u64,
+    ) -> Result<(), CacheError> {
+        let inc = self.snap_inc()?;
+        let mut entry = index.entry.clone();
+        entry.id = crate::block::registry::snapshot_id(&self.inner.export_name, inc, sequence);
+        entry.inc = inc;
+        entry.sequence = sequence;
+        content_store.put_snapshot_index(&index.db_path, &entry).await?;
         Ok(())
     }
 
@@ -2527,27 +2821,11 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         sequence: u64,
         manifest_bytes: Vec<u8>,
-    ) -> Result<crate::block::content_store::PutAcked, CutPutError> {
-        // Mutant `mut_hop_bump_before_land`: the epoch moves before the snapshot lands, which is no fence.
-        if cfg!(feature = "mut_hop_bump_before_land") {
-            content_store.note_copy().await.map_err(CutPutError::Put)?;
-        }
-        let acked = content_store.put_snapshot(&self.inner.export_name, sequence, manifest_bytes).await.map_err(CutPutError::Put)?;
-        // A cut is a copy of the head into a new root, made under the head's flush lock: the epoch moves before the lock is released, so
-        // the head cannot drop a pack its cut names before a collector that did not read the cut has seen the epoch move (`gc_hop`,
-        // Theorem H). If it cannot move, the snapshot is taken back under the lock (a delete the store does not confirm is owed and counted,
-        // and an owned retry does not answer it) and the cut fails at once, with no retry that would hold the lock.
-        if cfg!(feature = "mut_hop_bump_before_land") {
-            return Ok(acked);
-        }
-        let bumped = content_store.note_copy().await;
-        content_store.note_cut_bump(bumped.is_ok());
-        if let Err(e) = bumped {
-            let owed = content_store.take_back_snapshot(&self.inner.export_name, sequence).await;
-            tracing::error!(sequence, owed, error = %e, "cut not acknowledged: the copy epoch could not be moved, the snapshot is taken back");
-            return Err(CutPutError::Unfenced { error: e, owed });
-        }
-        Ok(acked)
+    ) -> Result<crate::block::content_store::PutAcked, crate::block::content_store::ContentStoreError> {
+        // O5: the snapshot lands under the head's flush lock (`_hold`), after the head committed the packs it names. No epoch follows: the
+        // collector scans heads, then snapshots, then manifests (`gc_scan::scan_after`), and holds a pass record that defers snapshot removal.
+        let inc = self.snap_inc().map_err(|_| crate::block::content_store::ContentStoreError::PurgeIncomplete("no pack slot: the cut's incarnation is unknown"))?;
+        content_store.put_snapshot(&self.inner.export_name, inc, sequence, manifest_bytes).await
     }
 
     /// The sequence `owner` already cut of this export, if any: the highest owner marker that has a manifest. Only the
@@ -2563,3 +2841,16 @@ impl WriteCache<Active> {
     }
 }
 
+
+/// The live manifest's bytes. A fn of its own so the read guard is dropped before the cut's next await.
+fn serialized(
+    volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+) -> Result<Vec<u8>, crate::block::volume_manifest::VolumeManifestError> {
+    volume_manifest.read().serialize()
+}
+
+/// Whether a failed manifest publish may be retried in place. A `SlotLost` rebuilt the manifest from the stored head, so a second
+/// commit would land a manifest that does not name this pass's blocks: it never retries here, whatever arm follows.
+pub(super) fn publish_error_retries_in_place(e: &CacheError) -> bool {
+    !matches!(e, CacheError::SlotLost { .. } | CacheError::SlotLostUnreadable(_))
+}

@@ -11,7 +11,7 @@
 //!
 //! A head write is conditioned on a predecessor, and the type of the predecessor decides what the write may change:
 //!
-//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize, promote), none of which
+//! * [`Fresh`]: any decoded read. Only [`decode`] makes one. [`step_fresh`] takes it and a [`FreshEvent`] (seize, claim, resize), none of which
 //!   owns the manifest or `published`, so a CAS conditioned on a fresh read can never unname a block ([`thm_a_fresh_predecessor_never_moves_the_chain`]).
 //! * [`Owned`]: a version THIS writer wrote or adopted. Its field is private and it has NO public constructor: it is minted only inside this module,
 //!   by [`attach`] (a read of the store the writer adopts: the attach/seize, the create's completion, the handoff successor's adopt), by [`write`]
@@ -38,7 +38,7 @@
 //! [`thm_head_inc_is_fixed`]; slot rule [`thm_may_name_is_strict`], [`thm_a_commit_names_only_pending_keys`], [`thm_a_passed_slot_is_never_named`],
 //! [`thm_a_higher_token_key_is_pending`], [`thm_a_lower_token_key_is_never_pending`], [`thm_a_late_key_of_a_superseded_holder_is_not_pending`];
 //! [`thm_purging_is_terminal`], [`thm_life_moves_forward_only`]; [`thm_step_keeps_unowned_fields`]; F2 [`thm_a_fresh_predecessor_never_moves_the_chain`],
-//! [`thm_an_owned_head_is_minted_only_by_adoption`], [`thm_a_cas_is_conditioned_on_its_predecessors_version`]; [`thm_every_cut_has_its_own_commit`];
+//! [`thm_an_owned_head_is_minted_only_by_adoption`], [`thm_a_cas_is_conditioned_on_its_predecessors_version`]; [`thm_every_cut_has_its_own_commit`], [`thm_a_cuts_slot_is_its_commits_published`];
 //! [`thm_head_names_only_stored_content`]; [`thm_head_codec_roundtrip`], [`thm_decode_admits_only_valid_heads`]; [`thm_create_mints_the_inc`];
 //! [`thm_a_purge_destroys_only_its_expected_incarnation`]; F1 [`thm_one_slot_lost_per_attach`], [`thm_rebase_only_if_the_commit_chain_is_unmoved`],
 //! [`thm_slot_lost_is_one_foreign_commit_on_the_attach_version`], [`thm_any_other_equal_token_move_is_a_live_peer`],
@@ -57,15 +57,24 @@ use crate::fence_kernel;
 verus! {
 
 pub const TOK_MAX: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
-pub const FMT: u32 = 1;
-/// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, crc 4.
-pub const WIRE_LEN: usize = 115;
+/// The release's one head fmt (DESIGN-v5.2-delta T0.2 b): a head of any other fmt is refused at decode (`mut_head_fmt_unchecked` accepts it).
+pub const FMT: u32 = 2;
+/// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, holder 16, class 1, crc 4.
+pub const WIRE_LEN: usize = 132;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Life {
     Creating,
     Live,
     Purging,
+}
+
+/// What kind of holder wrote the head last (T4.14): the reconcile's verdict is per class. Set by the create and by every attach that writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Instance,
+    DataVolume,
+    NodeScoped,
 }
 
 /// The manifest: inline (an id of the GLVM bytes the head carries) or a spill key (an `m/` object). Opaque: the kernel compares them.
@@ -88,6 +97,9 @@ pub struct Head {
     pub cut_hw: u64,
     pub indexed: bool,
     pub manifest: Manifest,
+    /// The holder of the last create or attach that wrote: `(node_id << 64) | holder_incarnation` (T4.14 r17). Moves in the same write as `tok`.
+    pub holder: u128,
+    pub class: Class,
 }
 
 /// A pack key `p/{vol}/{inc}/{tok}/{seq}.{cid}` without its content id (D14: the cid only keeps one key to one byte string).
@@ -163,13 +175,11 @@ pub enum OwnedEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreshEvent {
     /// An attach with a token above the stored one.
-    Seize { inc: u128, tok: u128 },
+    Seize { inc: u128, tok: u128, holder: u128, class: Class },
     /// The purge claim: `Purging`, token `MAX`.
     Claim { inc: u128 },
     /// Owns `def`; the held token only has to pass the fence.
     Resize { inc: u128, held: u128, def: u128 },
-    /// Owns `indexed`; the held token only has to pass the fence.
-    Promote { inc: u128, held: u128 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +226,6 @@ pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { inc, .. } => inc,
         FreshEvent::Claim { inc } => inc,
         FreshEvent::Resize { inc, .. } => inc,
-        FreshEvent::Promote { inc, .. } => inc,
     }
 }
 
@@ -233,13 +242,12 @@ pub open spec fn ev_held_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { tok, .. } => tok,
         FreshEvent::Claim { .. } => 0,
         FreshEvent::Resize { held, .. } => held,
-        FreshEvent::Promote { held, .. } => held,
     }
 }
 
 /// The fresh events that write under the fence: they carry a held token that must not be below the stored one.
 pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
-    ev is Resize || ev is Promote
+    ev is Resize
 }
 
 pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
@@ -251,10 +259,9 @@ pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
 
 pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
     match ev {
-        FreshEvent::Seize { tok, .. } => FreshEvent::Seize { inc, tok },
+        FreshEvent::Seize { tok, holder, class, .. } => FreshEvent::Seize { inc, tok, holder, class },
         FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
-        FreshEvent::Promote { held, .. } => FreshEvent::Promote { inc, held },
     }
 }
 
@@ -358,19 +365,34 @@ pub open spec fn step_owned_spec(pred: Head, ev: OwnedEvent) -> Result<Checked, 
     }
 }
 
-/// One write on any read: seize, claim, resize, promote. None owns the manifest or `published`.
+/// T7.2: must a commit be WRITTEN? False iff it is not a cut, the manifest it would write is the one `pred` (this writer's own version) already stores, and
+/// the sync would stamp the token `pred` already holds (`fence_kernel::sync_spec(pred.tok, held) == Some(pred.tok)`: `held == pred.tok`; a lower held token
+/// is a refusal the writer must hear, a higher one moves the token). Then the write would change nothing but `ver` and `published`
+/// ([`thm_an_elided_commit_changes_nothing_but_counters`]); a cut always commits (CE-11, `mut_cut_commit_elided`), and so does any head that is not `Live` (a `Creating` or `Purging` `V_own` is refused or
+/// moved by the commit's life check, never elided: `mut_commit_elided_when_not_live`).
+pub open spec fn commit_needed_spec(pred: Head, manifest_cid: u128, cut: bool, held: u128) -> bool {
+    (cut && !cfg!(feature = "mut_cut_commit_elided"))
+        || (pred.manifest != Manifest::Inline(manifest_cid) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
+        || fence_kernel::sync_spec(pred.tok as int, held as int) != Some(pred.tok as int)
+        || (pred.life != Life::Live && !cfg!(feature = "mut_commit_elided_when_not_live"))
+}
+
+/// One write on any read: seize, claim, resize. None owns the manifest or `published`.
 pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, Refusal> {
     match gate_spec(pred, ev_inc_f(ev)) {
         Some(r) => Err(r),
         None => match ev {
-            FreshEvent::Seize { tok, .. } => if pred.life != Life::Live {
+            FreshEvent::Seize { tok, holder, class, .. } => if pred.life != Life::Live {
                 Err(Refusal::BadLife)
             } else if tok == TOK_MAX {
                 Err(Refusal::BadToken)
-            } else if tok <= pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+            } else if tok < pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+                Err(Refusal::NotHigher)
+            } else if tok == pred.tok && holder == pred.holder && class == pred.class && !cfg!(feature = "mut_seize_admits_lower") {
+                // Nothing changes: an equal token from the same holder writes nothing (T4.14 (b)).
                 Err(Refusal::NotHigher)
             } else {
-                Ok(mk_checked(Head { inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc }, ver: (pred.ver + 1) as u64, tok, ..pred }, pred.ver))
+                Ok(mk_checked(Head { inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc }, ver: (pred.ver + 1) as u64, tok, holder, class, ..pred }, pred.ver))
             },
             FreshEvent::Claim { .. } => if pred.life != Life::Live && !cfg!(feature = "mut_claim_admitted_on_creating") {
                 Err(Refusal::BadLife)
@@ -387,23 +409,13 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         ..pred
                     }, pred.ver)),
             },
-            FreshEvent::Promote { held, .. } => match fence_spec(pred, held) {
-                Some(r) => Err(r),
-                None => Ok(mk_checked(Head {
-                        ver: (pred.ver + 1) as u64,
-                        tok: if cfg!(feature = "mut_promote_raises_token") { held } else { pred.tok },
-                        indexed: true,
-                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
-                        ..pred
-                    }, pred.ver)),
-            },
         },
     }
 }
 
 /// The create. The nonce is the create's own draw (D19). `caller_inc` is the incarnation the command carried (a redelivered command's is stale)
 /// and is ignored. The CAS is create-only (`cond` 0).
-pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest) -> Result<Checked, Refusal> {
+pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class) -> Result<Checked, Refusal> {
     if life == Life::Purging {
         Err(Refusal::BadLife)
     } else if tok == TOK_MAX {
@@ -421,6 +433,8 @@ pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128,
                 cut_hw: 0,
                 indexed: false,
                 manifest,
+                holder,
+                class,
             }, 0))
     }
 }
@@ -480,6 +494,8 @@ pub struct Wire {
     pub indexed_tag: u8,
     pub man_tag: u8,
     pub man: u128,
+    pub holder: u128,
+    pub class_tag: u8,
 }
 
 pub open spec fn encode_spec(h: Head) -> Wire {
@@ -506,14 +522,20 @@ pub open spec fn encode_spec(h: Head) -> Wire {
             Manifest::Inline(x) => x,
             Manifest::Spill(x) => x,
         },
+        holder: h.holder,
+        class_tag: match h.class {
+            Class::Instance => 0u8,
+            Class::DataVolume => 1u8,
+            Class::NodeScoped => 2u8,
+        },
     }
 }
 
 /// What a node accepts: the exact encoded length (trailing bytes refused), a matching CRC, the current format, known tags, and `life`/`tok`
 /// coherent (`Purging` exactly when the token is `MAX`).
 pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
-    if !(len == WIRE_LEN as int || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN as int)) || !crc_ok || w.fmt != FMT || w.life_tag > 2
-        || w.indexed_tag > 1 || w.man_tag > 1 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+    if !(len == WIRE_LEN as int || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN as int)) || !crc_ok || (w.fmt != FMT && !cfg!(feature = "mut_head_fmt_unchecked")) || w.life_tag > 2
+        || w.indexed_tag > 1 || w.man_tag > 1 || w.class_tag > 2 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
         None
     } else {
         Some(Head {
@@ -528,6 +550,8 @@ pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
             cut_hw: w.cut_hw,
             indexed: w.indexed_tag == 1,
             manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
+            holder: w.holder,
+            class: if w.class_tag == 0 { Class::Instance } else if w.class_tag == 1 { Class::DataVolume } else { Class::NodeScoped },
         })
     }
 }
@@ -681,7 +705,20 @@ impl Checked {
 }
 
 #[allow(clippy::match_like_matches_macro)]
-pub fn life_eq(a: Life, b: Life) -> (r: bool)
+pub fn class_eq(a: Class, b: Class) -> (r: bool)
+    ensures
+        r == (a == b),
+{
+    match (a, b) {
+        (Class::Instance, Class::Instance) => true,
+        (Class::DataVolume, Class::DataVolume) => true,
+        (Class::NodeScoped, Class::NodeScoped) => true,
+        _ => false,
+    }
+}
+
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
+fn life_eq(a: Life, b: Life) -> (r: bool)
     ensures
         r == (a == b),
 {
@@ -812,6 +849,8 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
         Ok(Checked {
             head: Head {
                 fmt: pred.fmt,
+                holder: pred.holder,
+                class: pred.class,
                 vol: pred.vol,
                 inc: pred.inc,
                 ver: if cfg!(feature = "mut_ver_not_bumped") { pred.ver } else { pred.ver + 1 },
@@ -826,6 +865,18 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
             cond: pred.ver,
         })
     }
+}
+
+/// T7.2: whether a commit must be written (`commit_needed_spec`). `HeadHandle::commit` writes nothing and answers the handle's own version when this is false.
+pub fn commit_needed(v_own: &Owned, manifest_cid: u128, cut: bool, held: u128) -> (r: bool)
+    ensures
+        r == commit_needed_spec(ow_head(*v_own), manifest_cid, cut, held),
+{
+    let h = v_own.head();
+    (cut && !cfg!(feature = "mut_cut_commit_elided"))
+        || (!manifest_eq(&h.manifest, &Manifest::Inline(manifest_cid)) && !cfg!(feature = "mut_commit_elided_when_manifest_moved"))
+        || held != h.tok
+        || (!life_eq(h.life, Life::Live) && !cfg!(feature = "mut_commit_elided_when_not_live"))
 }
 
 fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>)
@@ -845,6 +896,8 @@ fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>
                 Ok(Checked {
                     head: Head {
                         fmt: pred.fmt,
+                        holder: pred.holder,
+                        class: pred.class,
                         vol: pred.vol,
                         inc: pred.inc,
                         ver: pred.ver + 1,
@@ -863,23 +916,28 @@ fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>
     }
 }
 
+#[allow(clippy::if_same_then_else)] // verus! code: the form the proof needs
 fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
     ensures
         r == step_fresh_spec(*pred, *ev),
 {
     match ev {
-        FreshEvent::Seize { inc, tok } => match gate(pred, *inc) {
+        FreshEvent::Seize { inc, tok, holder, class } => match gate(pred, *inc) {
             Some(x) => Err(x),
             None => if !life_eq(pred.life, Life::Live) {
                 Err(Refusal::BadLife)
             } else if *tok == TOK_MAX {
                 Err(Refusal::BadToken)
-            } else if *tok <= pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+            } else if *tok < pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
+                Err(Refusal::NotHigher)
+            } else if *tok == pred.tok && *holder == pred.holder && class_eq(*class, pred.class) && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
             } else {
                 Ok(Checked {
                     head: Head {
                         fmt: pred.fmt,
+                        holder: *holder,
+                        class: *class,
                         vol: pred.vol,
                         inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc },
                         ver: pred.ver + 1,
@@ -895,7 +953,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 })
             },
         },
-        FreshEvent::Claim { inc } => match gate(pred, *inc) {
+        FreshEvent::Claim { inc } => match gate(pred, if cfg!(feature = "mut_claim_ignores_inc") { pred.inc } else { *inc }) {
             Some(x) => Err(x),
             None => if !life_eq(pred.life, Life::Live) && !cfg!(feature = "mut_claim_admitted_on_creating") {
                 Err(Refusal::BadLife)
@@ -903,6 +961,8 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 Ok(Checked {
                     head: Head {
                         fmt: pred.fmt,
+                        holder: pred.holder,
+                        class: pred.class,
                         vol: pred.vol,
                         inc: pred.inc,
                         ver: pred.ver + 1,
@@ -925,6 +985,8 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 None => Ok(Checked {
                     head: Head {
                         fmt: pred.fmt,
+                        holder: pred.holder,
+                        class: pred.class,
                         vol: pred.vol,
                         inc: pred.inc,
                         ver: pred.ver + 1,
@@ -940,32 +1002,10 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 }),
             },
         },
-        FreshEvent::Promote { inc, held } => match gate(pred, *inc) {
-            Some(x) => Err(x),
-            None => match fence(pred, *held) {
-                Some(x) => Err(x),
-                None => Ok(Checked {
-                    head: Head {
-                        fmt: pred.fmt,
-                        vol: pred.vol,
-                        inc: pred.inc,
-                        ver: pred.ver + 1,
-                        tok: if cfg!(feature = "mut_promote_raises_token") { *held } else { pred.tok },
-                        life: pred.life,
-                        def: pred.def,
-                        published: pred.published,
-                        cut_hw: pred.cut_hw,
-                        indexed: true,
-                        manifest: if cfg!(feature = "mut_promote_writes_manifest") { Manifest::Inline(0) } else { pred.manifest },
-                    },
-                    cond: pred.ver,
-                }),
-            },
-        },
     }
 }
 
-/// One write on any read (seize, claim, resize, promote): none of them owns the manifest or `published`.
+/// One write on any read (seize, claim, resize): none of them owns the manifest or `published`.
 pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>)
     ensures
         r == step_fresh_spec(fr_head(*pred), *ev),
@@ -974,9 +1014,10 @@ pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
 }
 
 /// The create. The incarnation is `draw`, minted here; `caller_inc` is never read.
-pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest) -> (r: Result<Checked, Refusal>)
+#[allow(clippy::too_many_arguments)] // verus! code: the form the proof needs
+pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class) -> (r: Result<Checked, Refusal>)
     ensures
-        r == create_spec(vol, draw, caller_inc, tok, life, def, manifest),
+        r == create_spec(vol, draw, caller_inc, tok, life, def, manifest, holder, class),
 {
     if life_eq(life, Life::Purging) {
         Err(Refusal::BadLife)
@@ -996,6 +1037,8 @@ pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, de
                 cut_hw: 0,
                 indexed: false,
                 manifest,
+                holder,
+                class,
             },
             cond: 0,
         })
@@ -1082,7 +1125,7 @@ pub fn decode(w: &Wire, len: usize, crc_ok: bool) -> (r: Option<Fresh>)
         r == opt_fresh(decode_spec(*w, len as int, crc_ok)),
 {
     let len_ok = len == WIRE_LEN || (cfg!(feature = "mut_head_trailing_bytes_accepted") && len > WIRE_LEN);
-    if !len_ok || !crc_ok || w.fmt != FMT || w.life_tag > 2 || w.indexed_tag > 1 || w.man_tag > 1 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
+    if !len_ok || !crc_ok || (w.fmt != FMT && !cfg!(feature = "mut_head_fmt_unchecked")) || w.life_tag > 2 || w.indexed_tag > 1 || w.man_tag > 1 || w.class_tag > 2 || ((w.life_tag == 2) != (w.tok == TOK_MAX)) {
         None
     } else {
         Some(Fresh {
@@ -1098,6 +1141,8 @@ pub fn decode(w: &Wire, len: usize, crc_ok: bool) -> (r: Option<Fresh>)
                 cut_hw: w.cut_hw,
                 indexed: w.indexed_tag == 1,
                 manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
+                holder: w.holder,
+                class: if w.class_tag == 0 { Class::Instance } else if w.class_tag == 1 { Class::DataVolume } else { Class::NodeScoped },
             },
         })
     }
@@ -1129,6 +1174,12 @@ pub fn encode(h: &Head) -> (w: Wire)
         man: match h.manifest {
             Manifest::Inline(x) => x,
             Manifest::Spill(x) => x,
+        },
+        holder: h.holder,
+        class_tag: match h.class {
+            Class::Instance => 0u8,
+            Class::DataVolume => 1u8,
+            Class::NodeScoped => 2u8,
         },
     }
 }
@@ -1211,7 +1262,7 @@ pub proof fn thm_step_preserves_validity(pred: Head, ev: OwnedEvent, ev2: FreshE
 }
 
 /// CE-B: each writer changes only the fields it owns; every other field is copied from `pred`. The token moves only for a commit (held, after the
-/// sync), a seize and a claim: a resize, a promote and a live never raise the fence.
+/// sync), a seize and a claim: a resize and a live never raise the fence.
 pub proof fn thm_step_keeps_unowned_fields(pred: Head, ev: OwnedEvent)
     requires
         step_owned_spec(pred, ev) is Ok,
@@ -1235,7 +1286,7 @@ pub proof fn thm_step_keeps_unowned_fields_fresh(pred: Head, ev: FreshEvent)
         !(ev is Claim) ==> made_f(pred, ev).life == pred.life,
         !(ev is Seize || ev is Claim) ==> made_f(pred, ev).tok == pred.tok,
         !(ev is Resize) ==> made_f(pred, ev).def == pred.def,
-        !(ev is Promote) ==> made_f(pred, ev).indexed == pred.indexed,
+        made_f(pred, ev).indexed == pred.indexed,
         ev is Seize ==> made_f(pred, ev).tok == ev_held_f(ev),
         ev is Claim ==> made_f(pred, ev).tok == TOK_MAX && made_f(pred, ev).life == Life::Purging,
 {
@@ -1305,6 +1356,74 @@ pub proof fn thm_every_cut_has_its_own_commit(pred: Head, ev: OwnedEvent)
         made_o(pred, ev).published == pred.published + 1,
         made_o(pred, ev).published >= 1,
         made_o(pred, ev).cut_hw >= made_o(pred, ev).published,
+{
+}
+
+/// T7.2, why eliding is safe: a commit that is not needed is no cut, and the commit the kernel would admit changes no field of the head but `ver` and
+/// `published`: the same manifest (so every block the manifest names is already named by `V_own`, the premise of eviction), the same token, definition,
+/// `cut_hw`, `indexed` and life.
+pub proof fn thm_an_elided_commit_changes_nothing_but_counters(pred: Head, held: u128, manifest_cid: u128, stored: bool, cut: bool, keys: Seq<PackKey>)
+    requires
+        !commit_needed_spec(pred, manifest_cid, cut, held),
+        commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys) is Ok,
+    ensures
+        !cut,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).manifest == pred.manifest,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).tok == pred.tok,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).def == pred.def,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).cut_hw == pred.cut_hw,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).indexed == pred.indexed,
+        ch_head(commit_spec(pred, held, Manifest::Inline(manifest_cid), stored, cut, keys)->Ok_0).life == pred.life,
+{
+}
+
+/// T7.2: only a `Live` head's commit is elided. A `Creating` or `Purging` head always commits, so the kernel's life check (`BadLife`) answers it. Red
+/// under `mut_commit_elided_when_not_live`.
+pub proof fn thm_only_a_live_head_is_elided(pred: Head, held: u128, manifest_cid: u128, cut: bool)
+    requires
+        !commit_needed_spec(pred, manifest_cid, cut, held),
+    ensures
+        pred.life == Life::Live,
+{
+}
+
+/// The slot a cut names (DESIGN-v5.2-delta T2.2a): the `published` of its own W-cut commit and nothing else. The write counter of the local WAL
+/// (`wal`) orders this node's writes and names no store object.
+pub open spec fn cut_slot_spec(committed_published: u64, wal: u64) -> u64 {
+    committed_published
+}
+
+/// What every object a cut names (owner marker, snapshot, ...) is keyed by: the commit's `published`, whatever the WAL counter reads.
+#[cfg(not(feature = "mut_cut_names_by_wal_counter"))]
+#[allow(unused_variables)] // verus! code: the form the proof needs
+pub fn cut_slot(committed_published: u64, wal: u64) -> (r: u64)
+    ensures
+        r == cut_slot_spec(committed_published, wal),
+{
+    committed_published
+}
+
+/// Mutation: the cut is named by the WAL counter (a relocated volume's counter restarts below an earlier node's slots).
+#[cfg(feature = "mut_cut_names_by_wal_counter")]
+pub fn cut_slot(committed_published: u64, wal: u64) -> (r: u64)
+    ensures
+        r == cut_slot_spec(committed_published, wal),
+{
+    wal
+}
+
+/// T2.2a: a cut's slot is its commit's `published`, whatever any WAL counter holds, and sits above every earlier cut's (`cut_hw <= published`
+/// holds of every head the chain makes).
+pub proof fn thm_a_cuts_slot_is_its_commits_published(pred: Head, ev: OwnedEvent, wal: u64)
+    requires
+        ev is Commit,
+        ev->Commit_cut,
+        step_owned_spec(pred, ev) is Ok,
+        pred.cut_hw <= pred.published,
+    ensures
+        cut_slot_spec(made_o(pred, ev).published, wal) == made_o(pred, ev).published,
+        cut_slot_spec(made_o(pred, ev).published, wal) > pred.cut_hw,
+        cut_slot_spec(made_o(pred, ev).published, wal) > pred.published,
 {
 }
 
@@ -1486,20 +1605,20 @@ pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(pred: Head, expe
 }
 
 /// D19: the create mints the nonce itself. The head's inc is the create's own draw, whatever incarnation the command carried.
-pub proof fn thm_create_mints_the_inc(vol: u128, draw: u128, a: u128, b: u128, tok: u128, life: Life, def: u128, man: Manifest)
+pub proof fn thm_create_mints_the_inc(vol: u128, draw: u128, a: u128, b: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class)
     ensures
-        create_spec(vol, draw, a, tok, life, def, man) == create_spec(vol, draw, b, tok, life, def, man),
-        create_spec(vol, draw, a, tok, life, def, man) is Ok ==> ch_head(create_spec(vol, draw, a, tok, life, def, man)->Ok_0).inc == draw,
+        create_spec(vol, draw, a, tok, life, def, man, holder, class) == create_spec(vol, draw, b, tok, life, def, man, holder, class),
+        create_spec(vol, draw, a, tok, life, def, man, holder, class) is Ok ==> ch_head(create_spec(vol, draw, a, tok, life, def, man, holder, class)->Ok_0).inc == draw,
 {
 }
 
 /// A created head is empty, valid, and its CAS is create-only.
-pub proof fn thm_create_makes_an_empty_valid_head(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest)
+pub proof fn thm_create_makes_an_empty_valid_head(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class)
     requires
-        create_spec(vol, draw, caller_inc, tok, life, def, man) is Ok,
+        create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class) is Ok,
     ensures
         ({
-            let c = create_spec(vol, draw, caller_inc, tok, life, def, man)->Ok_0;
+            let c = create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class)->Ok_0;
             &&& head_valid(ch_head(c))
             &&& ch_head(c).ver == 1
             &&& ch_head(c).published == 0
@@ -1697,7 +1816,7 @@ pub proof fn lemma_a_creating_head_goes_live_then_commits(pred: Head, held: u128
 
 /// NotHigher / BadToken / Fenced / the held-0 halt cure: a seize with a token above the stored one (and not `MAX`) is admitted, and then the seizing
 /// writer's commit at that token is admitted (a re-attach is how a refused or halted writer is cured).
-pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, keys: Vec<PackKey>, man: Manifest)
+pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, holder: u128, class: Class, keys: Vec<PackKey>, man: Manifest)
     requires
         pred.ver < u64::MAX - 1,
         pred.published < u64::MAX,
@@ -1707,13 +1826,13 @@ pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, keys: Vec<P
         !(man is Spill),
         all_may_name_spec(pred, tok, keys@),
     ensures
-        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok }) is Ok,
+        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class }) is Ok,
         step_owned_spec(
-            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok }),
+            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class }),
             OwnedEvent::Commit { inc: pred.inc, held: tok, manifest: man, content_stored: true, cut: false, keys },
         ) is Ok,
 {
-    let made = made_f(pred, FreshEvent::Seize { inc: pred.inc, tok });
+    let made = made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class });
     assert forall|i: int| 0 <= i < keys@.len() implies #[trigger] may_name_spec(made, tok, keys@[i]) by {
         assert(may_name_spec(pred, tok, keys@[i]));
     }
@@ -1721,7 +1840,7 @@ pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, keys: Vec<P
 
 /// A same-generation re-fork on the same node (a higher lease revision) is a higher token: its seize is admitted and the old holder's commit is
 /// refused `Fenced`.
-pub proof fn lemma_a_same_generation_refork_is_fenced(pred: Head, generation: u64, l1: u64, l2: u64, keys: Vec<PackKey>, man: Manifest)
+pub proof fn lemma_a_same_generation_refork_is_fenced(pred: Head, generation: u64, l1: u64, l2: u64, holder: u128, class: Class, keys: Vec<PackKey>, man: Manifest)
     requires
         l1 < l2,
         pred.ver < u64::MAX - 1,
@@ -1729,9 +1848,9 @@ pub proof fn lemma_a_same_generation_refork_is_fenced(pred: Head, generation: u6
         pred.tok as int == fence_token_spec(generation, l1),
         fence_token_spec(generation, l2) != TOK_MAX as int,
     ensures
-        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128 }) is Ok,
+        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class }) is Ok,
         step_owned_spec(
-            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128 }),
+            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class }),
             OwnedEvent::Commit { inc: pred.inc, held: pred.tok, manifest: man, content_stored: true, cut: false, keys },
         ) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
 {

@@ -117,8 +117,7 @@ PUT is idempotent. Same size → returns current state. Larger size → grows th
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/exports` | GET | List exports (includes transport + device path) |
-| `/api/exports/{name}` | PUT | Create or resize export by name. To fork, set `from` to `"image:<name>"`, `"volume:<name>"`, or `"snapshot:<id>"`. |
-| `/api/resolve/{name}` | GET | Resolve a volume's location (`s3_prefix`, `manifest_name`, …) by name — reads S3 directly, works on any node. |
+| `/api/exports/{name}` | PUT | Create or resize export by name. Every name route carries `?intent=create|attach` (PUT only), `pool`, `inc` (32-hex incarnation; stale gives 409 `stale_record`); a PUT also carries `holder=<node>:<incarnation>` and `class`. To fork, set `from` to `"image:<name>"`, `"volume:<name>"`, or `"snapshot:<id>"`. |
 | `/api/images/{name}` | GET | Resolve a blessed image's location (`pool`, `manifest`) by name. |
 | `/api/exports/{name}` | GET | Get export info |
 | `/api/exports/{name}` | DELETE | Remove export. `?purge=true` deletes local cache and all S3 snapshots. |
@@ -420,7 +419,7 @@ curl -X PUT localhost:8080/api/exports/my-vm-test \
 curl -X DELETE localhost:8080/api/exports/my-vm/snapshots/5
 ```
 
-To fork from the live current state instead of a snapshot, use `from: "volume:my-vm"`.
+To fork from the live current state instead of a snapshot, use `from: "volume:my-vm"`: GlideFS cuts a snapshot of the volume and forks that snapshot (the cut is deleted when the fork ends). Only the node that holds the volume can cut it; any other node answers 409 `fork_source_not_held`.
 
 **GC and snapshots**: GC scans all snapshot manifests before deleting any pack. Packs referenced by a snapshot are kept alive even if they're no longer in the current manifest. Deleting a snapshot unpins its exclusive packs — they become eligible for GC after the grace period (default 24h).
 
@@ -450,7 +449,7 @@ curl -X PUT localhost:8080/api/exports/my-vm-rollback \
 Writes accumulate new packs in S3. Run GC periodically to delete packs no longer referenced by any manifest or snapshot.
 
 ```sh
-glidefs gc --config glidefs.toml
+glidefs gc --config glidefs.toml --collector-id gc-1
 ```
 
 GC reads pack IDs from all current and snapshot manifests, lists packs in S3, and deletes anything unreferenced. State is persisted between runs (default `gc-state.json`) to enforce the grace period.

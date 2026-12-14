@@ -5,15 +5,29 @@ edition = "2024"
 description = "High-performance NBD block storage backed by S3 for microVM storage"
 license = "AGPL-3.0"
 repository = "https://github.com/beyondoss/glidefs"
-homepage = "https://www.glidefs.net"
-documentation = "https://www.glidefs.net"
+homepage = "https://github.com/beyondoss/glidefs"
+documentation = "https://github.com/beyondoss/glidefs"
 readme = "../README.md"
 keywords = ["nbd", "s3", "block-storage", "microvm", "storage"]
 categories = ["filesystem", "network-programming"]
 
 [features]
 default = []
-# The purge keeps the disk's own image-index entry: `block::api::tests::a_purge_of_a_parked_volume_deletes_its_own_image_entry` must fail.
+# The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
+mut_pack_name_passes_held = []
+# The content id drops the GLPK format version as its domain: `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version` must fail.
+mut_cid_no_domain = ["glidefs-kernels/mut_cid_no_domain"]
+# The pack trailer's reserved bytes are not zero on either upload path: `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object` must fail.
+mut_pack_trailer_diverges = ["glidefs-kernels/mut_pack_trailer_diverges"]
+# The head register ignores the daemon's metadata store and writes the object store: `block::router::tests::heads_land_in_the_metastore_and_never_in_the_object_store` must fail.
+mut_heads_in_object_store = ["test-utils"]
+# The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
+mut_bless_publish_ungated = []
+# The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
+mut_bless_publish_unbounded = []
+# The bless scratch publishes its base with a plain PUT, not `If-Match` on its claim: `block::content_store::tests::a_base_put_that_lands_after_the_claim_was_reaped_is_refused` must fail.
+mut_bless_put_plain = ["glidefs-kernels/mut_bless_put_plain"]
+# The purge keeps the disk's own image-index entry: `purge_gate::tests::only_the_disks_own_image_entry_goes` (kernels) must fail.
 mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
 # `mut_owner_check_outside_lock` must fail `test_concurrent_owned_cuts_answer_one_sequence`.
@@ -26,6 +40,8 @@ mut_classify_ignores_suffix = ["glidefs-kernels/mut_classify_ignores_suffix"]
 mut_nonce_dropped_from_key = ["glidefs-kernels/mut_nonce_dropped_from_key"]
 mut_inc_tomb_parses_as_snapshot = ["glidefs-kernels/mut_inc_tomb_parses_as_snapshot"]
 mut_purge_admits_foreign = ["glidefs-kernels/mut_purge_admits_foreign"]
+mut_higher_tok_reads_dead = ["glidefs-kernels/mut_higher_tok_reads_dead"]
+mut_pending_ignores_inc = ["glidefs-kernels/mut_pending_ignores_inc"]
 mut_purge_refuses_manifest = ["glidefs-kernels/mut_purge_refuses_manifest"]
 mut_purge_shape_omits_owners = ["glidefs-kernels/mut_purge_shape_omits_owners"]
 mut_shape_drops_manifest_bases = ["glidefs-kernels/mut_shape_drops_manifest_bases"]
@@ -40,6 +56,11 @@ mut_oci1_today = []
 mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
 # OCI-9: an image-index write that fails is only logged (today): `test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it` fails.
 mut_oci9_today = []
+# CT 3.12: an image-index entry whose kind is not its manifest's is accepted: `an_image_entry_of_the_wrong_kind_is_refused` fails.
+mut_image_kind_unchecked = []
+# P6a-1: a create from `image:<tag>` is accepted (a tag is movable): `a_tag_is_not_a_create_source` fails.
+mut_tag_source_accepted = []
+mut_tag_unconditional = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
@@ -101,17 +122,61 @@ mut_head_deleted_before_inc_tomb = ["glidefs-kernels/mut_head_deleted_before_inc
 mut_purge_absent_creates_head = ["glidefs-kernels/mut_purge_absent_creates_head"]
 mut_fast_path_with_cut_hw = ["glidefs-kernels/mut_fast_path_with_cut_hw"]
 mut_purge_plan_ignores_inc = ["glidefs-kernels/mut_purge_plan_ignores_inc"]
+mut_held_version_dropped = ["glidefs-kernels/mut_held_version_dropped"]
+# The fast purge deletes the head after a re-read, not on the version admitted: `a_purge_on_a_stale_read_is_409_and_leaves_the_head` must fail.
+# An unconditional fast purge claims the head first (a PUT the fast path does not make): `a_never_snapshotted_volumes_purge_is_one_delete` must fail.
+mut_fast_path_claims = []
 mut_ix_deleted_by_cut_hw_range = ["glidefs-kernels/mut_ix_deleted_by_cut_hw_range"]
 mut_image_delete_ignores_inc = ["glidefs-kernels/mut_image_delete_ignores_inc"]
 mut_create_conflict_retries = ["glidefs-kernels/mut_create_conflict_retries"]
 mut_halt_without_fence = ["glidefs-kernels/mut_halt_without_fence"]
-mut_cache_serves_unchecked = ["glidefs-kernels/mut_cache_serves_unchecked"]
+mut_dead_ignores_named = ["glidefs-kernels/mut_dead_ignores_named"]
+mut_snapshot_removed_while_record_open = ["glidefs-kernels/mut_snapshot_removed_while_record_open"]
+mut_snapshot_removed_untombed = ["glidefs-kernels/mut_snapshot_removed_untombed"]
+mut_tomb_before_object = ["glidefs-kernels/mut_tomb_before_object"]
+mut_inc_tomb_with_snapshots_left = ["glidefs-kernels/mut_inc_tomb_with_snapshots_left"]
+mut_pass_decides_without_own_record = ["glidefs-kernels/mut_pass_decides_without_own_record"]
+mut_pass_ignores_snapshots = ["glidefs-kernels/mut_pass_ignores_snapshots"]
+mut_pass_margin_ignored = ["glidefs-kernels/mut_pass_margin_ignored"]
+mut_pack_margin_never_goes = ["glidefs-kernels/mut_pack_margin_never_goes"]
+mut_gc_new_without_margin = ["glidefs-kernels/mut_gc_new_without_margin"]
+# The production `p/` pass (`cli/gc/pass.rs`, `cli/gc/pass_tests.rs`): each is red in the named test.
+# The collector does not turn the s5.2 margin on: the first pass of a run deletes.
+mut_gc_pass_margin_off = ["glidefs-kernels/gc_one_pass"]
+# The pass reads every root again in every pass (the ETag memo is off).
+mut_gc_pass_memo_off = []
+# A memo hit whatever the object's ETag: a changed root is read as it was.
+mut_gc_pass_memo_ignores_change = []
+# A dry run sends the data DELETEs.
+mut_gc_pass_dry_run_deletes = []
+# `--max-deletes` caps nothing.
+mut_gc_pass_budget_ignored = []
+# A base's names are not read.
+mut_gc_pass_base_unread = []
+# The old-layout `snapshots/` root class is not checked at the `s/` LIST.
+mut_gc_pass_legacy_snapshots_unchecked = []
+# A failed LIST is answered with an empty page.
+mut_gc_pass_list_error_is_empty = []
+# A DynamoDB pool's pairing check is answered Paired whatever the table.
+mut_gc_pass_pair_is_paired = []
+mut_keymap_insert_drops = ["glidefs-kernels/mut_keymap_insert_drops"]
+mut_cache_serves_without_revalidation = ["glidefs-kernels/mut_cache_serves_without_revalidation"]
+mut_cache_keeps_on_200 = ["glidefs-kernels/mut_cache_keeps_on_200"]
+mut_entry_base_deletable = ["glidefs-kernels/mut_entry_base_deletable"]
+mut_stage_unconditioned = ["glidefs-kernels/mut_stage_unconditioned"]
+mut_promote_over_claim = ["glidefs-kernels/mut_promote_over_claim"]
+# registry::index_image_entry: a refused write over a base entry is written anyway (the bless CLI repoints image:<n>).
+mut_cli_bless_repoints = []
+# router: a base fork takes the Creating path (+1 PUT +1 HEAD) / a `bases/` manifest name is forked from a volume or snapshot source.
+mut_base_fork_creating = []
+# router: a blank create's head is not born by `create_kernel::step` (a Creating head nothing completes).
+mut_blank_bypasses_step = []
+mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]
 mut_new8_today = ["glidefs-kernels/mut_new8_today"]
 mut_n4_today = ["glidefs-kernels/mut_n4_today"]
-mut_seed_ignores_store = ["glidefs-kernels/mut_seed_ignores_store"]
 mut_delete_keeps_markers = ["glidefs-kernels/mut_delete_keeps_markers"]
 mut_delete_one_owner = ["glidefs-kernels/mut_delete_one_owner"]
 mut_attach_admits_older = ["glidefs-kernels/mut_attach_admits_older"]
@@ -121,6 +186,7 @@ mut_absent_block_reads_local = ["glidefs-kernels/mut_absent_block_reads_local"]
 mut_named_block_reads_zero = ["glidefs-kernels/mut_named_block_reads_zero"]
 mut_write_keeps_syncing = ["glidefs-kernels/mut_write_keeps_syncing"]
 mut_attach_keeps_deviceless = ["glidefs-kernels/mut_attach_keeps_deviceless"]
+mut_attach_answers_before_live = ["glidefs-kernels/mut_attach_answers_before_live"]
 mut_drop_counts_inflight_registration = ["glidefs-kernels/mut_drop_counts_inflight_registration"]
 mut_gc_reclaims_named = ["glidefs-kernels/mut_gc_reclaims_named"]
 mut_gc_ignores_manifests = ["glidefs-kernels/mut_gc_ignores_manifests"]
@@ -131,6 +197,9 @@ mut_delete_without_claim = ["glidefs-kernels/mut_delete_without_claim"]
 mut_marker_never_reclaimed = ["glidefs-kernels/mut_marker_never_reclaimed"]
 mut_unknown_reads_absent = ["glidefs-kernels/mut_unknown_reads_absent"]
 mut_scratch_marker_reclaimable = ["glidefs-kernels/mut_scratch_marker_reclaimable"]
+mut_scratch_reclaim_unexpired = ["glidefs-kernels/mut_scratch_reclaim_unexpired"]
+mut_creating_reaped_early = ["glidefs-kernels/mut_creating_reaped_early"]
+mut_holder_stamp_all_heads = ["glidefs-kernels/mut_holder_stamp_all_heads"]
 mut_scratch_markers_kept_after_drop = ["glidefs-kernels/mut_scratch_markers_kept_after_drop"]
 mut_scratch_token_shared = ["glidefs-kernels/mut_scratch_token_shared"]
 mut_drops_older_claim = ["glidefs-kernels/mut_drops_older_claim"]
@@ -146,13 +215,36 @@ mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
 mut_gc_unparsed_manifest_reclaims = []
 mut_gc_index_failure_uncounted = []
+# The total-wipe guard (`gc_pass::total_wipe`) is dropped: a pool with packs and an empty head register is judged and its packs deleted.
+mut_gc_total_wipe_unguarded = []
 mut_delete_ignores_snapshots = ["glidefs-kernels/mut_delete_ignores_snapshots"]
 mut_index_skips_listed = ["glidefs-kernels/mut_index_skips_listed"]
 mut_index_off_by_one = ["glidefs-kernels/mut_index_off_by_one"]
-mut_serial_resolve = []
+# A map route admits a request whose inc is not the export's: `a_stale_record_is_409_on_every_route` must fail.
+mut_map_ignores_inc = []
+# A volume source (`from=volume:V`) is read at the caller's `from_pool` but not checked against `from_inc`: `a_volume_source_at_another_incarnation_is_not_found`.
+mut_volume_source_ignores_inc = []
+# (`mut_create_retry_adopts_other`, forwarded below, is the kernel's: a create onto another definition is adopted; `a_create_onto_another_definition_is_name_exists` must fail.)
+# A create that meets its own head while a purge claims it adopts it (not `retry_later`): `a_create_onto_a_purging_head_is_retry_later`.
+mut_create_adopts_purging = []
+# A create adopts a head of its definition whatever holder stands on it (T4.2: only its own retry is adopted).
+mut_create_adopts_other_holder = []
+# Boot recovers an export with no local pool record from the pool named like the export: `a_device_with_no_pool_record_is_withheld_not_guessed`.
+mut_boot_guesses_pool = []
+mut_attach_skips_holder_change = ["glidefs-kernels/mut_attach_skips_holder_change"]
+# The name-route gate is skipped (a route answers with no pool, as if the name mapped to one): `every_name_route_refuses_a_missing_pool` must fail.
+mut_gate_skips_pool = []
+# A conditional purge (`expect_ver`) ignores the version: `a_purge_on_a_stale_read_is_409_and_leaves_the_head` must fail.
+mut_purge_ignores_expect = []
+# A conditional purge of a clean head re-reads it (`delete_clean`, not `delete_clean_at`): `a_conditional_purge_reads_the_head_once_and_deletes_on_that_read` must fail.
+mut_expect_path_rereads = []
+mut_fork_copies_creating_source = []
+mut_fork_copies_creating_snapshot_source = []
 mut_unwind_ignores_identity = []
 mut_unwind_keeps_manifest = ["glidefs-kernels/mut_unwind_keeps_manifest"]
 mut_purge_manifest_first = ["glidefs-kernels/mut_purge_manifest_first"]
+mut_resume_claim_adopts_live = []
+mut_resume_claim_ignores_inc = []
 mut_rollback_deletes_other = ["glidefs-kernels/mut_rollback_deletes_other"]
 mut_rollback_keeps_sent = ["glidefs-kernels/mut_rollback_keeps_sent"]
 mut_rollback_forgives_unread = ["glidefs-kernels/mut_rollback_forgives_unread"]
@@ -167,7 +259,6 @@ mut_claim_collision_taken_back = ["glidefs-kernels/mut_claim_collision_taken_bac
 mut_claim_own_landed_refused = ["glidefs-kernels/mut_claim_own_landed_refused"]
 # `ContentStore::claim_pack` is a plain PUT again: a claim standing under the token is overwritten, not refused.
 mut_pack_claim_plain_put = []
-mut_fork_no_writer_nonce = []
 # a fork's child manifest is PUT unstamped and the attach seizes it with a second PUT: glidefs `a_tokened_fork_puts_its_manifest_once`.
 mut_fork_unstamped_child = []
 mut_orphan_purge_skips_pool = ["glidefs-kernels/mut_orphan_purge_skips_pool"]
@@ -185,18 +276,11 @@ mut_token_restarts = ["glidefs-kernels/mut_token_restarts"]
 mut_claims_past_expiry = ["glidefs-kernels/mut_claims_past_expiry"]
 mut_g2_today = ["glidefs-kernels/mut_g2_today"]
 mut_g3_no_recheck = ["glidefs-kernels/mut_g3_no_recheck"]
+mut_fork_source_read_fabricated = ["glidefs-kernels/mut_fork_source_read_fabricated"]
 mut_g3_manifests_first = ["glidefs-kernels/mut_g3_manifests_first"]
-mut_hop_today = ["glidefs-kernels/mut_hop_today"]
-mut_hop_epoch_late = ["glidefs-kernels/mut_hop_epoch_late"]
-mut_hop_bump_before_land = ["glidefs-kernels/mut_hop_bump_before_land"]
+mut_scan_heads_last = ["glidefs-kernels/mut_scan_heads_last"]
 mut_hop_cut_unlocked = ["glidefs-kernels/mut_hop_cut_unlocked"]
-mut_hop_zero_token = ["glidefs-kernels/mut_hop_zero_token"]
-mut_hop_no_relist = ["glidefs-kernels/mut_hop_no_relist"]
-mut_hop_relist_keys_only = ["glidefs-kernels/mut_hop_relist_keys_only"]
-mut_hop_unfenced_published = ["glidefs-kernels/mut_hop_unfenced_published"]
-mut_hop_open_trusted = ["glidefs-kernels/mut_hop_open_trusted"]
-mut_hop_cut_failure_forgotten = ["glidefs-kernels/mut_hop_cut_failure_forgotten"]
-mut_hop_refused_listed = ["glidefs-kernels/mut_hop_refused_listed"]
+mut_hop_snapshot_before_head = ["glidefs-kernels/mut_hop_snapshot_before_head"]
 mut_g4_skip_unreadable = ["glidefs-kernels/mut_g4_skip_unreadable"]
 mut_stranded_marked_absent = ["glidefs-kernels/mut_stranded_marked_absent"]
 mut_seize_stamps_the_lower = ["glidefs-kernels/mut_seize_stamps_the_lower"]
@@ -229,6 +313,8 @@ mut_any_error_is_unsupported = ["glidefs-kernels/mut_any_error_is_unsupported"]
 mut_async_delete_counts_as_deleted = ["glidefs-kernels/mut_async_delete_counts_as_deleted"]
 mut_reissue_delete_on_retry = ["glidefs-kernels/mut_reissue_delete_on_retry"]
 mut_sweep_ignores_version = []
+# The multipart completion (every pack >= 5 MiB, and the store probe) carries no If-None-Match, so it is unconditional (C1-mp on the wire, CT 2.6): glidefs `parse_object_store::tests::the_multipart_completion_is_create_only` and `block::content_store::tests::the_multipart_completion_is_create_only_on_the_pack_path`.
+mut_multipart_unconditional = []
 mut_backoff_unbounded = ["glidefs-kernels/mut_backoff_unbounded"]
 mut_any_error_is_gone = ["glidefs-kernels/mut_any_error_is_gone"]
 mut_queues_unbounded = ["glidefs-kernels/mut_queues_unbounded"]
@@ -277,6 +363,37 @@ mut_s4_purge_swallows = ["glidefs-kernels/mut_s4_purge_swallows"]
 mut_purge_refuses_clean = ["glidefs-kernels/mut_purge_refuses_clean"]
 mut_s11_probe_create_only = ["glidefs-kernels/mut_s11_probe_create_only"]
 mut_probe_unreachable_is_unsupported = ["glidefs-kernels/mut_probe_unreachable_is_unsupported"]
+mut_probe_skips_conditional_delete = ["glidefs-kernels/mut_probe_skips_conditional_delete"]
+mut_probe_skips_stale_update = ["glidefs-kernels/mut_probe_skips_stale_update"]
+mut_probe_skips_c1mp = ["glidefs-kernels/mut_probe_skips_c1mp"]
+mut_probe_c1mp_duplicate_unprobed = ["glidefs-kernels/mut_probe_c1mp_duplicate_unprobed"]
+mut_metastore_other_is_rejected = ["glidefs-kernels/mut_metastore_other_is_rejected"]
+mut_metastore_deleted_is_exists = ["glidefs-kernels/mut_metastore_deleted_is_exists"]
+mut_ddb_condition_drops_inc = ["glidefs-kernels/mut_ddb_condition_drops_inc"]
+mut_ddb_table_missing_is_absent = ["glidefs-kernels/mut_ddb_table_missing_is_absent"]
+mut_ddb_limit_ignores_key = ["glidefs-kernels/mut_ddb_limit_ignores_key"]
+mut_pair_ignores_table_identity = ["glidefs-kernels/mut_pair_ignores_table_identity"]
+mut_pair_ignores_backend = ["glidefs-kernels/mut_pair_ignores_backend"]
+mut_pair_completes_foreign = ["glidefs-kernels/mut_pair_completes_foreign"]
+mut_pair_item_first = ["glidefs-kernels/mut_pair_item_first"]
+mut_repair_over_s3_heads = ["glidefs-kernels/mut_repair_over_s3_heads"]
+mut_start_ignores_s3_heads = ["glidefs-kernels/mut_start_ignores_s3_heads"]
+mut_gate_reuses_stale_validation = ["glidefs-kernels/mut_gate_reuses_stale_validation"]
+mut_ddb_probe_skips_ttl = ["glidefs-kernels/mut_ddb_probe_skips_ttl"]
+mut_ddb_probe_skips_protection = ["glidefs-kernels/mut_ddb_probe_skips_protection"]
+mut_m404_is_lineage_lost = ["glidefs-kernels/mut_m404_is_lineage_lost"]
+mut_ddb_inline_unbounded = ["glidefs-kernels/mut_ddb_inline_unbounded"]
+mut_gauge_reported_without_a_verdict = ["glidefs-kernels/mut_gauge_reported_without_a_verdict"]
+# The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
+mut_metastore_retries = []
+# A head write runs under the configured request bound, not 10 s: `metastore::objects::hygiene_tests::a_head_write_is_bounded_at_ten_seconds` must fail.
+mut_head_write_unbounded = []
+mut_ddb_eventual_read = []
+mut_create_ungated = []
+mut_resolve_ungated = []
+mut_ddb_list_stops_at_first_page = []
+# The metadata store's value bound (`MetaStore::max_value_bytes`) is not enforced: an oversized head body reaches the store instead of being refused.
+mut_metastore_cap_ignored = []
 mut_probe_landed_match_rejected = ["glidefs-kernels/mut_probe_landed_match_rejected"]
 mut_probe_foreign_match_accepted = ["glidefs-kernels/mut_probe_foreign_match_accepted"]
 mut_probe_applied_write_rejected = ["glidefs-kernels/mut_probe_applied_write_rejected"]
@@ -391,6 +508,8 @@ mut_legacy_retries_any_error = ["glidefs-kernels/mut_legacy_retries_any_error"]
 tokio-console = ["dep:console-subscriber"]
 # Enable test utilities (skip_recovery_for_test, etc.) for integration tests
 test-utils = []
+# G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
+g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
 docker-tests = ["test-utils"]
 # Expose protocol types for fuzzing
@@ -421,21 +540,42 @@ mut_cut_recheck_on_ver = ["glidefs-kernels/mut_cut_recheck_on_ver"]
 mut_unknown_version_is_same = ["glidefs-kernels/mut_unknown_version_is_same"]
 # `head_kernel` mutants (kernels/Cargo.toml).
 mut_claim_admitted_on_creating = ["glidefs-kernels/mut_claim_admitted_on_creating"]
+mut_claim_ignores_inc = ["glidefs-kernels/mut_claim_ignores_inc"]
 mut_commit_accepts_fresh = ["glidefs-kernels/mut_commit_accepts_fresh"]
 mut_commit_conditions_on_fresh_read = ["glidefs-kernels/mut_commit_conditions_on_fresh_read"]
+mut_commit_elided_when_manifest_moved = ["glidefs-kernels/mut_commit_elided_when_manifest_moved"]
 mut_create_takes_caller_inc = ["glidefs-kernels/mut_create_takes_caller_inc"]
+mut_cut_commit_elided = ["glidefs-kernels/mut_cut_commit_elided"]
+mut_commit_elided_when_not_live = ["glidefs-kernels/mut_commit_elided_when_not_live"]
 mut_delete_ignores_fence = ["glidefs-kernels/mut_delete_ignores_fence"]
+mut_cut_names_by_wal_counter = ["glidefs-kernels/mut_cut_names_by_wal_counter"]
+# cut_plan (P7a): kernels/src/cut_plan.rs
+mut_cut_plan_snapshot_before_cut_commit = ["glidefs-kernels/mut_cut_plan_snapshot_before_cut_commit"]
+mut_cut_plan_accepts_a_non_cut_commit = ["glidefs-kernels/mut_cut_plan_accepts_a_non_cut_commit"]
+mut_cut_plan_slot_is_wal = ["glidefs-kernels/mut_cut_plan_slot_is_wal"]
+mut_cut_plan_expired_cut_writes = ["glidefs-kernels/mut_cut_plan_expired_cut_writes"]
+mut_cut_plan_retries_forever = ["glidefs-kernels/mut_cut_plan_retries_forever"]
+mut_cut_plan_refuses_a_cut_commit = ["glidefs-kernels/mut_cut_plan_refuses_a_cut_commit"]
+mut_cut_plan_expires_early = ["glidefs-kernels/mut_cut_plan_expires_early"]
+mut_cut_plan_gives_up_at_once = ["glidefs-kernels/mut_cut_plan_gives_up_at_once"]
+mut_cut_plan_gives_up_untombed = ["glidefs-kernels/mut_cut_plan_gives_up_untombed"]
+mut_cut_plan_retry_answers_unchecked = ["glidefs-kernels/mut_cut_plan_retry_answers_unchecked"]
+mut_cut_plan_retry_never_answers = ["glidefs-kernels/mut_cut_plan_retry_never_answers"]
+mut_cut_plan_recheck_tombs_a_clean_cut = ["glidefs-kernels/mut_cut_plan_recheck_tombs_a_clean_cut"]
+mut_snapshot_delete_ix_before_tomb = ["glidefs-kernels/mut_snapshot_delete_ix_before_tomb"]
+mut_snapshot_delete_markers_before_ix = ["glidefs-kernels/mut_snapshot_delete_markers_before_ix"]
+mut_snapshot_delete_error_is_done = ["glidefs-kernels/mut_snapshot_delete_error_is_done"]
+mut_snapshot_delete_stops_after_the_tomb = ["glidefs-kernels/mut_snapshot_delete_stops_after_the_tomb"]
+mut_cut_plan_refused_cut_indexed = ["glidefs-kernels/mut_cut_plan_refused_cut_indexed"]
+mut_cut_plan_index_without_recheck = ["glidefs-kernels/mut_cut_plan_index_without_recheck"]
 mut_empty_cut_skips_commit = ["glidefs-kernels/mut_empty_cut_skips_commit"]
 mut_fence_admits_older_tok = ["glidefs-kernels/mut_fence_admits_older_tok"]
 mut_head_before_content = ["glidefs-kernels/mut_head_before_content"]
 mut_head_token_gen_only = ["glidefs-kernels/mut_head_token_gen_only"]
 mut_head_trailing_bytes_accepted = ["glidefs-kernels/mut_head_trailing_bytes_accepted"]
-mut_higher_tok_reads_dead = ["glidefs-kernels/mut_higher_tok_reads_dead"]
+mut_head_fmt_unchecked = ["glidefs-kernels/mut_head_fmt_unchecked"]
 mut_may_name_accepts_old_slot = ["glidefs-kernels/mut_may_name_accepts_old_slot"]
 mut_may_name_ignores_tok = ["glidefs-kernels/mut_may_name_ignores_tok"]
-mut_pending_ignores_inc = ["glidefs-kernels/mut_pending_ignores_inc"]
-mut_promote_raises_token = ["glidefs-kernels/mut_promote_raises_token"]
-mut_promote_writes_manifest = ["glidefs-kernels/mut_promote_writes_manifest"]
 mut_purge_ignores_inc = ["glidefs-kernels/mut_purge_ignores_inc"]
 mut_purging_reopens = ["glidefs-kernels/mut_purging_reopens"]
 mut_rebase_overwrites_counters = ["glidefs-kernels/mut_rebase_overwrites_counters"]
@@ -450,6 +590,11 @@ mut_step_takes_unowned_field_from_writer = ["glidefs-kernels/mut_step_takes_unow
 mut_ver_not_bumped = ["glidefs-kernels/mut_ver_not_bumped"]
 mut_zero_held_below_is_fenced = ["glidefs-kernels/mut_zero_held_below_is_fenced"]
 
+# `create_kernel` mutants (kernels/Cargo.toml).
+mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
+mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]
+mut_attach_serves_creating = ["glidefs-kernels/mut_attach_serves_creating"]
+mut_create_retry_adopts_other = ["glidefs-kernels/mut_create_retry_adopts_other"]
 # `promote_plan` mutants (kernels/Cargo.toml).
 mut_promote_indexes_before_recheck = ["glidefs-kernels/mut_promote_indexes_before_recheck"]
 mut_promote_rollback_ignores_etag = ["glidefs-kernels/mut_promote_rollback_ignores_etag"]
@@ -457,11 +602,10 @@ mut_existing_base_indexed_unchecked = ["glidefs-kernels/mut_existing_base_indexe
 mut_index_refusal_keeps_base = ["glidefs-kernels/mut_index_refusal_keeps_base"]
 mut_tag_replaces_base_entry = ["glidefs-kernels/mut_tag_replaces_base_entry"]
 mut_promote_nonce_random = ["glidefs-kernels/mut_promote_nonce_random"]
+mut_promote_trailer_source_inc_zero = ["glidefs-kernels/mut_promote_trailer_source_inc_zero"]
+mut_promote_trailer_source_ignores_move = ["glidefs-kernels/mut_promote_trailer_source_ignores_move"]
+
 mut_promote_retries_forever = ["glidefs-kernels/mut_promote_retries_forever"]
-# `create_kernel` mutants (kernels/Cargo.toml).
-mut_child_live_before_recheck = ["glidefs-kernels/mut_child_live_before_recheck"]
-mut_rollback_ignores_inc = ["glidefs-kernels/mut_rollback_ignores_inc"]
-mut_attach_serves_creating = ["glidefs-kernels/mut_attach_serves_creating"]
 mut_exists_retries_put = ["glidefs-kernels/mut_exists_retries_put"]
 
 [dependencies]
@@ -488,6 +632,7 @@ anyhow = "1.0"
 url = "2.5"
 http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+base64 = "0.22"
 deku = "0.20"
 thiserror = "2.0"
 libc = "0.2"
@@ -629,3 +774,8 @@ required-features = ["ublk", "test-utils"]
 name = "handoff_durability"
 path = "tests/handoff_durability.rs"
 required-features = ["fio-bench", "ublk"]
+
+[[test]]
+name = "g4_crash_replay"
+path = "tests/g4_crash_replay/main.rs"
+required-features = ["test-utils"]

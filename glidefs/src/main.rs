@@ -6,6 +6,8 @@ mod cli;
 mod config;
 mod block;
 mod oci;
+mod head;
+mod metastore;
 mod parse_object_store;
 mod sd_notify;
 mod storage_compatibility;
@@ -169,6 +171,12 @@ async fn async_main() -> Result<()> {
         } => {
             cli::push::run_push(manifest, image, s3_prefix, config, base_manifest).await?;
         }
+        cli::Commands::Orphan { config, list, purge, pool, ver } => {
+            cli::orphan::run_orphan(config, list, purge, pool, ver).await?;
+        }
+        cli::Commands::Metastore { command: cli::MetastoreCommand::Pair { config, repair } } => {
+            cli::metastore::run_pair(config, repair).await?;
+        }
         cli::Commands::Gc {
             config,
             dry_run,
@@ -176,8 +184,12 @@ async fn async_main() -> Result<()> {
             max_deletes,
             state_file,
             abandon_bless,
+            pool_drained,
+            collector_id,
+            metrics_file,
+            quarantine,
         } => {
-            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless)
+            cli::gc::run_gc(config, dry_run, grace_period, max_deletes, state_file, abandon_bless, pool_drained, collector_id, quarantine, metrics_file)
                 .await?;
         }
     }

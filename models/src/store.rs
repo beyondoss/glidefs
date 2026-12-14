@@ -35,8 +35,25 @@ pub enum Class {
     Marker,
     /// `snapshots/{name}`
     Snapshot,
-    /// `copy.epoch`: the pool's copy epoch (`gc_hop`, Theorem H), one object.
-    Epoch,
+    // --- layout v5.1 (`v51.rs`) ---
+    /// `h/{h}/{vol}`: a volume's head register.
+    Head,
+    /// `m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`: a DynamoDB head's spilled manifest (DESIGN-v5.1 s2).
+    Spill,
+    /// `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`
+    Pack,
+    /// `s/{h}/{vol}/{inc}/{seq}.tomb`
+    Tomb,
+    /// `s/{h}/{vol}/{inc}.purged`
+    IncTomb,
+    /// `gc.pass/{collector}/{boot}/{pass}`
+    Rec,
+    /// The wall clock, one object a clock actor advances: an actor reads the time with a GET, so a read is a step like any other.
+    Clock,
+    /// `bases/{name}`: a promoted base object (the snapshot's manifest and its trailer).
+    Base,
+    /// `D/index/images/{name}`: an image-index entry, a base's or a tag's pointer.
+    Ix,
 }
 
 /// A key: its class, then the fields its name carries, so byte order is `(class, a, b, c)`.
@@ -85,13 +102,49 @@ impl Key {
         Key { class: Class::Manifest, a: vol, b: 0, c: 0 }
     }
     pub const fn snapshot(name: u8) -> Key {
-        Key { class: Class::Snapshot, a: name, b: 0, c: 0 }
+        Key::snapshot_at(name, 0)
+    }
+    /// A snapshot of volume `name` at sequence `seq` (`s/{h}/{vol}/{inc}/{seq}`; v5.1 only, the older models name it by volume).
+    pub const fn snapshot_at(name: u8, seq: u8) -> Key {
+        Key { class: Class::Snapshot, a: name, b: seq, c: 0 }
     }
     pub const fn def(vol: u8) -> Key {
         Key { class: Class::Def, a: vol, b: 0, c: 0 }
     }
-    pub const fn epoch() -> Key {
-        Key { class: Class::Epoch, a: 0, b: 0, c: 0 }
+    pub const fn head(vol: u8) -> Key {
+        Key { class: Class::Head, a: vol, b: 0, c: 0 }
+    }
+    /// The `m/` object of volume `vol` written at slot `seq` (incarnation `vol`, token 1: `v51::volume`'s).
+    pub const fn spill(vol: u8, seq: u8) -> Key {
+        Key { class: Class::Spill, a: vol, b: seq, c: 0 }
+    }
+    pub const fn pack(pack: u8) -> Key {
+        Key { class: Class::Pack, a: pack, b: 0, c: 0 }
+    }
+    pub const fn tomb(snap: u8) -> Key {
+        Key::tomb_at(snap, 0)
+    }
+    /// The tomb of the snapshot `snapshot_at(vol, seq)`.
+    pub const fn tomb_at(vol: u8, seq: u8) -> Key {
+        Key { class: Class::Tomb, a: vol, b: seq, c: 0 }
+    }
+    pub const fn inc_tomb(vol: u8) -> Key {
+        Key { class: Class::IncTomb, a: vol, b: 0, c: 0 }
+    }
+    /// A pass record: collector `a`, boot `b`, pass `c`.
+    pub const fn rec(collector: u8, boot: u8, pass: u8) -> Key {
+        Key { class: Class::Rec, a: collector, b: boot, c: pass }
+    }
+    pub const fn clock() -> Key {
+        Key { class: Class::Clock, a: 0, b: 0, c: 0 }
+    }
+    /// The base object of name `name`.
+    pub const fn base(name: u8) -> Key {
+        Key { class: Class::Base, a: name, b: 0, c: 0 }
+    }
+    /// The image-index entry of name `name`.
+    pub const fn ix(name: u8) -> Key {
+        Key { class: Class::Ix, a: name, b: 0, c: 0 }
     }
 }
 
@@ -100,7 +153,7 @@ impl Key {
 pub struct Prefix {
     pub class: Class,
     pub a: Option<u8>,
-    /// The whole of `chunks/`: packs, claims and markers.
+    /// The whole family: `chunks/` (packs, claims and markers) for `Chunk`, `s/` (snapshots, tombs and incarnation tombs) for `Snapshot`.
     pub wide: bool,
 }
 
@@ -115,8 +168,19 @@ impl Prefix {
     pub const fn chunks() -> Prefix {
         Prefix { class: Class::Chunk, a: None, wide: true }
     }
+    /// `s/`: snapshots, their tombs and the incarnation tombs, one LIST.
+    pub const fn snaps() -> Prefix {
+        Prefix { class: Class::Snapshot, a: None, wide: true }
+    }
     fn covers(&self, k: &Key) -> bool {
-        let in_class = if self.wide { matches!(k.class, Class::Chunk | Class::Claim | Class::Marker) } else { k.class == self.class };
+        let in_class = if self.wide {
+            match self.class {
+                Class::Snapshot => matches!(k.class, Class::Snapshot | Class::Tomb | Class::IncTomb),
+                _ => matches!(k.class, Class::Chunk | Class::Claim | Class::Marker),
+            }
+        } else {
+            k.class == self.class
+        };
         in_class && self.a.is_none_or(|a| a == k.a)
     }
 }
@@ -131,15 +195,41 @@ pub enum Body {
     /// A volume manifest: the packs it names and the fence generation of its holder.
     Manifest { packs: PackSet, fence: u8 },
     Snapshot { packs: PackSet },
-    /// The copy epoch: the token the last cut or live tag wrote (`gc_hop::epoch_token`).
-    Epoch(u8),
+    /// A v5.1 head: the packs it names, its incarnation, token (`PURGING` = the purge claim), published count and whether it is still Creating.
+    Head { packs: PackSet, inc: u8, tok: u8, published: u8, creating: bool },
+    /// A DynamoDB head whose manifest is spilled: it holds the key of its `m/` (`Key::spill(vol, spill)`), not the manifest. `packs` is what that `m/` names
+    /// (the model's truth, for the properties: the collector learns it only by reading the `m/`).
+    SpillHead { packs: PackSet, inc: u8, tok: u8, published: u8, spill: u8 },
+    /// A spilled manifest: the packs it names. It names nothing by itself: only the head that names it makes them roots.
+    Spill { packs: PackSet },
+    Tomb,
+    IncTomb,
+    Rec,
+    /// A `manifests/` object that names packs: a promoted base, or a self-tag (`manifests/{name}`, a detach's live manifest).
+    BasePacks { packs: PackSet },
+    /// The time, as an index into the scenario's instants (`gc::instant`).
+    Clock(u8),
+    /// A bless's claim on its base name (`base_trailer::claim_bytes`): the scratch's token. Names no pack.
+    BaseClaim(u8),
+    /// A promoted base: the manifest of the snapshot `(vol, inc, seq)` the trailer names as its source. A base is no root in this model (its packs are
+    /// the snapshot's: the model checks the trailer's source, not the base's liveness).
+    Base { vol: u8, inc: u8, seq: u8 },
+    /// An image-index entry of kind Base naming `bases/{name}`.
+    IxBase,
+    /// An image-index entry of kind Tag pointing at the snapshot `(vol, seq)` (`Snapshot{vol, inc, seq}`; the model's one incarnation per volume).
+    IxTag { vol: u8, seq: u8 },
+    /// A head an older release wrote: its fmt is not this release's (`head_kernel::decode` refuses it). Names no pack: it is never served.
+    LegacyHead,
 }
+
+/// The token of a Purging head (`u128::MAX` in the layout).
+pub const PURGING: u8 = u8::MAX;
 
 impl Body {
     /// The packs a root names (`VolumeManifest::all_pack_ids`).
     pub fn names(&self) -> PackSet {
         match self {
-            Body::Manifest { packs, .. } | Body::Snapshot { packs } => *packs,
+            Body::Manifest { packs, .. } | Body::Snapshot { packs } | Body::Head { packs, .. } | Body::SpillHead { packs, .. } | Body::BasePacks { packs } => *packs,
             _ => 0,
         }
     }
@@ -242,7 +332,7 @@ impl Store {
     }
 
     pub fn has_pack(&self, p: u8) -> bool {
-        self.objs.contains_key(&Key::chunk(p))
+        self.objs.contains_key(&Key::chunk(p)) || self.objs.contains_key(&Key::pack(p))
     }
 
     pub fn has_marker_for(&self, p: u8) -> bool {
@@ -384,11 +474,21 @@ impl Key {
             Class::Manifest => "manifest",
             Class::Marker => "marker",
             Class::Snapshot => "snapshot",
-            Class::Epoch => "copy.epoch",
+            Class::Head => "head",
+            Class::Spill => "m",
+            Class::Pack => "p",
+            Class::Tomb => "tomb",
+            Class::IncTomb => "inc-tomb",
+            Class::Rec => "pass-record",
+            Class::Clock => "clock",
+            Class::Base => "base",
+            Class::Ix => "ix",
         };
         match self.class {
-            Class::Epoch => n.to_string(),
-            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def => format!("{n}/{}", self.a),
+            Class::Clock => n.to_string(),
+            Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb | Class::Base | Class::Ix => format!("{n}/{}", self.a),
+            Class::Spill => format!("{n}/v{}.#{}", self.a, self.b),
+            Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
             Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),
         }
@@ -409,7 +509,21 @@ impl Body {
             Body::Def => "def".into(),
             Body::Manifest { packs, fence } => format!("manifest{}@g{fence}", packs_short(*packs)),
             Body::Snapshot { packs } => format!("snapshot{}", packs_short(*packs)),
-            Body::Epoch(t) => format!("epoch#{t}"),
+            Body::Head { packs, inc, tok, published, creating } => {
+                format!("head{}@i{inc}.t{}.p{published}{}", packs_short(*packs), if *tok == PURGING { "MAX".to_string() } else { tok.to_string() }, if *creating { " creating" } else { "" })
+            }
+            Body::SpillHead { packs, inc, tok, published, spill } => format!("head{}@i{inc}.t{tok}.p{published}.m#{spill}", packs_short(*packs)),
+            Body::Spill { packs } => format!("m{}", packs_short(*packs)),
+            Body::Tomb => "tomb".into(),
+            Body::IncTomb => "inc-tomb".into(),
+            Body::Rec => "record".into(),
+            Body::BasePacks { packs } => format!("manifests/{}", packs_short(*packs)),
+            Body::BaseClaim(t) => format!("base-claim#{t}"),
+            Body::Clock(t) => format!("clock@{t}"),
+            Body::Base { vol, inc, seq } => format!("base(src v{vol}@i{inc}#{seq})"),
+            Body::IxBase => "ix(base)".into(),
+            Body::IxTag { vol, seq } => format!("ix(tag -> v{vol}#{seq})"),
+            Body::LegacyHead => "legacy-head".into(),
         }
     }
 }
@@ -434,7 +548,7 @@ impl Op {
             Op::MpuStart { key, .. } => format!("MPU-START {}", key.short()),
             Op::MpuComplete { id } => format!("MPU-COMPLETE #{id}"),
             Op::ListPage { prefix, token } => {
-                let p = if prefix.wide { "chunks/".to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
+                let p = if prefix.wide { (if prefix.class == Class::Snapshot { "s/" } else { "chunks/" }).to_string() } else { Key { class: prefix.class, a: prefix.a.unwrap_or(0), b: 0, c: 0 }.short() };
                 let p = if prefix.a.is_some() || prefix.wide { p } else { p.split('/').next().unwrap_or("").to_string() + "/" };
                 format!("LIST {p}{}", if token.is_some() { " (next page)" } else { "" })
             }
