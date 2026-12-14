@@ -38,7 +38,7 @@ jobs:
           shared-key: "crash-replay"
       - name: Install kernel modules + tools
         run: |
-          .github/scripts/apt-update.sh
+          .github/apt-update.sh
           sudo apt-get install -y inotify-tools e2fsprogs util-linux
           # A runner kernel newer than the archive has no modules-extra package yet; its own modules are used.
           sudo apt-get install -y linux-modules-extra-$(uname -r) || echo "no linux-modules-extra-$(uname -r); using the kernel's own modules"

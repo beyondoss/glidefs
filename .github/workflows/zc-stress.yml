@@ -33,7 +33,7 @@ jobs:
           shared-key: "kernel-devices-zero-copy"
       - name: Install kernel modules + fio
         run: |
-          .github/scripts/apt-update.sh
+          .github/apt-update.sh
           sudo apt-get install -y fio
           # A runner kernel newer than the archive has no modules-extra package yet; its own modules are used.
           sudo apt-get install -y linux-modules-extra-$(uname -r) || echo "no linux-modules-extra-$(uname -r); using the kernel's own modules"
