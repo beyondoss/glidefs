@@ -699,8 +699,12 @@ impl HeadRegister {
         loop {
             // CE-D1: a grant of an existing head is made against the paired table only (DynamoDB re-validates its TableId; S3: nothing).
             self.store.before_grant().await?;
+            let mut decided_on_first = false;
             let (f, r) = match first.take() {
-                Some(r) => (r.fresh.clone(), r),
+                Some(r) => {
+                    decided_on_first = true;
+                    (r.fresh.clone(), r)
+                }
                 None => {
                     let io = Io::new(&*self.store, &key, vec![], Body::default());
                     let Some(f) = io.read().await? else { return Err(Error::NotFound) };
@@ -721,7 +725,16 @@ impl HeadRegister {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
             let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class) }).map_err(Error::Refused)?;
-            let io = Io::new(&*self.store, &key, vec![(stored.ver, r.etag.clone())], r.body.clone());
+            // `mut_attach_first_cas_on_fresh`: the decision stays on the caller's read but the CAS is conditioned on a read taken now, so a head that
+            // moved since is overwritten instead of refused.
+            let (cas_ver, cas_etag) = if cfg!(feature = "mut_attach_first_cas_on_fresh") && decided_on_first {
+                let io = Io::new(&*self.store, &key, vec![], Body::default());
+                let Some(f2) = io.read().await? else { return Err(Error::NotFound) };
+                (f2.head().ver, io.last_read(&f2)?.etag)
+            } else {
+                (stored.ver, r.etag.clone())
+            };
+            let io = Io::new(&*self.store, &key, vec![(cas_ver, cas_etag)], r.body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied seize left no etag" })?;

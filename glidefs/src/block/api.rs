@@ -5547,8 +5547,8 @@ mod tests {
     }
 
 
-    /// DESIGN-v5.2 T-COUNTS, the three ops a sandbox's life has besides create-from-a-base: a fork from a snapshot (`W2 R6 D1`, +R1 when the deleter does
-    /// not hold the head), an attach of an existing head on another node (`R1 W1`) and a deep sleep's owned cut (`W3 R1`, +W1 owner marker). Exact counts on
+    /// DESIGN-v5.2 T-COUNTS, the three ops a sandbox's life has besides create-from-a-base: a fork from a snapshot (`W2 R6 D1`; a purge by a node that does not
+    /// hold the head is R2, admission's read and the gate's: `expect_ver` makes it one, an existing cost this test pins, not one this change adds), an attach of an existing head on another node (`R1 W1`) and a deep sleep's owned cut (`W4 R1 H1 L1`: the owner marker, the snapshot, its index entry and the commit; the retry check and the owner list). Exact counts on
     /// the in-memory store (the test store's conditional DELETE is HEAD + DELETE; S3's is one request). Heads are S3 objects here: on DynamoDB each head
     /// GET or PUT is the same count of MetaStore calls.
     ///
@@ -5621,14 +5621,14 @@ mod tests {
     }
 
     const PATHS_BUDGET: &[(&str, Reqs)] = &[
-        ("deep sleep cut (owned), nothing dirty", (1, 0, 4, 0, 0, 0)),
+        ("deep sleep cut (owned), nothing dirty", (1, 1, 4, 1, 0, 0)),
         ("fork from a snapshot: create", (4, 2, 2, 0, 0, 0)),
         ("fork from a snapshot: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("fork from a snapshot: purge, held", (0, 1, 0, 0, 1, 0)),
         ("fork from a snapshot, another node: create", (4, 2, 2, 0, 0, 0)),
         ("fork from a snapshot, another node: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("fork from a snapshot, another node: purge, held", (0, 1, 0, 0, 1, 0)),
-        ("fork from a snapshot: purge, not held", (1, 1, 0, 0, 1, 0)),
+        ("fork from a snapshot: purge, not held", (2, 1, 0, 0, 1, 0)),
         ("attach on another node, after a clean detach", (1, 0, 1, 0, 0, 0)),
         ("attach on another node: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("attach on another node, the old holder still holds it", (1, 0, 1, 0, 0, 0)),
@@ -5762,30 +5762,30 @@ mod tests {
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
-        ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (7, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
+        ("cut, nothing dirty", (1, 0, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (5, 0, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (6, 2, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
         ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
-        ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
+        ("churn: reattach from the tag", (1, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
-        ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (7, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
+        ("cut, nothing dirty", (1, 0, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (5, 0, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (6, 2, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
         ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
-        ("churn: reattach from the tag", (2, 0, 0, 0, 0, 0)),
+        ("churn: reattach from the tag", (1, 0, 0, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
