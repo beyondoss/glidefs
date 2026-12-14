@@ -492,6 +492,8 @@ enum Detaching {
 #[derive(Debug, Clone)]
 pub struct HeldHead {
     pub name: String,
+    /// The head's incarnation (what a conditional purge presents as `expect_inc`).
+    pub inc: u128,
     pub ver: u64,
     pub life: crate::head::HeadLife,
     pub holder: u128,
@@ -3682,7 +3684,7 @@ impl ExportRouter {
             let Some(r) = heads.read(&name).await.map_err(map)? else { continue };
             let h = r.head();
             if (h.holder >> 64) as u64 == node {
-                out.push(HeldHead { name, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: h.cut_hw > 0 || h.indexed });
+                out.push(HeldHead { name, inc: h.inc, ver: h.ver, life: h.life, holder: h.holder, class: h.class, written: h.cut_hw > 0 || h.indexed });
             }
         }
         Ok(out)

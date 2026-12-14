@@ -199,6 +199,8 @@ pub struct HeadsResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HeadRow {
     pub name: String,
+    /// The head's incarnation: 32 lowercase hex digits (the `inc=` of every name-addressed call).
+    pub inc: String,
     pub ver: u64,
     /// `creating | live | purging`.
     pub life: String,
@@ -1118,6 +1120,7 @@ where
                                 .into_iter()
                                 .map(|h| HeadRow {
                                     name: h.name,
+                                    inc: inc_hex(h.inc),
                                     ver: h.ver,
                                     life: format!("{:?}", h.life).to_lowercase(),
                                     holder: format!("{}:{}", (h.holder >> 64) as u64, h.holder as u64),
@@ -3374,10 +3377,20 @@ mod tests {
         assert_eq!(rows.len(), 1, "{got}");
         assert_eq!((rows[0]["name"].as_str(), rows[0]["holder"].as_str(), rows[0]["class"].as_str()), (Some("va"), Some("1:7"), Some("instance")));
         assert_eq!(rows[0]["written"], false);
+        assert_eq!(rows[0]["inc"], a["inc"], "a row carries the head's incarnation: what a conditional purge presents");
         let got = body_json(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}&node=2"), None).await).await;
         assert_eq!(got["heads"][0]["class"], "node_scoped");
         assert_eq!(request_raw(&router, Method::GET, "/api/heads?node=1", None).await.status(), StatusCode::BAD_REQUEST);
         assert_eq!(request_raw(&router, Method::GET, &format!("/api/heads?pool={pool}"), None).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// The wire shape of `GET /api/heads`, pinned by a literal the instd side parses too (beyond `compute/instd/tests/fixtures/glidefs_heads_response.json`,
+    /// byte for byte the same): a change to a field is red here and there.
+    #[test]
+    fn the_heads_response_wire_shape_is_pinned() {
+        const FIXTURE: &str = r#"{"heads":[{"name":"vm-1","inc":"000000000000000000000000000000ab","ver":7,"life":"live","holder":"1:7","class":"instance","written":true}]}"#;
+        let parsed: HeadsResponse = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), FIXTURE);
     }
 
     /// Wraps `InMemory` and fails `put_opts` when armed. Used to simulate
