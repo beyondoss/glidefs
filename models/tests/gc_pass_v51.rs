@@ -139,8 +139,14 @@ fn a_head_of_another_fmt_is_never_purged() {
 
 /// An attach decides on a read of the head and applies its seize only as a CAS on that read's version (`attach_seize`, `step_fresh` Seize, `HeadRegister::attach_on`,
 /// which may be handed the read the route made earlier): two attaches racing on stale reads never lower the head's token (P15). Red under
-/// `glidefs-models/mut_seize_unconditioned`.
+/// `glidefs-models/mut_seize_unconditioned`, and red BY P15: the mutant's seize names no version, the model reads that as a write over whatever the head
+/// holds, and the lower attach lands over the higher (`Attacher::on_reply`). Any other property, or none, is a mutant red for the wrong reason.
 #[test]
 fn an_attach_on_a_stale_read_never_lowers_the_token() {
+    let c = v51::attaches_race_on_stale_reads().checker().threads(8).spawn_dfs().join();
+    let found: Vec<&str> = c.discoveries().into_keys().collect();
+    if cfg!(feature = "mut_seize_unconditioned") {
+        assert_eq!(found, ["P15 a head's fence token never lowers"], "mut_seize_unconditioned must be caught by P15 alone");
+    }
     green("attach stale read", v51::attaches_race_on_stale_reads());
 }
