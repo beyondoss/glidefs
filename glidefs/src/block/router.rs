@@ -8152,8 +8152,8 @@ mod tests {
     }
 
     /// P.snapshot.a-snapshot-taken-on-one-node-is-obtainable-on-a-second-node, on one store with two routers (two nodes, two cache dirs): a cut
-    /// whose index entry could not be saved is not reported persisted (`snapshot_objects::snapshot_reported`, red under
-    /// `mut_report_without_index`) and the second node cannot resolve it; the owner's retry answers the same sequence, saves the entry, and the
+    /// whose index entry could not be saved is not reported persisted (`snapshot_objects::snapshot_reported`; its
+    /// `mut_report_without_index` is red in `kernels/tests/snapshot_objects.rs`: the cut now fails loud on an unsaved entry, so this call's `indexed` is always true) and the second node cannot resolve it; the owner's retry answers the same sequence, saves the entry, and the
     /// second node resolves the snapshot.
     #[tokio::test]
     async fn test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source() {

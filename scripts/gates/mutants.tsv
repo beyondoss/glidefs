@@ -352,7 +352,7 @@ mut_release_before_late_register_returns	y	kernels	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_repair_over_s3_heads	y	kernels	-
 mut_report_refuses_an_indexed_cut	claimed	kernels	GATES-1
-mut_report_without_index	claimed	glidefs:test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source	GATES-1
+mut_report_without_index	claimed	kernels	GATES-1
 mut_reserve_grants_a_taken_name	y	kernels	-
 mut_reserve_overcommits	y	kernels	-
 mut_resize_raises_token	y	kernels	head_kernel
