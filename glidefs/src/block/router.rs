@@ -2389,7 +2389,12 @@ impl ExportRouter {
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<(), RouterError> {
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, None, attempt, false, who).await.map(|_| ())
+        // A caller with no route (recovery, tests, the handoff) that names a base gets its manifest the way a route does: from the base's index entry.
+        let base = match manifest_name.and_then(|m| m.strip_prefix("bases/")) {
+            Some(image) => self.resolve_source(&FromRef::Image(image.to_string()), None).await?.base,
+            None => None,
+        };
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, base, attempt, false, who).await.map(|_| ())
     }
 
     /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head

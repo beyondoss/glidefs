@@ -4982,10 +4982,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "export.json"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 5 GETs (the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), the boot-set, and the source volume's
-        // head before the child and again with the recheck), 2 HEADs (the recheck of the snapshot's manifest and of its tomb, P7d CT 4.6, after the child head is created), 2 PUTs (the
+        // Pin: a fork PUT is 4 GETs (the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), and the source volume's
+        // head before the child and again with the recheck; a fork of a snapshot has no boot-set, only a base does), 2 HEADs (the recheck of the snapshot's manifest and of its tomb, P7d CT 4.6, after the child head is created), 2 PUTs (the
         // child head `Creating`, the child head `Live`), 0 LISTs. T4.1 removed the name's `export.json` GET (404) and its create-only PUT: was (6, 1, 3, 0).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 2, 2, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 2, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
