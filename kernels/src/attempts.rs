@@ -232,6 +232,48 @@ pub fn zc_refused_next(waited_ms: u64, deadline_ms: u64) -> (r: Next)
     { Next::GiveUp }
 }
 
+/// The longest pause before a zero-copy write looks again after an eviction refusal (no slot held).
+pub const ZC_EVICT_PAUSE_CAP_MS: u64 = 64;
+
+/// The pause before a zero-copy write that was refused with NO promote slot held (a flush eviction; nothing to wait on) looks again: a ramp of
+/// 4 ms per refusal so far (`evicted >= 1`, counting this one) up to [`ZC_EVICT_PAUSE_CAP_MS`], never past what remains of the write's one
+/// deadline, and 0 only once none remains (the caller's `zc_refused_next` has already given up by then). Before this a refusal with no slot to
+/// wait on went straight round again and spun, re-backfilling, until the deadline.
+#[cfg(not(feature = "mut_zc7_evict_refusal_spins"))]
+pub open spec fn zc_evict_pause_spec(evicted: u32, waited_ms: u64, deadline_ms: u64) -> u64 {
+    let e = (evicted as int) * 4;
+    let step: int = if e < ZC_EVICT_PAUSE_CAP_MS as int { e } else { ZC_EVICT_PAUSE_CAP_MS as int };
+    let left: int = deadline_ms as int - waited_ms as int;
+    (if left <= 0 { 0 } else if step < left { step } else { left }) as u64
+}
+
+/// Mutation: no pause (the hot loop until the deadline).
+#[cfg(feature = "mut_zc7_evict_refusal_spins")]
+pub open spec fn zc_evict_pause_spec(evicted: u32, waited_ms: u64, deadline_ms: u64) -> u64 {
+    0
+}
+
+pub fn zc_evict_pause_ms(evicted: u32, waited_ms: u64, deadline_ms: u64) -> (r: u64)
+    requires
+        evicted >= 1,
+    ensures
+        r == zc_evict_pause_spec(evicted, waited_ms, deadline_ms),
+        // Liveness (the partner of the refusal's wait): with deadline left the write pauses a positive time, so refusals cost wall clock and fall
+        // toward `zc_refused_next`'s GiveUp (ranking: the deadline that remains; FA-clock). Never longer than the cap or the remaining deadline.
+        waited_ms < deadline_ms ==> r > 0,
+        r <= ZC_EVICT_PAUSE_CAP_MS,
+        waited_ms < deadline_ms ==> r <= deadline_ms - waited_ms,
+{
+    #[cfg(not(feature = "mut_zc7_evict_refusal_spins"))]
+    {
+        let e = (evicted as u64) * 4;
+        let step = if e < ZC_EVICT_PAUSE_CAP_MS { e } else { ZC_EVICT_PAUSE_CAP_MS };
+        if waited_ms >= deadline_ms { 0 } else if step < deadline_ms - waited_ms { step } else { deadline_ms - waited_ms }
+    }
+    #[cfg(feature = "mut_zc7_evict_refusal_spins")]
+    { 0 }
+}
+
 /// The first wait after a failed drain pass, and what a passing pass resets to.
 pub const BACKOFF_START_MS: u64 = 100;
 /// The longest wait between two drain passes.

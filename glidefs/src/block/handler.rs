@@ -1695,7 +1695,7 @@ impl BlockHandler {
         length: u64,
         fua: bool,
     ) -> CommandResult<ZcWriteHold> {
-        use glidefs_kernels::attempts::{bound, next_try, zc_refused_next, Next, Site};
+        use glidefs_kernels::attempts::{bound, next_try, zc_evict_pause_ms, zc_refused_next, Next, Site};
         use glidefs_kernels::backfill_kernel::{slot_wait, SlotWait};
         // The blocks the write covers pin against eviction from before the first state read to the return (the gate held by the returned hold
         // keeps the flusher out after that). A refusal after that is a sibling's (its materialization's held slot, its claim met on a re-read),
@@ -1748,6 +1748,12 @@ impl BlockHandler {
                         self.metrics.record_zc_prepare_gave_up();
                         tracing::error!(offset, length, blocks, held, evicted, waited_ms, "ZC write: still refused at the write's deadline; failing it");
                         return Err(CommandError::IoError);
+                    }
+                    // No slot held (an eviction): nothing to wake on, so pause a bounded, ramped time (never past the deadline) instead of
+                    // re-backfilling in a hot loop until it.
+                    if !was_held {
+                        let pause = zc_evict_pause_ms(evicted, waited_ms, self.zc_slot_wait_deadline_ms);
+                        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
                     }
                     // Wait the held slot out before retrying (a retry before it ends is refused again), or fail at the deadline.
                     loop {
@@ -2276,6 +2282,51 @@ pub(crate) mod tests {
         drop(hold);
         let m = handler.metrics.snapshot();
         assert_eq!((m.zc_refused_held, m.zc_prepare_gave_up, m.zc_slot_wait_timeouts), (2, 0, 0));
+    }
+
+    /// A zero-copy write refused with NO slot held (an eviction before its promote, every attempt) pauses between refusals instead of spinning:
+    /// over a 600 ms deadline it makes tens of attempts, not thousands, and still fails loud at the deadline. Red under `mut_zc7_evict_refusal_spins`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_evicted_zc_write_pauses_between_refusals() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new_for_test(Arc::new(InMemory::new()), "test"));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        let attempts = Arc::new(AtomicU64::new(0));
+        let hook: ZcGapHook = {
+            let (cache, attempts) = (Arc::clone(&cache), Arc::clone(&attempts));
+            Arc::new(move |_attempt| {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                // The block is evicted again in every gap, so every promote is refused with no slot held.
+                cache.evict_for_test(1);
+                Box::pin(async {})
+            })
+        };
+        let handler = BlockHandler::new(
+            Arc::clone(&cache),
+            content_store,
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+            pack_index_cache,
+            volume_manifest,
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        )
+        .with_zc_gap_hook(hook)
+        .with_zc_slot_wait_deadline_ms(600);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false)).await.expect("hung");
+        assert!(matches!(r, Err(CommandError::IoError)), "expected EIO at the deadline");
+        let n = attempts.load(Ordering::Relaxed);
+        assert!((2..=100).contains(&n), "{n} attempts in 600 ms: the refusal spins");
+        let m = handler.metrics.snapshot();
+        assert_eq!((m.zc_refused_held, m.zc_prepare_gave_up), (0, 1));
     }
 
     /// A slot held past the deadline fails the write with EIO, counted and logged, and the pin is released (the next write proceeds once the slot is
