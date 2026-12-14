@@ -32,7 +32,7 @@ pub struct ExportMetrics {
     /// Zero-copy promote refusals with no slot held (a flush evicted the block before the pin was seen, or a stranded block): retried at once.
     pub zc_refused_evicted: AtomicU64,
 
-    /// Zero-copy writes failed with EIO because the refusals ran past the range's bound (`attempts::zc_refused_next`). Expected 0.
+    /// Zero-copy writes failed with EIO because refusals ran to the write's deadline (`attempts::zc_refused_next`). Expected 0.
     pub zc_prepare_gave_up: AtomicU64,
 
     /// Zero-copy writes failed with EIO because a sibling's slot was still held at the wait's deadline (`backfill_kernel::slot_wait`). Expected 0.
