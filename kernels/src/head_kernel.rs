@@ -949,7 +949,8 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         indexed: pred.indexed,
                         manifest: pred.manifest,
                     },
-                    cond: pred.ver,
+                    // `mut_seize_unconditioned`: the seize's CAS names no version, so it lands over a head that moved since the read.
+                    cond: if cfg!(feature = "mut_seize_unconditioned") { 0 } else { pred.ver },
                 })
             },
         },

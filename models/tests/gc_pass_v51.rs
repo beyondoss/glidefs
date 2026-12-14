@@ -136,3 +136,11 @@ fn a_promoted_base_names_the_snapshot_it_was_read_from() {
 fn a_head_of_another_fmt_is_never_purged() {
     green("legacy head", v51::legacy_head_is_not_purged());
 }
+
+/// An attach decides on a read of the head and applies its seize only as a CAS on that read's version (`attach_seize`, `step_fresh` Seize, `HeadRegister::attach_on`,
+/// which may be handed the read the route made earlier): two attaches racing on stale reads never lower the head's token (P15). Red under
+/// `glidefs-models/mut_seize_unconditioned`.
+#[test]
+fn an_attach_on_a_stale_read_never_lowers_the_token() {
+    green("attach stale read", v51::attaches_race_on_stale_reads());
+}

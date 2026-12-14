@@ -18,6 +18,8 @@
 //!   volume), never `0` and never another's (`promote_plan::trailer_source`, CT 3.11).
 //! * P14 a head of another fmt is inert: once the store holds one, nothing replaces or deletes it on the strength of a decode (`head_kernel::decode`
 //!   refuses it, T0.2 b), so it is never served, claimed or purged.
+//! * P15 a head's fence token never lowers: an attach decided on a read that is older than the head's current version lands only as a CAS on that
+//!   version, so it is refused when the head moved (`head_kernel::step_fresh` Seize names the read's version, `HeadRegister::attach_on`).
 //! * L1 (liveness hook, `Bounds::liveness`): along every run that ends, no stored pack is left that nothing names, holds or marks.
 use crate::store::{Body, Class, Key, Op, PackSet, Reply, Store};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +34,7 @@ pub const P12: u16 = 64;
 pub const P10: u16 = 128;
 pub const P13: u16 = 256;
 pub const P14: u16 = 512;
+pub const P15: u16 = 1024;
 
 /// What an actor tells the recorder after an acknowledged step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +73,12 @@ impl Recorder {
             && *etag <= before.last_etag(key)
         {
             self.violations |= P5;
+        }
+        if let (Op::Put { key, body: Body::Head { tok: new, .. }, .. }, Reply::PutOk { .. }) = (op, reply)
+            && let Some(Body::Head { tok: old, .. }) = before.get(key).map(|o| &o.body)
+            && new < old
+        {
+            self.violations |= P15;
         }
     }
 
