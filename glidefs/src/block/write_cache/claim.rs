@@ -135,6 +135,13 @@ impl WriteCache<Active> {
         Some(ZcSlotHold { inner: Arc::clone(&self.inner), idx, token })
     }
 
+    /// Test-only: force block `idx` NOT_PRESENT, as a flush eviction that ran before a write's pin was seen would leave it.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn evict_for_test(&self, idx: usize) {
+        let cur = self.inner.state_map.get(idx);
+        let _ = self.inner.state_map.cas(idx, cur, crate::block::block_map::SparseBlockState::NOT_PRESENT);
+    }
+
     /// An empty claim set for one write.
     pub fn claim_set(&self) -> ClaimSet {
         ClaimSet {

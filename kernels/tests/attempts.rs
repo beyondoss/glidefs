@@ -93,3 +93,21 @@ fn only_a_server_fault_or_throttle_is_transient() {
         assert_eq!(status_is_transient(status), matches!(status, 500 | 502 | 503 | 504), "{status}");
     }
 }
+
+/// A zero-copy write refused with no slot held pauses: a positive ramp up to the cap while its deadline lasts, never past what remains of it.
+/// Red under `mut_zc7_evict_refusal_spins` (no pause).
+#[test]
+fn an_evicted_zero_copy_write_pauses_within_its_deadline() {
+    use glidefs_kernels::attempts::{zc_evict_pause_ms, ZC_EVICT_PAUSE_CAP_MS};
+    for deadline in [1u64, 10, 10_000] {
+        for evicted in [1u32, 2, 15, 16, 1000, u32::MAX] {
+            for waited in [0, deadline / 2, deadline - 1] {
+                let p = zc_evict_pause_ms(evicted, waited, deadline);
+                assert!(p > 0 && p <= ZC_EVICT_PAUSE_CAP_MS && p <= deadline - waited, "{evicted} {waited}/{deadline}: {p}");
+            }
+            assert_eq!(zc_evict_pause_ms(evicted, deadline, deadline), 0);
+        }
+    }
+    assert_eq!(zc_evict_pause_ms(1, 0, 10_000), 4);
+    assert_eq!(zc_evict_pause_ms(100, 0, 10_000), ZC_EVICT_PAUSE_CAP_MS);
+}
