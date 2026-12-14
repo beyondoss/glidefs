@@ -585,7 +585,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Prove the kernels
         run: scripts/verify-kernels.sh
-      - uses: dtolnay/rust-toolchain@stable
+      # The compile-fail snapshots (kernels/tests/ui/*.stderr) are rustc's own wording, which changes between releases: the kernel tests run on
+      # the toolchain the snapshots were written on (the one the AWS gate, gfs-ready.sh, builds with), not on whatever `stable` is this month.
+      - uses: dtolnay/rust-toolchain@1.92.0
       - name: Kernel tests
         run: cargo test -p glidefs-kernels
 
