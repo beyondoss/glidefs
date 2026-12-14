@@ -452,7 +452,7 @@ mut_x7_today	-	kernels	-
 mut_x8_block_order	-	kernels	-
 mut_x9_fetch_before_claim	-	kernels	-
 mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted	-
-mut_zc2_evict_retry_off_by_one	y	kernels	-
+mut_zc2_refusal_gives_up_at_once	y	kernels	-
 mut_zc3_slot_wait_proceeds	y	kernels	-
 mut_zc4_slot_wait_ignores_deadline	y	kernels	-
 mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-

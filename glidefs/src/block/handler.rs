@@ -1698,9 +1698,11 @@ impl BlockHandler {
         use glidefs_kernels::attempts::{bound, next_try, zc_refused_next, Next, Site};
         use glidefs_kernels::backfill_kernel::{slot_wait, SlotWait};
         // The blocks the write covers pin against eviction from before the first state read to the return (the gate held by the returned hold
-        // keeps the flusher out after that), so each block is refused at most once, by an eviction or by a sibling's held slot: the refusal loop
-        // below is bounded by the range (`attempts::zc_refused_next`, one ranking over the sum of both counts), the slot wait by its deadline
-        // (`backfill_kernel::slot_wait`), and the handoff retry by `Site::ZcBackfill`. Each bound ends in a loud EIO that drops the pin.
+        // keeps the flusher out after that). A refusal after that is a sibling's (its materialization's held slot, its claim met on a re-read),
+        // and how many siblings a block meets is not bounded by its range (m19: `held=1 evicted=1 blocks=1`, EIO for a write that lost nothing),
+        // so the refusal loop is bounded by the write's one deadline (`attempts::zc_refused_next`, the budget every wait below spends), the slot
+        // wait by the same deadline (`backfill_kernel::slot_wait`), and the handoff retry by `Site::ZcBackfill`. Each bound ends in a loud EIO
+        // that drops the pin.
         let _pin = self.cache.zc_pin(offset, length);
         let block_size = self.cache.block_size() as u64;
         let blocks = u32::try_from(if length == 0 { 1 } else { (offset + length - 1) / block_size - offset / block_size + 1 }).unwrap_or(u32::MAX);
@@ -1741,9 +1743,10 @@ impl BlockHandler {
                     self.metrics.record_zc_refused(was_held);
                     if was_held { held += 1 } else { evicted += 1 }
                     tracing::debug!(offset, length, attempt, was_held, held, evicted, "ZC write: promote refused in backfill→gate gap; re-backfilling");
-                    if zc_refused_next(held, evicted, blocks) == Next::GiveUp {
+                    let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if zc_refused_next(waited_ms, self.zc_slot_wait_deadline_ms) == Next::GiveUp {
                         self.metrics.record_zc_prepare_gave_up();
-                        tracing::error!(offset, length, blocks, held, evicted, "ZC write: gave up, refused more often than its range allows despite its pin");
+                        tracing::error!(offset, length, blocks, held, evicted, waited_ms, "ZC write: still refused at the write's deadline; failing it");
                         return Err(CommandError::IoError);
                     }
                     // Wait the held slot out before retrying (a retry before it ends is refused again), or fail at the deadline.
@@ -2075,7 +2078,7 @@ pub(crate) mod tests {
     /// A zero-copy write the guest issued lands: a flush that runs a whole cycle (rotate, upload, manifest, eviction) in EVERY backfill-to-gate
     /// gap does not take the block the write is preparing. Before the pin, each attempt's backfill left the block DIRTY and the flush evicted it
     /// before the gate: `BlockEvicted` 16 times, then EIO ("gave up after repeated flush-eviction races").
-    /// Red under `mut_zc1_evict_ignores_pin` (the flusher evicts the pinned block: EIO), and `mut_zc2_evict_retry_off_by_one` is red in the kernel.
+    /// Red under `mut_zc1_evict_ignores_pin` (the flusher evicts the pinned block: EIO), and `mut_zc2_refusal_gives_up_at_once` is red in the kernel.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zc_prepare_write_never_loses_to_the_flusher() {
@@ -2181,6 +2184,13 @@ pub(crate) mod tests {
     /// A handler whose gap hook parks `guard` (a sibling's promote slot on block 1) on the first attempt.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     async fn slot_held_handler(deadline_ms: u64) -> (BlockHandler, Arc<WriteCache<crate::block::state::Active>>, Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>>, TempDir) {
+        slot_held_handler_waves(deadline_ms, 1).await
+    }
+
+    /// As `slot_held_handler`, with `waves` siblings in turn: each holds block 1's slot from the gap of one attempt until `release_after_ms` later
+    /// (the next sibling takes it in the next attempt's gap).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn slot_held_handler_waves(deadline_ms: u64, waves: u64) -> (BlockHandler, Arc<WriteCache<crate::block::state::Active>>, Arc<parking_lot::Mutex<Option<crate::block::write_cache::ZcSlotHold>>>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
         let content_store = Arc::new(ContentStore::new_for_test(Arc::new(InMemory::new()), "test"));
@@ -2192,7 +2202,18 @@ pub(crate) mod tests {
             let (cache, slot) = (Arc::clone(&cache), Arc::clone(&slot));
             let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
             Arc::new(move |attempt| {
-                if attempt == 0 && armed.swap(false, Ordering::SeqCst) {
+                if waves > 1 {
+                    // A sibling per attempt, each released 100 ms after its refusal; none holds the slot when the last attempt runs.
+                    if u64::from(attempt) < waves {
+                        let held = cache.hold_promote_slot_for_test(1);
+                        let release = Arc::clone(&slot);
+                        *release.lock() = held;
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            drop(release.lock().take());
+                        });
+                    }
+                } else if attempt == 0 && armed.swap(false, Ordering::SeqCst) {
                     *slot.lock() = cache.hold_promote_slot_for_test(1);
                 }
                 Box::pin(async {})
@@ -2238,6 +2259,23 @@ pub(crate) mod tests {
         dropper.await.unwrap();
         let m = handler.metrics.snapshot();
         assert_eq!((m.zc_refused_held, m.zc_refused_evicted, m.zc_prepare_gave_up, m.zc_slot_wait_timeouts), (1, 0, 0, 0));
+    }
+
+    /// A write refused by one sibling after another is not given up on while its deadline lasts: block 1 meets a sibling's held slot, waits it out,
+    /// meets the next sibling's, waits that out, and lands. Before, the second refusal of a one-block write was over its range's bound (`held=2
+    /// blocks=1`, or `held=1 evicted=1` when the slot was released between the refusal and its classification): EIO for a write that lost nothing
+    /// (m19: 26 per 240,000 sandboxes). Red under `mut_zc2_refusal_gives_up_at_once`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zc_write_refused_by_two_siblings_in_turn_still_lands() {
+        let (handler, _cache, _slot, _t) = slot_held_handler_waves(10_000, 2).await;
+        let hold = tokio::time::timeout(std::time::Duration::from_secs(20), handler.zc_prepare_write(4096 + 512, 512, false))
+            .await
+            .expect("hung")
+            .expect("a sibling's refusal after a sibling's refusal must not fail a write whose deadline is unspent");
+        drop(hold);
+        let m = handler.metrics.snapshot();
+        assert_eq!((m.zc_refused_held, m.zc_prepare_gave_up, m.zc_slot_wait_timeouts), (2, 0, 0));
     }
 
     /// A slot held past the deadline fails the write with EIO, counted and logged, and the pin is released (the next write proceeds once the slot is

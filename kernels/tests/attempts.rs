@@ -71,18 +71,17 @@ fn the_drain_backoff_doubles_to_its_cap_and_stays() {
     assert_eq!(backoff_after(BACKOFF_CAP_MS), BACKOFF_CAP_MS);
 }
 
-/// A zero-copy write over `blocks` blocks refused at most once per block, of either kind (held slot or eviction), is never given up on, and one that
-/// keeps being refused is given up on at `blocks + 1` refusals. Red under `mut_zc2_evict_retry_off_by_one` (it gives up with a block still winnable).
+/// A zero-copy write refused with its deadline unspent is never given up on, however many refusals it took; at the deadline it is. Red under
+/// `mut_zc2_refusal_gives_up_at_once` (a write refused once, by a sibling, gives up with its whole deadline left).
 #[test]
-fn a_zero_copy_write_is_refused_at_most_once_per_block_and_never_given_up_on_for_it() {
-    for blocks in 1..=100u32 {
-        for held in 0..=blocks {
-            for evicted in 0..=(blocks - held) {
-                assert_eq!(zc_refused_next(held, evicted, blocks), Next::Again, "held {held} evicted {evicted} of {blocks}");
-            }
-            assert_eq!(zc_refused_next(held, blocks - held + 1, blocks), Next::GiveUp, "{blocks} blocks, {held} held");
+fn a_zero_copy_write_is_given_up_on_only_at_its_deadline() {
+    for deadline in [1u64, 100, 10_000] {
+        for waited in [0, 1, deadline / 2, deadline - 1] {
+            assert_eq!(zc_refused_next(waited, deadline), Next::Again, "waited {waited} of {deadline}");
         }
-        assert_eq!(zc_refused_next(blocks + 1, 0, blocks), Next::GiveUp);
+        for waited in [deadline, deadline + 1, u64::MAX] {
+            assert_eq!(zc_refused_next(waited, deadline), Next::GiveUp, "waited {waited} of {deadline}");
+        }
     }
 }
 
