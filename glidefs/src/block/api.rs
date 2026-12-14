@@ -5674,7 +5674,7 @@ mod tests {
         ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
         ("fork of a live volume: cut + snapshot fork", (7, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
-        ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
@@ -5689,7 +5689,7 @@ mod tests {
         ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
         ("fork of a live volume: cut + snapshot fork", (7, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
-        ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),

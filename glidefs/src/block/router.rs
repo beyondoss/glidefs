@@ -2951,8 +2951,9 @@ impl ExportRouter {
             let clean_cache_clone = Arc::clone(&clean_cache);
             let metrics_clone = Arc::clone(&metrics);
             let prefetch_len = volume_manifest.read().prefetch_len;
-            // The base name for the `.boot-set` sidecar (strip the bless prefix).
-            let boot_set_name = mname.strip_prefix("bases/").unwrap_or(mname).to_string();
+            // The base name for the `.boot-set` sidecar (strip the bless prefix). Only a base has one: a fork of a snapshot or a volume names its source
+            // volume, whose name is no base's, so there is nothing to ask the store for.
+            let boot_set_name = mname.strip_prefix("bases/").map(str::to_string);
             // The manifest's REAL chunk indices (NOT block indices — see
             // volume_manifest::block_index_is_not_chunk_index).
             let chunk_indices: Vec<u64> =
@@ -2967,12 +2968,15 @@ impl ExportRouter {
                 // including EROFS once its exact blocks are captured at bless. Fall
                 // back to the contiguous `[0, prefetch_len)` range warm for EROFS
                 // bases that carry only the reorder hint (no captured block list).
-                let boot_set = match base_cache.boot_set(&cs, &boot_set_name).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!("failed to fetch boot set: {e}");
-                        None
-                    }
+                let boot_set = match &boot_set_name {
+                    None => None,
+                    Some(n) => match base_cache.boot_set(&cs, n).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            warn!("failed to fetch boot set: {e}");
+                            None
+                        }
+                    },
                 };
                 if let Some(data) = boot_set {
                     match crate::block::manifest::deserialize_block_list(data.as_slice()) {
