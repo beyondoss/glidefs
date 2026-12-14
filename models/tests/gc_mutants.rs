@@ -7,8 +7,10 @@ use glidefs_models::harness::Bounds;
 use glidefs_models::store::{Body, Key, Store};
 use stateright::{Checker, Model};
 
+// DFS, not BFS: the same states are visited (every property is checked on each), but the pending set is a path, not a frontier. The one-kill
+// scenario has ~148M states, and a BFS frontier of them does not fit a 16 GB runner.
 fn no_property_is_violated(m: gc::Gc) {
-    let c = m.checker().threads(8).spawn_bfs().join();
+    let c = m.checker().threads(8).spawn_dfs().join();
     println!("{} unique states", c.unique_state_count());
     for (name, p) in c.discoveries() {
         let acts: Vec<String> = p.into_actions().iter().map(|a| format!("{a:?}")).collect();

@@ -1499,7 +1499,7 @@ impl DaemonHandle {
 
     async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
         let (code, body) = self
-            .api("PUT", &format!("/api/exports/{name}"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
+            .api("PUT", &format!("/api/exports/{name}?intent=create"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
             .await?;
         anyhow::ensure!(code == 200 || code == 201, "PUT {name}: HTTP {code}: {body}");
         device_of(&body)
@@ -1681,7 +1681,7 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
     let url = |n: &str| format!("http://{}/api/exports/{n}", p.api_addr);
     let mut create = tokio::process::Command::new("curl")
         .args(["--silent", "--max-time", "120", "-X", "PUT", "-H", "Content-Type: application/json"])
-        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &url("late")])
+        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &format!("{}?intent=create", url("late"))])
         .stdout(Stdio::null())
         .spawn()?;
     let mut remove = tokio::process::Command::new("curl")
