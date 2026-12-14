@@ -1169,6 +1169,74 @@ impl Tagger {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Attacher: an attach of an existing head (`HeadRegister::attach_on`, the router's attach fence)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Apc2 {
+    Get,
+    Put { cond: Cond, body: Body },
+    Done,
+}
+
+/// An attach of volume `vol`'s head at fence token `held` (generation `held`, lease revision 0). It reads the head and decides on that read: `fence_kernel::attach_seize`
+/// (reject, grant with no write, or seize) and `head_kernel::step_fresh(Seize)`, which names the read's version as the CAS's condition. The seize is
+/// that one CAS. A head that moved since the read (another node seized, a commit) is a refused CAS and the attach reads again and decides again; production
+/// may also hand `attach_on` the read the route made earlier (`first`), which is the same step with a read that is older. P15: no seize lowers the token.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Attacher {
+    after: Option<usize>,
+    vol: u8,
+    held: u8,
+    pc: Apc2,
+}
+
+impl Attacher {
+    pub fn new(vol: u8, held: u8) -> Role {
+        Role::Attacher(Attacher { after: None, vol, held, pc: Apc2::Get })
+    }
+    fn moves(&self) -> Vec<Move<Attacher>> {
+        match &self.pc {
+            Apc2::Get => vec![Move::call(Site::V51AttachGet, Op::Get { key: Key::head(self.vol) }, self.clone())],
+            Apc2::Put { cond, body } => vec![Move::call(Site::V51AttachSeize, Op::Put { key: Key::head(self.vol), body: body.clone(), cond: *cond }, self.clone())],
+            Apc2::Done => vec![],
+        }
+    }
+    fn on_reply(&self, reply: &Reply) -> Attacher {
+        let at = |pc| Attacher { pc, ..self.clone() };
+        match (&self.pc, reply) {
+            (Apc2::Get, Reply::Got { etag, body: Body::Head { packs, inc, tok, published, creating } }) => {
+                if *tok == PURGING || *creating {
+                    return at(Apc2::Done);
+                }
+                let wire = |t: u8| u128::from(t) << 64;
+                // The read as production decodes it (`head::decode`): the version is the store's etag.
+                let w = hk::Wire { fmt: hk::FMT, vol: 1, inc: u128::from(*inc), ver: u64::from(*etag), tok: wire(*tok), life_tag: 1, def: 0, published: u64::from(*published), cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0 };
+                let Some(fresh) = hk::decode(&w, hk::WIRE_LEN, true) else { return at(Apc2::Done) };
+                let a = glidefs_kernels::fence_kernel::attach_seize(u64::from(*tok), 0, 0, u64::from(self.held), 0, 1, true);
+                if a.fence == glidefs_kernels::fence_kernel::Fence::Reject || !a.write {
+                    return at(Apc2::Done);
+                }
+                match hk::step_fresh(&fresh, &hk::FreshEvent::Seize { inc: u128::from(*inc), tok: wire(self.held), holder: 1, class: hk::Class::Instance }) {
+                    Err(_) => at(Apc2::Done),
+                    Ok(c) => {
+                        // A condition of 0 names no version: the write lands over whatever is there.
+                        let cond = if c.cond() == 0 { Cond::Overwrite } else { Cond::IfMatch(u32::try_from(c.cond()).expect("a model etag")) };
+                        let tok = u8::try_from(c.head().tok >> 64).expect("a model token");
+                        at(Apc2::Put { cond, body: Body::Head { packs: *packs, inc: *inc, tok, published: *published, creating: false } })
+                    }
+                }
+            }
+            (Apc2::Get, _) => at(Apc2::Done),
+            (Apc2::Put { .. }, Reply::PutOk { .. }) => at(Apc2::Done),
+            // Another writer moved the head between the read and the stamp: read again and decide again.
+            (Apc2::Put { .. }, _) => at(Apc2::Get),
+            (Apc2::Done, _) => self.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // Promoter: a snapshot promoted to a base (`promote_plan::step`, `trailer_source`)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
@@ -1373,6 +1441,7 @@ pub enum Role {
     Retrier(Retrier),
     Tagger(Tagger),
     Promoter(Promoter),
+    Attacher(Attacher),
 }
 
 fn lift<A, B>(ms: Vec<Move<A>>, f: impl Fn(A) -> B) -> Vec<Move<B>> {
@@ -1410,6 +1479,7 @@ impl Role {
             Role::Retrier(a) => a.after = Some(slot),
             Role::Tagger(a) => a.after = Some(slot),
             Role::Promoter(a) => a.after = Some(slot),
+            Role::Attacher(a) => a.after = Some(slot),
             Role::Collector(_) => {}
         }
         self
@@ -1432,6 +1502,7 @@ impl Actor for Role {
             Role::Retrier(a) => lift(a.moves(), Role::Retrier),
             Role::Tagger(a) => lift(a.moves(), Role::Tagger),
             Role::Promoter(a) => lift(a.moves(), Role::Promoter),
+            Role::Attacher(a) => lift(a.moves(), Role::Attacher),
         }
     }
 
@@ -1471,6 +1542,7 @@ impl Actor for Role {
             Role::Retrier(a) => Role::Retrier(a.on_reply(reply)).into(),
             Role::Tagger(a) => Role::Tagger(a.on_reply(reply)).into(),
             Role::Promoter(a) => Role::Promoter(a.on_reply(reply)).into(),
+            Role::Attacher(a) => Role::Attacher(a.on_reply(reply)).into(),
         }
     }
 
@@ -1514,6 +1586,8 @@ impl Actor for Role {
             // A lost answer: the tagger reads the entry again; the promoter gives up visibly (its base, if any, is the retry's to find).
             Role::Tagger(a) => Role::Tagger(Tagger { pc: Tpc::Get, ..a.clone() }),
             Role::Promoter(a) => Role::Promoter(Promoter { pc: Ppc::Done, ..a.clone() }),
+            // A lost answer: the attach reads the head again and decides again (production returns the error; the retry is the caller's).
+            Role::Attacher(a) => Role::Attacher(Attacher { pc: Apc2::Get, ..a.clone() }),
         }
     }
 
@@ -1534,6 +1608,8 @@ impl Actor for Role {
             Role::Retrier(a) => Role::Retrier(Retrier { pc: Ypc::Done, ..a.clone() }),
             Role::Tagger(a) => Role::Tagger(Tagger { pc: Tpc::Get, ..a.clone() }),
             Role::Promoter(a) => Role::Promoter(Promoter { pc: Ppc::Done, ..a.clone() }),
+            // A lost answer: the attach reads the head again and decides again (production returns the error; the retry is the caller's).
+            Role::Attacher(a) => Role::Attacher(Attacher { pc: Apc2::Get, ..a.clone() }),
         }
     }
 
@@ -1552,6 +1628,7 @@ impl Actor for Role {
             Role::Retrier(a) => format!("retry(v{}@{})", a.vol, a.seq),
             Role::Tagger(a) => format!("tag(s{} as {})", a.snap, a.name),
             Role::Promoter(a) => format!("promote(s{} to base {})", a.snap, a.name),
+            Role::Attacher(a) => format!("attach(v{} at {})", a.vol, a.held),
         }
     }
 
@@ -1580,6 +1657,7 @@ impl Actor for Role {
             Role::Collector(_) | Role::Retrier(_) => None,
             Role::Tagger(a) => a.after,
             Role::Promoter(a) => a.after,
+            Role::Attacher(a) => a.after,
             Role::Collector(_) => None,
         }
     }
@@ -1886,4 +1964,12 @@ pub fn promote_then_retag(only_p1: bool) -> V51 {
 pub fn legacy_head_is_not_purged() -> V51 {
     let store = Store::with([(Key::head(1), Body::LegacyHead)]);
     scenario(store, vec![Purger::new(1)], bounds(false))
+}
+
+/// Two attaches of one volume at tokens 2 and 3, each deciding on its own read of the head at token 1: whichever order, a seize applies only to the version
+/// it was decided on, so the token the head holds never lowers (P15) and the lower attach that reads after the higher one is refused. Red under
+/// `glidefs-kernels/mut_seize_unconditioned` (the seize names no version and lands over a newer head).
+pub fn attaches_race_on_stale_reads() -> V51 {
+    let store = Store::with(volume(1, bit(0)));
+    scenario(store, vec![Attacher::new(1, 2), Attacher::new(1, 3)], bounds(false))
 }

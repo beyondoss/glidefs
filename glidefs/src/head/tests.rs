@@ -628,6 +628,26 @@ async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not(
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().holder, a.id, "a recovery attach keeps the stored holder");
 }
 
+/// An attach may decide on a head read the caller made earlier (`attach_on`'s `first`: the route's admission read, so an attach is one GET). The
+/// decision is applied only to the version it was made on (the CAS names the read's version): a head that moved since is a refused CAS, and the
+/// attach reads again and decides again, so a newer holder still fences it and its token is never lowered. Red under `mut_attach_first_cas_on_fresh`.
+#[tokio::test]
+async fn an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head() {
+    let (r, _) = reg();
+    let a = Holder::new(1, 100, Class::Instance);
+    let hb = Holder::new(2, 200, Class::DataVolume);
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let stale = r.read("vol").await.unwrap().unwrap();
+    r.attach_on("vol", 12, None, Some(hb)).await.unwrap();
+    let moved = *r.read("vol").await.unwrap().unwrap().head();
+    assert!(matches!(r.attach_on("vol", 11, Some(stale.clone()), Some(a)).await, Err(Error::Fenced { .. })), "token 11 over a stored 12 is fenced, whatever the stale read said");
+    assert_eq!(*r.read("vol").await.unwrap().unwrap().head(), moved, "the refused attach wrote nothing");
+    // The same stale read at a token that wins on the current head: the CAS is refused once, the re-read decides, the seize lands on the current version.
+    r.attach_on("vol", 13, Some(stale), Some(a)).await.unwrap();
+    let h = *r.read("vol").await.unwrap().unwrap().head();
+    assert_eq!((h.tok, h.holder, h.ver), (13, a.id, moved.ver + 1));
+}
+
 // ---- the spill: a DynamoDB manifest over 8 KB is an `m/` object (row 1.22), and an `m/` that answers 404 is `after_404` (row 5.9) ----
 
 mod spill {

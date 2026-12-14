@@ -101,6 +101,8 @@ pub enum Site {
     V51PurgeHead,
     V51ReapGet,
     V51ReapDelete,
+    V51AttachGet,
+    V51AttachSeize,
 }
 
 pub struct SiteInfo {
@@ -222,6 +224,8 @@ pub fn info(s: Site) -> SiteInfo {
         V51PurgeHead => s!("v5.1 purge: DELETE the head if it is still the claim", HK, "pub fn delete_fresh("),
         V51ReapGet => s!("v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`)", GC, "if !gc_liveness::creating_head_reapable(true, age_ms)"),
         V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, inc, ver).await {"),
+        V51AttachGet => s!("attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older", HD, "// attach_on: the read the fence decides on"),
+        V51AttachSeize => s!("attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again", HD, "// attach_on: the seize is one CAS on the read's version"),
     }
 }
 
@@ -242,7 +246,7 @@ pub const ALL: &[Site] = &{
         V51RecordPut, V51List, V51Get, V51Delete, V51WriterGet, V51WriterCommit, V51SpillPut, V51SpillGet, V51SpillReread, V51PairCheck, V51AdderGet, V51AdderPackPut, V51AdderCommit, V51CutHead, V51CutCommit,
         V51CutSnapshotPut, V51CutTomb, V51RetrySnapshotHead, V51RetryTombHead, V51DeleteTomb, V51TagGet, V51TagPut, V51PromoteRead, V51PromoteBasePut, V51PromoteBaseGet, V51PromoteIxGet, V51PromoteIxPut,
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
-        V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete,
+        V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
     ]
 };
 

@@ -703,7 +703,7 @@ impl HeadRegister {
                 Some(r) => (r.fresh.clone(), r),
                 None => {
                     let io = Io::new(&*self.store, &key, vec![], Body::default());
-                    let Some(f) = io.read().await? else { return Err(Error::NotFound) };
+                    let Some(f) = io.read().await? else { return Err(Error::NotFound) }; // attach_on: the read the fence decides on
                     let r = io.last_read(&f)?;
                     (f, r)
                 }
@@ -722,7 +722,7 @@ impl HeadRegister {
             }
             let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class) }).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &key, vec![(stored.ver, r.etag.clone())], r.body.clone());
-            match hk::write(&io, &c).await? {
+            match hk::write(&io, &c).await? { // attach_on: the seize is one CAS on the read's version
                 Written::Landed(o) => {
                     let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied seize left no etag" })?;
                     let v_a = adopt(&fresh_of(o.head())).await;

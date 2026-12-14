@@ -17,6 +17,7 @@ mut_cut_plan_retry_answers_unchecked = ["glidefs-kernels/mut_cut_plan_retry_answ
 mut_tag_replaces_base_entry = ["glidefs-kernels/mut_tag_replaces_base_entry"]
 mut_promote_trailer_source_inc_zero = ["glidefs-kernels/mut_promote_trailer_source_inc_zero"]
 mut_head_fmt_unchecked = ["glidefs-kernels/mut_head_fmt_unchecked"]
+mut_seize_unconditioned = ["glidefs-kernels/mut_seize_unconditioned"]
 
 [lints]
 workspace = true
