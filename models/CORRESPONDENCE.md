@@ -60,7 +60,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51Delete` | v5.1 collector: one key of a bulk delete (gc_pass `Next::Delete`; the model sends each key as its own DELETE) | `kernels/src/gc_pass.rs:2084` |
 | `V51WriterGet` | v5.1 writer: GET the head it commits over (Owned head) | `kernels/src/head_kernel.rs:2030` |
 | `V51WriterCommit` | v5.1 writer: the head CAS that drops packs (published + 1) | `kernels/src/head_kernel.rs:1996` |
-| `V51SpillPut` | v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key) | `glidefs/src/head.rs:1042` |
+| `V51SpillPut` | v5.1 DynamoDB flush: PUT the `m/` of a manifest over 8 KB, create-only, BEFORE the head CAS that names it (a redo is the same key) | `glidefs/src/head.rs:1045` |
 | `V51SpillGet` | v5.1 DynamoDB wake: GET the `m/` the head names (a 404 is `after_404`) | `glidefs/src/head.rs:495` |
 | `V51SpillReread` | v5.1 DynamoDB wake: the head read again after the `m/` answered 404; `ddb_meta::after_404` decides (Lost only if it still names the `m/`) | `glidefs/src/head.rs:519` |
 | `V51PairCheck` | v5.1 DynamoDB collector: the pairing check at the start of every pass (gc_pass `Next::PairCheck`) | `kernels/src/gc_pass.rs:87` |
@@ -94,5 +94,5 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51PurgeHead` | v5.1 purge: DELETE the head if it is still the claim | `kernels/src/head_kernel.rs:1073` |
 | `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2237` |
 | `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2240` |
-| `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:706` |
-| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again | `glidefs/src/head.rs:725` |
+| `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:707` |
+| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again | `glidefs/src/head.rs:728` |
