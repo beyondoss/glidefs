@@ -93,3 +93,12 @@ fn only_a_server_fault_or_throttle_is_transient() {
         assert_eq!(status_is_transient(status), matches!(status, 500 | 502 | 503 | 504), "{status}");
     }
 }
+
+/// Only a throttle or a server fault is a failure a repeat can cure: a 412 (a newer writer) and a 409 (a racing conditional write) are answers
+/// about the object and are never repeated. Red under `mut_attempts_retries_permanent` only for the loop; this pins the classification.
+#[test]
+fn only_a_server_fault_or_throttle_is_transient() {
+    for status in 100..=599u16 {
+        assert_eq!(status_is_transient(status), matches!(status, 500 | 502 | 503 | 504), "{status}");
+    }
+}
