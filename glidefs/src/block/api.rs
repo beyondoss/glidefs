@@ -693,7 +693,7 @@ async fn create_or_attach_volume(
     // A create writes its head create-only; a head it finds there is adopted when it is its own (T4.2, `create_export_once`). An attach never
     // reaches the create arm.
     let defined = resolved.is_some();
-    let (config, fork_manifest, fork_seq) = if let Some(existing) = resolved {
+    let (config, fork_manifest, fork_seq, fork_base) = if let Some(existing) = resolved {
         // RE-ATTACH: adopt the persisted pool + on-disk geometry (these MUST
         // match the stored data); honor runtime prefs; never re-fork, never
         // shrink. `from` is ignored — the volume already exists.
@@ -715,7 +715,7 @@ async fn create_or_attach_volume(
             s3_prefix = %config.s3_prefix(),
             "re-attaching volume from its head"
         );
-        (config, None, None)
+        (config, None, None, None)
     } else {
         // CREATE or FORK: resolve the logical source to physical coordinates.
         // The source's pool becomes the new volume's pool so CoW pack sharing
@@ -747,7 +747,7 @@ async fn create_or_attach_volume(
             kind: req.kind,
             ublk_queues: req.ublk_queues,
         };
-        (config, src.manifest_name, src.snapshot_sequence)
+        (config, src.manifest_name, src.snapshot_sequence, src.base)
     };
 
     let transport = config.transport.as_deref().unwrap_or("nbd").to_string();
@@ -763,7 +763,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, attempt.as_ref(), Some(who))
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, fork_base, attempt.as_ref(), Some(who))
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -4982,10 +4982,10 @@ mod tests {
         assert_eq!(store.count("HEAD", "export.json"), 0, "{}", store.table());
         assert_eq!(store.count("PUT", "export.json"), 0, "{}", store.table());
         assert_eq!(store.total("LIST"), 0, "a fork lists nothing:\n{}", store.table());
-        // Pin: a fork PUT is 5 GETs (the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), the boot-set, and the source volume's
-        // head before the child and again with the recheck), 2 HEADs (the recheck of the snapshot's manifest and of its tomb, P7d CT 4.6, after the child head is created), 2 PUTs (the
+        // Pin: a fork PUT is 4 GETs (the source's index entry, the snapshot's manifest (uncached since DESIGN-v5.2 T5), and the source volume's
+        // head before the child and again with the recheck; a fork of a snapshot has no boot-set, only a base does), 2 HEADs (the recheck of the snapshot's manifest and of its tomb, P7d CT 4.6, after the child head is created), 2 PUTs (the
         // child head `Creating`, the child head `Live`), 0 LISTs. T4.1 removed the name's `export.json` GET (404) and its create-only PUT: was (6, 1, 3, 0).
-        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (5, 2, 2, 0), "{}", store.table());
+        assert_eq!((store.total("GET"), store.total("HEAD"), store.total("PUT"), store.total("LIST")), (4, 2, 2, 0), "{}", store.table());
         eprintln!("FORK totals: GET {} LIST {} PUT {} HEAD {} DELETE {}", store.total("GET"), store.total("LIST"), store.total("PUT"), store.total("HEAD"), store.total("DELETE"));
 
         // Re-attach on a node that does not hold the volume (a second router over the same store): the caller sends no `from`, so the source
@@ -5182,7 +5182,7 @@ mod tests {
             ublk_queues: None,
         };
         let pending = router
-            .create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None)
+            .create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None)
             .await
             .unwrap()
             .expect("a fork into a new name is deferred");
@@ -5220,7 +5220,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
         let inc = inc_hex(router.head_incarnation("vol1", "base").await.unwrap().expect("the held head"));
         let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
         let resp = request(&router, Method::PUT, &format!("/api/exports/child?intent=create&holder=1:1&class=instance&from_pool=base&from_inc={inc}"), Some(body)).await;
@@ -5282,7 +5282,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
         for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
@@ -5331,7 +5331,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
         gate.release.notify_one();
         assert_eq!(put.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE, "the export is in the map with its head Creating");
         drop(pending);
@@ -5362,7 +5362,7 @@ mod tests {
                 kind: None,
                 ublk_queues: None,
             };
-            let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None).await.unwrap().expect("deferred");
+            let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
             let guard = AttachGuard::new(&router, "vol1", "nbd", false, None, Some(pending));
             (router, guard)
         });
@@ -5513,10 +5513,34 @@ mod tests {
         assert_eq!(store.count("HEAD", "manifests/bases/ubuntu"), 0, "a base fork rechecks nothing:\n{}", store.table());
         assert_eq!(store.total("HEAD"), 0, "{}", store.table());
         // Pin the whole fork: the head is ONE PUT (was a Creating PUT then a Live CAS PUT) and it carries the definition (T4.1: no `export.json` PUT): 1 PUT,
-        // 0 HEAD, 0 LIST. The GETs are the index entry, the base manifest and the boot-set, each a conditional read of the base cache.
+        // 0 HEAD, 0 LIST. The GETs are the index entry (which carries the base's manifest, T1.9) and the boot-set, each a conditional read of the base cache.
         assert_eq!((store.total("HEAD"), store.total("PUT"), store.total("LIST")), (0, 1, 0), "a base fork is one PUT (the head, which holds the definition):\n{}", store.table());
         let resp = request(&router, Method::GET, "/api/exports/vm1", None).await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// DESIGN-v5.2 T1.9 / L11, T-COUNTS "create from a base ... R2": a create from a base reads the base's index entry (the manifest is inside it) and its
+    /// boot-set, and no object under `manifests/bases/` but the boot-set, on a cold node and on a warm one. Red when the create reads the base's manifest object.
+    #[tokio::test]
+    async fn a_create_from_a_base_reads_its_entry_and_its_boot_set_only() {
+        let store = Arc::new(CountingStore::default());
+        let warm = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        assert_eq!(request(&warm, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let seq = body_json(request(&warm, Method::POST, "/api/exports/golden/snapshot", None).await).await["sequence"].as_u64().unwrap();
+        let promote = format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#);
+        assert_eq!(request(&warm, Method::POST, "/api/exports/golden/promote-base", Some(&promote)).await.status(), StatusCode::OK);
+        let cold = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        for (label, router) in [("cold", &cold), ("warm", &warm), ("warm again", &warm)] {
+            store.reset();
+            let name = format!("v-{}", label.replace(' ', "-"));
+            let resp = request(router, Method::PUT, &format!("/api/exports/{name}"), Some(r#"{"size_gb": 0.01, "from": "image:ubuntu"}"#)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{label}:\n{}", store.table());
+            router.settle_boot_prefetch(&name).await;
+            assert_eq!(store.total("GET"), 2, "{label}: a create from a base is the entry and the boot-set, 2 GETs:\n{}", store.table());
+            assert_eq!(store.count("GET", "index/images/ubuntu"), 1, "{label}: the base's entry:\n{}", store.table());
+            assert_eq!(store.count("GET", "manifests/bases/ubuntu"), 1, "{label}: the boot-set is the only object read under manifests/bases/:\n{}", store.table());
+            assert_eq!(store.count("GET", "manifests/bases/ubuntu.boot-set"), 1, "{label}:\n{}", store.table());
+        }
     }
 
     /// A blank create is decided by `create_kernel::step(Req::Blank, ..)`: no recheck is needed, so the head is ONE create-only PUT and is born
@@ -5565,8 +5589,8 @@ mod tests {
         let seq = body_json(resp).await["sequence"].as_u64().unwrap();
         let resp = request(&router, Method::POST, "/api/exports/golden/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let base_key = store.seen.lock().unwrap().iter().rev().find(|(v, k)| *v == "PUT" && k.ends_with("manifests/bases/ubuntu")).map(|(_, k)| k.clone()).expect("the base PUT");
-        let path = object_store::path::Path::from(base_key.as_str());
+        // The base lives in its index entry (T1.9): the object that moves under a warm node is the entry.
+        let path = crate::block::registry::image_index_path("test", "ubuntu");
         let from = r#"{"size_gb": 0.01, "from": "image:ubuntu"}"#;
         for name in ["w0", "w1"] {
             let resp = request(&router, Method::PUT, &format!("/api/exports/{name}"), Some(from)).await;
@@ -5642,13 +5666,15 @@ mod tests {
     /// The purge lost its image-entry sweep GET (nothing writes `index/images/{volume}`: GET 2 -> 1; the one left is the head the slow path claims on). The
     /// HEAD of every purge row is the TEST store's conditional DELETE (`StoreCondDelete`: HEAD, compare, DELETE); production's S3 `If-Match` DELETE is one request.
     /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
+    /// T1.9 (the base's manifest inside its entry) moved "create from a base" and "ephemeral: create from a base" from GET 2 to GET 1: the entry is the one read
+    /// (with the boot-set's prefetch line a create from a base is 2 GETs, the design's R2).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
-        ("create from a base", (2, 0, 1, 0, 0, 0)),
+        ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
         ("fork of a live volume: cut + snapshot fork", (7, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
-        ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
@@ -5658,12 +5684,12 @@ mod tests {
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
     const BUDGET_COLD: &[(&str, Reqs)] = &[
-        ("create from a base", (2, 0, 1, 0, 0, 0)),
+        ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("cut, nothing dirty", (2, 1, 3, 0, 0, 0)),
         ("tag: a cut and a pointer", (6, 1, 4, 0, 0, 0)),
         ("fork of a live volume: cut + snapshot fork", (7, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
-        ("fork of a live volume: boot prefetch", (1, 0, 0, 0, 0, 0)),
+        ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
@@ -5778,12 +5804,12 @@ mod tests {
     /// deleter lacks the head's version): create from a blessed base, the boot prefetch, then a purge with no cut and no tag (the sandbox's writes
     /// never flush: there is no HTTP write path, and a clean volume writes nothing). Exact, warm and cold, like `BUDGET_WARM`.
     const EPHEMERAL_WARM: &[(&str, Reqs)] = &[
-        ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
+        ("ephemeral: create from a base", (1, 0, 1, 0, 0, 0)),
         ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("ephemeral: purge, never cut", (0, 1, 0, 0, 1, 0)),
     ];
     const EPHEMERAL_COLD: &[(&str, Reqs)] = &[
-        ("ephemeral: create from a base", (2, 0, 1, 0, 0, 0)),
+        ("ephemeral: create from a base", (1, 0, 1, 0, 0, 0)),
         ("ephemeral: boot prefetch", (1, 0, 0, 0, 0, 0)),
         ("ephemeral: purge, never cut", (0, 1, 0, 0, 1, 0)),
     ];

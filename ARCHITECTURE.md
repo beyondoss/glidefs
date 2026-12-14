@@ -184,7 +184,7 @@ Each pack is self-describing — the block index is a footer (trailer → index 
 ├── exports/{s3_prefix}/                         ← ContentStore root (shared by exports + bless)
 │   ├── h/{h}/{export_name}                      ← the volume's HEAD register (v5.1 s2): fence token, life, definition and the VolumeManifest GLVM (chunk_idx → [pack_ids]): inline on S3 and, on DynamoDB, up to 8 KB (`ddb_meta::INLINE_MAX`); above that the head names a spill (the `m/` object below). `{h}` = 4 hex of blake3(name). The ONLY place a volume's manifest lives
 │   ├── manifests/{tag_name}                     ← Named manifest tag (same format, arbitrary name)
-│   ├── manifests/bases/{image_name}             ← Blessed base image VolumeManifest (glidefs bless)
+│   ├── manifests/bases/{image_name}             ← Blessed base image VolumeManifest (glidefs bless): the publish/claim object and the collector's root. A create never reads it: the manifest is also inline in the base's `index/images/{name}.json` entry
 │   ├── snapshots/{export_name}/{sequence:020}   ← Versioned VolumeManifest (zero-padded sequence)
 │   ├── snapshot-owners/{export_name}/{owner}/{sequence:020}  ← empty marker: the owner's cut (written before the manifest)
 │   ├── m/{h}/{vol}/{inc}/{tok}/{seq:020}.{cid:016x}  ← a DynamoDB volume's manifest over 8 KB (the head's spill, layout v5.1 s2): PUT create-only BEFORE the head CAS that names it; a lost CAS leaves an orphan that `gc_pass` collects like a pack. The head object holds this key's text where an inline head holds the manifest (a seize moves `tok`, so the key cannot be re-derived). Never written on S3
@@ -433,8 +433,8 @@ router.create_export(config, fork_from="parent-vm")
     │
     ├── cut_for_fork("parent-vm")                  ← (a live volume only, CT 3.5) GET its head (Creating: SourceNotLive; not held here: SourceNotHeld), then a cut
     │                                                (`snapshot_export`): the fork continues as a fork of that snapshot, and the cut is deleted when the fork ends
-    ├── snapshot: its manifest object (never cached); a base: `BaseCache`,
-    │                                                one GET conditional on the cached ETag (304: cached bytes; `cache_kernel::serve`), the boot-set likewise
+    ├── snapshot: its manifest object (never cached); a base: its manifest came with the `image:` entry (`resolve_source` -> `BaseCache::image`:
+    │                                                one GET of `index/images/{name}.json` conditional on the cached ETag, 304: cached decode, `cache_kernel::serve`; no read of `manifests/bases/`), the boot-set likewise (T1.9)
     ├── VolumeManifest::deserialize()              ← parse binary GLVM
     ├── WriteCache::open_fresh_active(config)      ← empty SparseStateMap (all NotPresent)
     ├── HeadRegister::create("fork-vm", tok, life, def, manifest)   ← create-only PUT h/{h}/fork-vm; `create_kernel::step` picks `life`:
@@ -839,7 +839,7 @@ Ring buffer (4 entries) tracks recent chunk accesses. When 3+ consecutive chunks
 When a fork is created from a base manifest, the router spawns one background task (stored in `ExportState`, aborted on teardown) that warms the export in two bounded tiers (never pulling the whole image):
 
 1. **Index warm** — fetches this export's pack indices from its **own VolumeManifest** (the real chunk indices via `all_pack_ids`/`chunks.keys()`). One fetch per pack, so even a lazily-read tail block costs one S3 GET (data) instead of two (index + data). Same mechanism as startup `prefetch_chunk_metas`.
-2. **Data warm (the boot set)** — if the base was profiled, warms its *precise boot working set* so the guest's first reads are cache hits: an EROFS base carries a contiguous `prefetch_len` region (one range GET); a non-EROFS base carries a `bases/{name}.boot-set` sidecar (precise, coalesced, parallel — zero over-fetch). Bounded, so the lazy tail still demand-faults; the readahead window backstops anything the warm hasn't reached. Forks inherit by base name — profile once per base. See `glidefs/src/oci/ARCHITECTURE.md` → "Boot-set profiling". (`router.rs:create_export`, `write_cache/read.rs:prefetch_chunks`/`prefetch_data_range`/`prefetch_data_blocks`)
+2. **Data warm (the boot set)** — if the base was profiled, warms its *precise boot working set* so the guest's first reads are cache hits: an EROFS base carries a contiguous `prefetch_len` region (one range GET); a non-EROFS base carries a `bases/{name}.boot-set` sidecar (precise, coalesced, parallel — zero over-fetch). Bounded, so the lazy tail still demand-faults; the readahead window backstops anything the warm hasn't reached. Forks inherit by base name — profile once per base. Only a fork of a base asks for the sidecar: a fork of a snapshot or a volume names its source volume, no base, and reads none (it had asked for `bases/{volume}.boot-set`, always a 404). See `glidefs/src/oci/ARCHITECTURE.md` → "Boot-set profiling". (`router.rs:create_export`, `write_cache/read.rs:prefetch_chunks`/`prefetch_data_range`/`prefetch_data_blocks`)
 
 The legacy `.hot-set` (every non-zero block fed to a chunk-index API — a no-op past chunk 0, see `volume_manifest::block_index_is_not_chunk_index`) was removed; the boot set replaces it with a *bounded, profiled* working set that doesn't negate lazy loading.
 
@@ -939,7 +939,7 @@ basis for dead-node recovery: kill the node holding a mapping, the bytes stay ad
 | Index | Key | S3 location | Resolves a… | Written by |
 |-------|-----|-------------|-------------|------------|
 | **Volume** | volume name + the caller's pool | the head `{db_path}/exports/{pool}/h/{h}/{name}` | `volume:<name>` + `from_pool`/`from_inc` → `(pool, head)`; the fork cuts it (`cut_for_fork`, CT 3.5) | the create, a resize (`head.def`) |
-| **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})`; the entry stores its `kind` (`base` or `tag`, CT 3.12) and a read or write of an entry whose kind is not its manifest's (`bases/` prefix) is refused (`ImageEntry::check`); an entry with no `kind` is not read | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::index_image_entry`) |
+| **Image** | image name | `{db_path}/index/images/{name}.json` | `image:<name>` → `(pool, bases/{name})`; the entry stores its `kind` (`base` or `tag`, CT 3.12) and a read or write of an entry whose kind is not its manifest's (`bases/` prefix) is refused (`ImageEntry::check`); an entry with no `kind` is not read; a Base entry carries its base's manifest inline (`base_manifest`, base64, no trailer: a create is one GET of the entry, T1.9) and one without it is refused (a release before this one wrote none: the wipe re-blesses) | bless (HTTP + `glidefs bless` CLI) and `promote-base` (`index_image` / `registry::index_image_entry`) |
 | **Snapshot** | `{volume}@{seq}` | `{db_path}/index/snapshots/{id}.json` | `snapshot:<id>` → `(pool, volume, sequence)` | `snapshot_export` (`save_snapshot_entry`) |
 
 A create/fork request carries a logical `from` ref (`FromRef`, `block/registry.rs`); the

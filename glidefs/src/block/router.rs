@@ -1720,21 +1720,22 @@ impl ExportRouter {
         match from {
             FromRef::Blank => Ok(ResolvedSource::blank()),
             FromRef::Image(name) => {
-                let entry = self
-                    .load_image_entry(name)
-                    .await?
-                    .ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))?;
-                // Only a base is a create source: its manifest never changes. An entry that names anything else (a tag a release before this one
-                // indexed) is movable, so a retry could meet another manifest: refused, loud.
-                #[cfg(not(feature = "mut_tag_source_accepted"))]
-                if !entry.manifest.starts_with("bases/") {
-                    return Err(RouterError::InvalidFromRef(format!("image:{name} is a tag, not a base: a tag is not a create source")));
+                // One conditional GET of the entry: a base's manifest is inside it (T1.9), so the create reads nothing else of the base.
+                let path = self.index_image_path(name);
+                let found = self.base_cache.image(self.object_store.as_ref(), &path).await.map_err(|e| RouterError::Manifest(format!("image:{name}: {e}")))?;
+                match found.ok_or_else(|| RouterError::SourceNotFound(format!("image:{name}")))? {
+                    // Only a base is a create source: its manifest never changes. An entry that names anything else (a tag a release before this one
+                    // indexed) is movable, so a retry could meet another manifest: refused, loud.
+                    crate::block::base_cache::Image::Tag(_) if !cfg!(feature = "mut_tag_source_accepted") => {
+                        Err(RouterError::InvalidFromRef(format!("image:{name} is a tag, not a base: a tag is not a create source")))
+                    }
+                    crate::block::base_cache::Image::Tag(entry) => Ok(ResolvedSource { pool: Some(entry.pool), manifest_name: Some(entry.manifest), snapshot_sequence: None, base: None }),
+                    crate::block::base_cache::Image::Base(obj) => {
+                        let (pool, manifest) = (obj.get().entry.pool.clone(), obj.get().entry.manifest.clone());
+                        let version = obj.version().map(str::to_owned);
+                        Ok(ResolvedSource { pool: Some(pool), manifest_name: Some(manifest), snapshot_sequence: None, base: Some(StoreObject::new(Arc::clone(&obj.get().manifest), version)) })
+                    }
                 }
-                Ok(ResolvedSource {
-                    pool: Some(entry.pool),
-                    manifest_name: Some(entry.manifest),
-                    snapshot_sequence: None,
-                })
             }
             FromRef::Volume(name) => {
                 // A volume source is named by the caller's record of it, `{from_pool, from_inc}` (T4.12): glidefs never looks a name up. The
@@ -1754,6 +1755,7 @@ impl ExportRouter {
                     pool: Some(pool.to_string()),
                     manifest_name: Some(name.clone()),
                     snapshot_sequence: None,
+                    base: None,
                 })
             }
             FromRef::Snapshot(id) => {
@@ -1772,6 +1774,7 @@ impl ExportRouter {
                     pool: Some(entry.pool),
                     manifest_name: Some(entry.volume),
                     snapshot_sequence: Some((entry.inc, entry.sequence)),
+                    base: None,
                 })
             }
         }
@@ -2386,7 +2389,12 @@ impl ExportRouter {
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<(), RouterError> {
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, attempt, false, who).await.map(|_| ())
+        // A caller with no route (recovery, tests, the handoff) that names a base gets its manifest the way a route does: from the base's index entry.
+        let base = match manifest_name.and_then(|m| m.strip_prefix("bases/")) {
+            Some(image) => self.resolve_source(&FromRef::Image(image.to_string()), None).await?.base,
+            None => None,
+        };
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, base, attempt, false, who).await.map(|_| ())
     }
 
     /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
@@ -2398,10 +2406,11 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
+        base: Option<StoreObject<Arc<VolumeManifest>>>,
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, attempt, true, who).await
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, base, attempt, true, who).await
     }
 
     async fn create_export_with(
@@ -2410,13 +2419,14 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
+        base: Option<StoreObject<Arc<VolumeManifest>>>,
         attempt: Option<&UnsavedAttempt>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
         let mut cut = None;
-        let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, stamp, defer_live, who, &mut cut).await;
+        let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, base, stamp, defer_live, who, &mut cut).await;
         // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
         if let (Some(sequence), Some(source)) = (cut, manifest_name) {
             self.drop_fork_cut(source, sequence).await;
@@ -2431,6 +2441,7 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
+        base: Option<StoreObject<Arc<VolumeManifest>>>,
         stamp: Option<(u64, u64, u128)>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
@@ -2552,8 +2563,7 @@ impl ExportRouter {
             let t_manifest = Instant::now();
             // Every arm yields a `StoreObject`: what the store returned (or acknowledged, for a cached entry), never a manifest this node
             // holds alone. `fork_manifest` is the fork's only intake of it.
-            // A base's manifest is read through the node's `BaseCache`: one GET conditional on the cached ETag (304: the cached bytes, 200: the new
-            // ones), so the source read here is the store's answer at this moment. A snapshot, a tag and a volume are never cached.
+            // A base's manifest is the one its index entry carried (`resolve_source` read it through the node's `BaseCache`: one GET conditional on the cached ETag), so the source is the store's answer at this moment. A snapshot, a tag and a volume are never cached.
             if manifest_name != name.as_str() {
                 self.settle_owed_child(&content_store, &name).await?;
             }
@@ -2577,11 +2587,8 @@ impl ExportRouter {
                     }
                 }
             } else if is_base {
-                match self.base_cache.manifest(&content_store, manifest_name).await {
-                    Ok(Some(fetched)) => fetched,
-                    Ok(None) => return Err(RouterError::ManifestMissing(manifest_name.to_string())),
-                    Err(e) => return Err(RouterError::Manifest(format!("manifest '{}' fetch error: {}", manifest_name, e))),
-                }
+                // The base came with its index entry (`resolve_source`): a base is never read from `manifests/bases/` here.
+                base.ok_or_else(|| RouterError::ManifestMissing(manifest_name.to_string()))?
             } else {
                 // The volume's own manifest is its head's (DESIGN-v5.1 s2): read fresh, never cached. Only a reconstitute into the SAME name reads it
                 // (a copy of a head into itself, no hop); a fork into another name is a snapshot or a base, never a head's or a tag's manifest.
@@ -2949,8 +2956,9 @@ impl ExportRouter {
             let clean_cache_clone = Arc::clone(&clean_cache);
             let metrics_clone = Arc::clone(&metrics);
             let prefetch_len = volume_manifest.read().prefetch_len;
-            // The base name for the `.boot-set` sidecar (strip the bless prefix).
-            let boot_set_name = mname.strip_prefix("bases/").unwrap_or(mname).to_string();
+            // The base name for the `.boot-set` sidecar (strip the bless prefix). Only a base has one: a fork of a snapshot or a volume names its source
+            // volume, whose name is no base's, so there is nothing to ask the store for.
+            let boot_set_name = mname.strip_prefix("bases/").map(str::to_string);
             // The manifest's REAL chunk indices (NOT block indices — see
             // volume_manifest::block_index_is_not_chunk_index).
             let chunk_indices: Vec<u64> =
@@ -2965,12 +2973,15 @@ impl ExportRouter {
                 // including EROFS once its exact blocks are captured at bless. Fall
                 // back to the contiguous `[0, prefetch_len)` range warm for EROFS
                 // bases that carry only the reorder hint (no captured block list).
-                let boot_set = match base_cache.boot_set(&cs, &boot_set_name).await {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!("failed to fetch boot set: {e}");
-                        None
-                    }
+                let boot_set = match &boot_set_name {
+                    None => None,
+                    Some(n) => match base_cache.boot_set(&cs, n).await {
+                        Ok(d) => d,
+                        Err(e) => {
+                            warn!("failed to fetch boot set: {e}");
+                            None
+                        }
+                    },
                 };
                 if let Some(data) = boot_set {
                     match crate::block::manifest::deserialize_block_list(data.as_slice()) {
@@ -3441,7 +3452,7 @@ impl ExportRouter {
     /// A new tag is create-only; a retag is a replace of the entry; a tag never replaces a base (`promote_plan::index_plan`: `BaseConflict`).
     async fn point_tag_at(&self, tag: &str, pool: &str, vol: &str, inc: u128, sequence: u64) -> Result<(), RouterError> {
         let id = crate::block::registry::snapshot_id(vol, inc, sequence);
-        self.index_image(tag, pool, &format!("snap/{id}")).await
+        self.index_image(tag, pool, &format!("snap/{id}"), None).await
     }
 
     /// Promote a frozen snapshot of an export to a base manifest.
@@ -3552,7 +3563,7 @@ impl ExportRouter {
                     Ev::Recheck(fork_source_read(version.as_deref(), &now, head))
                 }
                 Act::IndexCas => {
-                    match self.index_image(base_name, &pool, &manifest_name).await {
+                    match self.index_image(base_name, &pool, &manifest_name, Some(&snapshot_manifest)).await {
                         Ok(()) => Ev::Ix(IxOut::Created),
                         Err(RouterError::BaseConflict(_)) => Ev::Ix(IxOut::Held(Idx::Other)),
                         Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::ObjectStore(
@@ -3614,8 +3625,11 @@ impl ExportRouter {
 
     /// Record (idempotently) an image-index entry mapping a logical image name to its physical `(pool, manifest)`. A failed write fails the
     /// call: a base whose `image:{name}` does not resolve is not published (the base bytes are durable and a retry re-registers).
-    async fn index_image(&self, name: &str, pool: &str, manifest: &str) -> Result<(), RouterError> {
-        let entry = ImageEntry::new(name, pool, manifest);
+    async fn index_image(&self, name: &str, pool: &str, manifest: &str, base_manifest: Option<&[u8]>) -> Result<(), RouterError> {
+        let entry = match base_manifest {
+            Some(bytes) => ImageEntry::with_base(name, pool, manifest, bytes.to_vec()),
+            None => ImageEntry::new(name, pool, manifest),
+        };
         let saved = crate::block::registry::index_image_entry(&self.object_store, &self.db_path, &entry).await.map_err(|e| match e {
             crate::block::registry::IndexError::Refused(n) => RouterError::BaseConflict(n),
             crate::block::registry::IndexError::Store(e) => RouterError::from(e),
@@ -4133,10 +4147,10 @@ impl ExportRouter {
             .serialize()
             .map_err(|e| RouterError::Manifest(e.to_string()))?;
         Self::bless_may_publish(name, &cache)?;
-        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
+        Self::publish_blessed_base(&content_store, name, &manifest_key, manifest_data.clone(), Some(cache.held_token().0)).await?;
         // Register the blessed image in the logical index so it is forkable by
         // `from: "image:<name>"` from any node.
-        self.index_image(name, s3_prefix, &manifest_key).await?;
+        self.index_image(name, s3_prefix, &manifest_key, Some(&manifest_data)).await?;
         if !boot_blocks.is_empty() {
             let data = crate::block::manifest::serialize_block_list(&boot_blocks);
             content_store.put_boot_set(name, data).await.map_err(RouterError::ContentStore)?;
@@ -8439,7 +8453,7 @@ mod tests {
         router.save_image_entry(&ImageEntry::new("old", "src", "old")).await.unwrap();
         let err = router.resolve_source(&FromRef::Image("old".into()), None).await.unwrap_err();
         assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
-        router.save_image_entry(&ImageEntry::new("b", "src", "bases/b")).await.unwrap();
+        router.save_image_entry(&ImageEntry::with_base("b", "src", "bases/b", crate::block::volume_manifest::VolumeManifest::new(1 << 20, 4096).serialize().unwrap())).await.unwrap();
         assert!(router.resolve_source(&FromRef::Image("b".into()), None).await.is_ok(), "a base is a source");
     }
 
@@ -8594,7 +8608,7 @@ mod tests {
         // A tag is no create source, and never replaces a base.
         let err = router.resolve_source(&FromRef::Image("rel".into()), None).await.unwrap_err();
         assert!(matches!(err, RouterError::InvalidFromRef(_)), "{err}");
-        router.save_image_entry(&ImageEntry::new("b", "src", "bases/b")).await.unwrap();
+        router.save_image_entry(&ImageEntry::with_base("b", "src", "bases/b", crate::block::volume_manifest::VolumeManifest::new(1 << 20, 4096).serialize().unwrap())).await.unwrap();
         let err = router.tag_export("src", "b").await.unwrap_err();
         assert!(matches!(err, RouterError::BaseConflict(_)), "{err}");
         assert_eq!(router.load_image_entry("b").await.unwrap().unwrap().manifest, "bases/b", "the base's entry is untouched");
@@ -10673,7 +10687,7 @@ mod tests {
             crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
         };
 
-        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, None, None).await.unwrap().expect("a fork into a new name is deferred");
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, None, None, None).await.unwrap().expect("a fork into a new name is deferred");
         assert!(router.is_going_live("child"), "the name is held from before the export is visible");
         assert!(router.get_handler("child").await.is_some(), "the export is in the map");
         assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");

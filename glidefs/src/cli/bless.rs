@@ -155,8 +155,9 @@ async fn register_image_index(
     name: &str,
     s3_prefix: &str,
     manifest_key: &str,
+    manifest: Vec<u8>,
 ) -> Result<()> {
-    let entry = crate::block::registry::ImageEntry::new(name, s3_prefix, manifest_key);
+    let entry = crate::block::registry::ImageEntry::with_base(name, s3_prefix, manifest_key, manifest);
     crate::block::registry::index_image_entry(object_store, db_path, &entry)
         .await
         .with_context(|| format!("image index entry for '{name}' not written (the base is published; re-run the bless to register it)"))
@@ -229,8 +230,9 @@ pub async fn run_bless(
 
     // --- Upload manifest as a base ---
     let manifest_key = format!("bases/{}", name);
-    publish_base(&content_store, &name, &manifest_key, volume_manifest.serialize()?, None).await?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
+    let manifest_data = volume_manifest.serialize()?;
+    publish_base(&content_store, &name, &manifest_key, manifest_data.clone(), None).await?;
+    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key, manifest_data).await?;
 
     let elapsed = start.elapsed();
 
@@ -464,8 +466,8 @@ pub async fn run_bless_oci(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data.clone(), Some(cache.held_token().0)).await?;
+    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key, manifest_data).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
     let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());
@@ -733,8 +735,8 @@ pub async fn run_bless_oci_erofs(
     let manifest_key = format!("bases/{}", name);
     let manifest_data = volume_manifest.read().serialize()?;
     crate::block::router::ExportRouter::bless_may_publish(&name, &cache)?;
-    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data, Some(cache.held_token().0)).await?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key).await?;
+    let manifest_etag = publish_base(&content_store, &name, &manifest_key, manifest_data.clone(), Some(cache.held_token().0)).await?;
+    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key, manifest_data).await?;
 
     // The entrypoint to profile (image default, overridable via GLIDEFS_PROFILE_CMD).
     let (mut argv, env, workdir) = crate::oci::boot_set::run_command(&resolved.config());

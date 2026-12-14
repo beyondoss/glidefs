@@ -86,6 +86,8 @@ pub struct ResolvedSource {
     pub manifest_name: Option<String>,
     /// `(inc, sequence)` of the snapshot, when forking from one.
     pub snapshot_sequence: Option<(u128, u64)>,
+    /// The base's manifest, read with its index entry (`image:` only): the fork reads nothing else of the base.
+    pub base: Option<crate::block::content_store::StoreObject<std::sync::Arc<crate::block::volume_manifest::VolumeManifest>>>,
 }
 
 impl ResolvedSource {
@@ -95,6 +97,7 @@ impl ResolvedSource {
             pool: None,
             manifest_name: None,
             snapshot_sequence: None,
+            base: None,
         }
     }
 }
@@ -113,6 +116,25 @@ pub struct ImageEntry {
     /// What the entry is (CT 3.12): stored, never inferred by a reader. An entry whose kind disagrees with its manifest is refused
     /// ([`ImageEntry::check`]).
     pub kind: ImageKind,
+    /// A Base entry carries its base's manifest (T1.9, L11): a create reads the entry and the boot-set and never `manifests/bases/`. The bytes are the
+    /// manifest's own, without the trailer. A Tag entry carries none.
+    #[serde(default, with = "inline_serde", skip_serializing_if = "Option::is_none")]
+    pub base_manifest: Option<Vec<u8>>,
+}
+
+/// The inline manifest in an entry's JSON: standard base64.
+mod inline_serde {
+    use base64::Engine as _;
+    pub fn serialize<S: serde::Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(b) => s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(b)),
+            None => s.serialize_none(),
+        }
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let t = <Option<String> as serde::Deserialize>::deserialize(d)?;
+        t.map(|t| base64::engine::general_purpose::STANDARD.decode(t).map_err(serde::de::Error::custom)).transpose()
+    }
 }
 
 /// The kind of an image-index entry: a blessed or promoted base (`manifests/bases/...`, immortal) or a tag (a pointer a retag moves).
@@ -133,7 +155,12 @@ impl ImageKind {
 impl ImageEntry {
     /// A new entry: its kind is the manifest's.
     pub fn new(name: &str, pool: &str, manifest: &str) -> Self {
-        Self { name: name.to_string(), pool: pool.to_string(), manifest: manifest.to_string(), kind: ImageKind::of_manifest(manifest) }
+        Self { name: name.to_string(), pool: pool.to_string(), manifest: manifest.to_string(), kind: ImageKind::of_manifest(manifest), base_manifest: None }
+    }
+
+    /// A Base entry: it carries the base's manifest bytes (no trailer).
+    pub fn with_base(name: &str, pool: &str, manifest: &str, manifest_bytes: Vec<u8>) -> Self {
+        Self { base_manifest: Some(manifest_bytes), ..Self::new(name, pool, manifest) }
     }
 
     /// Refuse (loud) an entry whose stored kind is not the kind its manifest has: neither a read nor a write acts on it.
@@ -141,6 +168,10 @@ impl ImageEntry {
         let want = ImageKind::of_manifest(&self.manifest);
         if self.kind != want && !cfg!(feature = "mut_image_kind_unchecked") {
             return Err(format!("image index entry '{}' is kind {:?} but its manifest '{}' is a {:?}", self.name, self.kind, self.manifest, want));
+        }
+        // A base's manifest is inside its entry (clean break: an entry from before it is refused, loud; the release wipe re-blesses the bases).
+        if (self.kind == ImageKind::Base) != self.base_manifest.is_some() && !cfg!(feature = "mut_image_kind_unchecked") {
+            return Err(format!("image index entry '{}' is kind {:?} {} an inline manifest", self.name, self.kind, if self.base_manifest.is_some() { "but carries" } else { "and has no" }));
         }
         Ok(())
     }
@@ -271,7 +302,7 @@ mod tests {
     use super::*;
 
     fn entry(pool: &str, manifest: &str) -> ImageEntry {
-        ImageEntry::new("ubuntu", pool, manifest)
+        ImageEntry::with_base("ubuntu", pool, manifest, vec![1, 2, 3])
     }
 
     /// T1.1: the bless CLI registers through `index_plan`: a bless of a name into another pool, or another manifest, is refused and the entry still
@@ -286,14 +317,14 @@ mod tests {
         let held = crate::block::content_store::get_json_object::<ImageEntry>(store.as_ref(), &image_index_path("db", "ubuntu")).await.unwrap().unwrap();
         assert_eq!(held.get().pool, "poolA", "image:ubuntu was repointed");
         // Liveness partner of the refusal: a bless under a new name is registered.
-        let other = ImageEntry::new("debian", "poolB", "bases/debian");
+        let other = ImageEntry::with_base("debian", "poolB", "bases/debian", vec![4]);
         index_image_entry(&store, "db", &other).await.expect("a free name is created");
     }
 
     /// CT 3.12 refusal: an entry whose kind is not its manifest's is refused. Red under `mut_image_kind_unchecked`.
     #[test]
     fn an_image_entry_of_the_wrong_kind_is_refused() {
-        let mut e = ImageEntry::new("ubuntu", "pool", "bases/ubuntu");
+        let mut e = ImageEntry::with_base("ubuntu", "pool", "bases/ubuntu", vec![1]);
         e.kind = ImageKind::Tag;
         assert!(e.check().is_err(), "a Tag entry naming a bases/ manifest is refused");
         let mut t = ImageEntry::new("vol", "pool", "vol");
@@ -301,14 +332,25 @@ mod tests {
         assert!(t.check().is_err(), "a Base entry naming a tag manifest is refused");
     }
 
+    /// T1.9: a Base entry without its inline manifest is refused (an entry from before the manifest moved in), and a Tag entry that carries one is too.
+    /// Red under `mut_image_kind_unchecked`.
+    #[test]
+    fn a_base_entry_without_its_manifest_is_refused() {
+        assert!(ImageEntry::new("ubuntu", "pool", "bases/ubuntu").check().is_err(), "a Base entry with no inline manifest is refused");
+        let mut t = ImageEntry::new("vol", "pool", "vol");
+        t.base_manifest = Some(vec![1]);
+        assert!(t.check().is_err(), "a Tag entry carrying a manifest is refused");
+    }
+
     /// Liveness partner of the refusal: an entry made by `new` is never refused, for either kind, and its kind survives the stored JSON.
     #[test]
     fn a_well_formed_image_entry_of_either_kind_is_accepted_and_round_trips() {
         for m in ["bases/ubuntu", "ubuntu", "snap/a@3"] {
-            let e = ImageEntry::new("n", "pool", m);
+            let e = if m.starts_with("bases/") { ImageEntry::with_base("n", "pool", m, vec![9, 8, 7]) } else { ImageEntry::new("n", "pool", m) };
             e.check().expect("a well-formed entry passes");
             let back: ImageEntry = serde_json::from_slice(&serde_json::to_vec(&e).unwrap()).unwrap();
             assert_eq!(back.kind, ImageKind::of_manifest(m));
+            assert_eq!(back.base_manifest, e.base_manifest, "the inline manifest survives the stored JSON");
             assert!(serde_json::to_string(&e).unwrap().contains(if m.starts_with("bases/") { "\"base\"" } else { "\"tag\"" }));
         }
         assert!(serde_json::from_str::<ImageEntry>(r#"{"name":"n","pool":"p","manifest":"bases/n"}"#).is_err(), "an entry with no kind field is not read");
