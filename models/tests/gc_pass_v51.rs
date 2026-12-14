@@ -18,7 +18,7 @@ fn trace(p: Path<<v51::V51 as Model>::State, Act>) -> Vec<String> {
 }
 
 fn green(name: &str, m: v51::V51) {
-    let c = m.checker().threads(8).spawn_bfs().join();
+    let c = m.checker().threads(8).spawn_dfs().join();
     println!("{name}: {} unique states, {} generated", c.unique_state_count(), c.state_count());
     for (prop, p) in c.discoveries() {
         panic!("{name}: {prop} is violated:\n{}", trace(p).join("\n"));

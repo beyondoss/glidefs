@@ -27,7 +27,7 @@ fn trace(p: Path<<gc::Gc as Model>::State, Act>) -> Vec<String> {
 }
 
 fn green(name: &str, m: gc::Gc) {
-    let c = m.checker().threads(8).spawn_bfs().join();
+    let c = m.checker().threads(8).spawn_dfs().join();
     println!("{name}: {} unique states, {} generated", c.unique_state_count(), c.state_count());
     for (prop, p) in c.discoveries() {
         panic!("{name}: {prop} is violated: {:#?}", trace(p));
@@ -35,7 +35,7 @@ fn green(name: &str, m: gc::Gc) {
 }
 
 fn red(name: &str, m: gc::Gc) {
-    let c = m.checker().threads(8).spawn_bfs().join();
+    let c = m.checker().threads(8).spawn_dfs().join();
     println!("{name}: {} unique states, {} generated", c.unique_state_count(), c.state_count());
     let found = c.discovery(P1).unwrap_or_else(|| panic!("{name}: expected a loss, none found"));
     let steps = trace(found);

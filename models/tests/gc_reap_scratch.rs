@@ -31,7 +31,7 @@ fn a_fork_whose_child_head_is_reaped_fails_visibly_and_loses_no_pack() {
                 probe.store(true, Ordering::Relaxed);
             }
         })
-        .spawn_bfs()
+        .spawn_dfs()
         .join();
     println!("slow fork reaped: {} unique states", c.unique_state_count());
     for (prop, p) in c.discoveries() {
@@ -42,7 +42,7 @@ fn a_fork_whose_child_head_is_reaped_fails_visibly_and_loses_no_pack() {
 
 #[test]
 fn a_young_creating_head_is_never_reaped() {
-    let c = v51::young_fork_not_reaped().checker().threads(8).spawn_bfs().join();
+    let c = v51::young_fork_not_reaped().checker().threads(8).spawn_dfs().join();
     println!("young fork: {} unique states", c.unique_state_count());
     for (prop, p) in c.discoveries() {
         panic!("{prop} is violated:\n{}", trace(p).join("\n"));
@@ -54,7 +54,7 @@ fn gc_trace(p: Path<<gc::Gc as Model>::State, Act>) -> Vec<String> {
 }
 
 fn bless_run(last: u8, gate: Gate) -> (usize, Vec<(&'static str, Vec<String>)>) {
-    let c = gc::bless_against_collector(last, gate).checker().threads(8).spawn_bfs().join();
+    let c = gc::bless_against_collector(last, gate).checker().threads(8).spawn_dfs().join();
     let found = c.discoveries().into_iter().map(|(n, p)| (n, gc_trace(p))).collect();
     (c.unique_state_count(), found)
 }
@@ -94,7 +94,7 @@ fn a_bless_publish_that_lands_after_the_margin_is_refused_and_no_base_names_the_
                     probe.store(true, Ordering::Relaxed);
                 }
             })
-            .spawn_bfs()
+            .spawn_dfs()
             .join();
         println!("bless {gate:?}, clock to 4: {} unique states", c.unique_state_count());
         for (prop, p) in c.discoveries() {

@@ -65,7 +65,8 @@ jobs:
           workspaces: ". -> target"
       # The models drive the real kernels. `bug_repro_*` tests pass while today's collector still loses the pack they name.
       - name: Test (glidefs-models)
-        run: cargo test -p glidefs-models --profile ci
+        # One test at a time: each explores up to ~150M states on 8 threads, and the sum of several in one process does not fit the runner.
+        run: cargo test -p glidefs-models --profile ci -- --test-threads=1
 
   vm-init:
     name: VM profiling initramfs
