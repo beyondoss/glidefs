@@ -666,20 +666,20 @@ async fn create_or_attach_volume(
 
     // An attach never creates (T4.5): its pool is the caller's (or its source's), the head there must exist and be the caller's incarnation.
     // Absent is `lineage_lost`; a stale record is 409.
-    let resolved = if intent == Intent::Attach {
+    let (resolved, admitted) = if intent == Intent::Attach {
         let pool = match req_pool.clone().or_else(|| source.as_ref().ok().and_then(|s| s.pool.clone())) {
             Some(p) => p,
             None => return error_response(StatusCode::BAD_REQUEST, "missing_pool: an attach names the pool of the volume's record"),
         };
         match router.admit_record_def(name, &pool, req_inc).await {
-            Ok(Some(def)) if def.s3_prefix() == pool => Some(def),
+            Ok(Some((def, read))) if def.s3_prefix() == pool => (Some(def), Some(read)),
             Ok(Some(_)) => return record_error(name, RouterError::StaleRecord(name.to_string())),
             Ok(None) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("attach of '{name}': the export is in the map but was not found there")),
             Err(RouterError::ExportNotFound(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: no head of '{name}' in pool '{pool}'")),
             Err(e) => return record_error(name, e),
         }
     } else {
-        None
+        (None, None)
     };
     // A create's pool is its source's; naming another is refused, never silently overridden (T4.2).
     if intent == Intent::Create
@@ -763,7 +763,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, fork_base, attempt.as_ref(), Some(who))
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone() }, attempt.as_ref(), Some(who))
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 
@@ -788,7 +788,7 @@ async fn create_or_attach_volume(
             // data packs, so there is nothing to orphan — this is what prevents
             // the at-sync orphaned-packs data loss. (0,0) is Grant only
             // against an unfenced volume.
-            match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
+            match router.enforce_attach_fence_on(name, my_gen, my_lease, Some(who), admitted).await {
                 Ok(crate::block::fence::Fence::Grant) => {}
                 Ok(crate::block::fence::Fence::Reject) => {
                     attach.finish();
@@ -2107,6 +2107,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_take_back_failed_total Deletes of an object whose PUT errored (so it may have landed) that failed too; the key stays owed and is retried");
                 let _ = writeln!(output, "# TYPE glidefs_take_back_failed_total counter");
                 let _ = writeln!(output, "glidefs_take_back_failed_total {}", crate::block::content_store::take_backs_failed());
+                let _ = writeln!(output, "# HELP glidefs_snapshot_index_create_reread_total Snapshot index entries whose create-only PUT was refused or unanswered and so took the HEAD and read-back");
+                let _ = writeln!(output, "# TYPE glidefs_snapshot_index_create_reread_total counter");
+                let _ = writeln!(output, "glidefs_snapshot_index_create_reread_total {}", crate::block::content_store::snapshot_index_create_rereads());
                 let _ = writeln!(output, "# HELP glidefs_slot_lost_unreadable_total Writers fenced because the stored manifest of a slot-lost commit could not be read");
                 let _ = writeln!(output, "# TYPE glidefs_slot_lost_unreadable_total counter");
                 let _ = writeln!(output, "glidefs_slot_lost_unreadable_total {}", crate::block::content_store::slot_lost_unreadable());
@@ -5182,7 +5185,7 @@ mod tests {
             ublk_queues: None,
         };
         let pending = router
-            .create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None)
+            .create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), Default::default(), None, None)
             .await
             .unwrap()
             .expect("a fork into a new name is deferred");
@@ -5220,7 +5223,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), Default::default(), None, None).await.unwrap().expect("deferred");
         let inc = inc_hex(router.head_incarnation("vol1", "base").await.unwrap().expect("the held head"));
         let body = r#"{"size_gb": 0.01, "from": "volume:vol1"}"#;
         let resp = request(&router, Method::PUT, &format!("/api/exports/child?intent=create&holder=1:1&class=instance&from_pool=base&from_inc={inc}"), Some(body)).await;
@@ -5282,7 +5285,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), Default::default(), None, None).await.unwrap().expect("deferred");
         for (m, uri) in [(Method::GET, "/api/exports/base/snapshots/vol1"), (Method::HEAD, "/api/manifests/vol1/other"), (Method::HEAD, "/api/manifests/vol1/bases/other"), (Method::GET, "/api/bless/vol1/other")] {
             let resp = request(&router, m.clone(), uri, None).await;
             assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{m} {uri}: the held name is not in the volume-name position");
@@ -5331,7 +5334,7 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
+        let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), Default::default(), None, None).await.unwrap().expect("deferred");
         gate.release.notify_one();
         assert_eq!(put.await.unwrap(), StatusCode::SERVICE_UNAVAILABLE, "the export is in the map with its head Creating");
         drop(pending);
@@ -5362,7 +5365,7 @@ mod tests {
                 kind: None,
                 ublk_queues: None,
             };
-            let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), None, None, None).await.unwrap().expect("deferred");
+            let pending = router.create_export_deferred(config, false, Some("base"), Some((router.export_inc("base").unwrap(), snap.sequence)), Default::default(), None, None).await.unwrap().expect("deferred");
             let guard = AttachGuard::new(&router, "vol1", "nbd", false, None, Some(pending));
             (router, guard)
         });
@@ -5542,6 +5545,94 @@ mod tests {
             assert_eq!(store.count("GET", "manifests/bases/ubuntu.boot-set"), 1, "{label}:\n{}", store.table());
         }
     }
+
+
+    /// DESIGN-v5.2 T-COUNTS, the three ops a sandbox's life has besides create-from-a-base: a fork from a snapshot (`W2 R6 D1`, +R1 when the deleter does
+    /// not hold the head), an attach of an existing head on another node (`R1 W1`) and a deep sleep's owned cut (`W3 R1`, +W1 owner marker). Exact counts on
+    /// the in-memory store (the test store's conditional DELETE is HEAD + DELETE; S3's is one request). Heads are S3 objects here: on DynamoDB each head
+    /// GET or PUT is the same count of MetaStore calls.
+    ///
+    /// The fork's reads: the snapshot's index entry (it carries the pool), the source head (the Creating check), the snapshot object, the tomb and the
+    /// recheck's HEAD of the snapshot, the recheck's source head. A fork of a snapshot has no boot-set to prefetch (only a base has one). The attach is
+    /// the route's one head read: the create and the fence decide on it. The cut reads the head once (its recheck) and writes the index entry create-only.
+    #[tokio::test]
+    async fn request_budget_snapshot_fork_attach_and_deep_sleep_cut() {
+        let store = Arc::new(CountingStore::default());
+        let a = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        let b = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        assert_eq!(request(&a, Method::PUT, "/api/exports/golden", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let mut got: Vec<(&'static str, Reqs)> = Vec::new();
+        let op = |got: &mut Vec<(&'static str, Reqs)>, label: &'static str| {
+            got.push((label, reqs_of(&store)));
+            store.reset();
+        };
+        // Deep sleep's cut: owned, nothing dirty.
+        store.reset();
+        let resp = request(&a, Method::POST, "/api/exports/golden/snapshot", Some(r#"{"owner": "sleep-1"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{}", store.table());
+        let id = body_json(resp).await["snapshot_id"].as_str().unwrap().to_string();
+        op(&mut got, "deep sleep cut (owned), nothing dirty");
+        // A fork from that snapshot on the source's node, then on another node.
+        let from = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{id}", "generation": 2, "lease_revision": 1}}"#);
+        for (node, kid, create, prefetch, purge) in [
+            (&a, "kid-a", "fork from a snapshot: create", "fork from a snapshot: boot prefetch", "fork from a snapshot: purge, held"),
+            (&b, "kid-b", "fork from a snapshot, another node: create", "fork from a snapshot, another node: boot prefetch", "fork from a snapshot, another node: purge, held"),
+        ] {
+            store.reset();
+            let resp = request(node, Method::PUT, &format!("/api/exports/{kid}"), Some(&from)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{}", store.table());
+            node.settle_boot_prefetch(kid).await;
+            let pre = store.take_boot_prefetch();
+            op(&mut got, create);
+            got.push((prefetch, pre));
+            let resp = request(node, Method::DELETE, &format!("/api/exports/{kid}?purge=true&generation=2&lease_revision=1"), None).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{}", store.table());
+            op(&mut got, purge);
+        }
+        // A purge by a node that does not hold the head: it reads the head first.
+        assert_eq!(request(&a, Method::PUT, "/api/exports/kid-c", Some(&from)).await.status(), StatusCode::CREATED);
+        let pool = a.get_export_info("kid-c").await.unwrap().pool;
+        let inc = inc_hex(a.head_incarnation("kid-c", &pool).await.unwrap().unwrap());
+        store.reset();
+        let resp = request(&b, Method::DELETE, &format!("/api/exports/kid-c?purge=true&generation=2&lease_revision=1&pool={pool}&inc={inc}"), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{}", store.table());
+        op(&mut got, "fork from a snapshot: purge, not held");
+        // Attach on another node: after a clean detach on A, and while A still holds the head.
+        let q = |pool: &str, inc: &str| format!("intent=attach&pool={pool}&inc={inc}&holder=2:1&class=instance");
+        let at = r#"{"size_gb": 0.01, "generation": 2, "lease_revision": 1}"#;
+        assert_eq!(request(&a, Method::PUT, "/api/exports/sleeper", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await.status(), StatusCode::CREATED);
+        assert_eq!(request(&a, Method::DELETE, "/api/exports/sleeper", None).await.status(), StatusCode::OK);
+        let inc = inc_hex(a.head_incarnation("sleeper", "sleeper").await.unwrap().unwrap());
+        store.reset();
+        let resp = request(&b, Method::PUT, &format!("/api/exports/sleeper?{}", q("sleeper", &inc)), Some(at)).await;
+        assert!(resp.status().is_success(), "{}", store.table());
+        b.settle_boot_prefetch("sleeper").await;
+        let pre = store.take_boot_prefetch();
+        op(&mut got, "attach on another node, after a clean detach");
+        got.push(("attach on another node: boot prefetch", pre));
+        assert_eq!(request(&a, Method::PUT, "/api/exports/held", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await.status(), StatusCode::CREATED);
+        let inc = inc_hex(a.head_incarnation("held", "held").await.unwrap().unwrap());
+        store.reset();
+        let resp = request(&b, Method::PUT, &format!("/api/exports/held?{}", q("held", &inc)), Some(at)).await;
+        assert!(resp.status().is_success(), "{}", store.table());
+        op(&mut got, "attach on another node, the old holder still holds it");
+        let moved = check_budget("snapshot fork, attach, deep sleep cut", &got, PATHS_BUDGET);
+        assert!(moved.is_empty(), "the request budget of the snapshot fork, the attach and the deep sleep cut moved:\n{}", moved.join("\n"));
+    }
+
+    const PATHS_BUDGET: &[(&str, Reqs)] = &[
+        ("deep sleep cut (owned), nothing dirty", (1, 0, 4, 0, 0, 0)),
+        ("fork from a snapshot: create", (4, 2, 2, 0, 0, 0)),
+        ("fork from a snapshot: boot prefetch", (0, 0, 0, 0, 0, 0)),
+        ("fork from a snapshot: purge, held", (0, 1, 0, 0, 1, 0)),
+        ("fork from a snapshot, another node: create", (4, 2, 2, 0, 0, 0)),
+        ("fork from a snapshot, another node: boot prefetch", (0, 0, 0, 0, 0, 0)),
+        ("fork from a snapshot, another node: purge, held", (0, 1, 0, 0, 1, 0)),
+        ("fork from a snapshot: purge, not held", (1, 1, 0, 0, 1, 0)),
+        ("attach on another node, after a clean detach", (1, 0, 1, 0, 0, 0)),
+        ("attach on another node: boot prefetch", (0, 0, 0, 0, 0, 0)),
+        ("attach on another node, the old holder still holds it", (1, 0, 1, 0, 0, 0)),
+    ];
 
     /// A blank create is decided by `create_kernel::step(Req::Blank, ..)`: no recheck is needed, so the head is ONE create-only PUT and is born
     /// `Live` (a `Creating` head is never served and nothing completes a blank one). Red under `mut_blank_bypasses_step`.

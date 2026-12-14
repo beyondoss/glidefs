@@ -627,6 +627,15 @@ pub struct ContentStore {
 /// Take-back DELETEs that failed (process-wide, `glidefs_take_back_failed_total`): each one left a key owed, never dropped.
 static TAKE_BACKS_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Snapshot index entries whose create-only PUT was refused or unanswered and so took the HEAD and read-back (process-wide,
+/// `glidefs_snapshot_index_create_reread_total`): a retry that met its own landed write, or a 5xx that landed. Rare; a rate is a store in trouble.
+static SNAPSHOT_INDEX_CREATE_REREAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total snapshot index creates that were read back since start.
+pub fn snapshot_index_create_rereads() -> u64 {
+    SNAPSHOT_INDEX_CREATE_REREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Writers fenced because a `SlotLost` stored manifest could not be read (process-wide, `glidefs_slot_lost_unreadable_total`).
 static SLOT_LOST_UNREADABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -778,12 +787,12 @@ impl ContentStore {
 
     /// Attach an existing head at `held`.
     pub async fn attach_head(&self, name: &str, held: u128) -> Result<crate::head::HeadHandle, crate::head::Error> {
-        self.attach_head_as(name, held, None).await
+        self.attach_head_as(name, held, None, None).await
     }
 
     /// [`Self::attach_head`] as `who` (an API attach, T4.14 r17): the head is written when the token rose or its holder is not `who`.
-    pub async fn attach_head_as(&self, name: &str, held: u128, who: Option<crate::head::Holder>) -> Result<crate::head::HeadHandle, crate::head::Error> {
-        let handle = self.heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?.attach_on(name, held, None, who).await?;
+    pub async fn attach_head_as(&self, name: &str, held: u128, who: Option<crate::head::Holder>, first: Option<crate::head::Read>) -> Result<crate::head::HeadHandle, crate::head::Error> {
+        let handle = self.heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?.attach_on(name, held, first, who).await?;
         Ok(handle)
     }
 
@@ -1678,7 +1687,16 @@ impl ContentStore {
         let path = crate::block::registry::snapshot_index_path(db_path, &entry.id)
             .ok_or(ContentStoreError::PurgeIncomplete("a snapshot index entry's id is not {volume}@{inc}@{sequence}"))?;
         let json = serde_json::to_vec(entry).map_err(|e| ContentStoreError::Undecodable(e.to_string()))?;
-        put_json_guarded(self.object_store.as_ref(), &path, json).await
+        // A cut's slot is its own: the entry is a create-only PUT (DESIGN-v5.2 T-COUNTS "cut": W3, no HEAD). Only a refused or unanswered create (a retry
+        // that meets its own landed write, a 5xx that landed) takes the HEAD and the read-back of `put_json_guarded`, which fails loudly on another's bytes.
+        match put_json_create(self.object_store.as_ref(), &path, json.clone()).await {
+            Ok(()) => Ok(()),
+            Err(first) => {
+                SNAPSHOT_INDEX_CREATE_REREAD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(path = %path, error = %first, "the snapshot's index entry create was not acknowledged: reading it back (glidefs_snapshot_index_create_reread_total)");
+                put_json_guarded(self.object_store.as_ref(), &path, json).await
+            }
+        }
     }
 
     /// Whether the snapshot's index entry `D/ix/...` is in the store (a HEAD): a snapshot with an entry passed its cut's recheck.

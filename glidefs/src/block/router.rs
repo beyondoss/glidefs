@@ -501,6 +501,15 @@ pub struct HeldHead {
     pub written: bool,
 }
 
+/// What the route already read for a create or an attach, so the create does not read it again.
+#[derive(Default)]
+pub struct Intake {
+    /// The base's manifest, read with its index entry (`resolve_source`): a base fork reads nothing else of the base.
+    pub base: Option<StoreObject<Arc<VolumeManifest>>>,
+    /// The head an attach of an existing volume was admitted on (`admit_record_def`).
+    pub head: Option<crate::head::Read>,
+}
+
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
 /// once that is acknowledged (`attach_kernel::attach_fate`). Holds the name in `going_live` until dropped.
 pub struct PendingLive {
@@ -1495,6 +1504,18 @@ impl ExportRouter {
         Ok(self.recorded_lineage(name, pool).await?.0)
     }
 
+    /// [`Self::recorded_source`] for a volume this node holds: the writer holds the head it last wrote (`HeadHandle::current`), and its definition is the
+    /// one the lineage record needs, so a cut reads no head for it (its own recheck is the cut's one read of the head). A cache with no handle reads.
+    async fn held_source(&self, cache: &WriteCache<Active>, name: &str, pool: &str) -> Result<Option<String>, RouterError> {
+        match cache.head_handle() {
+            Some(handle) => {
+                let (_, body) = handle.current().await;
+                Ok(serde_json::from_slice::<ExportConfig>(&body.def)?.source)
+            }
+            None => self.recorded_source(name, pool).await,
+        }
+    }
+
     /// [`Self::recorded_source`] and the kind the definition records ([`ExportConfig::kind`]), from the one read: a call that rewrites the
     /// definition (a resize) carries both.
     async fn recorded_lineage(&self, name: &str, pool: &str) -> Result<(Option<String>, Option<crate::config::ExportKind>), RouterError> {
@@ -1562,11 +1583,12 @@ impl ExportRouter {
 
     /// [`Self::admit_record`] for an attach of a volume not in the map, which also takes the definition from the head the check read
     /// (`head.def`, T4.1): one read answers both, there is no second object to ask. `None` is an export attached here.
-    pub async fn admit_record_def(&self, name: &str, pool: &str, inc: Option<u128>) -> Result<Option<ExportConfig>, RouterError> {
+    /// The head read comes back with it: the create and the fence that follow decide on that read, so an attach of an existing head is one GET.
+    pub async fn admit_record_def(&self, name: &str, pool: &str, inc: Option<u128>) -> Result<Option<(ExportConfig, crate::head::Read)>, RouterError> {
         self.admit_record_inner(name, pool, inc, true).await
     }
 
-    async fn admit_record_inner(&self, name: &str, pool: &str, inc: Option<u128>, want_def: bool) -> Result<Option<ExportConfig>, RouterError> {
+    async fn admit_record_inner(&self, name: &str, pool: &str, inc: Option<u128>, want_def: bool) -> Result<Option<(ExportConfig, crate::head::Read)>, RouterError> {
         validate_export_name(name)?;
         if let Some(entry) = self.exports.get(name) {
             let s = entry.value();
@@ -1577,7 +1599,7 @@ impl ExportRouter {
             None => Err(RouterError::ExportNotFound(name.to_string())),
             Some(r) if inc.is_some_and(|i| r.head().inc != i) => Err(RouterError::StaleRecord(name.to_string())),
             Some(r) if r.head().life == crate::head::HeadLife::Purging => Err(RouterError::PurgeRunning(name.to_string())),
-            Some(r) if want_def => Ok(Some(serde_json::from_slice(&r.body.def)?)),
+            Some(r) if want_def => Ok(Some((serde_json::from_slice(&r.body.def)?, r))),
             Some(_) => Ok(None),
         }
     }
@@ -1596,6 +1618,19 @@ impl ExportRouter {
         my_gen: u64,
         my_lease: u64,
         who: Option<crate::head::Holder>,
+    ) -> Result<crate::block::fence::Fence, RouterError> {
+        self.enforce_attach_fence_on(name, my_gen, my_lease, who, None).await
+    }
+
+    /// [`Self::enforce_attach_fence`] on a head read the caller made (`first`: `admit_record_def`'s): the decision and the seize use it with no second GET.
+    /// A head that moved since is a refused CAS, and the attach reads again and decides again (`HeadRegister::attach_on`).
+    pub async fn enforce_attach_fence_on(
+        &self,
+        name: &str,
+        my_gen: u64,
+        my_lease: u64,
+        who: Option<crate::head::Holder>,
+        first: Option<crate::head::Read>,
     ) -> Result<crate::block::fence::Fence, RouterError> {
         use crate::block::fence::Fence;
         self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Attach)?;
@@ -1625,7 +1660,7 @@ impl ExportRouter {
                 return Ok(Fence::Grant);
             }
         }
-        match content_store.attach_head_as(name, held, who).await {
+        match content_store.attach_head_as(name, held, who, first).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
@@ -2389,7 +2424,7 @@ impl ExportRouter {
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<(), RouterError> {
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, None, attempt, false, who).await.map(|_| ())
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake::default(), attempt, false, who).await.map(|_| ())
     }
 
     /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
@@ -2401,11 +2436,11 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
-        base: Option<StoreObject<Arc<VolumeManifest>>>,
+        intake: Intake,
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, base, attempt, true, who).await
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, intake, attempt, true, who).await
     }
 
     async fn create_export_with(
@@ -2414,14 +2449,14 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
-        base: Option<StoreObject<Arc<VolumeManifest>>>,
+        intake: Intake,
         attempt: Option<&UnsavedAttempt>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
         let mut cut = None;
-        let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, base, stamp, defer_live, who, &mut cut).await;
+        let made = self.create_export_cutting(config, readonly, manifest_name, snapshot_sequence, intake, stamp, defer_live, who, &mut cut).await;
         // A fork of a live volume cut its source for the copy (`cut_for_fork`); the cut goes with the fork, made or not.
         if let (Some(sequence), Some(source)) = (cut, manifest_name) {
             self.drop_fork_cut(source, sequence).await;
@@ -2436,7 +2471,7 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
-        base: Option<StoreObject<Arc<VolumeManifest>>>,
+        intake: Intake,
         stamp: Option<(u64, u64, u128)>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
@@ -2583,7 +2618,7 @@ impl ExportRouter {
                 }
             } else if is_base {
                 // The base came with its index entry (`resolve_source`): a base is never read from `manifests/bases/` here.
-                base.ok_or_else(|| RouterError::ManifestMissing(manifest_name.to_string()))?
+                intake.base.ok_or_else(|| RouterError::ManifestMissing(manifest_name.to_string()))?
             } else {
                 // The volume's own manifest is its head's (DESIGN-v5.1 s2): read fresh, never cached. Only a reconstitute into the SAME name reads it
                 // (a copy of a head into itself, no hop); a fork into another name is a snapshot or a base, never a head's or a tag's manifest.
@@ -2688,7 +2723,7 @@ impl ExportRouter {
                         // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
-                        content_store.attach_head_as(&name, tok, who).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                        content_store.attach_head_as(&name, tok, who, None).await.map_err(|e| RouterError::ContentStore(e.into()))?
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -2777,13 +2812,17 @@ impl ExportRouter {
             // error, corruption), we MUST fail rather than start with an empty manifest: the first commit would then replace the real one and
             // lose every block reference.
             let heads = content_store.heads()?;
-            let stored = heads.read(&name).await.map_err(|e| match e {
-                // The head names an `m/` that is gone (s9.6): the disk's block map is lost. Never start blank.
-                crate::head::Error::LineageLost => RouterError::LineageLost { name: name.clone(), source_ref: config.source.clone().unwrap_or_default() },
-                e => RouterError::Manifest(format!(
-                    "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
-                )),
-            })?;
+            // An attach's route already read the head (`admit_record_def`): that read is this one, so the attach is one GET.
+            let stored = match intake.head {
+                Some(read) => Some(read),
+                None => heads.read(&name).await.map_err(|e| match e {
+                    // The head names an `m/` that is gone (s9.6): the disk's block map is lost. Never start blank.
+                    crate::head::Error::LineageLost => RouterError::LineageLost { name: name.clone(), source_ref: config.source.clone().unwrap_or_default() },
+                    e => RouterError::Manifest(format!(
+                        "failed to load head for '{name}': {e} — refusing to start with empty manifest (would overwrite existing data on first flush)"
+                    )),
+                })?,
+            };
             seen_inc = stored.as_ref().map(|r| r.head().inc);
             let stored_vm = match &stored {
                 Some(read) => {
@@ -3342,7 +3381,7 @@ impl ExportRouter {
                 inc: 0,
                 sequence: 0,
                 label: tag.map(|t| t.to_string()),
-                parent: self.recorded_source(name, &pool).await?,
+                parent: self.held_source(&cache, name, &pool).await?,
             },
         };
         info!("Taking snapshot of export '{}'...", name);
@@ -10682,7 +10721,7 @@ mod tests {
             crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
         };
 
-        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, None, None, None).await.unwrap().expect("a fork into a new name is deferred");
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, Default::default(), None, None).await.unwrap().expect("a fork into a new name is deferred");
         assert!(router.is_going_live("child"), "the name is held from before the export is visible");
         assert!(router.get_handler("child").await.is_some(), "the export is in the map");
         assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");
