@@ -361,6 +361,21 @@ impl<T> StoreObject<T> {
     }
 }
 
+/// GET `path` with `If-None-Match: etag` when `etag` is given (the store compares against its own ETag): 304 is [`Conditional::NotModified`].
+pub async fn get_conditional(store: &dyn ObjectStore, path: &ObjectPath, etag: Option<&str>) -> Result<Conditional, ContentStoreError> {
+    let opts = object_store::GetOptions { if_none_match: etag.map(str::to_owned), ..Default::default() };
+    match store.get_opts(path, opts).await {
+        Err(object_store::Error::NotModified { .. }) => Ok(Conditional::NotModified),
+        Ok(response) => {
+            let etag = response.meta.e_tag.clone();
+            let bytes = response.bytes().await?;
+            Ok(Conditional::Body(bytes.to_vec(), etag))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(Conditional::Absent),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// What a HEAD of a manifest object returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreHead {
@@ -1402,26 +1417,14 @@ impl ContentStore {
     pub async fn get_if_none_match(&self, key: &str, etag: Option<&str>) -> Result<Conditional, ContentStoreError> {
         self.check_circuit()?;
         let path = ObjectPath::from(format!("{}/{}", self.base_path, key));
-        let opts = object_store::GetOptions { if_none_match: etag.map(str::to_owned), ..Default::default() };
-        let result = self.object_store.get_opts(&path, opts).await;
-        match result {
-            Err(object_store::Error::NotModified { .. }) => {
-                self.record_s3_result(&Ok::<(), object_store::Error>(()));
-                Ok(Conditional::NotModified)
-            }
-            result => {
-                self.record_s3_result(&result);
-                match result {
-                    Ok(response) => {
-                        let etag = response.meta.e_tag.clone();
-                        let bytes = response.bytes().await?;
-                        Ok(Conditional::Body(bytes.to_vec(), etag))
-                    }
-                    Err(object_store::Error::NotFound { .. }) => Ok(Conditional::Absent),
-                    Err(e) => Err(e.into()),
-                }
+        let result = get_conditional(self.object_store.as_ref(), &path, etag).await;
+        if let Some(cb) = &self.circuit_breaker {
+            match &result {
+                Err(ContentStoreError::ObjectStore(e)) if is_connectivity_error(e) => cb.record_failure(),
+                _ => cb.record_success(), // NotFound/NotModified/Precondition = S3 is reachable
             }
         }
+        result
     }
 
     async fn head_key(&self, key: String) -> Result<StoreHead, ContentStoreError> {
