@@ -1342,7 +1342,8 @@ async fn handoff_during_snapshot_crh() {
     let export_name = &body[name_start..name_start + name_end];
 
     // Fire snapshot API call (returns 202 Accepted, snapshot runs async).
-    let snapshot_url = format!("/api/exports/{export_name}/snapshot");
+    let record = p.record(export_name).await.unwrap().expect("the export is listed");
+    let snapshot_url = format!("/api/exports/{export_name}/snapshot?{record}");
     let snapshot_handle = {
         let p_addr = p.api_addr;
         let url = snapshot_url.clone();
@@ -1499,15 +1500,32 @@ impl DaemonHandle {
 
     async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
         let (code, body) = self
-            .api("PUT", &format!("/api/exports/{name}?intent=create"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
+            .api("PUT", &format!("/api/exports/{name}?{CREATE_QUERY}"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
             .await?;
         anyhow::ensure!(code == 200 || code == 201, "PUT {name}: HTTP {code}: {body}");
         device_of(&body)
     }
 
+    /// The export as the daemon lists it, or `None` if the daemon serves no such export. The list is
+    /// the one route that takes no record, so it is how a test learns an export's record.
+    async fn listed(&self, name: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        let (code, body) = self.api("GET", "/api/exports", None).await?;
+        anyhow::ensure!(code == 200, "GET /api/exports: HTTP {code}: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+        let exports = v["exports"].as_array().ok_or_else(|| anyhow::anyhow!("no exports array in {body}"))?;
+        Ok(exports.iter().find(|e| e["name"] == name).cloned())
+    }
+
+    /// The caller's record of an export (`pool=..&inc=..`), which every name-addressed route but the PUT
+    /// takes (T4.12); `None` if the daemon serves no such export.
+    async fn record(&self, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.listed(name).await?.map(|e| record_query(&e)).transpose()?)
+    }
+
     /// The export's device, or `None` if the daemon has no such export.
     async fn volume_device(&self, name: &str) -> anyhow::Result<Option<PathBuf>> {
-        let (code, body) = self.api("GET", &format!("/api/exports/{name}"), None).await?;
+        let Some(record) = self.record(name).await? else { return Ok(None) };
+        let (code, body) = self.api("GET", &format!("/api/exports/{name}?{record}"), None).await?;
         match code {
             404 => Ok(None),
             200 => Ok(Some(device_of(&body)?)),
@@ -1515,8 +1533,10 @@ impl DaemonHandle {
         }
     }
 
+    /// Purge the export. One the daemon no longer serves is already gone (the 404 of an absent export).
     async fn delete_volume(&self, name: &str) -> anyhow::Result<()> {
-        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true"), None).await?;
+        let Some(record) = self.record(name).await? else { return Ok(()) };
+        let (code, body) = self.api("DELETE", &format!("/api/exports/{name}?purge=true&{record}"), None).await?;
         anyhow::ensure!(code == 200 || code == 404, "DELETE {name}: HTTP {code}: {body}");
         Ok(())
     }
@@ -1531,6 +1551,17 @@ impl DaemonHandle {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         anyhow::bail!("API not answering after {timeout:?}")
+    }
+}
+
+/// A PUT's query: it creates (the intent), and names the node and incarnation holding the volume and its class.
+const CREATE_QUERY: &str = "intent=create&holder=1:1&class=instance";
+
+/// The record query of a listed export: its pool and incarnation.
+fn record_query(export: &serde_json::Value) -> anyhow::Result<String> {
+    match (export["pool"].as_str(), export["inc"].as_str()) {
+        (Some(pool), Some(inc)) => Ok(format!("pool={pool}&inc={inc}")),
+        _ => anyhow::bail!("no pool/inc in listed export {export}"),
     }
 }
 
@@ -1679,13 +1710,14 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
     wait_for(&pause.join("s_pause_before_ready.reached"), Duration::from_secs(120), "successor to hold the export set").await?;
 
     let url = |n: &str| format!("http://{}/api/exports/{n}", p.api_addr);
+    let doomed_record = p.record("doomed").await?.ok_or_else(|| anyhow::anyhow!("doomed is not listed"))?;
     let mut create = tokio::process::Command::new("curl")
         .args(["--silent", "--max-time", "120", "-X", "PUT", "-H", "Content-Type: application/json"])
-        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &format!("{}?intent=create", url("late"))])
+        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &format!("{}?{CREATE_QUERY}", url("late"))])
         .stdout(Stdio::null())
         .spawn()?;
     let mut remove = tokio::process::Command::new("curl")
-        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true", url("doomed"))])
+        .args(["--silent", "--max-time", "120", "-X", "DELETE", &format!("{}?purge=true&{doomed_record}", url("doomed"))])
         .stdout(Stdio::null())
         .spawn()?;
     tokio::time::sleep(Duration::from_secs(3)).await;

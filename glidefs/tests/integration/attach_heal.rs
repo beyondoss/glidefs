@@ -177,7 +177,7 @@ mod ublk {
 
         let req = Request::builder()
             .method(Method::PUT)
-            .uri(format!("/api/exports/{name}"))
+            .uri(format!("/api/exports/{name}?intent=create&holder=1:1&class=instance"))
             .body(Full::new(Bytes::from(format!(r#"{{"size_gb": {put_size_gb}, "transport": "ublk"}}"#))))
             .unwrap();
         let resp = glidefs::block::api::handle_request_for_test(Arc::clone(&router), req).await.unwrap();
