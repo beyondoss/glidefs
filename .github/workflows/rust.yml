@@ -30,7 +30,7 @@ jobs:
       # musl-gcc + cpio let build.rs bake the boot-set profiling initramfs
       # (oci/sandbox/vm_init/init.c) instead of emitting an empty placeholder.
       - name: Install initramfs toolchain
-        run: sudo apt-get update && sudo apt-get install -y musl-tools cpio
+        run: .github/scripts/apt-update.sh && sudo apt-get install -y musl-tools cpio
       - name: Clippy (ext4, oci-registry, oci-distribution)
         run: cargo clippy -p ext4 -p oci-registry -p oci-distribution --tests
       - name: Clippy (glidefs)
@@ -48,7 +48,7 @@ jobs:
         with:
           workspaces: ". -> target"
       - name: Install initramfs toolchain
-        run: sudo apt-get update && sudo apt-get install -y musl-tools cpio
+        run: .github/scripts/apt-update.sh && sudo apt-get install -y musl-tools cpio
       - name: Test (ext4, oci-registry, oci-distribution)
         run: cargo test -p ext4 -p oci-registry -p oci-distribution --verbose
       - name: Test (glidefs)
@@ -74,7 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install initramfs toolchain
-        run: sudo apt-get update && sudo apt-get install -y musl-tools cpio
+        run: .github/scripts/apt-update.sh && sudo apt-get install -y musl-tools cpio
       # Build the Firecracker boot-set-profiling init (static musl PID 1) the same
       # way build.rs does, and assert the cpio is non-empty and contains /init.
       # This keeps init.c compiling + packable; a broken init would fail CI here
@@ -151,7 +151,7 @@ jobs:
           workspaces: ". -> target"
       - name: Install kernel modules + build deps
         run: |
-          sudo apt-get update
+          .github/scripts/apt-update.sh
           sudo apt-get install -y build-essential fio
           # A runner kernel newer than the archive has no modules-extra package yet; its own modules are used.
           sudo apt-get install -y linux-modules-extra-$(uname -r) || echo "no linux-modules-extra-$(uname -r); using the kernel's own modules"
@@ -279,7 +279,7 @@ jobs:
           shared-key: "ublk-${{ matrix.transport }}"
       - name: Install kernel modules + fio
         run: |
-          sudo apt-get update
+          .github/scripts/apt-update.sh
           sudo apt-get install -y fio
           # A runner kernel newer than the archive has no modules-extra package yet; its own modules are used.
           sudo apt-get install -y linux-modules-extra-$(uname -r) || echo "no linux-modules-extra-$(uname -r); using the kernel's own modules"
@@ -397,7 +397,7 @@ jobs:
           shared-key: "kernel-devices-${{ matrix.transport }}"
       - name: Install kernel modules + fio
         run: |
-          sudo apt-get update
+          .github/scripts/apt-update.sh
           sudo apt-get install -y fio
           # A runner kernel newer than the archive has no modules-extra package yet; its own modules are used.
           sudo apt-get install -y linux-modules-extra-$(uname -r) || echo "no linux-modules-extra-$(uname -r); using the kernel's own modules"
