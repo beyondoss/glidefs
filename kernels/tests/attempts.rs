@@ -76,7 +76,7 @@ fn the_drain_backoff_doubles_to_its_cap_and_stays() {
 #[test]
 fn a_zero_copy_write_is_given_up_on_only_at_its_deadline() {
     for deadline in [1u64, 100, 10_000] {
-        for waited in [0, 1, deadline / 2, deadline - 1] {
+        for waited in [0, deadline / 2, deadline - 1] {
             assert_eq!(zc_refused_next(waited, deadline), Next::Again, "waited {waited} of {deadline}");
         }
         for waited in [deadline, deadline + 1, u64::MAX] {
