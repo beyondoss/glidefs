@@ -518,8 +518,6 @@ impl ExportConfig {
 
 impl NbdConfig {
     pub const DEFAULT_BLOCK_SIZE: usize = 128 * 1024;
-    pub const DEFAULT_DEVICE_SIZE_GB: f64 = 100.0;
-    pub const DEFAULT_DEVICE_NAME: &'static str = "glidefs";
 
     pub fn block_size(&self) -> usize {
         self.block_size.unwrap_or(Self::DEFAULT_BLOCK_SIZE)
@@ -630,20 +628,9 @@ impl NbdConfig {
             }];
         }
 
-        // Default: single export with default values
-        vec![ExportConfig {
-            name: Self::DEFAULT_DEVICE_NAME.to_string(),
-            size_gb: Self::DEFAULT_DEVICE_SIZE_GB,
-            s3_prefix: None,
-            block_size: None,
-            flush_threshold: None,
-            flush_mode: None,
-            transport: None,
-            compaction_cooldown: None,
-            source: None,
-            kind: None,
-            ublk_queues: None,
-        }]
+        // No static export: exports are created through the API or discovered from S3. A phantom default would be created at
+        // every start, and a v5.2 create must name its holder, so it would fail forever.
+        Vec::new()
     }
 }
 
@@ -1022,6 +1009,13 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    /// A config naming no export has none: the daemon creates none at start (a phantom `glidefs` export 503'd every 30 s on a v5.2 node).
+    #[test]
+    fn no_configured_export_means_no_static_export() {
+        let nbd: NbdConfig = toml::from_str("").expect("an empty [servers.nbd] parses");
+        assert!(nbd.get_exports().is_empty());
+    }
+
     use super::*;
     use std::env;
     use tempfile::NamedTempFile;
