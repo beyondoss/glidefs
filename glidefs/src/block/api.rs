@@ -5545,13 +5545,13 @@ mod tests {
 
 
     /// DESIGN-v5.2 T-COUNTS, the three ops a sandbox's life has besides create-from-a-base: a fork from a snapshot (`W2 R6 D1`; a purge by a node that does not
-    /// hold the head is R2, admission's read and the gate's: `expect_ver` makes it one, an existing cost this test pins, not one this change adds), an attach of an existing head on another node (`R1 W1`) and a deep sleep's owned cut (`W4 R1 H1 L1`: the owner marker, the snapshot, its index entry and the commit; the retry check and the owner list). Exact counts on
+    /// hold the head is R2, admission's read and the gate's: `expect_ver` makes it one, an existing cost this test pins, not one this change adds), an attach of an existing head on another node (`R1 W1`) and a deep sleep's owned cut (`W4 R1 H2 L1`: the owner marker, the snapshot, its index entry and the commit; the retry check, the index entry's HEAD and the owner list). Exact counts on
     /// the in-memory store (the test store's conditional DELETE is HEAD + DELETE; S3's is one request). Heads are S3 objects here: on DynamoDB each head
     /// GET or PUT is the same count of MetaStore calls.
     ///
     /// The fork's reads: the snapshot's index entry (it carries the pool), the source head (the Creating check), the snapshot object, the tomb and the
     /// recheck's HEAD of the snapshot, the recheck's source head. A fork of a snapshot has no boot-set to prefetch (only a base has one). The attach is
-    /// the route's one head read: the create and the fence decide on it. The cut reads the head once (its recheck) and writes the index entry create-only.
+    /// the route's one head read: the create and the fence decide on it. The cut reads the head once (its recheck).
     #[tokio::test]
     async fn request_budget_snapshot_fork_attach_and_deep_sleep_cut() {
         let store = Arc::new(CountingStore::default());
@@ -5618,7 +5618,7 @@ mod tests {
     }
 
     const PATHS_BUDGET: &[(&str, Reqs)] = &[
-        ("deep sleep cut (owned), nothing dirty", (1, 1, 4, 1, 0, 0)),
+        ("deep sleep cut (owned), nothing dirty", (1, 2, 4, 1, 0, 0)),
         ("fork from a snapshot: create", (4, 2, 2, 0, 0, 0)),
         ("fork from a snapshot: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("fork from a snapshot: purge, held", (0, 1, 0, 0, 1, 0)),
@@ -5759,9 +5759,9 @@ mod tests {
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 0, 3, 0, 0, 0)),
-        ("tag: a cut and a pointer", (5, 0, 4, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (6, 2, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
+        ("cut, nothing dirty", (1, 1, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (5, 1, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (6, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
         ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
@@ -5774,9 +5774,9 @@ mod tests {
     const BUDGET_COLD: &[(&str, Reqs)] = &[
         ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
-        ("cut, nothing dirty", (1, 0, 3, 0, 0, 0)),
-        ("tag: a cut and a pointer", (5, 0, 4, 0, 0, 0)),
-        ("fork of a live volume: cut + snapshot fork", (6, 2, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
+        ("cut, nothing dirty", (1, 1, 3, 0, 0, 0)),
+        ("tag: a cut and a pointer", (5, 1, 4, 0, 0, 0)),
+        ("fork of a live volume: cut + snapshot fork", (6, 3, 6, 1, 1, 0)), // T4.1: no export.json GET or definition PUT
         ("fork of a live volume: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
