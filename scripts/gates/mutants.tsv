@@ -457,7 +457,7 @@ mut_zc3_slot_wait_proceeds	y	kernels	-
 mut_zc4_slot_wait_ignores_deadline	y	kernels	-
 mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
-mut_zc7_evict_refusal_spins	y	glidefs:an_evicted_zc_write_pauses_between_refusals	-
+mut_zc7_evict_refusal_spins	y	kernels	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
 mut_create_adopts_purging	-	glidefs:a_create_onto_a_purging_head_is_retry_later	-
