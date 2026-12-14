@@ -246,11 +246,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
     // Load static exports from config.
     let exports = nbd_config.get_exports();
-    if exports.is_empty() && discovered_count == 0 && router.withheld_count() == 0 {
-        return Err(anyhow::anyhow!(
-            "No exports configured or discovered. Add exports to your config file or use the API to create them."
-        ));
-    }
+    // A node with no static and no discovered export is valid: exports are created through the API.
 
     {
         use futures::stream::{self, StreamExt};
