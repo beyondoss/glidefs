@@ -508,3 +508,46 @@ async fn test_gc_with_in_flight_multipart_upload() {
         "in-flight pack should still exist on S3 after GC with grace period"
     );
 }
+
+/// A promoted base ends in an attempt trailer: the collector must read the base's manifest past it, reach a verdict on the `p/` pass and delete the dead pack.
+/// (Mutant `mut_gc_manifest_unsplit`: the trailer is left on, the decode fails with a CRC mismatch, every pack is kept and the pass has no verdict.)
+#[tokio::test]
+async fn test_gc_collects_with_a_promoted_base_present() {
+    use glidefs::block::base_trailer::{Source, derived_nonce};
+    use glidefs::block::content_store::BaseCreate;
+    use glidefs::block::write_cache::compact;
+
+    let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = TempDir::new().unwrap();
+    let (cache, cs, pack_index_cache, volume_manifest, cc, _m) = create_test_cache(&dir, "vm1", Arc::clone(&s3) as _).await;
+
+    // Two flushes make packs A and B; compaction leaves [C] (C is B's id), so A is dead.
+    for seed in [1, 2] {
+        write_blocks(&cache, 0, 3, seed, cc.as_ref());
+        cache.flush_to_s3(&cs, &pack_index_cache, &volume_manifest).await.unwrap();
+    }
+    let stale = volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
+    assert_eq!(stale.len(), 2);
+    let blocks_per_chunk = volume_manifest.read().blocks_per_chunk();
+    let compact_cc: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(glidefs::block::cache::SimpleBlockCache::new(64 * 1024 * 1024));
+    compact::compact_chunk(0, &stale, blocks_per_chunk, &cs, &pack_index_cache, &volume_manifest, &compact_cc, &compact::test_namer("test"))
+        .await
+        .unwrap();
+    cache.sync_manifest(&cs, &volume_manifest).await.unwrap();
+
+    // Promote the manifest to a base: its stored object is the manifest and a trailer.
+    let manifest = volume_manifest.read().serialize().unwrap();
+    let nonce = derived_nonce("pool", "bases/img", "r1");
+    let source = Source { vol: "vm1".into(), inc: 1, seq: 1 };
+    assert!(matches!(cs.create_base("bases/img", &manifest, &nonce, &source).await.unwrap(), BaseCreate::Landed(_)));
+
+    let mut state = new_gc_state_for_test();
+    let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 10000, false).await.unwrap();
+    assert_eq!(report.manifest_errors(), 0, "the base's manifest must decode");
+    assert_eq!(report.pass_no_verdict(), 0, "the p/ pass must reach a verdict");
+    assert!(report.pass_packs_deleted() >= 1, "the dead pack is deleted, got {}", report.pass_packs_deleted());
+    let live = volume_manifest.read().chunk_pack_ids(0).unwrap().to_vec();
+    for p in &live {
+        assert!(super::pack_on_s3(&cs, p, 0).await, "a live pack must survive");
+    }
+}

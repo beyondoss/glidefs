@@ -637,7 +637,15 @@ impl VolumeManifest {
         Ok(buf)
     }
 
-    /// Deserialize from binary GLVM format.
+    /// Decode an object read from the store as it was stored: a promoted base's attempt trailer (`base_trailer`) is taken off first, a plain
+    /// manifest has none. Every reader of raw object bytes calls this; `deserialize` refuses trailing bytes, so it is for bytes already known
+    /// to be a manifest alone (`ContentStore::get_manifest` output, a head's body, a serialize round trip).
+    pub fn deserialize_stored(stored: &[u8]) -> Result<Self, VolumeManifestError> {
+        let manifest = if cfg!(feature = "mut_gc_manifest_unsplit") { stored } else { super::base_trailer::split(stored).0 };
+        Self::deserialize(manifest)
+    }
+
+    /// Deserialize from binary GLVM format (a manifest alone: see `deserialize_stored` for bytes read from the store).
     pub fn deserialize(data: &[u8]) -> Result<Self, VolumeManifestError> {
         if data.len() < GLVM_HEADER_SIZE + 4 {
             return Err(VolumeManifestError::TooShort);
