@@ -4444,10 +4444,11 @@ mod tests {
     /// refuses): the only plain decodes left read `get_manifest` output (already split) and a head's body.
     #[test]
     fn raw_store_bytes_are_decoded_with_the_trailer_taken_off() {
-        let src = include_str!("gc.rs");
-        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
-        assert_eq!(prod.matches("VolumeManifest::deserialize(").count(), 2, "a raw object decode in gc.rs must be deserialize_stored");
-        assert!(prod.contains("VolumeManifest::deserialize(&data) {\n                            Ok(vm) => (Some((vm.generation"), "the one over get_manifest output");
+        let prod = |src: &'static str| src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(prod(include_str!("gc.rs")).matches("VolumeManifest::deserialize(").count(), 2, "gc.rs: a raw object decode must be deserialize_stored");
+        assert!(prod(include_str!("gc.rs")).contains("VolumeManifest::deserialize(&data) {\n                            Ok(vm) => (Some((vm.generation"), "the one over get_manifest output");
+        assert_eq!(prod(include_str!("gc/pass.rs")).matches("VolumeManifest::deserialize(").count(), 1, "pass.rs: only the head body decodes plain");
+        assert!(prod(include_str!("gc/pass.rs")).contains("VolumeManifest::deserialize(&r.body.manifest)"));
     }
 
     /// Collector tokens are unique and rising, so claim keys of different collectors never collide.

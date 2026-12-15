@@ -450,7 +450,7 @@ fn take_slot(budget: &AtomicUsize) -> bool {
 
 /// A decoded manifest object, or `Undecodable`.
 fn manifest_dec(bytes: &[u8], base: &str, make: impl FnOnce(Vec<Vec<u8>>) -> Dec) -> Dec {
-    match VolumeManifest::deserialize(bytes) {
+    match VolumeManifest::deserialize_stored(bytes) {
         Ok(vm) => make(names_of(&vm, base)),
         Err(_) => Dec::Undecodable,
     }
