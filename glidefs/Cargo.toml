@@ -214,6 +214,8 @@ mut_gc_claim_delete_uncounted = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
 mut_gc_unparsed_manifest_reclaims = []
+# A manifest read from the store is decoded without taking a promoted base's trailer off first (`VolumeManifest::deserialize_stored`).
+mut_gc_manifest_unsplit = []
 mut_gc_index_failure_uncounted = []
 # The total-wipe guard (`gc_pass::total_wipe`) is dropped: a pool with packs and an empty head register is judged and its packs deleted.
 mut_gc_total_wipe_unguarded = []

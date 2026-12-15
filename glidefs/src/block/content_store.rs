@@ -163,7 +163,7 @@ const SCRATCH_PUBLISH_BUDGET: std::time::Duration = std::time::Duration::from_mi
 
 /// A base's content for comparison: its fence stamp (generation and lease, which a bless takes) is not content.
 fn base_content(bytes: &[u8]) -> Vec<u8> {
-    match VolumeManifest::deserialize(bytes) {
+    match VolumeManifest::deserialize_stored(bytes) {
         Ok(mut vm) => {
             vm.generation = 0;
             vm.lease_revision = 0;
@@ -884,7 +884,7 @@ impl ContentStore {
                 Err(e @ (object_store::Error::Precondition { .. } | object_store::Error::AlreadyExists { .. })) => {
                     let (store, store_etag, store_token) = match self.get_bless_slot(name).await? {
                         Some((bytes, etag)) => {
-                            let token = VolumeManifest::deserialize(&bytes)
+                            let token = VolumeManifest::deserialize_stored(&bytes)
                                 .map(|vm| glidefs_kernels::fence_kernel::compose_token(vm.generation, vm.lease_revision))
                                 .unwrap_or(0);
                             (Some(bytes), etag, token)
@@ -926,7 +926,7 @@ impl ContentStore {
                             };
                         }
                         Resolution::Fenced => {
-                            let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize(b).ok());
+                            let vm = store.as_deref().and_then(|b| VolumeManifest::deserialize_stored(b).ok());
                             return Err(ContentStoreError::ManifestFenced {
                                 generation: vm.as_ref().map_or(0, |v| v.generation),
                                 lease_revision: vm.as_ref().map_or(0, |v| v.lease_revision),

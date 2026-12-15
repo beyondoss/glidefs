@@ -1972,7 +1972,7 @@ async fn read_manifest(
     if crate::block::base_trailer::claim_token(&data).is_some() {
         return Ok(Some(Vec::new()));
     }
-    match VolumeManifest::deserialize(&data) {
+    match VolumeManifest::deserialize_stored(&data) {
         Ok(vm) => Ok(Some(vm.chunk_packs())),
         Err(e) => Err(anyhow::anyhow!("failed to parse volume manifest {}: {}", name, e)),
     }
@@ -2339,7 +2339,7 @@ async fn scan_snapshots(
                     .bytes()
                     .await
                     .map_err(|e| anyhow::anyhow!("failed to read snapshot manifest {} bytes: {}", path, e))?;
-                let vm = VolumeManifest::deserialize(&data).map_err(|e| anyhow::anyhow!("corrupt snapshot manifest {}: {}", path, e))?;
+                let vm = VolumeManifest::deserialize_stored(&data).map_err(|e| anyhow::anyhow!("corrupt snapshot manifest {}: {}", path, e))?;
                 Ok(Some(vm.chunk_packs()))
             }
         })
@@ -4438,6 +4438,17 @@ mod tests {
         let (_, stats) = reconcile_oci_blobs(&s3, "test/exports/pfx", &GcState::default(), Duration::ZERO, &AtomicUsize::new(100), false).await.unwrap();
         assert_eq!((stats.oci_blobs_deleted, stats.token_collisions, stats.claims_failed, stats.claims_undeleted), (1, 0, 0, 0));
         assert!(s3.list(Some(&ObjectPath::from(format!("{oci}/claims/")))).next().await.is_none(), "no blob claim is left");
+    }
+
+    /// Every manifest the collector decodes from raw store bytes goes through `deserialize_stored` (a promoted base ends in a trailer the plain decoder
+    /// refuses): the only plain decodes left read `get_manifest` output (already split) and a head's body.
+    #[test]
+    fn raw_store_bytes_are_decoded_with_the_trailer_taken_off() {
+        let prod = |src: &'static str| src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(prod(include_str!("gc.rs")).matches("VolumeManifest::deserialize(").count(), 2, "gc.rs: a raw object decode must be deserialize_stored");
+        assert!(prod(include_str!("gc.rs")).contains("VolumeManifest::deserialize(&data) {\n                            Ok(vm) => (Some((vm.generation"), "the one over get_manifest output");
+        assert_eq!(prod(include_str!("gc/pass.rs")).matches("VolumeManifest::deserialize(").count(), 1, "pass.rs: only the head body decodes plain");
+        assert!(prod(include_str!("gc/pass.rs")).contains("VolumeManifest::deserialize(&r.body.manifest)"));
     }
 
     /// Collector tokens are unique and rising, so claim keys of different collectors never collide.
