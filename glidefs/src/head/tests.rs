@@ -21,6 +21,8 @@ struct Mem {
     restored: Mutex<bool>,
     /// Writes (create, put_if, delete_if) that reached the store.
     writes: Mutex<u64>,
+    /// `before_grant` calls.
+    grants: Mutex<u64>,
 }
 
 impl Mem {
@@ -99,6 +101,7 @@ impl MetaStore for Mem {
         Ok(self.objs.lock().unwrap().keys().filter(|k| k.starts_with(prefix)).cloned().collect())
     }
     async fn before_grant(&self) -> metastore::Result<()> {
+        *self.grants.lock().unwrap() += 1;
         if *self.restored.lock().unwrap() {
             return Err(Failure::Refused("table restored under the same name".into()));
         }
@@ -315,6 +318,27 @@ async fn a_create_on_a_restored_table_is_refused_with_no_write() {
     *m.restored.lock().unwrap() = true;
     assert!(matches!(r.create_unheld("vol", 10, Life::Live, b("def0"), b("m0")).await, Err(Error::Store(Failure::Refused(_)))));
     assert_eq!(*m.writes.lock().unwrap(), 0, "no PutItem reached the store");
+}
+
+/// CE-D1: a grant asked for early is the gate itself: against a restored table it is refused, so no `Granted` exists to spend and nothing is
+/// written. Red under `mut_create_ungated`.
+#[tokio::test]
+async fn a_grant_on_a_restored_table_is_refused_before_any_head_is_made() {
+    let (r, m) = reg();
+    *m.restored.lock().unwrap() = true;
+    assert!(matches!(r.grant().await, Err(Error::Store(Failure::Refused(_)))));
+    assert_eq!(*m.writes.lock().unwrap(), 0, "no PutItem reached the store");
+}
+
+/// A create that spends its grant asks the gate once, as a create that asks for its own does: the early ask replaces the create's, never adds one.
+#[tokio::test]
+async fn a_granted_create_asks_the_gate_once() {
+    let (r, m) = reg();
+    let g = r.grant().await.unwrap();
+    assert!(matches!(r.create_granted(g, "vol", 10, Life::Live, b("def0"), b("m0"), Holder::new(0, 0, Class::Instance)).await, Ok(Created::Created(_))));
+    assert_eq!(*m.grants.lock().unwrap(), 1, "one gate for the create");
+    r.create_unheld("vol2", 10, Life::Live, b("def0"), b("m0")).await.unwrap();
+    assert_eq!(*m.grants.lock().unwrap(), 2, "a plain create asks its own");
 }
 
 /// CE-D1: the wake resolve against a restored table is refused and nothing is written. Red under `mut_resolve_ungated`.
@@ -576,7 +600,7 @@ fn owned_is_minted_only_at_the_designed_sites() {
     let mut here = mint_sites(head_rs);
     assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
     here.sort();
-    assert_eq!(here, ["attach_on", "create", "resume_claim"], "the sites that mint an Owned from a read");
+    assert_eq!(here, ["attach_on", "create_granted", "resume_claim"], "the sites that mint an Owned from a read");
 }
 
 /// The walker has teeth: a fourth function that adopts a read is a site.
