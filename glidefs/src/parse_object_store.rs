@@ -399,7 +399,7 @@ impl SharedHttp {
         }
         let options = options.clone().with_allow_http(true);
         let c = ReqwestConnector::default().connect(&options)?;
-        let _ = self.0.get_or_init(|| (c, options));
+        self.0.get_or_init(|| (c, options));
         Ok(())
     }
 
