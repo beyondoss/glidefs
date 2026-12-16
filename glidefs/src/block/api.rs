@@ -662,7 +662,14 @@ async fn create_or_attach_volume(
 
     // Not attached here. The definition is the head's (`head.def`): an attach reads it from the head at the caller's pool, a create writes it.
     // Nothing is looked up by name (T4.1): the pool is the caller's, or its source's.
-    let source = router.resolve_source(from, from_volume.as_ref().map(|(p, i)| (p.as_str(), *i))).await;
+    // A create of a head beside a source read: the grant's check of the table (CE-D1) is a round trip of its own, asked for here so it runs
+    // beside the source's read instead of after it. An attach and a blank create write no fork head, so they ask for nothing.
+    let (source, grant) = if intent == Intent::Create && !matches!(from, FromRef::Blank) {
+        let (source, grant) = tokio::join!(router.resolve_source(from, from_volume.as_ref().map(|(p, i)| (p.as_str(), *i))), router.ask_create_grant());
+        (source, Some(grant))
+    } else {
+        (router.resolve_source(from, from_volume.as_ref().map(|(p, i)| (p.as_str(), *i))).await, None)
+    };
 
     // An attach never creates (T4.5): its pool is the caller's (or its source's), the head there must exist and be the caller's incarnation.
     // Absent is `lineage_lost`; a stale record is 409.
@@ -763,7 +770,7 @@ async fn create_or_attach_volume(
         Some(router.begin_unsaved(name, &pool, my_gen, my_lease))
     };
     let create_result = router
-        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone() }, attempt.as_ref(), Some(who))
+        .create_export_deferred(config.clone(), req.readonly, fork_manifest.as_deref(), fork_seq, crate::block::router::Intake { base: fork_base, head: admitted.clone(), grant }, attempt.as_ref(), Some(who))
         .await;
     let create_ms = t_create.elapsed().as_millis() as u64;
 

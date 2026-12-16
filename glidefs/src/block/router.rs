@@ -508,6 +508,8 @@ pub struct Intake {
     pub base: Option<StoreObject<Arc<VolumeManifest>>>,
     /// The head an attach of an existing volume was admitted on (`admit_record_def`).
     pub head: Option<crate::head::Read>,
+    /// The create grant (CE-D1) the route asked for beside its source read: a fork's head create spends it instead of waiting for its own.
+    pub grant: Option<Result<crate::head::Granted, crate::head::Error>>,
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
@@ -2429,7 +2431,7 @@ impl ExportRouter {
             Some(image) => self.resolve_source(&FromRef::Image(image.to_string()), None).await?.base,
             None => None,
         };
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake { base, head: None }, attempt, false, who).await.map(|_| ())
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake { base, head: None, grant: None }, attempt, false, who).await.map(|_| ())
     }
 
     /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
@@ -2476,7 +2478,7 @@ impl ExportRouter {
         readonly: bool,
         manifest_name: Option<&str>,
         snapshot_sequence: Option<(u128, u64)>,
-        intake: Intake,
+        mut intake: Intake,
         stamp: Option<(u64, u64, u128)>,
         defer_live: bool,
         who: Option<crate::head::Holder>,
@@ -2711,7 +2713,12 @@ impl ExportRouter {
                 let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                 let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
                 let t_head = Instant::now();
-                let handle = match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await {
+                let created = match intake.grant.take() {
+                    Some(Ok(granted)) => heads.create_granted(granted, &name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await,
+                    Some(Err(e)) => Err(e),
+                    None => heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await,
+                };
+                let handle = match created {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
                         let life = match read.head().life {
@@ -3741,6 +3748,13 @@ impl ExportRouter {
             }
         }
         Ok(out)
+    }
+
+    /// The create grant (CE-D1) of the head register, asked for beside a create's source read (`Intake::grant`). The gate is the metadata
+    /// store's, whatever the pool, so no pool is named. Not asked: nothing here writes.
+    pub async fn ask_create_grant(&self) -> Result<crate::head::Granted, crate::head::Error> {
+        let heads = self.content_store_for_prefix("").heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?;
+        heads.grant().await
     }
 
     fn content_store_for_prefix(&self, s3_prefix: &str) -> Arc<ContentStore> {
@@ -8356,7 +8370,7 @@ mod tests {
         let fork = &create[create.find("// Fork path: load VolumeManifest").unwrap()..create.find("created from manifest (fork)").unwrap()];
         let read = fork.find("get_snapshot_object(manifest_name, snap_inc, seq)").expect("the fork reads the snapshot from the store");
         let copy = fork.find("let mut vm = fork_vm;").expect("the child's manifest is a copy of the snapshot's");
-        let put = fork.find("heads.create(&name, tok, born_life").expect("the child's head is created in the store");
+        let put = fork.find("let created = match intake.grant.take()").expect("the child's head is created in the store");
         assert!(read < copy && copy < put, "the order is: read the snapshot, copy it, store the copy");
         // Everything from the fork's start to the copy sees the source; the child's own fresh cache (`cache_dir`) opens after it.
         let bad = fork_source_reads_local_disk(&fork[..copy]);

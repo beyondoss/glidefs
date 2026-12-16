@@ -540,6 +540,10 @@ pub struct HeadRegister {
     spills: Spills,
 }
 
+/// The create grant (CE-D1) has passed: [`HeadRegister::grant`] made it and [`HeadRegister::create_granted`] spends it. It is the only way
+/// to write a create without asking again, so a create cannot skip the gate; it is not `Clone`, so one grant admits one create.
+pub struct Granted(());
+
 /// What [`HeadRegister::create`] answered.
 pub enum Created {
     /// The head was absent and now holds the create; the writer's handle.
@@ -648,11 +652,23 @@ impl HeadRegister {
 
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
     pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
-        check_name(name)?;
-        // CE-D1: a create is a grant: no write reaches a table that is not the paired one.
+        let granted = self.grant().await?;
+        self.create_granted(granted, name, tok, life, def, manifest, who).await
+    }
+
+    /// CE-D1: a create is a grant: no write reaches a table that is not the paired one. The wait is for a check of the table that began after
+    /// this call (the metastore's gate ticket is asked here), so a caller may ask for it early, run its own reads beside it, and spend it in
+    /// [`Self::create_granted`]: the check still precedes the write, and what it saw is as fresh as the wait made it.
+    pub async fn grant(&self) -> Result<Granted> {
         if !cfg!(feature = "mut_create_ungated") {
             self.store.before_grant().await?;
         }
+        Ok(Granted(()))
+    }
+
+    /// [`Self::create`] after its grant ([`Self::grant`]).
+    pub async fn create_granted(&self, _granted: Granted, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
+        check_name(name)?;
         let key = key_of(name);
         let draw = rand::random::<u128>();
         let cid = content_id(&manifest);
