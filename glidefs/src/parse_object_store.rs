@@ -255,6 +255,7 @@ where
         ObjectStoreScheme::Local => Box::new(LocalFileSystem::new()),
         ObjectStoreScheme::Memory => Box::new(InMemory::new()),
         ObjectStoreScheme::AmazonS3 => {
+            http.pin(&client_options)?;
             let builder = aws_builder(url, options, client_options, http.clone());
             let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
             let store = Arc::new(
@@ -371,6 +372,7 @@ where
     let client_options = ClientOptions::default()
         .with_connect_timeout(connect_timeout.unwrap_or(Duration::from_secs(10)))
         .with_timeout(request_timeout.unwrap_or(DEFAULT_REQUEST_TIMEOUT));
+    http.pin(&client_options)?;
     let builder = aws_builder(url, options, client_options, http.clone());
     let region = builder.get_config_value(&object_store::aws::AmazonS3ConfigKey::Region);
     let store = Arc::new(builder.build()?);
@@ -384,23 +386,42 @@ where
 /// and keeps it, and every store built on the same `SharedHttp` gets that one client. Stores built on one `SharedHttp` must carry the same
 /// client options: the first build's win.
 #[derive(Clone, Debug, Default)]
-pub struct SharedHttp(Arc<std::sync::OnceLock<HttpClient>>);
+pub struct SharedHttp(Arc<std::sync::OnceLock<(HttpClient, ClientOptions)>>);
 
 impl SharedHttp {
+    /// Builds the one client from the store's own options, before `object_store` is asked for any. Without this the first ask wins, and for
+    /// instance-role credentials the first ask is the metadata (IMDS) provider's, whose options carry a 1 s connect timeout
+    /// (`ClientOptions::metadata_options`, aws/builder.rs): every S3 request then ran with a 1 s connect-plus-TLS bound, and a 300 ms-slower
+    /// path to S3 failed all ten retries of a read. HTTP stays allowed, as the metadata provider needs it (the URL's scheme decides what is sent).
+    fn pin(&self, options: &ClientOptions) -> object_store::Result<()> {
+        if cfg!(feature = "mut_shared_http_unpinned") {
+            return Ok(());
+        }
+        let options = options.clone().with_allow_http(true);
+        let c = ReqwestConnector::default().connect(&options)?;
+        self.0.get_or_init(|| (c, options));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn connect_timeout(&self) -> Option<String> {
+        self.0.get().and_then(|(_, o)| o.get_config_value(&object_store::ClientConfigKey::ConnectTimeout))
+    }
+
     /// The client, once a store has been built on this.
     pub fn client(&self) -> Option<HttpClient> {
-        self.0.get().cloned()
+        self.0.get().map(|(c, _)| c.clone())
     }
 }
 
 impl HttpConnector for SharedHttp {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        if let Some(c) = self.0.get() {
+        if let Some((c, _)) = self.0.get() {
             return Ok(c.clone());
         }
         let c = ReqwestConnector::default().connect(options)?;
         // A concurrent first build keeps the winner's client: both are built from the same options.
-        Ok(self.0.get_or_init(|| c).clone())
+        Ok(self.0.get_or_init(|| (c, options.clone())).0.clone())
     }
 }
 
@@ -707,6 +728,17 @@ fn xml_tag(xml: &str, tag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// An S3 store on instance-role credentials (no keys) shares one HTTP client, and that client carries the store's connect timeout, not the
+    /// 1 s `object_store` gives its metadata provider (which asks for a client first). Red without `SharedHttp::pin`.
+    #[test]
+    fn the_shared_client_keeps_the_stores_connect_timeout() {
+        let url = Url::parse("s3://bucket/prefix").unwrap();
+        let http = SharedHttp::default();
+        let opts = vec![("aws_region".to_string(), "us-west-2".to_string())];
+        parse_url_opts_retry_on(&url, opts, Some(Duration::from_secs(7)), None, None, http.clone()).expect("builds");
+        assert_eq!(http.connect_timeout().as_deref(), Some("7s"));
+    }
+
     use super::*;
 
     #[test]

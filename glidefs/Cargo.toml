@@ -514,6 +514,8 @@ mut_legacy_retries_any_error = ["glidefs-kernels/mut_legacy_retries_any_error"]
 tokio-console = ["dep:console-subscriber"]
 # Enable test utilities (skip_recovery_for_test, etc.) for integration tests
 test-utils = []
+# The shared S3 HTTP client is the metadata provider's (1 s connect timeout): `parse_object_store::tests::the_shared_client_keeps_the_stores_connect_timeout` must fail.
+mut_shared_http_unpinned = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
 g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
