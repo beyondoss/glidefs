@@ -462,6 +462,15 @@ impl RecordQuery {
     }
 }
 
+/// The answer for a source that did not resolve: not found is 404, a source the caller got wrong is 400, anything else (a store read) is 500.
+fn source_error(e: RouterError) -> Response<BoxBody> {
+    match e {
+        RouterError::SourceNotFound(s) => error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}")),
+        e @ (RouterError::BaseNotByImage(_) | RouterError::InvalidFromRef(_)) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
+        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// The answer for a record the router refused (`ExportRouter::admit_record`).
 fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
     match e {
@@ -676,7 +685,14 @@ async fn create_or_attach_volume(
     let (resolved, admitted) = if intent == Intent::Attach {
         let pool = match req_pool.clone().or_else(|| source.as_ref().ok().and_then(|s| s.pool.clone())) {
             Some(p) => p,
-            None => return error_response(StatusCode::BAD_REQUEST, "missing_pool: an attach names the pool of the volume's record"),
+            // No pool given and none from the source: a source that failed to resolve is that failure, never "missing_pool" (a store read
+            // that timed out on the destination answered 400 and read as a request the caller got wrong).
+            None => {
+                return match source {
+                    Err(e) => source_error(e),
+                    Ok(_) => error_response(StatusCode::BAD_REQUEST, "missing_pool: an attach names the pool of the volume's record"),
+                };
+            }
         };
         match router.admit_record_def(name, &pool, req_inc).await {
             Ok(Some((def, read))) if def.s3_prefix() == pool => (Some(def), Some(read)),
@@ -729,12 +745,7 @@ async fn create_or_attach_volume(
         // works; blank volumes get their own pool (= their name).
         let src = match source {
             Ok(s) => s,
-            Err(RouterError::SourceNotFound(s)) => {
-                return error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}"));
-            }
-            Err(e @ RouterError::BaseNotByImage(_)) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
-            Err(e @ RouterError::InvalidFromRef(_)) => return error_response(StatusCode::BAD_REQUEST, &e.to_string()),
-            Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            Err(e) => return source_error(e),
         };
         // D29: a restore in place (a snapshot of this very volume as its own source) is refused. The collector's soundness (Theorem H)
         // covers a copy into a NEW manifest name; no production state reaches this, and a refusal is cheaper than a proof for it.
@@ -3252,6 +3263,20 @@ mod tests {
         assert!(router.head_incarnation("ghost", "ghost").await.unwrap().is_none(), "nothing was created");
         let resp = request_raw(&router, Method::PUT, "/api/exports/ghost?intent=attach&holder=1:1&class=instance", Some(r#"{"size_gb": 0.01}"#)).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// An attach whose source does not resolve answers the source's failure, never `missing_pool` (a cross-node wake's cut whose index entry
+    /// could not be read answered 400 `missing_pool` for a request that named its source).
+    #[tokio::test]
+    async fn an_attach_whose_source_does_not_resolve_answers_the_source_not_missing_pool() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router(&temp).await;
+        let inc = inc_hex(7);
+        let body = format!(r#"{{"size_gb": 0.01, "from": "snapshot:ghost@{inc}@2"}}"#);
+        let resp = request_raw(&router, Method::PUT, &format!("/api/exports/ghost?intent=attach&inc={inc}&holder=1:1&class=instance"), Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let err = body_json(resp).await["error"].as_str().unwrap().to_string();
+        assert!(err.starts_with(SOURCE_NOT_FOUND_PREFIX) && !err.contains("missing_pool"), "{err}");
     }
 
     /// A purge with `expect_ver` is conditional on the caller's read: another version is 409 `expect_mismatch:` and the head is untouched
