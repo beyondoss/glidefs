@@ -1816,19 +1816,11 @@ impl ExportRouter {
         }
     }
 
-    /// Delete `index/images/{name}.json` when it is the export's own (`purge_gate::image_entry_goes`: it resolves to `manifests/{name}` in
-    /// the export's `pool`, the manifest the purge deletes; a detach tags the volume so). Any other entry under the name (a base a promote
-    /// registered) is left. Idempotent: no entry, or one already gone, is `Ok`.
-    /// `decided`: the purge plan already read the entry (`ReadImage`) and named it ours, so it is not read again.
-    async fn delete_own_image_entry(&self, name: &str, pool: &str, decided: bool) -> Result<(), RouterError> {
-        if !decided {
-            let Some(entry) = self.load_image_entry(name).await? else {
-                return Ok(());
-            };
-            if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
-                return Ok(());
-            }
-        }
+    /// Delete `index/images/{name}.json`, which the purge plan read (`ReadImage`) and named the export's own (`purge_gate::image_entry_goes`: it
+    /// resolves to `manifests/{name}` in the export's pool, the manifest the purge deletes; a detach tags the volume so). The plan decides: there
+    /// is no second, undecided read here (a read followed by an unconditional DELETE is a window a promote's entry can fall into). Idempotent: an
+    /// entry already gone is `Ok`.
+    async fn delete_own_image_entry(&self, name: &str) -> Result<(), RouterError> {
         let path = self.index_image_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
@@ -1963,7 +1955,7 @@ impl ExportRouter {
                     }
                 },
                 // The plan read the entry (`ReadImage`) and names it ours: delete it, no second GET.
-                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, pool, true).await {
+                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(e);

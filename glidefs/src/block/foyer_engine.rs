@@ -42,7 +42,12 @@ pub fn o_direct_supported(dir: &Path) -> bool {
             .custom_flags(libc::O_DIRECT)
             .open(&probe)
             .is_ok();
-        let _ = std::fs::remove_file(&probe);
+        // A probe that cannot be removed is a zero-byte file the next probe truncates; it is named, never dropped.
+        if let Err(e) = std::fs::remove_file(&probe)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, probe = %probe.display(), "could not remove the O_DIRECT probe file");
+        }
         ok
     }
     #[cfg(not(target_os = "linux"))]

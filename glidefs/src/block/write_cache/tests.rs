@@ -214,6 +214,44 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
     assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
 }
 
+/// `mut_f20_today` (a rotation renames the active file over an existing flushing file): a rotation never replaces a flushing file, whoever calls
+/// it. The flushing file's bytes (the only copy of a claimed block) stay, and nothing is flagged or written.
+#[tokio::test]
+async fn test_a_rotation_refuses_to_overwrite_a_flushing_file() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    let flushing = dir.path().join("test.flushing");
+    std::fs::write(&flushing, b"the only copy of a claimed block").unwrap();
+    let before = std::fs::read(dir.path().join("test.cache")).unwrap();
+    assert!(matches!(cache.rotate_data_file(), Err(CacheError::FlushBlocked)));
+    assert!(matches!(cache.rotate_and_snapshot(), Err(CacheError::FlushBlocked)));
+    assert_eq!(std::fs::read(&flushing).unwrap(), b"the only copy of a claimed block");
+    assert_eq!(std::fs::read(dir.path().join("test.cache")).unwrap(), before, "the active file did not move");
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert_eq!(cache.dirty_block_count(), 1, "no block was claimed");
+    // With the file gone the rotation goes (the refusal lasts only while the file does).
+    std::fs::remove_file(&flushing).unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(cache.inner.flushing_active.load(Ordering::Acquire));
+}
+
+/// NEW-13 with the guard in the way of the directory trick: the rename itself fails (the active path is gone), and no rotation is left behind.
+#[tokio::test]
+async fn test_a_rotation_whose_active_file_is_gone_resets_the_rotation_flags() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    std::fs::remove_file(dir.path().join("test.cache")).unwrap();
+    assert!(matches!(cache.rotate_data_file(), Err(CacheError::Io(_))));
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert!(cache.inner.flushing_file.lock().is_none());
+}
+
 /// NEW-13: a rotation whose rename fails leaves no rotation behind (`flushing_active` and `rotation_seq` reset), so the next flush is not
 /// blocked and the next metadata snapshot does not persist a rotation sequence no flushing file belongs to.
 #[tokio::test]
