@@ -1,7 +1,7 @@
 //! The detach-vs-handoff kernels (`glidefs_kernels::detach_handoff`) as the router calls them. Each test is red under the `mut_c2_*` feature named
 //! in its doc (`cargo test -p glidefs-kernels --features mut_c2_x --test detach_handoff`). Every test is a pure call: nothing waits, nothing hangs.
 
-use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, claim_loc, drain_err, entry, may_close, teardown_end};
+use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, claim_action, claim_loc, drain_err, entry, may_close, teardown_end};
 use glidefs_kernels::detach_kernel::DrainEnd;
 
 /// `mut_c2_today`: a teardown that owes (a clone of the cache still held after the wait, or the drain refused) leaves the export recorded
@@ -83,4 +83,12 @@ fn a_create_or_a_purge_of_an_absent_name_holds_it() {
     for op in [Op::Create, Op::Purge, Op::Detach] {
         assert_eq!(entry(op, Loc::Closing), Act::Refuse);
     }
+}
+
+#[test]
+fn purge_retries_a_stranded_cache_only_after_the_last_holder_drops() {
+    assert_eq!(claim_action(Op::Purge, Loc::Stranded, true), Act::Refuse);
+    assert_eq!(claim_action(Op::Purge, Loc::Stranded, false), Act::DropStrand);
+    assert_eq!(claim_action(Op::Detach, Loc::Stranded, true), Act::Resume);
+    assert_eq!(claim_action(Op::Create, Loc::Stranded, false), Act::Refuse);
 }

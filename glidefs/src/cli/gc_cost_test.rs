@@ -187,7 +187,7 @@ async fn seed(inner: &Arc<InMemory>, v: usize, dead: usize, snap_every: usize) {
         let made = cs.heads().unwrap().create_unheld(&format!("vol{vol}"), crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), bytes.clone().into()).await.unwrap();
         assert!(matches!(made, crate::head::Created::Created(_)));
         if snap_every > 0 && vol % snap_every == 0 {
-            cs.put_snapshot(&format!("vol{vol}"), 0x7e57u128, 1, bytes).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), &format!("vol{vol}"), 0x7e57u128, 1, bytes).await.unwrap();
         }
     }
     for k in 0..dead {
@@ -238,9 +238,9 @@ async fn gc_cost_delete_path() {
         let bytes = vm.serialize().unwrap();
         cs.put_manifest("vol", bytes.clone(), None).await.unwrap();
         for s in 1..=snaps as u64 {
-            cs.put_snapshot("vol", 0x7e57u128, s, bytes.clone()).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, s, bytes.clone()).await.unwrap();
             for o in 0..owners {
-                cs.put_snapshot_owner("vol", 0x7e57u128, &format!("own{o}"), s).await.unwrap();
+                cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, &format!("own{o}"), s).await.unwrap();
             }
         }
         // (a) a volume purge: manifest + owner markers (snapshot objects and packs are the collector's) (the router adds the image-index entry and the definition: 2 more DELETEs)
@@ -259,9 +259,9 @@ async fn gc_cost_delete_path() {
             let store = Arc::new(Counting::new(Arc::clone(&inner)));
             let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, POOL);
             for s in 1..=snaps as u64 {
-                cs.put_snapshot("vol", 0x7e57u128, s, bytes.clone()).await.unwrap();
+                cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, s, bytes.clone()).await.unwrap();
                 for o in 0..owners {
-                    cs.put_snapshot_owner("vol", 0x7e57u128, &format!("own{o}"), s).await.unwrap();
+                    cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, &format!("own{o}"), s).await.unwrap();
                 }
             }
             store.reset();

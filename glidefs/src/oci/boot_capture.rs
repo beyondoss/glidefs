@@ -189,8 +189,11 @@ fn remove_tree_with(
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
     use glidefs_kernels::oci_layer::{must_detach, tree_removable};
-    if std::fs::symlink_metadata(t).is_err() {
-        return Ok(());
+    match std::fs::symlink_metadata(t) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !cfg!(feature = "mut_remove_tree_stat_error_is_gone_today") => return Ok(()),
+        Err(_) if cfg!(feature = "mut_remove_tree_stat_error_is_gone_today") => return Ok(()), // Origin: any stat error read as "already gone".
+        Err(e) => return Err(e).with_context(|| format!("stat {}", t.display())),
     }
     let tb = t.as_os_str().as_bytes();
     let mut last = usize::MAX;
@@ -244,6 +247,26 @@ impl Drop for Fan {
     }
 }
 
+/// Bind the host's /proc, /dev and /sys under `root` (the entrypoint needs them). A directory that cannot be made or a bind that fails is an
+/// error: profiling a workload that lost one would record a boot set from a different run than the one the sandbox makes. What was
+/// mounted stays in `mounts`, so the caller's drop detaches it.
+fn bind_runtime_dirs(root: &Path, mounts: &mut Mounts, bind: impl Fn(&Path, &Path) -> Result<()>) -> Result<()> {
+    for sub in ["proc", "dev", "sys"] {
+        let dst = root.join(sub);
+        if cfg!(feature = "mut_boot_capture_skips_failed_bind_today") {
+            // Origin: a failed mkdir or bind left the directory out and profiling went on.
+            if let (Ok(()), Ok(())) = (std::fs::create_dir_all(&dst), bind(Path::new(&format!("/{sub}")), &dst)) {
+                mounts.0.push(dst);
+            }
+            continue;
+        }
+        std::fs::create_dir_all(&dst).with_context(|| format!("create {}", dst.display()))?;
+        bind(Path::new(&format!("/{sub}")), &dst).with_context(|| format!("bind-mount /{sub} onto {}", dst.display()))?;
+        mounts.0.push(dst);
+    }
+    Ok(())
+}
+
 fn run_and_trace(
     root: &Path,
     argv: &[String],
@@ -285,12 +308,7 @@ fn run_and_trace(
 
     // /proc /dev /sys are separate mounts under root → child opens of them are
     // NOT captured (we only want image files), but the entrypoint needs them.
-    for sub in ["proc", "dev", "sys"] {
-        let dst = root.join(sub);
-        if std::fs::create_dir_all(&dst).is_ok() && bind_mount(Path::new(&format!("/{sub}")), &dst).is_ok() {
-            mounts.0.push(dst);
-        }
-    }
+    bind_runtime_dirs(root, &mut mounts, bind_mount)?;
 
     // Launch: no network (unshare -n), hard-kill after the timeout (servers run
     // forever — their startup reads ARE the boot set), inside the chroot.
@@ -510,5 +528,37 @@ mod tests {
         // Not reading the host: the decoder is exercised through mount_points() on a table with this shape.
         let m = mount_points().unwrap();
         assert!(m.iter().any(|p| p == b"/"), "the root mount is listed");
+    }
+
+    /// A mkdir or bind that fails stops the profile (it does not run the workload without /proc, /dev or /sys); what was bound is kept for detach.
+    #[test]
+    fn a_failed_runtime_bind_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut mounts = Mounts(Vec::new());
+        let r = bind_runtime_dirs(root, &mut mounts, |src, _| {
+            if src == Path::new("/dev") { Err(anyhow::anyhow!("EPERM")) } else { Ok(()) }
+        });
+        let e = r.expect_err("a failed bind of /dev must fail the profile");
+        assert!(format!("{e:#}").contains("/dev"), "{e:#}");
+        assert_eq!(mounts.0, vec![root.join("proc")], "only the bound dir is left to detach");
+        std::mem::forget(mounts); // nothing was really mounted; skip the umount calls
+        let mut ok = Mounts(Vec::new());
+        bind_runtime_dirs(root, &mut ok, |_, _| Ok(())).unwrap();
+        assert_eq!(ok.0.len(), 3);
+        std::mem::forget(ok);
+    }
+
+    /// A tree whose stat fails for a reason other than "absent" is not reported removed.
+    #[test]
+    fn an_unstattable_tree_is_an_error_not_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let t = file.join("below"); // ENOTDIR, not NotFound
+        let r = remove_tree_with(&t, || bail!("must not be read"), |_| {}, |_| panic!("removed"));
+        assert!(r.is_err(), "a stat error other than NotFound must surface");
+        let gone = tmp.path().join("absent");
+        remove_tree_with(&gone, || bail!("must not be read"), |_| {}, |_| panic!("removed")).unwrap();
     }
 }

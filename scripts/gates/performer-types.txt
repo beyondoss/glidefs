@@ -2,3 +2,4 @@ Next	Gc::step	the kernel's answer to the last reply: the one request the pass ma
 DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the performer deletes exactly the keys the kernel licensed for it
 Gauge	gc_pass::gauge	the kernel hands the metrics-file writer the counts to write, and only when every pool's pass had a verdict
 RecoverPlan	durability::recover_plan	the kernel's recovery plan: finish_copy_back syncs and unlinks the flushing file only as the plan's flags license it, and both callers pass recover_plan's answer
+CutHold	CutHold::under	the capability minted only from a held flush_lock guard (pinned by cut_hold_structure): a fn that takes it writes under the export lock the kernel model serialises

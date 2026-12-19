@@ -870,11 +870,15 @@ pub async fn run_bless_oci_layered(
     let mut total_stored: u64 = 0;
     let mut reused = 0usize;
 
+    // Every layer held is released on every exit: a failed bless must not leave a marker pinning a layer.
+    let mut held: Vec<String> = Vec::new();
+    let published: Result<ImageDescriptor> = async {
     for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
         crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name)
             .await
             .with_context(|| format!("hold layer {}", layer.digest))?;
+        held.push(layer.digest.clone());
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await
@@ -900,7 +904,10 @@ pub async fn run_bless_oci_layered(
     put_image_descriptor(&object_store, &db_path, &name, &descriptor)
         .await
         .context("write image descriptor")?;
-    crate::oci::layer_store::release_layers(&object_store, &db_path, &descriptor.layers, &name).await;
+    Ok(descriptor)
+    }
+    .await;
+    let descriptor = crate::oci::layer_store::settle_layers(&object_store, &db_path, &held, &name, published).await?;
 
     let elapsed = start.elapsed();
     println!("Blessed '{}' from OCI image (layered) successfully:", name);
