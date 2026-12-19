@@ -164,11 +164,11 @@ pub open spec fn step_or_stay(h: Head, ev: TEv) -> Head {
     }
 }
 
-/// The head after a sequence of writes, from `h`.
-pub open spec fn run(h: Head, tr: Seq<TEv>) -> Head
-    decreases tr.len(),
+/// The head after the environment's sequence of writes `evs` (every writer's, in the order the register admitted or refused them), from `h`.
+pub open spec fn run(h: Head, evs: Seq<TEv>) -> Head
+    decreases evs.len(),
 {
-    if tr.len() == 0 { h } else { step_or_stay(run(h, tr.drop_last()), tr.last()) }
+    if evs.len() == 0 { h } else { run(step_or_stay(h, evs[0]), evs.skip(1)) }
 }
 
 /// A write that cannot supersede a writer holding `held`: it raises no token above it and does not purge the head. Every write another holder can make
@@ -222,96 +222,93 @@ proof fn lemma_a_standing_writer_survives_a_write(h: Head, ev: TEv, inc: u128, h
     }
 }
 
-/// The writer stays standing through every prefix of writes that leave it standing, and `ver` moves at most once per write.
-proof fn lemma_a_standing_writer_survives_a_prefix(pred: Head, tr: Seq<TEv>, held: u128, k: int)
+/// The delivered clear lowers the rank: a writer that stands, over a head with room, has its clear admitted by the kernel (`Clear`'s fence is the
+/// token), and the head it makes holds no mark. Strictly lower when the head held one.
+proof fn lemma_a_standing_writers_clear_lowers_the_rank(h: Head, held: u128)
     requires
-        standing(pred, pred.inc, held),
+        standing(h, h.inc, held),
         held != hk::TOK_MAX,
-        0 <= k <= tr.len(),
-        forall|j: int| 0 <= j < k ==> leaves_the_writer_standing(#[trigger] tr[j], held),
+        h.ver < u64::MAX,
     ensures
-        standing(run(pred, tr.take(k)), pred.inc, held),
-        run(pred, tr.take(k)).ver as int <= pred.ver as int + k,
-    decreases k,
+        hk::step_fresh_spec(h, FreshEvent::Clear { inc: h.inc, held }) is Ok,
+        mark_rank(hk::made_f(h, FreshEvent::Clear { inc: h.inc, held })) == 0,
+        h.mark != 0 ==> mark_rank(hk::made_f(h, FreshEvent::Clear { inc: h.inc, held })) < mark_rank(h),
 {
-    if k > 0 {
-        lemma_a_standing_writer_survives_a_prefix(pred, tr, held, k - 1);
-        assert(tr.take(k).drop_last() =~= tr.take(k - 1));
-        assert(tr.take(k).last() == tr[k - 1]);
-        lemma_a_standing_writer_survives_a_write(run(pred, tr.take(k - 1)), tr[k - 1], pred.inc, held);
+    hk::thm_a_clear_leaves_no_mark(h, FreshEvent::Clear { inc: h.inc, held });
+}
+
+/// FAIRNESS AXIOM DRAIN-DELIVERED, on the environment's write sequence `evs` seen from the head `h` (a predicate on the sequence, never a fact about
+/// the result): the clear of the writer holding `held` is in the sequence, no write before it supersedes that writer (`leaves_the_writer_standing`: no
+/// seize at a token above its own, no rollback, no purge claim, no commit under a higher one), and no write after it sets a mark (the fresh attach
+/// whose verdict is asked is the next to look). The clear reaches the head register because `HeadHandle::clear_mark` re-reads and retries a lost race
+/// (`Site::ManifestRebase`).
+pub open spec fn drain_delivered(h: Head, evs: Seq<TEv>, held: u128) -> bool
+    decreases evs.len(),
+{
+    evs.len() > 0 && if evs[0] == TEv::Fresh(FreshEvent::Clear { inc: h.inc, held }) {
+        forall|j: int| 0 < j < evs.len() ==> !sets_a_mark(#[trigger] evs[j])
+    } else {
+        leaves_the_writer_standing(evs[0], held) && drain_delivered(step_or_stay(h, evs[0]), evs.skip(1), held)
     }
 }
 
-/// With no write that sets a mark, a head with no mark has none after any number of writes (the rank never rises but at a proceeding attach).
-proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h0: Head, tr: Seq<TEv>, from: int, k: int)
+/// Once the head holds no mark, a sequence with no write that sets one leaves it with none (the rank never rises but at a proceeding attach).
+proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
     requires
-        0 <= from <= k <= tr.len(),
-        run(h0, tr.take(from)).mark == 0,
-        forall|j: int| from <= j < k ==> !sets_a_mark(#[trigger] tr[j]),
+        h.mark == 0,
+        forall|j: int| 0 <= j < evs.len() ==> !sets_a_mark(#[trigger] evs[j]),
     ensures
-        run(h0, tr.take(k)).mark == 0,
-    decreases k - from,
+        run(h, evs).mark == 0,
+    decreases evs.len(),
 {
-    if k > from {
-        lemma_no_marking_write_keeps_the_rank_at_zero(h0, tr, from, k - 1);
-        assert(tr.take(k).drop_last() =~= tr.take(k - 1));
-        assert(tr.take(k).last() == tr[k - 1]);
-        let prev = run(h0, tr.take(k - 1));
-        match tr[k - 1] {
+    if evs.len() > 0 {
+        match evs[0] {
             TEv::Fresh(f) => {
-                if hk::step_fresh_spec(prev, f) is Ok {
-                    hk::thm_a_mark_rises_only_at_a_seize(prev, f);
+                if hk::step_fresh_spec(h, f) is Ok {
+                    hk::thm_a_mark_rises_only_at_a_seize(h, f);
                 }
             },
             TEv::Owned(o) => {
-                if hk::step_owned_spec(prev, o) is Ok {
-                    hk::thm_an_owner_write_keeps_the_mark(prev, o);
+                if hk::step_owned_spec(h, o) is Ok {
+                    hk::thm_an_owner_write_keeps_the_mark(h, o);
                 }
             },
         }
+        let rest = evs.skip(1);
+        assert forall|j: int| 0 <= j < rest.len() implies !sets_a_mark(#[trigger] rest[j]) by {
+            assert(rest[j] == evs[j + 1]);
+        }
+        lemma_no_marking_write_keeps_the_rank_at_zero(step_or_stay(h, evs[0]), rest);
     }
 }
 
-/// Liveness under a NAMED fairness axiom, as a ranking over a step sequence, and it does not assume the clear is admitted.
-///
-/// Axiom DRAIN-DELIVERED: the writer that drained is not superseded before its clear is delivered: no write between its attach and its clear fences it
-/// (`leaves_the_writer_standing`: no seize at a token above its own, no rollback, no purge claim, no commit under a higher one), and its clear reaches the
-/// head register (`HeadHandle::clear_mark` re-reads and retries a lost race, `Site::ManifestRebase`). That is a fact about the writes around the clear,
-/// not about the clear: the lemma derives from it, write by write through the kernel's own steps, that the writer still stands at the clear, and the
-/// kernel (`step_fresh_spec`'s `Clear`) admits it, whatever else the head's other writers did in between. A superseded writer has nothing to clear
-/// (the rollback or the newer attach moved the mark: `lemma_a_rollback_lets_a_fresh_attach_proceed`).
-///
-/// The rank is `mark_rank` (`1` while a writer's acknowledged writes may be unpublished, `0` once none are). At the clear it strictly falls if the head
-/// still held a mark, and after it no write raises it (only an attach that sets a mark does, [`sets_a_mark`]): so every head the sequence ends on has
-/// rank `0`, and a fresh attach `Proceed`s whatever its cache holds. `ver + len < 2^64` bounds the sequence (a head's writes are counted, 2^64 - 1 of them).
-pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(pred: Head, tr: Seq<TEv>, i: int, held: u128, local: Local)
+/// LIVENESS, no bound on the other writers: under DRAIN-DELIVERED, induction over the sequence (`decreases evs.len()`). Every write before the clear
+/// leaves the writer standing (`lemma_a_standing_writer_survives_a_write`), so at the clear the kernel admits it (`lemma_a_standing_writers_clear_lowers_the_rank`:
+/// the rank falls from `1` to `0` if the head held a mark, derived from the kernel's own `Clear`, not assumed), and from then on no write raises the rank
+/// (`lemma_no_marking_write_keeps_the_rank_at_zero`). So the head the sequence ends on has rank `0`, and a fresh attach `Proceed`s whatever its cache
+/// holds: a drain that succeeds makes a later fresh attach proceed. `ver + len < 2^64` bounds the sequence (a head's writes are counted).
+pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(h: Head, evs: Seq<TEv>, held: u128, local: Local)
     requires
-        pred.life == hk::Life::Live,
+        standing(h, h.inc, held),
         held != hk::TOK_MAX,
-        held >= pred.tok,
-        pred.ver as int + tr.len() < u64::MAX as int,
-        0 <= i < tr.len(),
-        tr[i] == TEv::Fresh(FreshEvent::Clear { inc: pred.inc, held }),
-        forall|j: int| 0 <= j < i ==> leaves_the_writer_standing(#[trigger] tr[j], held),
-        forall|j: int| i < j < tr.len() ==> !sets_a_mark(#[trigger] tr[j]),
+        h.ver as int + evs.len() < u64::MAX as int,
+        drain_delivered(h, evs, held),
     ensures
-        hk::step_fresh_spec(run(pred, tr.take(i)), FreshEvent::Clear { inc: pred.inc, held }) is Ok,
-        run(pred, tr.take(i)).mark != 0 ==> mark_rank(run(pred, tr.take(i + 1))) < mark_rank(run(pred, tr.take(i))),
-        mark_rank(run(pred, tr.take(i + 1))) == 0,
-        mark_rank(run(pred, tr)) == 0,
-        verdict_spec(run(pred, tr).mark, local) == Verdict::Proceed,
+        mark_rank(run(h, evs)) == 0,
+        verdict_spec(run(h, evs).mark, local) == Verdict::Proceed,
+    decreases evs.len(),
 {
-    lemma_a_standing_writer_survives_a_prefix(pred, tr, held, i);
-    let before = run(pred, tr.take(i));
-    let clear = FreshEvent::Clear { inc: pred.inc, held };
-    assert(tr.take(i + 1).drop_last() =~= tr.take(i));
-    assert(tr.take(i + 1).last() == tr[i]);
-    // The writer stands at the clear (the induction above), so the kernel's gate and fence pass: `Ok`, derived, not assumed.
-    assert(hk::step_fresh_spec(before, clear) is Ok);
-    hk::thm_a_clear_leaves_no_mark(before, clear);
-    assert(run(pred, tr.take(i + 1)).mark == 0);
-    lemma_no_marking_write_keeps_the_rank_at_zero(pred, tr, i + 1, tr.len() as int);
-    assert(tr.take(tr.len() as int) =~= tr);
+    let rest = evs.skip(1);
+    if evs[0] == TEv::Fresh(FreshEvent::Clear { inc: h.inc, held }) {
+        lemma_a_standing_writers_clear_lowers_the_rank(h, held);
+        assert forall|j: int| 0 <= j < rest.len() implies !sets_a_mark(#[trigger] rest[j]) by {
+            assert(rest[j] == evs[j + 1]);
+        }
+        lemma_no_marking_write_keeps_the_rank_at_zero(step_or_stay(h, evs[0]), rest);
+    } else {
+        lemma_a_standing_writer_survives_a_write(h, evs[0], h.inc, held);
+        lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(step_or_stay(h, evs[0]), rest, held, local);
+    }
 }
 
 /// Liveness: the operator's rollback of a marked head lets a later attach proceed.
