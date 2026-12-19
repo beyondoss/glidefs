@@ -20,27 +20,155 @@
 //! rare (~5s).
 
 use std::fs::{File, OpenOptions};
+use std::os::unix::fs::MetadataExt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
+use glidefs_kernels::wal_lock::{self, Hold, Mode, Slot};
 use parking_lot::RwLock;
 
-/// Read the PID stored in a lockfile (one decimal integer per line, our
-/// own format). Returns `None` if the file is empty or unparseable.
-fn read_pid_from_lockfile(file: &File) -> Option<u32> {
-    let mut buf = String::new();
-    let mut f = file;
-    f.seek(SeekFrom::Start(0)).ok()?;
-    f.read_to_string(&mut buf).ok()?;
-    buf.trim().parse::<u32>().ok()
+/// Both slots must refer to their current directory entries, including
+/// when an opener was descheduled between open(2) and flock(2) during a
+/// purge. A descriptor on an unlinked inode no longer protects the name.
+fn recheck_lock(file: &File, path: &Path, mode: Mode, acquired: bool) -> io::Result<Slot> {
+    let held = file.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    Ok(wal_lock::observe(
+        held.nlink() == 1,
+        named.is_file(),
+        held.dev() == named.dev(),
+        held.ino() == named.ino(),
+        acquired,
+        !acquired && mode == Mode::Passive && parent_holds(file)?,
+    ))
 }
 
-/// Test whether a Linux process is alive without sending it a signal.
-/// `/proc/<pid>` exists iff the process exists. Used to detect stale
-/// PIDs left by a daemon that crashed without removing the lockfile.
-fn process_alive(pid: u32) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
+fn lock_slot(path: &Path) -> io::Result<(File, bool)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let locked = match file.try_lock() {
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(err) => return Err(err.into()),
+    };
+    Ok((file, locked))
+}
+
+/// A cold owner and a purger each have to acquire both slots. A passive
+/// successor takes the free slot while the predecessor still owns the
+/// other, retaining exclusion through activation or an aborted warm.
+struct Slots {
+    primary: File,
+    alternate: File,
+}
+
+impl Slots {
+    fn acquire(path: &Path, mode: Mode) -> io::Result<(Self, Hold)> {
+        let first_path = path.with_extension("wal.lock");
+        let second_path = path.with_extension("wal.handoff.lock");
+        let (primary, got_primary) = lock_slot(&first_path)?;
+        let (alternate, got_alternate) = lock_slot(&second_path)?;
+        // Check the contended slot only after taking the free one. Otherwise
+        // the parent could exit and a new cold owner take its place in between.
+        let first = recheck_lock(&primary, &first_path, mode, got_primary)?;
+        let second = recheck_lock(&alternate, &second_path, mode, got_alternate)?;
+        let hold = wal_lock::claim(mode, first, second);
+        if hold == Hold::Refuse {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if mode != Mode::Purge && second == Slot::Acquired {
+            // Leave the parent's diagnostic PID untouched on a return to
+            // primary in case the handoff aborts.
+            record_pid(&primary)?;
+        }
+        Ok((Self { primary, alternate }, hold))
+    }
+}
+
+/// An owner may replace the WAL inode during recovery. Even another open
+/// from this process must wait until the previous cache has closed.
+pub(crate) struct WalLease {
+    path: PathBuf,
+    slot: File,
+}
+
+impl WalLease {
+    pub(crate) fn acquire(path: &Path, passive: bool) -> io::Result<Self> {
+        let mode = if passive { Mode::Passive } else { Mode::Cold };
+        let (slots, hold) = Slots::acquire(path, mode)?;
+        let slot = match hold {
+            Hold::Primary => slots.primary,
+            Hold::Alternate => slots.alternate,
+            _ => return Err(io::ErrorKind::WouldBlock.into()),
+        };
+        Ok(Self { path: path.to_owned(), slot })
+    }
+
+    pub(crate) fn open(self) -> io::Result<Wal> {
+        Wal::open_locked(&self.path, self.slot)
+    }
+}
+
+/// Hold both slots through removal of local data and remote state. On any
+/// failure the lockfiles stay available for retry. Release the primary
+/// name last, after the final operation that could affect a new owner.
+pub(crate) struct WalPurge {
+    path: PathBuf,
+    slots: Slots,
+}
+
+impl WalPurge {
+    pub(crate) fn acquire(path: PathBuf) -> io::Result<Self> {
+        let (slots, Hold::Both) = Slots::acquire(&path, Mode::Purge)? else {
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        Ok(Self { path, slots })
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        let primary = self.path.with_extension("wal.lock");
+        let alternate = self.path.with_extension("wal.handoff.lock");
+        // Revalidate both grants before removing either name. These
+        // descriptors have been exclusively locked since acquire().
+        let first = recheck_lock(&self.slots.primary, &primary, Mode::Purge, true)?;
+        let second = recheck_lock(&self.slots.alternate, &alternate, Mode::Purge, true)?;
+        if wal_lock::claim(Mode::Purge, first, second) != Hold::Both {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        std::fs::remove_file(alternate)?;
+        std::fs::remove_file(primary)
+    }
+}
+
+fn record_pid(file: &File) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let owner = format!("{}\n", std::process::id());
+    file.write_all_at(owner.as_bytes(), 0)?;
+    file.set_len(owner.len() as u64)
+}
+
+/// Only used on the warm path. Verify the kernel's actual exclusive
+/// flock owner against the direct parent. A stale PID in either file
+/// cannot authorize a handoff. Missing procfs visibility fails closed.
+fn parent_holds(file: &File) -> io::Result<bool> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let Some(parent) = status.lines().find_map(|s| s.strip_prefix("PPid:")) else {
+        return Ok(false);
+    };
+    let meta = file.metadata()?;
+    let dev = meta.dev();
+    let inode = format!("{:02x}:{:02x}:{}", libc::major(dev), libc::minor(dev), meta.ino());
+    let fields = ["FLOCK", "ADVISORY", "WRITE", parent.trim(), &inode, "0", "EOF"];
+    Ok(std::fs::read_to_string("/proc/locks")?
+        .lines()
+        .any(|s| s.split_ascii_whitespace().skip(1).eq(fields)))
 }
 
 /// What a WAL replay found.
@@ -152,10 +280,7 @@ pub struct Wal {
     /// succeeded. `durability::wal_append_gate` holds every append until it has.
     rewrote: std::sync::atomic::AtomicBool,
     swap_dir_synced: std::sync::atomic::AtomicBool,
-    /// Cross-process lockfile. Held for the lifetime of the `Wal`. The
-    /// fd's flock (if we acquired it — see [`Wal::open`] for the
-    /// PID-skip case where we don't) is released on close.
-    _lockfile: File,
+    _owner: File,
     /// RwLock: read = append (concurrent), write = truncate (exclusive).
     guard: RwLock<()>,
     /// The highest `trusted_below` this open appended since the WAL was last emptied (reset under the write guard, with the markers it empties).
@@ -183,29 +308,13 @@ unsafe impl Sync for Wal {}
 impl Wal {
     /// Open an existing WAL file for appending, or create a new one.
     ///
-    /// Defense-in-depth against double-open: a sibling lockfile
-    /// `<wal>.lock` records the owning process's PID and (when held by
-    /// a different process) is `flock(LOCK_EX | LOCK_NB)`'d.
-    ///
-    /// **Why a sibling lockfile, not flock-on-the-WAL-itself**: per-fd
-    /// `flock` semantics mean two opens of the same path within one
-    /// process conflict with each other. This breaks
-    /// `resize_export`'s legitimate drop+recreate cycle when a
-    /// transient extra `Arc<WriteCache>` reference delays the old
-    /// WAL's fd close past the new WAL's open. The PID-aware lockfile
-    /// catches cross-process double-opens (the dangerous case — two
-    /// daemons with diverging in-memory state) without false-positiving
-    /// on same-process re-opens (the benign case — the old instance is
-    /// idle and being torn down).
-    ///
-    /// **What is NOT caught**: two `Wal` instances within the same
-    /// process holding the same path simultaneously. We trust the
-    /// existing teardown logic (`teardown_export`'s drop-then-recreate
-    /// sequence + the warning it logs on `Arc::try_unwrap` failure) to
-    /// keep that scenario benign — only one of the instances has an
-    /// active handler/writer attached.
+    /// Direct opens require exclusive ownership before any mutation.
     pub fn open(path: &Path) -> io::Result<Self> {
-        // 1. Open the data file (O_APPEND for atomic appends).
+        WalLease::acquire(path, false)?.open()
+    }
+
+    fn open_locked(path: &Path, owner: File) -> io::Result<Self> {
+        // Open the data file (O_APPEND for atomic appends).
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -227,96 +336,6 @@ impl Wal {
             }
         }
 
-        // 2. Open the sibling lockfile and check ownership.
-        let lockfile_path = path.with_extension("wal.lock");
-        let lockfile = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lockfile_path)?;
-
-        let our_pid = std::process::id();
-        // SAFETY: getppid() is an always-succeeds syscall taking no arguments
-        // and touching no userspace memory.
-        let our_ppid = unsafe { libc::getppid() } as u32;
-        let existing_pid = read_pid_from_lockfile(&lockfile);
-
-        match existing_pid {
-            Some(pid) if pid == our_pid => {
-                // Same process — accept (resize_export drop+recreate
-                // race). The flock isn't reacquired here because per-fd
-                // semantics would conflict with the existing fd.
-            }
-            Some(pid) if pid == our_ppid && process_alive(pid) => {
-                // **Graceful handoff scenario**: the predecessor process
-                // (our parent — we were forked+exec'd by it via
-                // `handoff::run_predecessor::spawn_successor`) still
-                // holds the WAL open while we WARM. This is the
-                // intentional, correct pattern for CRH and is NOT a
-                // double-open hazard: we only read existing WAL state
-                // here, and the predecessor's `freeze_all()` fsyncs
-                // before our `replay_wal_tail()` runs. The predecessor
-                // will exit shortly after sending ALIVE, releasing the
-                // flock; future re-opens in this (successor) process
-                // see the stale PID and reclaim ownership normally.
-                tracing::info!(
-                    pid, path = %path.display(),
-                    "WAL open: accepting parent-process ownership (handoff successor WARMING)"
-                );
-            }
-            Some(pid) if process_alive(pid) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!(
-                        "WAL is locked by process {pid}: {} (lockfile {})",
-                        path.display(),
-                        lockfile_path.display()
-                    ),
-                ));
-            }
-            _ => {
-                // No existing PID OR stale PID (process gone). Acquire
-                // flock + write our PID. flock catches the race where
-                // two processes see "no PID" and both try to claim:
-                // only one will get the flock.
-                // SAFETY: lockfile is a valid open fd we own.
-                let lock_ret =
-                    unsafe { libc::flock(lockfile.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if lock_ret != 0 {
-                    let err = io::Error::last_os_error();
-                    return Err(if err.kind() == io::ErrorKind::WouldBlock {
-                        io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            format!(
-                                "WAL lockfile contention: {} (lockfile {})",
-                                path.display(),
-                                lockfile_path.display()
-                            ),
-                        )
-                    } else {
-                        err
-                    });
-                }
-                // Write our PID to the lockfile so future opens in
-                // this process can short-circuit. Seek to 0 because
-                // `read_pid_from_lockfile` left the cursor at EOF;
-                // without seeking, write_all would extend the file
-                // with zeros before our PID and parse would fail.
-                //
-                // These must not be swallowed: a silent failure here
-                // (full disk, etc.) leaves the lockfile empty or stale,
-                // so the next opener reads no PID, takes the "stale —
-                // reclaim" path, and double-opens a WAL we are actively
-                // writing. Hold the flock either way, but surface the
-                // error so the caller knows ownership wasn't recorded.
-                use std::io::Write;
-                lockfile.set_len(0)?;
-                (&lockfile).seek(SeekFrom::Start(0))?;
-                (&lockfile).write_all(format!("{our_pid}\n").as_bytes())?;
-            }
-        }
-
         Ok(Wal {
             fd: std::sync::atomic::AtomicI32::new(fd),
             files: parking_lot::Mutex::new(vec![file]),
@@ -326,7 +345,7 @@ impl Wal {
             fail_appends: std::sync::atomic::AtomicBool::new(false),
             swap_dir_synced: std::sync::atomic::AtomicBool::new(false),
             marker_below: std::sync::atomic::AtomicU64::new(0),
-            _lockfile: lockfile,
+            _owner: owner,
             guard: RwLock::new(()),
             session: {
                 let nanos = std::time::SystemTime::now()
@@ -1282,20 +1301,34 @@ mod tests {
         assert_eq!(buf.len(), WAL_RECORD_BYTES);
     }
 
-    /// Lockfile defense-in-depth: a second `Wal::open` on the same path
-    /// from a different process must fail fast. Simulated by writing a
-    /// foreign PID into the lockfile and then attempting to open.
+    /// After a reboot a PID may already belong to an unrelated live task.
+    #[test]
+    fn test_wal_lockfile_reclaims_reused_live_pid() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("reused.wal");
+        let sibling = path.with_extension("wal.lock");
+        let mut unrelated = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::fs::write(&sibling, format!("{}\n", unrelated.id())).unwrap();
+        let result = Wal::open(&path);
+        assert!(unrelated.try_wait().unwrap().is_none());
+        assert!(unrelated.wait().unwrap().success());
+        let _owner = result.expect("a stale PID is not a held kernel lock");
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), format!("{}\n", std::process::id()));
+    }
+
+    /// A separately opened descriptor holds an independent flock even in this process.
     #[test]
     fn test_wal_lockfile_blocks_foreign_process() {
-        use std::io::Write;
-
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("locked.wal");
         let lockfile_path = wal_path.with_extension("wal.lock");
 
-        // Write the init pid (1, always alive) to simulate ownership by
-        // another live process.
-        std::fs::write(&lockfile_path, b"1\n").unwrap();
+        std::fs::write(&lockfile_path, format!("{}\n", std::process::id())).unwrap();
+        let owner = File::open(&lockfile_path).unwrap();
+        owner.try_lock().unwrap();
 
         let result = Wal::open(&wal_path);
         match result {
@@ -1306,14 +1339,14 @@ mod tests {
                 "expected WouldBlock, got: {e:?}"
             ),
         }
+        // A losing opener cannot create the WAL or write a header.
+        assert!(!wal_path.exists());
     }
 
     /// A stale lockfile (PID that no longer exists) must be reclaimable
     /// — otherwise daemons wedge after a crash.
     #[test]
     fn test_wal_lockfile_reclaims_stale_pid() {
-        use std::io::Write;
-
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("stale.wal");
         let lockfile_path = wal_path.with_extension("wal.lock");
@@ -1333,45 +1366,91 @@ mod tests {
         drop(wal);
     }
 
-    /// Handoff scenario: lockfile holds our parent's pid. Successor
-    /// (us, forked+exec'd by predecessor) must be able to open WAL
-    /// during WARMING. The parent process is alive (init=1 is always
-    /// alive); we simulate parent ownership by writing PPID into the
-    /// lockfile.
     #[test]
-    fn test_wal_lockfile_allows_parent_process_during_handoff() {
+    fn test_wal_lockfile_warming_requires_kernel_parent_owner() {
         let dir = TempDir::new().unwrap();
-        let wal_path = dir.path().join("handoff.wal");
-        let lockfile_path = wal_path.with_extension("wal.lock");
-
-        // Write our PPID into the lockfile — the handoff scenario.
-        let ppid = unsafe { libc::getppid() } as u32;
-        std::fs::write(&lockfile_path, format!("{ppid}\n").as_bytes()).unwrap();
-
-        let wal = Wal::open(&wal_path)
-            .expect("WAL open should accept parent-process ownership during handoff");
-        drop(wal);
+        let path = dir.path().join("other.wal");
+        let file = File::create(path.with_extension("wal.lock")).unwrap();
+        file.try_lock().unwrap();
+        assert!(matches!(WalLease::acquire(&path, true), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert!(!path.exists());
     }
 
-    /// Same-process re-open of the same path must succeed (resize_export
-    /// drop+recreate). The PID-skip path in `Wal::open` exists for this.
+    // Exercise both slot directions with separate processes. Each successor
+    // warms while its parent owns the other slot, then stays live while
+    // the parent probes for accidental release.
     #[test]
-    fn test_wal_lockfile_allows_same_process_reopen() {
+    fn test_wal_lockfile_successive_handoffs() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        const LEVEL: &str = "GLIDEFS_TEST_WAL_GENERATION";
+        let level: u8 = std::env::var(LEVEL).map_or(0, |s| s.parse().unwrap());
         let dir = TempDir::new().unwrap();
-        let wal_path = dir.path().join("reopen.wal");
+        let path = if level == 0 {
+            dir.path().join("transition.wal")
+        } else {
+            PathBuf::from(std::env::var_os("GLIDEFS_TEST_WAL_PATH").unwrap())
+        };
+        if level != 0 {
+            assert!(matches!(Wal::open(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        }
+        let owner = WalLease::acquire(&path, level != 0).unwrap().open().unwrap();
+        if level != 0 {
+            println!("WARM");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            assert_eq!(line, "ACTIVATE\n");
+        }
+        assert!(matches!(File::open(path.with_extension(if level == 1 {
+            "wal.handoff.lock"
+        } else {
+            "wal.lock"
+        })).unwrap().try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        if level == 2 {
+            return;
+        }
+        let mut next = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "block::wal::tests::test_wal_lockfile_successive_handoffs", "--nocapture"])
+            .env(LEVEL, (level + 1).to_string())
+            .env("GLIDEFS_TEST_WAL_PATH", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        let mut stdout = BufReader::new(next.stdout.take().unwrap());
+        assert!(stdout.by_ref().lines().any(|line| line.unwrap().ends_with("WARM")));
+        drop(owner);
+        assert!(matches!(Wal::open(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        next.stdin.take().unwrap().write_all(b"ACTIVATE\n").unwrap();
+        assert!(next.wait().unwrap().success());
+        Wal::open(&path).expect("last successor released both slots");
+    }
 
-        let wal1 = Wal::open(&wal_path).unwrap();
-        // wal1 is alive — its lockfile holds our PID. Open a second
-        // instance: should succeed (PID match → skip flock).
-        let wal2 = Wal::open(&wal_path).unwrap();
-        // Both can append independently; under O_APPEND the kernel
-        // serializes byte-level writes per inode.
-        let mut buf = Vec::new();
-        serialize_entry(&mut buf, 1, 1);
-        wal1.append_batch(&mut buf).unwrap();
-        wal2.append_batch(&mut buf).unwrap();
-        drop(wal1);
-        drop(wal2);
+    #[test]
+    fn test_wal_lockfile_two_opens_in_one_process_are_exclusive() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("reopen.wal");
+        let owner = Wal::open(&path).unwrap();
+        assert!(matches!(Wal::open(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        drop(owner);
+        Wal::open(&path).expect("ownership ends at last release");
+    }
+
+    #[test]
+    fn test_wal_lockfile_delayed_descriptor_cannot_adopt_unlinked_lock() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("purged.wal");
+        let cleanup = WalPurge::acquire(path.clone()).unwrap();
+        let primary = path.with_extension("wal.lock");
+        let alternate = path.with_extension("wal.handoff.lock");
+        let first = File::open(&primary).unwrap();
+        let second = File::open(&alternate).unwrap();
+        assert!(matches!(Wal::open(&path), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        cleanup.finish().unwrap();
+        let _next = Wal::open(&path).unwrap();
+        for (stale, name) in [(first, primary), (second, alternate)] {
+            stale.try_lock().unwrap();
+            assert_eq!(recheck_lock(&stale, &name, Mode::Cold, true).unwrap(), Slot::Busy);
+        }
     }
 
     fn flip_crc_of_entry(path: &std::path::Path, entry_end: u64) {
