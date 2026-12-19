@@ -6038,17 +6038,16 @@ impl ExportRouter {
         let mut first: Option<std::io::Error> = None;
         // Every candidate passes `local_files::own_file`: the export's own files by name, and the directory's entries that are its checkpoint
         // temporaries; another export's file, whose name merely begins with this one's, is not matched.
-        let mut candidates: Vec<String> = LOCAL_FILE_EXTS.iter()
-            .filter(|ext| !matches!(**ext, "wal.lock" | "wal.handoff.lock"))
-            .map(|ext| format!("{name}.{ext}"))
-            .collect();
+        let mut candidates: std::collections::BTreeSet<String> = LOCAL_FILE_EXTS.iter().map(|ext| format!("{name}.{ext}")).collect();
         // `{name}.meta.tmp.{id}` (`write_metadata`, one per checkpoint, left by a failed or crashed one): the id is a counter, so a name that
         // merely begins with `{name}.meta.tmp.` (another export's `{x}.cache`) has a dot after it and is not matched.
         match std::fs::read_dir(&self.cache_dir) {
             Ok(dir) => {
                 for entry in dir {
                     match entry {
-                        Ok(e) => candidates.push(e.file_name().to_string_lossy().into_owned()),
+                        Ok(e) => {
+                            candidates.insert(e.file_name().to_string_lossy().into_owned());
+                        }
                         Err(e) => {
                             failed += 1;
                             first.get_or_insert(e);
@@ -6062,7 +6061,8 @@ impl ExportRouter {
                 first.get_or_insert(e);
             }
         }
-        for own in candidates.iter().filter_map(|f| glidefs_kernels::local_files::own_file(name, f)) {
+        // The two WAL lockfiles are removed last, under the purge lock (`WalPurge::finish`), not here.
+        for own in candidates.iter().filter_map(|f| glidefs_kernels::local_files::own_file(name, f)).filter(|own| !own.is_wal_lock()) {
             if let Err(e) = remove_file_if_exists(&self.cache_dir, &own) {
                 failed += 1;
                 first.get_or_insert(std::io::Error::new(e.kind(), format!("{}: {e}", self.cache_dir.join(own.file_name()).display())));

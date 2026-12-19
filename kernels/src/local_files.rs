@@ -18,6 +18,10 @@
 pub const LOCAL_FILE_EXTS: [&str; 13] =
     ["cache", "flushing", "meta", "wal", "wal.lock", "wal.handoff.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp"];
 
+/// The extensions of the two WAL lockfiles. A purge removes them last, under the WAL's purge lock (`WalPurge::finish`), never as a file of the sweep:
+/// [`OwnFile::is_wal_lock`].
+pub const WAL_LOCK_EXTS: [&str; 2] = ["wal.lock", "wal.handoff.lock"];
+
 /// The directory of the pack-index cache's live tier (`PackIndexCache::open_with_sizes`); never retired.
 pub const LIVE_PACK_INDEX_DIR: &str = "foyer_pack_index_v3";
 
@@ -27,9 +31,15 @@ const RETIRED: [&str; 1] = ["foyer_pack_index_v2"];
 /// A file an export owns in its cache directory: minted only by [`own_file`].
 pub struct OwnFile {
     name: String,
+    wal_lock: bool,
 }
 
 impl OwnFile {
+    /// Whether this is one of the two WAL lockfiles ([`WAL_LOCK_EXTS`]): removed last, under the purge lock, not by the sweep.
+    pub fn is_wal_lock(&self) -> bool {
+        self.wal_lock
+    }
+
     /// The file's name in the cache directory.
     pub fn file_name(&self) -> &str {
         &self.name
@@ -42,11 +52,11 @@ impl OwnFile {
 /// Mutation: `mut_local_file_any` names every file.
 pub fn own_file(export: &str, file: &str) -> Option<OwnFile> {
     if cfg!(feature = "mut_local_file_any") {
-        return Some(OwnFile { name: file.to_string() });
+        return Some(OwnFile { name: file.to_string(), wal_lock: WAL_LOCK_EXTS.iter().any(|e| file.ends_with(&format!(".{e}"))) });
     }
     let rest = file.strip_prefix(export)?.strip_prefix('.')?;
     let tmp_id = rest.strip_prefix("meta.tmp.").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
-    if LOCAL_FILE_EXTS.contains(&rest) || tmp_id { Some(OwnFile { name: file.to_string() }) } else { None }
+    if LOCAL_FILE_EXTS.contains(&rest) || tmp_id { Some(OwnFile { name: file.to_string(), wal_lock: WAL_LOCK_EXTS.contains(&rest) }) } else { None }
 }
 
 /// A directory an earlier layout left: minted only by [`retired_dirs`].

@@ -15,6 +15,8 @@ fn an_export_owns_its_files_and_no_others() {
     assert!(own_file("vol", "vol.meta.tmp.17").is_some(), "a checkpoint temporary");
     assert!(own_file("vol", "vol.meta.tmp.").is_none() && own_file("vol", "vol.meta.tmp.1x").is_none(), "an id is digits");
     assert!(own_file("vol", "vol").is_none() && own_file("vol", "vol.").is_none() && own_file("vol", "vol.unknown").is_none());
+    assert!(own_file("vol", "vol.wal.lock").unwrap().is_wal_lock() && own_file("vol", "vol.wal.handoff.lock").unwrap().is_wal_lock(), "the lockfiles go last, under the purge lock");
+    assert!(!own_file("vol", "vol.wal").unwrap().is_wal_lock() && !own_file("vol", "vol.meta.tmp.1").unwrap().is_wal_lock());
     assert!(own_file("vol", "../vol.cache").is_none() && own_file("vol", "vol.cache/../x").is_none());
 }
 
