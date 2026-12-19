@@ -12,10 +12,14 @@
 //!   not own: typed refusal, never an open).
 //! * [`thm_an_empty_cache_never_proceeds_over_a_mark`]: no `Proceed` over a mark, and in particular none with an absent cache.
 //! * [`thm_a_cache_replays_only_its_own_mark`]: `Replay` exactly when the mark is the cache's own id.
-//! * Liveness partners: [`lemma_a_cleared_mark_lets_a_fresh_attach_proceed`] and
-//!   [`lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds`] (a ranking over a sequence of writes under the named axiom
-//!   DRAIN-DELIVERED: the writer is not superseded before its clear; the kernel's `Clear` is derived `Ok`, not assumed),
-//!   [`lemma_a_rollback_lets_a_fresh_attach_proceed`] and [`lemma_an_attach_that_set_its_mark_replays_after_a_restart`].
+//! * [`AttachGo`] / [`attach_go`] (bug 26): the go-ahead every seize (`HeadRegister::attach_marked`) takes, minted only from a verdict that is not
+//!   `CacheLost`, so no attach path can skip the verdict.
+//! * Liveness partners: [`lemma_a_cleared_mark_lets_a_fresh_attach_proceed`],
+//!   [`lemma_a_delivered_drain_clears_the_mark_in_rank_steps`] and [`lemma_a_delivered_drain_lets_a_fresh_attach_proceed`] (the ranking [`drain_rank`], the
+//!   writes up to the clear; `run_k` over the environment's write sequence; the named axiom DRAIN-DELIVERED, [`drain_delivered`], a `requires` on that
+//!   sequence: the clear is in it and no write before it supersedes the writer; the bound `k >= drain_rank`; the kernel's `Clear` is derived `Ok`, not
+//!   assumed), [`lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds`] (the end state, under the extra premise of no marking write
+//!   after the clear), [`lemma_a_rollback_lets_a_fresh_attach_proceed`] and [`lemma_an_attach_that_set_its_mark_replays_after_a_restart`].
 //!
 //! Mutation (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cache_loss_today` is main before this module: the open path reads no
 //! mark (every verdict is `Proceed`) and sets none (`mark_to_set` is `0`, so no `.attach` is written and no head gains a mark).
@@ -89,6 +93,40 @@ pub fn mark_to_set(v: Verdict, id: u128) -> (m: u128)
         m == mark_to_set_spec(v, id),
 {
     if matches!(v, Verdict::Proceed) && !cfg!(feature = "mut_cache_loss_today") { id } else { 0 }
+}
+
+/// The go-ahead to seize a head (bug 26): built only by [`attach_go`], from the cache-loss verdict, and carrying the writer mark the seize sets. Every
+/// path that writes a seize (`HeadRegister::attach_marked`) takes one, so a caller cannot attach without having decided the verdict first.
+#[derive(Debug)]
+pub struct AttachGo {
+    mark: u128,
+}
+
+impl AttachGo {
+    /// The mark the seize carries (`mark_to_set`).
+    pub closed spec fn mark_of(self) -> u128 {
+        self.mark
+    }
+
+    pub fn mark(&self) -> (m: u128)
+        ensures
+            m == self.mark_of(),
+    {
+        self.mark
+    }
+}
+
+/// `Some` exactly when the verdict lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an [`AttachGo`]. A `CacheLost`
+/// verdict mints none.
+pub fn attach_go(v: Verdict, id: u128) -> (r: Option<AttachGo>)
+    ensures
+        r is Some <==> v != Verdict::CacheLost,
+        r is Some ==> r->Some_0.mark_of() == mark_to_set_spec(v, id),
+{
+    match v {
+        Verdict::CacheLost => None,
+        _ => Some(AttachGo { mark: mark_to_set(v, id) }),
+    }
 }
 
 /// The rule: a cache never proceeds over an undrained mark, whatever it holds, and in particular an absent one (a lost or fresh directory) never does.
@@ -237,18 +275,15 @@ proof fn lemma_a_standing_writers_clear_lowers_the_rank(h: Head, held: u128)
     hk::thm_a_clear_leaves_no_mark(h, FreshEvent::Clear { inc: h.inc, held });
 }
 
-/// FAIRNESS AXIOM DRAIN-DELIVERED, on the environment's write sequence `evs` seen from the head `h` (a predicate on the sequence, never a fact about
-/// the result): the clear of the writer holding `held` is in the sequence, no write before it supersedes that writer (`leaves_the_writer_standing`: no
-/// seize at a token above its own, no rollback, no purge claim, no commit under a higher one), and no write after it sets a mark (the fresh attach
-/// whose verdict is asked is the next to look). The clear reaches the head register because `HeadHandle::clear_mark` re-reads and retries a lost race
-/// (`Site::ManifestRebase`).
-pub open spec fn drain_delivered(h: Head, evs: Seq<TEv>, held: u128) -> bool
+/// [`drain_delivered`] and, past the clear, a sequence with no write that sets a mark: the premise of the end-state corollary below, which asks the head the
+/// WHOLE sequence ends on. The liveness partner is the bounded lemma on [`drain_delivered`] alone.
+pub open spec fn drain_delivered_and_quiet(h: Head, evs: Seq<TEv>, held: u128) -> bool
     decreases evs.len(),
 {
     evs.len() > 0 && if evs[0] == TEv::Fresh(FreshEvent::Clear { inc: h.inc, held }) {
         forall|j: int| 0 < j < evs.len() ==> !sets_a_mark(#[trigger] evs[j])
     } else {
-        leaves_the_writer_standing(evs[0], held) && drain_delivered(step_or_stay(h, evs[0]), evs.skip(1), held)
+        leaves_the_writer_standing(evs[0], held) && drain_delivered_and_quiet(step_or_stay(h, evs[0]), evs.skip(1), held)
     }
 }
 
@@ -282,7 +317,7 @@ proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
     }
 }
 
-/// LIVENESS, no bound on the other writers: under DRAIN-DELIVERED, induction over the sequence (`decreases evs.len()`). Every write before the clear
+/// The end state: under [`drain_delivered_and_quiet`] (DRAIN-DELIVERED and no mark set after the clear), induction over the sequence (`decreases evs.len()`). Every write before the clear
 /// leaves the writer standing (`lemma_a_standing_writer_survives_a_write`), so at the clear the kernel admits it (`lemma_a_standing_writers_clear_lowers_the_rank`:
 /// the rank falls from `1` to `0` if the head held a mark, derived from the kernel's own `Clear`, not assumed), and from then on no write raises the rank
 /// (`lemma_no_marking_write_keeps_the_rank_at_zero`). So the head the sequence ends on has rank `0`, and a fresh attach `Proceed`s whatever its cache
@@ -292,7 +327,7 @@ pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proc
         standing(h, h.inc, held),
         held != hk::TOK_MAX,
         h.ver as int + evs.len() < u64::MAX as int,
-        drain_delivered(h, evs, held),
+        drain_delivered_and_quiet(h, evs, held),
     ensures
         mark_rank(run(h, evs)) == 0,
         verdict_spec(run(h, evs).mark, local) == Verdict::Proceed,
@@ -308,6 +343,148 @@ pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proc
     } else {
         lemma_a_standing_writer_survives_a_write(h, evs[0], h.inc, held);
         lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(step_or_stay(h, evs[0]), rest, held, local);
+    }
+}
+
+/// The write that is the drain's clear of the writer holding `held` on incarnation `inc` (`HeadHandle::clear_mark`).
+pub open spec fn is_the_clear(ev: TEv, inc: u128, held: u128) -> bool {
+    ev == TEv::Fresh(FreshEvent::Clear { inc, held })
+}
+
+/// FAIRNESS AXIOM DRAIN-DELIVERED, a predicate on the environment's write sequence `evs` alone (a `requires` of the lemma below, never a fact about its
+/// result): the clear of the writer holding `held` on `inc` is in the sequence, and no write before it supersedes that writer
+/// (`leaves_the_writer_standing`: no seize at a token above its own, no rollback, no purge claim, no commit under a higher one). The clear reaches the
+/// head register because `HeadHandle::clear_mark` re-reads and retries a lost race (`Site::ManifestRebase`); the writer is not superseded because a
+/// superseding write fences it and the mark is then the new owner's.
+pub open spec fn drain_delivered(evs: Seq<TEv>, inc: u128, held: u128) -> bool
+    decreases evs.len(),
+{
+    evs.len() > 0 && (is_the_clear(evs[0], inc, held) || (leaves_the_writer_standing(evs[0], held) && drain_delivered(evs.skip(1), inc, held)))
+}
+
+/// The rank of a drain: the writes the environment still has to deliver, up to and including the clear (all of them if the clear never comes).
+pub open spec fn drain_rank(evs: Seq<TEv>, inc: u128, held: u128) -> nat
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        0
+    } else if is_the_clear(evs[0], inc, held) {
+        1
+    } else if cfg!(feature = "mut_drain_rank_flat") {
+        // Mutation: a write before the clear does not count, so the bound `k` is too small for the writes the drain still needs.
+        1
+    } else {
+        1 + drain_rank(evs.skip(1), inc, held)
+    }
+}
+
+/// The head after `k` steps of the environment's sequence `evs` (a refused write changes nothing; the run ends with the sequence).
+pub open spec fn run_k(h: Head, evs: Seq<TEv>, k: nat) -> Head
+    decreases k,
+{
+    if k == 0 || evs.len() == 0 { h } else { run_k(step_or_stay(h, evs[0]), evs.skip(1), (k - 1) as nat) }
+}
+
+/// The head holds no mark at some step through `k`.
+pub open spec fn mark_cleared_within(h: Head, evs: Seq<TEv>, k: nat) -> bool
+    decreases k,
+{
+    mark_rank(h) == 0 || (k > 0 && evs.len() > 0 && mark_cleared_within(step_or_stay(h, evs[0]), evs.skip(1), (k - 1) as nat))
+}
+
+/// Every write that is not the clear lowers the drain's rank by exactly one; the clear is the last (rank `1`).
+proof fn lemma_every_write_before_the_clear_lowers_the_drain_rank(evs: Seq<TEv>, inc: u128, held: u128)
+    requires
+        evs.len() > 0,
+        !is_the_clear(evs[0], inc, held),
+    ensures
+        drain_rank(evs.skip(1), inc, held) + 1 == drain_rank(evs, inc, held),
+{
+}
+
+/// A drain that is delivered has a rank of at least one (the clear itself), and at most the sequence's length.
+proof fn lemma_a_delivered_drain_has_a_rank(evs: Seq<TEv>, inc: u128, held: u128)
+    requires
+        drain_delivered(evs, inc, held),
+    ensures
+        1 <= drain_rank(evs, inc, held) <= evs.len(),
+    decreases evs.len(),
+{
+    if !is_the_clear(evs[0], inc, held) {
+        lemma_a_delivered_drain_has_a_rank(evs.skip(1), inc, held);
+    }
+}
+
+/// LIVENESS under the named axiom DRAIN-DELIVERED: from a head the writer still stands on, in `k >= drain_rank` steps of any other writers' sequence
+/// (the bound `k` is the number of writes up to the clear, not a bound on how many other writers there are) the head holds no mark. Induction over `k`
+/// with the template's three parts: the rank `drain_rank` falls by one at every write before the clear (`lemma_every_write_before_the_clear_lowers_the_drain_rank`),
+/// every such write leaves the writer standing (`lemma_a_standing_writer_survives_a_write`), and at the clear the kernel admits `Clear` (derived,
+/// `lemma_a_standing_writers_clear_lowers_the_rank`, not assumed) and the head it makes holds no mark. Nothing is assumed of the writes after the clear.
+/// A `Clear` that left the mark (`mut_clear_keeps_mark`) breaks `lemma_a_standing_writers_clear_lowers_the_rank`, so this lemma goes red with it.
+pub proof fn lemma_a_delivered_drain_clears_the_mark_in_rank_steps(h: Head, evs: Seq<TEv>, held: u128, k: nat)
+    requires
+        standing(h, h.inc, held),
+        held != hk::TOK_MAX,
+        h.ver as int + k < u64::MAX as int,
+        drain_delivered(evs, h.inc, held),
+        k >= drain_rank(evs, h.inc, held),
+    ensures
+        mark_cleared_within(h, evs, k),
+    decreases k,
+{
+    lemma_a_delivered_drain_has_a_rank(evs, h.inc, held);
+    let rest = evs.skip(1);
+    if is_the_clear(evs[0], h.inc, held) {
+        lemma_a_standing_writers_clear_lowers_the_rank(h, held);
+        let next = step_or_stay(h, evs[0]);
+        assert(next == hk::made_f(h, FreshEvent::Clear { inc: h.inc, held }));
+        assert(mark_rank(next) == 0);
+        assert(drain_rank(evs, h.inc, held) == 1);
+        assert(k > 0 && evs.len() > 0);
+        assert(mark_cleared_within(next, rest, (k - 1) as nat));
+        reveal_with_fuel(mark_cleared_within, 2);
+    } else {
+        lemma_every_write_before_the_clear_lowers_the_drain_rank(evs, h.inc, held);
+        lemma_a_standing_writer_survives_a_write(h, evs[0], h.inc, held);
+        lemma_a_delivered_drain_clears_the_mark_in_rank_steps(step_or_stay(h, evs[0]), rest, held, (k - 1) as nat);
+        assert(k > 0 && evs.len() > 0);
+        reveal_with_fuel(mark_cleared_within, 2);
+    }
+}
+
+/// The verdict a fresh attach gets once the clear has landed: at some step through `k` the head holds no mark, so an attach arriving then `Proceed`s
+/// whatever its cache holds.
+pub proof fn lemma_a_delivered_drain_lets_a_fresh_attach_proceed(h: Head, evs: Seq<TEv>, held: u128, k: nat, local: Local)
+    requires
+        standing(h, h.inc, held),
+        held != hk::TOK_MAX,
+        h.ver as int + k < u64::MAX as int,
+        drain_delivered(evs, h.inc, held),
+        k >= drain_rank(evs, h.inc, held),
+    ensures
+        exists|j: nat| j <= k && verdict_spec(#[trigger] run_k(h, evs, j).mark, local) == Verdict::Proceed,
+{
+    lemma_a_delivered_drain_clears_the_mark_in_rank_steps(h, evs, held, k);
+    lemma_cleared_within_has_a_step(h, evs, k, local);
+}
+
+proof fn lemma_cleared_within_has_a_step(h: Head, evs: Seq<TEv>, k: nat, local: Local)
+    requires
+        mark_cleared_within(h, evs, k),
+    ensures
+        exists|j: nat| j <= k && verdict_spec(#[trigger] run_k(h, evs, j).mark, local) == Verdict::Proceed,
+    decreases k,
+{
+    if mark_rank(h) == 0 {
+        assert(run_k(h, evs, 0) == h);
+        assert(verdict_spec(run_k(h, evs, 0).mark, local) == Verdict::Proceed);
+    } else {
+        let next = step_or_stay(h, evs[0]);
+        let rest = evs.skip(1);
+        lemma_cleared_within_has_a_step(next, rest, (k - 1) as nat, local);
+        let j1 = choose|j: nat| j <= (k - 1) as nat && verdict_spec(#[trigger] run_k(next, rest, j).mark, local) == Verdict::Proceed;
+        assert(run_k(h, evs, j1 + 1) == run_k(next, rest, j1));
+        assert(verdict_spec(run_k(h, evs, (j1 + 1) as nat).mark, local) == Verdict::Proceed);
     }
 }
 

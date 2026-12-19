@@ -358,7 +358,9 @@ async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Option<()> {
         return None;
     }
     let tok = r.head().tok;
-    let handle = heads.attach_marked(VOL, tok, Some(r), None, 0).await.ok()?;
+    // A seize that sets no mark: `Replay`'s go-ahead carries mark 0 (`cache_loss::mark_to_set`), the shape a detach's re-attach takes.
+    let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+    let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.ok()?;
     handle.clear_mark(tok).await.ok()?;
     Some(())
 }
@@ -413,8 +415,11 @@ async fn replay(op: Op) -> usize {
                 ahead += 1;
             } else {
                 let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
-                if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
-                    std::fs::write(dir_b.path().join(format!("{VOL}.attach")), r.head().mark.to_le_bytes()).unwrap();
+                // Every volume the operation made or touched: the source, and the fork's child (born with its writer's mark, bug 26).
+                for name in [VOL, "child"] {
+                    if let Some(r) = heads_at_k.heads().unwrap().read(name).await.unwrap().filter(|r| r.head().mark != 0) {
+                        std::fs::write(dir_b.path().join(format!("{name}.attach")), r.head().mark.to_le_bytes()).unwrap();
+                    }
                 }
             }
             checked += 1;

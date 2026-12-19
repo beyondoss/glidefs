@@ -116,6 +116,16 @@ printf 'pub struct Elsewhere;\n' > glidefs/src/types.rs
 printf 'Elsewhere\tdec::decide\tdefined outside kernels so it must not count\n' > scripts/gates/performer-types.txt
 printf 'fn perform(s: &S, d: &Elsewhere) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
 git add -A; red "listed type defined outside kernels/src" 'NEW-SITE glidefs/src/q.rs.*store_delete'
+# a head seize (bug 26) takes the cache-loss verdict's go-ahead: a fn that builds `FreshEvent::Seize` without one is a new site (a bypass of the verdict), with one it is guarded
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'pub struct AttachGo { m: u128 }\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs
+printf 'AttachGo\tdec::attach_go\tthe go-ahead to seize a head, minted only from a cache-loss verdict that is not CacheLost\n' > scripts/gates/performer-types.txt
+printf 'async fn seize(h: &H, go: AttachGo) { step_fresh(&f, &FreshEvent::Seize { mark: go.m }); }\n' > glidefs/src/q.rs
+git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a seize that takes the go-ahead must be guarded"; exit 1; }; echo "green ok: a seize with the verdict's go-ahead"
+printf 'async fn bypass(h: &H) { step_fresh(&f, &FreshEvent::Seize { mark: 0 }); }\n' > glidefs/src/q.rs
+git add -A; red "a seize that skips the verdict (no go-ahead)" 'NEW-SITE glidefs/src/q.rs.*head_seize'
+printf 'async fn bypass(h: &H, mark: u128) { step_fresh(&f, &FreshEvent::Seize { mark }); }\n' > glidefs/src/q.rs
+git add -A; red "a seize that takes a bare mark, not the go-ahead" 'NEW-SITE glidefs/src/q.rs.*head_seize'
 # test-only fns: an effect in a fn compiled only into a test build is no production site (cfg(test), cfg(any(test, feature = "test-utils")), cfg(feature = "test-utils")),
 # and only those exact spellings exempt: a plain fn, cfg(not(test)), another feature, a cfg(test) STATEMENT inside a production fn stay sites
 git checkout -q -- .; git reset -q; git clean -fdq
