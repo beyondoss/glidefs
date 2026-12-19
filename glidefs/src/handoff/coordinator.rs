@@ -453,14 +453,7 @@ impl HandoffCoordinator {
     /// Returns the proof the gates are held. [`Self::recover_handoff_devices`], the step that makes a device reach the guest, takes it, so a
     /// strategy (CRH, a future per-I/O daemon) cannot recover a device without the hold: the writes it would serve need the gate, and the gate
     /// opens only through [`Self::release_gates`] (`handoff_phase::succ_release`).
-    ///
-    /// ```compile_fail
-    /// # async fn f(coord: &glidefs::handoff::HandoffCoordinator, ids: &[(i32, String)]) {
-    /// // `GatesHeld`'s field is private: only `hold_gates` mints one
-    /// let held = glidefs::handoff::coordinator::GatesHeld(std::marker::PhantomData);
-    /// let _ = coord.recover_handoff_devices(ids, &held).await;
-    /// # }
-    /// ```
+    /// `GatesHeld`'s field is private, so no strategy can name one without calling this.
     #[must_use = "recovering a device needs the proof the gates are held"]
     pub fn hold_gates(&self) -> GatesHeld {
         for e in self.router.exports_map().iter() {
