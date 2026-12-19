@@ -2837,9 +2837,16 @@ impl WriteCache<Active> {
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = _flush_guard.hold();
         content_store.put_owner_closed(&hold, &self.inner.export_name, self.snap_inc()?, owner).await?;
-        content_store
-            .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
-            .await?;
+        // `mut_closed_gc_outside_lock`: the sweep runs after the lock is gone, under a hold of a lock nobody else takes (a lie the mutation tells).
+        let swept = if cfg!(feature = "mut_closed_gc_outside_lock") {
+            drop(_flush_guard);
+            let other = crate::block::cut_hold::CutLock::new();
+            let guard = other.lock().await;
+            content_store.gc_closed_owners(&crate::block::cut_hold::CutGuard::hold(&guard), &self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await
+        } else {
+            content_store.gc_closed_owners(&hold, &self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await
+        };
+        swept?;
         Ok(())
     }
 

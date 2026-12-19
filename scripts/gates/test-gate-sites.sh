@@ -126,6 +126,23 @@ printf 'async fn bypass(h: &H) { step_fresh(&f, &FreshEvent::Seize { mark: 0 });
 git add -A; red "a seize that skips the verdict (no go-ahead)" 'NEW-SITE glidefs/src/q.rs.*head_seize'
 printf 'async fn bypass(h: &H, mark: u128) { step_fresh(&f, &FreshEvent::Seize { mark }); }\n' > glidefs/src/q.rs
 git add -A; red "a seize that takes a bare mark, not the go-ahead" 'NEW-SITE glidefs/src/q.rs.*head_seize'
+# test-only fns: an effect in a fn compiled only into a test build is no production site (cfg(test), cfg(any(test, feature = "test-utils")), cfg(feature = "test-utils")),
+# and only those exact spellings exempt: a plain fn, cfg(not(test)), another feature, a cfg(test) STATEMENT inside a production fn stay sites
+git checkout -q -- .; git reset -q; git clean -fdq
+printf '#[cfg(test)]\nasync fn t1(s: &S) { s.object_store.delete(&p).await?; }\n#[cfg(any(test, feature = "test-utils"))]\n#[instrument(skip(self))]\npub async fn t2(s: &S) { s.object_store.delete(&p).await?; }\n#[cfg(feature = "test-utils")]\npub fn t3(s: &S) { let _ = s.object_store.delete(&p).await; }\n' > glidefs/src/t.rs
+git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: effects in cfg(test) / test-utils fns must not be sites"; exit 1; }; echo "green ok: test-only fns are no sites"
+for attr in '' '#[cfg(not(test))]' '#[cfg(any(test, feature = "other"))]' '#[cfg(all(test, unix))]' '#[cfg(feature = "test-utils-not")]' '#[cfg(any(feature = "test-utils", unix))]'; do
+  printf '%s\nasync fn t1(s: &S) { s.object_store.delete(&p).await?; }\n' "$attr" > glidefs/src/t.rs; git add -A; red "a non-test fn ($attr) is a site" 'NEW-SITE glidefs/src/t.rs.*store_delete'
+done
+printf 'async fn prod(s: &S) {\n  #[cfg(test)]\n  { let x = 1; }\n  s.object_store.delete(&p).await?;\n}\n' > glidefs/src/t.rs; git add -A; red "a cfg(test) statement does not exempt its fn" 'NEW-SITE glidefs/src/t.rs.*store_delete'
+printf 'async fn prod(s: &S) { s.object_store.delete(&p).await?; }\n#[cfg(test)]\nfn t(s: &S) { s.object_store.delete(&p).await?; }\n' > glidefs/src/t.rs; git add -A; red "a test-only fn does not exempt its production neighbour" 'NEW-SITE glidefs/src/t.rs.*prod'
+git checkout -q -- .; git reset -q; git clean -fdq
+# the exemption holds only while test-utils reaches no production build
+printf '[features]\ndefault = ["a"]\na = ["test-utils"]\ntest-utils = []\n' > glidefs/Cargo.toml; git add -A; red "test-utils reachable from the default features" TESTUTILS-PROD
+printf '[features]\ndefault = []\ntest-utils = []\n[dependencies]\nglidefs = { path = "../glidefs", features = ["test-utils"] }\n' > glidefs/Cargo.toml; git add -A; red "a non-dev dependency enables test-utils" TESTUTILS-PROD
+printf '[features]\ndefault = []\ntest-utils = []\n[dev-dependencies]\nglidefs = { path = "../glidefs", features = ["test-utils"] }\n' > glidefs/Cargo.toml; git add -A
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a dev-dependency may enable test-utils"; exit 1; }; echo "green ok: dev-dependency test-utils"
+git checkout -q -- .; git reset -q; git clean -fdq
 # mint check: a performer type a caller can mint without a decision is not a guard (#384: retired_dirs() took nothing, probe_file(pid, seq) echoed its arguments)
 mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
@@ -156,6 +173,13 @@ python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAI
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
 red "a performer type built outside its defining file" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
+# an atomic file replace (temp file beside the target, synced, persisted, synced again) is no open fs_write; a plain fs::write, or a replace with a step missing, is
+printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs
+git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: an atomic replace must be guarded"; exit 1; }; echo "green ok: an atomic replace is guarded"
+printf 'fn save(p: &P) { std::fs::write(p, &j)?; }\n' > glidefs/src/t.rs; git add -A; red "a plain fs::write is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a replace whose bytes are not synced before the rename is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; }\n' > glidefs/src/t.rs; git add -A; red "a replace whose rename is not synced after is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+git checkout -q -- .; git reset -q; git clean -fdq
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
 # a base whose sites cannot be scanned fails closed (BAD-BASE, never a pass): its tree lists a source file whose blob is gone
