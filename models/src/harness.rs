@@ -478,6 +478,7 @@ impl<A: Actor> Model for GcModel<A> {
             Property::always("P13 a base's trailer names the snapshot it was copied from", |_, w: &World<A>| w.rec.violations & crate::recorder::P13 == 0),
             Property::always("P14 a head of another fmt is never served, claimed or deleted", |_, w: &World<A>| w.rec.violations & crate::recorder::P14 == 0),
             Property::always("P15 a head's fence token never lowers", |_, w: &World<A>| w.rec.violations & crate::recorder::P15 == 0),
+            Property::always("P16 a snapshot's index entry is deleted only after its tomb stands", |_, w: &World<A>| w.rec.violations & crate::recorder::P16 == 0),
         ];
         if self.bounds.only_p1 {
             // P1, and P6 (a decision about one actor that needs no other property's bookkeeping).
