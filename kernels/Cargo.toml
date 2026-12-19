@@ -33,6 +33,10 @@ mut_absent_after_conflict_is_ok = []
 mut_marker_released_unnamed = []
 # mut_marker_retired_unconfirmed: see kernels/src/marker_release.rs
 mut_marker_retired_unconfirmed = []
+# A marker whose PUT failed (and may have landed) is returned as the error and never deleted: Verus red on `object_owner::thm_a_failed_marker_put_is_taken_back_and_a_standing_marker_held`.
+mut_marker_put_failed_forgotten = []
+# A marker already standing under the writer's own key is deleted by the writer's take-back (the first upload's marker goes): `kernels/tests/object_owner.rs`.
+mut_marker_exists_taken_back = []
 
 # manifest_publish: today's put_manifest(None) overwrites an absent object (glidefs `ContentStore::publish_manifest` tests `a_first_put_never_replaces_an_object`).
 mut_m1_today = []
@@ -260,6 +264,8 @@ mut_unknown_reads_absent = []
 mut_scratch_marker_reclaimable = []
 mut_scratch_reclaim_unexpired = []
 mut_creating_reaped_early = []
+# A collector run forgets when it first saw a Creating head (the in-process memory of the one-shot `glidefs gc`): no head is ever old enough to reap.
+mut_creating_seen_forgotten = []
 mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []
@@ -671,7 +677,10 @@ mut_oci6_today = []
 mut_oci7_today = []
 # `manifest_names` (area O). Red in Verus on `manifest_names::lemma_an_admitted_name_is_never_skipped_as_a_root` and in `kernels/tests/manifest_names.rs`.
 # Origin's name check (characters only): a sidecar-shaped name and a bless scratch key are admitted, so the collector skips such a manifest as a root.
-mut_oci5_today = []# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
+mut_oci5_today = []
+# A base's sidecar key is minted for any name (`../x`, or a name that is itself a sidecar): Verus red on `manifest_names::sidecar_admitted`; `kernels/tests/manifest_names.rs`.
+mut_sidecar_key_any_name = []
+# `promote_base` (area O): an existing base answers AlreadyThere whatever it holds (today): Verus red on `promote_base::thm_a_successful_promote_leaves_the_snapshot_as_the_base`; `kernels/tests/promote_base.rs`.
 mut_oci10_today = []
 
 # `oci_blobs` (area O, OCI-11). Each is red in Verus on the named item and in `kernels/tests/oci_blobs.rs`.

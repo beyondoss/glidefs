@@ -369,8 +369,9 @@ impl BoundedMultipart {
         self.flush_full_parts().await
     }
 
-    /// Append owned bytes (block payloads).
-    pub async fn put(&mut self, data: Bytes) -> object_store::Result<()> {
+    /// Append owned bytes (block payloads) to the part being built. This is no store request: a part is sent only when it is full (`spawn_part`) and the
+    /// upload is completed or aborted on every end (`multipart_abort`), so nothing it buffers is visible in the store until `finish` completes it.
+    pub async fn append(&mut self, data: Bytes) -> object_store::Result<()> {
         self.buffer.extend_from_slice(&data);
         self.flush_full_parts().await
     }
@@ -515,7 +516,7 @@ pub async fn stream_pack_to_writer(
     for (_, _, compressed) in blocks {
         // Part concurrency is bounded inside the writer (shared semaphore), so
         // this naturally applies backpressure when the global limit is reached.
-        writer.put(compressed).await.map_err(io::Error::other)?;
+        writer.append(compressed).await.map_err(io::Error::other)?;
     }
 
     writer.write(&pack_footer(&entries, block_count)).await.map_err(io::Error::other)?;

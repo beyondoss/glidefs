@@ -2,7 +2,7 @@
 //! collector still holds an unchecked decision to delete), and a marker whose holder cannot publish is reclaimed when a newer holder took the
 //! volume or the store answered the volume's definition absent. Red under `mut_clears_stale_claim` and `mut_marker_never_reclaimed`.
 use glidefs_kernels::gc_liveness::{
-    claim_removable, creating_head_reapable, holder_of, marker_reclaimable, marker_reclaimable_at, scratch_marker_expired, stamp_source, Def, Holder, StampSource, REAP_MARGIN_MS,
+    claim_removable, creating_age, creating_first_seen, creating_head_reapable, holder_of, marker_reclaimable, marker_reclaimable_at, scratch_marker_expired, stamp_source, Def, Holder, StampSource, REAP_MARGIN_MS,
     SCRATCH_MARKER_TTL_MS, CREATING_REAP_MS,
 };
 
@@ -114,4 +114,45 @@ fn only_a_stale_creating_head_is_reaped() {
     assert!(!creating_head_reapable(true, CREATING_REAP_MS - 1));
     assert!(creating_head_reapable(true, CREATING_REAP_MS));
     assert!(!creating_head_reapable(false, CREATING_REAP_MS * 100), "a Live or Purging head is never reaped");
+}
+
+/// Red under `mut_creating_seen_forgotten`: a head a run first saw at `t` is first seen at `t` by every later run, so its age grows across runs
+/// and it is reaped at `t + CREATING_REAP_MS`, never before; a head no run recorded is first seen now (age 0, not reaped on first sight).
+#[test]
+fn a_creating_head_first_seen_by_one_run_ages_in_the_next() {
+    let t = 1_000_000;
+    for now in [t, t + 1, t + CREATING_REAP_MS - 1, t + CREATING_REAP_MS, t + CREATING_REAP_MS * 10] {
+        let first = creating_first_seen(Some(t), now);
+        assert_eq!(first, t, "the recorded first sight stands at {now}");
+        assert_eq!(creating_head_reapable(true, creating_age(first, now)), now >= t + CREATING_REAP_MS, "at {now}");
+    }
+    let unseen = creating_first_seen(None, t);
+    assert_eq!(unseen, t);
+    assert!(!creating_head_reapable(true, creating_age(unseen, t)), "no head is reaped on first sight");
+    assert_eq!(creating_age(t + 5, t), 0, "a clock that stepped back reads as just seen");
+}
+
+/// The upload's pack-id retry is the attempts kernel's: a writer that finds every id it tries claimed uploads exactly `bound(PackId)` ids and then
+/// gives up (never more), and at each step `upload_verdict` and `next_try` say the same. Red under `mut_attempts_off_by_one` and
+/// `mut_attempts_unbounded` (the loop's end is the kernel's).
+#[test]
+fn a_writer_whose_every_pack_id_is_claimed_tries_the_bound_and_gives_up() {
+    use glidefs_kernels::attempts::{bound, next_try, Next, Site};
+    use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+    let max = bound(Site::PackId);
+    let mut ids = 0;
+    let mut attempt = 0;
+    loop {
+        ids += 1;
+        let verdict = upload_verdict(Slot::Claimed, attempt, max);
+        assert_eq!(verdict == UploadVerdict::FreshId, next_try(Site::PackId, attempt + 1, true) == Next::Again, "attempt {attempt}");
+        match verdict {
+            UploadVerdict::FreshId => attempt += 1,
+            UploadVerdict::GiveUp => break,
+            UploadVerdict::Proceed => panic!("a claimed key is never proceeded on"),
+        }
+        assert!(ids <= max + 2, "the loop must end");
+    }
+    assert_eq!(ids, max, "one upload per id the kernel allows");
+    assert_eq!(upload_verdict(Slot::Free, 0, max), UploadVerdict::Proceed);
 }
