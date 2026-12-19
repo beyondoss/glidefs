@@ -4932,15 +4932,22 @@ impl ExportRouter {
         }
     }
 
+    /// The readiness probe file: one per call. Two concurrent checks on one name made the second `remove_file` find it gone and report a
+    /// writable cache as unwritable (the endpoint answered 503 for a healthy node). `mut_readiness_shared_probe`: today's single name.
+    fn readiness_probe_path(&self) -> PathBuf {
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        if cfg!(feature = "mut_readiness_shared_probe") {
+            return self.cache_dir.join(".health-probe");
+        }
+        self.cache_dir.join(format!(".health-probe.{}.{}", std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed)))
+    }
+
     /// Check readiness: exports exist, cache writable, and S3 reachable.
     pub async fn readiness_check(&self) -> ReadinessStatus {
         let exports_count = self.exports.len();
 
         let cache_writable = {
-            // One probe file per call: two concurrent checks on one name made the second `remove_file` find it gone and report a writable cache
-            // as unwritable (the readiness endpoint answered 503 for a healthy node).
-            static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-            let probe = self.cache_dir.join(format!(".health-probe.{}.{}", std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed)));
+            let probe = self.readiness_probe_path();
             tokio::fs::write(&probe, b"ok").await.is_ok()
                 && tokio::fs::remove_file(&probe).await.is_ok()
         };
@@ -6675,6 +6682,13 @@ mod tests {
             assert!(validate_export_name(n).is_err(), "{n}");
         }
         assert!(validate_export_name("ubuntu-22.04").is_ok());
+    }
+
+    /// `readiness_check`: two checks never share a probe file (`mut_readiness_shared_probe`), so one's remove cannot fail the other's.
+    #[tokio::test]
+    async fn readiness_probes_are_distinct_files() {
+        let router = ExportRouter::new_for_test().await;
+        assert_ne!(router.readiness_probe_path(), router.readiness_probe_path());
     }
 
     /// `readiness_check`: concurrent checks on a healthy cache directory all report it writable (each probes its own file).
