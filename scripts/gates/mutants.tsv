@@ -362,6 +362,7 @@ mut_purge_admits_stale	claimed	kernels	GATES-1
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_purge_gate_admits_packs	y	kernels	-
 mut_purge_gate_family_set_drifts	y	kernels	-
+mut_purge_gate_unnormalized_key	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_expect	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	P6b
 mut_purge_ignores_inc	y	kernels	head_kernel
@@ -535,7 +536,7 @@ mut_cut_plan_retry_never_answers	y	kernels	cut_plan
 mut_cut_plan_index_without_recheck	y	kernels	cut_plan
 mut_cut_plan_refused_cut_indexed	y	kernels	cut_plan
 mut_cut_plan_recheck_tombs_a_clean_cut	y	kernels	cut_plan
-mut_snapshot_delete_ix_before_tomb	y	kernels	snapshot_delete
+mut_snapshot_delete_ix_before_tomb	y	glidefs:a_deleted_snapshot_is_tombed_and_its_object_stays+models:a_snapshot_delete_racing_a_fork_loses_no_pack	snapshot_delete
 mut_snapshot_delete_markers_before_ix	y	kernels	snapshot_delete
 mut_snapshot_delete_error_is_done	y	kernels	snapshot_delete
 mut_snapshot_delete_stops_after_the_tomb	y	kernels	snapshot_delete

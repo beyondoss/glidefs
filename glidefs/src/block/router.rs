@@ -4377,18 +4377,18 @@ impl ExportRouter {
         };
         let inc = self.export_inc(name)?;
         // The order and what a failure does are `snapshot_delete::step`'s; this loop performs the request it names and feeds the reply back.
-        use glidefs_kernels::snapshot_delete::{Next, Obs, go_of, start, step};
+        use glidefs_kernels::snapshot_delete::{Next, Obs, start_go, step_go};
         let mut failure: Option<RouterError> = None;
-        let (mut del, mut next) = start();
+        let ((mut del, mut next), mut go) = start_go(inc, sequence);
         loop {
             let reply = match next {
                 Next::PutTomb => cs.put_snapshot_tomb(name, inc, sequence).await.map_err(RouterError::ContentStore),
                 // The kernel's go-ahead for the two deletes that follow the tomb: the performers take it, so neither runs on any other say-so.
-                Next::DeleteEntry => match go_of(next, inc, sequence) {
+                Next::DeleteEntry => match go.take() {
                     Some(go) => self.delete_snapshot_entry(name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its entry delete"))),
                 },
-                Next::DeleteMarkers => match go_of(next, inc, sequence) {
+                Next::DeleteMarkers => match go.take() {
                     Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its marker delete"))),
                 },
@@ -4404,7 +4404,7 @@ impl ExportRouter {
                     Obs::Err
                 }
             };
-            (del, next) = step(del, obs);
+            ((del, next), go) = step_go(del, obs, inc, sequence);
         }
     }
 

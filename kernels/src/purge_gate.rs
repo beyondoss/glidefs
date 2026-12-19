@@ -12,12 +12,46 @@
 //!   manifest (a base `bases/{name}` a promote registered) stays: its manifest stays too.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_purge_gate_admits_packs` and `mut_purge_deletes_snapshot_object`
-//! (in `key_grammar`: the gate admits every key, or a snapshot object); `mut_purge_admits_foreign` (the gate admits a key the grammar does not know); `mut_purge_gate_skips_image_index` (a purge leaves the disk's own
+//! (in `key_grammar`: the gate admits every key, or a snapshot object); `mut_purge_admits_foreign` (the gate admits a key the grammar does not know); `mut_purge_gate_unnormalized_key` (the gate judges the key without the bucket-root normalization `grammar_key` derives inside the proof: `PurgeTarget::admit` takes no second argument to carry it); `mut_purge_gate_skips_image_index` (a purge leaves the disk's own
 //! image-index entry, which then resolves `image:{name}` to a deleted manifest and keeps the disk's name in the store).
 
 use vstd::prelude::*;
+#[allow(unused_imports)]
+use vstd::string::*;
 
 verus! {
+
+/// The bytes the grammar reads `key` as under the database prefix `db`: a bucket-root store's (empty `db`) unslashed key gains the leading `/` the
+/// grammar's `{db}/exports/` carries; any other key is read as it is.
+pub open spec fn grammar_key_spec(db: Seq<u8>, key: Seq<u8>) -> Seq<u8> {
+    if db.len() == 0 && !(key.len() > 0 && key[0] == 47u8) {
+        seq![47u8] + key
+    } else {
+        key
+    }
+}
+
+/// The one normalization of a key to the bytes the grammar reads ([`grammar_key_spec`]); [`PurgeTarget::admit`] and [`purge_refusal`] both go through it.
+pub fn grammar_key(db: &[u8], key: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == grammar_key_spec(db@, key@),
+{
+    if cfg!(feature = "mut_purge_gate_unnormalized_key") {
+        // The gate judges the key as the store names it, not as the grammar reads it: a bucket-root store's keys all read as no shape.
+        return vstd::slice::slice_to_vec(key);
+    }
+    if db.len() == 0 && !(key.len() > 0 && key[0] == 47u8) {
+        let mut v: Vec<u8> = Vec::new();
+        v.push(47u8);
+        v.extend_from_slice(key);
+        proof {
+            assert(v@ =~= seq![47u8] + key@);
+        }
+        v
+    } else {
+        vstd::slice::slice_to_vec(key)
+    }
+}
 
 /// An image-index entry `(pool, manifest)` is the disk's own when it resolves to the manifest the disk's purge deletes:
 /// `{db}/exports/{pool}/manifests/{name}` (`manifest_key`).
@@ -78,32 +112,29 @@ impl PurgeTarget {
         self.key
     }
 
-    /// The target for `key` when the grammar allows `gk` (the bytes the grammar reads `key` as: [`grammar_key`]) under the database prefix `db`.
-    pub fn admit(db: &[u8], gk: &[u8], key: String) -> (r: Option<PurgeTarget>)
+    /// The target for `key` when the grammar allows it under the database prefix `db`. The bytes the grammar judges are DERIVED from `key` here
+    /// ([`grammar_key`]), not passed in: a caller cannot name an allowed key and be licensed for another.
+    pub fn admit(db: &str, key: String) -> (r: Option<PurgeTarget>)
         ensures
-            r.is_some() == crate::key_grammar::purge_allowed_spec(db@, gk@),
+            r.is_some() == crate::key_grammar::purge_allowed_spec(db.spec_bytes(), grammar_key_spec(db.spec_bytes(), vstd::utf8::encode_utf8(key@))),
             r.is_some() ==> r.unwrap().key_spec() == key,
     {
-        if crate::key_grammar::purge_allowed(db, gk) { Some(PurgeTarget { key }) } else { None }
+        let gk = grammar_key(db.as_bytes(), key.as_str().as_bytes());
+        if crate::key_grammar::purge_allowed(db.as_bytes(), &gk) { Some(PurgeTarget { key }) } else { None }
     }
 
-    /// The target for `key` when the grammar reads it as an owner marker or an index entry of one incarnation (`p`: the pool prefix, `d`: the database prefix).
-    pub fn admit_in(p: &[u8], d: &[u8], key_bytes: &[u8], key: String) -> (r: Option<PurgeTarget>)
+    /// The target for `key` when the grammar reads it as an owner marker or an index entry of one incarnation (`p`: the pool prefix, `d`: the database
+    /// prefix). The grammar reads `key`'s own bytes: there is no second argument to disagree with it.
+    pub fn admit_in(p: &str, d: &str, key: String) -> (r: Option<PurgeTarget>)
         ensures
-            r.is_some() == crate::key_grammar::purge_inc_scope(crate::key_grammar::key_of(p@, d@, key_bytes@).fam),
+            r.is_some() == crate::key_grammar::purge_inc_scope(crate::key_grammar::key_of(p.spec_bytes(), d.spec_bytes(), vstd::utf8::encode_utf8(key@)).fam),
             r.is_some() ==> r.unwrap().key_spec() == key,
     {
-        if crate::key_grammar::purge_allowed_inc(p, d, key_bytes) { Some(PurgeTarget { key }) } else { None }
+        if crate::key_grammar::purge_allowed_inc(p.as_bytes(), d.as_bytes(), key.as_str().as_bytes()) { Some(PurgeTarget { key }) } else { None }
     }
 }
 
 } // verus!
-
-/// The one normalization of a key to the bytes the grammar reads: a bucket-root store's (empty `db`) unslashed key gains the leading `/` the grammar's
-/// `{db}/exports/` carries. [`purge_gate`] and [`purge_refusal`] both go through it.
-fn grammar_key(db: &str, key: &str) -> Vec<u8> {
-    if db.is_empty() && !key.starts_with('/') { format!("/{key}").into_bytes() } else { key.as_bytes().to_vec() }
-}
 
 /// The one mint: `Some` only for the keys today's deleters name (a manifest, snapshots and owner markers, a definition, an image-index and a snapshot-index entry; `db` is the store's `db_path`); every other key, an unknown one included, is refused.
 ///
@@ -111,20 +142,20 @@ fn grammar_key(db: &str, key: &str) -> Vec<u8> {
 /// `{db}/exports/` carries. The grammar reads such a key as `/exports/...`, so a refused family's key is refused there too and a purge key
 /// is admitted; the target keeps the key as the store names it.
 pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
-    PurgeTarget::admit(db.as_bytes(), &grammar_key(db, key), key.to_string())
+    PurgeTarget::admit(db, key.to_string())
 }
 
 /// [`purge_gate`] for the objects of one incarnation a purge lists (`ExportRouter::purge_s3_state`, `purge_plan::Next::DeleteIx`/`DeleteSo`): the
 /// owner markers `{base}/so/{h}/{vol}/{inc}/...` (`base` is the store's `{db}/exports/{pool}`) and the index entries `{db}/ix/{vol}/{inc}/{seq}`,
 /// as `key_grammar::purge_allowed_inc` reads them. A snapshot object, a pack or a head is refused here as in [`purge_gate`].
 pub fn purge_gate_in(db: &str, base: &str, key: &str) -> Option<PurgeTarget> {
-    PurgeTarget::admit_in(base.as_bytes(), db.as_bytes(), key.as_bytes(), key.to_string())
+    PurgeTarget::admit_in(base, db, key.to_string())
 }
 
 /// Why [`purge_gate`] refused `key`: a refused family's key names its family first (a pack, spill, chunk or snapshot object), else the key is
 /// outside every shape a purge deletes.
 pub fn purge_refusal(db: &str, key: &str) -> &'static str {
-    if crate::key_grammar::purge_family_refused(db.as_bytes(), &grammar_key(db, key)) {
+    if crate::key_grammar::purge_family_refused(db.as_bytes(), &grammar_key(db.as_bytes(), key.as_bytes())) {
         "it is a key of a refused family (a pack, spill, chunk or snapshot object)"
     } else {
         "not a shape a purge deletes"
