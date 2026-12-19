@@ -68,6 +68,7 @@ handoff reads the store at one point (the takeover's manifest read) and the head
 | property | meaning |
 |---|---|
 | H1 | at most one live daemon is reachable by the guest and admits a write or a store PUT, across handoff, abort, crash, restart and two handoffs in a row |
+| H1b | a live successor past PREDS_DEAD (replaying, recovered, waiting for COMMIT) is the only daemon admitting a write or a PUT (its replay writes the shared files; since FINDING-1 the successor itself admits none before COMMIT, so H1 alone no longer sees a predecessor reopened beside an unreaped successor) |
 | H2a | no append is made from a view that lacks an earlier append, and every writer has applied every acknowledged write; a power loss owes only what a FLUSH covered |
 | H2b | a writer holds the store's head: the manifest it serves is current |
 | H3 | where nothing can move, every live daemon's gates are open and the device is served, or the failure was raised (`NotServed`), or the daemons and restarts are spent |
@@ -85,8 +86,12 @@ prefix (`flushing_file` is modelled in Verus); a replay that returns a short vie
 stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
 FLUSHed, which the contract does not owe).
 
-`Cfg::writes_after_alive` is an assumption production does not enforce: the guest's first write reaches the successor only after its ALIVE.
-Without it the model finds FINDING-1 (`bug_repro_an_alive_timeout_revives_over_a_successor_that_served`).
+FINDING-1 (a successor acknowledged guest writes between recovering the devices and ALIVE, then failed, and the predecessor revived without
+them) is fixed in production, not assumed away: the successor holds its write gate from the recovery until the predecessor's COMMIT
+(`handoff_phase::succ_hold`/`succ_release`, steps `SRecover`, `SRecvCommit`, `SNoCommit`), a write reaches it at any step, and a timeout may
+fire at any wait (also with ALIVE latched). `mut_h_succ_serves_today` (the code before the fix) is red in `h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged`.
+A kill's latency (the successor stepping after the predecessor's timeout fired but before the kill lands) is still not modelled as extra successor
+steps: every such step is held by the gate and acknowledges nothing.
 ## The write path (`src/writepath.rs`, `tests/writepath.rs`)
 
 The guest-facing durability contract, checked end to end: a write acknowledged after a completed FLUSH, and an acknowledged FUA write, are

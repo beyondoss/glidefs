@@ -478,6 +478,19 @@ impl BlockHandler {
         self.gate.cut(zc_busy)
     }
 
+    /// The successor's recovered device: hold the gate until the predecessor's COMMIT (`handoff_phase::succ_hold`).
+    pub fn hold_for_commit(&self) {
+        self.gate.hold();
+    }
+
+    /// The successor's wait for COMMIT ended: open the gate when it arrived (`handoff_phase::succ_release`).
+    pub fn release_after_commit(&self, committed: bool) {
+        self.gate.release(committed);
+        if committed {
+            tracing::info!("BlockHandler released (COMMIT received)");
+        }
+    }
+
     /// Reopen the gate after a handoff that failed. `successor_quiet`: `PREDS_DEAD` was not sent, or the successor was killed and reaped.
     pub fn unfreeze(&self, successor_quiet: bool) {
         let was = self.is_frozen();
