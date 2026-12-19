@@ -296,6 +296,85 @@ pub proof fn thm_a_failed_claim_is_retracted_and_a_landed_one_held(p: ClaimPut)
 {
 }
 
+/// What the store answered to a writer's create-if-absent PUT of its pending-publish marker `{pack}.pack.{owner token}.mk` (the owner token is in the
+/// key, so an object already there is this owner's own marker: an earlier try of the same upload, or this PUT landed and the client re-sent it).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum MarkerPut {
+    /// Created: the marker stands, and it is the upload's.
+    Created,
+    /// "Already exists": this owner's own marker (the key names the owner) stands, and it is the upload's.
+    Exists,
+    /// The PUT failed: the marker may or may not have landed, and the writer never learns the key if it returns the error.
+    Failed,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum MarkerPutFate {
+    /// The marker is the upload's: it stands until the manifest naming the pack is published.
+    Hold,
+    /// The marker may have landed and the writer is giving up: it deletes it (and owes the delete if that fails, `marker_fate`).
+    TakeBack,
+}
+
+#[cfg(not(any(feature = "mut_marker_put_failed_forgotten", feature = "mut_marker_exists_taken_back")))]
+pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
+    match p {
+        MarkerPut::Created => MarkerPutFate::Hold,
+        MarkerPut::Exists => MarkerPutFate::Hold,
+        MarkerPut::Failed => MarkerPutFate::TakeBack,
+    }
+}
+
+/// Mutation (the writer before the take-back): a PUT that failed is returned as the error and the marker, which may have landed, is never deleted:
+/// no list names it, and it pins its pack for as long as the volume holds the token.
+#[cfg(feature = "mut_marker_put_failed_forgotten")]
+pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
+    MarkerPutFate::Hold
+}
+
+/// Mutation (a marker that cannot tell whose it is): a marker already standing is deleted, so a second upload of the same pack by the same owner
+/// removes the marker the first one's pack depends on.
+#[cfg(feature = "mut_marker_exists_taken_back")]
+pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
+    match p {
+        MarkerPut::Created => MarkerPutFate::Hold,
+        MarkerPut::Exists => MarkerPutFate::TakeBack,
+        MarkerPut::Failed => MarkerPutFate::TakeBack,
+    }
+}
+
+/// What a writer does with its marker after the PUT answered.
+pub fn marker_put_fate(p: MarkerPut) -> (out: MarkerPutFate)
+    ensures
+        out == marker_put_spec(p),
+{
+    if cfg!(feature = "mut_marker_put_failed_forgotten") {
+        return MarkerPutFate::Hold;
+    }
+    match p {
+        MarkerPut::Created => MarkerPutFate::Hold,
+        MarkerPut::Exists => if cfg!(feature = "mut_marker_exists_taken_back") { MarkerPutFate::TakeBack } else { MarkerPutFate::Hold },
+        MarkerPut::Failed => MarkerPutFate::TakeBack,
+    }
+}
+
+/// A marker is taken back only when this writer's own PUT may have written it: never one that stood before. Red under `mut_marker_exists_taken_back`.
+pub proof fn thm_a_marker_is_taken_back_only_when_the_put_failed(p: MarkerPut)
+    ensures
+        marker_put_spec(p) == MarkerPutFate::TakeBack ==> p == MarkerPut::Failed,
+{
+}
+
+/// Liveness partner: a marker whose PUT failed is always taken back (never forgotten while it may stand), and one that stands is held. Red under
+/// `mut_marker_put_failed_forgotten` and `mut_marker_exists_taken_back`.
+pub proof fn thm_a_failed_marker_put_is_taken_back_and_a_standing_marker_held(p: MarkerPut)
+    ensures
+        p == MarkerPut::Failed ==> marker_put_spec(p) == MarkerPutFate::TakeBack,
+        p == MarkerPut::Created ==> marker_put_spec(p) == MarkerPutFate::Hold,
+        p == MarkerPut::Exists ==> marker_put_spec(p) == MarkerPutFate::Hold,
+{
+}
+
 /// What one pass of the owed-cleanup sweep found for an entry.
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Owed {

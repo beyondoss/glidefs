@@ -18,7 +18,7 @@ use crate::store::{Body, Cond, Key, ListToken, Op, PackSet, Prefix, Reply, Store
 use glidefs_kernels::cut_plan as cp;
 use glidefs_kernels::snapshot_delete as sd;
 use glidefs_kernels::copy_verdict::{self as cv, CutCommit, CutHead, Head as CvHead, Phase, SObs, SourceRead, Verdict, Via};
-use glidefs_kernels::gc_liveness::creating_head_reapable;
+use glidefs_kernels::gc_liveness::{creating_age, creating_first_seen, creating_head_reapable};
 use glidefs_kernels::ddb_meta::{Form, HeadNow, Spill as SpillVerdict, after_404, manifest_form};
 use glidefs_kernels::gc_pass::{self as gp, Dec, HeadRec, Listed, Next, Obs, PutEnd};
 use glidefs_kernels::key_grammar::{Fam, KeyArgs, build, parse};
@@ -811,7 +811,9 @@ enum Rpc {
 }
 
 /// `reap_stale_creating_heads_at` for one head. The head's age is the scenario's input (`age_ms`): the model has no clock, so a scenario names
-/// the age the reaper sees, and the kernel (`creating_head_reapable`) decides. `age_ms >= CREATING_REAP_MS` while the fork is still running is
+/// the age the reaper sees: an earlier collector run first saw the head at time 0 and recorded it in its state file, and this run is at `age_ms`
+/// (`creating_first_seen` reads the record, `creating_age` is the time since it: the kernel fns production calls). The kernel
+/// (`creating_head_reapable`) decides. `age_ms >= CREATING_REAP_MS` while the fork is still running is
 /// the violated margin ("a fork slower than a lease plus the clock allowance"); a younger age is the honest case.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Reaper {
@@ -825,6 +827,7 @@ pub struct Reaper {
 
 impl Reaper {
     pub fn new(vol: u8, age_ms: u64) -> Role {
+        let age_ms = creating_age(creating_first_seen(Some(0), age_ms), age_ms);
         Role::Reaper(Reaper { after: None, vol, age_ms, pc: Rpc::Get, reaped: false })
     }
     fn moves(&self) -> Vec<Move<Reaper>> {
