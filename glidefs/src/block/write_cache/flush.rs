@@ -1369,8 +1369,26 @@ impl WriteCache<Active> {
         {
             use glidefs_kernels::flushing_file::{Presence, Rotate, rotate_verdict};
             let held = self.inner.flushing_file.lock().is_some() || flushing_path.exists();
-            if rotate_verdict(if held { Presence::Present } else { Presence::Absent }) == Rotate::Refuse {
-                return Err(CacheError::FlushBlocked);
+            // A directory change not yet covered by a directory fsync (the unlink of the last flushing file, a rename) is synced before the
+            // marker below is rewritten: a crash that loses the unlink would leave the old flushing file beside the new marker (finding F1).
+            // The directory fsync runs under the lock (a few ms, only when a change is pending); when it fails the rotation does not run:
+            // counted and returned, and the next flush retries it before anything else.
+            let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
+            match rotate_verdict(
+                if held { Presence::Present } else { Presence::Absent },
+                dir_epoch,
+                self.inner.dir_synced_epoch.load(Ordering::Acquire),
+            ) {
+                Rotate::Refuse => return Err(CacheError::FlushBlocked),
+                Rotate::SyncDirFirst => {
+                    if let Err(e) = self.inner.sync_cache_dir(dir_epoch) {
+                        self.inner.rotation_dir_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        super::ROTATION_DIR_SYNC_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        warn!(error = %e, "directory fsync before a rotation failed: the rotation does not run, the next flush retries it");
+                        return Err(CacheError::Io(e));
+                    }
+                }
+                Rotate::Rotate => {}
             }
         }
 

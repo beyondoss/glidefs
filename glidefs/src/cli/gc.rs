@@ -1150,7 +1150,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
     let mut removed = 0usize;
     // Claims read but not deleted by this call (a base landed since, or another bless holds the name).
     let mut left = 0usize;
-    // The bless's own layer markers (`layer-pending/{hex}/{image}.mk`) and, the operator asserting no collector is running, the layer
+    // The bless's own layer markers (`layer-pending/{hex}/{image}.{owner}.mk`, or the older `{image}.mk`) and, the operator asserting no collector is running, the layer
     // claims a crashed collector left (they would stop that layer's bless: a layer's path is its digest, so it has no fresh id).
     for (prefix, only_image) in [("layer-pending", true), ("layer-claims", false)] {
         let dir = ObjectPath::from(format!("{}/{}/", db_path.trim_end_matches('/'), prefix));
@@ -1158,7 +1158,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
         let mut keys = Vec::new();
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
-            if !only_image || key.to_string().ends_with(&format!("/{base}.mk")) {
+            if !only_image || key.filename().is_some_and(|f| crate::oci::layer_store::marker_file_is_for(f, base)) {
                 keys.push(key);
             }
         }
@@ -1168,14 +1168,14 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
         }
     }
     for prefix in discover_s3_prefixes(&**store, db_path).await? {
-        // A crashed `oci-distribution` publish's markers on its blobs (`oci/pending/{hex}/{tag}.mk`, the tag being the name given): the
+        // A crashed `oci-distribution` publish's markers on its blobs (`oci/pending/{hex}/{tag}.{owner}.mk`, or the older `{tag}.mk`; the tag being the name given): the
         // blobs become collectable by the next pass, which keeps any a manifest names.
         let pending = ObjectPath::from(crate::oci::blob_pool::pending_prefix(&format!("{prefix}/oci")));
         let mut stream = store.list(Some(&pending));
         let mut marks = Vec::new();
         while let Some(meta) = stream.next().await {
             let key = meta?.location;
-            if key.to_string().ends_with(&format!("/{base}.mk")) {
+            if key.filename().is_some_and(|f| crate::oci::layer_store::marker_file_is_for(f, base)) {
                 marks.push(key);
             }
         }
@@ -3286,7 +3286,7 @@ mod tests {
     /// marker stands) and a scan that cannot read a manifest keep everything.
     #[tokio::test]
     async fn test_gc_reclaims_unnamed_oci_blobs_and_keeps_named_ones() {
-        use crate::oci::blob_pool::{blob_claim_key, blob_key, hold_blob, hold_blob_for_publish, release_blobs, Hold};
+        use crate::oci::blob_pool::{blob_claim_key, blob_key, hold_blob, hold_blob_for_publish, release_blobs, Hold, Owner};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let content_store = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/pfx");
         let oci = "test/exports/pfx/oci";
@@ -3313,7 +3313,7 @@ mod tests {
         // The tag names cfg + layer; the by-digest manifest of the previous publish names old-layer and its config (also cfg here).
         put(format!("{oci}/manifests/latest"), manifest("cfg", &["layer"])).await;
         put(format!("{oci}/manifests/sha256/aaaa"), manifest("cfg", &["old-layer"])).await;
-        hold_blob(&s3, oci, "inflight", "next", 1).await.unwrap();
+        let inflight = hold_blob(&s3, oci, "inflight", "next", Owner::new(1), 1).await.unwrap();
 
         let mut state = new_gc_state_for_test();
         // A dry run deletes nothing.
@@ -3337,7 +3337,7 @@ mod tests {
         // The collector's own claim is gone with its delete; none is left to block a writer.
         assert!(s3.head(&ObjectPath::from(blob_claim_key(oci, "orphan", 1))).await.is_err());
         // The publish finishes without a manifest (it failed): its marker goes and the next pass reclaims the blob.
-        release_blobs(&s3, oci, &["inflight".to_string()], "next").await;
+        release_blobs(&s3, oci, &[("inflight".to_string(), inflight)], "next").await;
         reconcile_prefix_for_test(&content_store, &mut state, Duration::ZERO, 100, false).await.unwrap();
         assert!(!exists("inflight").await, "a failed publish's blob must be reclaimed");
         // The republished tag's old by-digest manifest is deleted: its layer is unnamed and goes.
@@ -3347,13 +3347,13 @@ mod tests {
         assert!(exists("cfg").await && exists("layer").await);
         // A claim a collector left on a blob stops a publish from reusing it (the retry stores it afresh).
         put(blob_claim_key(oci, "layer", 7), b"7".to_vec()).await;
-        assert!(hold_blob(&s3, oci, "layer", "t2", 1).await.is_err());
+        assert!(hold_blob(&s3, oci, "layer", "t2", Owner::new(2), 1).await.is_err());
         // With tries left a claim is a retry, and it leaves no marker behind.
-        assert_eq!(hold_blob_for_publish(&s3, oci, "layer", "t2", 0, 3).await.unwrap(), Hold::Retry);
+        assert_eq!(hold_blob_for_publish(&s3, oci, "layer", "t2", Owner::new(2), 0, 3).await.unwrap(), Hold::Retry);
         assert!(!crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().contains("layer"));
         // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
-        hold_blob(&s3, oci, "layer", "crashed", 1).await.unwrap();
+        hold_blob(&s3, oci, "layer", "crashed", Owner::new(3), 1).await.unwrap();
         assert_eq!(abandon_bless_markers(&s3, "test", "crashed", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
         assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }
@@ -4804,13 +4804,14 @@ mod tests {
     /// A layer claim a crashed collector left stops that layer's bless; the operator's abandon removes it (and the bless's layer markers).
     #[tokio::test]
     async fn test_abandon_clears_a_stale_layer_claim() {
+        use crate::oci::blob_pool::Owner;
         use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let layer = format!("sha256:{}", "dd".repeat(32));
         s3.put(&ObjectPath::from(layer_claim_key("test", &layer, 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
-        assert!(hold_layer_for_publish(&s3, "test", &layer, "img").await.is_err(), "the stale claim blocks the bless");
+        assert!(hold_layer_for_publish(&s3, "test", &layer, "img", Owner::new(1)).await.is_err(), "the stale claim blocks the bless");
         assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
-        hold_layer_for_publish(&s3, "test", &layer, "img").await.unwrap();
+        hold_layer_for_publish(&s3, "test", &layer, "img", Owner::new(1)).await.unwrap();
     }
 
     /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
@@ -5088,7 +5089,8 @@ mod tests {
         let mut state = GcState::default();
         state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
         // A bless reuses it: marker down.
-        hold_layer_for_publish(&s3, db, &layer, "img").await.unwrap();
+        let owner = crate::oci::blob_pool::Owner::new(1);
+        let release = hold_layer_for_publish(&s3, db, &layer, "img", owner).await.unwrap();
         let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "the bless's marker blocks the delete");
         assert!(delta.deleted_layers.is_empty());
@@ -5096,13 +5098,54 @@ mod tests {
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "c".into(), layers: vec![layer.clone()], layer_sizes: vec![1] })
             .await
             .unwrap();
-        release_layers(&s3, db, std::slice::from_ref(&layer), "img").await;
+        release_layers(&s3, db, &[(layer.clone(), release)], "img").await;
         let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "referenced");
         // A claim the collector holds: a bless that finds it retries and leaves no marker.
         s3.put(&ObjectPath::from(layer_claim_key(db, &layer, 5)), object_store::PutPayload::from_static(b"")).await.unwrap();
-        assert!(hold_layer_for_publish(&s3, db, &layer, "img2").await.is_err());
-        assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key(db, &layer, "img2"))).await.is_err());
+        assert!(hold_layer_for_publish(&s3, db, &layer, "img2", owner).await.is_err());
+        assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key(db, &layer, "img2", owner))).await.is_err());
+    }
+
+    /// Two blesses of one image name reuse one layer; one fails and settles; the collector runs: the survivor's marker stands, so the layer it is
+    /// about to name is kept. Red under `mut_oci_marker_by_name_today` (main's shared `{image}.mk`: the failed bless removes the survivor's marker and the
+    /// layer is deleted under a descriptor that will name it).
+    #[tokio::test]
+    async fn test_two_blesses_of_one_name_one_fails_and_the_collector_keeps_the_layer() {
+        use crate::oci::blob_pool::Owner;
+        use crate::oci::layer_store::{hold_layer_for_publish, layer_base_path, settle_layers};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let db = "test";
+        let layer = format!("sha256:{}", "ee".repeat(32));
+        s3.put(&ObjectPath::from(format!("{}/m", layer_base_path(db, &layer))), object_store::PutPayload::from_static(b"x")).await.unwrap();
+        let budget = AtomicUsize::new(100);
+        let mut state = GcState::default();
+        state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
+        let ra = hold_layer_for_publish(&s3, db, &layer, "img", Owner::new(1)).await.unwrap();
+        let _rb = hold_layer_for_publish(&s3, db, &layer, "img", Owner::new(2)).await.unwrap();
+        let r: anyhow::Result<()> = settle_layers(&s3, db, &[(layer.clone(), ra)], "img", Err(anyhow::anyhow!("bless A failed"))).await;
+        assert!(r.is_err());
+        let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
+        assert_eq!(stats.layers_deleted, 0, "bless B still relies on the layer: its marker blocks the delete");
+        assert!(delta.deleted_layers.is_empty());
+    }
+
+    /// The operator's abandon removes a bless's markers of both forms (the older `{image}.mk` an earlier build left, and `{image}.{owner}.mk`) and
+    /// no other image's: an upgrade leaves no marker that only a hand-delete can clear.
+    #[tokio::test]
+    async fn test_abandon_removes_old_and_new_form_layer_markers_of_the_name_only() {
+        use crate::oci::blob_pool::Owner;
+        use crate::oci::layer_store::{hold_layer_for_publish, layer_marker_key};
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let layer = format!("sha256:{}", "ab".repeat(32));
+        hold_layer_for_publish(&s3, "test", &layer, "img", Owner::new(5)).await.unwrap();
+        hold_layer_for_publish(&s3, "test", &layer, "img2", Owner::new(5)).await.unwrap();
+        let old = ObjectPath::from(format!("test/layer-pending/{}/img.mk", "ab".repeat(32)));
+        s3.put(&old, object_store::PutPayload::from_static(b"")).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (2, 0));
+        assert!(s3.head(&old).await.is_err());
+        assert!(s3.head(&ObjectPath::from(layer_marker_key("test", &layer, "img", Owner::new(5)))).await.is_err());
+        assert!(s3.head(&ObjectPath::from(layer_marker_key("test", &layer, "img2", Owner::new(5)))).await.is_ok(), "another image's marker stands");
     }
 
     /// G-2: a pack a snapshot (no manifest) keeps loses its dead mark; red under `mut_g2_today`.

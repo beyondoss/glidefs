@@ -469,6 +469,14 @@ mut_writer_stops_early = []
 # device_map_kernel: a failed write is marked written / a file that does not parse is taken for no file: glidefs `ublk::device_map::tests`, `ublk::tests`.
 mut_failed_write_marked_written = []
 mut_corrupt_is_fresh = []
+# device_map_kernel: a temporary file of the name is stray whoever writes it / a failed map removal is forgiven / the map is removed without a disconnect: glidefs `ublk::device_map::tests`, `nbd::tests`.
+mut_stray_ignores_in_flight = []
+mut_nbd_shutdown_forgives_map_removal = []
+mut_map_removed_on_hot_reload = []
+# nbd_queue: the scheduler is not in the tuning set: glidefs `nbd::tests::an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler`.
+mut_nbd_tuning_set_drops_scheduler = []
+# ublk_ctrl_kernel: every handle removes the run file: `device_kernels::dv14_the_run_file_is_removed_by_its_adder_and_a_deleted_device_only`.
+mut_run_file_always_removed = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
 # The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
@@ -639,6 +647,10 @@ mut_f18_today = []
 mut_f19_today = []
 # A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
 mut_f20_today = []
+# Main's rotation before F1's fix: the marker is rewritten with a directory change unsynced (a lost unlink beside the new marker is recopied over acknowledged writes): `thm_f1_a_rotation_runs_only_with_every_directory_change_synced`.
+mut_f1_today = []
+# The liveness partner's mutant: `SyncDirFirst` also while the directory is already covered (the epochs are equal), so a flush never rotates: `thm_f1_a_rotation_goes_exactly_when_the_directory_is_synced_and_no_flushing_file_is_held`, `lemma_f1_a_directory_fsync_that_succeeds_lets_the_rotation_go`.
+mut_f1_never_rotates = []
 # `socket_path`: the server removes whatever file is at its Unix socket path, a regular file or a live peer's socket: Verus red on `socket_path::thm_a_path_is_removed_only_when_it_is_a_stale_socket`; `kernels/tests/socket_path.rs`.
 mut_socket_removes_anything = []
 

@@ -17,6 +17,7 @@ pub mod snapshot_delete;
 pub mod cut_publish;
 pub mod detach_handoff;
 pub mod device_map_kernel;
+pub mod nbd_queue;
 pub mod device_teardown;
 pub mod detach_kernel;
 pub mod durability;

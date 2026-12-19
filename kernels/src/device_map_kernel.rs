@@ -176,6 +176,107 @@ pub fn quarantine_of(v: Load) -> (r: Option<SetAside>)
     }
 }
 
+/// Whether a directory entry is a stray temporary file of the map, to remove at startup: it has the map's temporary name (`prefix`: starts with `<map>.`;
+/// `tmp_suffix`: ends with `.tmp`) and no write of this process holds it (`in_flight`: the writer registered it and has not finished).
+pub open spec fn is_stray_spec(prefix: bool, tmp_suffix: bool, in_flight: bool) -> bool {
+    prefix && tmp_suffix && !in_flight
+}
+
+#[cfg(not(feature = "mut_stray_ignores_in_flight"))]
+pub fn is_stray(prefix: bool, tmp_suffix: bool, in_flight: bool) -> (r: bool)
+    ensures
+        r == is_stray_spec(prefix, tmp_suffix, in_flight),
+{
+    prefix && tmp_suffix && !in_flight
+}
+
+/// Mutation: a temporary file is stray whoever is writing it (today's sweep: any file of the name shape).
+#[cfg(feature = "mut_stray_ignores_in_flight")]
+pub fn is_stray(prefix: bool, tmp_suffix: bool, in_flight: bool) -> (r: bool)
+    ensures
+        r == is_stray_spec(prefix, tmp_suffix, in_flight),
+{
+    prefix && tmp_suffix
+}
+
+pub proof fn thm_a_sweep_never_removes_a_file_a_live_write_holds(prefix: bool, tmp_suffix: bool, in_flight: bool)
+    ensures
+        in_flight ==> !is_stray_spec(prefix, tmp_suffix, in_flight),
+        // The map's own temporary names are only ever matched, never anything else.
+        is_stray_spec(prefix, tmp_suffix, in_flight) ==> prefix && tmp_suffix,
+        // Liveness partner: a temporary file of the name that no write holds is removed.
+        (prefix && tmp_suffix && !in_flight) ==> is_stray_spec(prefix, tmp_suffix, in_flight),
+{
+}
+
+/// The go-ahead to remove the persisted map at a full shutdown: built only by [`map_removal`].
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct MapRemoval {
+    seal: (),
+}
+
+/// `Some` exactly when the devices are being disconnected (a full shutdown): a restart would read a map of devices this process took down. A hot
+/// reload (the manager is dropped, no shutdown) leaves the map for the next process to reclaim the live devices.
+#[cfg(not(feature = "mut_map_removed_on_hot_reload"))]
+pub fn map_removal(disconnecting: bool) -> (r: Option<MapRemoval>)
+    ensures
+        r.is_some() <==> disconnecting,
+{
+    if disconnecting {
+        Some(MapRemoval { seal: () })
+    } else {
+        None
+    }
+}
+
+/// Mutation: the map is removed whether or not the devices are disconnected (a hot reload would lose the devices it should reclaim).
+#[cfg(feature = "mut_map_removed_on_hot_reload")]
+pub fn map_removal(disconnecting: bool) -> (r: Option<MapRemoval>)
+    ensures
+        r.is_some() <==> disconnecting,
+{
+    Some(MapRemoval { seal: () })
+}
+
+/// How the removal of the map went.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum Removal {
+    /// The map is gone (removed, or it was not there).
+    Done,
+    /// The map could not be removed: the shutdown fails, naming it.
+    Failed,
+}
+
+pub open spec fn removal_spec(removed: bool, not_found: bool) -> Removal {
+    if removed || not_found { Removal::Done } else { Removal::Failed }
+}
+
+#[cfg(not(feature = "mut_nbd_shutdown_forgives_map_removal"))]
+pub fn removal_verdict(removed: bool, not_found: bool) -> (r: Removal)
+    ensures
+        r == removal_spec(removed, not_found),
+{
+    if removed || not_found { Removal::Done } else { Removal::Failed }
+}
+
+/// Mutation: a map that could not be removed is forgiven (today's `main` before the shutdown named it).
+#[cfg(feature = "mut_nbd_shutdown_forgives_map_removal")]
+pub fn removal_verdict(removed: bool, not_found: bool) -> (r: Removal)
+    ensures
+        r == removal_spec(removed, not_found),
+{
+    Removal::Done
+}
+
+pub proof fn thm_a_map_that_could_not_be_removed_fails_the_shutdown(removed: bool, not_found: bool)
+    ensures
+        (removal_spec(removed, not_found) == Removal::Failed) <==> (!removed && !not_found),
+        // Liveness partner: a removed or already-absent map is done.
+        removed ==> removal_spec(removed, not_found) == Removal::Done,
+        not_found ==> removal_spec(removed, not_found) == Removal::Done,
+{
+}
+
 pub proof fn thm_a_failed_write_covers_nothing_and_is_retried(latest: u64, written: u64, rev: u64, r: u64)
     ensures
         // A failed write changes nothing, so it covers no change it did not already cover, and the writer still has the snapshot to write.

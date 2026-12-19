@@ -25,6 +25,7 @@ use ext4::tar_convert::{convert_layer_to_ext4, ConvertOptions};
 use ext4::writer::WriterOption;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
+use glidefs_kernels::gc_liveness::{Owner, Release};
 use serde::{Deserialize, Serialize};
 
 use crate::block::content_store::ContentStore;
@@ -53,9 +54,21 @@ pub fn image_key(db_path: &str, name: &str) -> String {
 }
 
 /// A layered bless's pending-publish marker on a layer it stores or reuses, standing from before the layer is used until the image
-/// descriptor naming it is written: `{db_path}/layer-pending/{hex}/{image}.mk`. The collector does not delete a layer with a marker.
-pub fn layer_marker_key(db_path: &str, digest: &str, image: &str) -> String {
-    format!("{}/layer-pending/{}/{}.mk", db_path, digest_hex(digest), image)
+/// descriptor naming it is written: `{db_path}/layer-pending/{hex}/{image}.{owner}.mk`, one per bless (its [`Owner`]), so two blesses of one
+/// image name hold two markers and each removes only its own. The collector does not delete a layer with a marker. Markers of the older
+/// `{image}.mk` form (one per name) are removed only by the operator's `abandon_bless_markers`.
+pub fn layer_marker_key(db_path: &str, digest: &str, image: &str, owner: Owner) -> String {
+    if cfg!(feature = "mut_oci_marker_by_name_today") {
+        // Origin: the marker is keyed by the image name alone, so two blesses of one name share it.
+        return format!("{}/layer-pending/{}/{}.mk", db_path, digest_hex(digest), image);
+    }
+    format!("{}/layer-pending/{}/{}.{:016x}.mk", db_path, digest_hex(digest), image, owner.token())
+}
+
+/// Is `file` (a marker's file name) a pending-publish marker of `name`: `{name}.mk` (the older, per-name form) or `{name}.{16 hex}.mk`?
+pub fn marker_file_is_for(file: &str, name: &str) -> bool {
+    let Some(stem) = file.strip_suffix(".mk") else { return false };
+    stem == name || stem.strip_prefix(name).and_then(|t| t.strip_prefix('.')).is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// A collector's claim on a layer: `{db_path}/layer-claims/{hex}/{token}`, one key per collector token; only its owner removes it.
@@ -65,16 +78,16 @@ pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
 
 /// Mark the layer for `image` (idempotent), then read the collector's claim: claimed, the marker is removed and the bless fails to be
 /// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
-pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<()> {
+pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str, owner: Owner) -> Result<Release> {
     use futures::StreamExt;
     use glidefs_kernels::gc_liveness::{Held, Marked, Slot};
     if cfg!(feature = "mut_g14_today") {
         // Origin: a layer is reused with no marker and no look at a claim.
-        return Ok(());
+        let Held::Proceed(release) = Marked::after_put(owner, Ok::<(), ()>(())).expect("infallible").verdict(Slot::Free, 0, 1) else { unreachable!("a free slot proceeds") };
+        return Ok(release);
     }
-    let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
-    object_store.put(&marker, PutPayload::from_static(b"")).await.context("put layer marker")?;
-    let marked = Marked::landed(());
+    let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, owner));
+    let marked = Marked::after_put(owner, object_store.put(&marker, PutPayload::from_static(b"")).await).context("put layer marker")?;
     let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
@@ -88,7 +101,7 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
         }
     };
     match marked.verdict(claim, 0, 1) {
-        Held::Proceed => Ok(()),
+        Held::Proceed(release) => Ok(release),
         Held::Retry(r) | Held::GiveUp(r) => {
             retract_layer_marker(object_store, &marker, r).await?;
             anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
@@ -105,10 +118,11 @@ async fn retract_layer_marker(object_store: &Arc<dyn ObjectStore>, marker: &Obje
     })
 }
 
-/// The image descriptor naming these layers is written: remove the markers.
-pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, digests: &[String], image: &str) {
-    for digest in digests {
-        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
+/// The image descriptor naming these layers is written: remove this bless's own markers (its `Release`s name its owner, so another bless's
+/// marker of the same image name stands).
+pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[(String, Release)], image: &str) {
+    for (digest, release) in held {
+        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, release.owner()));
         if let Err(e) = crate::failloud::gone(object_store.delete(&marker).await) {
             crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
@@ -117,7 +131,7 @@ pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, 
 
 /// A layered bless is over, whatever its outcome `r`: remove the markers of every layer it held, so a failed bless does not pin them until
 /// an operator clears `layer-pending/`. `r` passes through unchanged (a marker that cannot be removed is counted by [`release_layers`]).
-pub async fn settle_layers<T>(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[String], image: &str, r: Result<T>) -> Result<T> {
+pub async fn settle_layers<T>(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[(String, Release)], image: &str, r: Result<T>) -> Result<T> {
     if cfg!(feature = "mut_layer_marker_kept_on_error_today") && r.is_err() {
         // Origin: only a bless that wrote its descriptor released its markers; a failed one left them standing.
         return r;
@@ -424,11 +438,15 @@ mod tests {
         let digest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         store.put(&ObjectPath::from(layer_claim_key("db", digest, 9)), PutPayload::from_static(b"")).await.unwrap();
         let before = count(Leak::OciMarker);
-        let r = hold_layer_for_publish(&store, "db", digest, "img").await;
+        let owner = Owner::new(1);
+        let r = hold_layer_for_publish(&store, "db", digest, "img", owner).await;
         assert!(r.is_err());
         let after_hold = count(Leak::OciMarker);
         assert!(after_hold > before, "a stranded marker under a claim is counted");
-        release_layers(&store, "db", &[digest.to_string()], "img").await;
+        // The claim goes (a delete of the claim is not under `layer-pending`), the hold now proceeds over the stranded marker, and its release cannot remove it.
+        store.delete(&ObjectPath::from(layer_claim_key("db", digest, 9))).await.unwrap();
+        let release = hold_layer_for_publish(&store, "db", digest, "img", owner).await.unwrap();
+        release_layers(&store, "db", &[(digest.to_string(), release)], "img").await;
         assert!(count(Leak::OciMarker) > after_hold, "a release that cannot remove a marker is counted");
     }
 
@@ -437,11 +455,30 @@ mod tests {
     async fn test_a_failed_bless_releases_its_layer_markers() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let digest = "sha256:aa";
-        hold_layer_for_publish(&store, "db", digest, "img").await.unwrap();
-        let marker = ObjectPath::from(layer_marker_key("db", digest, "img"));
+        let owner = Owner::new(1);
+        let release = hold_layer_for_publish(&store, "db", digest, "img", owner).await.unwrap();
+        let marker = ObjectPath::from(layer_marker_key("db", digest, "img", owner));
         store.head(&marker).await.expect("marker stands while the bless runs");
-        let r: Result<()> = settle_layers(&store, "db", &[digest.to_string()], "img", Err(anyhow::anyhow!("pull failed"))).await;
+        let r: Result<()> = settle_layers(&store, "db", &[(digest.to_string(), release)], "img", Err(anyhow::anyhow!("pull failed"))).await;
         assert!(r.is_err(), "the failure passes through");
         assert!(matches!(store.head(&marker).await, Err(object_store::Error::NotFound { .. })), "a failed bless left its marker standing");
+    }
+
+    /// Two blesses of one image name hold one layer; one fails and settles; the survivor's marker still stands, so the collector keeps the layer
+    /// its descriptor is about to name. Red under `mut_oci_marker_by_name_today` (main's key `{image}.mk`: the failed bless removes the survivor's marker).
+    #[tokio::test]
+    async fn test_a_failed_bless_does_not_release_another_blesss_marker_of_the_same_name() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let digest = "sha256:bb";
+        let (a, b) = (Owner::new(1), Owner::new(2));
+        let ra = hold_layer_for_publish(&store, "db", digest, "img", a).await.unwrap();
+        let rb = hold_layer_for_publish(&store, "db", digest, "img", b).await.unwrap();
+        let r: Result<()> = settle_layers(&store, "db", &[(digest.to_string(), ra)], "img", Err(anyhow::anyhow!("a failed"))).await;
+        assert!(r.is_err());
+        store.head(&ObjectPath::from(layer_marker_key("db", digest, "img", b))).await.expect("the surviving bless's marker stands: the collector keeps its layer");
+        let prefix = ObjectPath::from(format!("db/layer-pending/{}", digest_hex(digest)));
+        assert!(futures::StreamExt::next(&mut store.list(Some(&prefix))).await.is_some(), "a marker under the layer blocks the collector's delete");
+        settle_layers(&store, "db", &[(digest.to_string(), rb)], "img", Ok(())).await.unwrap();
+        assert!(futures::StreamExt::next(&mut store.list(Some(&prefix))).await.is_none(), "both released: nothing pins the layer");
     }
 }

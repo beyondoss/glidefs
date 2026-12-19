@@ -38,6 +38,10 @@ use std::sync::Arc;
 /// until it succeeds, so this counts the failures an operator would otherwise see only as failing flushes.
 pub static UNLINK_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Directory fsyncs that failed before a rotation (`glidefs_rotation_dir_sync_failures_total`): the rotation did not run and the flush failed; the
+/// next flush retries the sync before anything else.
+pub static ROTATION_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 use crate::block::state::Draining;
 
 pub use config::WriteCacheConfig;

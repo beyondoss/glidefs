@@ -27,7 +27,10 @@ const MAX_BUF_SZ: u32 = 32_u32 << 20;
 /// remove the file, turning the unconditional `remove_file` into a spurious
 /// error. We unlink unconditionally and only surface errors other than
 /// `NotFound`.
-fn remove_file_if_present<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
+///
+/// The kernel's go-ahead ([`glidefs_kernels::ublk_ctrl_kernel::RunFileRemoval`], built only by `run_file_of_stopped` / `run_file_of_deleted`) is the
+/// second parameter: a run file is removed only when its adder stops or its device was deleted.
+fn remove_file_if_present<P: AsRef<Path>>(path: P, _go: glidefs_kernels::ublk_ctrl_kernel::RunFileRemoval) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2681,8 +2684,8 @@ impl UblkCtrl {
         let mut ctrl = self.get_inner_mut();
         let rp = ctrl.run_path();
 
-        if ctrl.for_add_dev() {
-            remove_file_if_present(&rp)?;
+        if let Some(go) = glidefs_kernels::ublk_ctrl_kernel::run_file_of_stopped(ctrl.for_add_dev()) {
+            remove_file_if_present(&rp, go)?;
         }
         ctrl.stop()
     }
@@ -2710,8 +2713,10 @@ impl UblkCtrl {
     pub fn del_dev(&self) -> Result<i32, UblkError> {
         let mut ctrl = self.get_inner_mut();
 
-        ctrl.del()?;
-        remove_file_if_present(ctrl.run_path())?;
+        let res = ctrl.del()?;
+        if let Some(go) = glidefs_kernels::ublk_ctrl_kernel::run_file_of_deleted(res) {
+            remove_file_if_present(ctrl.run_path(), go)?;
+        }
         Ok(0)
     }
 
@@ -2720,8 +2725,10 @@ impl UblkCtrl {
     pub fn del_dev_async(&self) -> Result<i32, UblkError> {
         let mut ctrl = self.get_inner_mut();
 
-        ctrl.del_async()?;
-        remove_file_if_present(ctrl.run_path())?;
+        let res = ctrl.del_async()?;
+        if let Some(go) = glidefs_kernels::ublk_ctrl_kernel::run_file_of_deleted(res) {
+            remove_file_if_present(ctrl.run_path(), go)?;
+        }
         Ok(0)
     }
 

@@ -96,13 +96,14 @@ of a flush cycle); stranded blocks (a copy back that fails); a lost WAL truncate
 **Mutants** (each red under the test named, clean green; counts print with `--nocapture`): D1 `mut_f17_today` (`an_acknowledged_flush_survives_a_crash`),
 `mut_f16_today` (`a_lost_store_reply_loses_no_write`), `mut_f18_today`/`mut_f19_today` (`a_write_survives_an_upload_and_a_crash`); D2 `mut_write_keeps_syncing`
 (`a_write_survives_an_upload_and_a_crash`). These have `models:` legs in `scripts/gates/mutants.tsv`. Red the same way but `kernels` rows, so
-unregistered (the gate lets a `+` join glidefs:/models: legs only): D1 `mut_d2_today` (FUA dropped on the zero-copy path), `mut_d_gc_running_covers`,
-`mut_d_ack_ignores_sync`, `mut_h2_today`, `mut_d9_today`, `mut_d7b_today`, `mut_d1_today`; D2 `mut_d1_today`, `mut_h2_today`; D3 `mut_d_gc_end_keeps_running`, `mut_d5b_today`.
+unregistered (a `+` joins `kernels`, `glidefs:` and `models:` legs): D1 `mut_d2_today` (FUA dropped on the zero-copy path), `mut_d_gc_running_covers`,
+`mut_d_ack_ignores_sync`, `mut_h2_today`, `mut_d9_today`, `mut_d7b_today`, `mut_d1_today`; D2 `mut_d1_today`, `mut_h2_today`; D3 `mut_d_gc_end_keeps_running` (`two_fua_writes_survive_a_crash`), `mut_d5b_today` (`an_acknowledged_flush_survives_a_crash`; every test goes red): these two are `kernels+models:` rows.
 
-**Finding F1** (`bug_repro_a_flushing_files_unsynced_unlink_meets_the_next_rotations_boundary`): the directory fsync after retiring the flushing file
-may fail and production goes on (`retire_flushing_file` logs it and returns `Unlink`); the next flush cycle finds no flushing file, rotates, and overwrites
-the rotation marker with the new boundary. A crash that loses the unlink and the new rename leaves the old, empty flushing file beside the new marker: recovery
-copies its zeros over an acknowledged write. The clean tests hold `unlink_sync_fails(false)` and the repro test takes it true; it passes while the bug stands.
+**Finding F1** (fixed; `mut_f1_today` is the old behaviour, red in `a_failed_flush_cycle_loses_no_write`): the directory fsync after retiring the flushing file
+could fail and production went on; the next flush cycle found no flushing file, rotated, and overwrote the rotation marker with the new boundary. A crash that
+lost the unlink and the new rename left the old, empty flushing file beside the new marker: recovery copied its zeros over an acknowledged write. Now
+`flushing_file::rotate_verdict` refuses to rotate (`SyncDirFirst`) while a directory change is unsynced; the model's `RotA`/`RotSync` steps call it, and the
+clean tests run with `unlink_sync_fails(true)`.
 
 ## Abstractions (each over-approximates production)
 
@@ -115,6 +116,5 @@ copies its zeros over an acknowledged write. The clean tests hold `unlink_sync_f
 
 ## Running
 
-`~/.cache/tmp/model-run-aws.sh --worktree <wt> --name <n> -- -p glidefs-models -- --nocapture`. `bug_repro_*` tests PASS while the
-bug exists (they assert the counterexample is found and print it); the day today's collector stops losing the pack, they go red and
-are deleted. State counts print with each run.
+`~/.cache/tmp/model-run-aws.sh --worktree <wt> --name <n> -- -p glidefs-models -- --nocapture`. A `bug_repro_*` test PASSES while its
+bug exists (it asserts the counterexample is found and prints it); the day the bug is fixed it goes red and is replaced by a `mut_*_today` mutant. State counts print with each run.

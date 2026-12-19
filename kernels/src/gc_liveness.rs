@@ -2093,20 +2093,54 @@ pub proof fn lemma_a_kept_pack_loses_its_mark(in_manifest: bool, in_snapshot: bo
 // unreadable claims listing, so a marker is never removed on any other ground.
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The writer's marker PUT landed (what `Marked::landed` is called with the result of).
+/// One bless's (or publish's) identity on its OCI pending-publish markers: a marker key carries it, so two writers of one image or tag
+/// name each hold their own marker and a writer removes only its own (`Release`). Minted by the shell once per bless from entropy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner(u64);
+
+impl Owner {
+    pub fn new(token: u64) -> Owner {
+        Owner(token)
+    }
+
+    pub fn token(self) -> u64 {
+        self.0
+    }
+}
+
+/// The writer's marker PUT landed: made only by [`Marked::after_put`] from the PUT's own `Ok`, and it carries the writer's [`Owner`].
 #[derive(Debug)]
-pub struct Marked(());
+pub struct Marked(Owner);
+
+/// Licence to remove the writer's own marker (`{name}.{owner}.mk`) once the descriptor or manifests naming the blob are written, or the
+/// writer fails. Minted only by [`Held::Proceed`]: a writer whose marker was retracted holds none, and a licence names one owner, so a
+/// writer cannot remove another writer's marker of the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "a Release licenses removing the marker; dropping it strands the marker"]
+pub struct Release(Owner);
+
+impl Release {
+    pub fn owner(&self) -> Owner {
+        self.0
+    }
+}
 
 /// Licence to remove the writer's marker: a claim stands (the writer retries or gives up) or the claims could not be read.
 #[derive(Debug)]
 #[must_use = "a Retract licenses removing the marker; dropping it strands the marker"]
-pub struct Retract(());
+pub struct Retract(Owner);
+
+impl Retract {
+    pub fn owner(&self) -> Owner {
+        self.0
+    }
+}
 
 /// What the claims decided for a writer that holds its marker.
 #[derive(Debug)]
 pub enum Held {
     /// No claim stands: the marker stays until the descriptor or manifests naming the blob are written.
-    Proceed,
+    Proceed(Release),
     /// A claim stands and tries remain: remove the marker, then hold again.
     Retry(Retract),
     /// A claim stands and no tries remain: remove the marker, then fail.
@@ -2114,23 +2148,22 @@ pub enum Held {
 }
 
 impl Marked {
-    /// The marker PUT succeeded. Call it with the PUT's `Ok` only.
-    pub fn landed(put_ok: ()) -> Marked {
-        let () = put_ok;
-        Marked(())
+    /// The marker PUT's result: `Ok` mints the handle (only a real PUT result can), an `Err` passes through (nothing landed that this writer knows of).
+    pub fn after_put<T, E>(owner: Owner, put: Result<T, E>) -> Result<Marked, E> {
+        put.map(|_| Marked(owner))
     }
 
     /// Theorem G's writer verdict ([`upload_verdict`]) on the claims read after the marker.
     pub fn verdict(self, claim: Slot, attempt: u32, max: u32) -> Held {
         match upload_verdict(claim, attempt, max) {
-            UploadVerdict::Proceed => Held::Proceed,
-            UploadVerdict::FreshId => Held::Retry(Retract(())),
-            UploadVerdict::GiveUp => Held::GiveUp(Retract(())),
+            UploadVerdict::Proceed => Held::Proceed(Release(self.0)),
+            UploadVerdict::FreshId => Held::Retry(Retract(self.0)),
+            UploadVerdict::GiveUp => Held::GiveUp(Retract(self.0)),
         }
     }
 
     /// The claims could not be read: nothing is known, so the marker goes.
     pub fn claims_unreadable(self) -> Retract {
-        Retract(())
+        Retract(self.0)
     }
 }
