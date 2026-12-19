@@ -87,11 +87,17 @@ State bounds (one volume, `NB`=2 blocks, at most 4 writes, 2 flushes, 5 packs; c
 per test): the state counts print with each run. Depth-first reconstruction of a counterexample path is unreliable under 8 threads with an
 `eventually` property (the checker rebuilds it from action indices); the tests run breadth-first.
 
-**Not modelled on day one**: the handoff and the WAL lock (PR #367: they plug in at `Bg::Got` (the lock is taken when the cache opens),
-`Wp::flush_actions` (the flush gate a freeze closes) and `Up::Rcv` (a passive successor defers its recovery); `freeze_verdict` is the kernel they
-would call); fencing and the degraded mode; the SSD-full threshold; V1 WALs; CLEAN blocks and sub-block writes (a write covers its block); more than
-one volume or incarnation; head slots, DynamoDB and `SlotLost`; the checkpoint timer (a checkpoint runs only as a step of a flush cycle); stranded blocks (a
-failed copy back); a lost WAL truncate; a crash during recovery's own steps is modelled (the daemon crashes again), a failing read of the disk is not.
+**Not modelled on day one**: the handoff and the WAL lock (PR #367; they plug in where a cache opens (`start_recovery`/`Up::Rcv`: the WAL lock is taken
+before replay, a passive successor defers recovery), at the flush gate (`Wp::flush_actions` and `Bg::Idle`: a freeze closes it; `freeze_verdict` is the kernel
+they would call) and at the cutover); fencing and the degraded mode; the SSD-full threshold; V1 WALs; CLEAN blocks and sub-block writes (a write
+covers its block); more than one volume or incarnation; head slots, DynamoDB and `SlotLost`; the checkpoint timer (a checkpoint runs only as a step
+of a flush cycle); stranded blocks (a copy back that fails); a lost WAL truncate; a failing read of the disk. A crash during recovery's own steps is modelled.
+
+**Mutants** (each red under the test named, clean green; counts print with `--nocapture`): D1 `mut_f17_today` (`an_acknowledged_flush_survives_a_crash`),
+`mut_f16_today` (`a_lost_store_reply_loses_no_write`), `mut_f18_today`/`mut_f19_today` (`a_write_survives_an_upload_and_a_crash`); D2 `mut_write_keeps_syncing`
+(`a_write_survives_an_upload_and_a_crash`). These have `models:` legs in `scripts/gates/mutants.tsv`. Red the same way but `kernels` rows, so
+unregistered (the gate lets a `+` join glidefs:/models: legs only): D1 `mut_d2_today` (FUA dropped on the zero-copy path), `mut_d_gc_running_covers`,
+`mut_d_ack_ignores_sync`, `mut_h2_today`, `mut_d9_today`, `mut_d7b_today`, `mut_d1_today`; D2 `mut_d1_today`, `mut_h2_today`; D3 `mut_d_gc_end_keeps_running`, `mut_d5b_today`.
 
 **Finding F1** (`bug_repro_a_flushing_files_unsynced_unlink_meets_the_next_rotations_boundary`): the directory fsync after retiring the flushing file
 may fail and production goes on (`retire_flushing_file` logs it and returns `Unlink`); the next flush cycle finds no flushing file, rotates, and overwrites

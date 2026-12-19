@@ -7,7 +7,6 @@ use glidefs_models::writepath::{GOp, Wp};
 use stateright::{Checker, Model};
 
 const W0: GOp = GOp::W { blk: 0, fua: false };
-const W1: GOp = GOp::W { blk: 1, fua: false };
 const F0: GOp = GOp::W { blk: 0, fua: true };
 const F1: GOp = GOp::W { blk: 1, fua: true };
 const FLUSH: GOp = GOp::Flush;

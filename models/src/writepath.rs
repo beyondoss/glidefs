@@ -520,11 +520,11 @@ impl S {
                 Some(r) => self.disk.ino[r as usize][b].vol,
                 None => self.disk.ino[d.act as usize][b].vol,
             },
-            Phase::NotPresent => self.from_store(b),
+            Phase::NotPresent => self.stored_value(b),
         })
     }
 
-    fn from_store(&self, b: usize) -> u8 {
+    fn stored_value(&self, b: usize) -> u8 {
         let Some(Body::Head { packs, .. }) = self.store.get(&head_key()).map(|o| &o.body) else { return 0 };
         (0..MAXP).rev().filter(|p| packs >> p & 1 == 1).map(|p| self.packs[p][b]).find(|v| *v != NOPACK).unwrap_or(0)
     }
