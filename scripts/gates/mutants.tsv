@@ -296,6 +296,7 @@ mut_tmp_name_unswept	-	kernels	-
 mut_sweep_ignores_lease	y	kernels	-
 mut_nbd_map_removed_with_devices_up	y	glidefs:an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up	-
 mut_nbd_map_removed_unseen	y	kernels	-
+mut_nbd_map_never_removed	y	kernels	-
 mut_tmp_own_pid_is_live	y	glidefs:a_sweep_removes_the_tmp_file_an_earlier_write_of_this_process_left	-
 mut_tmp_owner_probe_ignored	y	glidefs:a_sweep_leaves_the_tmp_file_another_live_process_holds	-
 mut_never_claims	-	kernels	-
@@ -555,6 +556,8 @@ mut_local_file_any	-	kernels	-
 mut_retired_dirs_include_live	y	kernels	-
 mut_retired_dir_unseen	y	kernels	-
 mut_probe_overwrites	y	kernels	-
+mut_probe_never_licensed	y	kernels	-
+mut_retired_dir_never_removed	y	kernels	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
 mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-

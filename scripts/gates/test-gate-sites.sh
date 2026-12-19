@@ -153,10 +153,17 @@ mintfix 'pub fn decide(has: bool, hot: bool) -> Option<Tok> { if has && !hot { S
 # a removal go-ahead (MapRemoval) minted from a CONFIG bool beside an observed count (`has_map && unconfirmed == 0`, #390): the bool says a map should exist, the kernel never looked
 mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { if has_map && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint whose condition reads a config bool beside a count" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
 mintfix 'pub fn decide(unconfirmed: u64, has_map: bool) -> Option<Tok> { if !has_map { return None; } if unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint that reads a config bool first" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+# the same echo through a binding (`let ok = <bool param expr>; if ok {..}`) and through a `match` on the bool
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { let ok = has_map && unconfirmed == 0; if ok { Some(Tok { s: () }) } else { None } }'; red "an Option mint that reads a config bool through a let binding" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(has_map: bool) -> Option<Tok> { match has_map { true => Some(Tok { s: () }), false => None } }'; red "an Option mint that matches on the caller's own bool" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { let gone = unconfirmed == 0; let ok = gone && has_map; match ok { true => Some(Tok { s: () }), false => None } }'; red "an Option mint that reads a config bool through two bindings and a match" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
 git checkout -q -- .; git reset -q; git clean -fdq
 # the same decision over an OBSERVATION (a stat's Seen) is green, and so is a bool handed to a decision fn the kernel proves
 mintfix 'pub enum Seen { Absent, Present } pub fn decide(seen: Seen, unconfirmed: u64) -> Option<Tok> { if seen == Seen::Present && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a removal minted from an observed Seen must be green"; exit 1; }; echo "green ok: a mint over an observation"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub enum Seen { Absent, Present } pub fn decide(seen: Seen, unconfirmed: u64) -> Option<Tok> { let there = seen == Seen::Present; match (there, unconfirmed) { (true, 0) => Some(Tok { s: () }), _ => None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a let and match over an observed Seen must be green"; exit 1; }; echo "green ok: a let + match over an observation"
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'fn ok(b: bool, n: u64) -> bool { b && n == 0 } pub fn decide(b: bool, n: u64) -> Option<Tok> { if ok(b, n) { Some(Tok { s: () }) } else { None } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a bool handed to a decision fn must be green"; exit 1; }; echo "green ok: a bool handed to a decision fn"

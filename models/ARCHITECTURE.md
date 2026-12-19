@@ -172,6 +172,19 @@ clean tests run with `unlink_sync_fails(true)`.
 * A cut copies the stored head, not the node's in-memory manifest.
 * A cut whose snapshot PUT is ambiguous is not acknowledged and not retried (production retries under the lock; fewer behaviours). A writer's fence is its manifest's `fence` field.
 
+## Liveness of the local-file refusals (kernels, Verus; no Stateright model)
+
+Four decisions refuse to touch a file or directory unless the shell observed it safe. Each has a liveness lemma over a run of the environment's events (`Seq`), under a NAMED axiom that is a `requires`, with a ranking (the file still to remove: 1, gone: 0; no step raises it); the goal is that the file or directory is eventually removed (or the probe runs). The progress mutant of each fails the lemma's exec fn in Verus:
+
+| Refusal | Lemma | Axiom | Progress mutant |
+|---|---|---|---|
+| `tmp_sweeps` (a temporary a live write or another live process holds) | `device_map_kernel::lemma_a_fair_release_then_sweep_removes_the_tmp` | **FA-tmp-released**: some sweep finds it with no write of this process holding it and its owner this process or gone (`fair_tmp_released`) | `mut_tmp_own_pid_is_live` |
+| `map_removal` (a device may still be up) | `device_map_kernel::lemma_a_fair_devices_down_then_shutdown_removes_the_map` | **FA-devices-confirmed-down**: some shutdown attempt confirms every device down (`fair_devices_down`) | `mut_nbd_map_never_removed` |
+| `retired_licensed` (not retired, or not found) | `local_files::lemma_a_fair_retired_stat_then_open_removes_the_dir` | **FA-stat-answers**: some stat of the retired path answers `Present` (`fair_stat_present`) | `mut_retired_dir_never_removed` |
+| `probe_licensed` (something is at the name) | `local_files::lemma_a_fair_absent_stat_then_probe_runs` | **FA-probe-name-free**: some attempt finds nothing at the probe's name (`fair_probe_name_free`) | `mut_probe_never_licensed` |
+
+A device that never disconnects, or an owner that stays alive, keeps its file by design and is not covered by the axiom. The one-step `X ==> spec(X)` lines in the `thm_a_*` lemmas remain as the decision's completeness, no longer called the liveness proof.
+
 ## Running
 
 `~/.cache/tmp/model-run-aws.sh --worktree <wt> --name <n> -- -p glidefs-models -- --nocapture`. A `bug_repro_*` test PASSES while its
