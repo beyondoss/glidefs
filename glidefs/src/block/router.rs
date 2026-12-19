@@ -7339,6 +7339,32 @@ mod tests {
         assert!(c.list_exports().await.is_empty());
     }
 
+    /// Bug 26 (bug 22's class): the fork-into-a-new-name retry (`Created::Exists` of a fork's create, router.rs) decides through the verdict like every
+    /// writer attach. A retry whose create loses to a head that stands, over a mark its directory does not own, is refused `CacheLost` and the head is
+    /// untouched (it used to attach with mark `0`, which keeps the foreign mark). Red while that attach carries no verdict.
+    #[tokio::test]
+    async fn a_fork_retry_over_a_foreign_mark_is_refused() {
+        let store = Arc::new(HidesTheHeadUntilACreate { inner: object_store::memory::InMemory::new(), hidden: std::sync::atomic::AtomicBool::new(false) });
+        let s3: Arc<dyn ObjectStore> = store.clone();
+        let (da, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        let mut src = test_export_config("vol-fsrc");
+        src.s3_prefix = Some("fk".to_string());
+        a.create_export(src, false, None, None).await.unwrap();
+        let snap = a.snapshot_export("vol-fsrc", None).await.unwrap();
+        assert!(a.promote_snapshot_to_base("vol-fsrc", snap.sequence, "fkbase", None).await.unwrap());
+        let fork = || ExportConfig { s3_prefix: Some("fk".to_string()), ..test_export_config("vol-fchild") };
+        a.create_export(fork(), false, Some("bases/fkbase"), None).await.unwrap();
+        let theirs = head_of(&a, "vol-fchild").await;
+        assert_ne!(theirs.mark, 0, "the fork child is born holding its writer's mark");
+        store.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(fork(), false, Some("bases/fkbase"), None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert!(!store.hidden.load(std::sync::atomic::Ordering::SeqCst), "the create lost to the head that stands (the retry's branch ran)");
+        assert_eq!(head_of(&a, "vol-fchild").await, theirs, "the refusal left the head as it was");
+    }
+
     /// Bug 23: a head is BORN with its writer mark, so the volume's first session is covered like every later one. A blank create writes, flushes and
     /// loses its cache before any drain: the next attach on an empty directory is refused `CacheLost`. Red while a create births a head with no mark.
     #[tokio::test]
