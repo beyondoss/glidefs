@@ -217,6 +217,8 @@ mut_batch_drops_a_decision = ["glidefs-kernels/mut_batch_drops_a_decision"]
 mut_clear_claim_after_failed_delete = ["glidefs-kernels/mut_clear_claim_after_failed_delete"]
 # Origin's layered bless and layer collection: no marker, no claim, no second read (glidefs only).
 mut_g14_today = []
+# #382's public `Owner::new(u64)`: every bless names one owner (glidefs `fresh_owner` returns Owner::new(0)).
+mut_owner_pub_new_today = ["glidefs-kernels/mut_owner_pub_new_today"]
 # Profiling goes on without /proc, /dev or /sys when their mkdir or bind failed.
 mut_boot_capture_skips_failed_bind_today = []
 # A stat error other than NotFound on a tree to remove reads as already gone.

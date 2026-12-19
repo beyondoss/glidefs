@@ -15,6 +15,8 @@ gc_one_pass = []
 mut_gc_new_without_margin = ["gc_one_pass"]
 # `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes: red in Verus on `thm_a_pack_dead_in_two_passes_goes` and in `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`.
 mut_pack_margin_never_goes = []
+# mut_owner_pub_new_today: #382's `Owner::new`, public and taking any u64 (a forged owner); glidefs `fresh_owner` uses it with a constant.
+mut_owner_pub_new_today = []
 default = []
 
 # mut_attempts_off_by_one: see kernels/src/attempts.rs

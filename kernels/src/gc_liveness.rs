@@ -2094,11 +2094,20 @@ pub proof fn lemma_a_kept_pack_loses_its_mark(in_manifest: bool, in_snapshot: bo
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// One bless's (or publish's) identity on its OCI pending-publish markers: a marker key carries it, so two writers of one image or tag
-/// name each hold their own marker and a writer removes only its own (`Release`). Minted by the shell once per bless from entropy.
+/// name each hold their own marker and a writer removes only its own (`Release`). Minted only by [`Owner::fresh`], from process-random
+/// entropy: no constructor takes a value, so no caller names an owner (it can only copy one it was given).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Owner(u64);
 
 impl Owner {
+    /// A new owner: 64 bits from the OS-seeded `RandomState` (no I/O of ours; the std hasher's keys are random per thread and advance per call).
+    pub fn fresh() -> Owner {
+        use std::hash::{BuildHasher, Hasher};
+        Owner(std::collections::hash_map::RandomState::new().build_hasher().finish())
+    }
+
+    /// `mut_owner_pub_new_today`: #382's `Owner::new`, public and taking any value, so any caller names an owner.
+    #[cfg(feature = "mut_owner_pub_new_today")]
     pub fn new(token: u64) -> Owner {
         Owner(token)
     }
@@ -2108,9 +2117,17 @@ impl Owner {
     }
 }
 
-/// The writer's marker PUT landed: made only by [`Marked::after_put`] from the PUT's own `Ok`, and it carries the writer's [`Owner`].
+/// The writer's marker PUT landed: made only by [`Marked::put`], which performs the PUT through a [`MarkerPut`] and maps its own `Ok`
+/// (there is no constructor taking a result), and it carries the writer's [`Owner`].
 #[derive(Debug)]
 pub struct Marked(Owner);
+
+/// The one store call that writes a writer's marker. It takes the [`Owner`] whose marker it writes, so a fn implementing it is guarded
+/// by the performer type; the only consumer is [`Marked::put`], which turns its `Ok` into a [`Marked`].
+pub trait MarkerPut {
+    type Error;
+    fn put_marker(&self, owner: Owner, key: &str) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
+}
 
 /// Licence to remove the writer's own marker (`{name}.{owner}.mk`) once the descriptor or manifests naming the blob are written, or the
 /// writer fails. Minted only by [`Held::Proceed`]: a writer whose marker was retracted holds none, and a licence names one owner, so a
@@ -2148,9 +2165,10 @@ pub enum Held {
 }
 
 impl Marked {
-    /// The marker PUT's result: `Ok` mints the handle (only a real PUT result can), an `Err` passes through (nothing landed that this writer knows of).
-    pub fn after_put<T, E>(owner: Owner, put: Result<T, E>) -> Result<Marked, E> {
-        put.map(|_| Marked(owner))
+    /// PUT `owner`'s marker at `key` through `store`: `Ok` mints the handle (only the store's own `Ok` can), an `Err` passes through
+    /// (nothing landed that this writer knows of).
+    pub async fn put<S: MarkerPut>(store: &S, owner: Owner, key: &str) -> Result<Marked, S::Error> {
+        store.put_marker(owner, key).await.map(|()| Marked(owner))
     }
 
     /// Theorem G's writer verdict ([`upload_verdict`]) on the claims read after the marker.
