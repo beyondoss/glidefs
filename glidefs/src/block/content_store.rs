@@ -1635,8 +1635,10 @@ impl ContentStore {
 
     /// Remove the closed markers of an export that `glidefs_kernels::snapshot_owner::closed_marker_removable` says no cut can still meet
     /// (older than the request bound). Returns how many went.
-    #[instrument(skip(self), fields(name = %name))]
-    pub async fn gc_closed_owners(&self, name: &str, inc: u128, bound_secs: u64) -> Result<usize, ContentStoreError> {
+    /// Takes the export's [`CutHold`](crate::block::cut_hold::CutHold): a re-close of an owner cannot land between the listing and the delete only
+    /// while `flush_lock` is held (`WriteCache::close_owner` holds it across the closing PUT and this sweep).
+    #[instrument(skip(self, _hold), fields(name = %name))]
+    pub async fn gc_closed_owners(&self, _hold: &crate::block::cut_hold::CutHold<'_>, name: &str, inc: u128, bound_secs: u64) -> Result<usize, ContentStoreError> {
         self.check_circuit()?;
         let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         let now = chrono::Utc::now();
@@ -1755,12 +1757,20 @@ impl ContentStore {
 
     /// Delete every owner marker of one snapshot's sequence (idempotent). A snapshot delete's last step, after its tomb and its index entry: the
     /// snapshot object stays for the collector (`put_snapshot_tomb`), and a crash before this leaves a marker with no entry that a retry clears.
-    #[instrument(skip(self), fields(name = %name, sequence))]
+    ///
+    /// `go` is the kernel's go-ahead for THIS snapshot's markers (`snapshot_delete::go_of(Next::DeleteMarkers, inc, sequence)`): the entry's go-ahead,
+    /// or another snapshot's, is refused before anything is listed. `mut_delete_snapshot_unlicensed` skips the check (what `main` did here: the router
+    /// asked, the delete did not).
+    #[instrument(skip(self, go), fields(name = %name, sequence))]
     pub async fn delete_snapshot(
         &self,
         name: &str, inc: u128,
         sequence: u64,
+        go: glidefs_kernels::snapshot_delete::AfterTomb,
     ) -> Result<(), ContentStoreError> {
+        if !go.licenses_markers(inc, sequence) && !cfg!(feature = "mut_delete_snapshot_unlicensed") {
+            return Err(ContentStoreError::PurgeRefused(format!("{name}/{inc:032x}/{sequence}"), "the go-ahead is not for this snapshot's owner markers' delete"));
+        }
         self.check_circuit()?;
         let prefix = ObjectPath::from(format!("{}/{}", self.base_path, snapshot_owners_prefix(name, inc)));
         // Every marker of the export as `{owner}/{sequence:020}`; `glidefs_kernels::snapshot_owner::markers_to_delete` picks the ones of this
@@ -4175,6 +4185,28 @@ mod tests {
         assert_eq!(&raw.get(&path).await.unwrap().bytes().await.unwrap()[..], b"{\"a\":2}");
     }
 
+    /// The go-ahead the snapshot-delete kernel gives the owner markers' delete of snapshot (`inc`, `sequence`).
+    fn markers_go(inc: u128, sequence: u64) -> glidefs_kernels::snapshot_delete::AfterTomb {
+        glidefs_kernels::snapshot_delete::go_of(glidefs_kernels::snapshot_delete::Next::DeleteMarkers, inc, sequence).expect("the markers' request carries a go-ahead")
+    }
+
+    /// The markers' delete runs only on the markers' go-ahead of that very snapshot: the entry's go-ahead, and another snapshot's, are refused and
+    /// every marker stays (red under `mut_delete_snapshot_unlicensed`, the check `main` left to the router).
+    #[tokio::test]
+    async fn a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead() {
+        use glidefs_kernels::snapshot_delete::{go_of, Next};
+        let store = ContentStore::new_for_test(Arc::new(object_store::memory::InMemory::new()), "db/exports/vol");
+        let hold = crate::block::cut_hold::CutLock::new();
+        store.put_snapshot_owner(&hold.lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.unwrap();
+        for (why, go) in [("the entry's go-ahead", go_of(Next::DeleteEntry, 0x7e57u128, 7).unwrap()), ("another snapshot's go-ahead", markers_go(0x7e57u128, 8)), ("another incarnation's", markers_go(0x7e58u128, 7))] {
+            let err = store.delete_snapshot("vol", 0x7e57u128, 7, go).await.expect_err(why);
+            assert!(matches!(err, ContentStoreError::PurgeRefused(..)), "{why}: {err:?}");
+            assert_eq!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap(), vec![7], "{why}: the marker stays");
+        }
+        store.delete_snapshot("vol", 0x7e57u128, 7, markers_go(0x7e57u128, 7)).await.unwrap();
+        assert!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap().is_empty());
+    }
+
     /// A delete that took effect and answered 503 is done on the retry (404 is success), for every key a purge deletes.
     #[tokio::test]
     async fn a_delete_that_took_effect_and_errored_is_done_on_the_retry() {
@@ -4187,8 +4219,8 @@ mod tests {
         store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
         store.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.unwrap();
         arm(&raw.effect_then_err);
-        store.delete_snapshot("vol", 0x7e57u128, 7).await.unwrap_err();
-        store.delete_snapshot("vol", 0x7e57u128, 7).await.expect("already gone is done");
+        store.delete_snapshot("vol", 0x7e57u128, 7, markers_go(0x7e57u128, 7)).await.unwrap_err();
+        store.delete_snapshot("vol", 0x7e57u128, 7, markers_go(0x7e57u128, 7)).await.expect("already gone is done");
         assert!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap().is_empty());
     }
 

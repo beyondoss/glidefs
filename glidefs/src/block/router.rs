@@ -4421,10 +4421,7 @@ impl ExportRouter {
 
     /// Delete a snapshot's owner markers (none is success): the third request of `snapshot_delete::step`, after the entry went.
     async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, go: glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
-        if !go.licenses_markers(inc, sequence) {
-            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its markers' delete of this snapshot")));
-        }
-        cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore)
+        cs.delete_snapshot(name, inc, sequence, go).await.map_err(RouterError::ContentStore)
     }
 
     /// Get info for a single export.
@@ -8584,12 +8581,13 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("gc-vol").unwrap().value().content_store);
+        let hold = crate::block::cut_hold::CutLock::new();
         router.close_snapshot_owner("gc-vol", "cap-a").await.unwrap();
         // Fresh marker: kept at the real bound, removed at a zero bound.
-        assert_eq!(cs.gc_closed_owners("gc-vol", router.export_inc("gc-vol").unwrap(), glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await.unwrap(), 0);
+        assert_eq!(cs.gc_closed_owners(&hold.lock().await.hold(), "gc-vol", router.export_inc("gc-vol").unwrap(), glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await.unwrap(), 0);
         assert!(cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert_eq!(cs.gc_closed_owners("gc-vol", router.export_inc("gc-vol").unwrap(), 0).await.unwrap(), 1);
+        assert_eq!(cs.gc_closed_owners(&hold.lock().await.hold(), "gc-vol", router.export_inc("gc-vol").unwrap(), 0).await.unwrap(), 1);
         assert!(!cs.owner_closed("gc-vol", router.export_inc("gc-vol").unwrap(), "cap-a").await.unwrap());
         // The marker goes with its export.
         router.close_snapshot_owner("gc-vol", "cap-b").await.unwrap();

@@ -562,6 +562,10 @@ tokio-console = ["dep:console-subscriber"]
 test-utils = []
 # The shared S3 HTTP client is the metadata provider's (1 s connect timeout): `parse_object_store::tests::the_shared_client_keeps_the_stores_connect_timeout` must fail.
 mut_shared_http_unpinned = []
+# `ContentStore::delete_snapshot` does not ask its go-ahead (`AfterTomb::licenses_markers`) before it deletes: `a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead` must fail.
+mut_delete_snapshot_unlicensed = []
+# `WriteCache::close_owner` sweeps the closed markers after releasing `flush_lock`: `test_close_owner_sweeps_closed_markers_under_the_flush_lock` must fail.
+mut_closed_gc_outside_lock = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
 g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
