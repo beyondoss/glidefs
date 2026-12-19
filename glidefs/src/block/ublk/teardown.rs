@@ -239,6 +239,14 @@ impl Teardown {
         }
     }
 
+    /// Sends the delete in the mode the kernel chose (`del_mode`; a listed performer type): `0` or the errno.
+    fn issue_delete(&self, mode: DelMode) -> i32 {
+        match self.ops.delete(self.dev_id, mode) {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+
     /// One pass: whatever `teardown_step` allows next, repeated while it makes progress.
     pub(super) fn step(&mut self) -> Step {
         self.advance_queues();
@@ -268,10 +276,7 @@ impl Teardown {
                         if kernel::close_before_delete(mode) {
                             self.dev = None;
                         }
-                        let res = match self.ops.delete(self.dev_id, mode) {
-                            Ok(()) => 0,
-                            Err(e) => e,
-                        };
+                        let res = self.issue_delete(mode);
                         match kernel::del_verdict(mode, res) {
                             DelVerdict::Issued => {
                                 self.delete_taken = true;
