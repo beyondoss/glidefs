@@ -1755,7 +1755,7 @@ impl ContentStore {
     /// Delete every owner marker of one snapshot's sequence (idempotent). A snapshot delete's last step, after its tomb and its index entry: the
     /// snapshot object stays for the collector (`put_snapshot_tomb`), and a crash before this leaves a marker with no entry that a retry clears.
     ///
-    /// `go` is the kernel's go-ahead for THIS snapshot's markers (`snapshot_delete::go_of(Next::DeleteMarkers, inc, sequence)`): the entry's go-ahead,
+    /// `go` is the kernel's go-ahead for THIS snapshot's markers (`snapshot_delete::step_go` after the entry's delete landed): the entry's go-ahead,
     /// or another snapshot's, is refused before anything is listed. `mut_delete_snapshot_unlicensed` skips the check (what `main` did here: the router
     /// asked, the delete did not).
     #[instrument(skip(self, go), fields(name = %name, sequence))]
@@ -4179,18 +4179,19 @@ mod tests {
 
     /// The go-ahead the snapshot-delete kernel gives the owner markers' delete of snapshot (`inc`, `sequence`).
     fn markers_go(inc: u128, sequence: u64) -> glidefs_kernels::snapshot_delete::AfterTomb {
-        glidefs_kernels::snapshot_delete::go_of(glidefs_kernels::snapshot_delete::Next::DeleteMarkers, inc, sequence).expect("the markers' request carries a go-ahead")
+        use glidefs_kernels::snapshot_delete::{step_go, Del, Obs, Phase};
+        step_go(Del { phase: Phase::Entry }, Obs::Ok, inc, sequence).1.expect("the markers' request carries a go-ahead")
     }
 
     /// The markers' delete runs only on the markers' go-ahead of that very snapshot: the entry's go-ahead, and another snapshot's, are refused and
     /// every marker stays (red under `mut_delete_snapshot_unlicensed`, the check `main` left to the router).
     #[tokio::test]
     async fn a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead() {
-        use glidefs_kernels::snapshot_delete::{go_of, Next};
+        use glidefs_kernels::snapshot_delete::{step_go, Del, Obs, Phase};
         let store = ContentStore::new_for_test(Arc::new(object_store::memory::InMemory::new()), "db/exports/vol");
         let hold = crate::block::cut_hold::CutLock::new();
         store.put_snapshot_owner(&hold.lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.unwrap();
-        for (why, go) in [("the entry's go-ahead", go_of(Next::DeleteEntry, 0x7e57u128, 7).unwrap()), ("another snapshot's go-ahead", markers_go(0x7e57u128, 8)), ("another incarnation's", markers_go(0x7e58u128, 7))] {
+        for (why, go) in [("the entry's go-ahead", step_go(Del { phase: Phase::Tomb }, Obs::Ok, 0x7e57u128, 7).1.unwrap()), ("another snapshot's go-ahead", markers_go(0x7e57u128, 8)), ("another incarnation's", markers_go(0x7e58u128, 7))] {
             let err = store.delete_snapshot("vol", 0x7e57u128, 7, go).await.expect_err(why);
             assert!(matches!(err, ContentStoreError::PurgeRefused(..)), "{why}: {err:?}");
             assert_eq!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap(), vec![7], "{why}: the marker stays");

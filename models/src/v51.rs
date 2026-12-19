@@ -1000,7 +1000,7 @@ impl SpillReader {
 // Deleter: a snapshot delete by tomb (`snapshot_delete`, `ExportRouter::delete_export_snapshot`)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// A delete of the snapshot a cut returned. `snapshot_delete::step` decides every request: the tomb PUT is the one the store model holds (the index
+/// A delete of the snapshot a cut returned. `snapshot_delete::step_go` (the production's call: its `.0` is `step`'s result, the go-ahead is production's licence and the model has no use for it) decides every request: the tomb PUT is the one the store model holds (the index
 /// entry and the owner markers are keys outside it, so the model answers their deletes itself); no request deletes the snapshot object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Deleter {
@@ -1013,7 +1013,7 @@ pub struct Deleter {
 
 impl Deleter {
     pub fn new(snap: u8) -> Role {
-        let (del, next) = sd::start();
+        let (del, next) = sd::start_go(0, 0).0;
         Role::Deleter(Deleter { after: None, snap, seq: 0, del, next })
     }
     fn moves(&self) -> Vec<Move<Deleter>> {
@@ -1024,10 +1024,10 @@ impl Deleter {
     }
     /// Any answer to the tomb PUT is `Ok`: a tomb already there (a refused cut's, or an earlier delete's) is success.
     fn on_reply(&self, _reply: &Reply) -> Deleter {
-        let (mut del, mut next) = sd::step(self.del, sd::Obs::Ok);
+        let (mut del, mut next) = sd::step_go(self.del, sd::Obs::Ok, 0, 0).0;
         // The entry and the markers are not in the store model: their deletes answer `Ok`.
         while matches!(next, sd::Next::DeleteEntry | sd::Next::DeleteMarkers) {
-            (del, next) = sd::step(del, sd::Obs::Ok);
+            (del, next) = sd::step_go(del, sd::Obs::Ok, 0, 0).0;
         }
         Deleter { del, next, ..self.clone() }
     }

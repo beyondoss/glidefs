@@ -188,7 +188,7 @@ impl AfterTomb {
     }
 }
 
-/// Whether a request is one of the two deletes that follow the tomb.
+/// Whether a request is one of the two deletes that follow the tomb (the go-ahead of [`step_go`] / [`start_go`]).
 pub open spec fn go_of_spec(n: Next) -> bool {
     if cfg!(feature = "mut_snapshot_delete_go_any") { true } else { n is DeleteEntry || n is DeleteMarkers }
 }
@@ -198,11 +198,13 @@ pub open spec fn go_entry_spec(n: Next) -> bool {
     if cfg!(feature = "mut_snapshot_delete_go_markers_is_entry") { true } else { n is DeleteEntry }
 }
 
-/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`], bound to snapshot (`inc`, `sequence`).
+/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the mint of a [`AfterTomb`], bound to snapshot (`inc`, `sequence`). Private: it
+/// takes the request as an argument, and a request is a plain value anyone can build. The public ways to a go-ahead are [`start_go`] and [`step_go`],
+/// which take the request from the step itself, so the licence comes from the decision alone.
 ///
 /// Mutations: `mut_snapshot_delete_go_any` mints one for every request, the tomb's included; `mut_snapshot_delete_go_markers_is_entry` makes the
 /// markers' go-ahead the entry's; `mut_snapshot_delete_go_unbound` the pre-#389 behaviour: `licenses_*` ignore (`inc`, `sequence`), so one snapshot's go-ahead licenses another snapshot's delete.
-pub fn go_of(n: Next, inc: u128, sequence: u64) -> (r: Option<AfterTomb>)
+fn go_of(n: Next, inc: u128, sequence: u64) -> (r: Option<AfterTomb>)
     ensures
         r.is_some() == go_of_spec(n),
         r.is_some() ==> (r.unwrap().entry_spec(inc, sequence) == go_entry_spec(n) && r.unwrap().markers_spec(inc, sequence) == !go_entry_spec(n)),
@@ -215,6 +217,32 @@ pub fn go_of(n: Next, inc: u128, sequence: u64) -> (r: Option<AfterTomb>)
         Next::DeleteMarkers => Some(AfterTomb { entry: cfg!(feature = "mut_snapshot_delete_go_markers_is_entry"), inc, sequence }),
         _ => None,
     }
+}
+
+/// [`start`] and the go-ahead for its request (`None` for the tomb's: the first request is not one of the two deletes after it).
+pub fn start_go(inc: u128, sequence: u64) -> (r: ((Del, Next), Option<AfterTomb>))
+    ensures
+        r.0.0 == start_spec(),
+        r.0.1 == first_spec(),
+        r.1.is_some() == go_of_spec(first_spec()),
+        r.1.is_some() ==> (r.1.unwrap().entry_spec(inc, sequence) == go_entry_spec(first_spec()) && r.1.unwrap().markers_spec(inc, sequence) == !go_entry_spec(first_spec())),
+{
+    let (d, n) = start();
+    let go = go_of(n, inc, sequence);
+    ((d, n), go)
+}
+
+/// [`step`] and the go-ahead for the request it names: `Some` exactly when [`go_of_spec`] holds of that request. The request is the step's own result,
+/// never an argument, so no caller can ask for a go-ahead the kernel did not decide.
+pub fn step_go(d: Del, o: Obs, inc: u128, sequence: u64) -> (r: ((Del, Next), Option<AfterTomb>))
+    ensures
+        r.0 == step_spec(d, o),
+        r.1.is_some() == go_of_spec(step_spec(d, o).1),
+        r.1.is_some() ==> (r.1.unwrap().entry_spec(inc, sequence) == go_entry_spec(step_spec(d, o).1) && r.1.unwrap().markers_spec(inc, sequence) == !go_entry_spec(step_spec(d, o).1)),
+{
+    let (d2, n) = step(d, o);
+    let go = go_of(n, inc, sequence);
+    ((d2, n), go)
 }
 
 /// Safety: the first request carries no go-ahead, and one is minted only for a request the step took after a landed step (the tomb's, or the entry's).
