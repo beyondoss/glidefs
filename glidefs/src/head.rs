@@ -42,6 +42,10 @@ pub enum Error {
     Store(#[from] Failure),
     #[error("head {key} is corrupt: {why}")]
     Corrupt { key: String, why: &'static str },
+    /// The head's fmt is not this release's (`hk::FMT`): written by an older release, which carries no writer mark, so decoding it as "no mark" would
+    /// reopen bug 22. Refused, counted (`glidefs_head_fmt_refused_total{fmt}`, paged) and never served.
+    #[error("head {key} is fmt {fmt}; this release reads fmt {want} only and does not serve it. Operator: drain the volume on the older binary (detach it, so its head holds no writer and every acknowledged write is published), then rewrite its head on this release (ARCHITECTURE.md, Head fmt)")]
+    LegacyHead { key: String, fmt: u32, want: u32 },
     #[error("the head kernel refused: {0:?}")]
     Refused(hk::Refusal),
     #[error("no head")]
@@ -256,6 +260,12 @@ fn take<const N: usize>(b: &mut &[u8]) -> [u8; N] {
 /// Decode an object: the kernel's decision over the decoded scalars (length, CRC, tags), then the body must be the one the head names.
 pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
     let bad = |why| Error::Corrupt { key: key.to_string(), why };
+    // The fmt is the first field: a head of another fmt (an older release's, shorter or longer, with its own CRC range) is named before anything else is read.
+    if let Some(fmt) = bytes.get(..4).map(|b| u32::from_be_bytes(b.try_into().expect("4 bytes"))).filter(|f| *f != hk::FMT && !cfg!(feature = "mut_head_fmt_unchecked")) {
+        *HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(fmt).or_default() += 1;
+        tracing::error!(key, fmt, want = hk::FMT, "a legacy head: its fmt is not this release's; refused, never served");
+        return Err(Error::LegacyHead { key: key.to_string(), fmt, want: hk::FMT });
+    }
     if bytes.len() < WIRE_LEN + 4 {
         return Err(bad("shorter than a head"));
     }
@@ -283,11 +293,6 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
     let Some(fresh) = hk::decode(&w, WIRE_LEN, crc_ok) else {
         // The release's one head fmt (T0.2 b): the kernel refuses any other; a head of another fmt is counted by the fmt it carries and named a legacy
         // head, so anything an older binary wrote into the wiped store is visible and inert (never served, never fast-purged).
-        if w.fmt != hk::FMT {
-            *HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(w.fmt).or_default() += 1;
-            tracing::error!(key, fmt = w.fmt, want = hk::FMT, "a legacy head: its fmt is not this release's; refused, never served");
-            return Err(bad("a legacy head: its fmt is not this release's"));
-        }
         return Err(bad("the kernel refuses its fields"));
     };
     let rest = &bytes[WIRE_LEN..];

@@ -739,4 +739,29 @@ mod tests {
         let grown = router.get_handler("grown").await.unwrap();
         assert_eq!(grown.device_size(), listed("grown", 0.02).size_bytes);
     }
+
+    /// The successor's head attach decides through the cache-loss verdict like every writer's (bug 22): a successor whose cache directory does not own the
+    /// head's writer mark (an empty cache over an undrained foreign mark) is refused, so the takeover fails and the predecessor revives, and the head's
+    /// mark is untouched. Red under `mut_cache_loss_today` (main attaches it with no verdict).
+    #[tokio::test]
+    async fn a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let origin = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
+        origin.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        origin.detach_export("vol").await.unwrap();
+        let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
+        let coord = HandoffCoordinator::new(Arc::clone(&router));
+        assert!(coord.adopt_snapshot(&[listed("vol", 0.01)]).await.is_empty(), "the successor warms the volume");
+        // Another writer attaches the volume and holds its mark undrained: the successor's directory does not own it.
+        let writer = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
+        writer.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        let heads = writer.content_store_for_prefix("vol").heads().unwrap();
+        let mark = heads.read("vol").await.unwrap().unwrap().head().mark;
+        assert_ne!(mark, 0);
+        let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
+        let err = coord.takeover_exports(&[listed("vol", 0.01)]).await.unwrap_err();
+        assert!(err.to_string().contains("head fetch failed") || matches!(err, RouterError::ShutdownIncomplete { .. }), "{err}");
+        assert_eq!(crate::failloud::count(crate::failloud::Leak::CacheLost), before + 1, "the refusal is counted (paged)");
+        assert_eq!(heads.read("vol").await.unwrap().unwrap().head().mark, mark, "the refused takeover left the head's mark");
+    }
 }
