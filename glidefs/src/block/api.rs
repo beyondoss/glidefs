@@ -4654,7 +4654,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT, "a re-attach keeps the stamp, so the lower token is fenced");
         // At the owning generation it is granted.
         let resp = request(&router, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
-        assert!(resp.status().is_success(), "{}", resp.status());
+        let st = resp.status();
+        assert!(st.is_success(), "{st} {}", body_json(resp).await);
     }
 
     #[tokio::test]

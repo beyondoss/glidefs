@@ -5657,6 +5657,13 @@ impl ExportRouter {
         // local files go only when the cache owes the store nothing (`export_lifecycle::unwind_removes_local_files`, theorem D). Read before
         // the teardown consumes the state, after the device is gone so no write can land in between.
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
+        let mut removes = glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing);
+        // The head stays (this is a retry's to find) and holds this writer's mark, whose id lives in the local files: a cache that owes nothing clears
+        // the mark before its files go, or the retry would meet a mark its empty directory does not own (`CacheLost`, bug 22). A clear that fails keeps the files.
+        if removes && let Err(e) = state.cache.clear_writer_mark().await {
+            self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
+            removes = false;
+        }
 
         let retain = false;
         let torn = Self::teardown_export(name, state, true, false, retain).await;
@@ -5664,7 +5671,7 @@ impl ExportRouter {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
 
-        if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
+        if removes {
             self.remove_local_files_counted(name);
             info!(export = %name, "cleanup_failed_create: in-memory state and local files cleared");
         } else {
