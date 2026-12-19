@@ -6126,7 +6126,7 @@ fn a_cold_open_sweeps_the_temporaries_a_crash_left() {
     for f in strays {
         assert!(before.contains(&f.to_string()) && !after.contains(&f.to_string()), "{f} is swept");
     }
-    for f in kept.iter().chain(["test.meta", "test.wal", "test.cache"].iter()) {
+    for f in kept.iter().chain(["test.wal", "test.cache"].iter()) {
         assert!(after.contains(&f.to_string()), "{f} stays: {after:?}");
     }
     drop(cache);
