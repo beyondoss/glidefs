@@ -1500,12 +1500,12 @@ impl S {
                     *up = Up::Refused;
                     return Some(());
                 };
-                r.initial_seq = plan.initial_seq as u8;
-                r.copy_back = plan.copy_back;
-                r.sync_data = plan.sync_data_before_unlink;
-                r.sync_dir = plan.sync_dir_before_unlink;
-                r.unlink = plan.unlink;
-                r.rewrite = plan.rewrite_wal;
+                r.initial_seq = plan.initial_seq() as u8;
+                r.copy_back = plan.copy_back();
+                r.sync_data = plan.sync_data_before_unlink();
+                r.sync_dir = plan.sync_dir_before_unlink();
+                r.unlink = plan.unlink();
+                r.rewrite = plan.rewrite_wal();
                 r.act = dir.active;
                 r.flushing = dir.flushing;
                 // The durable marker, else a `.meta` written during the rotation (its rotation sequence), else recovery refuses.
