@@ -282,19 +282,82 @@ pub struct RecoverFacts {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Only `recover_plan` builds one (the fields are private, and `Recover::Go` holds one): holding a plan is the evidence that it decided.
 pub struct RecoverPlan {
     /// Copy the rotated file's pre-rotation blocks back into the active file.
-    pub copy_back: bool,
+    copy_back: bool,
     /// fsync the active file after the copy and before the rotated file is unlinked.
-    pub sync_data_before_unlink: bool,
+    sync_data_before_unlink: bool,
     /// fsync the directory before the rotated file is unlinked.
-    pub sync_dir_before_unlink: bool,
+    sync_dir_before_unlink: bool,
     /// Unlink the rotated file.
-    pub unlink: bool,
+    unlink: bool,
     /// Rewrite the WAL without a torn tail.
-    pub rewrite_wal: bool,
+    rewrite_wal: bool,
     /// The write sequence counter starts here: at least every sequence seen.
-    pub initial_seq: u64,
+    initial_seq: u64,
+}
+
+impl RecoverPlan {
+    pub closed spec fn copy_back_of(&self) -> bool {
+        self.copy_back
+    }
+
+    pub closed spec fn sync_data_before_unlink_of(&self) -> bool {
+        self.sync_data_before_unlink
+    }
+
+    pub closed spec fn sync_dir_before_unlink_of(&self) -> bool {
+        self.sync_dir_before_unlink
+    }
+
+    pub closed spec fn unlink_of(&self) -> bool {
+        self.unlink
+    }
+
+    pub closed spec fn rewrite_wal_of(&self) -> bool {
+        self.rewrite_wal
+    }
+
+    pub closed spec fn initial_seq_of(&self) -> u64 {
+        self.initial_seq
+    }
+
+    pub fn copy_back(&self) -> (r: bool)
+        ensures r == self.copy_back_of(),
+    {
+        self.copy_back
+    }
+
+    pub fn sync_data_before_unlink(&self) -> (r: bool)
+        ensures r == self.sync_data_before_unlink_of(),
+    {
+        self.sync_data_before_unlink
+    }
+
+    pub fn sync_dir_before_unlink(&self) -> (r: bool)
+        ensures r == self.sync_dir_before_unlink_of(),
+    {
+        self.sync_dir_before_unlink
+    }
+
+    pub fn unlink(&self) -> (r: bool)
+        ensures r == self.unlink_of(),
+    {
+        self.unlink
+    }
+
+    pub fn rewrite_wal(&self) -> (r: bool)
+        ensures r == self.rewrite_wal_of(),
+    {
+        self.rewrite_wal
+    }
+
+    pub fn initial_seq(&self) -> (r: u64)
+        ensures r == self.initial_seq_of(),
+    {
+        self.initial_seq
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +367,7 @@ pub enum Recover {
     Go(RecoverPlan),
 }
 
-pub open spec fn recover_spec(f: RecoverFacts) -> Recover {
+pub closed spec fn recover_spec(f: RecoverFacts) -> Recover {
     if f.wal_corrupt && !cfg!(feature = "mut_d5_today") {
         Recover::Refuse
     } else {
@@ -330,9 +393,9 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
         !f.wal_corrupt ==> r is Go,
         r is Go ==> {
             let p = r->Go_0;
-            &&& p.unlink ==> p.copy_back && p.sync_data_before_unlink && p.sync_dir_before_unlink
-            &&& p.copy_back == (f.flushing_exists && !f.passive)
-            &&& p.initial_seq >= f.persisted_max_seq && p.initial_seq >= f.wal_max_seq
+            &&& p.unlink_of() ==> p.copy_back_of() && p.sync_data_before_unlink_of() && p.sync_dir_before_unlink_of()
+            &&& p.copy_back_of() == (f.flushing_exists && !f.passive)
+            &&& p.initial_seq_of() >= f.persisted_max_seq && p.initial_seq_of() >= f.wal_max_seq
         },
 {
     if f.wal_corrupt && !cfg!(feature = "mut_d5_today") {
@@ -1187,7 +1250,7 @@ pub open spec fn truncates(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> bo
     checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, quiet, handoff) == Ckpt::Truncate
 }
 
-pub open spec fn recover_plan_of(g: G) -> RecoverPlan {
+pub closed spec fn recover_plan_of(g: G) -> RecoverPlan {
     match recover_spec(RecoverFacts { flushing_exists: g.rotated, passive: false, wal_corrupt: false, persisted_max_seq: 0, wal_max_seq: 0 }) {
         Recover::Go(p) => p,
         Recover::Refuse => RecoverPlan {
@@ -1216,9 +1279,9 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
         VEvent::Recover => {
             let p = recover_plan_of(g);
             G {
-                rotated: g.rotated && !p.unlink,
-                rotated_synced: g.rotated_synced && !p.unlink,
-                dir_synced: if p.sync_dir_before_unlink { g.dir_epoch } else { g.dir_synced },
+                rotated: g.rotated && !p.unlink_of(),
+                rotated_synced: g.rotated_synced && !p.unlink_of(),
+                dir_synced: if p.sync_dir_before_unlink_of() { g.dir_epoch } else { g.dir_synced },
                 ..g
             }
         },
@@ -1262,11 +1325,11 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
             let p = recover_plan_of(g);
             if !x.live || x.loc == Loc::Uploaded {
                 x
-            } else if x.loc == Loc::Rotated && p.copy_back {
-                W { loc: Loc::Active, data_sync: p.sync_data_before_unlink, ent_ok: x.ent_ok || p.sync_dir_before_unlink,
-                    meta: x.meta || (p.sync_dir_before_unlink && x.meta_pend), ..x }
+            } else if x.loc == Loc::Rotated && p.copy_back_of() {
+                W { loc: Loc::Active, data_sync: p.sync_data_before_unlink_of(), ent_ok: x.ent_ok || p.sync_dir_before_unlink_of(),
+                    meta: x.meta || (p.sync_dir_before_unlink_of() && x.meta_pend), ..x }
             } else {
-                W { ent_ok: x.ent_ok || p.sync_dir_before_unlink, meta: x.meta || (p.sync_dir_before_unlink && x.meta_pend), ..x }
+                W { ent_ok: x.ent_ok || p.sync_dir_before_unlink_of(), meta: x.meta || (p.sync_dir_before_unlink_of() && x.meta_pend), ..x }
             }
         },
         VEvent::Fence => x,
