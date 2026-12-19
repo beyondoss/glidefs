@@ -5057,7 +5057,11 @@ mod tests {
         let bad = ObjectPath::from("test/exports/vm2/gc.lease");
         s3.put(&bad, "garbage".to_string().into()).await.unwrap();
         let mut state = new_gc_state_for_test();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.expect("one prefix's failure is not the run's abort");
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        // Run one only marks the unnamed packs dead (nothing is claimed, so no lease is taken); run two claims and deletes them.
+        let first = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &cd, &test_collector()).await.unwrap();
+        assert_eq!((first.prefix_failures, first.packs_deleted, first.dead_found), (0, 0, 2), "{first:?}");
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &cd, &test_collector()).await.expect("one prefix's failure is not the run's abort");
         assert_eq!((stats.prefix_failures, stats.corrupt_leases, stats.total_wipe_refused), (1, 1, 0), "{stats:?}");
         assert_eq!(stats.packs_deleted, 1, "the healthy prefix collected");
         let keys = all_keys(&s3).await;
