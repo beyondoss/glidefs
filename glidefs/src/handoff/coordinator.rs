@@ -380,30 +380,36 @@ impl HandoffCoordinator {
             .collect()
             .await;
         let cut_done = cut_errs.is_empty();
-        if let Some(name) = cut_errs.into_iter().next() {
-            return Err(RouterError::ShutdownIncomplete {
-                incomplete_count: 1,
-                details: format!("writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)", CUT_WAIT.as_secs()),
-            });
-        }
+        let cut_err = cut_errs.into_iter().next();
 
-        let errs: Vec<_> = stream::iter(states.into_iter())
-            .map(|(name, _handler, cache)| async move {
-                tokio::task::spawn_blocking(move || cache.flush())
-                    .await
-                    .map_err(|e| (name.clone(), format!("join: {e}")))
-                    .and_then(|r| r.map_err(|e| (name, format!("flush: {e}"))))
-            })
-            .buffer_unordered(16)
-            .filter_map(|r| async move { r.err() })
-            .collect()
-            .await;
+        // The FLUSH runs only after a cut: it syncs the data, appends a marker over every write acknowledged before the freeze and syncs the WAL
+        // (`WriteCache::flush`), so the successor's replay and a crash of it right after find every one.
+        let errs: Vec<(String, String)> = if cut_done {
+            stream::iter(states.into_iter())
+                .map(|(name, _handler, cache)| async move {
+                    tokio::task::spawn_blocking(move || cache.flush())
+                        .await
+                        .map_err(|e| (name.clone(), format!("join: {e}")))
+                        .and_then(|r| r.map_err(|e| (name, format!("flush: {e}"))))
+                })
+                .buffer_unordered(16)
+                .filter_map(|r| async move { r.err() })
+                .collect()
+                .await
+        } else {
+            Vec::new()
+        };
 
-        // The FLUSH after the cut syncs the data, appends a marker over every write acknowledged before the freeze and syncs the WAL
-        // (`WriteCache::flush`): the successor's replay and a crash of it right after find every one. The predecessor reports frozen only
-        // when it completed (`durability::freeze_verdict`).
-        let flush_done = errs.is_empty();
+        // The predecessor reports frozen only when the cut and the flush both completed (`durability::freeze_verdict`); a cut that timed out
+        // never reaches the flush and is refused by the same verdict.
+        let flush_done = cut_done && errs.is_empty();
         if glidefs_kernels::durability::freeze_verdict(cut_done, flush_done) == glidefs_kernels::durability::Freeze::Abort {
+            if let Some(name) = cut_err {
+                return Err(RouterError::ShutdownIncomplete {
+                    incomplete_count: 1,
+                    details: format!("writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)", CUT_WAIT.as_secs()),
+                });
+            }
             let (name, detail) = errs.into_iter().next().unwrap_or_else(|| (String::new(), "the cut or the flush did not complete".to_string()));
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,

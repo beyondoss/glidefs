@@ -8,6 +8,8 @@ const GT: &str = "glidefs/src/handoff/gate.rs";
 const WL: &str = "glidefs/src/block/wal.rs";
 const FL: &str = "glidefs/src/block/write_cache/flush.rs";
 const SV: &str = "glidefs/src/cli/server.rs";
+const HD: &str = "glidefs/src/head.rs";
+const CR: &str = "glidefs/src/handoff/strategy/crh.rs";
 
 macro_rules! s {
     ($what:expr, $file:expr, $anchor:expr) => {
@@ -22,7 +24,7 @@ pub fn info(s: Site) -> Option<SiteInfo> {
         HoWalAppend => s!("the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit)", WL, "pub fn append_batch(&self, buf: &mut [u8]) -> io::Result<()> {"),
         HoGuestFlush => s!("guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable", WL, "pub fn sync(&self) -> io::Result<()> {"),
         HoPackEnter => s!("a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter)", FL, "let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;"),
-        HoPackCommit => s!("the flush cycle commits the head, conditioned on the manifest the cache holds (HeadRegister CAS)", FL, "async fn commit_head("),
+        HoPackCommit => s!("the flush cycle commits the head with a conditional PUT on the etag of the version the writer holds: a stale holder is refused (the store's If-Match, `metastore::Cas::Precondition`; the compare is the store's, not a decision of ours)", HD, "match self.store.put_if(self.key, &etag, bytes).await {"),
         HoProcessDies => s!("environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry)", SV, "pub async fn run_server_as_successor(socket_path: PathBuf)"),
         HoPowerLoss => s!("environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs)", WL, "pub(crate) fn open(self) -> io::Result<Wal> {"),
         HoColdOpen => s!("a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold)", WL, "let mode = if passive { Mode::Passive } else { Mode::Cold };"),
@@ -41,10 +43,10 @@ pub fn info(s: Site) -> Option<SiteInfo> {
         HoAliveFail => s!("no ALIVE (timeout, EOF, an abort): Failed::AfterPredsDead", PR, "tracing::error!(\"handoff: timeout waiting for ALIVE\");"),
         HoSendCommit => s!("P received ALIVE and sends COMMIT; a failed send is Failed::CommitSend (reap, revive: the successor holds its gates until COMMIT)", PR, "if let Err(e) = send_one(sock, &HandoffMessage::Commit).await {"),
         HoReap => s!("abort_after_freeze reaps the successor", PR, "let reaped = successor.reap().await;"),
-        HoRevive => s!("abort_after_freeze: the verdict (handoff_phase::abort_verdict), the device revival and the gates (gate_after, revival_complete)", PR, "match coord.revive_after_failed_handoff().await {"),
-        HoFinishReap => s!("finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed", PR, "if !successor.reap().await && fence.is_some() {"),
+        HoRevive => s!("abort_after_freeze: the verdict (handoff_phase::abort_verdict), the device revival and its outcome (revival_ended: Revived only when the call returned with no device missing) and the gates (gate_after)", PR, "let ended = revival_ended(expected.len() as u64, missing.as_ref().map(|m| m.len() as u64));"),
+        HoFinishReap => s!("finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed (handoff_phase::finish_not_served)", PR, "if finish_not_served(reaped, fence.is_some()) {"),
         HoEnd => s!("end_handoff: the caches reopen only where handoff_phase::end_reopens says; a Succeeded or NotServed predecessor exits", PR, "coord.reopen_caches(end_reopens(ended)).await;"),
-        HoExit => s!("a Succeeded or NotServed predecessor exits (the listener fds go to the successor; a NotServed daemon exits for the operator)", SV, "*not_served = Some(reason.clone());"),
+        HoExit => s!("a Succeeded or NotServed predecessor leaves its serve loop to exit (the listener fds go to the successor; a NotServed daemon exits non-zero for the operator): the outcome breaks the loop", SV, "                cutover = true;"),
         HoSendHello => s!("S sends HELLO", SU, "send_one(&sock, &hello).await.context(\"send HELLO\")?;"),
         HoWalClaim => s!("S opens its WAL passively: the free slot while its parent holds the other (wal_lock::observe, claim)", WL, "let hold = wal_lock::claim(mode, first, second);"),
         HoSendReady => s!("S sends READY", SU, "send_one(&sock, &HandoffMessage::Ready).await.context(\"send READY\")?;"),
@@ -52,7 +54,7 @@ pub fn info(s: Site) -> Option<SiteInfo> {
         HoRecvPd => s!("S receives PREDS_DEAD", SU, "HandoffMessage::PredsDead => {}"),
         HoReplayTail => s!("S replays the WAL tail P appended since warming", CO, "match tokio::task::spawn_blocking(move || replay_cache.replay_wal_tail()).await {"),
         HoTakeoverVerdict => s!("S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's)", CO, "match takeover_verdict(cache.last_persisted_seq(), snap.last_wal_seq, fetch, local_manifest_empty) {"),
-        HoRecoverDevices => s!("S holds every gate (handoff_phase::succ_hold, hold_gates) then recovers the QUIESCED devices: the guest reaches it, a write waits at the gate", CO, "let recovered = server.recover_devices_by_id(ids, get_handler).await;"),
+        HoRecoverDevices => s!("S holds every gate (handoff_phase::succ_hold, hold_gates), recovers the QUIESCED devices (the guest reaches it, a write waits at the gate) and adopts the recovery only when none is missing (handoff_phase::recover_verdict); else it exits before ALIVE", CR, "if recover_verdict(missing as u64) == Takeover::Refuse {"),
         HoSendAlive => s!("S sends ALIVE; its recovered devices' write gates and its flush gates stay held", SU, "send_one(&sock, &HandoffMessage::Alive { recovered_count })"),
         HoRecvCommit => s!("S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches(true), server.rs)", SU, "let committed = matches!(commit, Ok(Ok(HandoffMessage::Commit)));"),
         HoNoCommit => s!("no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits", SU, "return Err(match commit {"),
