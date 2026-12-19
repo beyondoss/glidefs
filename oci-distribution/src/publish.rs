@@ -86,13 +86,14 @@ pub async fn run_publish(
     // Every blob this publish uploads or reuses carries a pending-publish marker from before the upload until the manifests naming it are
     // written, or the publish fails: the collector reclaims blobs no manifest names (`glidefs_kernels::oci_blobs`), never one in flight.
     let oci_base = format!("{}/oci", base);
-    let mut held: Vec<String> = Vec::new();
+    let mut held: Vec<(String, glidefs::oci::blob_pool::Release)> = Vec::new();
+    // One owner per publish: its markers carry it, so a second publish of this tag never removes them.
+    let owner = glidefs::oci::blob_pool::fresh_owner();
     let published: Result<String> = async {
         // Upload layer blobs to S3 via streaming multipart upload.
         for layer in &layers {
             let blob_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, layer.digest));
-            held.push(layer.digest.clone());
-            glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &layer.digest, &tag, glidefs::oci::blob_pool::hold_attempts()).await?;
+            held.push((layer.digest.clone(), glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &layer.digest, &tag, owner, glidefs::oci::blob_pool::hold_attempts()).await?));
             info!(digest = %layer.digest, size = layer.size, "uploading layer blob");
             upload_file(&*object_store, &blob_path, layer.temp_file.path()).await?;
         }
@@ -113,8 +114,7 @@ pub async fn run_publish(
         });
         let config_bytes = serde_json::to_vec(&config_json)?;
         let config_digest = hex_sha256(&config_bytes);
-        held.push(config_digest.clone());
-        glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &config_digest, &tag, glidefs::oci::blob_pool::hold_attempts()).await?;
+        held.push((config_digest.clone(), glidefs::oci::blob_pool::hold_blob(&object_store, &oci_base, &config_digest, &tag, owner, glidefs::oci::blob_pool::hold_attempts()).await?));
         let config_path = ObjectPath::from(format!("{}/blobs/sha256/{}", oci_base, config_digest));
         object_store
             .put(&config_path, config_bytes.clone().into())

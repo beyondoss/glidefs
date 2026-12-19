@@ -44,10 +44,6 @@ effect	glidefs/src/cli/server.rs	run_handoff_control_socket	fs_remove	1	ok	-	rem
 effect	glidefs/src/config.rs	write_default_config	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/handoff/fault.rs	pause#1	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/handoff/predecessor.rs	run_predecessor	fs_remove	2	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
-effect	glidefs/src/oci/blob_pool.rs	hold_blob_for_publish	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: store.put(&marker, PutPayload::from_static(b"")).await.context("put bl
-effect	glidefs/src/oci/blob_pool.rs	release_blobs	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = store.delete(&marker).await
-effect	glidefs/src/oci/layer_store.rs	hold_layer_for_publish	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: object_store.put(&marker, PutPayload::from_static(b"")).await.context(
-effect	glidefs/src/oci/layer_store.rs	release_layers	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = object_store.delete(&marker).await
 effect	glidefs/src/oci/sandbox/cgroup.rs	create	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/oci/sandbox/cgroup.rs	drop	fs_remove	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
 effect	glidefs/src/oci/sandbox/cgroup.rs	drop	fs_write	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
