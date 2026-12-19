@@ -358,7 +358,9 @@ async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Option<()> {
         return None;
     }
     let tok = r.head().tok;
-    let handle = heads.attach_marked(VOL, tok, Some(r), None, 0).await.ok()?;
+    // A seize that sets no mark: `Replay`'s go-ahead carries mark 0 (`cache_loss::mark_to_set`), the shape a detach's re-attach takes.
+    let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+    let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.ok()?;
     handle.clear_mark(tok).await.ok()?;
     Some(())
 }
@@ -405,17 +407,19 @@ async fn replay(op: Op) -> usize {
             // `a_fresh_cache_over_an_undrained_head...`). A recovery on an EMPTY directory would be a lost cache, which the mark refuses
             // (`CacheLost`, bug 22): another crash, covered by the router's cache-loss tests. `Dir::Ahead` is the other window: see the module doc.
             let state: Arc<dyn ObjectStore> = state;
+            let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
+            // The fork's child is born with its writer's mark (bug 26) and its id was persisted before that CAS, in either directory state.
+            if let Some(r) = heads_at_k.heads().unwrap().read("child").await.unwrap().filter(|r| r.head().mark != 0) {
+                std::fs::write(dir_b.path().join("child.attach"), r.head().mark.to_le_bytes()).unwrap();
+            }
             if dir_state == Dir::Ahead {
                 if with_mark_cleared(&state).await.is_none() {
                     continue;
                 }
                 std::fs::write(dir_b.path().join(format!("{VOL}.attach")), ahead_id(k).to_le_bytes()).unwrap();
                 ahead += 1;
-            } else {
-                let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
-                if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
-                    std::fs::write(dir_b.path().join(format!("{VOL}.attach")), r.head().mark.to_le_bytes()).unwrap();
-                }
+            } else if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
+                std::fs::write(dir_b.path().join(format!("{VOL}.attach")), r.head().mark.to_le_bytes()).unwrap();
             }
             checked += 1;
             let b = node(&dir_b, Arc::clone(&state)).await;

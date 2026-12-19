@@ -1649,6 +1649,9 @@ async fn test_fork_parent_deleted_child_survives() {
 
     // Drain child to S3
     router.drain_export("child").await.unwrap();
+    // A clean detach clears the head's writer mark; a fresh directory over a left mark is `CacheLost` by design (bug 22).
+    drop(child);
+    router.detach_export("child").await.unwrap();
 
     // Delete parent from router (not purge — leave S3 data for child's inherited packs)
     drop(parent);
@@ -1946,6 +1949,9 @@ async fn test_fork_inherit_then_overwrite_all() {
 
     // Drain child to S3
     router.drain_export("child").await.unwrap();
+    // A clean detach clears the head's writer mark; a fresh directory over a left mark is `CacheLost` by design (bug 22).
+    drop(child);
+    router.detach_export("child").await.unwrap();
 
     // Cold-wake child on a fresh router
     let dir2 = TempDir::new().unwrap();

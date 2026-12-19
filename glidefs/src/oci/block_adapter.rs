@@ -13,6 +13,8 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::block::handler::BlockHandler;
+#[cfg(test)]
+use crate::spawn_gate::StdGated;
 
 pub struct BlockAdapter<'a> {
     handler: &'a BlockHandler,
@@ -364,18 +366,18 @@ mod tests {
                 .args(["-t", "erofs", "-o", "ro"])
                 .arg(&dev)
                 .arg(mnt.path())
-                .status()
+                .status_gated()
                 .expect("spawn mount");
             assert!(m.success(), "in-kernel erofs mount over ublk failed");
             let read = |p: &str| std::fs::read_to_string(mnt.path().join(p)).unwrap();
             assert_eq!(read("etc/hello"), "from-top", "overlay override served over ublk");
             assert_eq!(read("app/data"), "payload");
             assert_eq!(read("bin/run"), "#!/bin/sh\n");
-            let _ = Command::new("umount").arg(mnt.path()).status();
+            let _ = Command::new("umount").arg(mnt.path()).status_gated();
         }));
         server.remove_device("erofs-serve-test").await.ok();
         if let Err(e) = result {
-            let _ = Command::new("umount").arg(mnt.path()).status();
+            let _ = Command::new("umount").arg(mnt.path()).status_gated();
             std::panic::resume_unwind(e);
         }
     }
@@ -512,7 +514,7 @@ mod tests {
                 .args(["-t", "erofs", "-o", "ro"])
                 .arg(&dev)
                 .arg(mnt.path())
-                .status()
+                .status_gated()
                 .expect("spawn mount");
             assert!(m.success(), "kernel erofs mount of aligned image failed");
 
@@ -526,11 +528,11 @@ mod tests {
             for (p, d) in &smalls {
                 assert_eq!(&rd(p), d, "small file {p} must read byte-exact");
             }
-            let _ = Command::new("umount").arg(mnt.path()).status();
+            let _ = Command::new("umount").arg(mnt.path()).status_gated();
         }));
         server.remove_device("erofs-aligned").await.ok();
         if let Err(e) = result {
-            let _ = Command::new("umount").arg(mnt.path()).status();
+            let _ = Command::new("umount").arg(mnt.path()).status_gated();
             std::panic::resume_unwind(e);
         }
     }

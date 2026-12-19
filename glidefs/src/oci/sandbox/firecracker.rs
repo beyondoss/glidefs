@@ -24,6 +24,7 @@ use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 
 use super::cgroup::CgroupGuard;
+use crate::spawn_gate::StdGated;
 use super::{RunOutcome, Sandbox, SandboxSpec};
 
 /// The profiling initramfs (`vm_init/init.c` → static musl PID 1), built by
@@ -125,7 +126,7 @@ impl Sandbox for FirecrackerSandbox {
         };
         cmd.stdout(log.try_clone()?).stderr(log);
         debug!(device = %spec.device.display(), mem_mib = self.mem_mib, "launching firecracker microVM");
-        let mut child = cmd.spawn().context("spawn firecracker")?;
+        let mut child = cmd.spawn_gated().context("spawn firecracker")?;
 
         // Host enforces the deadline (the init self-times-out too, but a wedged
         // guest needs the host backstop). On expiry, kill the VM + cgroup.

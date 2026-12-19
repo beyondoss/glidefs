@@ -46,6 +46,8 @@ EFFECTS = {
     "fs_write": r"\bfs::write\(",
     "fs_rename": r"\bfs::rename\(|\.rename\(",
     "store_put": r"\.put\(|\.put_opts\(",
+    # a head seize (bug 26): the one write that attaches a writer to a head. The fn that builds it must take the cache-loss verdict's go-ahead (AttachGo).
+    "head_seize": r"\bFreshEvent::Seize\b",
 }
 FAILLOUD = {
     "let_discard": r"\blet\s+_\s*=\s*[^;{}]*?" + VERB + r"[^;]*;",
