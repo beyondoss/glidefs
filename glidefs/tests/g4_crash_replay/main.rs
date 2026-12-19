@@ -456,6 +456,16 @@ replays! {
     purge_replays_at_every_prefix: Op::Purge,
 }
 
+/// The directory-ahead-of-head state ([`Dir::Ahead`]) on its own, over the attach op's whole journal: recovery proceeds with no `CacheLost` and leaves the
+/// directory and the head in agreement. Red under `mut_attach_dir_ahead_refused` (a directory ahead of a clear mark is refused as a lost cache) and
+/// `mut_attach_mark_not_persisted` (the seize sets a mark the directory never gets, so the next attach trips on the stale id). Every `replays!` test
+/// above runs the same state; this one names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_ahead_of_the_head_recovers_and_agrees() {
+    let n = replay(Op::Attach).await;
+    eprintln!("a_directory_ahead_of_the_head_recovers_and_agrees: {n} crash states replayed");
+}
+
 /// The table covers every op: adding an `Op` without a replay is a compile error in `drive`/`recover`; this keeps the count honest.
 #[test]
 fn every_wired_op_has_a_replay() {
