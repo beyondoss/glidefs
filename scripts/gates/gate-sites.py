@@ -100,8 +100,8 @@ def passthrough(name, sig, body):
     if ps is None: return False
     m = re.fullmatch(r"\s*self\s*\.\s*\w+\s*\.\s*" + re.escape(name.split("#")[0]) + r"\s*\((.*?)\)\s*(?:\.\s*await)?\s*;?\s*", body, re.S)
     return bool(m) and [a.strip() for a in split_top(m.group(1))] == [n for n, _ in ps]
-def performers(read, files):  # listed types that are defined under kernels/src
-    try: txt = read(PERF)
+def performers(read, files, listread=None):  # listed types that are defined under kernels/src (the list is read by `listread`, default `read`)
+    try: txt = (listread or read)(PERF)
     except Exception: return set()
     listed = {r[0].strip() for r in tab(txt) if len(r) >= 3 and len(r[2].strip()) >= 20}
     defd = set()
@@ -140,8 +140,8 @@ def match_scrutinee(t, i):  # the `match <scrutinee>` whose block holds the arm 
     else: return None
     head = t[max(0, j - 600):j]; k = head.rfind("match ")
     return head[k:] if k >= 0 and not re.search(r"[;{}]", head[k:]) else None
-def scan(read, files, MODS):
-    KERNEL = kernel_re(MODS); PERFT = performers(read, files)
+def scan(read, files, MODS, listread=None):
+    KERNEL = kernel_re(MODS); PERFT = performers(read, files, listread)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
     out = {}
     for f in files:
@@ -192,6 +192,84 @@ def scan(read, files, MODS):
             else: v = "OPEN"
             out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
     return out
+MINTS = "scripts/gates/performer-mints.txt"
+IMPLRE = re.compile(r"\bimpl\b(?:\s*<[^{;]*?>)?\s*(?:!?\s*((?:\w+\s*::\s*)*\w+)\s*(?:<[^{;]*?>)?\s+for\s+)?&?\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?((?:\w+\s*::\s*)*\w+)[^{;]*\{")
+def impls_of(t):  # the ONE impl scanner (comment/string-free text, whitespace and newlines insensitive) -> [(start, end, trait or None, self type)] with last path segments
+    out = []
+    for m in IMPLRE.finditer(t):
+        last = lambda x: re.split(r"\s*::\s*", x)[-1] if x else None
+        out.append((m.start(), span(t, m.end()), last(m.group(1)), last(m.group(2))))
+    return out
+def kernel_fns(t):  # -> [(name, impl type or None, is_pub, sig text, body text)] of the fns of one kernels/src file (comments/strings stripped)
+    impls = [(a, b, ty) for a, b, _tr, ty in impls_of(t)]
+    out = []
+    for m in FNRE.finditer(t):
+        e = span(t, m.end()); head = t[max(0, m.start() - 48):m.start()]
+        pub = bool(re.search(r"\bpub(?:\([a-z]+\))?\s+(?:(?:const|async|unsafe|exec)\s+)*$", head)) and not re.search(r"\b(?:spec|proof)\s+(?:fn\s+)?$|\b(?:spec|proof)\s+fn\b", head + "fn")
+        cand = [i for i in impls if i[0] < m.start() < i[1]]
+        if re.search(r"#\[cfg\(feature\s*=[^\]]*\]\s*(?:pub(?:\([a-z]+\))?\s+)?$", head): pub = False   # compiled only into a seeded mutant, never into production
+        out.append((m.group(1), min(cand, key=lambda i: i[1] - i[0])[2] if cand else None, pub, m.group(0)[:-1], t[m.end():e - 1]))
+    return out
+def ret_type(sig):  # the text after the param list's `->`, up to a Verus clause
+    i = sig.find("(")
+    if i < 0: return ""
+    d, j = 1, i + 1
+    while j < len(sig) and d: d += (sig[j] == "(") - (sig[j] == ")"); j += 1
+    m = re.match(r"\s*->\s*(.*?)\s*(?:\b(?:ensures|requires|decreases|recommends)\b.*)?$", sig[j:], re.S)
+    return m.group(1) if m else ""
+def drop_mutant_arms(b):  # a `if cfg!(feature = "mut_..") { .. }` block is a seeded bug, not the fn's logic
+    while True:
+        m = re.search(r"\bif\s+cfg!\(\s*feature\s*=\s*\"?\"?\s*\)\s*\{|\bif\s+cfg!\([^)]*\)\s*\{", b)
+        if not m: return b
+        b = b[:m.start()] + b[span(b, m.end()):]
+def mint_check(read, files, PERFT):
+    """A performer type is a go-ahead a DECISION made. It is not one when a pub fn can hand it out without deciding, or when code outside its
+    defining file can build it. -> [message]. MINT-NO-OBSERVATION: a pub fn returning the type takes no parameter and no self. MINT-ECHO: a fn with no self returns the
+    type bare (not Option/Result/tuple) from a body with no branch, so the answer is its input. MINT-OUTSIDE: a struct literal / tuple-struct
+    call of the type in another file. Exempt per fn in performer-mints.txt (`Type::fn<TAB>why >= 20`)."""
+    try: ex = {r[0].strip() for r in tab(read(MINTS)) if len(r) >= 2 and len(r[1].strip()) >= 20}
+    except Exception: ex = set()
+    out, structs, home = [], set(), {}
+    for f in files:
+        if f.startswith("kernels/src/") and f.endswith(".rs"):
+            for m in re.finditer(r"\b(struct|enum|type|union)\s+(\w+)", code(read(f))):
+                if m.group(2) in PERFT:
+                    home[m.group(2)] = f
+                    if m.group(1) == "struct": structs.add(m.group(2))
+    for f in files:
+        if not (f.startswith("kernels/src/") and f.endswith(".rs")): continue
+        t = code(read(f))
+        for name, impl, pub, sig, body in kernel_fns(t):
+            if not pub: continue
+            rt = ret_type(sig)
+            for T in sorted(PERFT):
+                hit = re.search(r"\b" + T + r"\b", rt) or (impl == T and re.search(r"\bSelf\b", rt))
+                if not hit or f"{T}::{name}" in ex or (impl and f"{impl}::{name}" in ex) or f"{f.split('/')[-1][:-3]}::{name}" in ex: continue
+                key = f"{impl + '::' if impl else ''}{name}"
+                if not sig_params(sig) and not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig):
+                    out.append(f"MINT-NO-OBSERVATION {f}: pub fn {key} returns the performer type {T} and takes no observation: anyone can call it for a go-ahead no decision made (list it in {MINTS} with a reason only if it is an identity, not a verdict)")
+                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and not re.search(r"\bif\b|\bmatch\b|\?|\bwhile\b|\bfor\b|\belse\b", drop_mutant_arms(body)):
+                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} from its arguments with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it return Option/Result on a check, or delist {T})")
+    variants = {m.group(1) for f in files if f.endswith(".rs") and (f.startswith(("kernels/src/", "models/src/"))) for e in re.finditer(r"\benum\s+\w+[^{;]*\{", code(read(f)))
+                for m in re.finditer(r"(?:^|[,{])\s*(?:#\[[^\]]*\]\s*)*(\w+)\s*(?=[,({}=]|$)", code(read(f))[e.end():span(code(read(f)), e.end())])}
+    structs -= variants   # a name that is also an enum variant somewhere cannot be told from it by text
+    if structs:
+        rx = re.compile(r"(?<![\w:])(" + "|".join(sorted(structs)) + r")\s*(\{\s*(?:\}|\w+\s*[:,}])|\()")
+        for f in files:
+            if not f.endswith(".rs") or SKIP.search(f) and not f.startswith("kernels/"): continue
+            if re.search(r"(^|/)(tests|benches|examples)/", f): continue
+            t = drop_tests(code(read(f)))
+            for m in rx.finditer(t):
+                T = m.group(1)
+                if home.get(T) == f: continue
+                pre = t[max(0, m.start() - 12):m.start()]
+                if re.search(r"\b(?:struct|enum|impl|for|let|use|mod|fn|&|ref)\s*$", pre) or re.search(r"\blet\s+(?:mut\s+)?$", pre): continue
+                if m.group(2) == "(" and re.search(r"\bfn\s+\w*\s*$|->\s*$", pre): continue
+                op = t[m.start(2)]; cl = {"{": "}", "(": ")"}[op]; k = m.start(2) + 1; d = 1
+                while k < len(t) and d: d += (t[k] == op) - (t[k] == cl); k += 1
+                if re.match(r"\s*(=>|=(?!=))", t[k:k + 4]): continue   # a pattern, not a construction
+                out.append(f"MINT-OUTSIDE {f}:{t.count(chr(10), 0, m.start()) + 1}: the performer type {T} is built here, outside {home[T]}: only its defining module may mint it")
+    return sorted(set(out))
 def tab(text):
     return [l.split("\t") for l in text.split("\n") if l.strip() and not l.startswith("#")]
 def keyof(r): return (r[0], r[1], r[2], r[3], int(r[4]))
@@ -218,6 +296,7 @@ for k in sorted(listed):
     if k not in sites: bad.append(f"STALE-ROW {' '.join(map(str, k))}: no such site any more; delete the row")
     elif sites[k][0] == "GUARDED": bad.append(f"STALE-ROW {' '.join(map(str, k))}: now guarded; delete the row")
 new = sorted(k for k, v in verdict.items() if v == "NEW")
+bad += mint_check(rd, lsfiles(), performers(rd, lsfiles()))
 if nfiles == 0: bad.append("NO-SOURCES: the scan matched no source file (SRC is tied to directory names; a rename would otherwise pass with 0 sites)")
 VIS = re.compile(r"^visible:\s*\S")   # a failloud/bound `ok` row says the visible outcome: `visible: metric <name>` or `visible: error <where>`
 if not base: bad.append("NO-BASE: pass the base ref (origin/<base>); the ratchet cannot run without it")
@@ -233,7 +312,7 @@ if base:
         except subprocess.CalledProcessError: brows = None; bad.append(f"NO-BASE-ROWS: {base} has the gate but not {ROWS}; the ratchet cannot run")
     if has_gate and brows is not None:
         bfiles = [f for f in subprocess.check_output(["git", "-C", tree, "ls-tree", "-r", "-z", "--name-only", base]).decode().split("\0") if f.endswith(".rs")]
-        try: bsites = scan(rdbase, bfiles, kernel_modules(bfiles))
+        try: bsites = scan(rdbase, bfiles, kernel_modules(bfiles), rd)   # the base's sites, judged by THIS tree's allow-list: a type this PR delists must not make its old sites look guarded (the ratchet would call the restored row new)
         except Exception as e: bsites = {}; bad.append(f"BAD-BASE {base}: its sites could not be scanned ({type(e).__name__}); the ratchet cannot run (fail closed)")
         # the base's own sites, same scanner: an unlisted OPEN site there is old debt, not new work
         bgap = {keyof(r) for r in brows if len(r) > 5 and r[5] == "gap"}; bok = {keyof(r) for r in brows if len(r) > 5 and r[5] == "ok"}
@@ -247,6 +326,20 @@ if base:
             if r[5] == "ok" and k not in bok:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
+# SEALED-IMPL: `MarkerPut` (kernels/src/gc_liveness.rs) cannot be sealed across the crate boundary without sealing the store's own impl, so
+# the gate seals it: a no-op impl would mint a `Marked` with no PUT. The only impl is `StoreMarkers` in glidefs/src/oci/blob_pool.rs (any file, kernels/
+# included, is scanned; a same-named type elsewhere is another type); a mutant's no-op impl is allowed only when the line above it is a
+# `#[cfg(feature = "mut_...")]` attribute (compiled out of production). The scan is `impls_of`, the same one the mint check uses: it reads the impl
+# header across lines, with generics, `for &T`, `for &mut T` and a qualified trait path.
+SEALED_HOME = ("StoreMarkers", "glidefs/src/oci/blob_pool.rs")
+for f in lsfiles():
+    t = code(rd(f)); raw = rd(f).split("\n")
+    for a_, _b, tr, ty in impls_of(t):
+        if tr != "MarkerPut": continue
+        ln = t.count("\n", 0, a_) + 1
+        above = raw[ln - 2] if ln >= 2 else ""
+        if (ty, f) != SEALED_HOME and not re.match(r'\s*#\[cfg\(feature\s*=\s*"mut_\w+"\)\]\s*$', above):
+            bad.append(f"SEALED-IMPL {f}:{ln}: `impl MarkerPut for {ty}`; the only impl is {SEALED_HOME[0]} in {SEALED_HOME[1]} (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above")
 cnt = collections.Counter((k[0], v) for k, v in verdict.items())
 print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
 if tsv:

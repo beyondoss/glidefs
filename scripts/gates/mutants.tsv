@@ -34,6 +34,7 @@ mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeed
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
 mut_wal_live_pid	y	glidefs:test_wal_lockfile_reclaims_reused_live_pid	-
 mut_c2_claim_skipped	y	kernels	-
+mut_c2_hold_any	y	kernels	-
 mut_c2_close_owed	-	kernels	-
 mut_c2_closed_stays_stranded	-	kernels	-
 mut_c2_closing_done	-	kernels	-
@@ -510,6 +511,8 @@ mut_snapshot_delete_ix_before_tomb	y	kernels	snapshot_delete
 mut_snapshot_delete_markers_before_ix	y	kernels	snapshot_delete
 mut_snapshot_delete_error_is_done	y	kernels	snapshot_delete
 mut_snapshot_delete_stops_after_the_tomb	y	kernels	snapshot_delete
+mut_snapshot_delete_go_any	y	kernels	snapshot_delete
+mut_snapshot_delete_go_markers_is_entry	y	kernels	snapshot_delete
 mut_head_fmt_unchecked	y	glidefs:a_head_of_another_fmt_is_refused_loudly_and_counted+models:a_head_of_another_fmt_is_never_purged	head_kernel
 mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-
 mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot_it_was_read_from+models:a_promoted_base_names_the_snapshot_it_was_read_from	-
@@ -518,8 +521,14 @@ mut_scan_heads_last	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
+mut_wal_cold_takes_busy	y	models:h1_a_cold_restart_never_runs_beside_a_live_successor	-
+mut_h_frozen_unfreeze_stuck	y	models:h3_an_aborted_freeze_never_leaves_a_gate_frozen	-
+mut_h_failed_fetch_is_absent	y	models:h2_a_failed_manifest_read_is_never_adopted	-
 mut_runspec_damaged_is_none	-	glidefs:a_damaged_runspec_fails_the_profile	-
 mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
+mut_image_entry_delete_unconditional	-	glidefs:an_image_entry_registered_after_the_purge_read_is_not_deleted	-
+mut_local_file_any	-	kernels	-
+mut_retired_dirs_include_live	-	kernels	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
 mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-
@@ -531,3 +540,4 @@ mut_run_file_always_removed	y	kernels	-
 mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
 mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+models:a_failed_flush_cycle_loses_no_write	-
 mut_f1_never_rotates	y	glidefs:test_a_rotation_with_every_directory_change_synced_needs_no_directory_fsync	-
+mut_marker_put_any_key	-	glidefs:a_marker_put_cannot_write_another_owners_key	-

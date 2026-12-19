@@ -73,6 +73,16 @@ git checkout -q -- .
 printf 'struct A; struct B;\nimpl A { fn cleanup(s: &S) { s.object_store.delete(&p).await?; } }\nimpl B { fn cleanup(s: &S) { let g = s.lock(); let v = purge_gate::verdict(); s.object_store.delete(&p).await?; } }\n' > glidefs/src/b.rs
 git add glidefs/src/b.rs
 red "same-named fns: the unguarded one is not hidden by the guarded one" 'NEW-SITE glidefs/src/b.rs.*cleanup#1'
+mkdir -p glidefs/src/oci; printf 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }\n#[cfg(feature = "mut_x")]\nimpl MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/oci/blob_pool.rs; git add glidefs/src/oci/blob_pool.rs
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: StoreMarkers (in blob_pool.rs) and a cfg(mut_) impl must be green"; exit 1; }; echo "green ok: StoreMarkers and a mutant's impl"
+printf 'impl glidefs_kernels::gc_liveness::MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/c.rs; git add glidefs/src/c.rs
+red "a no-op MarkerPut impl in production" SEALED-IMPL
+# the bypasses a single-line regex missed: a header split across lines, `for &T`, `for &mut T`, generics, a same-named type elsewhere, and kernels/
+for body in 'impl<S> glidefs_kernels::gc_liveness::MarkerPut\n    for NoPut<S> { fn put_marker(&self) {} }' 'impl MarkerPut for &NoPut { fn put_marker(&self) {} }' 'impl MarkerPut for &mut NoPut { fn put_marker(&self) {} }' 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }'; do
+  printf "$body\n" > glidefs/src/c.rs; git add glidefs/src/c.rs; red "MarkerPut impl bypass: ${body:0:40}" SEALED-IMPL
+done
+printf 'impl MarkerPut for NoPut { fn put_marker(&self) {} }\n' > kernels/src/n.rs; git add kernels/src/n.rs; red "a MarkerPut impl in kernels/" 'SEALED-IMPL kernels/src/n.rs'
+mkdir -p glidefs/src/oci; printf 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }\n' > glidefs/src/oci/blob_pool.rs; git add glidefs/src/oci/blob_pool.rs
 red_base() { if out=$(python3 "$here/gate-sites.py" "$d" "$1"); then echo "FAIL: base $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: base $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; }
 red_base no-such-ref BAD-BASE
 if out=$(python3 "$here/gate-sites.py" "$d"); then echo "FAIL: no base stayed green"; exit 1; fi; echo "red ok: no base ref"
@@ -106,6 +116,18 @@ printf 'pub struct Elsewhere;\n' > glidefs/src/types.rs
 printf 'Elsewhere\tdec::decide\tdefined outside kernels so it must not count\n' > scripts/gates/performer-types.txt
 printf 'fn perform(s: &S, d: &Elsewhere) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
 git add -A; red "listed type defined outside kernels/src" 'NEW-SITE glidefs/src/q.rs.*store_delete'
+# mint check: a performer type a caller can mint without a decision is not a guard (#384: retired_dirs() took nothing, probe_file(pid, seq) echoed its arguments)
+mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
+mintfix 'pub fn decide(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide'
+mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
+mintfix 'pub fn decide(pid: u32) -> Tok { Tok { s: () } }'; printf 'dec::decide\tidentity of the process, not a verdict: nothing is decided by it\n' > scripts/gates/performer-mints.txt; git add -A
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a listed mint exemption must be green"; exit 1; }; echo "green ok: an exempted mint"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub fn decide(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
+red "a performer type built outside its defining file" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
 # a base whose sites cannot be scanned fails closed (BAD-BASE, never a pass): its tree lists a source file whose blob is gone

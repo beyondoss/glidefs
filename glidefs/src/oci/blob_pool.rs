@@ -49,7 +49,23 @@ pub fn blob_marker_key(oci_base: &str, hex: &str, tag: &str, owner: Owner) -> St
 
 /// A fresh owner for one bless or publish (64 random bits).
 pub fn fresh_owner() -> Owner {
-    Owner::new(rand::random())
+    Owner::fresh()
+}
+
+/// The object store's marker PUT, the only impl of [`MarkerPut`](glidefs_kernels::gc_liveness::MarkerPut): [`Marked`](glidefs_kernels::gc_liveness::Marked)
+/// is made only from this PUT's own `Ok`. The fn takes the `PutMark` only `Marked::put` mints.
+pub struct StoreMarkers<'a>(pub &'a Arc<dyn ObjectStore>);
+
+impl glidefs_kernels::gc_liveness::MarkerPut for StoreMarkers<'_> {
+    type Error = object_store::Error;
+    async fn put_marker(&self, mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
+        // The key names the mark's owner (`{tag}.{owner:016x}.mk`): a PUT at a key carrying another owner's token is refused, so the mark cannot
+        // write another writer's marker. Nothing is written on a mismatch; the caller sees the error.
+        if !cfg!(feature = "mut_marker_put_any_key") && !key.ends_with(&format!(".{:016x}.mk", mark.owner().token())) {
+            return Err(object_store::Error::Generic { store: "oci marker", source: format!("marker key {key:?} does not carry the mark's owner").into() });
+        }
+        self.0.put(&ObjectPath::from(key), PutPayload::from_static(b"")).await.map(|_| ())
+    }
 }
 
 pub fn pending_prefix(oci_base: &str) -> String {
@@ -75,7 +91,7 @@ pub enum Hold {
 pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, owner: Owner, attempt: u32, max: u32) -> Result<Hold> {
     use glidefs_kernels::gc_liveness::{Held, Marked, Slot};
     let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag, owner));
-    let marked = Marked::after_put(owner, store.put(&marker, PutPayload::from_static(b"")).await).context("put blob marker")?;
+    let marked = Marked::put(&StoreMarkers(store), owner, marker.as_ref()).await.context("put blob marker")?;
     let claims = ObjectPath::from(format!("{}/claims/{}", oci_base.trim_end_matches('/'), hex));
     let claim = match store.list(Some(&claims)).next().await {
         Some(Ok(_)) => Slot::Claimed,
@@ -249,11 +265,12 @@ mod failloud_tests {
         let claim = ObjectPath::from("oci/claims/abc/7");
         store.put(&claim, PutPayload::from_static(b"")).await.unwrap();
         let before = count(Leak::OciMarker);
-        let r = hold_blob_for_publish(&store, "oci", "abc", "t", Owner::new(1), 0, 3).await;
+        let owner = fresh_owner();
+        let r = hold_blob_for_publish(&store, "oci", "abc", "t", owner, 0, 3).await;
         assert!(r.is_err(), "a stranded marker under a claim is a failure, got {r:?}");
         assert!(count(Leak::OciMarker) > before, "and it is counted");
         fail.heal();
-        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", Owner::new(1), 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
+        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", owner, 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
     }
 
     /// The publish is over: a marker `release_blobs` cannot remove still pins its blob, so it is counted, not only logged.
@@ -261,7 +278,7 @@ mod failloud_tests {
     async fn a_marker_that_release_cannot_remove_is_counted() {
         let fail = Arc::new(DeleteFailing::new("/pending/"));
         let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
-        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", Owner::new(1), 0, 3).await.unwrap() else { panic!("no claim stands: held") };
+        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", fresh_owner(), 0, 3).await.unwrap() else { panic!("no claim stands: held") };
         let before = count(Leak::OciMarker);
         release_blobs(&store, "oci", &[("abc".to_string(), release)], "t").await;
         assert!(count(Leak::OciMarker) > before, "a marker that stayed after the publish is counted");
@@ -270,13 +287,34 @@ mod failloud_tests {
         assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
     }
 
+    /// A fresh owner is never an earlier one: two writers do not share a marker.
+    #[test]
+    fn test_fresh_owners_are_distinct() {
+        let owners: HashSet<u64> = (0..64).map(|_| fresh_owner().token()).collect();
+        assert_eq!(owners.len(), 64, "a fresh owner is never an earlier one");
+    }
+
+    /// The marker PUT writes only the mark's own owner's key: another owner's key is refused and nothing lands. Red under `mut_marker_put_any_key`.
+    #[tokio::test]
+    async fn a_marker_put_cannot_write_another_owners_key() {
+        use glidefs_kernels::gc_liveness::Marked;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (mine, theirs) = (fresh_owner(), fresh_owner());
+        let their_key = blob_marker_key("oci", "abc", "t", theirs);
+        assert!(Marked::put(&StoreMarkers(&store), mine, &their_key).await.is_err(), "another owner's key is refused");
+        assert!(store.head(&ObjectPath::from(their_key)).await.is_err(), "nothing was written");
+        let my_key = blob_marker_key("oci", "abc", "t", mine);
+        assert!(Marked::put(&StoreMarkers(&store), mine, &my_key).await.is_ok(), "its own key is written");
+        assert!(store.head(&ObjectPath::from(my_key)).await.is_ok());
+    }
+
     /// Two publishes of one tag hold one blob; one fails and releases; the survivor's marker still stands, so the collector keeps the blob its
     /// manifests are about to name. Red under `mut_oci_marker_by_name_today` (main's key `{tag}.mk` is shared: the failed publish removes the survivor's).
     #[tokio::test]
     async fn a_failed_publish_does_not_release_another_publishs_marker_of_the_same_tag() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let ra = hold_blob(&store, "oci", "abc", "t", Owner::new(1), 1).await.unwrap();
-        let rb = hold_blob(&store, "oci", "abc", "t", Owner::new(2), 1).await.unwrap();
+        let ra = hold_blob(&store, "oci", "abc", "t", fresh_owner(), 1).await.unwrap();
+        let rb = hold_blob(&store, "oci", "abc", "t", fresh_owner(), 1).await.unwrap();
         release_blobs(&store, "oci", &[("abc".to_string(), ra)], "t").await;
         assert!(marked_blobs(&store, "oci").await.unwrap().contains("abc"), "the surviving publish's marker stands: the collector keeps its blob");
         release_blobs(&store, "oci", &[("abc".to_string(), rb)], "t").await;

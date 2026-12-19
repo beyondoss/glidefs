@@ -103,6 +103,43 @@ pub enum Site {
     V51ReapDelete,
     V51AttachGet,
     V51AttachSeize,
+    // live handoff (`handoff.rs`, rows in `handoff_sites.rs`)
+    HoWriteEnter,
+    HoWalAppend,
+    HoGuestFlush,
+    HoPackEnter,
+    HoPackCommit,
+    HoProcessDies,
+    HoPowerLoss,
+    HoColdOpen,
+    HoSpawn,
+    HoRecvHello,
+    HoRecvReady,
+    HoEarlyAbort,
+    HoCut,
+    HoCutTimeout,
+    HoFlushSync,
+    HoFreezeVerdict,
+    HoSendCutover,
+    HoCutoverStep,
+    HoSendPd,
+    HoRecvAlive,
+    HoAliveFail,
+    HoReap,
+    HoRevive,
+    HoFinishReap,
+    HoEnd,
+    HoExit,
+    HoSendHello,
+    HoWalClaim,
+    HoSendReady,
+    HoRecvCutover,
+    HoRecvPd,
+    HoReplayTail,
+    HoTakeoverVerdict,
+    HoRecoverDevices,
+    HoSendAlive,
+    HoSuccessorErr,
     // the write path (`writepath.rs`)
     WpDecodeIo,
     WpAdmit,
@@ -188,6 +225,9 @@ macro_rules! s {
 
 pub fn info(s: Site) -> SiteInfo {
     use Site::*;
+    if let Some(i) = crate::handoff_sites::info(s) {
+        return i;
+    }
     match s {
         GcListChunks => s!("collector: LIST chunks/ (packs and markers, one listing), pages", GC, "let mut stream = content_store.object_store().list(Some(&chunks_prefix));"),
         GcScanAfter => s!("collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests)", GC, "while let Some(class) = scan_after(prev) {"),
@@ -333,6 +373,8 @@ pub fn info(s: Site) -> SiteInfo {
         WpFinishDir => s!("recovery: the directory is synced before the flushing file goes", "glidefs/src/block/write_cache/inner.rs", "if plan.sync_dir_before_unlink() {"),
         WpFinishUnlink => s!("recovery: the flushing file is unlinked", "glidefs/src/block/write_cache/inner.rs", "if plan.unlink() {"),
         WpCrash => s!("power is lost: what an fsync did not cover may be absent or torn (E-powerloss)", "kernels/src/durability.rs", "E-powerloss: bytes not covered by an fsync"),
+        // the handoff sites are described by `handoff_sites::info`, answered above
+        _ => unreachable!("a site without a row"),
     }
 }
 
@@ -354,6 +396,7 @@ pub const ALL: &[Site] = &{
         V51CutSnapshotPut, V51CutTomb, V51RetrySnapshotHead, V51RetryTombHead, V51DeleteTomb, V51TagGet, V51TagPut, V51PromoteRead, V51PromoteBasePut, V51PromoteBaseGet, V51PromoteIxGet, V51PromoteIxPut,
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
+        HoWriteEnter, HoWalAppend, HoGuestFlush, HoPackEnter, HoPackCommit, HoProcessDies, HoPowerLoss, HoColdOpen, HoSpawn, HoRecvHello, HoRecvReady, HoEarlyAbort, HoCut, HoCutTimeout, HoFlushSync, HoFreezeVerdict, HoSendCutover, HoCutoverStep, HoSendPd, HoRecvAlive, HoAliveFail, HoReap, HoRevive, HoFinishReap, HoEnd, HoExit, HoSendHello, HoWalClaim, HoSendReady, HoRecvCutover, HoRecvPd, HoReplayTail, HoTakeoverVerdict, HoRecoverDevices, HoSendAlive, HoSuccessorErr,
         WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
     ]
 };
