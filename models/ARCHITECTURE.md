@@ -111,7 +111,7 @@ FINDING-2 (a successor that recovered fewer devices than the snapshot lists sent
 FINDING-1 (a successor acknowledged guest writes between recovering the devices and ALIVE, then failed, and the predecessor revived without
 them) is fixed in production, not assumed away: the successor holds its write gate from the recovery until the predecessor's COMMIT
 (`handoff_phase::succ_hold`/`succ_release`, steps `SRecover`, `SRecvCommit`, `SNoCommit`), a write reaches it at any step, and a timeout may
-fire at any wait (also with ALIVE latched). `mut_h_succ_serves_today` (the code before the fix) is red in `h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged`.
+fire at any wait (also with ALIVE latched). `mut_h_succ_serves_today` (the code before the fix) is red in `h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged`. `mut_h_succ_commit_never_opens` (a COMMIT never opens the held gate) is red in `a_handoff_keeps_one_writer_and_loses_no_acked_write` (H3 "never stuck": the successor waits forever at a held gate). Of the 19 handoff tests, 3 stay green under both this and `mut_h_succ_serves_today` (`every_step_is_a_correspondence_row_and_every_row_is_a_step`, `h2_a_lost_cache_is_refused_never_served_empty`, `order_h3_a_wait_without_a_timeout_is_stuck`); none is a registered red leg of either.
 A kill's latency (the successor stepping after the predecessor's timeout fired but before the kill lands) is still not modelled as extra successor
 steps: every such step is held by the gate and acknowledges nothing.
 ## The write path (`src/writepath.rs`, `tests/writepath.rs`)
