@@ -283,6 +283,8 @@ mod failloud_tests {
         release_blobs(&store, "oci", &[("abc".to_string(), release)], "t").await;
         assert!(count(Leak::OciMarker) > before, "a marker that stayed after the publish is counted");
         fail.heal();
+        // a go-ahead is spent once: the healed release is a new hold and its own go-ahead
+        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", fresh_owner(), 0, 3).await.unwrap() else { panic!("no claim stands: held") };
         release_blobs(&store, "oci", &[("abc".to_string(), release)], "t").await;
         assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
     }

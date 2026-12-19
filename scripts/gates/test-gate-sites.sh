@@ -118,12 +118,14 @@ printf 'fn perform(s: &S, d: &Elsewhere) { s.object_store.delete(&d.p).await?; }
 git add -A; red "listed type defined outside kernels/src" 'NEW-SITE glidefs/src/q.rs.*store_delete'
 # mint check: a performer type a caller can mint without a decision is not a guard (#384: retired_dirs() took nothing, probe_file(pid, seq) echoed its arguments)
 mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
-mintfix 'pub fn decide(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } }'
+mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { Tok { s: () } } }'; red "a mint that builds the same value on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
+mintfix 'pub fn decide(has: bool, hot: bool) -> Option<Tok> { if has && !hot { Some(Tok { s: () }) } else { None } }'; red "an Option mint that is a bool echo" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'fn mk() -> Tok { Tok { s: () } } pub fn decide(ok: bool) -> Tok { if ok { mk() } else { mk() } }'; red "a mint that echoes through a helper on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { match ok { true => Tok { s: () }, false => Tok { s: () } } }'; red "a mint that builds the same value in every arm" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { panic!("no") } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must be green"; exit 1; }; echo "green ok: a branch that refuses"
@@ -136,11 +138,13 @@ mintfix 'impl core::fmt::Debug for Tok { fn fmt(&self, f: &mut core::fmt::Format
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: Debug for a performer type must be green"; exit 1; }; echo "green ok: Debug impl"
 git checkout -q -- .; git reset -q; git clean -fdq
 printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf '#[derive(Debug, Default)]\npub struct Tok { s: () }\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; red "a performer type deriving Default" 'MINT-TRAIT kernels/src/dec.rs:.*derives'
+for dv in Clone Copy; do printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf '#[derive(Debug, %s)]\npub struct Tok { s: () }\n' $dv > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; red "a performer type deriving $dv" "MINT-TRAIT kernels/src/dec.rs:.*derives.*$dv"; done
+mintfix 'impl Clone for Tok { fn clone(&self) -> Tok { Tok { s: () } } }'; red "a manual Clone for a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl Clone'
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(pid: u32) -> Tok { Tok { s: () } }'; printf 'dec::decide\tidentity of the process, not a verdict: nothing is decided by it\n' > scripts/gates/performer-mints.txt; git add -A
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a listed mint exemption must be green"; exit 1; }; echo "green ok: an exempted mint"
 git checkout -q -- .; git reset -q; git clean -fdq
-mintfix 'pub fn decide(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
+mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
 red "a performer type built outside its defining file" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
