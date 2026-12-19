@@ -71,6 +71,7 @@ mut_c2_closing_done = ["glidefs-kernels/mut_c2_closing_done"]
 mut_c2_create_over_strand = ["glidefs-kernels/mut_c2_create_over_strand"]
 mut_c2_purge_keeps_strand = ["glidefs-kernels/mut_c2_purge_keeps_strand"]
 mut_c2_claim_skipped = ["glidefs-kernels/mut_c2_claim_skipped"]
+mut_c2_hold_any = ["glidefs-kernels/mut_c2_hold_any"]
 mut_c2_never_resumes = ["glidefs-kernels/mut_c2_never_resumes"]
 mut_c2_closed_stays_stranded = ["glidefs-kernels/mut_c2_closed_stays_stranded"]
 mut_c2_held_retries = ["glidefs-kernels/mut_c2_held_retries"]
@@ -90,7 +91,9 @@ mut_runspec_damaged_is_none = []
 # A trace that dropped an entry finishes Ok (origin/main's finish: a flush error is warned and swallowed); `a_trace_that_dropped_an_entry_fails_finish` fails.
 mut_trace_drop_unreported = []
 # The readiness probe is one shared file (today): `readiness_probes_are_distinct_files` fails.
-mut_readiness_shared_probe = []
+mut_readiness_shared_probe = ["glidefs-kernels/mut_readiness_shared_probe"]
+mut_local_file_any = ["glidefs-kernels/mut_local_file_any"]
+mut_retired_dirs_include_live = ["glidefs-kernels/mut_retired_dirs_include_live"]
 # OCI-3: a failed bless leaves its scratch manifest (today); `test_a_failed_bless_removes_its_scratch_manifest` fails.
 mut_oci3_today = []
 # FAIL-LOUD: a cleanup that fails after a successful operation is logged and swallowed (today); the failloud, bless-scratch and marker tests fail.
@@ -590,6 +593,7 @@ mut_cut_plan_recheck_tombs_a_clean_cut = ["glidefs-kernels/mut_cut_plan_recheck_
 mut_snapshot_delete_ix_before_tomb = ["glidefs-kernels/mut_snapshot_delete_ix_before_tomb"]
 mut_snapshot_delete_markers_before_ix = ["glidefs-kernels/mut_snapshot_delete_markers_before_ix"]
 mut_snapshot_delete_error_is_done = ["glidefs-kernels/mut_snapshot_delete_error_is_done"]
+mut_snapshot_delete_go_any = ["glidefs-kernels/mut_snapshot_delete_go_any"]
 mut_snapshot_delete_stops_after_the_tomb = ["glidefs-kernels/mut_snapshot_delete_stops_after_the_tomb"]
 mut_cut_plan_refused_cut_indexed = ["glidefs-kernels/mut_cut_plan_refused_cut_indexed"]
 mut_cut_plan_index_without_recheck = ["glidefs-kernels/mut_cut_plan_index_without_recheck"]

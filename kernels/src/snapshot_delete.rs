@@ -148,6 +148,49 @@ pub fn step(d: Del, o: Obs) -> (r: (Del, Next))
     }
 }
 
+/// The go-ahead to delete the snapshot's index entry or its owner markers: built only by [`go_of`], from the request the kernel named. The
+/// performers (`ExportRouter::delete_snapshot_entry`, `delete_snapshot_markers`) take it, so neither deletes on any other say-so. A private
+/// field, no derive: nothing else builds one.
+pub struct AfterTomb {
+    seal: (),
+}
+
+/// Whether a request is one of the two deletes that follow the tomb.
+pub open spec fn go_of_spec(n: Next) -> bool {
+    if cfg!(feature = "mut_snapshot_delete_go_any") { true } else { n is DeleteEntry || n is DeleteMarkers }
+}
+
+/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`].
+///
+/// Mutation: `mut_snapshot_delete_go_any` mints one for every request, the tomb's included.
+pub fn go_of(n: Next) -> (r: Option<AfterTomb>)
+    ensures
+        r.is_some() == go_of_spec(n),
+{
+    if cfg!(feature = "mut_snapshot_delete_go_any") {
+        return Some(AfterTomb { seal: () });
+    }
+    match n {
+        Next::DeleteEntry | Next::DeleteMarkers => Some(AfterTomb { seal: () }),
+        _ => None,
+    }
+}
+
+/// Safety: the first request carries no go-ahead, and one is minted only for a request the step took after a landed step (the tomb's, or the entry's).
+pub proof fn thm_a_go_ahead_follows_a_landed_step(d: Del, o: Obs)
+    ensures
+        !go_of_spec(first_spec()),
+        go_of_spec(step_spec(d, o).1) ==> (o is Ok && (d.phase is Tomb || d.phase is Entry)),
+{
+}
+
+/// Liveness partner: the tomb's success hands the delete its go-ahead for the entry.
+pub proof fn lemma_a_landed_tomb_yields_the_go_ahead()
+    ensures
+        go_of_spec(step_spec(Del { phase: Phase::Tomb }, Obs::Ok).1),
+{
+}
+
 /// What the store holds, as far as the order is concerned: the tomb, then the entry, then the markers go in that order.
 pub open spec fn tomb_done(d: Del) -> bool {
     d.phase is Entry || d.phase is Markers || d.phase is Ended

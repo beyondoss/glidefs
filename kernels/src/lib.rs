@@ -25,6 +25,7 @@ pub mod fence_kernel;
 pub mod flush_kernel;
 pub mod key_grammar;
 pub mod key_map;
+pub mod local_files;
 pub mod manifest_cover;
 pub mod manifest_decode;
 pub mod manifest_publish;

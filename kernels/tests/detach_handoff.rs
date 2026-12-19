@@ -1,7 +1,7 @@
 //! The detach-vs-handoff kernels (`glidefs_kernels::detach_handoff`) as the router calls them. Each test is red under the `mut_c2_*` feature named
 //! in its doc (`cargo test -p glidefs-kernels --features mut_c2_x --test detach_handoff`). Every test is a pure call: nothing waits, nothing hangs.
 
-use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, claim_action, claim_loc, drain_err, entry, may_close, teardown_end};
+use glidefs_kernels::detach_handoff::{Act, DrainErr, Loc, Op, claim_action, claim_loc, drain_err, entry, hold, may_close, teardown_end};
 use glidefs_kernels::detach_kernel::DrainEnd;
 
 /// `mut_c2_today`: a teardown that owes (a clone of the cache still held after the wait, or the drain refused) leaves the export recorded
@@ -91,4 +91,25 @@ fn purge_retries_a_stranded_cache_only_after_the_last_holder_drops() {
     assert_eq!(claim_action(Op::Purge, Loc::Stranded, false), Act::DropStrand);
     assert_eq!(claim_action(Op::Detach, Loc::Stranded, true), Act::Resume);
     assert_eq!(claim_action(Op::Create, Loc::Stranded, false), Act::Refuse);
+}
+
+/// `mut_c2_hold_any` (and `mut_c2_claim_skipped` for the purge row): the claim's go-ahead for the sweep is minted only when the claim holds the name
+/// `Closing`: a refusal, a `Done` and a detach of an absent name hold nothing; a resume, a dropped strand, a drain and a purge of an absent name do.
+#[test]
+fn only_a_claim_that_holds_the_name_yields_a_held() {
+    for loc in [Loc::Absent, Loc::Serving, Loc::Closing, Loc::Stranded] {
+        for op in [Op::Detach, Op::Purge, Op::Create] {
+            for in_use in [false, true] {
+                let act = claim_action(op, loc, in_use);
+                if matches!(act, Act::Refuse | Act::Done) {
+                    assert!(hold(op, act, false).is_none() && hold(op, act, true).is_none(), "{op:?} {loc:?}: {act:?} holds nothing");
+                }
+            }
+        }
+    }
+    assert!(hold(Op::Detach, Act::Proceed, false).is_none(), "a detach of an absent name holds nothing");
+    assert!(hold(Op::Purge, claim_action(Op::Purge, Loc::Absent, false), false).is_some(), "a purge of an absent name holds it for its sweep");
+    assert!(hold(Op::Purge, claim_action(Op::Purge, Loc::Stranded, false), false).is_some(), "a dropped strand is held");
+    assert!(hold(Op::Detach, claim_action(Op::Detach, Loc::Stranded, true), false).is_some(), "a resumed strand is held");
+    assert!(hold(Op::Detach, claim_action(Op::Detach, Loc::Serving, false), true).is_some(), "a drained export is held");
 }

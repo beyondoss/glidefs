@@ -6,3 +6,8 @@ PathAct	socket_path::path_verdict	the kernel names what a Unix-socket server doe
 SetAside	device_map_kernel::quarantine_of	opaque go-ahead built only from the kernel's Quarantine verdict; the performer renames only with it
 DelCommand	ublk_admit_kernel::del_command	opaque delete command built only by the kernel (private mode); the performer sends exactly that command
 CutHold	CutHold::under	the capability minted only from a held flush_lock guard (pinned by cut_hold_structure): a fn that takes it writes under the export lock the kernel model serialises
+AfterTomb	snapshot_delete::go_of	opaque go-ahead built only from the request the delete kernel named (DeleteEntry or DeleteMarkers); the performers delete the entry or the markers only with it
+SweepHeld	detach_handoff::hold	opaque go-ahead built only from the claim decision that leaves the name Closing; the store sweep (purge_s3_state) runs only with it
+OwnFile	local_files::own_file	opaque file token built only for a name the export owns (its extensions or a checkpoint temporary); the local remove takes it, never a caller's path
+RetiredDir	local_files::retired_dirs	opaque directory token built only for a layout a release retired, never the live tier; the one-time removal takes it
+ProbeFile	local_files::probe_file	opaque scratch-file token for the readiness probe, distinct per call and a dot file no export owns; the probe writes and removes only it
