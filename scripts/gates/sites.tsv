@@ -132,8 +132,6 @@ failloud	glidefs/src/oci/sandbox/namespaces.rs	drop	let_discard	1	ok	-	Drop of a
 failloud	glidefs/ublk-core/src/ctrl.rs	dump	is_ok_bool	2	ok	-	visible: error a failed device-info or params read logs error!("Dump dev {} failed") and the dump prints nothing: it is a diagnostic print, no state changes (ctrl.rs:2455-2470)
 failloud	glidefs/ublk-core/src/ctrl.rs	dump_json	is_ok_bool	1	ok	-	visible: error an unreadable run-dir JSON prints a Warning on stderr and the diagnostic print stops: no state changes (ctrl.rs:653-668)
 failloud	glidefs/ublk-core/src/zc.rs	send	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
-effect	glidefs/src/block/ublk/device_map.rs	write_file	fs_remove	1	gap	GAPS:A20	removes this write's own tmp file when the write failed; same fn as the A20 write
-effect	glidefs/src/block/ublk/device_map.rs	write_file	fs_rename	1	gap	GAPS:A20	renames this write's tmp over the map (atomic replace); same fn as the A20 write
 failloud	glidefs/src/block/pack.rs	abort_upload	log_only	1	ok	-	visible: metric ABORT_ABORTED/ABORT_RETRIED/ABORT_ABANDONED count every outcome (abort_next decides); a warn per failed try, ERROR on give-up
 failloud	glidefs/src/block/pack.rs	drain_drop_aborts	is_ok_bool	1	ok	-	visible: metric ABORT_SHUTDOWN_PENDING counts the aborts left when the wait times out (.is_err() is the timeout, not a swallowed store error) and logs ERROR
 failloud	glidefs/src/block/router.rs	rollback_fork_child	log_only	1	ok	-	visible: metric glidefs_fork_rollback_failures_total counts it, logs ERROR, records the owed child and returns ForkRollbackFailed

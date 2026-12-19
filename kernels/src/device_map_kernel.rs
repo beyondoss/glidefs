@@ -335,3 +335,24 @@ pub proof fn thm_only_an_absent_file_is_fresh_and_only_a_parsed_one_is_used(abse
 }
 
 } // verus!
+
+/// The name of the temporary file of write number `n` by process `pid`: `{prefix}{pid}.{n}.tmp`, `prefix` being `<map>.`. Unique per writer and per
+/// write, so two writers on one cache directory never share one. It is the one shape [`tmp_owner`] (the startup sweep's `shaped` and owner) reads, so
+/// a crash between create and rename leaves a file the sweep names, never one it cannot see.
+///
+/// Mutation: `mut_tmp_name_unswept` names it in a shape the sweep does not read (a crash leaves a file nothing ever removes).
+pub fn tmp_name(prefix: &str, pid: u32, n: u64) -> String {
+    if cfg!(feature = "mut_tmp_name_unswept") {
+        return format!("{prefix}{pid}.{n}.part");
+    }
+    format!("{prefix}{pid}.{n}.tmp")
+}
+
+/// The pid in a temporary file's name `{prefix}{pid}.{n}.tmp` (`prefix` is `<map>.`), or `None` when the name is not of that shape (not the map's
+/// temporary file: never ours to remove).
+pub fn tmp_owner(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+    let (pid, n) = rest.split_once('.')?;
+    n.parse::<u64>().ok()?;
+    pid.parse().ok()
+}

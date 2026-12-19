@@ -408,3 +408,16 @@ fn dm5_a_map_is_kept_while_a_device_may_be_up() {
     assert!(map_removal(true, 7).is_none());
     assert!(map_removal(true, 0).is_some());
 }
+
+/// Red under `mut_tmp_name_unswept`: the temporary file a write creates is named in the one shape the startup sweep reads, with the writer's pid, so a
+/// crash leaves a file the sweep recognizes (and a live other process's file is told apart by that pid). Distinct writes get distinct files.
+#[test]
+fn dm6_a_writes_tmp_is_one_the_sweep_reads() {
+    use glidefs_kernels::device_map_kernel::{tmp_name, tmp_owner};
+    for (pid, n) in [(1u32, 0u64), (4242, 7), (u32::MAX, u64::MAX)] {
+        assert_eq!(tmp_owner(&tmp_name("ublk_devices.json.", pid, n), "ublk_devices.json."), Some(pid));
+    }
+    assert_ne!(tmp_name("m.", 1, 0), tmp_name("m.", 1, 1));
+    assert_ne!(tmp_name("m.", 1, 0), tmp_name("m.", 2, 0));
+    assert_eq!(tmp_owner("other.7.3.tmp", "m."), None, "another file's temporary is not the map's");
+}
