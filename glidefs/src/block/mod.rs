@@ -23,6 +23,7 @@ pub mod readahead;
 pub mod registry;
 pub mod scrubber;
 
+pub(crate) mod local_tmp;
 pub mod metrics;
 pub mod owed;
 pub mod protocol;

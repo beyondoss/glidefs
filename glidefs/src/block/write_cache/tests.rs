@@ -6100,3 +6100,49 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
     let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, persisted_max_seq: 0, wal_max_seq: 0 });
     assert_eq!(corrupt, Recover::Refuse, "a corrupt WAL is refused at open, so no cache that reaches a copy-back ever had one");
 }
+
+fn dir_names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// A cold open removes the temporaries a crash left (a checkpoint's `meta.tmp.{id}`, the WAL's `wal.tmp` and `wal.v2tmp`) and nothing else: the
+/// export's `.meta`, another export's temporaries and a lookalike stay. Red under `mut_sweep_ignores_lease` only for a passive open
+/// (`local_tmp::tests`), under `mut_local_file_any` here (the sweep names every file).
+#[test]
+fn a_cold_open_sweeps_the_temporaries_a_crash_left() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    drop(WriteCache::<Initializing>::open(config.clone()).unwrap());
+    let strays = ["test.meta.tmp.0", "test.meta.tmp.31", "test.wal.tmp", "test.wal.v2tmp"];
+    let kept = ["test2.meta.tmp.1", "test2.wal.tmp", "test.meta.tmp.x", "unrelated.tmp"];
+    for f in strays.iter().chain(kept.iter()) {
+        std::fs::write(dir.path().join(f), b"x").unwrap();
+    }
+    let before = dir_names(dir.path());
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    let after = dir_names(dir.path());
+    for f in strays {
+        assert!(before.contains(&f.to_string()) && !after.contains(&f.to_string()), "{f} is swept");
+    }
+    for f in kept.iter().chain(["test.meta", "test.wal", "test.cache"].iter()) {
+        assert!(after.contains(&f.to_string()), "{f} stays: {after:?}");
+    }
+    drop(cache);
+}
+
+/// A checkpoint that fails after it created its temporary (here the rename onto a non-empty directory) leaves no `meta.tmp.{id}`: the writer removes
+/// it. Red under `mut_save_leaves_tmp`.
+#[tokio::test]
+async fn a_failed_checkpoint_leaves_no_temporary() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    std::fs::remove_file(config.metadata_path()).ok();
+    std::fs::create_dir_all(config.metadata_path().join("occupied")).unwrap();
+    assert!(cache.save_metadata().is_err(), "the rename onto a non-empty directory fails");
+    let tmps: Vec<_> = dir_names(dir.path()).into_iter().filter(|n| n.contains(".meta.tmp.")).collect();
+    assert!(tmps.is_empty(), "a failed checkpoint left {tmps:?}");
+}

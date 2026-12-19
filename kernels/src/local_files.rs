@@ -32,6 +32,7 @@ const RETIRED: [&str; 1] = ["foyer_pack_index_v2"];
 pub struct OwnFile {
     name: String,
     wal_lock: bool,
+    stray: bool,
 }
 
 impl OwnFile {
@@ -44,7 +45,15 @@ impl OwnFile {
     pub fn file_name(&self) -> &str {
         &self.name
     }
+
+    /// Whether this is a temporary of a write that has to finish to matter ([`STRAY_EXTS`], or a checkpoint temporary), not a file a restart needs.
+    pub fn kind(&self) -> crate::boot_sweep::Kind {
+        if self.stray { crate::boot_sweep::Kind::Stray } else { crate::boot_sweep::Kind::Other }
+    }
 }
+
+/// The extensions of the WAL's two rewrite temporaries: a write that never finished leaves one (`init.rs`, `wal.rs`).
+pub const STRAY_EXTS: [&str; 2] = ["wal.tmp", "wal.v2tmp"];
 
 /// `Some` for a file `export` owns: `{export}.{ext}` with `ext` in [`LOCAL_FILE_EXTS`], or `{export}.meta.tmp.{id}` with `id` all digits (one per
 /// checkpoint, left by a failed or crashed one). `None` for any other name, another export's file included.
@@ -52,11 +61,23 @@ impl OwnFile {
 /// Mutation: `mut_local_file_any` names every file.
 pub fn own_file(export: &str, file: &str) -> Option<OwnFile> {
     if cfg!(feature = "mut_local_file_any") {
-        return Some(OwnFile { name: file.to_string(), wal_lock: WAL_LOCK_EXTS.iter().any(|e| file.ends_with(&format!(".{e}"))) });
+        return Some(OwnFile { name: file.to_string(), wal_lock: WAL_LOCK_EXTS.iter().any(|e| file.ends_with(&format!(".{e}"))), stray: false });
     }
     let rest = file.strip_prefix(export)?.strip_prefix('.')?;
     let tmp_id = rest.strip_prefix("meta.tmp.").is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
-    if LOCAL_FILE_EXTS.contains(&rest) || tmp_id { Some(OwnFile { name: file.to_string(), wal_lock: WAL_LOCK_EXTS.contains(&rest) }) } else { None }
+    if LOCAL_FILE_EXTS.contains(&rest) || tmp_id {
+        Some(OwnFile { name: file.to_string(), wal_lock: WAL_LOCK_EXTS.contains(&rest), stray: tmp_id || STRAY_EXTS.contains(&rest) })
+    } else {
+        None
+    }
+}
+
+/// The go-ahead to sweep `file` when an export opens: `Some` only for a stray temporary of `export` ([`own_file`] with [`OwnFile::kind`]) under an
+/// open that holds the export's WAL lease exclusively (`boot_sweep::removes`, proven). A passive open (`Held::Shared`) sweeps nothing: the
+/// predecessor's write may be in flight.
+pub fn stray_tmp(export: &str, file: &str, held: crate::boot_sweep::Held) -> Option<OwnFile> {
+    let own = own_file(export, file)?;
+    if crate::boot_sweep::removes(held, own.kind()) { Some(own) } else { None }
 }
 
 /// What a `stat` of a path found, read by the shell and handed to a decision: `Present` (any entry), `Absent` (`NotFound`), or `Unknown` (any other

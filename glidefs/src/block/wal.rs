@@ -97,6 +97,7 @@ impl Slots {
 pub(crate) struct WalLease {
     path: PathBuf,
     slot: File,
+    held: glidefs_kernels::boot_sweep::Held,
 }
 
 impl WalLease {
@@ -108,7 +109,15 @@ impl WalLease {
             Hold::Alternate => slots.alternate,
             _ => return Err(io::ErrorKind::WouldBlock.into()),
         };
-        Ok(Self { path: path.to_owned(), slot })
+        // A cold open that was not refused took BOTH lockfiles (`wal_lock::claim`: a `Parent` slot is held only by a `Passive` open), so no other process
+        // writes the export's files; a passive open's predecessor still does.
+        let held = if passive { glidefs_kernels::boot_sweep::Held::Shared } else { glidefs_kernels::boot_sweep::Held::Exclusive };
+        Ok(Self { path: path.to_owned(), slot, held })
+    }
+
+    /// What this lease holds of the export's files: `Exclusive` for a cold open (`boot_sweep::removes` sweeps only then).
+    pub(crate) fn held(&self) -> glidefs_kernels::boot_sweep::Held {
+        self.held
     }
 
     pub(crate) fn open(self) -> io::Result<Wal> {
@@ -406,6 +415,13 @@ impl Wal {
         seal_records_without_witness(&mut records);
         buf.extend_from_slice(&records);
         let tmp = self.path.with_extension("wal.v2tmp");
+        // The rewrite's temporary is the export's own (`{name}.wal.v2tmp`): a crash leaves it for the next cold open's sweep (`local_tmp::sweep_strays`).
+        let (dir, export) = (self.path.parent().unwrap_or(Path::new(".")), self.path.file_stem().and_then(|n| n.to_str()).unwrap_or_default());
+        let own = tmp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| glidefs_kernels::local_files::own_file(export, n))
+            .ok_or_else(|| io::Error::other("the WAL's rewrite temporary is not a file of its export"))?;
         {
             use std::io::Write;
             let mut f = File::create(&tmp)?;
@@ -416,7 +432,7 @@ impl Wal {
         // synced), so the swap completes whatever the directory fsync does, and `durability::wal_append_gate` keeps every append unacknowledged
         // until that fsync has succeeded: an append acknowledged through the new file while the rename is unsynced would be lost with it if a
         // crash brought the old file back.
-        std::fs::rename(&tmp, &self.path)?;
+        crate::block::local_tmp::commit(dir, &own, &self.path)?;
         let file = OpenOptions::new().read(true).append(true).open(&self.path)?;
         self.fd.store(file.as_raw_fd(), std::sync::atomic::Ordering::Release);
         self.files.lock().push(file);

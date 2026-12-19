@@ -281,6 +281,7 @@ mut_named_block_reads_zero	-	kernels	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nbd_shutdown_forgives_map_removal	y	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
 mut_tmp_name_unswept	-	kernels	-
+mut_sweep_ignores_lease	y	kernels	-
 mut_nbd_map_removed_with_devices_up	y	glidefs:an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
@@ -541,6 +542,7 @@ mut_retired_dir_unseen	-	kernels	-
 mut_probe_overwrites	-	kernels	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
+mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-
 mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-
 mut_stray_ignores_in_flight	y	glidefs:a_sweep_leaves_the_tmp_file_a_write_holds	-
 mut_pid_alive_exists_today	-	glidefs:a_pid_whose_proc_entry_cannot_be_statted_reads_alive	-
