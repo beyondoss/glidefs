@@ -87,6 +87,8 @@ mut_x6_shard_out_of_range = ["glidefs-kernels/mut_x6_shard_out_of_range"]
 mut_x8_block_order = ["glidefs-kernels/mut_x8_block_order"]
 # A damaged recorded runspec reads as "none recorded" (today); `a_damaged_runspec_fails_the_profile` fails.
 mut_runspec_damaged_is_none = []
+# A trace that dropped an entry finishes Ok (today); `a_trace_that_dropped_an_entry_fails_finish` fails.
+mut_trace_drop_unreported = []
 # The readiness probe is one shared file (today): `readiness_probes_are_distinct_files` fails.
 mut_readiness_shared_probe = []
 # OCI-3: a failed bless leaves its scratch manifest (today); `test_a_failed_bless_removes_its_scratch_manifest` fails.
@@ -364,6 +366,8 @@ mut_f16_today = ["glidefs-kernels/mut_f16_today"]
 mut_f17_today = ["glidefs-kernels/mut_f17_today"]
 mut_f18_today = ["glidefs-kernels/mut_f18_today"]
 mut_f19_today = ["glidefs-kernels/mut_f19_today"]
+mut_f20_today = ["glidefs-kernels/mut_f20_today"]
+mut_socket_removes_anything = ["glidefs-kernels/mut_socket_removes_anything"]
 mut_owner_check_outside_lock = []
 mut_s9_live_by_delta = ["glidefs-kernels/mut_s9_live_by_delta"]
 mut_compaction_drops_newest = ["glidefs-kernels/mut_compaction_drops_newest"]

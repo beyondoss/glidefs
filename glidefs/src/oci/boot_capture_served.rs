@@ -305,8 +305,10 @@ async fn capture_once(
 
     // ALWAYS tear the device down (before processing the trace). One that cannot be removed is an error: the ublk device would stay.
     let removed = server.remove_device(&dev_name).await;
-    tracer.finish();
+    // A trace that lost an entry is not a boot set: the run fails visibly (the caller warns and retries).
+    let finished = tracer.finish();
     removed.with_context(|| format!("remove ublk device {dev_name}"))?;
+    finished.context("boot profiling: the read trace is incomplete; discarding the run")?;
 
     match ran {
         Ok(Ok(outcome)) => tracing::info!(?outcome, run, "boot profiling: run finished"),
