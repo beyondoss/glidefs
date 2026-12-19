@@ -57,6 +57,9 @@ pub enum Site {
     ConditionalDelete,
     /// `WriteCache::snapshot_owned`'s snapshot PUT (`cut_plan`): a failed PUT is sent again after a doubling wait; then the cut reports the snapshot not persisted.
     CutSnapshotPut,
+    /// `boot_set::resolve_real`: hops along a symlink chain in a layer index (Linux's `MAXSYMLINKS`); a longer chain or a loop resolves to nothing,
+    /// so the path adds no boot-set seed (a prefetch hint, never data).
+    SymlinkChain,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -75,6 +78,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::PackCreate => 3,
         Site::ConditionalDelete => 6,
         Site::CutSnapshotPut => 3,
+        Site::SymlinkChain => 40,
     }
 }
 
@@ -108,6 +112,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::PackCreate => 3,
         Site::ConditionalDelete => 6,
         Site::CutSnapshotPut => 3,
+        Site::SymlinkChain => 40,
     }
 }
 

@@ -1,3 +1,5 @@
 Next	Gc::step	the kernel's answer to the last reply: the one request the pass may make, so a fn that takes it performs what the kernel chose
 DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the performer deletes exactly the keys the kernel licensed for it
 Gauge	gc_pass::gauge	the kernel hands the metrics-file writer the counts to write, and only when every pool's pass had a verdict
+Retract	Marked::verdict, Marked::claims_unreadable	the licence to remove a writer marker, minted only by theorem G writer verdict (a claim stands) or an unreadable claims listing; the fn that deletes a marker takes it
+Removal	Removal::entry, Removal::tree	the licence to remove a path of the profile rootfs, minted only by confined (below the scratch root) or tree_removable (no mount under the tree); the remover takes it

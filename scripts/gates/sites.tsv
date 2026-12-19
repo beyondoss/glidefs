@@ -6,7 +6,6 @@ bound	glidefs/src/block/live_count.rs	stored_bytes_exact	for_bound	1	ok	-	visibl
 bound	glidefs/src/block/ublk/numa.rs	numa_node_for_path	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..4 {
 bound	glidefs/src/cli/server.rs	serve_with_router_inner	for_bound	1	ok	-	visible: error REGISTER_CONCURRENCY is the number of device-registration workers primed, not a give-up bound; each failed registration is logged and the next starts (server.rs:462-473)
 bound	glidefs/src/handoff/fault.rs	pause#1	for_bound	1	ok	-	visible: error compiled only under feature test-fault-injection (fault.rs:26-60): a test hook that waits 120 s for the .go file and logs error! when it pauses
-bound	glidefs/src/oci/boot_set.rs	resolve_real	for_bound	1	gap	UNREVIEWED	found by the gate, not yet read: for _ in 0..40 {
 bound	glidefs/src/oci/sandbox/cgroup.rs	drop	for_bound	1	ok	-	visible: metric the 50 x 20ms wait for the cgroup to empty ends in fail_cgroup("remove"): a cgroup that stayed is counted and logged as leaked
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd	for_bound	1	ok	-	visible: error the 2 is one ioctl-encoded attempt and one legacy attempt; a retry happens only when ublk_ctrl_kernel::legacy_retry says the kernel does not know the opcode (ctrl.rs:1561); the last result returns as UblkError through ctrl_verdict and the encoded failure is logged
 bound	glidefs/ublk-core/src/ctrl.rs	ublk_ctrl_cmd_async	for_bound	1	ok	-	visible: error the 2 is one ioctl-encoded attempt and one legacy attempt; a retry happens only when ublk_ctrl_kernel::legacy_retry says the kernel does not know the opcode (ctrl.rs:1561); the last result returns as UblkError through ctrl_verdict and the encoded failure is logged
@@ -52,13 +51,9 @@ effect	glidefs/src/cli/server.rs	run_handoff_control_socket	fs_remove	1	ok	-	rem
 effect	glidefs/src/config.rs	write_default_config	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/handoff/fault.rs	pause#1	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/handoff/predecessor.rs	run_predecessor	fs_remove	2	ok	-	removes the process's own stale unix socket, probe file or tmp file; the next bind or open re-creates it
-effect	glidefs/src/oci/blob_pool.rs	hold_blob_for_publish	store_delete	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = store.delete(&marker).await;
 effect	glidefs/src/oci/blob_pool.rs	hold_blob_for_publish	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: store.put(&marker, PutPayload::from_static(b"")).await.context("put bl
 effect	glidefs/src/oci/blob_pool.rs	release_blobs	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = store.delete(&marker).await
-effect	glidefs/src/oci/boot_capture.rs	remove_any	fs_remove	2	gap	UNREVIEWED	found by the gate, not yet read: Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
-effect	glidefs/src/oci/layer_store.rs	hold_layer_for_publish	store_delete	2	gap	UNREVIEWED	found by the gate, not yet read: let _ = object_store.delete(&marker).await;
 effect	glidefs/src/oci/layer_store.rs	hold_layer_for_publish	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: object_store.put(&marker, PutPayload::from_static(b"")).await.context(
-effect	glidefs/src/oci/layer_store.rs	put_image_descriptor	store_put	1	gap	UNREVIEWED	found by the gate, not yet read: .put(&path, PutPayload::from(descriptor.to_json()?))
 effect	glidefs/src/oci/layer_store.rs	release_layers	store_delete	1	gap	UNREVIEWED	found by the gate, not yet read: if let Err(e) = object_store.delete(&marker).await
 effect	glidefs/src/oci/sandbox/cgroup.rs	create	fs_write	1	ok	-	install-time or sandbox-setup write into a directory this process just created (or a fault-injection hook); nothing owned is overwritten and a failure aborts the setup
 effect	glidefs/src/oci/sandbox/cgroup.rs	drop	fs_remove	1	ok	-	Drop of a process-local scratch dir or cgroup; a destructor cannot return the error and the next start re-creates it
