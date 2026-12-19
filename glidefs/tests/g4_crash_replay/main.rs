@@ -343,6 +343,12 @@ async fn replay(op: Op) -> usize {
     for k in 0..=n {
         let state = store.state_at(k).await;
         let dir_b = TempDir::new().unwrap();
+        // The crash is the process's, not the node's: the cache directory survives it, and with it the attach id the process persisted (fsync'd, renamed and
+        // the directory synced) BEFORE the CAS that set that id as the head's writer mark (`WriteCache::persist_attach_id`). A recovery on an empty directory
+        // would be a lost cache, which the head's mark refuses (`CacheLost`, bug 22): that is a different crash, covered by the router's cache-loss tests.
+        for e in std::fs::read_dir(dir_a.path()).unwrap().map(|e| e.unwrap()).filter(|e| e.path().extension().is_some_and(|x| x == "attach")) {
+            std::fs::copy(e.path(), dir_b.path().join(e.file_name())).unwrap();
+        }
         let state: Arc<dyn ObjectStore> = state;
         let b = node(&dir_b, Arc::clone(&state)).await;
         if let Err(e) = recover(op, &b, &state, &fx, k, n).await {
