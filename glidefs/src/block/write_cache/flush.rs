@@ -1363,6 +1363,17 @@ impl WriteCache<Active> {
         // === Single write lock: everything below is atomic w.r.t. I/O ===
         let mut data_file_guard = self.inner.data_file.write();
 
+        // The rename below replaces whatever is at the flushing path, and a flushing file is the only copy of a claimed block's bytes until the
+        // store has them. Refuse here, before anything is written or flagged, whoever the caller is: the kernel's verdict over the handle and
+        // the path, read under the data-file write lock (a flush holds `flush_lock`, and only a rotation makes the file).
+        {
+            use glidefs_kernels::flushing_file::{Presence, Rotate, rotate_verdict};
+            let held = self.inner.flushing_file.lock().is_some() || flushing_path.exists();
+            if rotate_verdict(if held { Presence::Present } else { Presence::Absent }) == Rotate::Refuse {
+                return Err(CacheError::FlushBlocked);
+            }
+        }
+
         // Capture rotation_seq under the write lock: all writes with
         // sequence <= this value have completed their pwrite to the current
         // active file (which is about to become the flushing file). Used by

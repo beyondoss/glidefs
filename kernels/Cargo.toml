@@ -630,6 +630,8 @@ mut_f17_today = []
 mut_f18_today = []
 # Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
 mut_f19_today = []
+# A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
+mut_f20_today = []
 
 # `oci_layer` (area O). Each is red in Verus on the named fn and in the named test calling the real kernel.
 # A whiteout's path is joined to the scratch root as the tar entry gave it (`..`, absolute, empty and `.` names pass): Verus red on `oci_layer::layer_entry`; `kernels/tests/oci_layer.rs`.
