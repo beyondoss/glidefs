@@ -268,12 +268,12 @@ fn a_commit_names_a_spill_only_after_its_content_is_stored() {
 
 #[test]
 fn the_create_mints_its_own_incarnation_and_is_create_only() {
-    let c = create(VOL, 9, 4, 10, Life::Creating, 100, Manifest::Inline(1), 0, Class::Instance).unwrap();
+    let c = create(VOL, 9, 4, 10, Life::Creating, 100, Manifest::Inline(1), 0, Class::Instance, 0).unwrap();
     let h = c.head();
     assert_eq!((h.inc, h.ver, h.published, h.cut_hw, h.indexed), (9, 1, 0, 0, false));
     assert_eq!(c.cond(), 0);
-    assert_eq!(create(VOL, 9, 4, TOK_MAX, Life::Live, 1, Manifest::Inline(1), 0, Class::Instance), Err(Refusal::BadToken));
-    assert_eq!(create(VOL, 9, 4, 1, Life::Purging, 1, Manifest::Inline(1), 0, Class::Instance), Err(Refusal::BadLife));
+    assert_eq!(create(VOL, 9, 4, TOK_MAX, Life::Live, 1, Manifest::Inline(1), 0, Class::Instance, 0), Err(Refusal::BadToken));
+    assert_eq!(create(VOL, 9, 4, 1, Life::Purging, 1, Manifest::Inline(1), 0, Class::Instance, 0), Err(Refusal::BadLife));
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn a_write_is_owned_only_when_it_landed() {
     let Written::Refused(Some(f)) = block_on(write(&Mock::new(Some(foreign)), &c)).unwrap() else { panic!("landed") };
     assert_eq!(f.head(), &foreign);
     // Create-only.
-    let cr = create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1), 0, Class::Instance).unwrap();
+    let cr = create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1), 0, Class::Instance, 0).unwrap();
     assert!(matches!(block_on(write(&Mock::new(None), &cr)).unwrap(), Written::Landed(_)));
     assert!(matches!(block_on(write(&Mock::new(Some(h)), &cr)).unwrap(), Written::Refused(_)));
 }
