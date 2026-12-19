@@ -5051,7 +5051,7 @@ mod tests {
         let old_ts = Utc::now() - chrono::Duration::hours(25);
         for (vm, pack) in [("vm1", 7u64), ("vm2", 8u64)] {
             let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{vm}")).with_metastore(Some(Arc::clone(&meta)));
-            cs.stream_chunk_pack(0, pack, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
+            cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
             // A head in the collector's register, so the total-wipe guard has one to read: the pack is unnamed by it, hence dead.
             inject_dead_pack_for_test(&mut state, 0, pack, old_ts);
             let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
