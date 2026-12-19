@@ -48,18 +48,26 @@ Root cause investigation:
 
 ## Symptom: `WAL is locked by another process` on cold start
 
-Lockfile content: a PID. The PID listed is the process holding the WAL.
+The cache uses two files, `<name>.wal.lock` and `<name>.wal.handoff.lock`.
+A cold start or purge must obtain exclusive kernel locks on both before
+changing cache files. During a handoff the successor can take the free
+slot when the other belongs to its direct parent. This check requires
+visibility of the parent's lock in `/proc/locks`.
 
-If the PID is alive (`ps -p $PID`):
-- Another glidefs daemon is running. **Don't start a second one.** Either it's an unkilled successor from a botched handoff (kill it cleanly with SIGTERM) or it's an honest concurrent invocation (operator error).
+Inspect the kernel locks on both files and the service logs. The decimal
+PID in the primary file is a diagnostic hint. It can be stale or reused
+after a restart. Never remove either file to clear a held lock. A new
+file would have a different inode and would no longer coordinate with
+the active owner. Wait for an in-progress handoff or shutdown to finish
+before retrying. Stop writers before changing between the older single
+lock implementation and this version. Mixed-version handoff is unverified.
 
-If the PID is dead but the lockfile says alive:
-- This shouldn't happen — `Wal::open` checks `/proc/<pid>` existence and reclaims stale locks automatically. If you see this, it's a bug — file an issue with the lockfile content + proof the PID is dead.
-
-To clear manually (only do this if you're sure no daemon is running):
-```bash
-rm /var/cache/glidefs/exports/<name>/<name>.wal.lock
-```
+The predecessor allows up to 30 seconds for export mutations already in
+progress to finish before it starts a successor. New create, resize and
+delete requests can wait through warmup and cutover. Inspect
+`fence_held_ms` in the handoff logs. After an abort, the predecessor
+reopens the queue. On successful cutover, check the new daemon's export
+state before retrying any interrupted request.
 
 ## Symptom: orphan ublk devices (`/dev/ublkbN` exists but no daemon)
 

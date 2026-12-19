@@ -4,7 +4,7 @@
 //! The predecessor is the *currently serving* daemon. When a handoff is
 //! triggered (SIGHUP or `glidefs handoff` CLI), it:
 //!
-//! 1. fork+execs a successor process with `--handoff-from <socket>`.
+//! 1. Fences export mutations, then starts the successor with `--handoff-from <socket>`.
 //! 2. Listens on the handoff socket for the successor's HELLO.
 //! 3. Responds with HELLO_ACK carrying its export snapshot.
 //! 4. Waits for READY (successor finished WARMING).
@@ -83,6 +83,17 @@ pub async fn run_predecessor(
     dry_run: bool,
 ) -> Result<HandoffOutcome> {
     let started = Instant::now();
+    // The successor opens WALs before HELLO. A resize between its open
+    // and our snapshot would detach the predecessor, then be unable to
+    // reacquire both slots to recreate the volume. Fence before WARM,
+    // including all in-flight API lifecycle mutations.
+    let Some(set_fence) = coord.router().fence_export_set(EXPORT_SET_FENCE_WAIT).await else {
+        return Ok(HandoffOutcome::Aborted {
+            reason: format!("export mutation did not finish within {}s", EXPORT_SET_FENCE_WAIT.as_secs()),
+            duration: started.elapsed(),
+        });
+    };
+    let fenced_at = Instant::now();
     let _ = std::fs::remove_file(socket_path); // tolerate stale
 
     // Bind SEQPACKET listener. Tokio doesn't expose SEQPACKET directly
@@ -110,6 +121,12 @@ pub async fn run_predecessor(
     let result = run_with_successor(&coord, &listener, socket_path, successor_binary, config_path, timeouts, dry_run, started).await;
     let _ = std::fs::remove_file(socket_path);
     end_handoff(&coord, &result).await;
+    let exiting = matches!(&result, Ok(HandoffOutcome::Succeeded { .. } | HandoffOutcome::NotServed { .. }));
+    tracing::info!(fence_held_ms = fenced_at.elapsed().as_millis() as u64, exiting, "handoff: export-set fence");
+    if exiting {
+        // A queued mutation must never resume on a retiring predecessor.
+        std::mem::forget(set_fence);
+    }
     result
 }
 
@@ -256,31 +273,6 @@ async fn run_protocol(
         });
     }
 
-    // Export-set fence: from here until we exit or abort, no export is
-    // created or removed, so this snapshot is the final export set and the
-    // successor's HELLO_ACK reconcile makes it match. Taken before the
-    // snapshot; waits for creates and removes already in flight.
-    let Some(set_fence) = coord.router().fence_export_set(EXPORT_SET_FENCE_WAIT).await else {
-        let reason = AbortReason::Other(format!(
-            "an export create or remove did not finish within {}s; handoff not started",
-            EXPORT_SET_FENCE_WAIT.as_secs()
-        ));
-        send_one(sock, &HandoffMessage::Abort(reason.clone())).await.ok();
-        return Ok(HandoffOutcome::Aborted {
-            reason: format!("{reason:?}"),
-            duration: started.elapsed(),
-        });
-    };
-    // Exports created since the handoff began missed the Warming phase set
-    // in `run_predecessor`; without it their checkpoint could truncate the
-    // WAL the successor is about to open and tail-replay. Idempotent, and
-    // waits for a checkpoint already in flight (#112).
-    coord
-        .set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming)
-        .await;
-
-    let fenced_at = Instant::now();
-
     // Build snapshot of our exports.
     let exports = coord.snapshot().await;
     // The devices a revival must bring back: the exports whose ublk device this process holds now.
@@ -355,10 +347,7 @@ async fn run_protocol(
             // Send Abort(Other("dry-run-complete")), do NOT initiate
             // cutover — predecessor stays SERVING, successor exits.
             if dry_run {
-                tracing::info!(
-                    fence_held_ms = fenced_at.elapsed().as_millis() as u64,
-                    "handoff: dry-run mode — WARMING succeeded, aborting before cutover"
-                );
+                tracing::info!("handoff: dry-run mode — WARMING succeeded, aborting before cutover");
                 send_one(
                     sock,
                     &HandoffMessage::Abort(AbortReason::Other(
@@ -479,14 +468,6 @@ async fn run_protocol(
         crate::handoff::metrics::HandoffOutcomeKind::Succeeded,
     );
     crate::handoff::metrics::record_stall_ms(duration_ms);
-    // Never release the fence: this process is exiting, and a create or
-    // remove queued behind it must not run here once the successor serves.
-    // The client's connection resets and it retries against the successor.
-    tracing::info!(
-        fence_held_ms = fenced_at.elapsed().as_millis() as u64,
-        "handoff: export-set fence held until exit (creates and removes waited this long)"
-    );
-    std::mem::forget(set_fence);
     Ok(HandoffOutcome::Succeeded {
         recovered_count,
         duration,
@@ -862,6 +843,7 @@ mod tests {
         let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
         coord.fail_revival.store(fail_revival, Ordering::SeqCst);
         *coord.devices_seam.lock().unwrap() = devices;
+        coord.set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming).await;
         let (pred_sock, succ_sock) = seqpacket_pair();
         let mut successor = FakeSuccessor { reaps, reap_calls: 0 };
         let strategy = StubCutover { ran: AtomicBool::new(false) };
@@ -1053,6 +1035,35 @@ mod tests {
         let state = router.exports_map().get("vol").unwrap();
         let put = state.cache.flush_to_s3(&state.content_store, &state.pack_index_cache, &state.volume_manifest).await;
         (outcome, !matches!(put, Err(crate::block::write_cache::CacheError::HandoffInProgress)))
+    }
+
+    #[tokio::test]
+    async fn wal_ownership_fences_resize_before_warming_and_reopens_on_abort() {
+        use crate::block::write_cache::HandoffPhase;
+        use std::time::Duration;
+        let (router, coord) = router_with_vol().await;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("handoff.sock");
+        let config = dir.path().join("glidefs.toml");
+        let timeouts = HandoffTimeouts {
+            warming: Duration::from_millis(300),
+            ready_wait: Duration::from_millis(50),
+            ..HandoffTimeouts::default()
+        };
+        let mutation = router.export_set_changing().await;
+        let run = run_predecessor(coord, &socket, Path::new("/bin/sleep"), &config, timeouts, false);
+        tokio::pin!(run);
+        let phase = || router.exports_map().get("vol").unwrap().cache.handoff_phase();
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut run).await.is_err());
+        assert_eq!(phase(), HandoffPhase::Idle);
+        drop(mutation);
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut run).await.is_err());
+        assert_eq!(phase(), HandoffPhase::Warming);
+        assert!(tokio::time::timeout(Duration::from_millis(30), router.export_set_changing()).await.is_err());
+        assert!(matches!(run.await, Ok(HandoffOutcome::Aborted { .. })));
+        let _mutation = tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap();
+        assert_eq!(phase(), HandoffPhase::Idle);
+        router.resize_export("vol", 0.02).await.unwrap();
     }
 
     #[tokio::test]
