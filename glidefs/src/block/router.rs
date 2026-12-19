@@ -2776,7 +2776,8 @@ impl ExportRouter {
                         // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
-                        content_store.attach_head_as(&name, tok, who, None).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                        // The retry attaches through the verdict as every writer does (bug 26): a mark this directory does not own refuses it.
+                        cache.seize_marked(&heads, *read, Some(tok), who).await?
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -2842,7 +2843,7 @@ impl ExportRouter {
                 // unpublished: refused before the attach seizes anything, and the seize that proceeds sets this attach's mark
                 // (`WriteCache::seize_marked`, `cache_loss::attach_verdict`).
                 let read = heads.read(&name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ContentStore(crate::head::Error::NotFound.into()))?;
-                let handle = cache.seize_marked(&heads, read, None).await?;
+                let handle = cache.seize_marked(&heads, read, None, None).await?;
                 cache.set_head(Arc::new(handle)).await;
                 cache.publish_live(&content_store, &volume_manifest).await?;
                 // `W-resize`: the head's definition names the size the volume now has, after the commit that grew its manifest.
@@ -3006,7 +3007,7 @@ impl ExportRouter {
                             let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                             vm = stored;
                             // The retry attaches through the verdict as every writer does: a mark this directory does not own refuses it.
-                            let handle = cache.seize_marked(&heads, *read, Some(tok)).await?;
+                            let handle = cache.seize_marked(&heads, *read, Some(tok), None).await?;
                             cache.set_head(Arc::new(handle)).await;
                         }
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
@@ -7163,6 +7164,12 @@ mod tests {
         *heads.read(name).await.unwrap().expect("the head exists").head()
     }
 
+    /// The head of `name` in pool `pool`.
+    async fn head_in(router: &ExportRouter, pool: &str, name: &str) -> crate::head::KernelHead {
+        let heads = router.content_store_for_prefix(pool).heads().unwrap();
+        *heads.read(name).await.unwrap().expect("the head exists").head()
+    }
+
     /// A volume `name` attached by a router over `dir` with its writer mark set: created and detached cleanly by another node first, so the head exists
     /// and the attach is the verdict's (a blank create births a head with no mark: see the bug-22 finding in the PR body).
     async fn attached_marked(s3: &Arc<dyn ObjectStore>, dir: &TempDir, name: &str) -> ExportRouter {
@@ -7250,7 +7257,7 @@ mod tests {
         let held = crate::block::fence::compose_token(g, l);
         let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
         let read = heads.read("vol-seize").await.unwrap().unwrap();
-        let err = empty.seize_marked(&heads, read, Some(held)).await.map(|_| ()).unwrap_err();
+        let err = empty.seize_marked(&heads, read, Some(held), None).await.map(|_| ()).unwrap_err();
         assert!(matches!(err, CacheError::CacheLost { attach_id, .. } if attach_id == marked.mark), "{err}");
         assert_eq!(crate::failloud::count(crate::failloud::Leak::CacheLost), before + 1);
         assert!(!config.attach_path().exists(), "a refusal persists no id");
@@ -7258,7 +7265,7 @@ mod tests {
         // The directory that owns the mark replays it: no new mark, no write.
         std::fs::write(config.attach_path(), marked.mark.to_le_bytes()).unwrap();
         let read = heads.read("vol-seize").await.unwrap().unwrap();
-        empty.seize_marked(&heads, read, Some(held.max(marked.tok))).await.expect("the owner's directory replays its mark");
+        empty.seize_marked(&heads, read, Some(held.max(marked.tok)), None).await.expect("the owner's directory replays its mark");
         assert_eq!(head_of(&b, "vol-seize").await.mark, marked.mark);
     }
 
@@ -7334,6 +7341,32 @@ mod tests {
         assert!(!store.hidden.load(std::sync::atomic::Ordering::SeqCst), "the create lost to the head that stands (the retry's branch ran)");
         assert_eq!(head_of(&b, "vol-retry").await, theirs, "the refusal left the head as it was");
         assert!(c.list_exports().await.is_empty());
+    }
+
+    /// Bug 26 (bug 22's class): the fork-into-a-new-name retry (`Created::Exists` of a fork's create, router.rs) decides through the verdict like every
+    /// writer attach. A retry whose create loses to a head that stands, over a mark its directory does not own, is refused `CacheLost` and the head is
+    /// untouched (it used to attach with mark `0`, which keeps the foreign mark). Red while that attach carries no verdict.
+    #[tokio::test]
+    async fn a_fork_retry_over_a_foreign_mark_is_refused() {
+        let store = Arc::new(HidesTheHeadUntilACreate { inner: object_store::memory::InMemory::new(), hidden: std::sync::atomic::AtomicBool::new(false) });
+        let s3: Arc<dyn ObjectStore> = store.clone();
+        let (da, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        let mut src = test_export_config("vol-fsrc");
+        src.s3_prefix = Some("fk".to_string());
+        a.create_export(src, false, None, None).await.unwrap();
+        let snap = a.snapshot_export("vol-fsrc", None).await.unwrap();
+        assert!(a.promote_snapshot_to_base("vol-fsrc", snap.sequence, "fkbase", None).await.unwrap());
+        let fork = || ExportConfig { s3_prefix: Some("fk".to_string()), ..test_export_config("vol-fchild") };
+        a.create_export(fork(), false, Some("bases/fkbase"), None).await.unwrap();
+        let theirs = head_in(&a, "fk", "vol-fchild").await;
+        assert_ne!(theirs.mark, 0, "the fork child is born holding its writer's mark");
+        store.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(fork(), false, Some("bases/fkbase"), None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert!(!store.hidden.load(std::sync::atomic::Ordering::SeqCst), "the create lost to the head that stands (the retry's branch ran)");
+        assert_eq!(head_in(&a, "fk", "vol-fchild").await, theirs, "the refusal left the head as it was");
     }
 
     /// Bug 23: a head is BORN with its writer mark, so the volume's first session is covered like every later one. A blank create writes, flushes and
@@ -11514,10 +11547,21 @@ mod tests {
         winner.create_export(fork_child_config(), false, Some("src"), cut).await.expect("the winner creates the child");
         let held = store.inner.get(&child).await.unwrap().bytes().await.unwrap();
 
-        let second = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
-        assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
+        // The winner's directory owns the head's writer mark and the loser's does not: the loser is refused (bug 26), and nothing it did deleted or changed
+        // the volume the winner holds.
+        let refused = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
+        assert!(matches!(&refused, Err(RouterError::Cache(CacheError::CacheLost { .. }))), "the loser's directory does not own the winner's mark: {refused:?}");
         let after = store.inner.get(&child).await.expect("the loser deleted the winner's head").bytes().await.unwrap();
         assert_eq!(after, held, "the winner's head changed");
+        // Once the winner leaves cleanly (its drain clears the mark) the same create again is the same volume: the loser adopts the winner's head, and the
+        // definition and manifest it holds are the winner's.
+        let heads = ContentStore::new_for_test(store.clone(), "test/exports/src").heads().unwrap();
+        let winners = heads.read("child").await.unwrap().expect("the winner's head");
+        winner.detach_export("child").await.unwrap();
+        let second = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
+        assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
+        let adopted = heads.read("child").await.unwrap().expect("the loser deleted the winner's head");
+        assert_eq!((&adopted.body.def, &adopted.body.manifest), (&winners.body.def, &winners.body.manifest), "the winner's head changed");
         assert_eq!(loser.fork_rollback_failures(), 0);
     }
 

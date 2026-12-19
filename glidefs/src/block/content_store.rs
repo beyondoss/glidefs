@@ -779,17 +779,6 @@ impl ContentStore {
         }
     }
 
-    /// Attach an existing head at `held`.
-    pub async fn attach_head(&self, name: &str, held: u128) -> Result<crate::head::HeadHandle, crate::head::Error> {
-        self.attach_head_as(name, held, None, None).await
-    }
-
-    /// [`Self::attach_head`] as `who` (an API attach, T4.14 r17): the head is written when the token rose or its holder is not `who`.
-    pub async fn attach_head_as(&self, name: &str, held: u128, who: Option<crate::head::Holder>, first: Option<crate::head::Read>) -> Result<crate::head::HeadHandle, crate::head::Error> {
-        let handle = self.heads().map_err(|e| crate::head::Error::Store(crate::metastore::Failure::Refused(e.to_string())))?.attach_on(name, held, first, who).await?;
-        Ok(handle)
-    }
-
     /// Attach a shared circuit breaker for S3 calls.
     pub fn with_circuit_breaker(mut self, cb: Arc<CircuitBreaker>) -> Self {
         self.circuit_breaker = Some(cb);

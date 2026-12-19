@@ -2,6 +2,7 @@
 
 pub mod circuit_breaker;
 pub mod failloud;
+pub mod spawn_gate;
 #[allow(unsafe_code)] // Tests use env::set_var (unsafe in Rust 2024)
 pub mod config;
 pub mod block;
