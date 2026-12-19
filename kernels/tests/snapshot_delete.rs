@@ -75,3 +75,11 @@ fn the_go_ahead_names_its_snapshot() {
     assert!(!go_of(Next::DeleteMarkers, 1, 7).unwrap().licenses_markers(1, 8), "another sequence");
     assert!(!go_of(Next::DeleteMarkers, 1, 7).unwrap().licenses_markers(2, 7), "another incarnation");
 }
+
+/// The seeded pre-#389 behaviour, shown: with `mut_snapshot_delete_go_unbound` snapshot (1, 7)'s go-ahead licenses the delete of snapshot (2, 9).
+#[cfg(feature = "mut_snapshot_delete_go_unbound")]
+#[test]
+fn bug_repro_an_unbound_go_ahead_licenses_another_snapshots_delete() {
+    assert!(go_of(Next::DeleteEntry, 1, 7).unwrap().licenses_entry(2, 9), "another snapshot's entry delete is licensed");
+    assert!(go_of(Next::DeleteMarkers, 1, 7).unwrap().licenses_markers(2, 9), "another snapshot's markers delete is licensed");
+}

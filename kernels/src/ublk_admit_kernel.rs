@@ -294,7 +294,7 @@ pub fn del_mode(async_supported: bool) -> (r: DelMode)
 
 /// The delete command the kernel chose: the one thing `CtrlOps::delete` sends. Its mode is private and only [`del_command`] builds it, so no code can
 /// send a mode the kernel did not pick for this kernel's support.
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct DelCommand {
     mode: DelMode,
 }

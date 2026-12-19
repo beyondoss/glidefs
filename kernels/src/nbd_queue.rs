@@ -21,7 +21,7 @@ pub const WBT_LAT_USEC: u8 = 0;
 pub const SCHEDULER: u8 = 1;
 
 /// One parameter of the tuning set; built only by [`queue_tuning`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct QueueParam {
     id: u8,
 }

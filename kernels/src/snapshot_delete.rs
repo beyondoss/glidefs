@@ -175,7 +175,8 @@ impl AfterTomb {
         ensures
             b == self.entry_spec(inc, sequence),
     {
-        self.entry && self.inc == inc && self.sequence == sequence
+        // mut_snapshot_delete_go_unbound: the pre-#389 behaviour, a go-ahead bound to no snapshot (only entry-versus-markers is checked)
+        self.entry && (cfg!(feature = "mut_snapshot_delete_go_unbound") || (self.inc == inc && self.sequence == sequence))
     }
 
     /// Consumes the go-ahead: whether it licenses the owner markers' delete of snapshot (`inc`, `sequence`).
@@ -183,7 +184,7 @@ impl AfterTomb {
         ensures
             b == self.markers_spec(inc, sequence),
     {
-        !self.entry && self.inc == inc && self.sequence == sequence
+        !self.entry && (cfg!(feature = "mut_snapshot_delete_go_unbound") || (self.inc == inc && self.sequence == sequence))
     }
 }
 
@@ -200,13 +201,12 @@ pub open spec fn go_entry_spec(n: Next) -> bool {
 /// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`], bound to snapshot (`inc`, `sequence`).
 ///
 /// Mutations: `mut_snapshot_delete_go_any` mints one for every request, the tomb's included; `mut_snapshot_delete_go_markers_is_entry` makes the
-/// markers' go-ahead the entry's; `mut_snapshot_delete_go_unbound` binds it to no snapshot (sequence 0).
+/// markers' go-ahead the entry's; `mut_snapshot_delete_go_unbound` the pre-#389 behaviour: `licenses_*` ignore (`inc`, `sequence`), so one snapshot's go-ahead licenses another snapshot's delete.
 pub fn go_of(n: Next, inc: u128, sequence: u64) -> (r: Option<AfterTomb>)
     ensures
         r.is_some() == go_of_spec(n),
         r.is_some() ==> (r.unwrap().entry_spec(inc, sequence) == go_entry_spec(n) && r.unwrap().markers_spec(inc, sequence) == !go_entry_spec(n)),
 {
-    let sequence = if cfg!(feature = "mut_snapshot_delete_go_unbound") { 0 } else { sequence };
     if cfg!(feature = "mut_snapshot_delete_go_any") {
         return Some(AfterTomb { entry: matches!(n, Next::DeleteEntry), inc, sequence });
     }

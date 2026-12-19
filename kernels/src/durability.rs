@@ -281,7 +281,7 @@ pub struct RecoverFacts {
     pub wal_max_seq: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 /// Only `recover_plan` builds one (the fields are private, and `Recover::Go` holds one): holding a plan is the evidence that it decided.
 pub struct RecoverPlan {
     /// Copy the rotated file's pre-rotation blocks back into the active file.
@@ -360,7 +360,7 @@ impl RecoverPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Recover {
     /// Refuse to open: a record of the WAL that may have held an acknowledged dirty mark is unreadable.
     Refuse,
