@@ -11445,12 +11445,17 @@ mod tests {
         assert!(store.keys().await.contains(&child_head_key()), "the child's head still pins its packs");
 
         let cs = ContentStore::new_for_test(store.clone(), "test/exports/src");
-        let now = chrono::Utc::now();
-        let young = crate::cli::gc::reap_stale_creating_heads_at(&cs, now).await;
-        assert_eq!(young, (0, 0), "a Creating head inside the margin may be a create still running");
+        // Two collector runs (`glidefs gc` is one run per process): the first sees the head and records it in the state file, the second, a
+        // margin later, reads that record and reaps it (`a_creating_head_first_seen_by_one_run_is_reaped_by_a_later_one` runs it through the file).
+        let now = crate::cli::gc::now_ms();
+        let mut state = crate::cli::gc::GcState::default();
+        let (reaped, failed, seen) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, now).await;
+        assert_eq!((reaped, failed), (0, 0), "a Creating head inside the margin may be a create still running");
+        state.apply_delta(seen);
         assert!(store.keys().await.contains(&child_head_key()));
-        let stale = now + chrono::Duration::milliseconds(glidefs_kernels::gc_liveness::CREATING_REAP_MS as i64);
-        assert_eq!(crate::cli::gc::reap_stale_creating_heads_at(&cs, stale).await, (1, 0));
+        let stale = now + glidefs_kernels::gc_liveness::CREATING_REAP_MS;
+        let (reaped, failed, _) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, stale).await;
+        assert_eq!((reaped, failed), (1, 0));
         assert_eq!(store.keys().await, before, "the stale child head is reclaimed");
     }
 

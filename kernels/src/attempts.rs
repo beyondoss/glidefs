@@ -60,6 +60,10 @@ pub enum Site {
     /// `boot_set::resolve_real`: hops along a symlink chain in a layer index (Linux's `MAXSYMLINKS`); a longer chain or a loop resolves to nothing,
     /// so the path adds no boot-set seed (a prefetch hint, never data).
     SymlinkChain,
+    /// `ContentStore::stream_chunk_pack`: a collector claimed the pack's key (`gc_liveness::upload_verdict`), so the same bytes go up under a fresh id
+    /// (`fresh_pack_id`); after this many ids the upload fails with `PackClaimed` and removes its marker. The call is
+    /// `upload_verdict(claim, attempt, bound(PackId))`: [`next_try`] at `failed = attempt + 1` agrees with it (`gc_liveness::lemma_a_pack_id_tries_end_at_the_bound`).
+    PackId,
 }
 
 pub open spec fn bound_spec(s: Site) -> u32 {
@@ -79,6 +83,7 @@ pub open spec fn bound_spec(s: Site) -> u32 {
         Site::ConditionalDelete => 6,
         Site::CutSnapshotPut => 3,
         Site::SymlinkChain => 40,
+        Site::PackId => 8,
     }
 }
 
@@ -113,6 +118,7 @@ pub fn bound(s: Site) -> (n: u32)
         Site::ConditionalDelete => 6,
         Site::CutSnapshotPut => 3,
         Site::SymlinkChain => 40,
+        Site::PackId => 8,
     }
 }
 

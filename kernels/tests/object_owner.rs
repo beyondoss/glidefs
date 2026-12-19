@@ -1,4 +1,4 @@
-use glidefs_kernels::object_owner::{owed_backoff, OWED_BACKOFF_CAP_MS, OWED_BACKOFF_START_MS, owed_attempts, owed_fate, Owed, OwedFate, child_rollback, claim_fate, ClaimFate, ClaimPut, marker_fate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
+use glidefs_kernels::object_owner::{owed_backoff, OWED_BACKOFF_CAP_MS, OWED_BACKOFF_START_MS, owed_attempts, owed_fate, Owed, OwedFate, child_rollback, claim_fate, ClaimFate, ClaimPut, marker_fate, marker_put_fate, MarkerPut, MarkerPutFate, orphan_purge, ChildRead, OrphanPurge, OrphanRead, MarkerDelete, MarkerFate, Rollback};
 
 #[test]
 fn oo1_a_rollback_deletes_only_the_bytes_the_fork_sent() {
@@ -52,4 +52,13 @@ fn oo7_an_owed_wait_doubles_and_never_passes_the_cap() {
         w = n;
     }
     assert_eq!(w, OWED_BACKOFF_CAP_MS);
+}
+
+/// Red under `mut_marker_put_failed_forgotten` (a failed marker PUT, which may have landed, is never deleted) and `mut_marker_exists_taken_back`
+/// (a marker already standing under the owner's key is deleted).
+#[test]
+fn oo_a_marker_put_that_failed_is_taken_back_and_one_that_stands_is_held() {
+    assert_eq!(marker_put_fate(MarkerPut::Failed), MarkerPutFate::TakeBack, "it may have landed and no list names it");
+    assert_eq!(marker_put_fate(MarkerPut::Created), MarkerPutFate::Hold);
+    assert_eq!(marker_put_fate(MarkerPut::Exists), MarkerPutFate::Hold, "the key names the owner: it is this upload's own marker");
 }

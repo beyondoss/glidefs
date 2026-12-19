@@ -12,7 +12,8 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use tracing::{debug, instrument, warn};
 
-use glidefs_kernels::attempts::{next_try, Next, Site};
+use glidefs_kernels::attempts::{bound, next_try, Next, Site};
+use glidefs_kernels::manifest_names::{Sidecar, SidecarKey};
 use glidefs_kernels::marker_release;
 use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Slot, UploadVerdict};
 use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
@@ -71,6 +72,10 @@ pub enum ContentStoreError {
 
     #[error("pack {chunk_idx:04}/{pack_id:016x} is claimed by the collector: retry the flush")]
     PackClaimed { chunk_idx: u32, pack_id: u64 },
+
+    /// A base's sidecar was asked for under a name `manifest_names::sidecar_key` refuses (not an admitted name): nothing was read or written.
+    #[error("{0:?} is not a base name a sidecar may be written for")]
+    BaseNameRefused(String),
 
     /// The pack was gone at the HEAD after its claims listing, every time it was uploaded (`gc_liveness::head_verdict`): a collector deleted it
     /// each time. Nothing names it; the marker is removed.
@@ -151,9 +156,6 @@ impl ManifestSeen {
         }
     }
 }
-
-/// How many pack ids one upload tries before it gives up (a claim retires a key; a fresh id is the same bytes under another name).
-const MAX_PACK_ID_ATTEMPTS: u32 = 8;
 
 /// How long a bless scratch's publish PUT may run: half of `REAP_MARGIN_MS`. The check that lets the PUT start (`scratch_may_publish`) passes only
 /// while the token is under `SCRATCH_MARKER_TTL_MS`; the budget keeps the bless from waiting on a PUT past the margin and reports it loudly. It does
@@ -1197,6 +1199,12 @@ impl ContentStore {
         self.check_circuit()?;
         let key = format!("{}/{}", self.base_path, manifest_s3_key(name));
         let target = glidefs_kernels::purge_gate::purge_gate(db, &key).ok_or_else(|| ContentStoreError::PurgeRefused(key.clone(), glidefs_kernels::purge_gate::purge_refusal(db, &key)))?;
+        self.delete_purge_target(target).await
+    }
+
+    /// The DELETE of a key `purge_gate` passed: it takes the gate's [`PurgeTarget`](glidefs_kernels::purge_gate::PurgeTarget), the one thing it can delete.
+    /// Idempotent: a key already gone is done; any other error is returned.
+    async fn delete_purge_target(&self, target: glidefs_kernels::purge_gate::PurgeTarget) -> Result<(), ContentStoreError> {
         let path = ObjectPath::from(target.key());
         let result = self.object_store.delete(&path).await;
         self.record_s3_result(&result);
@@ -2007,17 +2015,41 @@ impl ContentStore {
         Ok(names)
     }
 
+    /// The path of a base's sidecar: `manifests/bases/{name}{suffix}` under this store, for an admitted base name only
+    /// (`manifest_names::sidecar_key` mints the key; a name it refuses is `BaseNameRefused`, nothing is read or written).
+    fn sidecar_key(&self, name: &str, kind: Sidecar) -> Result<SidecarKey, ContentStoreError> {
+        glidefs_kernels::manifest_names::sidecar_key(name, kind).ok_or_else(|| ContentStoreError::BaseNameRefused(name.to_string()))
+    }
+
+    /// PUT a base's sidecar at the key the kernel minted. A sidecar is written after its base is published (the writers' order: `publish_base`, then
+    /// the sidecars) and no base is ever deleted, so the base it sits beside stays; a rewrite replaces the sidecar whole (a single PUT).
+    async fn put_sidecar(&self, key: SidecarKey, data: Vec<u8>) -> Result<(), ContentStoreError> {
+        self.check_circuit()?;
+        let path = ObjectPath::from(format!("{}/{}", self.base_path, key.rel()));
+        let result = self.object_store.put(&path, PutPayload::from(data)).await;
+        self.record_s3_result(&result);
+        result?;
+        Ok(())
+    }
+
+    /// GET a base's sidecar; `None` if absent.
+    async fn get_sidecar(&self, key: SidecarKey) -> Result<Option<Vec<u8>>, ContentStoreError> {
+        self.check_circuit()?;
+        let result = self.object_store.get(&ObjectPath::from(format!("{}/{}", self.base_path, key.rel()))).await;
+        self.record_s3_result(&result);
+        match result {
+            Ok(response) => Ok(Some(response.bytes().await?.to_vec())),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Upload a base's boot SET — the bounded, precise boot working set (a device
     /// block list, [`serialize_block_list`](super::manifest::serialize_block_list)).
     /// Stored beside the base manifest as `bases/{name}.boot-set`. Consumed by the
     /// device-open precise warm for non-EROFS images (which cannot reorder).
     pub async fn put_boot_set(&self, name: &str, data: Vec<u8>) -> Result<(), ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!("{}/manifests/bases/{}.boot-set", self.base_path, name);
-        let path = ObjectPath::from(key);
-        let result = self.object_store.put(&path, PutPayload::from(data)).await;
-        self.record_s3_result(&result);
-        result?;
+        self.put_sidecar(self.sidecar_key(name, Sidecar::BootSet)?, data).await?;
         debug!(name = %name, "uploaded boot set");
         Ok(())
     }
@@ -2025,49 +2057,20 @@ impl ContentStore {
     /// Download a base's boot set. Returns `None` if absent (e.g. an EROFS base,
     /// which carries its hint as the manifest `prefetch_len` instead).
     pub async fn get_boot_set(&self, name: &str) -> Result<Option<Vec<u8>>, ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!("{}/manifests/bases/{}.boot-set", self.base_path, name);
-        let path = ObjectPath::from(key);
-        let result = self.object_store.get(&path).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(response) => Ok(Some(response.bytes().await?.to_vec())),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.get_sidecar(self.sidecar_key(name, Sidecar::BootSet)?).await
     }
 
     /// Upload a base's boot-set metadata sidecar (`bases/{name}.boot-set.meta`):
     /// the fingerprint + provenance that makes `glidefs profile` idempotent. A
     /// separate object from the (potentially large) block list, so the skip-check
     /// is a cheap small read. The commit marker — write it LAST.
-    pub async fn put_boot_set_meta(
-        &self,
-        name: &str,
-        data: Vec<u8>,
-    ) -> Result<(), ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!("{}/manifests/bases/{}.boot-set.meta", self.base_path, name);
-        let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
-        self.record_s3_result(&result);
-        result?;
-        Ok(())
+    pub async fn put_boot_set_meta(&self, name: &str, data: Vec<u8>) -> Result<(), ContentStoreError> {
+        self.put_sidecar(self.sidecar_key(name, Sidecar::BootSetMeta)?, data).await
     }
 
     /// Download a base's boot-set metadata sidecar. `None` if never profiled.
-    pub async fn get_boot_set_meta(
-        &self,
-        name: &str,
-    ) -> Result<Option<Vec<u8>>, ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!("{}/manifests/bases/{}.boot-set.meta", self.base_path, name);
-        let result = self.object_store.get(&ObjectPath::from(key)).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(response) => Ok(Some(response.bytes().await?.to_vec())),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+    pub async fn get_boot_set_meta(&self, name: &str) -> Result<Option<Vec<u8>>, ContentStoreError> {
+        self.get_sidecar(self.sidecar_key(name, Sidecar::BootSetMeta)?).await
     }
 
     /// Upload a base's run spec (`bases/{name}.runspec`): the entrypoint argv/env/
@@ -2075,25 +2078,12 @@ impl ContentStore {
     /// profile` can reconstruct the exact boot command without re-resolving the
     /// OCI image.
     pub async fn put_runspec(&self, name: &str, data: Vec<u8>) -> Result<(), ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!("{}/manifests/bases/{}.runspec", self.base_path, name);
-        let result = self.object_store.put(&ObjectPath::from(key), PutPayload::from(data)).await;
-        self.record_s3_result(&result);
-        result?;
-        Ok(())
+        self.put_sidecar(self.sidecar_key(name, Sidecar::Runspec)?, data).await
     }
 
     /// Download a base's run spec. `None` if bless didn't record one.
     pub async fn get_runspec(&self, name: &str) -> Result<Option<Vec<u8>>, ContentStoreError> {
-        self.check_circuit()?;
-        let key = format!("{}/manifests/bases/{}.runspec", self.base_path, name);
-        let result = self.object_store.get(&ObjectPath::from(key)).await;
-        self.record_s3_result(&result);
-        match result {
-            Ok(response) => Ok(Some(response.bytes().await?.to_vec())),
-            Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.get_sidecar(self.sidecar_key(name, Sidecar::Runspec)?).await
     }
 
     /// List all manifest names under `manifests/` (not just bases).
@@ -2236,7 +2226,8 @@ impl ContentStore {
                         return Err(e);
                     }
                 };
-                let verdict = upload_verdict(claim, attempt, MAX_PACK_ID_ATTEMPTS);
+                // A claim retires a key; a fresh id is the same bytes under another name, `bound(PackId)` ids at most (the attempts kernel's, not a literal).
+                let verdict = upload_verdict(claim, attempt, bound(Site::PackId));
                 if verdict != UploadVerdict::Proceed {
                     break (entries, verdict);
                 }
@@ -2634,19 +2625,28 @@ impl ContentStore {
         self.stranded_markers.lock().len()
     }
 
-    /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key).
+    /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key). Create-if-absent: the key names the owner
+    /// (`PublishOwner::token`), so an object already there is this owner's own marker (an earlier try of the same upload, or this PUT landed and the
+    /// client re-sent it) and is held, never overwritten and never deleted (`object_owner::marker_put_fate`). A PUT that failed may have landed, and the
+    /// caller never learns the key, so nothing else would delete it: it is taken back here, and a delete that fails too is owed (`release_marker`:
+    /// `stranded_markers`, `glidefs_owed_markers`), logged at error.
     async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
+        use glidefs_kernels::object_owner::{marker_put_fate, MarkerPut, MarkerPutFate};
         let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
-        let result = self.object_store.put(&path, PutPayload::from_static(b"")).await;
+        let result = self.object_store.put_opts(&path, PutPayload::from_static(b""), PutOptions::from(PutMode::Create)).await;
         self.record_s3_result(&result);
-        if let Err(e) = result {
-            // A PUT that errored may have landed (its response lost): the caller never learns the key, so nothing else would delete it, and a
-            // marker stands between the collector and its pack for as long as the volume holds the token. Delete it here; a delete that fails
-            // too is owed (`release_marker`: `stranded_markers`, `glidefs_owed_markers`).
-            self.release_marker(path).await;
-            return Err(e.into());
+        let (put, failed) = match result {
+            Ok(_) => (MarkerPut::Created, None),
+            Err(object_store::Error::AlreadyExists { .. }) => (MarkerPut::Exists, None),
+            Err(e) => (MarkerPut::Failed, Some(e)),
+        };
+        match (marker_put_fate(put), failed) {
+            (MarkerPutFate::Hold, _) => Ok(path),
+            (MarkerPutFate::TakeBack, failed) => {
+                self.release_marker(path).await;
+                Err(failed.map_or_else(|| ContentStoreError::ObjectStore(object_store::Error::Generic { store: "marker", source: "a standing marker was judged taken back".into() }), ContentStoreError::from))
+            }
         }
-        Ok(path)
     }
 
     /// The claims standing on the key (any collector's, crashed or not): `Claimed` if there is one.
@@ -4823,5 +4823,45 @@ mod tests {
         assert!(matches!(err, ContentStoreError::PackMissing { chunk_idx: 0, pack_id: 0xabc }), "{err:?}");
         assert!(store.list_markers(0, 0xabc).await.unwrap().is_empty(), "the marker is removed");
         assert_eq!(u32::MAX - fault.deletes.load(std::sync::atomic::Ordering::SeqCst), glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::PackReupload), "one upload per try");
+    }
+
+    /// A collector claimed every id the writer would try: it uploads the same bytes under `attempts::bound(PackId)` ids, then fails loud
+    /// (`PackClaimed`) and removes every marker it put. The bound is the kernel's, not a literal in the loop.
+    #[tokio::test]
+    async fn a_pack_whose_every_id_is_claimed_gives_up_after_the_kernels_bound_and_leaves_no_marker() {
+        let (_, store) = collector_store(0);
+        let (chunk_size, blocks) = one_chunk();
+        let bound = glidefs_kernels::attempts::bound(Site::PackId);
+        for attempt in 0..bound {
+            store.claim_pack(0, fresh_pack_id(0xabc, attempt), 7).await.unwrap();
+        }
+        let err = store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &PublishOwner::new("vol", 1, 1)).await.unwrap_err();
+        let last = fresh_pack_id(0xabc, bound - 1);
+        assert!(matches!(err, ContentStoreError::PackClaimed { chunk_idx: 0, pack_id } if pack_id == last), "{err:?}");
+        for attempt in 0..bound {
+            let id = fresh_pack_id(0xabc, attempt);
+            assert!(store.head_chunk_pack(0, PackRef::Chunk(id)).await.unwrap(), "the pack went up under id {attempt}");
+            assert!(store.list_markers(0, id).await.unwrap().is_empty(), "no marker of id {attempt} stands");
+        }
+        assert!(!store.head_chunk_pack(0, PackRef::Chunk(fresh_pack_id(0xabc, bound))).await.unwrap(), "no id past the bound was tried");
+    }
+
+    /// A marker that already stands under the owner's key (a second try of the same upload, or a PUT that landed and was re-sent by the client) is
+    /// the upload's own: held and left, never overwritten, never taken back (`object_owner::marker_put_fate`; red under `mut_marker_exists_taken_back`).
+    #[tokio::test]
+    async fn a_marker_that_already_stands_under_the_owners_key_is_held_and_left() {
+        let raw = EffectThenErr::new();
+        let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
+        let owner = PublishOwner::new("vol", 1, 1);
+        let first = store.put_marker(0, 0xabc, &owner).await.unwrap();
+        let again = store.put_marker(0, 0xabc, &owner).await.expect("the owner's own marker stands: held");
+        assert_eq!(first, again);
+        assert_eq!(store.list_markers(0, 0xabc).await.unwrap().len(), 1, "one marker, left standing");
+        assert_eq!(store.stranded_marker_count(), 0, "nothing is owed: the marker is the upload's");
+        // A PUT that landed, answered 503 and was re-sent by the client answers "already exists": the marker is held.
+        arm(&raw.landed_then_resent);
+        store.put_marker(0, 0xdef, &owner).await.expect("the marker landed under a retried PUT: it is ours");
+        assert_eq!(store.list_markers(0, 0xdef).await.unwrap().len(), 1);
+        assert_eq!(store.stranded_marker_count(), 0);
     }
 }
