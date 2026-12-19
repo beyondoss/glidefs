@@ -15,7 +15,7 @@ use tracing::{debug, instrument, warn};
 use glidefs_kernels::attempts::{bound, next_try, Next, Site};
 use glidefs_kernels::manifest_names::{Sidecar, SidecarKey};
 use glidefs_kernels::marker_release;
-use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Slot, UploadVerdict};
+use glidefs_kernels::gc_liveness::{head_verdict, upload_verdict, HeadVerdict, Reclaim, Slot, UploadVerdict};
 use glidefs_kernels::snapshot_put::{PutAction, PutEvent, PutState, put_step};
 use super::pack_ref::PackRef;
 use super::volume_manifest::VolumeManifest;
@@ -1871,8 +1871,8 @@ impl ContentStore {
                         tracing::error!(key = %meta.location, "purge refused a key");
                         PurgeItem::Refused
                     }
-                    Some(target) => match self.object_store.delete(&ObjectPath::from(target.key())).await {
-                        Ok(()) | Err(object_store::Error::NotFound { .. }) => PurgeItem::Gone,
+                    Some(target) => match self.delete_purge_target(target).await {
+                        Ok(()) => PurgeItem::Gone,
                         Err(e) => {
                             tracing::warn!(key = %meta.location, error = %e, "failed to delete during purge");
                             PurgeItem::DeleteFailed
@@ -2760,40 +2760,38 @@ impl ContentStore {
     /// ends in the pass's token and tokens are unique per pass, so every key built here is this pass's own: `gc_liveness::claim_removable`
     /// (owner == who) is the rule, and no read of the body is needed to know the owner. Per-key outcomes: a key the store did not confirm gone
     /// is in `failed` (and its error is logged at error); the caller counts it and the claim stays for good (the next pass has a new token).
-    pub async fn clear_own_claims(&self, keys: &[(u32, super::pack::PackId)], token: u64) -> BulkDelete {
-        let paths: Vec<ObjectPath> = keys.iter().map(|&(c, p)| self.claim_path(c, p, token)).collect();
-        self.delete_bulk(keys, paths).await
+    pub async fn clear_own_claims(&self, go: &[Reclaim<(u32, super::pack::PackId)>], token: u64) -> BulkDelete {
+        self.delete_bulk(go, |&k| k, |&(c, p)| self.claim_path(c, p, token)).await
     }
 
     /// Remove claims an EARLIER pass left, in bulk: `(chunk, pack, token)` of claims `gc_liveness::stale_claim_reapable` approved (the pack is
     /// gone and the claim's pass can no longer act). Idempotent (404 is done). A claim the store did not confirm gone is returned in `failed`
     /// (as its pack key) and logged at error by `delete_bulk`; it stays and the next pass judges it again.
-    pub async fn clear_stale_claims(&self, claims: &[(u32, super::pack::PackId, u64)]) -> BulkDelete {
-        let keys: Vec<(u32, super::pack::PackId)> = claims.iter().map(|&(c, p, _)| (c, p)).collect();
-        let paths: Vec<ObjectPath> = claims.iter().map(|&(c, p, t)| self.claim_path(c, p, t)).collect();
-        self.delete_bulk(&keys, paths).await
+    pub async fn clear_stale_claims(&self, go: &[Reclaim<(u32, super::pack::PackId, u64)>]) -> BulkDelete {
+        self.delete_bulk(go, |&(c, p, _)| (c, p), |&(c, p, t)| self.claim_path(c, p, t)).await
     }
 
     /// Delete the packs a pass decided `Delete`, in bulk (S3 `DeleteObjects`, at most 1000 keys per request). `batch_keys` picks exactly the
     /// `Delete` decisions: no pack decided `Release` is ever sent. A pack already gone is gone (404 is done). Per-key outcomes: `failed` holds
     /// every key the store did not confirm gone (logged at error); the pack stays and the next pass reclaims it.
     pub async fn delete_decided_packs(&self, decisions: &[(u32, super::pack::PackId, glidefs_kernels::gc_liveness::FinalAction)]) -> BulkDelete {
-        let keys = glidefs_kernels::gc_liveness::batch_keys(decisions);
-        if keys.is_empty() {
+        let Some(go) = Reclaim::packs(decisions) else {
             return BulkDelete::default();
-        }
+        };
         if let Err(e) = self.check_circuit() {
+            let keys: Vec<(u32, super::pack::PackId)> = go.iter().map(|r| *r.key()).collect();
             return BulkDelete::not_sent(&keys, &e.to_string());
         }
-        let paths: Vec<ObjectPath> =
-            keys.iter().map(|&(c, p)| ObjectPath::from(PackRef::Chunk(p).key(&self.base_path, c))).collect();
-        self.delete_bulk(&keys, paths).await
+        self.delete_bulk(&go, |&k| k, |&(c, p)| ObjectPath::from(PackRef::Chunk(p).key(&self.base_path, c))).await
     }
 
-    /// One bulk delete of `paths` (`keys[i]` names `paths[i]`). A path is gone when the store returned it or answered 404; every other path is
-    /// failed, whatever the stream's errors say about which key they belong to (a whole-request failure carries no key).
-    async fn delete_bulk(&self, keys: &[(u32, super::pack::PackId)], paths: Vec<ObjectPath>) -> BulkDelete {
-        let (gone, errors) = self.delete_paths(&paths).await;
+    /// One bulk delete of what the licences `go` name: `pack_of` is the pack a key belongs to (what `BulkDelete` reports) and `path_of` its
+    /// object. A path is gone when the store returned it or answered 404; every other path is failed, whatever the stream's errors say about
+    /// which key they belong to (a whole-request failure carries no key).
+    async fn delete_bulk<K>(&self, go: &[Reclaim<K>], pack_of: impl Fn(&K) -> (u32, super::pack::PackId), path_of: impl Fn(&K) -> ObjectPath) -> BulkDelete {
+        let keys: Vec<(u32, super::pack::PackId)> = go.iter().map(|r| pack_of(r.key())).collect();
+        let paths: Vec<ObjectPath> = go.iter().map(|r| path_of(r.key())).collect();
+        let (gone, errors) = self.delete_paths(go, &path_of).await;
         let mut out = BulkDelete { errors, ..BulkDelete::default() };
         for (&key, path) in keys.iter().zip(&paths) {
             if gone.contains(path.as_ref()) {
@@ -2808,9 +2806,11 @@ impl ContentStore {
         out
     }
 
-    /// The bulk request itself: the paths the store confirmed gone (returned, or 404) and the errors it answered with.
-    async fn delete_paths(&self, paths: &[ObjectPath]) -> (std::collections::HashSet<String>, Vec<String>) {
-        let input = futures::stream::iter(paths.iter().map(|p| Ok(p.clone()))).boxed();
+    /// The bulk request itself, for the objects the licences `go` name (and only them): the paths the store confirmed gone (returned, or 404) and
+    /// the errors it answered with.
+    async fn delete_paths<K>(&self, go: &[Reclaim<K>], path_of: impl Fn(&K) -> ObjectPath) -> (std::collections::HashSet<String>, Vec<String>) {
+        let paths: Vec<ObjectPath> = go.iter().map(|r| path_of(r.key())).collect();
+        let input = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
         let results: Vec<_> = self.object_store.delete_stream(input).collect().await;
         let mut gone = std::collections::HashSet::new();
         let mut errors = Vec::new();
@@ -2852,15 +2852,16 @@ impl ContentStore {
         Ok(out)
     }
 
-    /// Delete the markers `markers_block` judged reclaimable (`gc_liveness::marker_reclaimable`), in one bulk request (idempotent: 404 is done).
+    /// Delete the markers `markers_block` licensed (`Reclaim::marker`: `gc_liveness::marker_reclaimable_at`), in one bulk request (idempotent: 404 is done).
     /// Returns the markers the store did not confirm gone (logged at error by the caller's count, `markers_undeleted`); each stays and is
     /// judged again by the next pass.
-    pub async fn delete_reclaimable_markers(&self, markers: &[ObjectPath]) -> Vec<ObjectPath> {
-        if markers.is_empty() {
+    pub async fn delete_reclaimable_markers(&self, go: &[Reclaim<ObjectPath>]) -> Vec<ObjectPath> {
+        if go.is_empty() {
             return Vec::new();
         }
-        let (gone, errors) = self.delete_paths(markers).await;
-        let failed: Vec<ObjectPath> = markers.iter().filter(|m| !gone.contains(m.as_ref())).cloned().collect();
+        let markers: Vec<&ObjectPath> = go.iter().map(|r| r.key()).collect();
+        let (gone, errors) = self.delete_paths(go, ObjectPath::clone).await;
+        let failed: Vec<ObjectPath> = markers.iter().filter(|m| !gone.contains(m.as_ref())).map(|m| (*m).clone()).collect();
         if !failed.is_empty() {
             tracing::error!(failed = failed.len(), of = markers.len(), ?errors, "a dead marker was not confirmed deleted");
         }
@@ -4067,7 +4068,7 @@ mod tests {
         store.claim_pack(0, 0xabc, 7).await.expect("the claim landed: it is ours");
         assert_eq!(store.list_claims(0, 0xabc).await.unwrap().len(), 1);
         assert_eq!(store.owed_takebacks(), 0);
-        assert!(store.clear_own_claims(&[(0, 0xabc)], 7).await.failed.is_empty());
+        assert!(store.clear_own_claims(&[Reclaim::own_claim(0, 0xabc, glidefs_kernels::gc_liveness::DeleteOutcome::Confirmed).unwrap()], 7).await.failed.is_empty());
         assert!(store.list_claims(0, 0xabc).await.unwrap().is_empty(), "and removable: it does not leak");
 
         arm(&raw.landed_then_resent);

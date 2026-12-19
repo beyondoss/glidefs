@@ -568,6 +568,10 @@ test-utils = []
 mut_shared_http_unpinned = []
 # `ContentStore::delete_snapshot` does not ask its go-ahead (`AfterTomb::licenses_markers`) before it deletes: `a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead` must fail.
 mut_delete_snapshot_unlicensed = []
+# `Reclaim`'s mints license a key whatever the verdict: the collector deletes a pack decided Release, keeps nothing: `a_licence_to_delete_is_minted_only_on_the_kernels_verdict` (kernels).
+# The operator's abandon runs under a live collector lease: `an_abandon_refuses_while_a_collector_lease_stands`.
+mut_abandon_ignores_lease = ["glidefs-kernels/mut_abandon_ignores_lease"]
+mut_reclaim_unjudged = ["glidefs-kernels/mut_reclaim_unjudged"]
 # `WriteCache::close_owner` sweeps the closed markers after releasing `flush_lock`: `test_close_owner_sweeps_closed_markers_under_the_flush_lock` must fail.
 mut_closed_gc_outside_lock = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.

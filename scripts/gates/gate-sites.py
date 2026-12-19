@@ -152,6 +152,10 @@ def match_scrutinee(t, i):  # the `match <scrutinee>` whose block holds the arm 
     else: return None
     head = t[max(0, j - 600):j]; k = head.rfind("match ")
     return head[k:] if k >= 0 and not re.search(r"[;{}]", head[k:]) else None
+def ATOMIC_WRITE(body):  # an fs write that is an atomic replace: a temp file made beside the target (`NamedTempFile::new_in`), its bytes synced, `.persist(` renames it over the target, and a sync after the rename: a crash leaves the old file or the new one
+    if not re.search(r"\bNamedTempFile::new_in\(", body): return False
+    p = body.find(".persist(")
+    return p > 0 and ".sync_all()" in body[:p] and ".sync_all()" in body[p:]
 def scan(read, files, MODS, listread=None):
     KERNEL = kernel_re(MODS); PERFT = performers(read, files, listread)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
@@ -199,7 +203,8 @@ def scan(read, files, MODS, listread=None):
             if fam == "effect":
                 ps = sig_params(sig) or []
                 perf = any(re.search(r"\b" + re.escape(x) + r"\b", ty) for _, ty in ps for x in PERFT)
-                v = "GUARDED" if perf or (KERNEL.search(body) and LOCK.search(body)) else "OPEN"
+                atomic = kind == "fs_write" and ATOMIC_WRITE(body)
+                v = "GUARDED" if perf or atomic or (KERNEL.search(body) and LOCK.search(body)) else "OPEN"
             elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
             else: v = "OPEN"
             out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
