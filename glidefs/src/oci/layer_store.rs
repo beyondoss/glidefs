@@ -26,6 +26,7 @@ use ext4::writer::WriterOption;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutPayload};
 use glidefs_kernels::gc_liveness::{Owner, Release};
+use crate::oci::blob_pool::StoreMarkers;
 use serde::{Deserialize, Serialize};
 
 use crate::block::content_store::ContentStore;
@@ -82,12 +83,13 @@ pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path
     use futures::StreamExt;
     use glidefs_kernels::gc_liveness::{Held, Marked, Slot};
     if cfg!(feature = "mut_g14_today") {
-        // Origin: a layer is reused with no marker and no look at a claim.
-        let Held::Proceed(release) = Marked::after_put(owner, Ok::<(), ()>(())).expect("infallible").verdict(Slot::Free, 0, 1) else { unreachable!("a free slot proceeds") };
+        // Origin: a layer is reused with no look at a claim (and no marker; here the marker is put, as a `Marked` comes only from a real PUT).
+        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, owner));
+        let Held::Proceed(release) = Marked::put(&StoreMarkers(object_store), owner, marker.as_ref()).await.context("put layer marker")?.verdict(Slot::Free, 0, 1) else { unreachable!("a free slot proceeds") };
         return Ok(release);
     }
     let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, owner));
-    let marked = Marked::after_put(owner, object_store.put(&marker, PutPayload::from_static(b"")).await).context("put layer marker")?;
+    let marked = Marked::put(&StoreMarkers(object_store), owner, marker.as_ref()).await.context("put layer marker")?;
     let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
@@ -438,7 +440,7 @@ mod tests {
         let digest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
         store.put(&ObjectPath::from(layer_claim_key("db", digest, 9)), PutPayload::from_static(b"")).await.unwrap();
         let before = count(Leak::OciMarker);
-        let owner = Owner::new(1);
+        let owner = crate::oci::blob_pool::fresh_owner();
         let r = hold_layer_for_publish(&store, "db", digest, "img", owner).await;
         assert!(r.is_err());
         let after_hold = count(Leak::OciMarker);
@@ -455,7 +457,7 @@ mod tests {
     async fn test_a_failed_bless_releases_its_layer_markers() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let digest = "sha256:aa";
-        let owner = Owner::new(1);
+        let owner = crate::oci::blob_pool::fresh_owner();
         let release = hold_layer_for_publish(&store, "db", digest, "img", owner).await.unwrap();
         let marker = ObjectPath::from(layer_marker_key("db", digest, "img", owner));
         store.head(&marker).await.expect("marker stands while the bless runs");
@@ -470,7 +472,7 @@ mod tests {
     async fn test_a_failed_bless_does_not_release_another_blesss_marker_of_the_same_name() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let digest = "sha256:bb";
-        let (a, b) = (Owner::new(1), Owner::new(2));
+        let (a, b) = (crate::oci::blob_pool::fresh_owner(), crate::oci::blob_pool::fresh_owner());
         let ra = hold_layer_for_publish(&store, "db", digest, "img", a).await.unwrap();
         let rb = hold_layer_for_publish(&store, "db", digest, "img", b).await.unwrap();
         let r: Result<()> = settle_layers(&store, "db", &[(digest.to_string(), ra)], "img", Err(anyhow::anyhow!("a failed"))).await;
