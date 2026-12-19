@@ -22,3 +22,13 @@ groups:
         annotations:
           summary: "glidefs {{ $labels.instance }}: volume {{ $labels.volume }} has a second live writer at the same token; this one halted"
           runbook: "Two processes attached the volume at one token (both 0/0, or a restart while the old process still runs). The halted writer kept its dirty blocks on its SSD and refuses guest writes. Find the other writer (the volume's placement) and stop one; re-attach the survivor. Nothing is merged and nothing is lost."
+      # A directory fsync keeps failing before a rotation (F1, `flushing_file::rotate_verdict`): the rotation does not run, so every FLUSH fails
+      # (CacheError::Io) while the failures keep coming; one transient failure is retried by the next flush and does not page.
+      - alert: GlidefsRotationDirSyncFailing
+        expr: rate(glidefs_rotation_dir_sync_failures_total[5m]) > 0
+        for: 15m
+        labels:
+          severity: page
+        annotations:
+          summary: "glidefs {{ $labels.instance }}: the cache directory fsync before a rotation keeps failing; flushes fail"
+          runbook: "The log line 'directory fsync before a rotation failed' carries the error: check the cache disk (full, read-only, I/O errors). Writes are not acknowledged while it persists; nothing is lost."

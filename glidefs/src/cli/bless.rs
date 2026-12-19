@@ -871,14 +871,16 @@ pub async fn run_bless_oci_layered(
     let mut reused = 0usize;
 
     // Every layer held is released on every exit: a failed bless must not leave a marker pinning a layer.
-    let mut held: Vec<String> = Vec::new();
+    let mut held: Vec<(String, glidefs_kernels::gc_liveness::Release)> = Vec::new();
+    // One owner per bless: its markers carry it, so a second bless of this name never removes them.
+    let owner = crate::oci::blob_pool::fresh_owner();
     let published: Result<ImageDescriptor> = async {
     for (i, layer) in resolved.layers().iter().enumerate() {
         info!(layer = i, digest = %layer.digest, size = layer.size, "ensuring layer");
-        crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name)
+        let release = crate::oci::layer_store::hold_layer_for_publish(&object_store, &db_path, &layer.digest, &name, owner)
             .await
             .with_context(|| format!("hold layer {}", layer.digest))?;
-        held.push(layer.digest.clone());
+        held.push((layer.digest.clone(), release));
         let decompressed =
             pull_layer_to_tempfile(&registry_client, &image, layer, &Credentials::Anonymous)
                 .await

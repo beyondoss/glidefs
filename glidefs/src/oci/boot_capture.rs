@@ -123,6 +123,8 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
                         Ok(p) => p,
                         // No such directory in the merged tree: nothing for the whiteout to remove.
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        // Origin: `let Ok(parent) = std::fs::canonicalize(root.join(dir)) else { continue };`.
+                        Err(_) if cfg!(feature = "mut_whiteout_remove_error_ignored_today") => continue,
                         Err(e) => return Err(e).with_context(|| format!("resolve {} for a whiteout", dir.display())),
                     };
                     if !confined(root_bytes, parent.as_os_str().as_bytes()) {
@@ -148,13 +150,25 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
 fn apply_whiteout(root: &[u8], parent: &Path, name: Option<&std::ffi::OsStr>, remove: impl Fn(&Removal) -> std::io::Result<()>) -> Result<()> {
     let one = |n: &std::ffi::OsStr| -> Result<()> {
         let r = Removal::entry(root, parent.as_os_str().as_bytes(), n.as_bytes()).context("a whiteout's target left the profile rootfs")?;
-        let res = remove(&r);
-        if cfg!(feature = "mut_whiteout_remove_error_ignored_today") {
-            let _ = res; // Origin: `let _ = remove_any(..)`.
-            return Ok(());
-        }
-        res.with_context(|| format!("whiteout: remove {}", parent.join(n).display()))
+        remove(&r).with_context(|| format!("whiteout: remove {}", parent.join(n).display()))
     };
+    if cfg!(feature = "mut_whiteout_remove_error_ignored_today") {
+        // Origin, exactly: `if let Ok(rd) = std::fs::read_dir(&parent) { for ent in rd.flatten() { let _ = remove_any(&ent.path()); } }` for an
+        // opaque marker and `let _ = remove_any(&parent.join(base));` for a whiteout: an unreadable directory or a failed removal is skipped.
+        match name {
+            Some(n) => {
+                let _ = one(n);
+            }
+            None => {
+                if let Ok(rd) = std::fs::read_dir(parent) {
+                    for ent in rd.flatten() {
+                        let _ = one(&ent.file_name());
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     match name {
         Some(n) => one(n),
         None => {
@@ -524,6 +538,10 @@ mod tests {
         let fail = |_: &Removal| Err(std::io::Error::other("EBUSY"));
         assert!(apply_whiteout(root.as_os_str().as_bytes(), &root, Some(std::ffi::OsStr::new("f")), fail).is_err(), "a whiteout whose removal failed passed");
         assert!(apply_whiteout(root.as_os_str().as_bytes(), &root, None, fail).is_err(), "an opaque whiteout whose removal failed passed");
+        assert!(apply_whiteout(root.as_os_str().as_bytes(), &root.join("gone"), None, remove_any).is_err(), "an opaque marker whose directory cannot be read passed");
+        // A whiteout whose directory resolves to an error that is not "absent" (a file where a directory is expected) fails the extraction.
+        let mut bad = layer(&[("d/", tar::EntryType::Directory, b"", None), ("d/file", F, b"", None), ("d/file/sub/.wh.x", F, b"", None)]);
+        assert!(extract_merged_rootfs(std::slice::from_mut(&mut bad), &root).is_err(), "an unresolvable whiteout directory passed");
         apply_whiteout(root.as_os_str().as_bytes(), &root, Some(std::ffi::OsStr::new("f")), remove_any).unwrap();
         assert!(!root.join("f").exists());
     }
