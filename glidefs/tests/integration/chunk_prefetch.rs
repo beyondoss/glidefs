@@ -73,7 +73,10 @@ async fn test_prefetch_chunk_metas_cold_start() {
     // Drain to S3 (creates chunks/ and manifests/)
     router1.drain_all().await;
 
-    // Shut down router1
+    // Shut down router1 by a clean detach: it drains and clears the head's writer mark. A router dropped without one leaves the mark, and a
+    // fresh directory over it is a cache lost with acknowledged writes unpublished, refused `CacheLost` by design (bug 22).
+    drop(handler);
+    router1.detach_export("vm1").await.unwrap();
     drop(router1);
 
     // --- Phase 2: cold start on new cache dir (simulates new host) ---

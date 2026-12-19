@@ -206,7 +206,7 @@ async fn a_pass_that_claims_holds_its_record_from_before_the_heads_to_after_the_
 async fn a_pass_that_claims_nothing_writes_no_record() {
     let store = Arc::new(HopStore::new());
     let (cs, _head) = pool(&store).await;
-    cs.delete_decided_packs(&[(CHUNK, ORPHAN, glidefs_kernels::gc_liveness::FinalAction::Delete)]).await;
+    cs.delete_decided_packs(&[glidefs_kernels::gc_liveness::PackVerdict::decide(CHUNK, ORPHAN, true, false, false, false, true)]).await;
     pass(&cs).await;
     assert_eq!(store.count("PUT "), 0, "{:?}", store.log.lock().unwrap());
     assert_eq!(store.count("DELETE "), 0);

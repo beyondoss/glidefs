@@ -30,6 +30,7 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
+use crate::spawn_gate::TokioGated;
 use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, finish_not_served, gate_after, revival_ended, Abort, Ended, Failed};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
@@ -610,7 +611,7 @@ fn spawn_successor(
         cmd.arg("--dry-run");
     }
     // stdout/stderr inherit so successor logs flow to the same place.
-    let child = cmd.spawn().context("spawning successor process")?;
+    let child = cmd.spawn_gated().context("spawning successor process")?;
     Ok(child)
 }
 
@@ -1028,7 +1029,7 @@ mod tests {
     /// `Successor for Child`: a live process is killed and reaped; the call returns only once it is gone.
     #[tokio::test]
     async fn a_live_successor_process_is_killed_and_reaped() {
-        let mut child = tokio::process::Command::new("sleep").arg("600").spawn().unwrap();
+        let mut child = tokio::process::Command::new("sleep").arg("600").spawn_gated().unwrap();
         assert!(Successor::reap(&mut child).await);
         assert!(child.try_wait().unwrap().is_some());
         assert!(Successor::reap(&mut child).await, "reaping an already reaped successor is a no-op that still answers true");

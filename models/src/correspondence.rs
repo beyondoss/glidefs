@@ -249,7 +249,7 @@ pub fn info(s: Site) -> SiteInfo {
         GcClaimPut => s!("collector: PUT its own claim, create-only", GC, "content_store.claim_pack(chunk_idx, pack_id, token).await"),
         GcClaimTakeBack => s!("collector: a claim PUT that errored may have landed: DELETE it", CS, "self.take_back(&path, \"pack claim\").await;"),
         GcReclaimMarkerDelete => s!("collector: DELETE a reclaimable marker", GC, "content_store.delete_reclaimable_markers("),
-        GcDeleteDecision => s!("collector: delete or release after the second scan (gc_liveness::delete_decision)", GC, "gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)"),
+        GcDeleteDecision => s!("collector: delete or release after the second scan (gc_liveness::delete_decision, through PackVerdict::decide)", GC, "gc_liveness::PackVerdict::decide(chunk_idx, pack_id, own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)"),
         GcDeletePack => s!("collector: DELETE the pack (an error is logged; the own claim goes either way)", GC, "content_store.delete_decided_packs("),
         GcClearClaim => s!("collector: DELETE its own claim", GC, "content_store.clear_own_claims(&own, token).await"),
         GcRecordPut => s!("collector: PUT the pass record (create-only) before the second scan lists the heads (gc_scan::record_begins)", GC, "let end = match store.put_opts(&path, PutPayload::from(path.to_string().into_bytes())"),

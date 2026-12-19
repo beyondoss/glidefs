@@ -46,6 +46,8 @@ EFFECTS = {
     "fs_write": r"\bfs::write\(",
     "fs_rename": r"\bfs::rename\(|\.rename\(",
     "store_put": r"\.put\(|\.put_opts\(",
+    # a head seize (bug 26): the one write that attaches a writer to a head. The fn that builds it must take the cache-loss verdict's go-ahead (AttachGo).
+    "head_seize": r"\bFreshEvent::Seize\b",
 }
 FAILLOUD = {
     "let_discard": r"\blet\s+_\s*=\s*[^;{}]*?" + VERB + r"[^;]*;",
@@ -152,10 +154,15 @@ def match_scrutinee(t, i):  # the `match <scrutinee>` whose block holds the arm 
     else: return None
     head = t[max(0, j - 600):j]; k = head.rfind("match ")
     return head[k:] if k >= 0 and not re.search(r"[;{}]", head[k:]) else None
-def ATOMIC_WRITE(body):  # an fs write that is an atomic replace: a temp file made beside the target (`NamedTempFile::new_in`), its bytes synced, `.persist(` renames it over the target, and a sync after the rename: a crash leaves the old file or the new one
-    if not re.search(r"\bNamedTempFile::new_in\(", body): return False
-    p = body.find(".persist(")
-    return p > 0 and ".sync_all()" in body[:p] and ".sync_all()" in body[p:]
+def ATOMIC_WRITE(body, at):  # the fs write at offset `at` of the fn body is one step of an atomic replace: it writes the TEMP file made beside the target (`NamedTempFile::new_in`), its bytes are synced before `.persist(` renames the temp over the target, and a sync follows the rename: a crash leaves the old file or the new one. Any other write in the same fn is not exempted.
+    for nt in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=]*)?=[^;]*?\bNamedTempFile::new_in\(", body):
+        tmp = nt.group(1)
+        if nt.start() > at: continue
+        p = body.find(f"{tmp}.persist(", at)
+        if p < 0: continue
+        if not re.match(r"fs::write\(\s*" + re.escape(tmp) + r"\b", body[at:]): continue   # the write must target the temp file, not the final path
+        if ".sync_all()" in body[at:p] and ".sync_all()" in body[p:]: return True
+    return False
 def scan(read, files, MODS, listread=None):
     KERNEL = kernel_re(MODS); PERFT = performers(read, files, listread)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
@@ -178,7 +185,7 @@ def scan(read, files, MODS, listread=None):
                     cand = [x for x in fns if x[0] <= anchor < x[1]]
                     if not cand: continue
                     s, e, fname = min(cand, key=lambda x: x[1] - x[0])
-                    hits[(fam, fname, kind, s, e)].append((t.count("\n", 0, anchor) + 1, m.group(0)))
+                    hits[(fam, fname, kind, s, e)].append((t.count("\n", 0, anchor) + 1, m.group(0), anchor))
         for m in err_arms(t):
             if m.group(1) is not None:
                 if not re.search(VERB, m.group(1)): continue
@@ -195,7 +202,7 @@ def scan(read, files, MODS, listread=None):
             cand = [x for x in fns if x[0] <= m.start() < x[1]]
             if cand:
                 s_, e_, fname = min(cand, key=lambda x: x[1] - x[0])
-                hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0)))
+                hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0), m.start()))
         for (fam, fname, kind, s, e), ms in hits.items():
             body = t[s:e]
             fm = FNRE.match(t, s); sig = fm.group(0) if fm else ""; inner = t[fm.end():e - 1] if fm else ""
@@ -203,11 +210,11 @@ def scan(read, files, MODS, listread=None):
             if fam == "effect":
                 ps = sig_params(sig) or []
                 perf = any(re.search(r"\b" + re.escape(x) + r"\b", ty) for _, ty in ps for x in PERFT)
-                atomic = kind == "fs_write" and ATOMIC_WRITE(body)
+                atomic = kind == "fs_write" and all(ATOMIC_WRITE(body, x[2] - s) for x in ms)
                 v = "GUARDED" if perf or atomic or (KERNEL.search(body) and LOCK.search(body)) else "OPEN"
             elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
             else: v = "OPEN"
-            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
+            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, *_ in ms}))
     return out
 MINTS = "scripts/gates/performer-mints.txt"
 IMPLRE = re.compile(r"\bimpl\b(?:\s*<[^{;]*?>)?\s*(?:!?\s*((?:\w+\s*::\s*)*\w+)\s*(?:<[^{;]*?>)?\s+for\s+)?&?\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?((?:\w+\s*::\s*)*\w+)[^{;]*\{")
@@ -260,6 +267,10 @@ def bool_echo(sig, body):  # an Option/Result-wrapped mint whose condition reads
         body = body[m.end():]
     m = re.match(r"\s*(?:if|match)\s+([^{}]*?)\s*\{", body)
     return bool(m) and reads(m.group(1))
+def verdict_param(sig, body, verdict_enums):  # a param whose type is a verdict enum and that the body branches on (`match v`, `v == X`, `if let P = v`, `matches!(v, ..)`): the mint echoes the caller's verdict
+    for n, ty in sig_params(sig) or []:
+        if any(w in verdict_enums for w in re.findall(r"\w+", ty)) and re.search(r"\bmatch\s+\*?\s*" + re.escape(n) + r"\b|\b" + re.escape(n) + r"\s*[!=]=|=\s*\*?" + re.escape(n) + r"\s*\{|\bmatches!\(\s*\*?" + re.escape(n) + r"\b", body): return n
+    return None
 def mint_check(read, files, PERFT):
     """A performer type is a go-ahead a DECISION made. It is not one when a pub fn can hand it out without deciding, or when code outside its
     defining file can build it. -> [message]. MINT-NO-OBSERVATION: a pub fn returning the type takes no parameter and no self. MINT-ECHO: a fn with no self returns the
@@ -268,6 +279,8 @@ def mint_check(read, files, PERFT):
     try: ex = {r[0].strip() for r in tab(read(MINTS)) if len(r) >= 2 and len(r[1].strip()) >= 20}
     except Exception: ex = set()
     out, structs, home = [], set(), {}
+    try: verdicts = {r[0].strip(): set(re.split(r"[\s,]+", r[3].strip())) - {""} for r in tab(read(PERF)) if len(r) >= 4}   # the optional 4th column of performer-types.txt: the verdict enums a mint of this type must not take as input
+    except Exception: verdicts = {}
     for f in files:
         if (f.startswith("kernels/src/") or f == CUTHOLD) and f.endswith(".rs"):
             for m in re.finditer(r"\b(struct|enum|type|union)\s+(\w+)", code(read(f))):
@@ -290,6 +303,8 @@ def mint_check(read, files, PERFT):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} from its arguments with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it return Option/Result on a check, or delist {T})")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and re.search(r"Option\s*<|Result\s*<", rt) and bool_echo(sig, drop_mutant_arms(body)):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} wrapped in Option/Result on the caller's own bool parameter: the go-ahead is an echo of a caller fact (a config flag), not a decision over observed state (take the observation itself: a stat's Seen, a verdict enum, a count; or delist {T})")
+                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and (hv := verdict_param(sig, drop_mutant_arms(body), verdicts.get(T, set()))):
+                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} by branching on `{hv}`, a verdict enum performer-types.txt lists for {T} that the caller hands in: the licence is the caller's decision, not the kernel's (take the facts the deciding fn reads and call it here)")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and same_value(drop_mutant_arms(body), T, {n2 for n2, _i2, _p2, s2, _b2 in kernel_fns(t) if n2 != name and re.search(r"\b" + T + r"\b", ret_type(s2))}):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} and builds the same value on every branch: a branch that cannot change the answer decides nothing (make the branches differ on a check, or delist {T})")
     # a trait impl (Default, From, TryFrom, FromStr, Clone, Deserialize, ..) for a performer type, or any trait impl whose fn returns one, builds it from
@@ -406,7 +421,9 @@ def feature_closure(feats, start):
     while todo:
         f = todo.pop()
         if f in seen: continue
-        seen.add(f); todo += [x for x in feats.get(f, []) if isinstance(x, str) and "/" not in x and not x.startswith("dep:")]
+        seen.add(f)
+        # `dep/feature` and `dep?/feature` turn a feature on in a dependency: kept in the closure as written (not followed), so `x/test-utils` is seen
+        todo += [x for x in feats.get(f, []) if isinstance(x, str) and not x.startswith("dep:")]
     return seen
 def dep_tables(doc):
     yield "dependencies", doc.get("dependencies", {}); yield "build-dependencies", doc.get("build-dependencies", {})
@@ -416,7 +433,7 @@ for f in subprocess.check_output(["git", "-C", tree, "ls-files", "-z"]).decode()
     if not (f == "Cargo.toml" or f.endswith("/Cargo.toml")): continue
     try: doc = tomllib.loads(rd(f))
     except Exception: continue
-    if "test-utils" in feature_closure(doc.get("features", {}), doc.get("features", {}).get("default", [])):
+    if any(x == "test-utils" or x.split("/")[-1] == "test-utils" for x in feature_closure(doc.get("features", {}), doc.get("features", {}).get("default", []))):
         bad.append(f"TESTUTILS-PROD {f}: feature `test-utils` is reachable from the default features: the fns the sites gate exempts as test-only would be compiled into production")
     for tn, tbl in dep_tables(doc):
         for dn, dv in tbl.items():

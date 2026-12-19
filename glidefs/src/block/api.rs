@@ -3774,6 +3774,26 @@ mod tests {
         assert!(left.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1")))), "B's live manifest was purged: {left:?}");
     }
 
+    /// The unwind of an attempt whose head is already absent (it ran before, or the attempt wrote nothing) is idempotent and loud on a real
+    /// fault only: it returns `Ok`, deletes nothing, and counts no failure (`decide_unsaved`: the claim finds no manifest carrying the nonce, so
+    /// `Fenced`, `Know::No`, `unwind_purge` = `Keep`). A second unwind after a first that deleted the head is the same.
+    #[tokio::test]
+    async fn an_unwind_of_an_already_absent_head_is_ok_and_counts_no_failure() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        // An attempt that never wrote a head.
+        let never = router.begin_unsaved("vol1", "vol1", 1, 1);
+        router.unwind_failed_create("vol1", "nbd", Some(&never)).await.expect("no head: nothing to delete, not an error");
+        // An attempt whose head the first unwind deletes; the second finds it absent.
+        let a = attempt_through_seize(&router).await;
+        router.unwind_failed_create("vol1", "nbd", Some(&a)).await.expect("the first unwind deletes the head");
+        let head = format!("/{}", crate::head::key_of("vol1"));
+        assert!(!keys(&store).await.iter().any(|k| k.ends_with(&head)), "the head is gone");
+        router.unwind_failed_create("vol1", "nbd", Some(&a)).await.expect("the second unwind finds it absent and is Ok");
+        assert_eq!(router.unsaved_unwind_failures(), 0, "an absent head is no failure to count");
+    }
+
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other
     /// registration failure a 500. Neither is ever a 201.
     #[cfg(target_os = "linux")]
@@ -5075,6 +5095,11 @@ mod tests {
         // A fork PUT re-sent to a node that does not hold the volume (`from` still set, intent create) reads the source, finds its own head by
         // its definition and adopts it (T4.2): the same `{pool, inc}`, one source GET.
         let router3 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        // The other node's attach holds the head's writer mark, which router3's directory does not own: its re-sent create is refused (bug 26), and once
+        // that node leaves cleanly the same create is the same volume.
+        let refused = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "a re-sent fork over another node's mark is refused");
+        router2.detach_export("fork1").await.unwrap();
         store.reset();
         let resp = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
         assert!(resp.status().is_success(), "re-sent fork: {}", resp.status());
@@ -5799,8 +5824,10 @@ mod tests {
     /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
-    /// T7 (commit_needed + one drain) moved three numbers to 0 PUTs: a clean detach writes nothing (the drain, the tag and the delete's head writes are elided
-    /// commits; the tag's image-index entry went with P6a-1).
+    /// T7 (commit_needed + one drain) moved three numbers to 0 PUTs: a clean detach writes no manifest (the drain, the tag and the delete's head writes are elided
+    /// commits; the tag's image-index entry went with P6a-1). It is not write-free: every attach sets the head's writer mark (`cache_loss::mark_to_set`) and
+    /// every clean detach clears it (`FreshEvent::Clear`), so each attach/detach cycle costs one GET and one CAS more than the elided commits, in steady
+    /// state and not only at a volume's birth (the retaining delete's row below).
     /// P6a-1 moved two numbers: a detach's tag writes no `index/images/{tag}` entry (GET 1 -> 0, PUT 2 -> 1), and the held purge has no such entry
     /// to delete (DELETE 5 -> 4).
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
@@ -5847,7 +5874,7 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark, which every attach sets (steady state, every cycle; bug 22/23): one GET and one CAS
         ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
@@ -5862,7 +5889,7 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark, which every attach sets (steady state, every cycle; bug 22/23): one GET and one CAS
         ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),

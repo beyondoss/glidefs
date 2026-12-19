@@ -23,6 +23,8 @@ mut_pack_trailer_diverges = ["glidefs-kernels/mut_pack_trailer_diverges"]
 mut_heads_in_object_store = ["test-utils"]
 # The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
 mut_bless_publish_ungated = []
+# A WAL lock file closes without waiting for a spawn in flight, so a child between fork and exec keeps the released lock held: `spawn_gate::tests::a_lock_released_during_a_spawn_is_free_when_the_release_returns` must fail.
+mut_wal_release_ungated = []
 # The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
 mut_bless_publish_unbounded = []
 # The bless scratch publishes its base with a plain PUT, not `If-Match` on its claim: `block::content_store::tests::a_base_put_that_lands_after_the_claim_was_reaped_is_refused` must fail.
@@ -286,6 +288,11 @@ mut_resume_claim_adopts_live = []
 mut_seize_unconditioned = ["glidefs-kernels/mut_seize_unconditioned"]
 # An attach decided on the caller's earlier read stamps with a CAS on the head's current version, so it lands over a head that moved since.
 mut_attach_first_cas_on_fresh = []
+mut_live_unconditional = []
+# A corrupt lease reads as expired and is taken over (the acquire overwrites it).
+mut_lease_corrupt_is_expired = []
+# The first prefix that fails ends the whole run with its error: the other prefixes collect nothing and persist no state.
+mut_gc_prefix_failure_aborts_run = []
 mut_resume_claim_ignores_inc = []
 mut_rollback_deletes_other = ["glidefs-kernels/mut_rollback_deletes_other"]
 mut_rollback_keeps_sent = ["glidefs-kernels/mut_rollback_keeps_sent"]
@@ -671,6 +678,7 @@ mut_resize_raises_token = ["glidefs-kernels/mut_resize_raises_token"]
 mut_second_slot_lost_merges = ["glidefs-kernels/mut_second_slot_lost_merges"]
 mut_seize_admits_lower = ["glidefs-kernels/mut_seize_admits_lower"]
 mut_cache_loss_today = ["glidefs-kernels/mut_cache_loss_today"]
+mut_drain_rank_flat = ["glidefs-kernels/mut_drain_rank_flat"]
 mut_seize_overwrites_foreign_mark = ["glidefs-kernels/mut_seize_overwrites_foreign_mark"]
 mut_clear_keeps_mark = ["glidefs-kernels/mut_clear_keeps_mark"]
 mut_rollback_keeps_mark = ["glidefs-kernels/mut_rollback_keeps_mark"]
