@@ -61,7 +61,7 @@ impl glidefs_kernels::gc_liveness::MarkerPut for StoreMarkers<'_> {
     async fn put_marker(&self, mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
         // The key names the mark's owner (`{tag}.{owner:016x}.mk`): a PUT at a key carrying another owner's token is refused, so the mark cannot
         // write another writer's marker. Nothing is written on a mismatch; the caller sees the error.
-        if !key.ends_with(&format!(".{:016x}.mk", mark.owner().token())) {
+        if !cfg!(feature = "mut_marker_put_any_key") && !key.ends_with(&format!(".{:016x}.mk", mark.owner().token())) {
             return Err(object_store::Error::Generic { store: "oci marker", source: format!("marker key {key:?} does not carry the mark's owner").into() });
         }
         self.0.put(&ObjectPath::from(key), PutPayload::from_static(b"")).await.map(|_| ())
@@ -294,7 +294,7 @@ mod failloud_tests {
         assert_eq!(owners.len(), 64, "a fresh owner is never an earlier one");
     }
 
-    /// The marker PUT writes only the mark's own owner's key: another owner's key is refused and nothing lands.
+    /// The marker PUT writes only the mark's own owner's key: another owner's key is refused and nothing lands. Red under `mut_marker_put_any_key`.
     #[tokio::test]
     async fn a_marker_put_cannot_write_another_owners_key() {
         use glidefs_kernels::gc_liveness::Marked;

@@ -536,3 +536,4 @@ mut_run_file_always_removed	y	kernels	-
 mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
 mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+models:a_failed_flush_cycle_loses_no_write	-
 mut_f1_never_rotates	y	glidefs:test_a_rotation_with_every_directory_change_synced_needs_no_directory_fsync	-
+mut_marker_put_any_key	-	glidefs:a_marker_put_cannot_write_another_owners_key	-
