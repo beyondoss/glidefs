@@ -56,6 +56,37 @@ of a fresh clone) and `mut_g3_no_recheck` go red.
 `CORRESPONDENCE.md` is the table from each step to the production line it stands for. `tests/correspondence.rs` fails when an anchor
 moves or the file is stale (`UPDATE_CORRESPONDENCE=1` rewrites it).
 
+## The live handoff (`src/handoff.rs`, `tests/handoff.rs`)
+
+A predecessor, its successor(s), the guest, the disk, the store's head, the kernel's two flock slots, the ublk device and the faults
+(a process killed at any step, a power loss, a supervisor restart), as one Stateright model. It does not use the store harness: the
+handoff reads the store at one point (the takeover's manifest read) and the head is a number. Every decision is a call into
+`handoff_phase` (`enter`, `exit`, `freeze`, `cut`, `unfreeze`, `flush_enter`, `takeover_verdict`, `abort_verdict`, `abort_quiet`,
+`gate_after`, `revival_complete`, `end_reopens`), `durability::freeze_verdict` and `wal_lock` (`observe`, `claim`); the steps are the
+`Ho*` rows of `CORRESPONDENCE.md` (`src/handoff_sites.rs`).
+
+| property | meaning |
+|---|---|
+| H1 | at most one live daemon is reachable by the guest and admits a write or a store PUT, across handoff, abort, crash, restart and two handoffs in a row |
+| H2a | no append is made from a view that lacks an earlier append, and every writer has applied every acknowledged write; a power loss owes only what a FLUSH covered |
+| H2b | a writer holds the store's head: the manifest it serves is current |
+| H3 | where nothing can move, every live daemon's gates are open and the device is served, or the failure was raised (`NotServed`), or the daemons and restarts are spent |
+| H3b | a gate reopens after the cutover only with the device back |
+
+H3 is a terminal-state check on an acyclic model (every loop of production is a budget: writes, packs, kills, power losses, restarts,
+attempts), under the named fairness axiom that every wait ends: a timeout may fire at any step of a waiting actor, a failed reap is
+reported, a daemon's every `Err` return is `SExit`. While the predecessor reaps, the successor takes no protocol step (the kill is on its
+way); a reap that fails lets it run on.
+
+Not covered: exports other than one volume; the guest's request queueing; ublk's kernel state machine beyond owned/quiesced; the export-set
+fence (creates, deletes and resizes: `detach_handoff` has its own model); listener fd inheritance; the WAL's contents beyond a numbered
+prefix (`flushing_file` is modelled in Verus); a replay that returns a short view (the `replayed_seq < snapshot_seq` refusal of
+`takeover_verdict` is unreachable here: the successor warms after the snapshot, so its replay is never behind it; `mut_n10_ignores_replay_seq`
+stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
+FLUSHed, which the contract does not owe).
+
+`Cfg::writes_after_alive` is an assumption production does not enforce: the guest's first write reaches the successor only after its ALIVE.
+Without it the model finds FINDING-1 (`bug_repro_an_alive_timeout_revives_over_a_successor_that_served`).
 ## The write path (`src/writepath.rs`, `tests/writepath.rs`)
 
 The guest-facing durability contract, checked end to end: a write acknowledged after a completed FLUSH, and an acknowledged FUA write, are

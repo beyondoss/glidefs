@@ -81,6 +81,8 @@ pub fn claim(mode: Mode, primary: Slot, alternate: Slot) -> (hold: Hold)
             Mode::Cold if cfg!(feature = "mut_wal_live_pid") => Hold::Refuse,
             _ => Hold::Primary,
         },
+        // Negative control: a cold opener takes the primary beside a live holder of the alternate.
+        (Slot::Acquired, Slot::Busy) if matches!(mode, Mode::Cold) && cfg!(feature = "mut_wal_cold_takes_busy") => Hold::Primary,
         (Slot::Parent, Slot::Acquired) if matches!(mode, Mode::Passive) => Hold::Alternate,
         (Slot::Acquired, Slot::Parent) if matches!(mode, Mode::Passive) => Hold::Primary,
         _ => Hold::Refuse,

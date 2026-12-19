@@ -63,6 +63,9 @@ mut_tag_source_accepted = []
 mut_tag_unconditional = []
 # OCI-8: the HTTP bless replaces whatever base is there at publish time (today): `a_bless_never_replaces_a_base_another_writer_published` fails.
 mut_wal_live_pid = ["glidefs-kernels/mut_wal_live_pid"]
+mut_wal_cold_takes_busy = ["glidefs-kernels/mut_wal_cold_takes_busy"]
+mut_h_frozen_unfreeze_stuck = ["glidefs-kernels/mut_h_frozen_unfreeze_stuck"]
+mut_h_failed_fetch_is_absent = ["glidefs-kernels/mut_h_failed_fetch_is_absent"]
 # Detach vs handoff (`detach_handoff`): the router tests `test_a_detach_*` and `test_a_purge_drops_a_stranded_detach` go red under each.
 mut_c2_today = ["glidefs-kernels/mut_c2_today"]
 mut_c2_close_owed = ["glidefs-kernels/mut_c2_close_owed"]

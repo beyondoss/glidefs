@@ -96,6 +96,42 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2240` |
 | `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:723` |
 | `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again | `glidefs/src/head.rs:744` |
+| `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:96` |
+| `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:476` |
+| `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:569` |
+| `HoPackEnter` | a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter) | `glidefs/src/block/write_cache/flush.rs:1516` |
+| `HoPackCommit` | the flush cycle commits the head, conditioned on the manifest the cache holds (HeadRegister CAS) | `glidefs/src/block/write_cache/flush.rs:613` |
+| `HoProcessDies` | environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry) | `glidefs/src/cli/server.rs:971` |
+| `HoPowerLoss` | environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs) | `glidefs/src/block/wal.rs:114` |
+| `HoColdOpen` | a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold) | `glidefs/src/block/wal.rs:104` |
+| `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:123` |
+| `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:297` |
+| `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:396` |
+| `HoEarlyAbort` | P aborts before the freeze (timeout, dead successor, a refused HELLO or READY): it stays serving | `glidefs/src/handoff/predecessor.rs:360` |
+| `HoCut` | freeze_all's cut: both gates cut once nothing is in flight (handoff_phase::cut) | `glidefs/src/handoff/coordinator.rs:367` |
+| `HoCutTimeout` | the cut did not finish in CUT_WAIT: the freeze fails and the predecessor serves again | `glidefs/src/handoff/coordinator.rs:386` |
+| `HoFlushSync` | freeze_all's FLUSH after the cut: the WAL is synced | `glidefs/src/handoff/coordinator.rs:392` |
+| `HoFreezeVerdict` | the FLUSH failed: durability::freeze_verdict decides whether the predecessor may report frozen | `glidefs/src/handoff/coordinator.rs:406` |
+| `HoSendCutover` | P sends CUTOVER; a failed send is Failed::CutoverSend | `glidefs/src/handoff/predecessor.rs:418` |
+| `HoCutoverStep` | P's cutover step: it drops its ublk server (devices QUIESCED); a failure is Failed::CutoverStep | `glidefs/src/handoff/predecessor.rs:426` |
+| `HoSendPd` | P sends PREDS_DEAD; a failed send is Failed::PredsDeadSend | `glidefs/src/handoff/predecessor.rs:435` |
+| `HoRecvAlive` | P receives ALIVE: the handoff succeeded | `glidefs/src/handoff/predecessor.rs:455` |
+| `HoAliveFail` | no ALIVE (timeout, EOF, an abort): Failed::AfterPredsDead | `glidefs/src/handoff/predecessor.rs:450` |
+| `HoReap` | abort_after_freeze reaps the successor | `glidefs/src/handoff/predecessor.rs:543` |
+| `HoRevive` | abort_after_freeze: the verdict (handoff_phase::abort_verdict), the device revival and the gates (gate_after, revival_complete) | `glidefs/src/handoff/predecessor.rs:561` |
+| `HoFinishReap` | finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed | `glidefs/src/handoff/predecessor.rs:173` |
+| `HoEnd` | end_handoff: the caches reopen only where handoff_phase::end_reopens says; a Succeeded or NotServed predecessor exits | `glidefs/src/handoff/predecessor.rs:202` |
+| `HoExit` | a Succeeded or NotServed predecessor exits (the listener fds go to the successor; a NotServed daemon exits for the operator) | `glidefs/src/cli/server.rs:826` |
+| `HoSendHello` | S sends HELLO | `glidefs/src/handoff/successor.rs:75` |
+| `HoWalClaim` | S opens its WAL passively: the free slot while its parent holds the other (wal_lock::observe, claim) | `glidefs/src/block/wal.rs:82` |
+| `HoSendReady` | S sends READY | `glidefs/src/handoff/successor.rs:148` |
+| `HoRecvCutover` | S receives CUTOVER | `glidefs/src/handoff/successor.rs:160` |
+| `HoRecvPd` | S receives PREDS_DEAD | `glidefs/src/handoff/successor.rs:171` |
+| `HoReplayTail` | S replays the WAL tail P appended since warming | `glidefs/src/handoff/coordinator.rs:476` |
+| `HoTakeoverVerdict` | S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's) | `glidefs/src/handoff/coordinator.rs:530` |
+| `HoRecoverDevices` | S recovers the QUIESCED devices and the guest reaches it | `glidefs/src/handoff/coordinator.rs:564` |
+| `HoSendAlive` | S sends ALIVE and reopens its caches (reopen_caches(true)) | `glidefs/src/handoff/successor.rs:201` |
+| `HoSuccessorErr` | S returns an error at any step before it serves (warming, a refused takeover, a timeout, EOF) and its process exits | `glidefs/src/cli/server.rs:1016` |
 | `WpDecodeIo` | write path: the descriptor's FUA bit, decoded on the queue's transport (durability::decode_io) | `glidefs/src/block/ublk/device.rs:1368` |
 | `WpAdmit` | write path: the admission of a write and whether it syncs after (durability::write_admit) | `glidefs/src/block/handler.rs:446` |
 | `WpReadVerdict` | write path: does the write promote the flushing file's copy of its block (promote::read_verdict) | `glidefs/src/block/write_cache/inner.rs:1563` |
