@@ -4939,12 +4939,22 @@ impl ExportRouter {
         }
     }
 
+    /// The readiness probe file: one per call. Two concurrent checks on one name made the second `remove_file` find it gone and report a
+    /// writable cache as unwritable (the endpoint answered 503 for a healthy node). `mut_readiness_shared_probe`: today's single name.
+    fn readiness_probe_path(&self) -> PathBuf {
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        if cfg!(feature = "mut_readiness_shared_probe") {
+            return self.cache_dir.join(".health-probe");
+        }
+        self.cache_dir.join(format!(".health-probe.{}.{}", std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed)))
+    }
+
     /// Check readiness: exports exist, cache writable, and S3 reachable.
     pub async fn readiness_check(&self) -> ReadinessStatus {
         let exports_count = self.exports.len();
 
         let cache_writable = {
-            let probe = self.cache_dir.join(".health-probe");
+            let probe = self.readiness_probe_path();
             tokio::fs::write(&probe, b"ok").await.is_ok()
                 && tokio::fs::remove_file(&probe).await.is_ok()
         };
@@ -6696,6 +6706,37 @@ mod tests {
             assert!(validate_export_name(n).is_err(), "{n}");
         }
         assert!(validate_export_name("ubuntu-22.04").is_ok());
+    }
+
+    /// `readiness_check`: two checks never share a probe file (`mut_readiness_shared_probe`), so one's remove cannot fail the other's.
+    #[tokio::test]
+    async fn readiness_probes_are_distinct_files() {
+        let router = ExportRouter::new_for_test().await;
+        assert_ne!(router.readiness_probe_path(), router.readiness_probe_path());
+    }
+
+    /// `readiness_check`: concurrent checks on a healthy cache directory all report it writable (each probes its own file).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_readiness_checks_all_see_a_writable_cache() {
+        let router = Arc::new(ExportRouter::new_for_test().await);
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let r = Arc::clone(&router);
+            tasks.push(tokio::spawn(async move {
+                let mut unwritable = 0u32;
+                for _ in 0..50 {
+                    if !r.readiness_check().await.cache_writable {
+                        unwritable += 1;
+                    }
+                }
+                unwritable
+            }));
+        }
+        let mut bad = 0;
+        for t in tasks {
+            bad += t.await.unwrap();
+        }
+        assert_eq!(bad, 0, "a healthy cache directory was reported unwritable by a racing probe");
     }
 
     /// OCI-3 (`mut_oci3_today`): a bless that fails leaves no `manifests/bless-oci-{name}` behind in the pool (it would be a live root pinning
