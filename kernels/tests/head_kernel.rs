@@ -277,6 +277,16 @@ fn the_create_mints_its_own_incarnation_and_is_create_only() {
 }
 
 #[test]
+/// Bug 23: the create's CAS carries the writer mark. Red under `mut_create_births_no_mark`.
+#[test]
+fn a_create_births_the_head_with_the_writer_mark() {
+    let h = *create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1), 0, Class::Instance, 77).unwrap().head();
+    assert_eq!((h.mark, h.mark_since), (77, 1));
+    let h = *create(VOL, 9, 4, 10, Life::Live, 100, Manifest::Inline(1), 0, Class::Instance, 0).unwrap().head();
+    assert_eq!((h.mark, h.mark_since), (0, 0));
+}
+
+#[test]
 fn a_purge_deletes_only_its_incarnation_at_its_version_and_only_a_clean_head() {
     let h = head();
     assert_eq!(delete_fresh(&fresh(&h), INC + 1, 10), Err(Refusal::WrongIncarnation));

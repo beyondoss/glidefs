@@ -502,6 +502,17 @@ impl WriteCache<Active> {
         Ok((mark, held))
     }
 
+    /// The writer mark a create is BORN with (bug 23): a head with no mark would let a cache lost in the volume's first session attach unrefused. The
+    /// id is the directory's own when it already holds one (a create retried after its first CAS landed unanswered finds the head holding the very id
+    /// this directory owns: `Replay`, not `CacheLost`), else a minted one, persisted durably BEFORE the create's CAS names it (`persist_attach_id`).
+    pub fn birth_mark(&self) -> Result<u128, CacheError> {
+        use glidefs_kernels::cache_loss::{Local, Verdict};
+        match self.inner.config.read_attach_id()? {
+            Local::Attached(id) => Ok(id),
+            Local::Absent => Ok(self.persist_attach_id(Verdict::Proceed, rand::random::<u128>() | 1)?.0),
+        }
+    }
+
     /// Decide an attach over `read` (`Self::attach_verdict_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
     /// decides (`id` when the verdict is `Proceed`, `0`: leave the head's), returning the handle WITHOUT holding it: the caller that must tell a fence
     /// from a failure (a create retry, an in-place fork, a handoff successor) sets it. Every writer attach that is not the router's open goes through

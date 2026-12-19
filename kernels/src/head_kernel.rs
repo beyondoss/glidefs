@@ -481,7 +481,7 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
 
 /// The create. The nonce is the create's own draw (D19). `caller_inc` is the incarnation the command carried (a redelivered command's is stale)
 /// and is ignored. The CAS is create-only (`cond` 0).
-pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class) -> Result<Checked, Refusal> {
+pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class, mark: u128) -> Result<Checked, Refusal> {
     if life == Life::Purging {
         Err(Refusal::BadLife)
     } else if tok == TOK_MAX {
@@ -501,8 +501,8 @@ pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128,
                 manifest,
                 holder,
                 class,
-                mark: 0,
-                mark_since: 0,
+                mark: if cfg!(feature = "mut_create_births_no_mark") { 0 } else { mark },
+                mark_since: if mark != 0 && !cfg!(feature = "mut_create_births_no_mark") { 1 } else { 0 },
                 rollbacks: 0,
             }, 0))
     }
@@ -1172,9 +1172,9 @@ pub fn step_fresh(pred: &Fresh, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
 
 /// The create. The incarnation is `draw`, minted here; `caller_inc` is never read.
 #[allow(clippy::too_many_arguments)] // verus! code: the form the proof needs
-pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class) -> (r: Result<Checked, Refusal>)
+pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, manifest: Manifest, holder: u128, class: Class, mark: u128) -> (r: Result<Checked, Refusal>)
     ensures
-        r == create_spec(vol, draw, caller_inc, tok, life, def, manifest, holder, class),
+        r == create_spec(vol, draw, caller_inc, tok, life, def, manifest, holder, class, mark),
 {
     if life_eq(life, Life::Purging) {
         Err(Refusal::BadLife)
@@ -1196,8 +1196,8 @@ pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, de
                 manifest,
                 holder,
                 class,
-                mark: 0,
-                mark_since: 0,
+                mark: if cfg!(feature = "mut_create_births_no_mark") { 0 } else { mark },
+                mark_since: if mark != 0 && !cfg!(feature = "mut_create_births_no_mark") { 1 } else { 0 },
                 rollbacks: 0,
             },
             cond: 0,
@@ -1772,20 +1772,35 @@ pub proof fn thm_a_purge_destroys_only_its_expected_incarnation(pred: Head, expe
 }
 
 /// D19: the create mints the nonce itself. The head's inc is the create's own draw, whatever incarnation the command carried.
-pub proof fn thm_create_mints_the_inc(vol: u128, draw: u128, a: u128, b: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class)
+pub proof fn thm_create_mints_the_inc(vol: u128, draw: u128, a: u128, b: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class, mark: u128)
     ensures
-        create_spec(vol, draw, a, tok, life, def, man, holder, class) == create_spec(vol, draw, b, tok, life, def, man, holder, class),
-        create_spec(vol, draw, a, tok, life, def, man, holder, class) is Ok ==> ch_head(create_spec(vol, draw, a, tok, life, def, man, holder, class)->Ok_0).inc == draw,
+        create_spec(vol, draw, a, tok, life, def, man, holder, class, mark) == create_spec(vol, draw, b, tok, life, def, man, holder, class, mark),
+        create_spec(vol, draw, a, tok, life, def, man, holder, class, mark) is Ok ==> ch_head(create_spec(vol, draw, a, tok, life, def, man, holder, class, mark)->Ok_0).inc == draw,
+{
+}
+
+/// Bug 23: the create's own CAS carries the writer mark, so the volume's first session is covered like every later one: the head is born holding
+/// the attach id the creator persisted (and `mark_since` is the born version, 1), never a head with no mark that a lost first-session cache would
+/// then attach over unrefused. Red under `mut_create_births_no_mark`.
+pub proof fn thm_create_births_the_writer_mark(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class, mark: u128)
+    requires
+        create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class, mark) is Ok,
+    ensures
+        ({
+            let h = ch_head(create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class, mark)->Ok_0);
+            &&& h.mark == mark
+            &&& h.mark_since == (if mark != 0 { 1u64 } else { 0u64 })
+        }),
 {
 }
 
 /// A created head is empty, valid, and its CAS is create-only.
-pub proof fn thm_create_makes_an_empty_valid_head(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class)
+pub proof fn thm_create_makes_an_empty_valid_head(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, def: u128, man: Manifest, holder: u128, class: Class, mark: u128)
     requires
-        create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class) is Ok,
+        create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class, mark) is Ok,
     ensures
         ({
-            let c = create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class)->Ok_0;
+            let c = create_spec(vol, draw, caller_inc, tok, life, def, man, holder, class, mark)->Ok_0;
             &&& head_valid(ch_head(c))
             &&& ch_head(c).ver == 1
             &&& ch_head(c).published == 0

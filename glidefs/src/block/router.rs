@@ -2743,10 +2743,12 @@ impl ExportRouter {
                 let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                 let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
                 let t_head = Instant::now();
+                // The head is born holding this writer's mark (bug 23), the id the cache's directory persists first.
+                let birth = cache.birth_mark()?;
                 let created = match intake.grant.take() {
-                    Some(Ok(granted)) => heads.create_granted(granted, &name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await,
+                    Some(Ok(granted)) => heads.create_granted(granted, &name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?, birth).await,
                     Some(Err(e)) => Err(e),
-                    None => heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await,
+                    None => heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?, birth).await,
                 };
                 let handle = match created {
                     Ok(crate::head::Created::Created(h)) => h,
@@ -2977,7 +2979,9 @@ impl ExportRouter {
                     // `create_kernel::step` decides how the head is born, as for a fork: a blank create needs no recheck, so it is born `Live`.
                     let (_, born) = create_kernel::step(create_kernel::Req::Blank, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                     let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_blank_bypasses_step") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
-                    match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await {
+                    // Born holding this writer's mark (bug 23), the id the cache's directory persists first.
+                    let birth = cache.birth_mark()?;
+                    match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?, birth).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
                         // A head stands: it is this create's own (a retry whose first put landed) only when it records this definition and is not
                         // being purged (`create_kernel::retry_of`); anything else is another writer's volume.

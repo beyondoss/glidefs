@@ -658,13 +658,15 @@ impl HeadRegister {
     /// [`Self::create`] by a test holder (node 0, incarnation 0, an instance): only tests create a head with no holder of their own.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn create_unheld(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
-        self.create(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance)).await
+        self.create(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance), 0).await
     }
 
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
-    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
+    /// `mark` is the writer mark the head is BORN with (bug 23: the creator's persisted attach id, `0` only for a head no cache writes through), so
+    /// the volume's first session is covered like every later one.
+    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder, mark: u128) -> Result<Created> {
         let granted = self.grant().await?;
-        self.create_granted(granted, name, tok, life, def, manifest, who).await
+        self.create_granted(granted, name, tok, life, def, manifest, who, mark).await
     }
 
     /// CE-D1: a create is a grant: no write reaches a table that is not the paired one. The wait is for a check of the table that began after
@@ -678,7 +680,7 @@ impl HeadRegister {
     }
 
     /// [`Self::create`] after its grant ([`Self::grant`]).
-    pub async fn create_granted(&self, _granted: Granted, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
+    pub async fn create_granted(&self, _granted: Granted, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder, mark: u128) -> Result<Created> {
         check_name(name)?;
         let key = key_of(name);
         let draw = rand::random::<u128>();
@@ -688,7 +690,7 @@ impl HeadRegister {
             Form::Inline => Manifest::Inline(cid),
             Form::Spill => Manifest::Spill(cid),
         };
-        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), named, who.id, who.class).map_err(Error::Refused)?;
+        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), named, who.id, who.class, mark).map_err(Error::Refused)?;
         let mut spill = Bytes::new();
         if matches!(named, Manifest::Spill(_)) {
             let at = self.spills.mint(&key, c.head(), cid)?;
