@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, commit_err_after_delivery: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -39,6 +39,8 @@ const REVIVED: &str = "a failed handoff after the cutover is revived";
 const LOUD: &str = "a handoff fails loudly";
 const COMMIT_LOST: &str = "a COMMIT that was not delivered is revived over a successor that acknowledged nothing";
 const NO_COMMIT: &str = "a successor that got no COMMIT exits holding its gates";
+const LATE_COMMIT: &str = "a COMMIT delivered, then the successor's wait expired: it fails loudly";
+const COMMIT_ERR: &str = "a COMMIT delivered and the send then failed";
 const COLD: &str = "a cold restart takes the slot of a dead owner";
 
 /// One handoff, guest writes and FLUSH, a pack commit, no faults: the happy path and the aborts the protocol itself takes (timeouts, a
@@ -108,6 +110,31 @@ fn h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged() {
 #[test]
 fn h2_a_successor_without_a_commit_acknowledges_no_write() {
     check("no commit, writes and kills", Cfg { writes: 2, packs: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT]);
+}
+
+/// H3c: the successor's wait for COMMIT may expire with nothing received, also when the predecessor delivered COMMIT a moment later and
+/// exited. The wait then ends in an error (`commit_wait`), the successor exits with its gate held and its devices released: the export fails
+/// loudly and a restart serves it. `mut_h_late_commit_silent` (the wait returns Ok with the gate held) is red on H3c.
+#[test]
+fn h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly() {
+    check("late commit", Cfg { writes: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT, LATE_COMMIT]);
+}
+
+/// Over-approximation of production (`Cfg::commit_err_after_delivery`): the COMMIT send returns an error after the datagram was delivered.
+/// Production cannot take this step (SEQPACKET `send` queues the whole datagram or nothing), so this documents what the reliance protects:
+/// the predecessor reaps and revives while the successor, holding COMMIT, may already serve. Expected RED on H2a, with the successor's
+/// acknowledged write lost; see the PR body. H1 holds (the reap kills the successor before the predecessor reopens).
+#[test]
+fn order_h2_a_commit_send_error_after_delivery_loses_a_write() {
+    let cfg = Cfg { writes: 2, packs: 1, attempts: 1, commit_err_after_delivery: true, ..NONE };
+    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
+    println!("commit err after delivery: {} unique states", c.unique_state_count());
+    let h1 = "H1 one writer: at most one live daemon admits a write or a PUT and is reachable";
+    let h2a = "H2a no acknowledged write is lost: no append from a stale view, every writer has applied every ack";
+    assert!(c.discovery(h1).is_none(), "H1 broke: two writers after a COMMIT that was delivered and a send that failed");
+    assert!(c.discovery("a COMMIT delivered and the send then failed").is_some(), "{COMMIT_ERR} is not reachable: the scenario is vacuous");
+    let found = c.discovery(h2a);
+    assert!(found.is_some(), "H2a held: the fault no longer loses a write, so the model's reliance note is stale");
 }
 
 /// Two handoffs in a row with a kill, a power loss, a restart, a lost manifest read, a partial device recovery, writes and a pack commit: the widest

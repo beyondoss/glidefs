@@ -25,7 +25,7 @@
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
 //! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served), `mut_h_succeeded_reopens` (the predecessor reopens its flush gate after a successful handoff).
 //! `mut_h_incomplete_revival_revived` (a failed or partial revival is reported revived), `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE), `mut_h_unreaped_finish_ok` (an unreaped successor under the export-set fence is not `NotServed`).
-//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it).
+//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit.
 
 use vstd::prelude::*;
 
@@ -276,6 +276,53 @@ pub fn succ_release(g: Gate, committed: bool) -> (r: Gate)
         return g;
     }
     if committed || cfg!(feature = "mut_h_succ_releases_uncommitted") { unfreeze(g, true) } else { g }
+}
+
+/// What the successor does when its wait for COMMIT ended (`successor.rs`, after `release_gates`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitWait {
+    /// COMMIT arrived: the successor serves.
+    Serve,
+    /// No COMMIT (timeout, EOF, an abort), including a timeout that raced a COMMIT the predecessor already delivered and exited on: the
+    /// successor returns an error and exits with its gates held and its devices released, so the export fails loudly and is never left
+    /// silently unserved.
+    FailLoud,
+}
+
+#[cfg(not(any(feature = "mut_h_succ_serves_today", feature = "mut_h_late_commit_silent")))]
+pub open spec fn commit_wait_spec(arrived: bool) -> CommitWait {
+    if arrived { CommitWait::Serve } else { CommitWait::FailLoud }
+}
+
+/// Mutation: no wait for COMMIT at all (origin/main before the hold: the successor serves after ALIVE and has no exit here).
+#[cfg(feature = "mut_h_succ_serves_today")]
+pub open spec fn commit_wait_spec(arrived: bool) -> CommitWait {
+    CommitWait::Serve
+}
+
+/// Mutation: a wait that ended without COMMIT returns Ok while the gates stay held: the export is silently unserved.
+#[cfg(feature = "mut_h_late_commit_silent")]
+pub open spec fn commit_wait_spec(arrived: bool) -> CommitWait {
+    CommitWait::Serve
+}
+
+/// The successor's verdict on the end of its wait for COMMIT. Liveness partner: [`lemma_a_commit_wait_serves_only_on_commit`].
+pub fn commit_wait(arrived: bool) -> (r: CommitWait)
+    ensures
+        r == commit_wait_spec(arrived),
+{
+    if cfg!(feature = "mut_h_succ_serves_today") || cfg!(feature = "mut_h_late_commit_silent") {
+        return CommitWait::Serve;
+    }
+    if arrived { CommitWait::Serve } else { CommitWait::FailLoud }
+}
+
+/// A wait that ended without COMMIT fails loudly (never serves with held gates); one that ended with COMMIT serves.
+pub proof fn lemma_a_commit_wait_serves_only_on_commit(arrived: bool)
+    ensures
+        !arrived ==> commit_wait_spec(arrived) is FailLoud,
+        arrived ==> commit_wait_spec(arrived) is Serve,
+{
 }
 
 /// Liveness partner of [`succ_hold`] and [`succ_release`] (in isolation): a held gate refuses a write and a COMMIT opens it. The ranking
