@@ -977,8 +977,14 @@ pub fn creating_age(first_seen_ms: u64, now_ms: u64) -> (r: u64)
     if now_ms >= first_seen_ms { now_ms - first_seen_ms } else { 0 }
 }
 
-/// Safety: a head the collector first saw at `t` is not stale before `t + CREATING_REAP_MS`: the age the reaper judges is never more than the
-/// time since a run that really saw it. Red under `mut_creating_reaped_early` (through [`creating_head_reapable_spec`]).
+/// What this ensures, and no more: measured on the collector's own clock, a head first seen at `t` is not judged stale before `t + CREATING_REAP_MS`
+/// (the age judged is the time since the recorded sight, never more). It says nothing about the create: whether a LIVE create is done by then is the
+/// environment axiom `create_within_margin` (a live create goes `Live` or is rolled back within `CREATING_REAP_MS` of the collector's first sight,
+/// and the clock of the collector that reaps reads no more than `REAP_MARGIN_MS` ahead of the one that first saw the head). **Safety does not rest
+/// on that axiom**: a create whose head is reaped fails at its `Live` write (`HeadHandle::live`, a PUT conditional on the head's etag: the head is gone,
+/// `NotFound`/`Gone`) and rolls back, so it never commits and no root names its packs (model `v51::slow_fork_reaped`, `models/tests/gc_reap_scratch.rs`).
+/// The axiom only keeps that visible failure from happening to a create that was merely slow. Red under `mut_creating_reaped_early` (through
+/// [`creating_head_reapable_spec`]).
 pub proof fn thm_a_recorded_head_is_not_reaped_before_its_margin(t: u64, now_ms: int)
     requires
         now_ms < t as int + CREATING_REAP_MS as int,

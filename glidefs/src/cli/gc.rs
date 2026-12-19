@@ -449,13 +449,10 @@ pub async fn run_gc(
     let collector_id = collector_id.context("--collector-id is required: it names this collector's pass records (P/gc.pass/{id}/), stable across restarts")?;
     let collector = pass::Collector::new(&collector_id, quarantine)?;
 
-    // Load GC state
-    let mut state = GcState::load(&state_file)?;
-
-    let stats = gc_orchestrate(
+    let stats = gc_one_shot(
+        &state_file,
         &object_store,
         &db_path,
-        &mut state,
         grace_period,
         max_deletes,
         dry_run,
@@ -466,9 +463,6 @@ pub async fn run_gc(
         &collector,
     )
     .await?;
-
-    // Save updated state
-    state.save(&state_file)?;
 
     // Report
     println!("\n--- GC Report ---");
@@ -583,6 +577,32 @@ fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge
 // ---------------------------------------------------------------------------
 // Orchestration: discover prefixes + reconcile each under a shared budget
 // ---------------------------------------------------------------------------
+
+/// One `glidefs gc` process's work: the state file the run before it left is loaded, the pass runs, and the state is saved for the run after it. The
+/// state file is the only memory two runs share (`glidefs gc` is one run per process): a head first seen `Creating` by one run is reaped by a later one
+/// only through it (`gc_liveness::creating_first_seen`). A dry run reaps nothing and records nothing new: it deletes no head, and its delta carries no
+/// first sight.
+async fn gc_one_shot(
+    state_file: &Path,
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    db_path: &str,
+    grace_period: Duration,
+    max_deletes: usize,
+    dry_run: bool,
+    index_delete: Option<&crate::parse_object_store::S3Delete>,
+    metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
+    pool_drained: &[String],
+    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
+    collector: &pass::Collector,
+) -> Result<GcStats> {
+    let mut state = GcState::load(state_file)?;
+    let stats = gc_orchestrate(object_store, db_path, &mut state, grace_period, max_deletes, dry_run, index_delete, metastore, pool_drained, cond_delete, collector).await?;
+    // Mutation `mut_gc_state_not_saved`: the state is not written back, so the next run starts with no memory of this one.
+    if !cfg!(feature = "mut_gc_state_not_saved") {
+        state.save(state_file)?;
+    }
+    Ok(stats)
+}
 
 /// Reconcile every export prefix under `db_path`, sharing a global delete
 /// budget across all of them.
@@ -1561,7 +1581,10 @@ async fn reconcile_chunk_packs(
     // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
     if !dry_run {
         let (reaped, failed, seen) = reap_stale_creating_heads_at(content_store, state, now_ms()).await;
-        delta.merge(seen);
+        // Mutation `mut_gc_creating_delta_dropped`: the first sights are not kept, so no run leaves a record for the next one.
+        if !cfg!(feature = "mut_gc_creating_delta_dropped") {
+            delta.merge(seen);
+        }
         stats.creating_heads_reaped += reaped;
         stats.creating_heads_failed += failed;
         let (reaped, failed) = reap_stale_base_claims_at(content_store, now_ms()).await;
@@ -4115,6 +4138,66 @@ mod tests {
         state.apply_delta(delta);
         assert!(state.creating_seen.is_empty(), "a reaped head's record is dropped");
         assert!(cs.heads().unwrap().read("child").await.unwrap().is_none(), "the head no longer pins its packs");
+    }
+
+    /// Two separate one-shot `glidefs gc` runs (`gc_one_shot`: load the state file, one pass, save it), the only memory they share being the file:
+    /// run 1 first sees the `Creating` head and leaves a record, a dry run reaps nothing and records nothing, run 2 a margin later reaps it. The
+    /// clock is the production one, so "a margin later" is the file's record aged by a margin (what the wall clock would have done). Red under
+    /// `mut_gc_creating_delta_dropped` (run 1 leaves no record) and `mut_gc_state_not_saved` (the file is never written).
+    #[tokio::test]
+    async fn a_creating_head_is_reaped_by_the_second_of_two_one_shot_gc_runs() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd)).with_metastore(Some(Arc::clone(&meta)));
+        cs.put_chunk_pack(0, 0x1111, vec![0u8; 100]).await.unwrap();
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gc-state.json");
+        let key = format!("{}/child", cs.base_path());
+        let run = |dry_run: bool| {
+            let (s3, meta, cd, file) = (Arc::clone(&s3), Arc::clone(&meta), Arc::clone(&cd), file.clone());
+            async move {
+                gc_one_shot(&file, &s3, "test", Duration::from_secs(3600), 100, dry_run, None, Some(&meta), &[], &cd, &test_collector()).await.unwrap()
+            }
+        };
+        let creating_seen = || GcState::load(&file).unwrap().creating_seen;
+
+        // A dry run first: no head is reaped and no first sight is kept.
+        let stats = run(true).await;
+        assert_eq!(stats.creating_heads_reaped, 0);
+        assert!(creating_seen().is_empty(), "a dry run records no first sight");
+
+        // Run 1: first sight. Not reaped, and the file carries the record to the next process.
+        let stats = run(false).await;
+        assert_eq!(stats.creating_heads_reaped, 0, "no head is reaped on first sight");
+        let seen = creating_seen();
+        assert_eq!(seen.len(), 1, "run 1 left its first sight in the state file");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_some());
+
+        // Time passes: the margin since run 1 saw it (the record, written back by the file, is what a later process measures from).
+        let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let at = doc["creating_seen"][&key]["at_ms"].as_u64().unwrap();
+        doc["creating_seen"][&key]["at_ms"] = serde_json::json!(at - gc_liveness::CREATING_REAP_MS);
+        std::fs::write(&file, serde_json::to_string(&doc).unwrap()).unwrap();
+
+        // A dry run past the margin reaps nothing and leaves the record as it was.
+        let stats = run(true).await;
+        assert_eq!(stats.creating_heads_reaped, 0, "a dry run reaps no head");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_some(), "the head stands after a dry run");
+        assert_eq!(creating_seen()[&key].at_ms, at - gc_liveness::CREATING_REAP_MS, "a dry run leaves the record as it found it");
+
+        // Run 2, a new process: the record is old enough, the head is reaped, and its record goes with it.
+        let stats = run(false).await;
+        assert_eq!((stats.creating_heads_reaped, stats.creating_heads_failed), (1, 0), "the second run reaps what the first saw");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_none(), "the head no longer pins its packs");
+        assert!(creating_seen().is_empty(), "a reaped head's record is dropped from the file");
     }
 
     /// A head written since it was recorded (another version) or created anew is another head: its age starts again, and a head that went `Live` drops its record.
