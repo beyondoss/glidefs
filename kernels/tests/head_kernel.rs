@@ -33,6 +33,9 @@ fn head() -> Head {
         manifest: Manifest::Inline(1),
         holder: 0,
         class: Class::Instance,
+        mark: 0,
+        mark_since: 0,
+        rollbacks: 0,
     }
 }
 
@@ -155,12 +158,12 @@ fn a_superseded_holder_is_fenced_on_every_holder_write() {
 fn a_seize_needs_a_strictly_higher_token_and_keeps_the_incarnation() {
     let h = head();
     for t in [0u128, 9, 10] {
-        assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: t, holder: 0, class: Class::Instance }), Err(Refusal::NotHigher));
+        assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: t, holder: 0, class: Class::Instance, mark: 0 }), Err(Refusal::NotHigher));
     }
-    let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance }));
+    let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 }));
     assert_eq!((c.head().tok, c.head().inc, c.head().ver, c.head().published), (11, INC, 6, 3));
     assert_eq!(c.cond(), 5);
-    assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: TOK_MAX, holder: 0, class: Class::Instance }), Err(Refusal::BadToken));
+    assert_eq!(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: TOK_MAX, holder: 0, class: Class::Instance, mark: 0 }), Err(Refusal::BadToken));
 }
 
 #[test]
@@ -174,7 +177,7 @@ fn a_foreign_incarnation_is_refused_for_every_event_and_reread_says_lineage_lost
         assert_eq!(step_owned(&attach(&h), &e), Err(Refusal::WrongIncarnation), "{e:?}");
     }
     let f = [
-        FreshEvent::Seize { inc: 8, tok: 11, holder: 0, class: Class::Instance },
+        FreshEvent::Seize { inc: 8, tok: 11, holder: 0, class: Class::Instance, mark: 0 },
         FreshEvent::Claim { inc: 8 },
         FreshEvent::Resize { inc: 8, held: 10, def: 1 },
     ];
@@ -198,7 +201,7 @@ fn purging_is_terminal_a_claim_needs_a_live_head_and_live_only_follows_creating(
         assert_eq!(step_owned(&mine, &e), Err(Refusal::Purging), "{e:?}");
     }
     for e in [
-        FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance },
+        FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 },
         FreshEvent::Claim { inc: INC },
         FreshEvent::Resize { inc: INC, held: 10, def: 1 },
     ] {
@@ -215,7 +218,7 @@ fn a_writer_changes_only_the_fields_it_owns_and_resize_never_raises_the_fence() 
     let h = Head { indexed: true, cut_hw: 9, ..head() };
     let r = ok(step_fresh(&fresh(&h), &FreshEvent::Resize { inc: INC, held: 12, def: 5 }));
     assert_eq!(*r.head(), Head { ver: 6, def: 5, ..h }, "a resize holding 12 over a stored 10 leaves the token at 10");
-    let s = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 12, holder: 0, class: Class::Instance }));
+    let s = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: 12, holder: 0, class: Class::Instance, mark: 0 }));
     assert_eq!(*s.head(), Head { ver: 6, tok: 12, ..h });
 }
 
@@ -223,7 +226,7 @@ fn a_writer_changes_only_the_fields_it_owns_and_resize_never_raises_the_fence() 
 fn a_write_on_a_fresh_read_never_moves_the_chain_of_commits() {
     let h = Head { cut_hw: 2, indexed: false, ..head() };
     for e in [
-        FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance },
+        FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 },
         FreshEvent::Claim { inc: INC },
         FreshEvent::Resize { inc: INC, held: 10, def: 5 },
     ] {
@@ -410,7 +413,7 @@ fn every_admitted_write_keeps_the_invariants() {
                                 OwnedEvent::Live { inc: INC },
                             ];
                             let fresh_evs = [
-                                FreshEvent::Seize { inc: INC, tok: held, holder: 0, class: Class::Instance },
+                                FreshEvent::Seize { inc: INC, tok: held, holder: 0, class: Class::Instance, mark: 0 },
                                 FreshEvent::Claim { inc: INC },
                                 FreshEvent::Resize { inc: INC, held, def: 1 },
                             ];
@@ -502,4 +505,57 @@ fn a_held_token_above_the_stored_one_is_a_live_peer_not_a_slot_lost_or_a_rebase(
     assert_eq!(verdict(Some(one), false, 11, &a, &a), (Conflict::LivePeer, None));
     let moved = Head { def: 9, ver: 6, ..a };
     assert_eq!(verdict(Some(moved), false, 11, &a, &a), (Conflict::LivePeer, None));
+}
+
+// ---- the writer mark (bug 22) -----------------------------------------------------------------------------------------------------
+
+fn marked(id: u128) -> Head {
+    Head { mark: id, mark_since: 5, ..head() }
+}
+
+#[test]
+fn a_seize_never_overwrites_a_foreign_mark() {
+    // `thm_a_seize_never_overwrites_a_foreign_mark` (red: mut_seize_overwrites_foreign_mark).
+    let e = FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 9 };
+    assert_eq!(step_fresh(&fresh(&marked(8)), &e), Err(Refusal::MarkHeld));
+    // The owner's own id, or no mark at all, is admitted.
+    assert_eq!(ok(step_fresh(&fresh(&marked(9)), &e)).head().mark, 9);
+    assert_eq!(ok(step_fresh(&fresh(&marked(8)), &FreshEvent::Seize { inc: INC, tok: 11, holder: 0, class: Class::Instance, mark: 0 })).head().mark, 8);
+}
+
+#[test]
+fn a_seize_sets_its_mark_at_the_version_it_wrote() {
+    // `thm_a_seize_sets_its_mark`, and the equal-token same-holder seize writes only when it carries a new mark.
+    let e = FreshEvent::Seize { inc: INC, tok: 10, holder: 0, class: Class::Instance, mark: 9 };
+    let c = ok(step_fresh(&fresh(&head()), &e));
+    assert_eq!((c.head().mark, c.head().mark_since, c.head().ver, c.head().tok), (9, 6, 6, 10));
+    assert_eq!(step_fresh(&fresh(&marked(9)), &e), Err(Refusal::NotHigher), "the owner's re-attach writes nothing");
+    let none = FreshEvent::Seize { inc: INC, tok: 10, holder: 0, class: Class::Instance, mark: 0 };
+    assert_eq!(step_fresh(&fresh(&head()), &none), Err(Refusal::NotHigher));
+}
+
+#[test]
+fn a_clear_leaves_no_mark_and_keeps_the_chain() {
+    // `thm_a_clear_leaves_no_mark` (red: mut_clear_keeps_mark); a clear is fenced like a resize.
+    let c = ok(step_fresh(&fresh(&marked(9)), &FreshEvent::Clear { inc: INC, held: 10 }));
+    assert_eq!((c.head().mark, c.head().mark_since, c.head().published, c.head().tok, c.head().ver), (0, 0, 3, 10, 6));
+    assert_eq!(step_fresh(&fresh(&marked(9)), &FreshEvent::Clear { inc: INC, held: 9 }), Err(Refusal::Fenced));
+}
+
+#[test]
+fn a_rollback_clears_the_mark_and_counts() {
+    // `thm_a_rollback_clears_the_mark_and_is_counted` (red: mut_rollback_keeps_mark, mut_rollback_not_counted).
+    let c = ok(step_fresh(&fresh(&marked(9)), &FreshEvent::Rollback { inc: INC }));
+    assert_eq!((c.head().mark, c.head().rollbacks, c.head().tok, c.head().published), (0, 1, 10, 3));
+    assert_eq!(step_fresh(&fresh(&head()), &FreshEvent::Rollback { inc: INC }), Err(Refusal::NoMark));
+    let full = Head { rollbacks: u64::MAX, ..marked(9) };
+    assert_eq!(step_fresh(&fresh(&full), &FreshEvent::Rollback { inc: INC }), Err(Refusal::RollbacksFull));
+}
+
+#[test]
+fn the_mark_survives_the_codec_and_a_commit() {
+    let h = Head { rollbacks: 3, ..marked(9) };
+    assert_eq!(*fresh(&h).head(), h);
+    let c = ok(step_owned(&attach(&h), &commit(&h, 10, vec![])));
+    assert_eq!((c.head().mark, c.head().mark_since, c.head().rollbacks), (9, 5, 3));
 }

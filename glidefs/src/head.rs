@@ -227,6 +227,9 @@ fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
     b.put_u128(w.man);
     b.put_u128(w.holder);
     b.put_u8(w.class_tag);
+    b.put_u128(w.mark);
+    b.put_u64(w.mark_since);
+    b.put_u64(w.rollbacks);
     let crc = crc_fast::crc32_iscsi(&b);
     b.put_u32(crc as u32);
     b.as_ref().try_into().expect("WIRE_LEN bytes")
@@ -273,6 +276,9 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
         man: u128::from_be_bytes(take(&mut s)),
         holder: u128::from_be_bytes(take(&mut s)),
         class_tag: take::<1>(&mut s)[0],
+        mark: u128::from_be_bytes(take(&mut s)),
+        mark_since: u64::from_be_bytes(take(&mut s)),
+        rollbacks: u64::from_be_bytes(take(&mut s)),
     };
     let Some(fresh) = hk::decode(&w, WIRE_LEN, crc_ok) else {
         // The release's one head fmt (T0.2 b): the kernel refuses any other; a head of another fmt is counted by the fmt it carries and named a legacy
@@ -708,6 +714,13 @@ impl HeadRegister {
     /// holder is not `who` (every holder change moves `ver`). With no `who` (a recovery or a collector attach) the stored holder and class are kept: it writes
     /// only when the token rose.
     pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
+        self.attach_marked(name, held, first, who, 0).await
+    }
+
+    /// [`Self::attach_on`] that also sets the writer mark `mark` (the attach id, `0` = leave the head's) in the seize's own CAS (bug 22,
+    /// `cache_loss::mark_to_set`): the attach writes whenever it carries a mark the head does not hold, so a writer that sets its mark costs no CAS
+    /// beyond the seize it would have made, and one more when the token and holder were unchanged.
+    pub async fn attach_marked(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>, mark: u128) -> Result<HeadHandle> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
@@ -734,10 +747,10 @@ impl HeadRegister {
             if a.fence == Fence::Reject {
                 return Err(Error::Fenced { stored: stored.tok });
             }
-            if !a.write {
+            if !a.write && (mark == 0 || mark == stored.mark) {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
-            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class) }).map_err(Error::Refused)?;
+            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class), mark }).map_err(Error::Refused)?;
             // `mut_attach_first_cas_on_fresh`: a decision made on the caller's earlier read is stamped with a CAS on the version the head holds NOW.
             let etag = if cfg!(feature = "mut_attach_first_cas_on_fresh") && decided { self.store.get(&key).await?.map_or_else(|| r.etag.clone(), |v| v.etag) } else { r.etag.clone() };
             let io = Io::new(&*self.store, &key, vec![(stored.ver, etag)], r.body.clone());
@@ -813,6 +826,14 @@ impl HeadRegister {
     pub async fn claim_at(&self, name: &str, on: Read) -> Result<Claim> {
         let (o, etag, _) = self.fresh_write(name, Some(on), |h| FreshEvent::Claim { inc: h.inc }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag })
+    }
+
+    /// `W-rollback` (bug 22): the operator accepts that the acknowledged writes of the attach the head's mark names are gone. Clears the mark and counts the
+    /// acceptance (`rollbacks`, the identity a consumer that must not trust older state reads). Returns the head's `rollbacks` after the write.
+    /// [`hk::Refusal::NoMark`] (as `Error::Refused`) when the head holds no mark: nothing to accept, nothing written.
+    pub async fn rollback(&self, name: &str) -> Result<u64> {
+        let (o, _, _) = self.fresh_write(name, None, |h| FreshEvent::Rollback { inc: h.inc }).await?;
+        Ok(o.head().rollbacks)
     }
 
     /// The claim a purge made before it crashed: the head stands `Purging` (a redelivered purge). `None`: no head, or one that is not claimed. This is
@@ -1138,6 +1159,42 @@ impl HeadHandle {
                         st.v_own = o;
                         st.etag = etag;
                         st.body = body;
+                    }
+                    return Ok(());
+                }
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `W-clear`: the drain published every dirty block, so the writer mark goes (bug 22: a later fresh attach proceeds). Idempotent: a head with no
+    /// mark writes nothing. Conditioned on a fresh read (a clear owns only the mark); when that read is this writer's own version, the written head is
+    /// adopted, otherwise the next commit rebases over it. The caller has just drained (`detach::drained`): it clears nothing while a block is dirty.
+    pub async fn clear_mark(&self, held: u128) -> Result<()> {
+        let mut st = self.st.lock().await;
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Err(Error::Gone) };
+            if f.head().mark == 0 {
+                return Ok(());
+            }
+            let r = io.last_read(&f)?;
+            let inc = st.v_own.head().inc;
+            let c = hk::step_fresh(&f, &FreshEvent::Clear { inc, held }).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    if f.head().ver == st.v_own.head().ver {
+                        let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied clear left no etag" })?;
+                        st.v_own = o;
+                        st.etag = etag;
+                        st.body = r.body;
                     }
                     return Ok(());
                 }

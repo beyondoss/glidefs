@@ -59,6 +59,27 @@ impl WriteCacheConfig {
         self.cache_dir.join(format!("{}.token", self.device_name))
     }
 
+    /// Path to the attach id this directory's last writer set in the head (`cache_loss`): 16 bytes, little-endian, written (atomically, durably) before the
+    /// attach's seize sets the same id as the head's writer mark. Absent: a fresh or lost directory. The id is what tells a cache that holds a mark's
+    /// acknowledged writes from one that does not.
+    pub fn attach_path(&self) -> PathBuf {
+        self.cache_dir.join(format!("{}.attach", self.device_name))
+    }
+
+    /// The attach id the directory holds (`cache_loss::Local`). A file that is not 16 bytes of a non-zero id is an error, never "absent" (an absent
+    /// answer would let an attach proceed over a mark).
+    pub fn read_attach_id(&self) -> Result<glidefs_kernels::cache_loss::Local, CacheError> {
+        use glidefs_kernels::cache_loss::Local;
+        match std::fs::read(self.attach_path()) {
+            Ok(b) => match <[u8; 16]>::try_from(b.as_slice()).map(u128::from_le_bytes) {
+                Ok(id) if id != 0 => Ok(Local::Attached(id)),
+                _ => Err(CacheError::InvalidMetadata),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Local::Absent),
+            Err(e) => Err(CacheError::Io(e)),
+        }
+    }
+
     /// Validate configuration. Guards against zero block_size which would
     /// cause division-by-zero in num_blocks().
     pub fn validate(&self) -> Result<(), CacheError> {
