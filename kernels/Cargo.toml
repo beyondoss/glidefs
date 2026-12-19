@@ -471,6 +471,7 @@ mut_failed_write_marked_written = []
 mut_corrupt_is_fresh = []
 # device_map_kernel: a temporary file of the name is stray whoever writes it / a failed map removal is forgiven / the map is removed without a disconnect: glidefs `ublk::device_map::tests`, `nbd::tests`.
 mut_stray_ignores_in_flight = []
+mut_stray_ignores_other_process = []
 mut_nbd_shutdown_forgives_map_removal = []
 mut_map_removed_on_hot_reload = []
 # nbd_queue: the scheduler is not in the tuning set: glidefs `nbd::tests::an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler`.

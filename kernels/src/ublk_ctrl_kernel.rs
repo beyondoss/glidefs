@@ -487,45 +487,72 @@ pub proof fn thm_a_taken_id_is_replaced_by_any_id_once(res: i32, asked_id: i32)
 {
 }
 
-/// The go-ahead to remove a device's run-dir JSON (`<run dir>/<id>.json`): built only by [`run_file_of_stopped`] and [`run_file_of_deleted`].
+/// The go-ahead to remove a device's run-dir JSON (`<run dir>/<id>.json`): built only by [`run_file_removal`].
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub struct RunFileRemoval {
     seal: (),
 }
 
-/// A device the process added is stopping: its run file describes a daemon that is going away. A handle that did not add the device (`for_add_dev`
-/// false) never removes the adder's file.
+/// What ended a device's life as this handle sees it.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum RunEnd {
+    /// The device is stopping. `for_add_dev`: this handle added it (a handle that did not add the device never removes the adder's file).
+    Stopped { for_add_dev: bool },
+    /// A delete command was answered `res`: the kernel took it when `res >= 0`; a failed delete keeps the file.
+    Deleted { res: i32 },
+}
+
+pub open spec fn run_file_removal_spec(end: RunEnd) -> bool {
+    match end {
+        RunEnd::Stopped { for_add_dev } => for_add_dev,
+        RunEnd::Deleted { res } => res >= 0,
+    }
+}
+
+/// `Some` exactly when the file describes a daemon or device that is going away and this handle owns it.
 #[cfg(not(feature = "mut_run_file_always_removed"))]
-pub fn run_file_of_stopped(for_add_dev: bool) -> (r: Option<RunFileRemoval>)
+pub fn run_file_removal(end: RunEnd) -> (r: Option<RunFileRemoval>)
     ensures
-        r.is_some() <==> for_add_dev,
+        r.is_some() == run_file_removal_spec(end),
 {
-    if for_add_dev {
+    let go = match end {
+        RunEnd::Stopped { for_add_dev } => for_add_dev,
+        RunEnd::Deleted { res } => res >= 0,
+    };
+    if go {
         Some(RunFileRemoval { seal: () })
     } else {
         None
     }
 }
 
-/// Mutation: every handle removes the run file, the adder's included.
+/// Mutation: every handle removes the run file when it stops, the adder's included.
 #[cfg(feature = "mut_run_file_always_removed")]
-pub fn run_file_of_stopped(for_add_dev: bool) -> (r: Option<RunFileRemoval>)
+pub fn run_file_removal(end: RunEnd) -> (r: Option<RunFileRemoval>)
     ensures
-        r.is_some() <==> for_add_dev,
+        r.is_some() == run_file_removal_spec(end),
 {
-    Some(RunFileRemoval { seal: () })
-}
-
-/// The kernel took the delete (`res`, a delete command's answer, is non-negative): the file describes a device that is gone. A failed delete keeps it.
-pub fn run_file_of_deleted(res: i32) -> (r: Option<RunFileRemoval>)
-    ensures
-        r.is_some() <==> res >= 0,
-{
-    if res >= 0 {
+    let go = match end {
+        RunEnd::Stopped { for_add_dev: _ } => true,
+        RunEnd::Deleted { res } => res >= 0,
+    };
+    if go {
         Some(RunFileRemoval { seal: () })
     } else {
         None
     }
+}
+
+pub proof fn thm_a_run_file_goes_only_with_its_device(end: RunEnd)
+    ensures
+        run_file_removal_spec(end) <==> match end {
+            RunEnd::Stopped { for_add_dev } => for_add_dev,
+            RunEnd::Deleted { res } => res >= 0,
+        },
+        // Liveness partner: an adder that stops, and a delete the kernel took, each remove the file.
+        end == (RunEnd::Stopped { for_add_dev: true }) ==> run_file_removal_spec(end),
+        forall|res: i32| res >= 0 ==> run_file_removal_spec(RunEnd::Deleted { res }),
+{
 }
 
 } // verus!

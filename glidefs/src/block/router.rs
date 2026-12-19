@@ -4889,8 +4889,9 @@ impl ExportRouter {
     /// Shutdown all device managers (full shutdown — disconnects kernel devices).
     ///
     /// For hot reload, do NOT call this. Let the process exit so devices stay
-    /// alive and the new process can reconfigure them.
-    pub async fn shutdown_devices(&self) -> Result<(), RouterError> {
+    /// alive and the new process can reconfigure them. `hot_reload` is the caller's fact that the next process reclaims the NBD devices
+    /// through their map: the map is then left in place.
+    pub async fn shutdown_devices(&self, hot_reload: bool) -> Result<(), RouterError> {
         #[cfg(target_os = "linux")]
         {
             info!("Shutting down NBD kernel devices...");
@@ -4902,9 +4903,9 @@ impl ExportRouter {
             };
             let mut failed: Vec<String> = Vec::new();
             #[cfg(any(test, feature = "test-utils"))]
-            let nbd_result = if self.device_fault.load(Ordering::Relaxed) { Err(anyhow::anyhow!("injected device fault")) } else { nbd.shutdown().await };
+            let nbd_result = if self.device_fault.load(Ordering::Relaxed) { Err(anyhow::anyhow!("injected device fault")) } else { nbd.shutdown(hot_reload).await };
             #[cfg(not(any(test, feature = "test-utils")))]
-            let nbd_result = nbd.shutdown().await;
+            let nbd_result = nbd.shutdown(hot_reload).await;
             if let Err(e) = nbd_result {
                 error!("NBD device shutdown failed: {}", e);
                 failed.push(format!("nbd: {e}"));
@@ -7660,10 +7661,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let router = create_test_router(&temp_dir).await;
         router.device_fault.store(true, Ordering::Relaxed);
-        let err = router.shutdown_devices().await.expect_err("a failed manager is not reported done");
+        let err = router.shutdown_devices(false).await.expect_err("a failed manager is not reported done");
         assert!(err.to_string().contains("nbd"), "the error names the manager: {err}");
         router.device_fault.store(false, Ordering::Relaxed);
-        router.shutdown_devices().await.expect("a shutdown with nothing failing is done");
+        router.shutdown_devices(false).await.expect("a shutdown with nothing failing is done");
     }
 
     #[tokio::test]
@@ -10028,8 +10029,8 @@ mod tests {
         let router = create_test_router(&temp_dir).await;
 
         // Shutdown devices with nothing registered — should be a no-op
-        router.shutdown_devices().await.unwrap();
-        router.shutdown_devices().await.unwrap();
+        router.shutdown_devices(false).await.unwrap();
+        router.shutdown_devices(false).await.unwrap();
     }
 
     // =========================================================================
