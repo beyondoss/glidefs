@@ -34,8 +34,8 @@ pub static STRAY_TMP_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// or parsed is set aside as `<name>.corrupt` (so the next write cannot destroy the evidence), counted and logged at error, and the ids are
 /// re-derived: the map only states a preferred id, and the kernel assigns one when it is absent or taken, so the exports come up with new
 /// `/dev/ublkbN` numbers and nothing else is lost.
-pub(super) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
-    remove_stray_tmps(path);
+pub(crate) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
+    remove_stray_tmps(path, &STRAY_TMP_FAILURES);
     let (absent, parsed) = match std::fs::read_to_string(path) {
         Ok(data) => (false, serde_json::from_str::<HashMap<String, i32>>(&data).map_err(|e| e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, Err(e.to_string())),
@@ -70,23 +70,48 @@ fn file_name(path: &Path) -> &str {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("ublk_devices.json")
 }
 
-/// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind; no writer of the previous run is alive.
-pub(crate) fn remove_stray_tmps(path: &Path) {
-    sweep_stray_tmps(path, &STRAY_TMP_FAILURES);
+/// The temporary files the writes of this process hold right now (registered before the file exists, until the write is over). The stray sweep
+/// holds this lock while it runs, so a write cannot start under it, and it never removes a file listed here (`is_stray`).
+static IN_FLIGHT: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// A registration in [`IN_FLIGHT`]; the write's tmp file is released when it drops.
+struct InFlight(PathBuf);
+
+impl InFlight {
+    fn register(tmp: PathBuf) -> Self {
+        IN_FLIGHT.lock().push(tmp.clone());
+        InFlight(tmp)
+    }
 }
 
-/// [`remove_stray_tmps`], counting a file that cannot be removed in `failures` (a test passes its own).
-fn sweep_stray_tmps(path: &Path, failures: &AtomicU64) {
-    let dir = match path.parent() {
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.lock().retain(|p| p != &self.0);
+    }
+}
+
+/// The directory a map file's siblings live in (`.` for a bare file name).
+fn dir_of(path: &Path) -> &Path {
+    match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
-    };
+    }
+}
+
+/// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind. The kernel's `is_stray` names the files to remove:
+/// ones of that name that no write of this process holds ([`IN_FLIGHT`], read under the lock the sweep keeps for its whole run), so a write of
+/// another map in the directory, or one in flight on a restart that did not stop the old writers, never loses its file.
+/// A file that cannot be removed is counted in `failures` (production: [`STRAY_TMP_FAILURES`]; a test passes its own).
+pub(crate) fn remove_stray_tmps(path: &Path, failures: &AtomicU64) {
+    let dir = dir_of(path);
     let prefix = format!("{}.", file_name(path));
+    let held = IN_FLIGHT.lock();
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let n = e.file_name();
         let n = n.to_string_lossy();
-        if n.starts_with(&prefix) && n.ends_with(".tmp") {
+        let in_flight = held.iter().any(|h| h.file_name() == Some(e.file_name().as_os_str()) && dir_of(h) == dir);
+        if glidefs_kernels::device_map_kernel::is_stray(n.starts_with(&prefix), n.ends_with(".tmp"), in_flight) {
             if let Err(err) = std::fs::remove_file(e.path()) {
                 if err.kind() != std::io::ErrorKind::NotFound && !cfg!(feature = "mut_stray_tmp_failure_silent") {
                     failures.fetch_add(1, Ordering::Relaxed);
@@ -235,17 +260,14 @@ pub(crate) fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<
     static NONCE: AtomicU64 = AtomicU64::new(0);
     // Unique per writer and per write, so two writers on one cache dir never share a temporary file.
     let tmp = path.with_file_name(format!("{}.{}.{}.tmp", file_name(path), std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
+    let _held = InFlight::register(tmp.clone()); // until the write is over, the stray sweep leaves this file alone
     let put = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&json)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
-        let dir = match path.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d,
-            _ => Path::new("."),
-        };
-        std::fs::File::open(dir)?.sync_all()
+        std::fs::File::open(dir_of(path))?.sync_all()
     };
     put().inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -491,9 +513,24 @@ mod tests {
         std::fs::create_dir(&stray).unwrap();
         std::fs::write(stray.join("x"), "y").unwrap(); // remove_file on a directory fails
         let failures = AtomicU64::new(0); // this test's own counter: no parallel test can move it
-        sweep_stray_tmps(&path, &failures);
+        remove_stray_tmps(&path, &failures);
         assert_eq!(failures.load(Ordering::Relaxed), 1, "the failure is counted");
         assert!(stray.exists());
+    }
+
+    /// `mut_stray_ignores_in_flight`: the sweep never removes the temporary file a write of this process holds, and removes it once the write is over.
+    #[test]
+    fn a_sweep_leaves_the_tmp_file_a_write_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        let held = dir.path().join("ublk_devices.json.7.1.tmp");
+        std::fs::write(&held, "half").unwrap();
+        let guard = InFlight::register(held.clone());
+        remove_stray_tmps(&path, &AtomicU64::new(0));
+        assert!(held.exists(), "a write in flight keeps its file");
+        drop(guard);
+        remove_stray_tmps(&path, &AtomicU64::new(0));
+        assert!(!held.exists(), "a file no write holds is stray");
     }
 
     /// A crash between create and rename leaves a temporary file; startup removes it.
