@@ -10528,6 +10528,8 @@ mod tests {
         // Flush child to S3
         router.drain_export("child").await.unwrap();
         drop(child);
+        // The writer leaves cleanly (its drain cleared the head's writer mark), so the cold reader's empty directory is not a lost cache (bug 22).
+        router.detach_export("child").await.unwrap();
 
         // Cold reader from a fresh directory
         let reader_dir = TempDir::new().unwrap();
@@ -11090,7 +11092,7 @@ mod tests {
         let before = store.manifest_puts.load(Ordering::SeqCst);
         router.detach_export("probe").await.unwrap();
         let per_detach = store.manifest_puts.load(Ordering::SeqCst) - before;
-        assert_eq!(per_detach, 1, "a detach drains once; its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
+        assert_eq!(per_detach, 2, "a detach drains once (its commit) and clears the writer mark the head was born with (bug 23); its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
 
         router.create_export(test_export_config("durable"), false, None, None).await.unwrap();
         router.get_handler("durable").await.unwrap().write(0, &[0xCD; 128 * 1024], false).await.unwrap();

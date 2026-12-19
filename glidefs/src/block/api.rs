@@ -2915,6 +2915,8 @@ mod tests {
         // Node B (the new owner) takes the volume at generation 6.
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -2963,6 +2965,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let cs = crate::block::content_store::ContentStore::new_for_test(Arc::clone(&shared), "test/exports/vol1");
@@ -3012,6 +3016,8 @@ mod tests {
         // Node B attaches with a STALE generation 4 → fenced (409), no clobber.
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -3106,6 +3112,8 @@ mod tests {
         // revision advances to 2 → the fresher incarnation seizes the volume.
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -4129,6 +4137,8 @@ mod tests {
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
         assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
         let before: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         let refused = crate::head::tag_fenced_total();
@@ -5054,6 +5064,8 @@ mod tests {
         // is blank and costs no request: no index entry is read.
         let temp2 = TempDir::new().unwrap();
         let router2 = create_test_router_with_store(&temp2, store.clone()).await;
+        // The child was born with its writer mark and this node leaves it cleanly (bug 23), so the other node's attach proceeds.
+        router.detach_export("fork1").await.unwrap();
         store.reset();
         let q = attach_q(&router2, "fork1", "base").await;
         let resp = request(&router2, Method::PUT, &format!("/api/exports/fork1?{q}"), Some(r#"{"size_gb": 0.01}"#)).await;
@@ -5176,6 +5188,8 @@ mod tests {
 
         // The fence is unchanged: a node attaching the name with a lower token is refused, the same token is granted.
         let router2 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        // The child was born with its writer mark and this node leaves it cleanly (bug 23), so the other node's attach proceeds.
+        router.detach_export("box1").await.unwrap();
         let q = attach_q(&router2, "box1", "base").await;
         let resp = request(&router2, Method::PUT, &format!("/api/exports/box1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 9}"#)).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "an older token attaches a volume held by (2,1)");
@@ -5671,6 +5685,8 @@ mod tests {
         got.push(("attach on another node: boot prefetch", pre));
         assert_eq!(request(&a, Method::PUT, "/api/exports/held", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await.status(), StatusCode::CREATED);
         let inc = inc_hex(a.head_incarnation("held", "held").await.unwrap().unwrap());
+        // The holder never drained and its cache is on another node: the operator accepts its loss first (bug 22), outside the measured request.
+        b.rollback_export("held", "held").await.unwrap();
         store.reset();
         let resp = request(&b, Method::PUT, &format!("/api/exports/held?{}", q("held", &inc)), Some(at)).await;
         assert!(resp.status().is_success(), "{}", store.table());
@@ -5830,7 +5846,7 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
         ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
@@ -5845,7 +5861,7 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
         ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
@@ -6011,6 +6027,8 @@ mod tests {
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
         assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
         let resp = request(&node_a, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=0", None).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "a purge on a held version that moved is refused");
