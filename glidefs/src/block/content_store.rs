@@ -3413,11 +3413,11 @@ mod tests {
             body(router, "async fn delete_own_image_entry("),
         ];
         for d in deleters {
-            let deletes = d.matches(".delete(").count();
+            let deletes = d.matches(".delete(").count() + d.matches(".delete_if_match(").count();
             let d = &d.replace("purge_gate::", "");
             let d = d.as_str();
             assert_eq!(d.matches("purge_gate").count(), deletes, "each delete has its gate: {d}");
-            assert!(d.find("purge_gate").unwrap() < d.find(".delete(").unwrap(), "the gate comes before the delete");
+            assert!(d.find("purge_gate").unwrap() < d.find(".delete(").or_else(|| d.find(".delete_if_match(")).unwrap(), "the gate comes before the delete");
             assert!(d.matches("target.key()").count() >= deletes, "a delete's path comes from the gate's target");
             assert!(!d.contains("delete(&meta.location)"), "a delete takes the gate's target, not the listed location");
         }

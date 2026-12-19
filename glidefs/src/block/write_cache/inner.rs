@@ -1042,6 +1042,11 @@ pub(super) fn finish_copy_back(
 
 /// The recovery plan for a copy-back made while running (a failed flush giving its blocks back, a post-takeover recovery): the same
 /// decision as `open`'s, over the facts at the call.
+///
+/// `wal_corrupt: false` is the fact at every call, not a default: `open` refuses a WAL with a corrupt non-tail record (`recover_plan` answers
+/// `Refuse`, `init.rs`), so a cache that exists, and so a running one that reaches a copy-back, opened over a WAL with `corrupt_records == 0`;
+/// the running cache replays nothing, it only appends (an append's torn tail is `replay`'s torn-tail, never a corrupt record). A copy-back
+/// therefore never meets the fact `recover_plan` refuses on. `copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal` pins it.
 pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durability::RecoverPlan, CacheError> {
     use glidefs_kernels::durability::{Recover, RecoverFacts, recover_plan};
     match recover_plan(RecoverFacts {

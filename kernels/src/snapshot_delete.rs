@@ -151,6 +151,7 @@ pub fn step(d: Del, o: Obs) -> (r: (Del, Next))
 /// The go-ahead to delete the snapshot's index entry or its owner markers: built only by [`go_of`], from the request the kernel named. The
 /// performers (`ExportRouter::delete_snapshot_entry`, `delete_snapshot_markers`) take it, so neither deletes on any other say-so. A private
 /// field, no derive: nothing else builds one.
+#[allow(dead_code)] // the private `seal` is the guarantee: nothing else builds one, and nothing reads it
 pub struct AfterTomb {
     seal: (),
 }

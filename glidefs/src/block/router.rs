@@ -1833,15 +1833,13 @@ impl ExportRouter {
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
         };
-        if cfg!(feature = "mut_image_entry_delete_unconditional") {
-            return match self.object_store.delete(&Path::from(target.key())).await {
-                Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
-                Err(e) => Err(e.into()),
-            };
-        }
         let etag = etag.ok_or_else(|| RouterError::Manifest(format!("the image entry of '{name}' was read without an ETag: its delete cannot be conditional")))?;
-        self.store_cond_delete()
-            .delete_if_match(&Path::from(target.key()), etag)
+        // `mut_image_entry_delete_unconditional`: the delete ignores the version (`metastore::test_utils::UnconditionalDelete`).
+        #[cfg(feature = "mut_image_entry_delete_unconditional")]
+        let cd: Arc<dyn crate::metastore::CondDelete> = Arc::new(crate::metastore::test_utils::UnconditionalDelete(Arc::clone(&self.object_store)));
+        #[cfg(not(feature = "mut_image_entry_delete_unconditional"))]
+        let cd = self.store_cond_delete();
+        cd.delete_if_match(&Path::from(target.key()), etag)
             .await
             .map_err(|e| RouterError::ContentStore(crate::block::content_store::ContentStoreError::ObjectStore(object_store::Error::Generic { store: "conditional delete", source: e.into() })))
     }
@@ -6751,6 +6749,30 @@ mod tests {
             assert!(validate_export_name(n).is_err(), "{n}");
         }
         assert!(validate_export_name("ubuntu-22.04").is_ok());
+    }
+
+    /// A purge deletes the image-index entry it read, at the version it read (`delete_own_image_entry`): an entry a promote registered between the plan's
+    /// read and the delete is left (`Ok(false)`, and the plan reads it again). Red under `mut_image_entry_delete_unconditional` (main's unconditional
+    /// DELETE removes the promote's entry). Liveness partner: at the version read, the entry goes; a read with no ETag is an error, never an
+    /// unconditional delete.
+    #[tokio::test]
+    async fn an_image_entry_registered_after_the_purge_read_is_not_deleted() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = create_test_router(&temp_dir).await;
+        router.save_image_entry(&ImageEntry::new("vol", "vol", "vol")).await.unwrap();
+        let (_, read_etag) = router.load_image_entry_versioned("vol").await.unwrap().expect("the entry is there");
+        assert!(read_etag.is_some(), "the in-memory store returns an ETag");
+        // A promote registers its entry under the name between the plan's read and the delete.
+        let json = serde_json::to_vec(&ImageEntry::new("vol", "elsewhere", "vol")).unwrap();
+        router.object_store.put(&router.index_image_path("vol"), json.into()).await.unwrap();
+        assert!(!router.delete_own_image_entry("vol", read_etag.as_deref()).await.unwrap(), "another version stands: left");
+        let kept = router.load_image_entry("vol").await.unwrap().expect("the promote's entry was not deleted");
+        assert_eq!(kept.pool, "elsewhere");
+        let (_, current) = router.load_image_entry_versioned("vol").await.unwrap().unwrap();
+        assert!(router.delete_own_image_entry("vol", None).await.is_err(), "no ETag, no delete");
+        assert!(router.delete_own_image_entry("vol", current.as_deref()).await.unwrap(), "at the version read it goes");
+        assert!(router.load_image_entry("vol").await.unwrap().is_none());
+        assert!(router.delete_own_image_entry("vol", current.as_deref()).await.unwrap(), "already gone is done");
     }
 
     /// `readiness_check`: two checks never share a probe file (`mut_readiness_shared_probe`), so one's remove cannot fail the other's.

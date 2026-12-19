@@ -200,6 +200,7 @@ pub fn claim_loc(op: Op, loc: Loc) -> (l: Loc)
 /// The claim holds the name `Closing` for the sweep that follows (a teardown, or a purge's S3 sweep): built only by [`hold`]. The store sweep
 /// (`ExportRouter::purge_s3_state`, reached from `remove_export` and `purge_absent_export`) takes it, so none runs on a name this claim did not hold.
 /// A private field, no derive: nothing else builds one.
+#[allow(dead_code)] // the private `seal` is the guarantee: nothing else builds one, and nothing reads it
 pub struct SweepHeld {
     seal: (),
 }
