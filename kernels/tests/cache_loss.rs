@@ -1,7 +1,7 @@
 //! `glidefs_kernels::cache_loss` (bug 22): the attach's verdict over the head's writer mark and the cache directory's own attach id, called as the
 //! router calls it. Each test states a theorem of the module; `mut_cache_loss_today` turns the first three red.
 
-use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, mark_to_set};
+use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, mark_to_set, may_clear_mark};
 
 #[test]
 fn a_fresh_cache_over_an_undrained_head_is_refused_not_opened() {
@@ -50,4 +50,24 @@ fn only_a_verdict_that_lets_the_attach_seize_mints_the_go_ahead() {
     assert!(attach_go(Verdict::CacheLost, 7).is_none());
     assert_eq!(attach_go(Verdict::Proceed, 7).expect("Proceed mints one").mark(), mark_to_set(Verdict::Proceed, 7));
     assert_eq!(attach_go(Verdict::Replay, 7).expect("Replay mints one").mark(), 0, "a replay leaves the head's mark");
+}
+
+#[test]
+fn a_drain_of_a_writable_export_never_clears_the_mark() {
+    // `mut_drain_alone_clears_mark` clears here: a write acked after the drain would be covered by no mark.
+    for remaining in [0u64, 1] {
+        for (skip, fenced, drained, ahead) in [(false, false, true, false), (true, false, true, false), (false, true, true, false), (false, false, false, false), (false, false, true, true)] {
+            assert!(!may_clear_mark(false, remaining, skip, fenced, drained, ahead));
+        }
+    }
+}
+
+#[test]
+fn a_quiesced_clean_drain_clears_the_mark_and_every_other_state_keeps_it() {
+    assert!(may_clear_mark(true, 0, false, false, true, false));
+    assert!(!may_clear_mark(true, 1, false, false, true, false), "blocks still owed");
+    assert!(!may_clear_mark(true, 0, true, false, true, false), "a purge discards");
+    assert!(!may_clear_mark(true, 0, false, true, true, false), "a superseded writer's mark is the new owner's");
+    assert!(!may_clear_mark(true, 0, false, false, false, false), "dirty or syncing");
+    assert!(!may_clear_mark(true, 0, false, false, true, true), "manifest ahead of the store");
 }
