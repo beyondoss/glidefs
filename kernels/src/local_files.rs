@@ -9,9 +9,132 @@
 //! * [`probe_file`]: the scratch file a readiness probe writes and removes, unique per call and absent when the probe starts. Its name starts with a `.`, and an export's name starts
 //!   alphanumeric (`manifest_names::export_name_admitted`), so no probe file is ever an export's file.
 //!
-//! Mutations (`cargo test -p glidefs-kernels --features mut_x --test local_files` must go red): `mut_local_file_any` ([`own_file`] names any
-//! file), `mut_retired_dirs_include_live` (the live tier's directory is retired), `mut_readiness_shared_probe` ([`probe_file`] ignores its
-//! sequence: every probe is the same file, so one's remove fails the other's write).
+//! Parsing and deciding are split. A string is read by plain Rust, unit-tested in `tests/local_files.rs`, into a class ([`DirClass`], [`Seen`], [`crate::boot_sweep::Kind`]);
+//! the decision over the class is a Verus fn whose `ensures` states the rule, and production calls it:
+//! * [`retired_licensed`]: a directory is removed only when its class is `Retired` and a stat found it `Present` (`thm_a_retired_dir_is_removed_only_when_retired_and_there`:
+//!   never the live tier, never a directory nothing found; liveness: a retired directory that is there is removed).
+//! * [`probe_licensed`]: the probe writes and removes only where a stat found nothing (`thm_a_probe_never_touches_a_file_it_did_not_create`; liveness: an absent name is licensed).
+//! * [`crate::boot_sweep::removes`]: a stray temporary goes only under an exclusive lease (`own_file` classifies the name into a [`crate::boot_sweep::Kind`]).
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `cargo test -p glidefs-kernels --features mut_x --test local_files` too):
+//! `mut_retired_dirs_include_live` ([`retired_licensed`] licenses the live tier's directory too), `mut_retired_dir_unseen` (it licenses a directory nothing found),
+//! `mut_probe_overwrites` ([`probe_licensed`] licenses a probe over whatever is there). Parsing mutants, red in a test only (a string is not in Verus's reach):
+//! `mut_local_file_any` ([`own_file`] names any file), `mut_readiness_shared_probe` ([`probe_name`] ignores its sequence: every probe is the same file, so one's remove
+//! fails the other's write).
+
+use vstd::prelude::*;
+
+verus! {
+
+/// What a `stat` of a path found, read by the shell and handed to a decision: `Present` (any entry), `Absent` (`NotFound`), or `Unknown` (any other
+/// error: nothing can be said about the path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    Absent,
+    Present,
+    Unknown,
+}
+
+/// What a directory name under the cache directory is: one an earlier layout left (`Retired`), the pack-index cache's live tier (`Live`), or neither.
+/// Read from the name by [`known_dir`], never decided there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirClass {
+    Retired,
+    Live,
+    Other,
+}
+
+pub open spec fn retired_licensed_spec(class: DirClass, seen: Seen) -> bool {
+    class == DirClass::Retired && seen == Seen::Present
+}
+
+/// Whether a directory of `class`, that a `stat` found as `seen`, is removed: only a retired one that is there. An absent directory is done (nothing to
+/// remove) and an unknown one is the shell's error, so neither licenses a remove.
+#[cfg(not(any(feature = "mut_retired_dirs_include_live", feature = "mut_retired_dir_unseen")))]
+pub fn retired_licensed(class: DirClass, seen: Seen) -> (r: bool)
+    ensures
+        r == retired_licensed_spec(class, seen),
+{
+    match (class, seen) {
+        (DirClass::Retired, Seen::Present) => true,
+        _ => false,
+    }
+}
+
+/// Mutation: the live tier's directory is retired too (removed with its contents).
+#[cfg(feature = "mut_retired_dirs_include_live")]
+pub fn retired_licensed(class: DirClass, seen: Seen) -> (r: bool)
+    ensures
+        r == retired_licensed_spec(class, seen),
+{
+    match (class, seen) {
+        (DirClass::Retired, Seen::Present) => true,
+        (DirClass::Live, Seen::Present) => true,
+        _ => false,
+    }
+}
+
+/// Mutation: a directory nothing found is licensed.
+#[cfg(all(feature = "mut_retired_dir_unseen", not(feature = "mut_retired_dirs_include_live")))]
+pub fn retired_licensed(class: DirClass, seen: Seen) -> (r: bool)
+    ensures
+        r == retired_licensed_spec(class, seen),
+{
+    match class {
+        DirClass::Retired => true,
+        _ => false,
+    }
+}
+
+pub proof fn thm_a_retired_dir_is_removed_only_when_retired_and_there(class: DirClass, seen: Seen)
+    ensures
+        // The live tier is never removed, whatever a stat found; a directory neither retired nor live is never removed.
+        class == DirClass::Live ==> !retired_licensed_spec(class, seen),
+        retired_licensed_spec(class, seen) ==> class == DirClass::Retired && seen == Seen::Present,
+        // Absent is done and unknown is an error, neither is a licence.
+        seen != Seen::Present ==> !retired_licensed_spec(class, seen),
+        // Liveness partner: a retired directory that is there is removed.
+        (class == DirClass::Retired && seen == Seen::Present) ==> retired_licensed_spec(class, seen),
+{
+}
+
+pub open spec fn probe_licensed_spec(seen: Seen) -> bool {
+    seen == Seen::Absent
+}
+
+/// Whether the readiness probe writes and removes the file a `stat` found as `seen`: only where nothing is, so it never overwrites or removes a file it did
+/// not create.
+#[cfg(not(feature = "mut_probe_overwrites"))]
+pub fn probe_licensed(seen: Seen) -> (r: bool)
+    ensures
+        r == probe_licensed_spec(seen),
+{
+    match seen {
+        Seen::Absent => true,
+        _ => false,
+    }
+}
+
+/// Mutation: a probe is licensed over whatever is there.
+#[cfg(feature = "mut_probe_overwrites")]
+pub fn probe_licensed(seen: Seen) -> (r: bool)
+    ensures
+        r == probe_licensed_spec(seen),
+{
+    true
+}
+
+pub proof fn thm_a_probe_never_touches_a_file_it_did_not_create(seen: Seen)
+    ensures
+        probe_licensed_spec(seen) ==> seen == Seen::Absent,
+        seen == Seen::Present ==> !probe_licensed_spec(seen),
+        seen == Seen::Unknown ==> !probe_licensed_spec(seen),
+        // Liveness partner: an absent name is licensed.
+        seen == Seen::Absent ==> probe_licensed_spec(seen),
+{
+}
+
+} // verus!
 
 /// The extensions of the files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfiles, the WAL's
 /// two rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary, the pool record with its temporary and the attach id (bug 22) with its temporary.
@@ -81,15 +204,6 @@ pub fn stray_tmp(export: &str, file: &str, held: crate::boot_sweep::Held) -> Opt
     if crate::boot_sweep::removes(held, own.kind()) { Some(own) } else { None }
 }
 
-/// What a `stat` of a path found, read by the shell and handed to a decision: `Present` (any entry), `Absent` (`NotFound`), or `Unknown` (any other
-/// error: nothing can be said about the path).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Seen {
-    Absent,
-    Present,
-    Unknown,
-}
-
 /// A directory an earlier layout left: minted only by [`retired_dir`].
 pub struct RetiredDir {
     name: &'static str,
@@ -103,24 +217,25 @@ impl RetiredDir {
 }
 
 /// The names of the directories an earlier layout left. The live tier ([`LIVE_PACK_INDEX_DIR`]) is never among them.
-///
-/// Mutation: `mut_retired_dirs_include_live` retires the live tier too.
 pub fn retired_names() -> Vec<&'static str> {
-    let mut v: Vec<&'static str> = RETIRED.to_vec();
-    if cfg!(feature = "mut_retired_dirs_include_live") {
-        v.push(LIVE_PACK_INDEX_DIR);
-    }
-    v
+    RETIRED.to_vec()
 }
 
-/// The go-ahead to remove the retired directory `name`, from what a `stat` of it found: `Some` only when `name` is a retired one and it is there
-/// (`Present`). An absent directory is done (nothing to remove) and an unknown one is the shell's error, so neither licenses a remove. The live
-/// tier is never named by [`retired_names`], so it is never licensed.
-///
-/// Mutation: `mut_retired_dirs_include_live` (see [`retired_names`]); `mut_retired_dir_unseen` licenses a directory nothing found.
+/// Read a directory name into its class: the live tier, a retired directory of an earlier layout, or neither (`None`: not a name this module knows).
+/// Plain parsing: whether it is removed is [`retired_licensed`]'s.
+pub fn known_dir(name: &str) -> Option<(&'static str, DirClass)> {
+    if name == LIVE_PACK_INDEX_DIR {
+        return Some((LIVE_PACK_INDEX_DIR, DirClass::Live));
+    }
+    RETIRED.iter().find(|n| **n == name).map(|n| (*n, DirClass::Retired))
+}
+
+/// The go-ahead to remove the directory `name`, from what a `stat` of it found: `Some` only when [`retired_licensed`] (proven) says its class is retired
+/// and it is there. An absent directory is done (nothing to remove) and an unknown one is the shell's error, so neither licenses a remove. The live
+/// tier is never licensed.
 pub fn retired_dir(name: &str, seen: Seen) -> Option<RetiredDir> {
-    let name = retired_names().into_iter().find(|n| *n == name)?;
-    if seen == Seen::Present || cfg!(feature = "mut_retired_dir_unseen") { Some(RetiredDir { name }) } else { None }
+    let (dir, class) = known_dir(name)?;
+    if retired_licensed(class, seen) { Some(RetiredDir { name: dir }) } else { None }
 }
 
 /// The scratch file a readiness probe writes and removes: minted only by [`probe_file`].
@@ -146,11 +261,9 @@ pub fn probe_name(pid: u32, seq: u64) -> String {
     format!(".health-probe.{pid}.{seq}")
 }
 
-/// The go-ahead to write and remove the probe file `name` (from [`probe_name`]), from what a `stat` of it found: `Some` only when nothing is there
-/// (`Absent`), so the probe never overwrites or removes a file it did not create (a leftover of a crashed probe is kept and the check reports the
-/// directory unwritable, visibly, until the next probe uses its next number).
-///
-/// Mutation: `mut_probe_overwrites` licenses a probe over whatever is there.
+/// The go-ahead to write and remove the probe file `name` (from [`probe_name`]), from what a `stat` of it found: `Some` only when [`probe_licensed`] (proven)
+/// says nothing is there, so the probe never overwrites or removes a file it did not create (a leftover of a crashed probe is kept and the check reports
+/// the directory unwritable, visibly, until the next probe uses its next number).
 pub fn probe_file(name: String, seen: Seen) -> Option<ProbeFile> {
-    if seen == Seen::Absent || cfg!(feature = "mut_probe_overwrites") { Some(ProbeFile { name }) } else { None }
+    if probe_licensed(seen) { Some(ProbeFile { name }) } else { None }
 }

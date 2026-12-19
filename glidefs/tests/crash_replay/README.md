@@ -97,7 +97,11 @@ The python harness above crashes the daemon under a block workload. The v5.1 lay
 packs, create/fork, purge, GC) whose crash rows are DESIGN-v5.1 s13. `tests/g4_crash_replay` replays them through the production
 `ExportRouter` with the same discipline: the store journals every landed mutation; for every prefix k of an operation's journal (a crash
 before, between and after every mutation, and a reply lost after any) a fresh node starts on the state at k, checks what a reader may see,
-retries the operation as the caller would, and retries again (idempotent).
+retries the operation as the caller would, and retries again (idempotent). Each prefix also runs against both states the cache directory can be
+in against the head's writer mark (`Dir` in `main.rs`): `Owns` (the directory holds the id the mark names) and `Ahead` (a detach had cleared the mark
+and the next attach persisted a fresh id but died before its seize's CAS: the directory is ahead of the head). `Ahead` must recover with no
+`CacheLost` and leave the directory and the head in agreement, so a later attach does not trip on a stale id. Mutants `mut_attach_dir_ahead_refused`
+(a directory ahead of a clear mark is a lost cache) and `mut_attach_mark_not_persisted` (the seize sets a mark the directory never gets) turn it red.
 
 ```sh
 cargo test -p glidefs --features test-utils --test g4_crash_replay                  # wired ops: green
