@@ -294,6 +294,20 @@ mod failloud_tests {
         assert_eq!(owners.len(), 64, "a fresh owner is never an earlier one");
     }
 
+    /// The marker PUT writes only the mark's own owner's key: another owner's key is refused and nothing lands.
+    #[tokio::test]
+    async fn a_marker_put_cannot_write_another_owners_key() {
+        use glidefs_kernels::gc_liveness::Marked;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (mine, theirs) = (fresh_owner(), fresh_owner());
+        let their_key = blob_marker_key("oci", "abc", "t", theirs);
+        assert!(Marked::put(&StoreMarkers(&store), mine, &their_key).await.is_err(), "another owner's key is refused");
+        assert!(store.head(&ObjectPath::from(their_key)).await.is_err(), "nothing was written");
+        let my_key = blob_marker_key("oci", "abc", "t", mine);
+        assert!(Marked::put(&StoreMarkers(&store), mine, &my_key).await.is_ok(), "its own key is written");
+        assert!(store.head(&ObjectPath::from(my_key)).await.is_ok());
+    }
+
     /// Two publishes of one tag hold one blob; one fails and releases; the survivor's marker still stands, so the collector keeps the blob its
     /// manifests are about to name. Red under `mut_oci_marker_by_name_today` (main's key `{tag}.mk` is shared: the failed publish removes the survivor's).
     #[tokio::test]
