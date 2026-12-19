@@ -2106,12 +2106,6 @@ impl Owner {
         Owner(std::collections::hash_map::RandomState::new().build_hasher().finish())
     }
 
-    /// `mut_owner_pub_new_today`: #382's `Owner::new`, public and taking any value, so any caller names an owner.
-    #[cfg(feature = "mut_owner_pub_new_today")]
-    pub fn new(token: u64) -> Owner {
-        Owner(token)
-    }
-
     pub fn token(self) -> u64 {
         self.0
     }
@@ -2122,11 +2116,23 @@ impl Owner {
 #[derive(Debug)]
 pub struct Marked(Owner);
 
-/// The one store call that writes a writer's marker. It takes the [`Owner`] whose marker it writes, so a fn implementing it is guarded
-/// by the performer type; the only consumer is [`Marked::put`], which turns its `Ok` into a [`Marked`].
+/// The licence to PUT one writer's marker, minted only inside [`Marked::put`] (its field is private), so the store call that takes it
+/// runs only on the `Marked::put` path. It names the [`Owner`] whose marker is written.
+#[derive(Debug)]
+pub struct PutMark(Owner);
+
+impl PutMark {
+    pub fn owner(&self) -> Owner {
+        self.0
+    }
+}
+
+/// The one store call that writes a writer's marker; it takes the [`PutMark`] only [`Marked::put`] mints. The only impl is the object store's
+/// (`StoreMarkers`): a trait cannot be sealed across the kernels/glidefs crate boundary without also sealing the store's own impl, so
+/// `gate-sites.py` (SEALED-IMPL) fails on any other `impl MarkerPut`, since a no-op impl would mint a [`Marked`] with no PUT.
 pub trait MarkerPut {
     type Error;
-    fn put_marker(&self, owner: Owner, key: &str) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
+    fn put_marker(&self, mark: PutMark, key: &str) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 }
 
 /// Licence to remove the writer's own marker (`{name}.{owner}.mk`) once the descriptor or manifests naming the blob are written, or the
@@ -2168,7 +2174,7 @@ impl Marked {
     /// PUT `owner`'s marker at `key` through `store`: `Ok` mints the handle (only the store's own `Ok` can), an `Err` passes through
     /// (nothing landed that this writer knows of).
     pub async fn put<S: MarkerPut>(store: &S, owner: Owner, key: &str) -> Result<Marked, S::Error> {
-        store.put_marker(owner, key).await.map(|()| Marked(owner))
+        store.put_marker(PutMark(owner), key).await.map(|()| Marked(owner))
     }
 
     /// Theorem G's writer verdict ([`upload_verdict`]) on the claims read after the marker.

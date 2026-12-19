@@ -49,19 +49,16 @@ pub fn blob_marker_key(oci_base: &str, hex: &str, tag: &str, owner: Owner) -> St
 
 /// A fresh owner for one bless or publish (64 random bits).
 pub fn fresh_owner() -> Owner {
-    #[cfg(feature = "mut_owner_pub_new_today")]
-    return Owner::new(0); // #382's forgeable owner: every bless names the same one
-    #[cfg(not(feature = "mut_owner_pub_new_today"))]
     Owner::fresh()
 }
 
 /// The object store's marker PUT, the only impl of [`MarkerPut`](glidefs_kernels::gc_liveness::MarkerPut): [`Marked`](glidefs_kernels::gc_liveness::Marked)
-/// is made only from this PUT's own `Ok`. The fn takes the [`Owner`] whose marker it writes.
+/// is made only from this PUT's own `Ok`. The fn takes the `PutMark` only `Marked::put` mints.
 pub struct StoreMarkers<'a>(pub &'a Arc<dyn ObjectStore>);
 
 impl glidefs_kernels::gc_liveness::MarkerPut for StoreMarkers<'_> {
     type Error = object_store::Error;
-    async fn put_marker(&self, _owner: Owner, key: &str) -> Result<(), Self::Error> {
+    async fn put_marker(&self, _mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
         self.0.put(&ObjectPath::from(key), PutPayload::from_static(b"")).await.map(|_| ())
     }
 }
@@ -285,7 +282,7 @@ mod failloud_tests {
         assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
     }
 
-    /// An owner is minted only from entropy: two writers never share one (red under `mut_owner_pub_new_today`, where every bless names `Owner::new(0)`).
+    /// A fresh owner is never an earlier one: two writers do not share a marker.
     #[test]
     fn test_fresh_owners_are_distinct() {
         let owners: HashSet<u64> = (0..64).map(|_| fresh_owner().token()).collect();
