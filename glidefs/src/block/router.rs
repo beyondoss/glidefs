@@ -6674,6 +6674,30 @@ mod tests {
         assert!(validate_export_name("ubuntu-22.04").is_ok());
     }
 
+    /// `readiness_check`: concurrent checks on a healthy cache directory all report it writable (each probes its own file).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_readiness_checks_all_see_a_writable_cache() {
+        let router = Arc::new(ExportRouter::new_for_test().await);
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let r = Arc::clone(&router);
+            tasks.push(tokio::spawn(async move {
+                let mut unwritable = 0u32;
+                for _ in 0..50 {
+                    if !r.readiness_check().await.cache_writable {
+                        unwritable += 1;
+                    }
+                }
+                unwritable
+            }));
+        }
+        let mut bad = 0;
+        for t in tasks {
+            bad += t.await.unwrap();
+        }
+        assert_eq!(bad, 0, "a healthy cache directory was reported unwritable by a racing probe");
+    }
+
     /// OCI-3 (`mut_oci3_today`): a bless that fails leaves no `manifests/bless-oci-{name}` behind in the pool (it would be a live root pinning
     /// the packs the bless uploaded).
     #[tokio::test]
