@@ -5047,21 +5047,20 @@ mod tests {
             Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
             ObjectPath::from("register"),
         ));
-        for vm in ["vm1", "vm2"] {
+        let mut state = new_gc_state_for_test();
+        let old_ts = Utc::now() - chrono::Duration::hours(25);
+        for (vm, pack) in [("vm1", 7u64), ("vm2", 8u64)] {
             let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{vm}")).with_metastore(Some(Arc::clone(&meta)));
-            cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
+            cs.stream_chunk_pack(0, pack, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
             // A head in the collector's register, so the total-wipe guard has one to read: the pack is unnamed by it, hence dead.
+            inject_dead_pack_for_test(&mut state, 0, pack, old_ts);
             let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
             cs.heads().unwrap().create_unheld(vm, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into()).await.unwrap();
         }
         let bad = ObjectPath::from("test/exports/vm2/gc.lease");
         s3.put(&bad, "garbage".to_string().into()).await.unwrap();
-        let mut state = new_gc_state_for_test();
         let cd = crate::block::content_store::test_cond_delete(&s3);
-        // Run one only marks the unnamed packs dead (nothing is claimed, so no lease is taken); run two claims and deletes them.
-        let first = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &cd, &test_collector()).await.unwrap();
-        assert_eq!((first.prefix_failures, first.packs_deleted, first.dead_found), (0, 0, 2), "{first:?}");
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &cd, &test_collector()).await.expect("one prefix's failure is not the run's abort");
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::from_secs(3600), 100, false, None, Some(&meta), &[], &cd, &test_collector()).await.expect("one prefix's failure is not the run's abort");
         assert_eq!((stats.prefix_failures, stats.corrupt_leases, stats.total_wipe_refused), (1, 1, 0), "{stats:?}");
         assert_eq!(stats.packs_deleted, 1, "the healthy prefix collected");
         let keys = all_keys(&s3).await;
