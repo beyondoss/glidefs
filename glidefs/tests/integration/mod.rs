@@ -218,5 +218,5 @@ pub async fn delete_snapshot_and_object(cs: &ContentStore, s3: &Arc<dyn ObjectSt
     cs.put_snapshot_tomb(name, inc, sequence).await.unwrap();
     let key = glidefs::block::manifest::snapshot_s3_key(name, inc, sequence);
     s3.delete(&object_store::path::Path::from(format!("test/{key}"))).await.unwrap();
-    cs.delete_snapshot(name, inc, sequence).await.unwrap();
+    cs.delete_snapshot(name, inc, sequence, glidefs_kernels::snapshot_delete::go_of(glidefs_kernels::snapshot_delete::Next::DeleteMarkers, inc, sequence).unwrap()).await.unwrap();
 }

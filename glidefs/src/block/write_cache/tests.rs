@@ -5128,6 +5128,9 @@ fn cut_hold_structure() {
     assert_eq!(prod.matches(".put_snapshot(").count(), 1, "only put_cut_manifest writes a cut's manifest");
     assert_eq!(prod.matches(".put_owner_closed(").count(), 1, "only close_owner writes a closed marker");
     assert!(prod.contains("content_store.put_owner_closed(&hold,"), "close_owner writes the closed marker under its hold");
+    assert_eq!(prod.matches(".gc_closed_owners(").count(), 2, "close_owner sweeps closed markers once (and the mutation's own call)");
+    assert!(prod.contains("content_store.gc_closed_owners(&hold,"), "close_owner sweeps the closed markers under its hold");
+    assert!(include_str!("../content_store.rs").contains("gc_closed_owners(&self, _hold: &crate::block::cut_hold::CutHold<'_>,"), "the sweep takes the hold");
 
     // Order inside snapshot_owned: lock, hold, owner check, flush, marker, manifest.
     let start = prod.find("pub async fn snapshot_owned").expect("snapshot_owned");
@@ -6147,4 +6150,68 @@ async fn a_failed_checkpoint_leaves_no_temporary() {
     assert!(cache.save_metadata().is_err(), "the rename onto a non-empty directory fails");
     let tmps: Vec<_> = dir_names(dir.path()).into_iter().filter(|n| n.contains(".meta.tmp.")).collect();
     assert!(tmps.is_empty(), "a failed checkpoint left {tmps:?}");
+}
+
+/// `close_owner` deletes the closed markers it sweeps while it holds the export's `flush_lock` (the sweep takes the `CutHold`, so a re-close of an
+/// owner cannot land between its listing and its delete). A store that asks the lock at every DELETE of a `closed` marker sees it held; red under
+/// `mut_closed_gc_outside_lock` (the sweep runs after the lock is released, under a hold of a lock nobody else takes).
+#[tokio::test]
+async fn test_close_owner_sweeps_closed_markers_under_the_flush_lock() {
+    use async_trait::async_trait;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult, Result as ObjectStoreResult,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering as O};
+
+    /// Lists every `closed` marker as older than the keep bound, and asks `held` whenever one is deleted.
+    struct ProbeStore {
+        inner: InMemory,
+        held: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+        deletes_held: AtomicUsize,
+        deletes_unheld: AtomicUsize,
+    }
+    impl std::fmt::Debug for ProbeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "ProbeStore") }
+    }
+    impl std::fmt::Display for ProbeStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "ProbeStore") }
+    }
+    #[async_trait]
+    impl ObjStore for ProbeStore {
+        async fn put_opts(&self, p: &object_store::path::Path, d: PutPayload, o: PutOptions) -> ObjectStoreResult<PutResult> { self.inner.put_opts(p, d, o).await }
+        async fn put_multipart_opts(&self, p: &object_store::path::Path, o: PutMultipartOptions) -> ObjectStoreResult<Box<dyn MultipartUpload>> { self.inner.put_multipart_opts(p, o).await }
+        async fn get_opts(&self, p: &object_store::path::Path, o: GetOptions) -> ObjectStoreResult<GetResult> { self.inner.get_opts(p, o).await }
+        async fn delete(&self, p: &object_store::path::Path) -> ObjectStoreResult<()> {
+            if p.filename() == Some("closed") {
+                let held = self.held.get().expect("the probe is set")();
+                (if held { &self.deletes_held } else { &self.deletes_unheld }).fetch_add(1, O::SeqCst);
+            }
+            self.inner.delete(p).await
+        }
+        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, ObjectStoreResult<ObjectMeta>> {
+            use futures::StreamExt;
+            let old = chrono::Utc::now() - chrono::Duration::seconds(i64::try_from(glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).unwrap() + 10);
+            self.inner.list(p).map(move |m| m.map(|mut m| { if m.location.filename() == Some("closed") { m.last_modified = old; } m })).boxed()
+        }
+        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> ObjectStoreResult<ListResult> { self.inner.list_with_delimiter(p).await }
+        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> { self.inner.copy(a, b).await }
+        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> ObjectStoreResult<()> { self.inner.copy_if_not_exists(a, b).await }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let config = bottomless_config(dir.path());
+    let probe = Arc::new(ProbeStore { inner: InMemory::new(), held: std::sync::OnceLock::new(), deletes_held: AtomicUsize::new(0), deletes_unheld: AtomicUsize::new(0) });
+    let store: Arc<dyn object_store::ObjectStore> = probe.clone();
+    let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+    let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.hold_blank_head(&content_store, &volume_manifest).await;
+    let inner = Arc::clone(&cache.inner);
+    assert!(probe.held.set(Box::new(move || inner.flush_lock.try_lock().is_err())).is_ok());
+
+    cache.close_owner(&content_store, "cap-a").await.unwrap();
+    assert_eq!(probe.deletes_held.load(O::SeqCst), 1, "the closed marker is swept while flush_lock is held");
+    assert_eq!(probe.deletes_unheld.load(O::SeqCst), 0, "and never after it is released");
 }
