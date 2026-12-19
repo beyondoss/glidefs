@@ -45,14 +45,14 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WrBlessSlotGet` | bless: GET what the base name holds (a claim or a base) before the publish; promote_base::bless_put decides | `glidefs/src/block/content_store.rs:1074` |
 | `WrBlessPut` | bless: PUT the base If-Match the claim it holds (promote_base::Put::IfMatchClaim); the store refuses it once the claim is deleted | `glidefs/src/block/content_store.rs:1007` |
 | `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2873` |
-| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2461` |
+| `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2467` |
 | `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2794` |
 | `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2760` |
 | `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2805` |
 | `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2324` |
 | `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:1239` |
 | `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:1322` |
-| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to the landing of its root | `glidefs/src/block/write_cache/flush.rs:2607` |
+| `CutFlushLock` | cut: the cut holds its head's flush lock from its read to the landing of its root | `glidefs/src/block/write_cache/flush.rs:2613` |
 | `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1871` |
 | `V51RecordPut` | v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`) | `kernels/src/gc_pass.rs:931` |
 | `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:774` |
@@ -64,15 +64,15 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51SpillGet` | v5.1 DynamoDB wake: GET the `m/` the head names (a 404 is `after_404`) | `glidefs/src/head.rs:506` |
 | `V51SpillReread` | v5.1 DynamoDB wake: the head read again after the `m/` answered 404; `ddb_meta::after_404` decides (Lost only if it still names the `m/`) | `glidefs/src/head.rs:530` |
 | `V51PairCheck` | v5.1 DynamoDB collector: the pairing check at the start of every pass (gc_pass `Next::PairCheck`) | `kernels/src/gc_pass.rs:87` |
-| `V51AdderGet` | v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost) | `glidefs/src/block/write_cache/flush.rs:795` |
+| `V51AdderGet` | v5.1 flush: GET the head after a refused commit; `restage_plan` decides which blocks are uploaded again (SlotLost) | `glidefs/src/block/write_cache/flush.rs:801` |
 | `V51AdderPackPut` | v5.1 flush: PUT the pack at slot published + 1, create-only (a refusal is the same bytes) | `glidefs/src/block/content_store.rs:2298` |
-| `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:740` |
+| `V51AdderCommit` | v5.1 flush: the head CAS naming the new pack (`may_name`: published + 1) | `glidefs/src/block/write_cache/flush.rs:746` |
 | `V51CutHead` | v5.1 cut: GET the head (W-cut's predecessor, then the recheck read) | `kernels/src/copy_verdict.rs:309` |
 | `V51CutCommit` | v5.1 cut: W-cut, an empty commit with its own `published`, asked for by `cut_plan::step` | `kernels/src/cut_plan.rs:216` |
 | `V51CutSnapshotPut` | v5.1 cut: PUT s/{h}/{vol}/{inc}/{seq} create-only, naming the cut commit's packs, asked for by `cut_plan::step`; seq is `cut_slot(W-cut published, WAL counter)` | `kernels/src/cut_plan.rs:228` |
 | `V51CutTomb` | v5.1 cut: the tomb of a refused recheck's snapshot, or of a snapshot PUT given up on (`cut_plan::Phase::Abandon`) | `kernels/src/cut_plan.rs:438` |
-| `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:2860` |
-| `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:2861` |
+| `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:2866` |
+| `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:2867` |
 | `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:4382` |
 | `V51TagGet` | tag: read the image-index entry of the tag's name (registry::index_image_entry: `promote_plan::index_plan` decides what the write is) | `glidefs/src/block/registry.rs:286` |
 | `V51TagPut` | tag: the entry write `index_plan` named: create-only, or a conditional replace of a tag entry (a tag never replaces a base) | `glidefs/src/block/registry.rs:295` |
@@ -99,12 +99,12 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:96` |
 | `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:492` |
 | `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:585` |
-| `HoPackEnter` | a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter) | `glidefs/src/block/write_cache/flush.rs:1604` |
+| `HoPackEnter` | a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter) | `glidefs/src/block/write_cache/flush.rs:1610` |
 | `HoPackCommit` | the flush cycle commits the head with a conditional PUT on the etag of the version the writer holds: a stale holder is refused (the store's If-Match, `metastore::Cas::Precondition`; the compare is the store's, not a decision of ours) | `glidefs/src/head.rs:384` |
 | `HoProcessDies` | environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry) | `glidefs/src/cli/server.rs:971` |
 | `HoPowerLoss` | environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs) | `glidefs/src/block/wal.rs:123` |
-| `HoDiskLoss` | environment: the node or its SSD is lost, with every process and every byte not published; the attach id the directory held goes with it (no production line: the cache directory is empty at the next open) | `glidefs/src/block/write_cache/flush.rs:488` |
-| `HoDrain` | a clean detach: the drain published every dirty block, so the head's writer mark is cleared (a later fresh attach proceeds) | `glidefs/src/block/write_cache/flush.rs:563` |
+| `HoDiskLoss` | environment: the node or its SSD is lost, with every process and every byte not published; the attach id the directory held goes with it (no production line: the cache directory is empty at the next open) | `glidefs/src/block/write_cache/flush.rs:493` |
+| `HoDrain` | a clean detach: the drain published every dirty block, so the head's writer mark is cleared (a later fresh attach proceeds) | `glidefs/src/block/write_cache/flush.rs:569` |
 | `HoColdOpen` | a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold) | `glidefs/src/block/wal.rs:105` |
 | `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:124` |
 | `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:299` |
@@ -130,11 +130,11 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoSendReady` | S sends READY | `glidefs/src/handoff/successor.rs:150` |
 | `HoRecvCutover` | S receives CUTOVER | `glidefs/src/handoff/successor.rs:162` |
 | `HoRecvPd` | S receives PREDS_DEAD | `glidefs/src/handoff/successor.rs:173` |
-| `HoReplayTail` | S replays the WAL tail P appended since warming | `glidefs/src/handoff/coordinator.rs:524` |
-| `HoTakeoverVerdict` | S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's) | `glidefs/src/handoff/coordinator.rs:588` |
+| `HoReplayTail` | S replays the WAL tail P appended since warming | `glidefs/src/handoff/coordinator.rs:525` |
+| `HoTakeoverVerdict` | S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's) | `glidefs/src/handoff/coordinator.rs:589` |
 | `HoRecoverDevices` | S holds every gate (handoff_phase::succ_hold, hold_gates), recovers the QUIESCED devices (the guest reaches it, a write waits at the gate) and adopts the recovery only when none is missing (handoff_phase::recover_verdict); else it exits before ALIVE | `glidefs/src/handoff/strategy/crh.rs:120` |
 | `HoSendAlive` | S sends ALIVE; its recovered devices' write gates and its flush gates stay held | `glidefs/src/handoff/successor.rs:203` |
-| `HoRecvCommit` | S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches(true), server.rs) | `glidefs/src/handoff/successor.rs:238` |
+| `HoRecvCommit` | S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches_after_commit, server.rs) | `glidefs/src/handoff/successor.rs:238` |
 | `HoNoCommit` | no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits | `glidefs/src/handoff/successor.rs:240` |
 | `HoSuccessorErr` | S returns an error at any step before it serves (warming, a refused takeover, a timeout, EOF) and its process exits | `glidefs/src/cli/server.rs:1016` |
 | `WpDecodeIo` | write path: the descriptor's FUA bit, decoded on the queue's transport (durability::decode_io) | `glidefs/src/block/ublk/device.rs:1368` |
@@ -158,26 +158,26 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpWalSync` | FLUSH: fsync the WAL (counted as begun before the fdatasync, as done after) | `glidefs/src/block/write_cache/flush.rs:361` |
 | `WpDirSync` | FLUSH: fsync the directory when a change of it is unsynced | `glidefs/src/block/write_cache/flush.rs:364` |
 | `WpOwedAck` | write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack) | `glidefs/ublk-core/src/zc.rs:966` |
-| `WpGetHead` | flush cycle: the head is read and any commit that may have landed unanswered is settled before a pack is named | `glidefs/src/block/write_cache/flush.rs:1605` |
-| `WpRotVerdict` | rotation: under the write lock, the kernel's verdict over the flushing file and the directory epochs (flushing_file::rotate_verdict): refuse, sync the directory first, or rotate | `glidefs/src/block/write_cache/flush.rs:1465` |
-| `WpRotSync` | rotation: the directory fsync before the marker is rewritten, when a directory change is unsynced; a failure ends the flush (counted, returned) | `glidefs/src/block/write_cache/flush.rs:1472` |
-| `WpRotMarker` | rotation: the boundary sequence is written and synced before the rename, under the data-file write lock | `glidefs/src/block/write_cache/flush.rs:1487` |
-| `WpRename` | rotation: the active file is renamed to the flushing file and a new one created | `glidefs/src/block/write_cache/flush.rs:1508` |
-| `WpClaim` | rotation: every DIRTY block is claimed (DIRTY to SYNCING, flush_kernel::step Claim) | `glidefs/src/block/write_cache/flush.rs:1553` |
-| `WpRotDir` | rotation: the directory fsync after the rename, best effort | `glidefs/src/block/write_cache/flush.rs:1582` |
-| `WpNeedsPut` | flush cycle: the manifest is PUT when the flush staged a pack (manifest_cover::needs_put) | `glidefs/src/block/write_cache/flush.rs:2281` |
-| `WpCovered` | flush cycle: blocks are evicted only when no PUT was needed or it landed (manifest_cover::covered) | `glidefs/src/block/write_cache/flush.rs:2326` |
-| `WpEvict` | flush cycle: SYNCING to NOT_PRESENT only when the manifest names the packs (flush_kernel::step Evict) | `glidefs/src/block/write_cache/flush.rs:2361` |
-| `WpRequeue` | failed flush: the blocks still SYNCING are copied back to the active file and given back (flush_kernel::step Requeue) | `glidefs/src/block/write_cache/flush.rs:1727` |
+| `WpGetHead` | flush cycle: the head is read and any commit that may have landed unanswered is settled before a pack is named | `glidefs/src/block/write_cache/flush.rs:1611` |
+| `WpRotVerdict` | rotation: under the write lock, the kernel's verdict over the flushing file and the directory epochs (flushing_file::rotate_verdict): refuse, sync the directory first, or rotate | `glidefs/src/block/write_cache/flush.rs:1471` |
+| `WpRotSync` | rotation: the directory fsync before the marker is rewritten, when a directory change is unsynced; a failure ends the flush (counted, returned) | `glidefs/src/block/write_cache/flush.rs:1478` |
+| `WpRotMarker` | rotation: the boundary sequence is written and synced before the rename, under the data-file write lock | `glidefs/src/block/write_cache/flush.rs:1493` |
+| `WpRename` | rotation: the active file is renamed to the flushing file and a new one created | `glidefs/src/block/write_cache/flush.rs:1514` |
+| `WpClaim` | rotation: every DIRTY block is claimed (DIRTY to SYNCING, flush_kernel::step Claim) | `glidefs/src/block/write_cache/flush.rs:1559` |
+| `WpRotDir` | rotation: the directory fsync after the rename, best effort | `glidefs/src/block/write_cache/flush.rs:1588` |
+| `WpNeedsPut` | flush cycle: the manifest is PUT when the flush staged a pack (manifest_cover::needs_put) | `glidefs/src/block/write_cache/flush.rs:2287` |
+| `WpCovered` | flush cycle: blocks are evicted only when no PUT was needed or it landed (manifest_cover::covered) | `glidefs/src/block/write_cache/flush.rs:2332` |
+| `WpEvict` | flush cycle: SYNCING to NOT_PRESENT only when the manifest names the packs (flush_kernel::step Evict) | `glidefs/src/block/write_cache/flush.rs:2367` |
+| `WpRequeue` | failed flush: the blocks still SYNCING are copied back to the active file and given back (flush_kernel::step Requeue) | `glidefs/src/block/write_cache/flush.rs:1733` |
 | `WpCkSnapshot` | checkpoint: the sequence and the eviction count are read before the state map is | `glidefs/src/block/write_cache/inner.rs:1735` |
 | `WpCkData` | checkpoint: the data a snapshot names DIRTY is synced first (durability::checkpoint_data_plan) | `glidefs/src/block/write_cache/inner.rs:1869` |
 | `WpCkRename` | checkpoint: the `.meta` is renamed into place (a directory change) | `glidefs/src/block/write_cache/inner.rs:1836` |
 | `WpCkDir` | checkpoint: the directory fsync after the rename; a failure is logged and the checkpoint goes on | `glidefs/src/block/write_cache/inner.rs:1839` |
 | `WpCkEpoch` | checkpoint: the evictions the `.meta` now names | `glidefs/src/block/write_cache/inner.rs:1844` |
-| `WpCkTruncate` | checkpoint: the WAL is emptied only when durability::checkpoint_verdict says Truncate | `glidefs/src/block/write_cache/flush.rs:1331` |
-| `WpRetire` | flush cycle: the kernel's verdict on the flushing file (flushing_file::unlink_verdict) | `glidefs/src/block/write_cache/flush.rs:1846` |
-| `WpRetireSync` | flush cycle: copies from the flushing file are made durable before it goes | `glidefs/src/block/write_cache/flush.rs:1850` |
-| `WpUnlink` | flush cycle: the flushing file is unlinked (a directory change) | `glidefs/src/block/write_cache/flush.rs:1865` |
+| `WpCkTruncate` | checkpoint: the WAL is emptied only when durability::checkpoint_verdict says Truncate | `glidefs/src/block/write_cache/flush.rs:1337` |
+| `WpRetire` | flush cycle: the kernel's verdict on the flushing file (flushing_file::unlink_verdict) | `glidefs/src/block/write_cache/flush.rs:1852` |
+| `WpRetireSync` | flush cycle: copies from the flushing file are made durable before it goes | `glidefs/src/block/write_cache/flush.rs:1856` |
+| `WpUnlink` | flush cycle: the flushing file is unlinked (a directory change) | `glidefs/src/block/write_cache/flush.rs:1871` |
 | `WpFloor` | recovery: the WAL sequence from which replay starts (durability::replay_floor) | `glidefs/src/block/write_cache/init.rs:76` |
 | `WpReplay` | recovery: the WAL is replayed after a power loss; every record is judged and only those below a durable marker mark their block | `glidefs/src/block/write_cache/init.rs:85` |
 | `WpRecordVerdict` | recovery: one WAL record's verdict, torn or corrupt (durability::wal_record_verdict) | `glidefs/src/block/wal.rs:765` |

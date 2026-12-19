@@ -348,21 +348,26 @@ fn ahead_id(k: usize) -> u128 {
     0xA11E_AD00_0000_0000_0000_0000_0000_0000u128 | ((k as u128) << 1) | 1
 }
 
-/// The store at prefix `k` with the head's writer mark cleared, as a detach (`HeadHandle::clear_mark`) leaves it. `None` when the head cannot be in
-/// that state at this prefix (no head, or a purge's claim holds it): no such crash state exists, so none is replayed.
-async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Option<()> {
+/// Whether the head at this prefix is live and carries a writer mark: the only state a detach's `clear_mark` leaves behind. A head that is absent, unmarked
+/// or held by a purge's claim (`Life::Purging`) has no such crash state, so none is replayed. A store error is the harness's, never "no such state".
+async fn marked_live(state: &Arc<dyn ObjectStore>) -> Result<bool, String> {
     let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(state), &format!("test/exports/{VOL}"));
-    let heads = cs.heads().ok()?;
-    let r = heads.read(VOL).await.ok()??;
-    if r.head().mark == 0 {
-        return None;
-    }
+    let heads = cs.heads().map_err(|e| format!("heads: {e}"))?;
+    let Some(r) = heads.read(VOL).await.map_err(|e| format!("read the head: {e}"))? else { return Ok(false) };
+    Ok(r.head().mark != 0 && r.head().life == glidefs_kernels::head_kernel::Life::Live)
+}
+
+/// The store at prefix `k` with the head's writer mark cleared, as a detach (`HeadHandle::clear_mark`) leaves it. Every error is the harness's and fails
+/// the test; the caller decides whether this prefix has the state at all ([`marked_live`]).
+async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Result<(), String> {
+    let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(state), &format!("test/exports/{VOL}"));
+    let heads = cs.heads().map_err(|e| format!("heads: {e}"))?;
+    let r = heads.read(VOL).await.map_err(|e| format!("read the head: {e}"))?.ok_or("the head vanished between the check and the clear")?;
     let tok = r.head().tok;
     // A seize that sets no mark: `Replay`'s go-ahead carries mark 0 (`cache_loss::mark_to_set`), the shape a detach's re-attach takes.
     let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
-    let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.ok()?;
-    handle.clear_mark(tok).await.ok()?;
-    Some(())
+    let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.map_err(|e| format!("attach to clear the mark: {e}"))?;
+    handle.clear_mark(tok).await.map_err(|e| format!("clear the mark: {e}"))
 }
 
 /// After recovery the directory's attach id and the head's mark agree: the verdict a LATER attach reaches (`cache_loss::attach_verdict`) is never
@@ -413,9 +418,14 @@ async fn replay(op: Op) -> usize {
                 std::fs::write(dir_b.path().join("child.attach"), r.head().mark.to_le_bytes()).unwrap();
             }
             if dir_state == Dir::Ahead {
-                if with_mark_cleared(&state).await.is_none() {
+                // Red control (a harness break): `G4_SKIP_AHEAD_PREFIX=<k>` skips that prefix silently, as the old `continue` did; the count check below must go red.
+                if std::env::var("G4_SKIP_AHEAD_PREFIX").ok().and_then(|v| v.parse::<usize>().ok()) == Some(k) {
                     continue;
                 }
+                if !marked_live(&state).await.unwrap_or_else(|e| panic!("{op:?}: prefix {k}/{n}: {e}")) {
+                    continue; // no head, an unmarked or not-live one: no such crash state exists
+                }
+                with_mark_cleared(&state).await.unwrap_or_else(|e| panic!("{op:?}: prefix {k}/{n}: {e}"));
                 std::fs::write(dir_b.path().join(format!("{VOL}.attach")), ahead_id(k).to_le_bytes()).unwrap();
                 ahead += 1;
             } else if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
@@ -433,7 +443,15 @@ async fn replay(op: Op) -> usize {
             }
         }
     }
-    // The ahead state exists at every prefix whose head is live and marked: an op that never has one would be replaying nothing of it.
+    // The ahead state is replayed at EVERY prefix whose head is live and marked, not just some: the count equals the number of such prefixes, counted on
+    // the store alone (a prefix the loop skipped silently makes them differ). An op that never has one (a purge's) replays none.
+    let mut marked = 0;
+    for k in 0..=n {
+        if marked_live(&(store.state_at(k).await as Arc<dyn ObjectStore>)).await.unwrap_or_else(|e| panic!("{op:?}: prefix {k}/{n}: {e}")) {
+            marked += 1;
+        }
+    }
+    assert_eq!(ahead, marked, "{op:?}: the directory-ahead state was replayed at {ahead} prefixes, but {marked} have a live marked head");
     assert!(ahead > 0 || matches!(op, Op::Purge), "{op:?}: no prefix had a head whose mark could be cleared: the dir-ahead state was never replayed");
     assert!(bad.is_empty(), "{op:?}: {} of {} crash states failed:\n{}", bad.len(), checked, bad.join("\n"));
     eprintln!("{op:?}: {checked} states ({} prefixes; {ahead} with the directory ahead of the head)", n + 1);

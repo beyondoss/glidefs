@@ -6637,12 +6637,17 @@ impl ExportRouter {
         // Bug 22: the export drained clean and nothing can write now, so the head's writer mark goes and a later fresh attach proceeds
         // (`cache_loss`). A block dirty again (a write that landed after the drain) keeps the mark: the directory still holds it and replays it. A clear
         // the store refuses is owed like a failed final sync: the detach is not reported and the retry clears again.
-        let remaining = if remaining == 0
-            && !skip_drain
-            && !fenced_out
-            && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count())
-            && !cache.manifest_ahead(&volume_manifest)
-        {
+        // The handler was closed above (or by the attempt this one retries): nothing can write, which `may_clear_mark` requires (bug 29: a drain that
+        // leaves the export writable, `POST /drain`, never clears).
+        let quiesced = true;
+        let remaining = if glidefs_kernels::cache_loss::may_clear_mark(
+            quiesced,
+            remaining,
+            skip_drain,
+            fenced_out,
+            glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()),
+            cache.manifest_ahead(&volume_manifest),
+        ) {
             match cache.clear_writer_mark().await {
                 Ok(()) => 0,
                 Err(e) => {
@@ -7218,6 +7223,46 @@ mod tests {
         std::fs::write(dc.path().join("vol-lost.token"), token).unwrap();
         c.create_export(test_export_config("vol-lost"), false, None, None).await.unwrap();
         assert_ne!(head_of(&c, "vol-lost").await.mark, 0, "the attach after the rollback sets its own mark");
+    }
+
+    /// Bug 29 (finding: not a bug, the refusal is the safe one). `POST /drain` publishes what is dirty and leaves the export attached and writable, so
+    /// the head cannot say a later fresh cache lost nothing: a write acked after the drain is unpublished and the head is not touched to say so.
+    /// A drain without a detach therefore keeps the writer mark, and a fresh cache over it is refused `CacheLost`; the write below is exactly what the
+    /// refusal protects. Only the detach teardown, which quiesces first, clears the mark (`a_detach_clears_the_mark_so_a_fresh_cache_proceeds`).
+    #[tokio::test]
+    async fn bug_repro_a_drain_without_detach_keeps_the_mark_because_the_export_can_still_write() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let b = attached_marked(&s3, &db, "vol-drain").await;
+        let marked = head_of(&b, "vol-drain").await;
+        assert_ne!(marked.mark, 0);
+        let h = b.get_handler("vol-drain").await.unwrap();
+        h.write(0, &[0xAB; 4096], true).await.unwrap();
+        b.drain_export("vol-drain").await.unwrap();
+        assert_eq!(head_of(&b, "vol-drain").await.mark, marked.mark, "a drain alone leaves the writer mark");
+        // The export is still writable: this write is acked, unpublished, and the head says nothing new.
+        h.write(4096, &[0xCD; 4096], true).await.unwrap();
+        assert_eq!(head_of(&b, "vol-drain").await.mark, marked.mark, "the acked write above is covered by the standing mark");
+        // The host is lost with its cache: a fresh cache is refused, so that write is never silently dropped.
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(test_export_config("vol-drain"), false, None, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == marked.mark), "{err}");
+    }
+
+    /// The other half: the detach teardown quiesces, drains and clears the mark, and then a fresh cache proceeds with no rollback.
+    #[tokio::test]
+    async fn a_detach_clears_the_mark_so_a_fresh_cache_proceeds() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let b = attached_marked(&s3, &db, "vol-detach").await;
+        assert_ne!(head_of(&b, "vol-detach").await.mark, 0);
+        b.get_handler("vol-detach").await.unwrap().write(0, &[0xAB; 4096], true).await.unwrap();
+        b.drain_export("vol-detach").await.unwrap();
+        b.detach_export("vol-detach").await.unwrap();
+        assert_eq!(head_of(&b, "vol-detach").await.mark, 0, "a detach clears the mark");
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        c.create_export(test_export_config("vol-detach"), false, None, None).await.expect("a fresh cache proceeds over a cleared mark");
+        assert_eq!(head_of(&c, "vol-detach").await.rollbacks, 0, "no rollback was needed");
     }
 
     /// Every writer attach decides through the verdict and sets the mark (bug 22), not only the router's open: an in-place fork (a reconstitute into the

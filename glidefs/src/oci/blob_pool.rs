@@ -278,15 +278,20 @@ mod failloud_tests {
     async fn a_marker_that_release_cannot_remove_is_counted() {
         let fail = Arc::new(DeleteFailing::new("/pending/"));
         let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
-        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", fresh_owner(), 0, 3).await.unwrap() else { panic!("no claim stands: held") };
+        let owner = fresh_owner();
+        let marker = ObjectPath::from(blob_marker_key("oci", "abc", "t", owner));
+        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", owner, 0, 3).await.unwrap() else { panic!("no claim stands: held") };
         let before = count(Leak::OciMarker);
         release_blobs(&store, "oci", &[("abc".to_string(), release)], "t").await;
         assert!(count(Leak::OciMarker) > before, "a marker that stayed after the publish is counted");
+        assert!(store.head(&marker).await.is_ok(), "and it is still there: this owner's marker is stranded");
         fail.heal();
-        // a go-ahead is spent once: the healed release is a new hold and its own go-ahead
-        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", fresh_owner(), 0, 3).await.unwrap() else { panic!("no claim stands: held") };
+        // a go-ahead is spent once, so the retry is the SAME bless (the same owner) held again through the kernel's path: it takes its own stranded marker's
+        // place and its release removes it
+        let Hold::Held(release) = hold_blob_for_publish(&store, "oci", "abc", "t", owner, 0, 3).await.unwrap() else { panic!("no claim stands: held") };
         release_blobs(&store, "oci", &[("abc".to_string(), release)], "t").await;
         assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
+        assert!(matches!(store.head(&marker).await, Err(object_store::Error::NotFound { .. })), "the first owner's stranded marker is gone: the retry cleaned up its own");
     }
 
     /// A fresh owner is never an earlier one: two writers do not share a marker.

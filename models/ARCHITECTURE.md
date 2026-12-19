@@ -88,7 +88,7 @@ prefix (`flushing_file` is modelled in Verus); a replay that returns a short vie
 stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
 FLUSHed, which the contract does not owe).
 
-Two named environment axioms back the successor's hold. **E-seqpacket-atomic**: a `send` on a connected `SOCK_SEQPACKET` queues the whole datagram or nothing (`Ok` or `Err` with nothing queued), so no acknowledgement by the successor lands in the window between a delivered COMMIT and the predecessor's kill; the model's `commit_err_after_delivery` takes the impossible send-error-after-delivery step and shows H1 and H2 hold, and does NOT cover that window. **FA-commit-delivered**: while the successor waits, it lives and the predecessor does not revive (`steady`), and the COMMIT, once ALIVE arrived, is sent, delivered and received (`fair_commit`); it is a `requires` of the Verus liveness partner `handoff_phase::lemma_a_fair_commit_then_release_reaches_a_write` (a run over the environment's events, ranking `succ_rank`), and the model's `Commit`/`SRelease`/`SWrite` steps are those events (H3 states the other branch: a wait that ends without COMMIT fails loudly).
+Two named environment axioms back the successor's hold. **E-seqpacket-atomic**: a `send` on a connected `SOCK_SEQPACKET` queues the whole datagram or nothing (`Ok` or `Err` with nothing queued), so no acknowledgement by the successor lands in the window between a delivered COMMIT and the predecessor's kill; the model's `commit_err_after_delivery` takes the impossible send-error-after-delivery step and shows H1 and H2 hold, and does NOT cover that window. **FA-commit-delivered**: while the successor waits, it lives and the predecessor does not revive (`steady`), and the COMMIT, once ALIVE arrived, is sent, delivered and received (`fair_commit`); it is a `requires` of the Verus liveness partner `handoff_phase::lemma_a_fair_commit_then_release_reaches_a_write` (a run over the environment's events, `decreases succ_rank, evs.len()`; the gate alone: `lemma_a_fair_commit_opens_the_held_gate` over `commit_delivered`), and the model's `Commit`/`SRelease`/`SWrite` steps are those events (H3 states the other branch: a wait that ends without COMMIT fails loudly).
 
 The handoff tests run depth-first (`spawn_dfs`, 8 threads). H3 is a real `eventually` under the named fairness axiom **FA-wait-ends**: every wait
 ends (a timeout or an EOF is always enabled for a waiting actor, a failed reap is reported, a daemon's every `Err` return is `SExit`). Every
@@ -111,7 +111,7 @@ FINDING-2 (a successor that recovered fewer devices than the snapshot lists sent
 FINDING-1 (a successor acknowledged guest writes between recovering the devices and ALIVE, then failed, and the predecessor revived without
 them) is fixed in production, not assumed away: the successor holds its write gate from the recovery until the predecessor's COMMIT
 (`handoff_phase::succ_hold`/`succ_release`, steps `SRecover`, `SRecvCommit`, `SNoCommit`), a write reaches it at any step, and a timeout may
-fire at any wait (also with ALIVE latched). `mut_h_succ_serves_today` (the code before the fix) is red in `h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged`.
+fire at any wait (also with ALIVE latched). `mut_h_succ_serves_today` (the code before the fix) is red in `h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged`. `mut_h_succ_commit_never_opens` (a COMMIT never opens the held gate) is red in `a_handoff_keeps_one_writer_and_loses_no_acked_write` (H3 "never stuck": the successor waits forever at a held gate). Of the 19 handoff tests, 3 stay green under both this and `mut_h_succ_serves_today` (`every_step_is_a_correspondence_row_and_every_row_is_a_step`, `h2_a_lost_cache_is_refused_never_served_empty`, `order_h3_a_wait_without_a_timeout_is_stuck`); none is a registered red leg of either.
 A kill's latency (the successor stepping after the predecessor's timeout fired but before the kill lands) is still not modelled as extra successor
 steps: every such step is held by the gate and acknowledges nothing.
 ## The write path (`src/writepath.rs`, `tests/writepath.rs`)
@@ -171,6 +171,19 @@ clean tests run with `unlink_sync_fails(true)`.
 * The collector's lease is a unique pass token; its expiry only skips steps.
 * A cut copies the stored head, not the node's in-memory manifest.
 * A cut whose snapshot PUT is ambiguous is not acknowledged and not retried (production retries under the lock; fewer behaviours). A writer's fence is its manifest's `fence` field.
+
+## Liveness of the local-file refusals (kernels, Verus; no Stateright model)
+
+Four decisions refuse to touch a file or directory unless the shell observed it safe. Each has a liveness lemma over a run of the environment's events (`Seq`), under a NAMED axiom that is a `requires`, with a ranking (the file still to remove: 1, gone: 0; no step raises it); the goal is that the file or directory is eventually removed (or the probe runs). The progress mutant of each fails the lemma's exec fn in Verus:
+
+| Refusal | Lemma | Axiom | Progress mutant |
+|---|---|---|---|
+| `tmp_sweeps` (a temporary a live write or another live process holds) | `device_map_kernel::lemma_a_fair_release_then_sweep_removes_the_tmp` | **FA-tmp-released**: some sweep finds it with no write of this process holding it and its owner this process or gone (`fair_tmp_released`) | `mut_tmp_own_pid_is_live` |
+| `map_removal` (a device may still be up) | `device_map_kernel::lemma_a_fair_devices_down_then_shutdown_removes_the_map` | **FA-devices-confirmed-down**: some shutdown attempt confirms every device down (`fair_devices_down`) | `mut_nbd_map_never_removed` |
+| `retired_licensed` (not retired, or not found) | `local_files::lemma_a_fair_retired_stat_then_open_removes_the_dir` | **FA-stat-answers**: some stat of the retired path answers `Present` (`fair_stat_present`) | `mut_retired_dir_never_removed` |
+| `probe_licensed` (something is at the name) | `local_files::lemma_a_fair_absent_stat_then_probe_runs` | **FA-probe-name-free**: some attempt finds nothing at the probe's name (`fair_probe_name_free`) | `mut_probe_never_licensed` |
+
+A device that never disconnects, or an owner that stays alive, keeps its file by design and is not covered by the axiom. The one-step `X ==> spec(X)` lines in the `thm_a_*` lemmas remain as the decision's completeness, no longer called the liveness proof.
 
 ## Running
 

@@ -6,7 +6,7 @@ use glidefs_kernels::socket_path::{PathAct, Seen, path_verdict};
 #[test]
 fn only_a_stale_socket_is_removed() {
     assert_eq!(path_verdict(Seen::Nothing), PathAct::Bind);
-    assert_eq!(path_verdict(Seen::StaleSocket), PathAct::RemoveAndBind);
+    assert!(matches!(path_verdict(Seen::StaleSocket), PathAct::RemoveAndBind(_)));
     assert_eq!(path_verdict(Seen::LiveSocket), PathAct::Refuse);
     assert_eq!(path_verdict(Seen::OtherFile), PathAct::Refuse);
 }
