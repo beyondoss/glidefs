@@ -12,8 +12,8 @@
 //!   not own: typed refusal, never an open).
 //! * [`thm_an_empty_cache_never_proceeds_over_a_mark`]: no `Proceed` over a mark, and in particular none with an absent cache.
 //! * [`thm_a_cache_replays_only_its_own_mark`]: `Replay` exactly when the mark is the cache's own id.
-//! * [`AttachGo`] / [`attach_go`] (bug 26): the go-ahead every seize (`HeadRegister::attach_marked`) takes, minted only from a verdict that is not
-//!   `CacheLost`, so no attach path can skip the verdict.
+//! * [`AttachGo`] / [`attach_go`] (bug 26): the go-ahead every seize (`HeadRegister::attach_marked`) takes, minted only from the head's mark and the cache's own
+//!   id (the verdict is decided inside, never handed in) and never for `CacheLost`, so no attach path can skip or choose the verdict.
 //! * Liveness partners: [`lemma_a_cleared_mark_lets_a_fresh_attach_proceed`],
 //!   [`lemma_a_delivered_drain_clears_the_mark_in_rank_steps`] and [`lemma_a_delivered_drain_lets_a_fresh_attach_proceed`] (the ranking [`drain_rank`], the
 //!   writes up to the clear; `run_k` over the environment's write sequence; the named axiom DRAIN-DELIVERED, [`drain_delivered`], a `requires` on that
@@ -116,17 +116,29 @@ impl AttachGo {
     }
 }
 
-/// `Some` exactly when the verdict lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an [`AttachGo`]. A `CacheLost`
-/// verdict mints none.
-pub fn attach_go(v: Verdict, id: u128) -> (r: Option<AttachGo>)
+/// `Some` exactly when the verdict over the OBSERVED facts lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an
+/// [`AttachGo`] in production. It takes the head's mark and what the cache directory holds, never a [`Verdict`], so a caller cannot hand in a verdict
+/// it chose: the decision ([`attach_verdict`]) is made here, over the read head and this cache's own id. A `CacheLost` verdict mints none.
+pub fn attach_go(mark: u128, local: Local, id: u128) -> (r: Option<AttachGo>)
     ensures
-        r is Some <==> v != Verdict::CacheLost,
-        r is Some ==> r->Some_0.mark_of() == mark_to_set_spec(v, id),
+        r is Some <==> verdict_spec(mark, local) != Verdict::CacheLost,
+        r is Some ==> r->Some_0.mark_of() == mark_to_set_spec(verdict_spec(mark, local), id),
 {
+    let v = attach_verdict(mark, local);
     match v {
         Verdict::CacheLost => None,
         _ => Some(AttachGo { mark: mark_to_set(v, id) }),
     }
+}
+
+/// A test fixture's go-ahead: it keeps the head's mark (`mark_of() == 0`, what a `Replay` carries) and decides nothing. Compiled only with the
+/// `test-utils` feature (never default, never on a non-dev dependency: `TESTUTILS-PROD`), so no production build can mint a go-ahead by literal.
+#[cfg(feature = "test-utils")]
+pub fn attach_go_keeping_the_mark() -> (r: AttachGo)
+    ensures
+        r.mark_of() == 0,
+{
+    AttachGo { mark: 0 }
 }
 
 /// The rule: a cache never proceeds over an undrained mark, whatever it holds, and in particular an absent one (a lost or fresh directory) never does.

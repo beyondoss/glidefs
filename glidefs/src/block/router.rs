@@ -2934,9 +2934,9 @@ impl ExportRouter {
             };
             // Bug 22: a head that carries a writer mark this directory does not own is a cache lost with acknowledged writes unpublished. Decided before
             // anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`).
-            let (attach_verdict, attach_id) = match &stored {
-                Some(read) => Self::cache_loss_verdict(&name, &cache_config, read.head())?,
-                None => (glidefs_kernels::cache_loss::Verdict::Replay, 0),
+            let attach_go = match &stored {
+                Some(read) => Some(WriteCache::attach_go_on(&name, &cache_config, read.head())?),
+                None => None,
             };
             let cache = WriteCache::open(cache_config)?;
             info!("Recovering write cache for export '{}'...", name);
@@ -2949,7 +2949,9 @@ impl ExportRouter {
                 Some(vm) => {
                     // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
-                    cache.attach_head_marked(&heads, stored.clone(), attach_verdict, attach_id).await?;
+                    // `stored_vm` is `Some` only for a head that was read, so the go-ahead was decided on it above.
+                    let go = attach_go.ok_or_else(|| RouterError::Manifest(format!("no head was read for '{name}' to decide the attach on")))?;
+                    cache.attach_head_marked(&heads, stored.clone(), go).await?;
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -5100,13 +5102,6 @@ impl ExportRouter {
             dirty_blocks * block_size,
             manifest.stored_bytes(),
         )
-    }
-
-    /// The verdict on this attach (`cache_loss::attach_verdict`) and the id its seize would set: the refusal when the head's mark is not this directory's.
-    /// A refusal is counted (`failloud` `cache_lost`, paged) and typed (`CacheError::CacheLost`): nothing is opened. The id is minted only for a head that
-    /// holds no mark (`Proceed`); `mark_to_set` leaves it unused otherwise.
-    fn cache_loss_verdict(name: &str, config: &WriteCacheConfig, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::Verdict, u128), RouterError> {
-        Ok(WriteCache::attach_verdict_on(name, config, head)?)
     }
 
     /// Drain an export's dirty blocks to S3.
@@ -7486,17 +7481,16 @@ mod tests {
         let head = |mark: u128| crate::head::KernelHead { mark, mark_since: 3, ..head_defaults() };
         // The directory holds id 7 (written before the seize that set it); the head's mark is 7: replay, nothing to set.
         std::fs::write(config.attach_path(), 7u128.to_le_bytes()).unwrap();
-        assert_eq!(ExportRouter::cache_loss_verdict("vol-restart", &config, &head(7)).unwrap().0, glidefs_kernels::cache_loss::Verdict::Replay);
+        assert_eq!(WriteCache::attach_go_on("vol-restart", &config, &head(7)).unwrap().mark(), 0, "a replay sets no mark");
         // Another attach's mark, or none in the directory, is refused.
-        assert!(matches!(ExportRouter::cache_loss_verdict("vol-restart", &config, &head(8)), Err(RouterError::Cache(CacheError::CacheLost { attach_id: 8, since_version: 3 }))));
+        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(8)), Err(CacheError::CacheLost { attach_id: 8, since_version: 3 })));
         std::fs::remove_file(config.attach_path()).unwrap();
-        assert!(matches!(ExportRouter::cache_loss_verdict("vol-restart", &config, &head(7)), Err(RouterError::Cache(CacheError::CacheLost { .. }))));
+        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(7)), Err(CacheError::CacheLost { .. })));
         // No mark: proceed and mint an id.
-        let (v, id) = ExportRouter::cache_loss_verdict("vol-restart", &config, &head(0)).unwrap();
-        assert_eq!((v, glidefs_kernels::cache_loss::mark_to_set(v, id) != 0), (glidefs_kernels::cache_loss::Verdict::Proceed, true));
+        assert_ne!(WriteCache::attach_go_on("vol-restart", &config, &head(0)).unwrap().mark(), 0, "a proceeding attach sets its own mark");
         // A directory file that is not an id is an error, never "absent".
         std::fs::write(config.attach_path(), b"short").unwrap();
-        assert!(matches!(ExportRouter::cache_loss_verdict("vol-restart", &config, &head(0)), Err(RouterError::Cache(CacheError::InvalidMetadata))));
+        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(0)), Err(CacheError::InvalidMetadata)));
     }
 
     fn head_defaults() -> crate::head::KernelHead {

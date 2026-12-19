@@ -359,7 +359,7 @@ async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Option<()> {
     }
     let tok = r.head().tok;
     // A seize that sets no mark: `Replay`'s go-ahead carries mark 0 (`cache_loss::mark_to_set`), the shape a detach's re-attach takes.
-    let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+    let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
     let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.ok()?;
     handle.clear_mark(tok).await.ok()?;
     Some(())

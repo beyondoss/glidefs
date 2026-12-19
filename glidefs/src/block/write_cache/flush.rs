@@ -464,41 +464,37 @@ impl WriteCache<Active> {
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
         let (g, l) = self.held_token();
-        let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+        // Test-only: `attach_go_keeping_the_mark` exists only with the kernels' `test-utils` feature, so a production build cannot mint by literal.
+        let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
         self.attach_head_with(heads, read, go, crate::block::fence::compose_token(g, l)).await
     }
 
-    /// The verdict on an attach over `head` (`cache_loss::attach_verdict`) and the id its seize would set. A mark this directory does not own is a cache
-    /// lost with acknowledged writes unpublished: counted (`failloud` `cache_lost`, paged) and refused with the typed `CacheError::CacheLost`. The id is
-    /// minted for every call (`| 1`: never `0`, which means "no mark") and used only by a `Proceed`.
-    pub fn attach_verdict_on(name: &str, config: &super::WriteCacheConfig, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::Verdict, u128), CacheError> {
-        use glidefs_kernels::cache_loss::{Verdict, attach_verdict};
+    /// The go-ahead to seize over `head` (`cache_loss::attach_go`, which decides `attach_verdict` over the head's mark and this directory's own id: the
+    /// verdict is never handed in). A mark this directory does not own is a cache lost with acknowledged writes unpublished: counted (`failloud`
+    /// `cache_lost`, paged) and refused with the typed `CacheError::CacheLost`. The id is minted for every call (`| 1`: never `0`, which means "no mark")
+    /// and used only by a `Proceed`.
+    pub fn attach_go_on(name: &str, config: &super::WriteCacheConfig, head: &crate::head::KernelHead) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
+        use glidefs_kernels::cache_loss::{Local, attach_go};
         let local = config.read_attach_id()?;
-        let mut verdict = attach_verdict(head.mark, local);
+        let id = rand::random::<u128>() | 1;
         // `mut_attach_dir_ahead_refused`: a directory holding an id the head's clear mark never held (the persist ran, the seize's CAS did not) is a lost cache.
-        if cfg!(feature = "mut_attach_dir_ahead_refused") && head.mark == 0 && matches!(local, glidefs_kernels::cache_loss::Local::Attached(_)) {
-            verdict = Verdict::CacheLost;
-        }
-        if verdict == Verdict::CacheLost {
+        let go = if cfg!(feature = "mut_attach_dir_ahead_refused") && head.mark == 0 && matches!(local, Local::Attached(_)) { None } else { attach_go(head.mark, local, id) };
+        go.ok_or_else(|| {
             let err = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
             crate::failloud::record(crate::failloud::Leak::CacheLost, name, &err);
-            return Err(err);
-        }
-        Ok((verdict, rand::random::<u128>() | 1))
+            err
+        })
     }
 
-    /// The mark this attach's seize carries (`cache_loss::mark_to_set`: `id` for a `Proceed`, `0` otherwise), persisted in the directory, durably (a temp
+    /// The mark this attach's seize carries (`go.mark()`, `cache_loss::mark_to_set`: the id for a `Proceed`, `0` otherwise), persisted in the directory, durably (a temp
     /// file, synced, renamed over the old one, the directory synced, as the held token is) BEFORE the seize's CAS sets it in the head: a head that holds
     /// the mark always has a directory that can own it; a crash between the two leaves an id the head never held, which no verdict reads. A failure
     /// persists nothing and the attach fails visibly.
     /// Returns the mark and the composite fence token the seize holds it under.
-    fn persist_attach_id(&self, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(glidefs_kernels::cache_loss::AttachGo, u128), CacheError> {
+    fn persist_attach_id(&self, go: glidefs_kernels::cache_loss::AttachGo) -> Result<(glidefs_kernels::cache_loss::AttachGo, u128), CacheError> {
         use std::io::Write;
         let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
-        // The go-ahead of a verdict that lets the attach seize. A `CacheLost` verdict never reaches here (`attach_verdict_on` refused it); one that did is
-        // refused, not seized over.
-        let go = glidefs_kernels::cache_loss::attach_go(verdict, id).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
         let mark = go.mark();
         // `mut_attach_mark_not_persisted`: the seize sets the mark but the directory keeps the id it held, so a later attach finds a mark it does not own.
         if mark != 0 && !cfg!(feature = "mut_attach_mark_not_persisted") {
@@ -517,21 +513,25 @@ impl WriteCache<Active> {
     /// id is the directory's own when it already holds one (a create retried after its first CAS landed unanswered finds the head holding the very id
     /// this directory owns: `Replay`, not `CacheLost`), else a minted one, persisted durably BEFORE the create's CAS names it (`persist_attach_id`).
     pub fn birth_mark(&self) -> Result<u128, CacheError> {
-        use glidefs_kernels::cache_loss::{Local, Verdict};
+        use glidefs_kernels::cache_loss::{Local, attach_go};
         match self.inner.config.read_attach_id()? {
             Local::Attached(id) => Ok(id),
-            Local::Absent => Ok(self.persist_attach_id(Verdict::Proceed, rand::random::<u128>() | 1)?.0.mark()),
+            // A head that does not exist yet holds no mark: the go-ahead is decided over mark `0` and an absent directory (a `Proceed`).
+            Local::Absent => {
+                let go = attach_go(0, Local::Absent, rand::random::<u128>() | 1).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
+                Ok(self.persist_attach_id(go)?.0.mark())
+            }
         }
     }
 
     /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`), with the token this cache holds: what every
     /// writer attach decides before its CAS. A `CacheLost` is refused here (counted, typed) and persists nothing.
     pub fn decide_attach(&self, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::AttachGo, u128), CacheError> {
-        let (verdict, id) = Self::attach_verdict_on(&self.inner.export_name, &self.inner.config, head)?;
-        self.persist_attach_id(verdict, id)
+        let go = Self::attach_go_on(&self.inner.export_name, &self.inner.config, head)?;
+        self.persist_attach_id(go)
     }
 
-    /// Decide an attach over `read` (`Self::attach_verdict_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
+    /// Decide an attach over `read` (`Self::attach_go_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
     /// decides (`id` when the verdict is `Proceed`, `0`: leave the head's), returning the handle WITHOUT holding it: the caller that must tell a fence
     /// from a failure (a create retry, an in-place fork, a handoff successor) sets it. Every writer attach that is not the router's open goes through
     /// here, so none seizes a head over a mark its directory does not own.
@@ -544,9 +544,9 @@ impl WriteCache<Active> {
 
     /// [`Self::attach_head`] that sets this attach's writer mark, as `cache_loss::mark_to_set` decides (`id` when the verdict is `Proceed`, `0`: leave the
     /// head's). A fenced seize latches the cache (reads serve, writes are refused) instead of failing.
-    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(), CacheError> {
+    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, go: glidefs_kernels::cache_loss::AttachGo) -> Result<(), CacheError> {
         // The seize below is conditioned on the head version the verdict was decided on, under the token the cache holds (the fence).
-        let (go, held) = self.persist_attach_id(verdict, id)?;
+        let (go, held) = self.persist_attach_id(go)?;
         self.attach_head_with(heads, read, go, held).await.map_err(|e| CacheError::ContentStore(e.into()))
     }
 
