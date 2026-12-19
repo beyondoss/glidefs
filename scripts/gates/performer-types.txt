@@ -6,3 +6,5 @@ PathAct	socket_path::path_verdict	the kernel names what a Unix-socket server doe
 SetAside	device_map_kernel::quarantine_of	opaque go-ahead built only from the kernel's Quarantine verdict; the performer renames only with it
 DelCommand	ublk_admit_kernel::del_command	opaque delete command built only by the kernel (private mode); the performer sends exactly that command
 CutHold	CutHold::under	the capability minted only from a held flush_lock guard (pinned by cut_hold_structure): a fn that takes it writes under the export lock the kernel model serialises
+Retract	Marked::verdict, Marked::claims_unreadable	the licence to remove a writer marker, minted only by theorem G writer verdict (a claim stands) or an unreadable claims listing; the fn that deletes a marker takes it
+Removal	Removal::entry, Removal::tree	the licence to remove a path of the profile rootfs, minted only by confined (below the scratch root) or tree_removable (no mount under the tree); the remover takes it

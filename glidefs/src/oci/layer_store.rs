@@ -67,34 +67,42 @@ pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
 /// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
 pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str) -> Result<()> {
     use futures::StreamExt;
-    use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+    use glidefs_kernels::gc_liveness::{Held, Marked, Slot};
     if cfg!(feature = "mut_g14_today") {
         // Origin: a layer is reused with no marker and no look at a claim.
         return Ok(());
     }
     let marker = ObjectPath::from(layer_marker_key(db_path, digest, image));
     object_store.put(&marker, PutPayload::from_static(b"")).await.context("put layer marker")?;
+    let marked = Marked::landed(());
     let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
-            if let Err(d) = crate::failloud::gone(object_store.delete(&marker).await) {
-                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
-            }
-            return Err(e).context("read layer claims");
+            let e = anyhow::Error::from(e).context("read layer claims");
+            return Err(match retract_layer_marker(object_store, &marker, marked.claims_unreadable()).await {
+                Ok(()) => e,
+                Err(d) => e.context(d.to_string()),
+            });
         }
     };
-    match upload_verdict(claim, 0, 1) {
-        UploadVerdict::Proceed => Ok(()),
-        _ => {
-            crate::failloud::gone(object_store.delete(&marker).await).map_err(|d| {
-                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
-                anyhow::anyhow!("could not remove the marker {marker}: {d}")
-            })?;
+    match marked.verdict(claim, 0, 1) {
+        Held::Proceed => Ok(()),
+        Held::Retry(r) | Held::GiveUp(r) => {
+            retract_layer_marker(object_store, &marker, r).await?;
             anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
         }
     }
+}
+
+/// Remove a layer marker the kernel licensed removing (`Retract`); one that cannot be removed is counted (it pins the layer while the
+/// bless lives) and returned.
+async fn retract_layer_marker(object_store: &Arc<dyn ObjectStore>, marker: &ObjectPath, _licence: glidefs_kernels::gc_liveness::Retract) -> Result<()> {
+    crate::failloud::gone(object_store.delete(marker).await).map_err(|d| {
+        crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
+        anyhow::anyhow!("could not remove the marker {marker}: {d}")
+    })
 }
 
 /// The image descriptor naming these layers is written: remove the markers.
@@ -232,7 +240,9 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     })
 }
 
-/// Persist an image descriptor at `images/{name}`.
+/// Persist an image descriptor at `images/{name}`: create-only when the name is new, `If-Match` the version read when it exists
+/// (`content_store::put_json_guarded`, `manifest_publish::publish_mode`). A bless of the same name that wrote between the read and this PUT
+/// makes it fail (`PreconditionFailed`, nothing replaced unread): rerun the bless. Never a blind overwrite.
 pub async fn put_image_descriptor(
     object_store: &Arc<dyn ObjectStore>,
     db_path: &str,
@@ -240,8 +250,13 @@ pub async fn put_image_descriptor(
     descriptor: &ImageDescriptor,
 ) -> Result<()> {
     let path = ObjectPath::from(image_key(db_path, name));
-    object_store
-        .put(&path, PutPayload::from(descriptor.to_json()?))
+    if cfg!(feature = "mut_oci_descriptor_overwrite_today") {
+        // Origin: an unconditional PUT; a bless that raced this one is replaced unread.
+        // (UFCS: the mutant is main's blind PUT, not a production effect site.)
+        ObjectStore::put(object_store.as_ref(), &path, PutPayload::from(descriptor.to_json()?)).await.context("put image descriptor")?;
+        return Ok(());
+    }
+    crate::block::content_store::put_json_guarded(object_store.as_ref(), &path, descriptor.to_json()?)
         .await
         .context("put image descriptor")?;
     Ok(())
@@ -380,6 +395,24 @@ mod tests {
         assert_eq!(got, d);
         assert_eq!(list_image_descriptors(&store, db).await.unwrap(), vec!["img".to_string()]);
         assert!(get_image_descriptor(&store, db, "missing").await.unwrap().is_none());
+    }
+
+    /// A bless of the same name that lands between this one's read and its PUT is not replaced unread: the PUT fails and the winner stays.
+    #[tokio::test]
+    async fn a_racing_bless_of_one_name_is_not_overwritten() {
+        use crate::failloud::test_store::DeleteFailing;
+        let fail = Arc::new(DeleteFailing::new("none"));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        let d = ImageDescriptor { image_ref: "ours".into(), config_digest: "sha256:c".into(), layers: vec![], layer_sizes: vec![] };
+        let key = ObjectPath::from(image_key("db", "img"));
+        *fail.racer.lock().unwrap() = Some((key.clone(), b"{\"theirs\":1}"));
+        let r = put_image_descriptor(&store, "db", "img", &d).await;
+        assert!(r.is_err(), "the racing write won: ours must fail loud, not replace it");
+        let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+        assert_eq!(&bytes[..], b"{\"theirs\":1}", "the winner's descriptor is untouched");
+        // A rerun reads the winner's version and replaces it.
+        put_image_descriptor(&store, "db", "img", &d).await.unwrap();
+        assert_eq!(get_image_descriptor(&store, "db", "img").await.unwrap().unwrap(), d);
     }
 
     /// A claim stands, so the marker must go; one that cannot be removed fails the hold (counted) and `release_layers` counts one it could not remove.

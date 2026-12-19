@@ -87,7 +87,7 @@ mut_x6_shard_out_of_range = ["glidefs-kernels/mut_x6_shard_out_of_range"]
 mut_x8_block_order = ["glidefs-kernels/mut_x8_block_order"]
 # A damaged recorded runspec reads as "none recorded" (today); `a_damaged_runspec_fails_the_profile` fails.
 mut_runspec_damaged_is_none = []
-# A trace that dropped an entry finishes Ok (today); `a_trace_that_dropped_an_entry_fails_finish` fails.
+# A trace that dropped an entry finishes Ok (origin/main's finish: a flush error is warned and swallowed); `a_trace_that_dropped_an_entry_fails_finish` fails.
 mut_trace_drop_unreported = []
 # The readiness probe is one shared file (today): `readiness_probes_are_distinct_files` fails.
 mut_readiness_shared_probe = []
@@ -223,6 +223,8 @@ mut_boot_capture_skips_failed_bind_today = []
 mut_remove_tree_stat_error_is_gone_today = []
 # A layered bless that fails keeps the markers it held (they pin their layers until an operator clears layer-pending/).
 mut_layer_marker_kept_on_error_today = []
+mut_oci_descriptor_overwrite_today = []
+mut_whiteout_remove_error_ignored_today = []
 mut_gc_claim_delete_uncounted = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []

@@ -168,11 +168,13 @@ pub(crate) mod test_store {
         pub armed: AtomicBool,
         /// While set, every listing yields an error.
         pub list_fails: AtomicBool,
+        /// Another writer's bytes for a key, written the instant before the next PUT to that key (a writer racing between a read and a write).
+        pub racer: std::sync::Mutex<Option<(Path, &'static [u8])>>,
     }
 
     impl DeleteFailing {
         pub fn new(needle: &'static str) -> Self {
-            Self { inner: object_store::memory::InMemory::new(), needle, armed: AtomicBool::new(true), list_fails: AtomicBool::new(false) }
+            Self { inner: object_store::memory::InMemory::new(), needle, armed: AtomicBool::new(true), list_fails: AtomicBool::new(false), racer: std::sync::Mutex::new(None) }
         }
         pub fn heal(&self) {
             self.armed.store(false, Ordering::SeqCst);
@@ -188,6 +190,10 @@ pub(crate) mod test_store {
     #[async_trait::async_trait]
     impl ObjectStore for DeleteFailing {
         async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
+            let racer = { let mut r = self.racer.lock().unwrap(); if r.as_ref().is_some_and(|(k, _)| k == l) { r.take() } else { None } };
+            if let Some((k, bytes)) = racer {
+                self.inner.put(&k, PutPayload::from_static(bytes)).await?;
+            }
             self.inner.put_opts(l, p, o).await
         }
         async fn put_multipart_opts(&self, l: &Path, o: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {

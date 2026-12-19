@@ -327,11 +327,11 @@ pub fn info(s: Site) -> SiteInfo {
         WpReplayAction => s!("recovery: whether a replayed record marks its block (durability::replay_action)", "glidefs/src/block/wal.rs", "match replay_action(false, rec.entry.sequence, out.trusted_below, power_loss) {"),
         WpRecoverPlan => s!("recovery: the plan (durability::recover_plan): refuse a corrupt WAL, copy back and sync before the unlink", "glidefs/src/block/write_cache/init.rs", "let plan = match glidefs_kernels::durability::recover_plan("),
         WpWalMark => s!("recovery: a block the WAL names after the `.meta` is DIRTY (flushing_file::recovered_phase)", "glidefs/src/block/write_cache/init.rs", "let target = crate::block::block_map::raw_of_phase(recovered_phase("),
-        WpRewrite => s!("recovery: the WAL is rewritten with the records recovery trusts, over a marker, once their data is synced", "glidefs/src/block/write_cache/init.rs", "if plan.rewrite_wal {"),
+        WpRewrite => s!("recovery: the WAL is rewritten with the records recovery trusts, over a marker, once their data is synced", "glidefs/src/block/write_cache/init.rs", "if plan.rewrite_wal() {"),
         WpRecopy => s!("recovery: copy a block from the flushing file or keep the active file's (flushing_file::recopy_verdict)", "glidefs/src/block/write_cache/init.rs", "match recopy_verdict("),
-        WpFinishSync => s!("recovery: the copied blocks are synced before the flushing file goes", "glidefs/src/block/write_cache/inner.rs", "if plan.sync_data_before_unlink {"),
-        WpFinishDir => s!("recovery: the directory is synced before the flushing file goes", "glidefs/src/block/write_cache/inner.rs", "if plan.sync_dir_before_unlink {"),
-        WpFinishUnlink => s!("recovery: the flushing file is unlinked", "glidefs/src/block/write_cache/inner.rs", "if plan.unlink {"),
+        WpFinishSync => s!("recovery: the copied blocks are synced before the flushing file goes", "glidefs/src/block/write_cache/inner.rs", "if plan.sync_data_before_unlink() {"),
+        WpFinishDir => s!("recovery: the directory is synced before the flushing file goes", "glidefs/src/block/write_cache/inner.rs", "if plan.sync_dir_before_unlink() {"),
+        WpFinishUnlink => s!("recovery: the flushing file is unlinked", "glidefs/src/block/write_cache/inner.rs", "if plan.unlink() {"),
         WpCrash => s!("power is lost: what an fsync did not cover may be absent or torn (E-powerloss)", "kernels/src/durability.rs", "E-powerloss: bytes not covered by an fsync"),
     }
 }

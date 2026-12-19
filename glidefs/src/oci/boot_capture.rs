@@ -33,6 +33,7 @@
 // stack buffers.
 #![allow(unsafe_code)]
 
+use glidefs_kernels::oci_layer::Removal;
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom};
@@ -118,22 +119,18 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
                 Kind::Opaque | Kind::Whiteout => {
                     // The directory part below the root, resolved: a symlink a lower layer planted must not carry the removal outside.
                     let dir = Path::new(std::ffi::OsStr::from_bytes(&raw[l.dir_start..l.dir_end]));
-                    let Ok(parent) = std::fs::canonicalize(root.join(dir)) else { continue };
+                    let parent = match std::fs::canonicalize(root.join(dir)) {
+                        Ok(p) => p,
+                        // No such directory in the merged tree: nothing for the whiteout to remove.
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e).with_context(|| format!("resolve {} for a whiteout", dir.display())),
+                    };
                     if !confined(root_bytes, parent.as_os_str().as_bytes()) {
                         warn!(entry = %String::from_utf8_lossy(&raw), "whiteout resolves outside the profile rootfs; skipped");
                         continue;
                     }
-                    if l.kind == Kind::Opaque {
-                        // Opaque: drop everything currently under `dir` (lower layers).
-                        if let Ok(rd) = std::fs::read_dir(&parent) {
-                            for ent in rd.flatten() {
-                                let _ = remove_any(&ent.path());
-                            }
-                        }
-                    } else {
-                        let base = std::ffi::OsStr::from_bytes(&raw[l.file_start + 4..]);
-                        let _ = remove_any(&parent.join(base));
-                    }
+                    let base = (l.kind == Kind::Whiteout).then(|| std::ffi::OsStr::from_bytes(&raw[l.file_start + 4..]));
+                    apply_whiteout(root_bytes, &parent, base, remove_any)?;
                     continue;
                 }
                 Kind::Extract => {}
@@ -144,6 +141,29 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
         }
     }
     Ok(())
+}
+
+/// One whiteout, below the confined `parent`: `Some(name)` removes `parent/name`, `None` (opaque) removes everything in `parent`. A removal
+/// that fails is an error: the merged rootfs would still hold a file the image deleted.
+fn apply_whiteout(root: &[u8], parent: &Path, name: Option<&std::ffi::OsStr>, remove: impl Fn(&Removal) -> std::io::Result<()>) -> Result<()> {
+    let one = |n: &std::ffi::OsStr| -> Result<()> {
+        let r = Removal::entry(root, parent.as_os_str().as_bytes(), n.as_bytes()).context("a whiteout's target left the profile rootfs")?;
+        let res = remove(&r);
+        if cfg!(feature = "mut_whiteout_remove_error_ignored_today") {
+            let _ = res; // Origin: `let _ = remove_any(..)`.
+            return Ok(());
+        }
+        res.with_context(|| format!("whiteout: remove {}", parent.join(n).display()))
+    };
+    match name {
+        Some(n) => one(n),
+        None => {
+            for ent in std::fs::read_dir(parent).with_context(|| format!("list {} for an opaque whiteout", parent.display()))? {
+                one(&ent.with_context(|| format!("list {} for an opaque whiteout", parent.display()))?.file_name())?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// The mount points of the host (`/proc/self/mountinfo` field 5, octal escapes decoded). Unreadable is an error: nothing is removed blind.
@@ -186,9 +206,9 @@ fn remove_tree_with(
     t: &Path,
     mounts_of: impl Fn() -> Result<Vec<Vec<u8>>>,
     detach: impl Fn(&[u8]),
-    remove: impl Fn(&Path) -> std::io::Result<()>,
+    remove: impl Fn(&Removal) -> std::io::Result<()>,
 ) -> Result<()> {
-    use glidefs_kernels::oci_layer::{must_detach, tree_removable};
+    use glidefs_kernels::oci_layer::{must_detach, Removal};
     match std::fs::symlink_metadata(t) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !cfg!(feature = "mut_remove_tree_stat_error_is_gone_today") => return Ok(()),
@@ -199,8 +219,8 @@ fn remove_tree_with(
     let mut last = usize::MAX;
     loop {
         let mounts = mounts_of()?;
-        if tree_removable(tb, &mounts) {
-            return remove(t).with_context(|| format!("remove {}", t.display()));
+        if let Some(r) = Removal::tree(tb, &mounts) {
+            return remove(&r).with_context(|| format!("remove {}", t.display()));
         }
         let mut below: Vec<&Vec<u8>> = mounts.iter().filter(|m| must_detach(tb, m)).collect();
         if below.len() >= last {
@@ -214,11 +234,13 @@ fn remove_tree_with(
     }
 }
 
-fn remove_any(p: &Path) -> std::io::Result<()> {
+fn remove_any(r: &Removal) -> std::io::Result<()> {
+    let p = Path::new(std::ffi::OsStr::from_bytes(r.as_bytes()));
     match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
         Ok(_) => std::fs::remove_file(p),
-        Err(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -491,6 +513,19 @@ mod tests {
         assert!(victim.join("sub/inner").exists(), "a whiteout or an opaque marker reached a host directory");
         assert!(!root.join("etc/passwd").exists(), "the well-formed whiteout removes the lower layer's file");
         assert!(root.join("etc/shadow").exists());
+    }
+
+    /// A whiteout whose removal fails is an error, not a silent skip (`mut_whiteout_remove_error_ignored_today`).
+    #[test]
+    fn a_whiteout_that_cannot_remove_its_target_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+        let fail = |_: &Removal| Err(std::io::Error::other("EBUSY"));
+        assert!(apply_whiteout(root.as_os_str().as_bytes(), &root, Some(std::ffi::OsStr::new("f")), fail).is_err(), "a whiteout whose removal failed passed");
+        assert!(apply_whiteout(root.as_os_str().as_bytes(), &root, None, fail).is_err(), "an opaque whiteout whose removal failed passed");
+        apply_whiteout(root.as_os_str().as_bytes(), &root, Some(std::ffi::OsStr::new("f")), remove_any).unwrap();
+        assert!(!root.join("f").exists());
     }
 
     /// OCI-7 (`mut_oci7_today`): a tree with a mount below it is not removed until the mount is detached; one that cannot be detached is
