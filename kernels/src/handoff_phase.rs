@@ -317,6 +317,24 @@ pub fn commit_wait(arrived: bool) -> (r: CommitWait)
     if arrived { CommitWait::Serve } else { CommitWait::FailLoud }
 }
 
+/// The go-ahead to serve a guest write as the successor: a struct no one outside this file can build, made only from the wait's verdict
+/// ([`serve_token`]). The fns that open the successor's serving path (`HandoffCoordinator::reopen_caches_after_commit`, the caches' flush gates)
+/// take one, so no path serves before the wait for COMMIT ended in [`CommitWait::Serve`].
+pub struct CommitGoAhead {
+    served: (),
+}
+
+/// The go-ahead for a wait that ended in `v`: `Some` only for [`CommitWait::Serve`].
+pub fn serve_token(v: CommitWait) -> (r: Option<CommitGoAhead>)
+    ensures
+        r is Some <==> v is Serve,
+{
+    match v {
+        CommitWait::Serve => Some(CommitGoAhead { served: () }),
+        CommitWait::FailLoud => None,
+    }
+}
+
 /// A wait that ended without COMMIT fails loudly (never serves with held gates); one that ended with COMMIT serves.
 pub proof fn lemma_a_commit_wait_serves_only_on_commit(arrived: bool)
     ensures

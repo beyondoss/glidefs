@@ -121,6 +121,14 @@ mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its o
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
 git checkout -q -- .; git reset -q; git clean -fdq
+# the successor's go-ahead to serve (CommitGoAhead): minted from the wait's verdict enum is green; from the caller's own bool (a flag that says COMMIT came) is a bypass
+mintfix 'pub enum Wait { Serve, FailLoud } pub fn decide(w: Wait) -> Option<Tok> { match w { Wait::Serve => Some(Tok { s: () }), Wait::FailLoud => None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a go-ahead minted from the wait verdict must be green"; exit 1; }; echo "green ok: a go-ahead from the verdict"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub fn decide(committed: bool) -> Option<Tok> { if committed { Some(Tok { s: () }) } else { None } }'; red "a go-ahead minted from the caller's own COMMIT flag" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'fn serve_without_commit() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'; git add -A; red "a serving path that builds the go-ahead itself, past the wait" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
+git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { Tok { s: () } } }'; red "a mint that builds the same value on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'

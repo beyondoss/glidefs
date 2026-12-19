@@ -18,3 +18,4 @@ RetiredDir	local_files::retired_dir	opaque go-ahead built only from a stat that 
 ProbeFile	local_files::probe_file	opaque go-ahead built only from a stat that found the probe's name unused; the readiness probe writes and removes only that name
 MapRemoval	device_map_kernel::map_removal	opaque go-ahead built only from a manager that has a map and whose devices are all confirmed down (no unconfirmed disconnect); the persisted nbd device map is removed only with it
 OwnFile	local_files::own_file	opaque file token built only for a name the export owns (its extensions or a checkpoint temporary); the local remove takes it, never a caller's path
+CommitGoAhead	handoff_phase::serve_token	opaque go-ahead built only from the successor's CommitWait verdict (Serve); the caches reopen (reopen_caches_after_commit) and TakeoverResult carry it, so nothing serves before the wait for COMMIT ended in Serve
