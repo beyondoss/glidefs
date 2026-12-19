@@ -471,6 +471,9 @@ mut_corrupt_is_fresh = []
 mut_stray_ignores_in_flight = []
 mut_stray_ignores_other_process = []
 mut_nbd_shutdown_forgives_map_removal = []
+mut_nbd_map_removed_with_devices_up = []
+mut_tmp_name_unswept = []
+mut_sweep_ignores_lease = []
 # nbd_queue: the scheduler is not in the tuning set: glidefs `nbd::tests::an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler`.
 mut_nbd_tuning_set_drops_scheduler = []
 # ublk_ctrl_kernel: every handle removes the run file: `device_kernels::dv14_the_run_file_is_removed_by_its_adder_and_a_deleted_device_only`.
@@ -626,6 +629,8 @@ mut_c2_hold_any = []
 mut_local_file_any = []
 mut_retired_dirs_include_live = []
 mut_readiness_shared_probe = []
+mut_retired_dir_unseen = []
+mut_probe_overwrites = []
 # Liveness: a stranded detach is refused forever: `lemma_an_owed_detach_completes`.
 mut_c2_never_resumes = []
 # Liveness: a cache that closed stays recorded as owed: `lemma_an_owed_detach_completes`.

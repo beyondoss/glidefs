@@ -7,6 +7,7 @@ pub mod base_entry;
 pub mod attempts;
 pub mod backfill_kernel;
 pub mod block_counters;
+pub mod boot_sweep;
 pub mod claim_kernel;
 pub mod compaction_kernel;
 pub mod completion_kernel;

@@ -4975,9 +4975,11 @@ impl ExportRouter {
     /// The readiness probe file: one per call. Two concurrent checks on one name made the second `remove_file` find it gone and report a
     /// writable cache as unwritable (the endpoint answered 503 for a healthy node). `local_files::probe_file` names it (distinct per `(pid, seq)`,
     /// and a dot file, so never an export's); `mut_readiness_shared_probe`: today's single name.
-    fn readiness_probe(&self) -> ProbeFile {
+    fn readiness_probe(&self) -> Option<ProbeFile> {
         static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-        glidefs_kernels::local_files::probe_file(std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed))
+        let name = glidefs_kernels::local_files::probe_name(std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed));
+        let seen = crate::block::local_seen(&self.cache_dir.join(&name));
+        glidefs_kernels::local_files::probe_file(name, seen)
     }
 
     /// Whether `dir` takes a write and its removal: the probe file's own, which nothing else reads or writes. The caller reports the answer as
@@ -4991,7 +4993,11 @@ impl ExportRouter {
     pub async fn readiness_check(&self) -> ReadinessStatus {
         let exports_count = self.exports.len();
 
-        let cache_writable = Self::cache_dir_takes_a_probe(&self.cache_dir, &self.readiness_probe()).await;
+        // No probe file (the name is taken, or could not be examined) is an unwritable answer, never a write over what is there.
+        let cache_writable = match self.readiness_probe() {
+            Some(probe) => Self::cache_dir_takes_a_probe(&self.cache_dir, &probe).await,
+            None => false,
+        };
 
         let s3_reachable = {
             let probe_path = Path::from(format!("{}/", self.db_path));
@@ -6807,7 +6813,7 @@ mod tests {
     #[tokio::test]
     async fn readiness_probes_are_distinct_files() {
         let router = ExportRouter::new_for_test().await;
-        assert_ne!(router.readiness_probe().file_name(), router.readiness_probe().file_name());
+        assert_ne!(router.readiness_probe().unwrap().file_name(), router.readiness_probe().unwrap().file_name());
     }
 
     /// `readiness_check`: concurrent checks on a healthy cache directory all report it writable (each probes its own file).
