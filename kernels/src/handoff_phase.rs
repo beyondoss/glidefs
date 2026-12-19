@@ -25,7 +25,7 @@
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
 //! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served), `mut_h_succeeded_reopens` (the predecessor reopens its flush gate after a successful handoff).
 //! `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE).
-//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit.
+//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it; red in `lemma_a_fair_commit_then_release_reaches_a_write`), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit (`successor::await_commit` reads nothing under it).
 
 use vstd::prelude::*;
 
@@ -554,8 +554,8 @@ pub open spec fn disturbs(e: WEvent) -> bool {
     e is SuccDie || e is Unfreeze
 }
 
-/// The environment axiom **FA-commit-delivered** (named; the same name in `kernels/ARCHITECTURE.md`, `glidefs/src/handoff/ARCHITECTURE.md`
-/// and `models/ARCHITECTURE.md`), in two parts over the environment's event sequence `evs`: [`steady`] (the successor lives and the
+/// The environment axiom **FA-commit-delivered** (named; the same name in `glidefs/src/handoff/ARCHITECTURE.md` and
+/// `models/ARCHITECTURE.md`), in two parts over the environment's event sequence `evs`: [`steady`] (the successor lives and the
 /// predecessor does not revive for as long as the wait lasts, so no timeout or abort fires; a wait that does end that way is
 /// [`CommitWait::FailLoud`], the other branch, not this one) and [`fair_commit`] (the predecessor's COMMIT, once it received ALIVE, is sent,
 /// delivered and received by the successor).
