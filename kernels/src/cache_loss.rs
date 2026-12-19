@@ -49,7 +49,7 @@ pub enum Verdict {
 }
 
 pub open spec fn verdict_spec(mark: u128, local: Local) -> Verdict {
-    if mark == 0 {
+    if mark == 0 && !(cfg!(feature = "mut_cache_loss_cleared_refuses") && local == Local::Absent) {
         Verdict::Proceed
     } else if local == Local::Attached(mark) {
         Verdict::Replay
@@ -63,7 +63,7 @@ pub fn attach_verdict(mark: u128, local: Local) -> (v: Verdict)
     ensures
         v == verdict_spec(mark, local),
 {
-    if mark == 0 {
+    if mark == 0 && !(cfg!(feature = "mut_cache_loss_cleared_refuses") && matches!(local, Local::Absent)) {
         Verdict::Proceed
     } else if matches!(local, Local::Attached(id) if id == mark) {
         Verdict::Replay
@@ -192,8 +192,8 @@ pub proof fn lemma_a_cleared_mark_lets_a_fresh_attach_proceed(pred: Head, held: 
 }
 
 /// The mark's rank: `1` while a writer's acknowledged writes may be unpublished, `0` once none are.
-pub open spec fn mark_rank(h: Head) -> int {
-    if h.mark == 0 { 0 } else { 1 }
+pub open spec fn mark_rank(h: Head) -> nat {
+    if h.mark == 0 { 0nat } else { 1nat }
 }
 
 /// A ranking, with no step but an attach able to raise it: any write that is admitted leaves the rank where it was or lowers it, except a `Seize`
@@ -349,7 +349,8 @@ proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
     }
 }
 
-/// The end state: under [`drain_delivered_and_quiet`] (DRAIN-DELIVERED and no mark set after the clear), induction over the sequence (`decreases evs.len()`). Every write before the clear
+/// LIVENESS, no bound on the other writers: under [`drain_delivered_and_quiet`] (DRAIN-DELIVERED and no mark set after the clear), induction over the sequence (`decreases evs.len()`: the rank is not the first
+/// measure here, because a write before the clear may raise it, an attach that sets its own mark; the axiom allows those, and the clear is what lowers it). Every write before the clear
 /// leaves the writer standing (`lemma_a_standing_writer_survives_a_write`), so at the clear the kernel admits it (`lemma_a_standing_writers_clear_lowers_the_rank`:
 /// the rank falls from `1` to `0` if the head held a mark, derived from the kernel's own `Clear`, not assumed), and from then on no write raises the rank
 /// (`lemma_no_marking_write_keeps_the_rank_at_zero`). So the head the sequence ends on has rank `0`, and a fresh attach `Proceed`s whatever its cache
@@ -362,6 +363,7 @@ pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proc
         drain_delivered_and_quiet(h, evs, held),
     ensures
         mark_rank(run(h, evs)) == 0,
+        h.mark != 0 ==> mark_rank(run(h, evs)) < mark_rank(h),
         verdict_spec(run(h, evs).mark, local) == Verdict::Proceed,
     decreases evs.len(),
 {

@@ -43,6 +43,12 @@ through any chain, and a helper that returns the type is part of the mint. A too
 When the ratchet scans the base ref it judges the base's sites by this tree's `performer-types.txt`: delisting a type turns its old sites back to open debt, so
 their restored `gap` rows are not `GAP-GREW`.
 
+## Gated fns
+
+`performer-gated.txt` lists the fns that OPEN a held gate (`file<TAB>fn<TAB>Type<TAB>why >= 20`). Each must exist in its file outside tests and take a parameter whose type names `Type`
+(`GATED-NO-TOKEN`: a bool, or an overload that takes none; `GATED-MISSING`: renamed or deleted, so a bool path may have replaced it; `GATED-BAD-ROW`). The compiler then refuses a caller
+that has no go-ahead; the gate keeps the signature from drifting back (`test-gate-sites.sh` has the red fixtures).
+
 ## Test-only fns
 
 `gate-sites.py` drops a fn whose attribute is exactly `#[cfg(test)]`, `#[cfg(any(test, feature = "test-utils"))]` or `#[cfg(feature = "test-utils")]` before it looks for sites: that code is compiled out of the binary. Any other spelling (`not(test)`, `all(..)`, another feature) or a `cfg(test)` statement inside a fn exempts nothing. The exemption holds only while `test-utils` reaches no production build, so `TESTUTILS-PROD` fails when a `Cargo.toml` reaches it from `default` or a non-dev dependency asks for it.

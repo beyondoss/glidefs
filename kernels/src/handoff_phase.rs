@@ -324,6 +324,16 @@ pub struct CommitGoAhead {
     served: (),
 }
 
+/// The successor's gate after the wait for COMMIT, from the go-ahead [`serve_token`] minted for the wait's verdict: `succ_release` with
+/// `committed` = a go-ahead exists. The write gates open only through this fn (`WriteGate::release`, `BlockHandler::release_after_commit`,
+/// `HandoffCoordinator::release_gates`), so no caller-supplied bool opens a held gate: the only way to open one is a [`CommitGoAhead`].
+pub fn succ_open(g: Gate, go: Option<&CommitGoAhead>) -> (r: Gate)
+    ensures
+        r == succ_release_spec(g, go is Some),
+{
+    succ_release(g, go.is_some())
+}
+
 /// The go-ahead for a wait that ended in `v`: `Some` only for [`CommitWait::Serve`].
 pub fn serve_token(v: CommitWait) -> (r: Option<CommitGoAhead>)
     ensures
@@ -343,8 +353,9 @@ pub proof fn lemma_a_commit_wait_serves_only_on_commit(arrived: bool)
 {
 }
 
-/// Liveness partner of [`succ_hold`] and [`succ_release`] (in isolation): a held gate refuses a write and a COMMIT opens it. The ranking
-/// proof over every interleaving is [`lemma_a_fair_commit_then_release_reaches_a_write`].
+/// Liveness partner of [`succ_hold`] and [`succ_release`] (in isolation): a held gate refuses a write and a COMMIT opens it. This is the one-step
+/// fact; the liveness proof proper (a rank, a run over the environment's events, the named axiom) is [`lemma_a_fair_commit_opens_the_held_gate`]
+/// for the gate alone and [`lemma_a_fair_commit_then_release_reaches_a_write`] over every interleaving.
 pub proof fn lemma_a_commit_opens_the_held_gate(g: Gate)
     requires
         g.phase is Serving,
@@ -353,6 +364,77 @@ pub proof fn lemma_a_commit_opens_the_held_gate(g: Gate)
         enter_spec(succ_hold_spec(g)) is None,
         enter_spec(succ_release_spec(succ_hold_spec(g), true)) is Some,
 {
+}
+
+/// What the successor's wait for COMMIT delivers to one held gate: the wait ended with `committed` (a COMMIT) or without.
+pub struct Release {
+    pub committed: bool,
+}
+
+/// The rank of a held gate: `1` while it refuses a write, `0` once it admits.
+pub open spec fn gate_rank(g: Gate) -> nat {
+    if admit_spec(g.phase) { 0nat } else { 1nat }
+}
+
+/// The gate after the environment's sequence of waits that ended, from `g`: each is [`succ_release_spec`].
+pub open spec fn run_gate(g: Gate, evs: Seq<Release>) -> Gate
+    decreases evs.len(),
+{
+    if evs.len() == 0 { g } else { run_gate(succ_release_spec(g, evs[0].committed), evs.skip(1)) }
+}
+
+/// The environment axiom **FA-commit-delivered**, at the gate: a COMMIT is among the waits that ended.
+pub open spec fn commit_delivered(evs: Seq<Release>) -> bool {
+    exists|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]).committed
+}
+
+/// A wait that ended never raises the rank, never changes the count in flight, and one with a COMMIT leaves the gate admitting.
+proof fn lemma_a_release_never_raises_the_rank(g: Gate, r: Release)
+    ensures
+        gate_rank(succ_release_spec(g, r.committed)) <= gate_rank(g),
+        succ_release_spec(g, r.committed).inflight == g.inflight,
+        r.committed ==> admit_spec(succ_release_spec(g, true).phase),
+{
+}
+
+/// A gate that admits keeps admitting, with its count, under every wait that ended.
+proof fn lemma_a_admitting_gate_stays(g: Gate, evs: Seq<Release>)
+    requires
+        admit_spec(g.phase),
+    ensures
+        admit_spec(run_gate(g, evs).phase),
+        run_gate(g, evs).inflight == g.inflight,
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_release_never_raises_the_rank(g, evs[0]);
+        lemma_a_admitting_gate_stays(succ_release_spec(g, evs[0].committed), evs.skip(1));
+    }
+}
+
+/// Liveness partner of the held gate, to the standard: a rank ([`gate_rank`]), a run over the environment's events ([`run_gate`]), the named axiom
+/// FA-commit-delivered ([`commit_delivered`], a `requires`, never assumed of the result) and induction with the rank as the first measure. A held
+/// gate refuses a write (`lemma_a_commit_opens_the_held_gate`); under the axiom the run ends with it admitting. `mut_h_succ_commit_never_opens`
+/// (a COMMIT never opens the gate) fails it in Verus.
+pub proof fn lemma_a_fair_commit_opens_the_held_gate(g: Gate, evs: Seq<Release>)
+    requires
+        g.inflight < u64::MAX,
+        commit_delivered(evs),
+    ensures
+        enter_spec(run_gate(g, evs)) is Some,
+    decreases gate_rank(g), evs.len(),
+{
+    lemma_a_release_never_raises_the_rank(g, evs[0]);
+    let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]).committed;
+    let g1 = succ_release_spec(g, evs[0].committed);
+    if evs[0].committed {
+        lemma_a_admitting_gate_stays(g1, evs.skip(1));
+    } else {
+        assert(i > 0);
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        assert(commit_delivered(evs.skip(1)));
+        lemma_a_fair_commit_opens_the_held_gate(g1, evs.skip(1));
+    }
 }
 
 /// The predecessor's write gate, its flush gate (every S3 PUT) and the successor, in every interleaving the protocol allows.
@@ -540,8 +622,8 @@ pub proof fn thm_a_successor_acknowledges_no_write_before_the_predecessor_commit
 }
 
 /// Ranking of a successor waiting on the handoff: the steps left before its recovered gate admits a write (COMMIT sent, then the gate released).
-pub open spec fn succ_rank(w: World) -> int {
-    (if w.committed { 0int } else { 1int }) + (if admit_spec(w.sgate.phase) { 0int } else { 1int })
+pub open spec fn succ_rank(w: World) -> nat {
+    (if w.committed { 0nat } else { 1nat }) + (if admit_spec(w.sgate.phase) { 0nat } else { 1nat })
 }
 
 /// A successor that recovered the devices and was told PREDS_DEAD, with a predecessor that did not revive.
@@ -663,7 +745,7 @@ proof fn lemma_a_committed_then_release_serves(w: World, evs: Seq<WEvent>, j: in
         evs[j] is SRelease,
     ensures
         serves(run_w(w, evs)),
-    decreases evs.len(),
+    decreases succ_rank(w), evs.len(),
 {
     lemma_a_steady_step_keeps_the_wait(w, evs[0]);
     lemma_steady_tail(evs);
@@ -693,8 +775,9 @@ pub proof fn lemma_a_fair_commit_then_release_reaches_a_write(w: World, evs: Seq
         fair_commit(evs),
     ensures
         serves(run_w(w, evs)),
+        succ_rank(run_w(w, evs)) == 0,
         enabled(run_w(w, evs), WEvent::SWrite),
-    decreases evs.len(),
+    decreases succ_rank(w), evs.len(),
 {
     let (i, j) = choose|i: int, j: int| 0 <= i < j < evs.len() && evs[i] is Commit && evs[j] is SRelease;
     lemma_a_steady_step_keeps_the_wait(w, evs[0]);

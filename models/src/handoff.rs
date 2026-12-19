@@ -631,7 +631,7 @@ impl Model for Handoff {
         }
         // the predecessor. `pp == Idle` is production's `handoff_in_progress.try_lock_owned()` (`cli/server.rs:688`, SIGHUP; `:894`, the control
         // socket), held for the whole `dispatch_handoff` and dropped after it; `can_hand_off` is the serve loop itself (it runs only in a daemon
-        // that serves: `Cold`/`Serving`, listeners up; a `NotServed` or `Succeeded` outcome breaks the loop, `server.rs:690`/`:703`). `attempts` and
+        // that serves: `Cold`/`Serving`, listeners up; a `NotServed` or `Succeeded` outcome breaks the loop, `server.rs:694`/`:708`). `attempts` and
         // `first_unborn` are the model's resource bounds, not guards of production.
         if s.pp == Pp::Idle && s.attempts < c.attempts && s.first_unborn().is_some() {
             // The operator (SIGHUP, `glidefs handoff`) reaches any daemon that serves; which one is the environment's choice.
@@ -1031,7 +1031,7 @@ impl Model for Handoff {
             }
             Act::PEnd => {
                 let Pp::Ending(k) = s.pp else { return None };
-                // `reopen_caches(reopen)` passes `reopen` itself as the flush gate's `successor_quiet` (`unfreeze_flushes(reopen)`).
+                // `reopen_caches(ended)` reopens only where `end_reopens(ended)` says and passes `true` as the flush gate's `successor_quiet`.
                 let reopen = hp::end_reopens(k.k());
                 if reopen {
                     n.d[p].gf = G::of(hp::unfreeze(s.d[p].gf.k(), reopen));
@@ -1140,16 +1140,18 @@ impl Model for Handoff {
             }
             Act::SRecvCommit => {
                 let x = s.sx as usize;
-                // The wait returned `COMMIT` (the action is enabled only when it is latched): both gates open (`reopen_caches(true)`, server.rs, after
+                // The wait returned `COMMIT` (the action is enabled only when it is latched): both gates open (`reopen_caches_after_commit`, server.rs, after
                 // `run_successor` returned).
                 let committed = s.msg & COMMIT != 0;
-                n.d[x].gp = G::of(hp::succ_release(s.d[x].gp.k(), committed));
-                n.d[x].gf = G::of(hp::succ_release(s.d[x].gf.k(), committed));
+                // `release_gates`: the verdict mints the go-ahead (`serve_token(commit_wait)`), and the gates open only with it (`succ_open`).
+                let go = hp::serve_token(hp::commit_wait(committed));
+                n.d[x].gp = G::of(hp::succ_open(s.d[x].gp.k(), go.as_ref()));
+                n.d[x].gf = G::of(hp::succ_release(s.d[x].gf.k(), go.is_some()));
                 n.d[x].ss = Ss::Serving;
             }
             Act::SNoCommit => {
                 let x = s.sx as usize;
-                n.d[x].gp = G::of(hp::succ_release(s.d[x].gp.k(), false));
+                n.d[x].gp = G::of(hp::succ_open(s.d[x].gp.k(), hp::serve_token(hp::commit_wait(false)).as_ref()));
                 // The wait ended without COMMIT, also when the predecessor delivered one a moment later: `commit_wait(false)` says whether the
                 // successor returns an error (loud, exits with its devices released) or goes on to serve with its gate held.
                 match hp::commit_wait(false) {

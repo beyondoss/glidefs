@@ -884,6 +884,8 @@ mut_drain_rank_flat = []
 mut_seize_overwrites_foreign_mark = []
 # The drain's `Clear` leaves the mark (every later attach is refused).
 mut_clear_keeps_mark = []
+# Liveness (cache_loss): a head whose mark the drain cleared still refuses a fresh attach whose cache is absent (`lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds` fails).
+mut_cache_loss_cleared_refuses = []
 # The operator's rollback leaves the mark / does not count itself.
 mut_rollback_keeps_mark = []
 mut_rollback_not_counted = []
