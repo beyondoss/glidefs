@@ -243,6 +243,11 @@ mut_whiteout_remove_error_ignored_today = []
 mut_gc_claim_delete_uncounted = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
+# `gc_one_shot` does not write the state file back / `reconcile_chunk_packs` does not keep the Creating first sights: two one-shot runs share no memory.
+mut_gc_state_not_saved = []
+mut_gc_creating_delta_dropped = []
+# `BoundedMultipart::append` sends what it buffered at once.
+mut_pack_append_sends = []
 mut_gc_unparsed_manifest_reclaims = []
 # A manifest read from the store is decoded without taking a promoted base's trailer off first (`VolumeManifest::deserialize_stored`).
 mut_gc_manifest_unsplit = []

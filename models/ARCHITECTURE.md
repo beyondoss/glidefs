@@ -23,7 +23,7 @@ production runs, not a copy of it.
 | P3 | at most one live writer per fence token |
 | P4 | a pack nothing names, holds, or marks is never named again |
 | P5 | etags per key and the store's version count only grow |
-| P6 | a `Creating` head inside the reap margin is never reaped |
+| P6 | a `Creating` head inside the reap margin is never reaped (the margin is the axiom `create_within_margin`: a live create finishes or abandons within `CREATING_REAP_MS` of the collector's first sight, collector clocks within `REAP_MARGIN_MS`; safety does not rest on it: a reaped create fails at its conditional `Live` write, `v51::slow_fork_reaped`) |
 | P7 | (v5.1) no two cuts of one volume name the same snapshot seq; the seq is `head_kernel::cut_slot` of the W-cut's published and the node's WAL counter |
 | P8 | (v5.1) a cut's seq is above every earlier cut's of its volume, across a relocation (a fresh WAL counter) and a crashed cut that is cut again |
 | P9 | (v5.1, DynamoDB) a wake read answers LineageLost for a spilled manifest only when the head read after the `m/` answered 404 still names that `m/` (`ddb_meta::after_404`; a lost re-read is unavailable, never lost) |
