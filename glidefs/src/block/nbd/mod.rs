@@ -138,7 +138,7 @@ impl NbdDeviceManager {
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
         // A crash between a write's temporary file and its rename leaves `<map>.<pid>.<n>.tmp` (the ublk map's sweep).
-        crate::block::device_map::remove_stray_tmps(&path);
+        crate::block::device_map::remove_stray_tmps(&path, &crate::block::device_map::STRAY_TMP_FAILURES);
         let Ok(data) = std::fs::read_to_string(&path) else {
             return HashMap::new();
         };

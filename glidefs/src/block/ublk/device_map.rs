@@ -35,7 +35,7 @@ pub static STRAY_TMP_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// re-derived: the map only states a preferred id, and the kernel assigns one when it is absent or taken, so the exports come up with new
 /// `/dev/ublkbN` numbers and nothing else is lost.
 pub(super) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
-    remove_stray_tmps(path);
+    remove_stray_tmps(path, &STRAY_TMP_FAILURES);
     let (absent, parsed) = match std::fs::read_to_string(path) {
         Ok(data) => (false, serde_json::from_str::<HashMap<String, i32>>(&data).map_err(|e| e.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, Err(e.to_string())),
@@ -71,12 +71,8 @@ fn file_name(path: &Path) -> &str {
 }
 
 /// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind; no writer of the previous run is alive.
-pub(crate) fn remove_stray_tmps(path: &Path) {
-    sweep_stray_tmps(path, &STRAY_TMP_FAILURES);
-}
-
-/// [`remove_stray_tmps`], counting a file that cannot be removed in `failures` (a test passes its own).
-fn sweep_stray_tmps(path: &Path, failures: &AtomicU64) {
+/// A file that cannot be removed is counted in `failures` (production: [`STRAY_TMP_FAILURES`]; a test passes its own).
+pub(crate) fn remove_stray_tmps(path: &Path, failures: &AtomicU64) {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -491,7 +487,7 @@ mod tests {
         std::fs::create_dir(&stray).unwrap();
         std::fs::write(stray.join("x"), "y").unwrap(); // remove_file on a directory fails
         let failures = AtomicU64::new(0); // this test's own counter: no parallel test can move it
-        sweep_stray_tmps(&path, &failures);
+        remove_stray_tmps(&path, &failures);
         assert_eq!(failures.load(Ordering::Relaxed), 1, "the failure is counted");
         assert!(stray.exists());
     }
