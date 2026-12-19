@@ -42,7 +42,7 @@ pub struct RemoveStale {
 }
 
 #[cfg(not(feature = "mut_socket_removes_anything"))]
-pub open spec fn path_spec(s: Seen) -> PathAct {
+pub closed spec fn path_spec(s: Seen) -> PathAct {
     match s {
         Seen::Nothing => PathAct::Bind,
         Seen::StaleSocket => PathAct::RemoveAndBind(RemoveStale { seal: () }),
@@ -53,7 +53,7 @@ pub open spec fn path_spec(s: Seen) -> PathAct {
 
 /// Today: whatever exists is removed.
 #[cfg(feature = "mut_socket_removes_anything")]
-pub open spec fn path_spec(s: Seen) -> PathAct {
+pub closed spec fn path_spec(s: Seen) -> PathAct {
     match s {
         Seen::Nothing => PathAct::Bind,
         _ => PathAct::RemoveAndBind(RemoveStale { seal: () }),

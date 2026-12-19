@@ -161,8 +161,8 @@ pub fn load_verdict(absent: bool, parsed: bool) -> (r: Load)
     }
 }
 
-pub open spec fn load_verdict_spec(absent: bool, parsed: bool) -> Load {
-    if absent { Load::Fresh } else if parsed { Load::Use } else { Load::Quarantine }
+pub closed spec fn load_verdict_spec(absent: bool, parsed: bool) -> Load {
+    if absent { Load::Fresh } else if parsed { Load::Use } else { Load::Quarantine(SetAside { seal: () }) }
 }
 
 /// The go-ahead to set an unusable map aside: built only inside [`load_verdict`], as the payload of `Load::Quarantine` (no `Clone`, no `Copy`, no
