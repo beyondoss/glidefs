@@ -209,7 +209,8 @@ pub fn unfreeze(g: Gate, successor_quiet: bool) -> (r: Gate)
 {
     match g.phase {
         Phase::Serving => g,
-        Phase::Frozen => Gate { phase: Phase::Serving, inflight: g.inflight },
+        // `mut_h_frozen_unfreeze_stuck`: an aborted freeze leaves the gate frozen (the predecessor reports itself serving).
+        Phase::Frozen => if cfg!(feature = "mut_h_frozen_unfreeze_stuck") { g } else { Gate { phase: Phase::Serving, inflight: g.inflight } },
         Phase::Cut => {
             if successor_quiet || cfg!(feature = "mut_w2_revive_while_successor_lives") {
                 Gate { phase: Phase::Serving, inflight: g.inflight }
@@ -422,6 +423,8 @@ pub fn takeover_verdict(replayed_seq: u64, snapshot_seq: u64, fetch: Fetch, loca
     ensures
         r == takeover_spec(replayed_seq as int, snapshot_seq as int, fetch, local_manifest_empty),
 {
+    // `mut_h_failed_fetch_is_absent`: a manifest read that failed counts as the store having none.
+    let fetch = if cfg!(feature = "mut_h_failed_fetch_is_absent") && matches!(fetch, Fetch::Failed) { Fetch::Absent } else { fetch };
     if cfg!(feature = "mut_n10_ignores_replay_seq") {
         return if matches!(fetch, Fetch::Fetched) || (matches!(fetch, Fetch::Absent) && local_manifest_empty) {
             Takeover::Adopt
