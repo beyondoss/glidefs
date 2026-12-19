@@ -30,7 +30,7 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
-use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, gate_after, revival_complete, Abort, Ended, Failed};
+use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, finish_not_served, gate_after, revival_ended, Abort, Ended, Failed};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
 /// the largest message (HelloAck with N exports) is ~200 bytes per export
@@ -171,7 +171,8 @@ async fn finish_attempt(
         // The new server stays alive. NotServed already tried to reap.
         Ok(HandoffOutcome::Succeeded { .. } | HandoffOutcome::NotServed { .. }) => {}
         _ => {
-            if !successor.reap().await && fence.is_some() {
+            let reaped = successor.reap().await;
+            if finish_not_served(reaped, fence.is_some()) {
                 let reason = format!("could not reap successor after {result:?}, WAL slots may still be held");
                 tracing::error!(%reason, "handoff: cannot safely resume export changes");
                 result = Ok(HandoffOutcome::NotServed { reason, duration: started.elapsed() });
@@ -566,28 +567,24 @@ async fn abort_after_freeze(
         Abort::Revive => {
             // Devices first, with the gates still cut (a write to a recovered device waits at the gate); the gates reopen only once the
             // revival succeeded. A failed revival leaves them cut: nothing is admitted to devices that are not served.
-            match coord.revive_after_failed_handoff().await {
-                Ok(back) => {
-                    // A revival that left a device missing is not a revival (`handoff_phase::revival_complete`): the gates stay cut for every
-                    // export (the daemon exits for operator action, so serving only the recovered ones would admit writes a restart then
-                    // replays), and the outcome names what is missing.
-                    let missing: Vec<&String> = expected.iter().filter(|n| !back.contains(n)).collect();
-                    let complete = revival_complete(expected.len() as u64, missing.len() as u64);
-                    if gate_after(verdict, complete) {
-                        coord.unfreeze_all(quiet).await;
-                    }
-                    if complete {
-                        Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() })
-                    } else {
-                        not_served(format!("{cause}; the revival brought back {} of {} devices, missing: {missing:?}", expected.len() - missing.len(), expected.len()))
-                    }
-                }
-                Err(rev) => {
-                    if gate_after(verdict, false) {
-                        coord.unfreeze_all(quiet).await;
-                    }
-                    not_served(format!("{cause}; reviving the devices failed: {rev:#}"))
-                }
+            let revival = coord.revive_after_failed_handoff().await;
+            // A revival that left a device missing is not a revival (`handoff_phase::revival_ended`): the gates stay cut for every export (the
+            // daemon exits for operator action, so serving only the recovered ones would admit writes a restart then replays), and the outcome
+            // names what is missing. A revival call that failed is not one either.
+            let (missing, failure): (Option<Vec<&String>>, Option<String>) = match &revival {
+                Ok(back) => (Some(expected.iter().filter(|n| !back.contains(n)).collect()), None),
+                Err(rev) => (None, Some(format!("{rev:#}"))),
+            };
+            let ended = revival_ended(expected.len() as u64, missing.as_ref().map(|m| m.len() as u64));
+            if gate_after(verdict, ended == Ended::Revived) {
+                coord.unfreeze_all(quiet).await;
+            }
+            if ended == Ended::Revived {
+                return Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() });
+            }
+            match (missing, failure) {
+                (Some(missing), _) => not_served(format!("{cause}; the revival brought back {} of {} devices, missing: {missing:?}", expected.len() - missing.len(), expected.len())),
+                (None, failure) => not_served(format!("{cause}; reviving the devices failed: {}", failure.unwrap_or_default())),
             }
         }
         Abort::NotServed => not_served(format!(

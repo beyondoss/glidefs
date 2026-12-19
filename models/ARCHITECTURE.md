@@ -62,7 +62,7 @@ A predecessor, its successor(s), the guest, the disk, the store's head, the kern
 (a process killed at any step, a power loss, a supervisor restart), as one Stateright model. It does not use the store harness: the
 handoff reads the store at one point (the takeover's manifest read) and the head is a number. Every decision is a call into
 `handoff_phase` (`enter`, `exit`, `freeze`, `cut`, `unfreeze`, `flush_enter`, `takeover_verdict`, `abort_verdict`, `abort_quiet`,
-`gate_after`, `revival_complete`, `end_reopens`), `durability::freeze_verdict` and `wal_lock` (`observe`, `claim`); the steps are the
+`gate_after`, `revival_complete`, `revival_ended`, `recover_verdict`, `finish_not_served`, `end_reopens`), `durability::freeze_verdict` and `wal_lock` (`observe`, `claim`); the steps are the
 `Ho*` rows of `CORRESPONDENCE.md` (`src/handoff_sites.rs`).
 
 | property | meaning |
@@ -71,9 +71,10 @@ handoff reads the store at one point (the takeover's manifest read) and the head
 | H1b | a live successor past PREDS_DEAD (replaying, recovered, waiting for COMMIT) is the only daemon admitting a write or a PUT (its replay writes the shared files; since FINDING-1 the successor itself admits none before COMMIT, so H1 alone no longer sees a predecessor reopened beside an unreaped successor) |
 | H2a | no append is made from a view that lacks an earlier append, and every writer has applied every acknowledged write; a power loss owes only what a FLUSH covered |
 | H2b | a writer holds the store's head: the manifest it serves is current |
-| H4 | the writer mark (bug 22): a writer's directory owns the head's mark. An attach decides through `cache_loss::attach_verdict` and sets the mark in `head_kernel::step_fresh` (Seize), a drain that published everything clears it (Clear), a lost directory (`DiskLoss`: every process and byte not published) makes the cold open refused and loud, never served empty (H2a sees `mut_cache_loss_today`, which is main: no mark, red); a handoff successor shares the directory, so its attach is `Replay` and the mark stays. Steps `DiskLoss`, `Drain` |
+| H5 | the writer mark (bug 22): a writer's directory owns the head's mark. An attach decides through `cache_loss::attach_verdict` and sets the mark in `head_kernel::step_fresh` (Seize), a drain that published everything clears it (Clear), a lost directory (`DiskLoss`: every process and byte not published) makes the cold open refused and loud, never served empty (H2a sees `mut_cache_loss_today`, which is main: no mark, red); a handoff successor shares the directory, so its attach is `Replay` and the mark stays. Steps `DiskLoss`, `Drain` |
 | H3 | where nothing can move, every live daemon's gates are open and the device is served, or the failure was raised (`NotServed`), or the daemons and restarts are spent |
 | H3b | a gate reopens after the cutover only with the device back |
+| H4 | the predecessor resumes (Idle, alive) with no successor beside it that holds a WAL slot and was not COMMITted (`finish_not_served`) |
 
 H3 is a terminal-state check on an acyclic model (every loop of production is a budget: writes, packs, kills, power losses, restarts,
 attempts), under the named fairness axiom that every wait ends: a timeout may fire at any step of a waiting actor, a failed reap is
@@ -87,6 +88,17 @@ prefix (`flushing_file` is modelled in Verus); a replay that returns a short vie
 stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
 FLUSHed, which the contract does not owe).
 
+The handoff tests run depth-first (`spawn_dfs`, 8 threads); H3 is checked on every terminal state, not as an `eventually` (the model is acyclic, so
+the two coincide; `order_h3_a_wait_without_a_timeout_is_stuck`, with `no_alive_timeout`, shows the property is not vacuous: the fairness axiom
+"every wait ends" is the timeout/EOF action, removed there). Observations are choices, not constants: the lockfile checks of `wal_lock::observe`
+(`lock_faults`), the device recovery (`recover_faults`: all, some or none; `recover_verdict`), a send to a live successor that fails, a
+cut loop that times out, which daemon the operator hands off from. Decisions kept as model glue, named: the head CAS (`PackEnd`: the compare
+is the store's If-Match, `head.rs` `put_if`; the model's `man == head` is that store, not a decision of ours); the device-drop of the cutover
+(an effect of dropping the UblkServer, not a verdict). Bounds: the two-handoff test combines one kill, one power loss, one restart, fetch and
+recovery faults; foreign lockfiles are checked in their own test (`lock_faults` multiplies the branching of every open, 9x) and not combined with
+a second kill. `every_step_is_a_correspondence_row_and_every_row_is_a_step` ties each step to its `Ho*` row.
+FINDING-2 (a successor that recovered fewer devices than the snapshot lists sent ALIVE and was served; the rest stayed QUIESCED) is fixed by
+`handoff_phase::recover_verdict`; `mut_h_partial_recovery_serves` is red in `h3_a_partial_device_recovery_is_never_served`.
 FINDING-1 (a successor acknowledged guest writes between recovering the devices and ALIVE, then failed, and the predecessor revived without
 them) is fixed in production, not assumed away: the successor holds its write gate from the recovery until the predecessor's COMMIT
 (`handoff_phase::succ_hold`/`succ_release`, steps `SRecover`, `SRecvCommit`, `SNoCommit`), a write reaches it at any step, and a timeout may
