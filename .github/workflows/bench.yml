@@ -1,16 +1,7 @@
 name: Benchmark Suite Rust
 
 on:
-  push:
-    branches: ["main"]
-    paths:
-      - "bench/**"
-      - ".github/workflows/bench.yml"
-  pull_request:
-    branches: ["main"]
-    paths:
-      - "bench/**"
-      - ".github/workflows/bench.yml"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always

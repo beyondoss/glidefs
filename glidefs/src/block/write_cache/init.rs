@@ -51,6 +51,8 @@ impl WriteCache<Initializing> {
         let wal_path = config.wal_path();
         let in_successor_passive_mode = super::inner::successor_passive();
         let lease = checked_wal(&wal_path, WalLease::acquire(&wal_path, in_successor_passive_mode))?;
+        // The temporaries a crash left (`local_tmp::sweep_strays`): only under a cold open's exclusive lease, never a passive successor's.
+        crate::block::local_tmp::sweep_strays(&config.cache_dir, &config.device_name, lease.held())?;
 
         // Open or create data file for positional I/O (pread/pwrite)
         let data_path = config.data_path();
@@ -403,7 +405,7 @@ impl WriteCache<Initializing> {
                 },
             ),
 
-            flush_lock: glidefs_kernels::cut_hold::CutLock::new(),
+            flush_lock: crate::block::cut_hold::CutLock::new(),
             head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(held_token.0),
@@ -549,6 +551,7 @@ impl WriteCache<Initializing> {
 
         let wal_path = config.wal_path();
         let lease = checked_wal(&wal_path, WalLease::acquire(&wal_path, false))?;
+        crate::block::local_tmp::sweep_strays(&config.cache_dir, &config.device_name, lease.held())?;
 
         // A fresh cache replays nothing, so an earlier export's unflushed state in this directory (a flushing file, a WAL with entries, a
         // `.meta` listing SYNCING or DIRTY blocks, or one that cannot be read) would be replayed by the next `open()` as DIRTY over stale
@@ -612,7 +615,7 @@ impl WriteCache<Initializing> {
                 },
             ),
 
-            flush_lock: glidefs_kernels::cut_hold::CutLock::new(),
+            flush_lock: crate::block::cut_hold::CutLock::new(),
             head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),

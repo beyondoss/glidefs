@@ -23,7 +23,7 @@ production runs, not a copy of it.
 | P3 | at most one live writer per fence token |
 | P4 | a pack nothing names, holds, or marks is never named again |
 | P5 | etags per key and the store's version count only grow |
-| P6 | a `Creating` head inside the reap margin is never reaped |
+| P6 | a `Creating` head inside the reap margin is never reaped (the margin is the axiom `create_within_margin`: a live create finishes or abandons within `CREATING_REAP_MS` of the collector's first sight, collector clocks within `REAP_MARGIN_MS`; safety does not rest on it: a reaped create fails at its conditional `Live` write, `v51::slow_fork_reaped`) |
 | P7 | (v5.1) no two cuts of one volume name the same snapshot seq; the seq is `head_kernel::cut_slot` of the W-cut's published and the node's WAL counter |
 | P8 | (v5.1) a cut's seq is above every earlier cut's of its volume, across a relocation (a fresh WAL counter) and a crashed cut that is cut again |
 | P9 | (v5.1, DynamoDB) a wake read answers LineageLost for a spilled manifest only when the head read after the `m/` answered 404 still names that `m/` (`ddb_meta::after_404`; a lost re-read is unavailable, never lost) |
@@ -62,16 +62,19 @@ A predecessor, its successor(s), the guest, the disk, the store's head, the kern
 (a process killed at any step, a power loss, a supervisor restart), as one Stateright model. It does not use the store harness: the
 handoff reads the store at one point (the takeover's manifest read) and the head is a number. Every decision is a call into
 `handoff_phase` (`enter`, `exit`, `freeze`, `cut`, `unfreeze`, `flush_enter`, `takeover_verdict`, `abort_verdict`, `abort_quiet`,
-`gate_after`, `revival_complete`, `end_reopens`), `durability::freeze_verdict` and `wal_lock` (`observe`, `claim`); the steps are the
+`gate_after`, `revival_complete`, `revival_ended`, `recover_verdict`, `finish_not_served`, `end_reopens`), `durability::freeze_verdict` and `wal_lock` (`observe`, `claim`); the steps are the
 `Ho*` rows of `CORRESPONDENCE.md` (`src/handoff_sites.rs`).
 
 | property | meaning |
 |---|---|
 | H1 | at most one live daemon is reachable by the guest and admits a write or a store PUT, across handoff, abort, crash, restart and two handoffs in a row |
+| H1b | a live successor past PREDS_DEAD (replaying, recovered, waiting for COMMIT) is the only daemon admitting a write or a PUT (its replay writes the shared files; since FINDING-1 the successor itself admits none before COMMIT, so H1 alone no longer sees a predecessor reopened beside an unreaped successor) |
 | H2a | no append is made from a view that lacks an earlier append, and every writer has applied every acknowledged write; a power loss owes only what a FLUSH covered |
 | H2b | a writer holds the store's head: the manifest it serves is current |
+| H5 | the writer mark (bug 22): a writer's directory owns the head's mark. An attach decides through `cache_loss::attach_verdict` and sets the mark in `head_kernel::step_fresh` (Seize), a drain that published everything clears it (Clear), a lost directory (`DiskLoss`: every process and byte not published) makes the cold open refused and loud, never served empty (H2a sees `mut_cache_loss_today`, which is main: no mark, red); a handoff successor shares the directory, so its attach is `Replay` and the mark stays. The first daemon's head is born with its mark (`birth`, `head_kernel::create`, bug 23; `mut_create_births_no_mark` red). The liveness partner is the kernel's `cache_loss::lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds` under the fairness axiom DRAIN-DELIVERED (`drain_delivered`); the model's `Drain` step is that delivery. Steps `DiskLoss`, `Drain` |
 | H3 | where nothing can move, every live daemon's gates are open and the device is served, or the failure was raised (`NotServed`), or the daemons and restarts are spent |
 | H3b | a gate reopens after the cutover only with the device back |
+| H4 | the predecessor resumes (Idle, alive) with no successor beside it that holds a WAL slot and was not COMMITted (`finish_not_served`) |
 
 H3 is a terminal-state check on an acyclic model (every loop of production is a budget: writes, packs, kills, power losses, restarts,
 attempts), under the named fairness axiom that every wait ends: a timeout may fire at any step of a waiting actor, a failed reap is
@@ -85,8 +88,32 @@ prefix (`flushing_file` is modelled in Verus); a replay that returns a short vie
 stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
 FLUSHed, which the contract does not owe).
 
-`Cfg::writes_after_alive` is an assumption production does not enforce: the guest's first write reaches the successor only after its ALIVE.
-Without it the model finds FINDING-1 (`bug_repro_an_alive_timeout_revives_over_a_successor_that_served`).
+Two named environment axioms back the successor's hold. **E-seqpacket-atomic**: a `send` on a connected `SOCK_SEQPACKET` queues the whole datagram or nothing (`Ok` or `Err` with nothing queued), so no acknowledgement by the successor lands in the window between a delivered COMMIT and the predecessor's kill; the model's `commit_err_after_delivery` takes the impossible send-error-after-delivery step and shows H1 and H2 hold, and does NOT cover that window. **FA-commit-delivered**: while the successor waits, it lives and the predecessor does not revive (`steady`), and the COMMIT, once ALIVE arrived, is sent, delivered and received (`fair_commit`); it is a `requires` of the Verus liveness partner `handoff_phase::lemma_a_fair_commit_then_release_reaches_a_write` (a run over the environment's events, ranking `succ_rank`), and the model's `Commit`/`SRelease`/`SWrite` steps are those events (H3 states the other branch: a wait that ends without COMMIT fails loudly).
+
+The handoff tests run depth-first (`spawn_dfs`, 8 threads). H3 is a real `eventually` under the named fairness axiom **FA-wait-ends**: every wait
+ends (a timeout or an EOF is always enabled for a waiting actor, a failed reap is reported, a daemon's every `Err` return is `SExit`). Every
+maximal run reaches a state where nothing can move and every live gate is open with the device served, or the failure was raised; a run that
+stops anywhere else, or cycles without arriving, is the counterexample. Stateright's `eventually` is checked per run, and under DFS a reported
+path is rebuilt from action indices (the writepath section's note), so a counterexample here is a finding to re-run breadth-first for its trace.
+`order_h3_a_wait_without_a_timeout_is_stuck`, with `no_alive_timeout`, removes the axiom's timeout and shows the property is not vacuous. Observations are choices, not constants: the lockfile checks of `wal_lock::observe`
+(`lock_faults`), the device recovery (`recover_faults`: all, some or none; `recover_verdict`), a send to a live successor that fails, a
+cut loop that times out, which daemon the operator hands off from. Decisions that stay model glue, and why production has none to call: the head CAS (`PackEnd`: the version it is conditioned on is the kernel's
+`Checked::cond` from `head_kernel::attach` and `step_owned` (`commit_cond`); that the store applies it only while that is the stored version
+is the store's If-Match, `head.rs` `put_if`, the environment); the device drop of the cutover (`PCutoverStep`: `dev == ap` is who holds the
+ublk device, an effect of `take_ublk_server`, and the drop is unconditional in production; there is no verdict); the operator's reach
+(`can_hand_off`: production's guard is the `handoff_in_progress` lock and the serve loop, `pp == Idle` and a daemon in `Cold | Serving`; open gates
+are not a guard, so they are no longer one here and H3 checks them). The end of a handoff passes `end_reopens` itself as the flush gate's
+`successor_quiet` (`reopen_caches(reopen)`), the value production passes: a choice there would be a step production cannot take. Bounds: the two-handoff test combines one kill, one power loss, one restart, fetch and
+recovery faults; foreign lockfiles are checked in their own test (`lock_faults` multiplies the branching of every open, 9x) and not combined with
+a second kill. `every_step_is_a_correspondence_row_and_every_row_is_a_step` ties each step to its `Ho*` row.
+FINDING-2 (a successor that recovered fewer devices than the snapshot lists sent ALIVE and was served; the rest stayed QUIESCED) is fixed by
+`handoff_phase::recover_verdict`; `mut_h_partial_recovery_serves` is red in `h3_a_partial_device_recovery_is_never_served`.
+FINDING-1 (a successor acknowledged guest writes between recovering the devices and ALIVE, then failed, and the predecessor revived without
+them) is fixed in production, not assumed away: the successor holds its write gate from the recovery until the predecessor's COMMIT
+(`handoff_phase::succ_hold`/`succ_release`, steps `SRecover`, `SRecvCommit`, `SNoCommit`), a write reaches it at any step, and a timeout may
+fire at any wait (also with ALIVE latched). `mut_h_succ_serves_today` (the code before the fix) is red in `h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged`.
+A kill's latency (the successor stepping after the predecessor's timeout fired but before the kill lands) is still not modelled as extra successor
+steps: every such step is held by the gate and acknowledges nothing.
 ## The write path (`src/writepath.rs`, `tests/writepath.rs`)
 
 The guest-facing durability contract, checked end to end: a write acknowledged after a completed FLUSH, and an acknowledged FUA write, are

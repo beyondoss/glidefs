@@ -167,6 +167,9 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         manifest: Manifest::Inline(content_id(b"m")),
         holder: 0,
         class: hk::Class::DataVolume,
+        mark: 0,
+        mark_since: 0,
+        rollbacks: 0,
     };
     let body = Body { def: b("d"), manifest: b("m"), spill: Bytes::new() };
     assert!(decode("k", &encode(&h, &body)).is_ok(), "this release's fmt decodes");
@@ -177,7 +180,8 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         let crc = crc_fast::crc32_iscsi(&x[..WIRE_LEN - 4]) as u32;
         x[WIRE_LEN - 4..WIRE_LEN].copy_from_slice(&crc.to_be_bytes());
         let err = decode("k", &Bytes::from(x)).unwrap_err();
-        assert!(err.to_string().contains("legacy head"), "{err}");
+        assert!(matches!(&err, Error::LegacyHead { fmt, want, .. } if *fmt == legacy && *want == hk::FMT), "{err}");
+        assert!(err.to_string().contains("drain the volume on the older binary"), "the refusal names the operator action: {err}");
     }
     assert_eq!(head_fmt_refused_count(hk::FMT - 1), before + 1, "the refusal is counted by the fmt it carries");
     let mut out = String::new();
@@ -201,6 +205,9 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
         manifest: Manifest::Inline(content_id(b"m")),
         holder: (9u128 << 64) | 7,
         class: hk::Class::DataVolume,
+        mark: (3u128 << 100) | 5,
+        mark_since: 8,
+        rollbacks: 2,
     };
     let body = Body { def: b("d"), manifest: b("m"), ..Default::default() };
     let bytes = encode(&h, &body);
@@ -335,7 +342,7 @@ async fn a_grant_on_a_restored_table_is_refused_before_any_head_is_made() {
 async fn a_granted_create_asks_the_gate_once() {
     let (r, m) = reg();
     let g = r.grant().await.unwrap();
-    assert!(matches!(r.create_granted(g, "vol", 10, Life::Live, b("def0"), b("m0"), Holder::new(0, 0, Class::Instance)).await, Ok(Created::Created(_))));
+    assert!(matches!(r.create_granted(g, "vol", 10, Life::Live, b("def0"), b("m0"), Holder::new(0, 0, Class::Instance), 0).await, Ok(Created::Created(_))));
     assert_eq!(*m.grants.lock().unwrap(), 1, "one gate for the create");
     r.create_unheld("vol2", 10, Life::Live, b("def0"), b("m0")).await.unwrap();
     assert_eq!(*m.grants.lock().unwrap(), 2, "a plain create asks its own");
@@ -441,7 +448,7 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
 #[tokio::test]
 async fn a_commit_of_a_creating_head_is_never_elided() {
     let (r, _) = reg();
-    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0"), Holder::new(0, 0, Class::Instance)).await.unwrap() else { panic!() };
+    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0"), Holder::new(0, 0, Class::Instance), 0).await.unwrap() else { panic!() };
     assert!(matches!(h.commit(commit("m0", 10)).await, Err(Error::Refused(Refusal::BadLife))), "the unchanged commit of a Creating head is refused, not elided");
 }
 
@@ -452,6 +459,19 @@ async fn creating_goes_live_once() {
     h.live().await.unwrap();
     assert!(matches!(h.live().await, Err(Error::Refused(Refusal::BadLife))));
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
+}
+
+/// The create's safety does not rest on the reap margin (`gc_liveness::CREATING_REAP_MS`): a `Creating` head the collector reaped while its create ran
+/// fails the create's `Live` write loudly and the write does not bring the head back (`model v51::slow_fork_reaped`).
+#[tokio::test]
+async fn a_reaped_creating_head_fails_its_live_write_and_is_not_resurrected() {
+    let (r, _) = reg();
+    let Created::Created(h) = r.create_unheld("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
+    let (inc, ver) = { let (head, _) = h.current().await; (head.inc, head.ver) };
+    assert!(r.reap_creating("vol", inc, ver).await.unwrap(), "the collector reaped the head");
+    let live = h.live().await;
+    assert!(matches!(live, Err(Error::NotFound | Error::Gone)), "the create's Live write fails visibly: {live:?}");
+    assert!(r.read("vol").await.unwrap().is_none(), "a failed Live write leaves no head behind");
 }
 
 #[tokio::test]
@@ -568,8 +588,8 @@ fn mint_sites(src: &str) -> Vec<String> {
 }
 
 /// DESIGN-v5.1 s2.1 (M8): `Owned::from_attach` is called at a short, named list of sites, so `step_owned` cannot be handed a version the writer did not write
-/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_on` (the
-/// attach/seize and the create; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
+/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_marked` (the
+/// attach/seize and the create, `attach_on` being `attach_marked` with no mark; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
 /// `resume_claim` is the fourth site (DESIGN v5.2 W1-ROWS 1.4): a crashed purge's `Purging` head of the purge's own incarnation, no kernel step can re-write it.
 #[test]
 fn owned_is_minted_only_at_the_designed_sites() {
@@ -600,7 +620,7 @@ fn owned_is_minted_only_at_the_designed_sites() {
     let mut here = mint_sites(head_rs);
     assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
     here.sort();
-    assert_eq!(here, ["attach_on", "create_granted", "resume_claim"], "the sites that mint an Owned from a read");
+    assert_eq!(here, ["attach_marked", "create_granted", "resume_claim"], "the sites that mint an Owned from a read");
 }
 
 /// The walker has teeth: a fourth function that adopts a read is a site.
@@ -637,7 +657,7 @@ async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not(
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a, 0).await.unwrap() else { panic!() };
     let created_ver = r.read("vol").await.unwrap().unwrap().head().ver;
     r.attach_on("vol", 10, None, Some(a)).await.unwrap();
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().ver, created_ver, "the same holder at an equal token writes nothing");
@@ -660,7 +680,7 @@ async fn an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head() 
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a, 0).await.unwrap() else { panic!() };
     let stale = r.read("vol").await.unwrap().unwrap();
     r.attach_on("vol", 12, None, Some(hb)).await.unwrap();
     let moved = *r.read("vol").await.unwrap().unwrap().head();

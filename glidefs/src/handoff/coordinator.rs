@@ -11,6 +11,7 @@
 //! and the coordinator is threaded through `run_predecessor` /
 //! `run_successor` and the `CutoverStrategy` contexts.
 
+use std::marker::PhantomData;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::block::router::{ExportRouter, RouterError};
 use crate::block::state::Active;
 use crate::block::write_cache::{HandoffPhase, WriteCache};
 use crate::handoff::protocol::ExportSnapshot;
+use glidefs_kernels::handoff_phase::{commit_wait, serve_token, CommitGoAhead};
 
 /// How long `freeze_all` waits for the writes admitted before the freeze to complete before it fails the handoff.
 const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -39,6 +41,9 @@ pub struct HandoffCoordinator {
     #[cfg(test)]
     pub(crate) devices_seam: std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
+
+/// Proof that the successor's write gates are held (`handoff_phase::succ_hold`), minted only by [`HandoffCoordinator::hold_gates`].
+pub struct GatesHeld(PhantomData<()>);
 
 impl HandoffCoordinator {
     /// Wrap an existing router. The router stays the source of truth
@@ -307,9 +312,18 @@ impl HandoffCoordinator {
     /// `reopen` says so. `reopen` is `handoff_phase::end_reopens` for the predecessor (never after a successor took over or may be
     /// replaying), and `true` for the successor itself once it owns the WAL. With `reopen` false nothing changes.
     pub async fn reopen_caches(&self, reopen: bool) {
-        if !reopen {
-            return;
+        if reopen {
+            self.reopen_all_caches().await;
         }
+    }
+
+    /// The successor's caches reopen (its flush gates, so a checkpoint may truncate the WAL and a PUT may go out) once COMMIT arrived: only
+    /// with the go-ahead [`Self::release_gates`] returns.
+    pub async fn reopen_caches_after_commit(&self, _go: &CommitGoAhead) {
+        self.reopen_all_caches().await;
+    }
+
+    async fn reopen_all_caches(&self) {
         let caches: Vec<Arc<WriteCache<Active>>> = self
             .router
             .exports_map()
@@ -318,7 +332,7 @@ impl HandoffCoordinator {
             .collect();
         for c in caches {
             c.set_handoff_phase(HandoffPhase::Idle).await;
-            c.unfreeze_flushes(reopen);
+            c.unfreeze_flushes(true);
         }
     }
 
@@ -380,30 +394,36 @@ impl HandoffCoordinator {
             .collect()
             .await;
         let cut_done = cut_errs.is_empty();
-        if let Some(name) = cut_errs.into_iter().next() {
-            return Err(RouterError::ShutdownIncomplete {
-                incomplete_count: 1,
-                details: format!("writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)", CUT_WAIT.as_secs()),
-            });
-        }
+        let cut_err = cut_errs.into_iter().next();
 
-        let errs: Vec<_> = stream::iter(states.into_iter())
-            .map(|(name, _handler, cache)| async move {
-                tokio::task::spawn_blocking(move || cache.flush())
-                    .await
-                    .map_err(|e| (name.clone(), format!("join: {e}")))
-                    .and_then(|r| r.map_err(|e| (name, format!("flush: {e}"))))
-            })
-            .buffer_unordered(16)
-            .filter_map(|r| async move { r.err() })
-            .collect()
-            .await;
+        // The FLUSH runs only after a cut: it syncs the data, appends a marker over every write acknowledged before the freeze and syncs the WAL
+        // (`WriteCache::flush`), so the successor's replay and a crash of it right after find every one.
+        let errs: Vec<(String, String)> = if cut_done {
+            stream::iter(states.into_iter())
+                .map(|(name, _handler, cache)| async move {
+                    tokio::task::spawn_blocking(move || cache.flush())
+                        .await
+                        .map_err(|e| (name.clone(), format!("join: {e}")))
+                        .and_then(|r| r.map_err(|e| (name, format!("flush: {e}"))))
+                })
+                .buffer_unordered(16)
+                .filter_map(|r| async move { r.err() })
+                .collect()
+                .await
+        } else {
+            Vec::new()
+        };
 
-        // The FLUSH after the cut syncs the data, appends a marker over every write acknowledged before the freeze and syncs the WAL
-        // (`WriteCache::flush`): the successor's replay and a crash of it right after find every one. The predecessor reports frozen only
-        // when it completed (`durability::freeze_verdict`).
-        let flush_done = errs.is_empty();
+        // The predecessor reports frozen only when the cut and the flush both completed (`durability::freeze_verdict`); a cut that timed out
+        // never reaches the flush and is refused by the same verdict.
+        let flush_done = cut_done && errs.is_empty();
         if glidefs_kernels::durability::freeze_verdict(cut_done, flush_done) == glidefs_kernels::durability::Freeze::Abort {
+            if let Some(name) = cut_err {
+                return Err(RouterError::ShutdownIncomplete {
+                    incomplete_count: 1,
+                    details: format!("writes or flushes still in flight on '{name}' after {}s; handoff not cut (nothing proceeds past a flush in flight)", CUT_WAIT.as_secs()),
+                });
+            }
             let (name, detail) = errs.into_iter().next().unwrap_or_else(|| (String::new(), "the cut or the flush did not complete".to_string()));
             return Err(RouterError::ShutdownIncomplete {
                 incomplete_count: 1,
@@ -435,6 +455,34 @@ impl HandoffCoordinator {
             c.unfreeze_flushes(successor_quiet);
         }
         info!("handoff: handlers unfrozen (handoff aborted)");
+    }
+
+    /// Successor-side, before the devices are recovered: every handler holds its write gate until the predecessor's COMMIT, so no guest write
+    /// is admitted (and acknowledged) before the predecessor can no longer revive (`handoff_phase::succ_hold`).
+    ///
+    /// Returns the proof the gates are held. [`Self::recover_handoff_devices`], the step that makes a device reach the guest, takes it, so a
+    /// strategy (CRH, a future per-I/O daemon) cannot recover a device without the hold: the writes it would serve need the gate, and the gate
+    /// opens only through [`Self::release_gates`] (`handoff_phase::succ_release`).
+    /// `GatesHeld`'s field is private, so no strategy can name one without calling this.
+    #[must_use = "recovering a device needs the proof the gates are held"]
+    pub fn hold_gates(&self) -> GatesHeld {
+        for e in self.router.exports_map().iter() {
+            e.value().handler.hold_for_commit();
+        }
+        GatesHeld(PhantomData)
+    }
+
+    /// Successor-side, after ALIVE: the wait for COMMIT ended. `committed` opens every handler's gate; otherwise they stay held and the
+    /// successor exits (`handoff_phase::succ_release`).
+    ///
+    /// Returns the go-ahead to serve (`handoff_phase::serve_token` of the wait's verdict): `Some` only when COMMIT arrived. The successor's
+    /// serving path ([`Self::reopen_caches_after_commit`]) takes it, so nothing serves before COMMIT.
+    #[must_use = "the successor serves only with the go-ahead"]
+    pub fn release_gates(&self, committed: bool) -> Option<CommitGoAhead> {
+        for e in self.router.exports_map().iter() {
+            e.value().handler.release_after_commit(committed);
+        }
+        serve_token(commit_wait(committed))
     }
 
     /// Take the UblkServer out of the router and drop it. This is the
@@ -504,18 +552,28 @@ impl HandoffCoordinator {
                 crate::block::fence::compose_token(g, l)
             };
             let (fetch, fetched) = match cs.heads() {
-                Ok(_) => match cs.attach_head(&snap.name, held).await {
-                    Ok(handle) => {
-                        let (_, body) = handle.current().await;
-                        match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
-                            Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
-                            Err(e) => {
-                                tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
-                                (Fetch::Failed, None)
+                Ok(heads) => match heads.read(&snap.name).await {
+                    // No head: the verdict reads `Absent`, as a head fetch that finds nothing always has.
+                    Ok(None) => (Fetch::Absent, None),
+                    // The successor's attach decides through the cache-loss verdict like every writer's: the head's mark is the predecessor's id, which
+                    // this directory (the one the predecessor wrote) owns, so the verdict is `Replay` and the mark stays the directory's; a head that
+                    // carries a mark this directory does not own refuses the takeover (the successor sends Abort and the predecessor revives).
+                    Ok(Some(read)) => match cache.seize_marked(&heads, read, Some(held)).await {
+                        Ok(handle) => {
+                            let (_, body) = handle.current().await;
+                            match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+                                Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
+                                Err(e) => {
+                                    tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                                    (Fetch::Failed, None)
+                                }
                             }
                         }
-                    }
-                    Err(crate::head::Error::NotFound) => (Fetch::Absent, None),
+                        Err(e) => {
+                            tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
+                            (Fetch::Failed, None)
+                        }
+                    },
                     Err(e) => {
                         tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
                         (Fetch::Failed, None)
@@ -555,6 +613,7 @@ impl HandoffCoordinator {
     pub async fn recover_handoff_devices(
         &self,
         ids: &[(i32, String)],
+        _held: &GatesHeld,
     ) -> Result<usize, RouterError> {
         let mut server = self.router.ublk_server_mutex().lock().await;
         let exports = self.router.exports_map();
@@ -608,6 +667,7 @@ impl HandoffCoordinator {
     pub async fn recover_handoff_devices(
         &self,
         _ids: &[(i32, String)],
+        _held: &GatesHeld,
     ) -> Result<usize, RouterError> {
         Ok(0)
     }
@@ -670,6 +730,8 @@ mod tests {
         let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
         for name in ["kept", "removed", "wrong-size"] {
             pred.create_export(config(name, 0.01), false, None, None).await.unwrap();
+            // The predecessor's node is gone and its cache with it: a clean drain left no writer mark, so the successor's attach proceeds (bug 22).
+            pred.detach_export(name).await.unwrap();
         }
         let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
         let coord = HandoffCoordinator::new(Arc::clone(&router));
@@ -693,6 +755,7 @@ mod tests {
         // heads (T4.1), which the successor reads at the pool the predecessor lists.
         let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
         pred.create_export(config("born", 0.01), false, None, None).await.unwrap();
+        pred.detach_export("born").await.unwrap(); // drained: no writer mark, so another node's attach proceeds (bug 22)
         router.resize_export("grown", 0.02).await.unwrap();
         router.forget_export("grown", false).await;
         let coord = HandoffCoordinator::new(Arc::clone(&router));
@@ -712,5 +775,29 @@ mod tests {
         assert_eq!(names, ["born", "grown", "kept"]);
         let grown = router.get_handler("grown").await.unwrap();
         assert_eq!(grown.device_size(), listed("grown", 0.02).size_bytes);
+    }
+
+    /// The successor's head attach decides through the cache-loss verdict like every writer's (bug 22): a successor whose cache directory does not own the
+    /// head's writer mark (an empty cache over an undrained foreign mark) is refused, so the takeover fails and the predecessor revives, and the head's
+    /// mark is untouched. Red under `mut_cache_loss_today` (main attaches it with no verdict).
+    #[tokio::test]
+    async fn a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let origin = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
+        origin.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        origin.detach_export("vol").await.unwrap();
+        let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
+        let coord = HandoffCoordinator::new(Arc::clone(&router));
+        assert!(coord.adopt_snapshot(&[listed("vol", 0.01)]).await.is_empty(), "the successor warms the volume");
+        // The warm attach set the head's mark; the successor's directory is then lost (its id file goes), so it does not own the mark it must take over.
+        let heads = origin.content_store_for_prefix("vol").heads().unwrap();
+        let mark = heads.read("vol").await.unwrap().unwrap().head().mark;
+        assert_ne!(mark, 0, "the warm attach set the writer mark");
+        std::fs::remove_file(router.cache_dir_path().join("vol.attach")).unwrap();
+        let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
+        let err = coord.takeover_exports(&[listed("vol", 0.01)]).await.unwrap_err();
+        assert!(err.to_string().contains("head fetch failed") || matches!(err, RouterError::ShutdownIncomplete { .. }), "{err}");
+        assert_eq!(crate::failloud::count(crate::failloud::Leak::CacheLost), before + 1, "the refusal is counted (paged)");
+        assert_eq!(heads.read("vol").await.unwrap().unwrap().head().mark, mark, "the refused takeover left the head's mark");
     }
 }

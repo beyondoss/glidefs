@@ -369,9 +369,15 @@ impl BoundedMultipart {
         self.flush_full_parts().await
     }
 
-    /// Append owned bytes (block payloads).
-    pub async fn put(&mut self, data: Bytes) -> object_store::Result<()> {
+    /// Append owned bytes (block payloads) to the part being built. This is no store request: a part is sent only when it is full (`spawn_part`) and the
+    /// upload is completed or aborted on every end (`multipart_abort`), so nothing it buffers is visible in the store until `finish` completes it.
+    pub async fn append(&mut self, data: Bytes) -> object_store::Result<()> {
         self.buffer.extend_from_slice(&data);
+        // Mutation `mut_pack_append_sends`: an append sends what it buffered at once (a store request per append).
+        if cfg!(feature = "mut_pack_append_sends") {
+            let part = std::mem::take(&mut self.buffer);
+            return self.spawn_part(part).await;
+        }
         self.flush_full_parts().await
     }
 
@@ -515,7 +521,7 @@ pub async fn stream_pack_to_writer(
     for (_, _, compressed) in blocks {
         // Part concurrency is bounded inside the writer (shared semaphore), so
         // this naturally applies backpressure when the global limit is reached.
-        writer.put(compressed).await.map_err(io::Error::other)?;
+        writer.append(compressed).await.map_err(io::Error::other)?;
     }
 
     writer.write(&pack_footer(&entries, block_count)).await.map_err(io::Error::other)?;
@@ -812,6 +818,23 @@ mod abort_tests {
                 assert_eq!(l.open(), 0, "part {k} failed (explicit abort: {explicit}): the upload must not stay open");
             }
         }
+    }
+
+    /// A12 (`GAPS.md` D10): `append` is no store request. Below a part's size it touches nothing (no part PUT, no complete, no abort, no object); only a
+    /// full part is sent, and nothing is visible in the store until `finish` completes the upload.
+    #[tokio::test(start_paused = true)]
+    async fn append_below_a_part_touches_no_store_and_a_full_part_is_the_first_request() {
+        let _g = SERIAL.lock().await;
+        let l = Arc::new(Ledger::default());
+        let mut w = BoundedMultipart::new_with_part_size(l.create(), None, PART);
+        w.append(Bytes::from(vec![1u8; PART - 1])).await.unwrap();
+        assert_eq!(l.parts_started.load(SeqCst), 0, "a partial part is buffered: no part PUT");
+        assert_eq!((l.objects.load(SeqCst), l.abort_calls.load(SeqCst)), (0, 0), "nothing completed or aborted by an append");
+        w.append(Bytes::from(vec![2u8; 1])).await.unwrap();
+        assert_eq!(l.parts_started.load(SeqCst), 1, "the part that fills is the first request (the check has teeth)");
+        assert_eq!(l.objects.load(SeqCst), 0, "no object is visible before finish completes the upload");
+        w.finish().await.unwrap();
+        assert_eq!((l.objects.load(SeqCst), l.open()), (1, 0));
     }
 
     #[tokio::test(start_paused = true)]

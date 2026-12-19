@@ -77,6 +77,7 @@ static IN_FLIGHT: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec
 /// A registration in [`IN_FLIGHT`]; the write's tmp file is released when it drops.
 struct InFlight(PathBuf);
 
+#[cfg(test)]
 impl InFlight {
     fn register(tmp: PathBuf) -> Self {
         IN_FLIGHT.lock().push(tmp.clone());
@@ -121,14 +122,6 @@ fn pid_alive_with(pid: u32, stat: impl Fn(&Path) -> std::io::Result<()>) -> bool
     }
 }
 
-/// The pid in a temporary file's name `<map>.<pid>.<n>.tmp` (`prefix` is `<map>.`), or `None` when the name is not of that shape.
-fn tmp_owner(name: &str, prefix: &str) -> Option<u32> {
-    let rest = name.strip_prefix(prefix)?.strip_suffix(".tmp")?;
-    let (pid, n) = rest.split_once('.')?;
-    n.parse::<u64>().ok()?;
-    pid.parse().ok()
-}
-
 /// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind. The kernel's `is_stray` names the files to remove:
 /// ones of that shape that no write of this process holds ([`IN_FLIGHT`], read under the lock the sweep keeps for its whole run) and whose `<pid>` is
 /// not another live process. During a handoff the predecessor and the successor share the directory, so a predecessor's write in flight is kept
@@ -148,7 +141,7 @@ fn remove_stray_tmps_with(path: &Path, failures: &AtomicU64, alive: impl Fn(u32)
     for e in rd.flatten() {
         let n = e.file_name();
         let n = n.to_string_lossy();
-        let owner = tmp_owner(&n, &prefix);
+        let owner = glidefs_kernels::device_map_kernel::tmp_owner(&n, &prefix);
         let in_flight = held.iter().any(|h| h.file_name() == Some(e.file_name().as_os_str()) && dir_of(h) == dir);
         let owner_live = owner.is_some_and(|p| p != me && alive(p));
         if glidefs_kernels::device_map_kernel::is_stray(owner.is_some(), owner_live, in_flight) {
@@ -299,8 +292,11 @@ pub(crate) fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<
     let json = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
     static NONCE: AtomicU64 = AtomicU64::new(0);
     // Unique per writer and per write, so two writers on one cache dir never share a temporary file.
-    let tmp = path.with_file_name(format!("{}.{}.{}.tmp", file_name(path), std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
-    let _held = InFlight::register(tmp.clone()); // until the write is over, the stray sweep leaves this file alone
+    // The kernel names it in the one shape the startup sweep reads (`tmp_owner`), so a crash leaves a file the sweep removes.
+    let tmp = path.with_file_name(glidefs_kernels::device_map_kernel::tmp_name(&format!("{}.", file_name(path)), std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
+    // Registered under the lock the sweep holds for its whole run, before the file exists: until the write is over the sweep leaves this file alone.
+    IN_FLIGHT.lock().push(tmp.clone());
+    let _held = InFlight(tmp.clone());
     let put = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&json)?;
@@ -623,6 +619,7 @@ mod tests {
     /// Names that are not `<map>.<pid>.<n>.tmp` are never the sweep's to remove.
     #[test]
     fn a_sweep_removes_only_names_of_the_tmp_shape() {
+        use glidefs_kernels::device_map_kernel::tmp_owner;
         assert_eq!(tmp_owner("m.json.7.3.tmp", "m.json."), Some(7));
         for bad in ["m.json", "m.json.corrupt", "m.json.7.tmp", "m.json.x.3.tmp", "m.json.7.y.tmp", "other.7.3.tmp"] {
             assert_eq!(tmp_owner(bad, "m.json."), None, "{bad}");

@@ -21,7 +21,7 @@ Common errors:
 Predecessor explicitly aborted before any destructive action. **No I/O impact.** Reason in the log.
 
 Possible reasons (`AbortReason` variants in `handoff::protocol`):
-- `VersionMismatch` — predecessor and successor binaries disagree on protocol version. Indicates mixed-version deploy. Roll back the unmatched binary.
+- `VersionMismatch` — predecessor and successor binaries disagree on protocol version. Indicates mixed-version deploy. Roll back the unmatched binary. Protocol version 4 added COMMIT (the successor serves nothing until the predecessor sends it): a daemon running version 3 cannot hand off to this release, so the first deploy of it is a restart.
 - `NoCommonStrategy` — neither side advertises a usable cutover strategy. Currently impossible (CRH always available); would indicate a build with PIOD-only and the other side unaware.
 - `WarmingFailed` — successor's WARMING (foyer open, S3 prefetch, router build) errored. Detail string says why. Common cause: bad config file or unreachable S3.
 - `ExportMismatch` — the successor could not warm an export the predecessor lists (its head, at the pool the predecessor lists, is missing or unreadable in S3). Check the pool, name, actual device size and writer token against the predecessor.
@@ -127,3 +127,7 @@ Check `glidefs_handoff_stall_duration_seconds` histogram (when task 5.1 ships) f
 - WAL replay is enormous (millions of entries) — usually only an issue if the predecessor's flush_scheduler was deadlocked
 
 Mitigation: increase `HandoffTimeouts` budget or investigate the slow stage.
+
+## Upgrading a volume whose head is an older fmt (fmt 2 to 3)
+
+A head written before the writer mark (fmt 2) is refused at decode (`head::Error::LegacyHead`, `glidefs_head_fmt_refused_total{fmt="2"}`, alert `GlidefsLegacyHead`). Do not hand off to a binary that reads fmt 3 only while such a volume is attached. On the OLD binary detach the volume first (so every acknowledged write is published and nothing holds it), then rewrite its head on the new one. This tree has no command that rewrites a legacy head yet; this release cannot roll one back (it cannot decode it).

@@ -463,8 +463,84 @@ impl WriteCache<Active> {
     /// fenced (reads still serve, every guest write is refused) and holds no head, so it commits nothing.
     pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
         let (g, l) = self.held_token();
+        self.attach_head_with(heads, read, 0, crate::block::fence::compose_token(g, l)).await
+    }
+
+    /// The verdict on an attach over `head` (`cache_loss::attach_verdict`) and the id its seize would set. A mark this directory does not own is a cache
+    /// lost with acknowledged writes unpublished: counted (`failloud` `cache_lost`, paged) and refused with the typed `CacheError::CacheLost`. The id is
+    /// minted for every call (`| 1`: never `0`, which means "no mark") and used only by a `Proceed`.
+    pub fn attach_verdict_on(name: &str, config: &super::WriteCacheConfig, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::Verdict, u128), CacheError> {
+        use glidefs_kernels::cache_loss::{Verdict, attach_verdict};
+        let verdict = attach_verdict(head.mark, config.read_attach_id()?);
+        if verdict == Verdict::CacheLost {
+            let err = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
+            crate::failloud::record(crate::failloud::Leak::CacheLost, name, &err);
+            return Err(err);
+        }
+        Ok((verdict, rand::random::<u128>() | 1))
+    }
+
+    /// The mark this attach's seize carries (`cache_loss::mark_to_set`: `id` for a `Proceed`, `0` otherwise), persisted in the directory, durably (a temp
+    /// file, synced, renamed over the old one, the directory synced, as the held token is) BEFORE the seize's CAS sets it in the head: a head that holds
+    /// the mark always has a directory that can own it; a crash between the two leaves an id the head never held, which no verdict reads. A failure
+    /// persists nothing and the attach fails visibly.
+    /// Returns the mark and the composite fence token the seize holds it under.
+    fn persist_attach_id(&self, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(u128, u128), CacheError> {
+        use std::io::Write;
+        let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
-        match heads.attach_on(&self.inner.export_name, held, read, None).await {
+        let mark = glidefs_kernels::cache_loss::mark_to_set(verdict, id);
+        if mark != 0 {
+            let path = self.inner.config.attach_path();
+            let tmp = path.with_extension("attach.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&mark.to_le_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
+        }
+        Ok((mark, held))
+    }
+
+    /// The writer mark a create is BORN with (bug 23): a head with no mark would let a cache lost in the volume's first session attach unrefused. The
+    /// id is the directory's own when it already holds one (a create retried after its first CAS landed unanswered finds the head holding the very id
+    /// this directory owns: `Replay`, not `CacheLost`), else a minted one, persisted durably BEFORE the create's CAS names it (`persist_attach_id`).
+    pub fn birth_mark(&self) -> Result<u128, CacheError> {
+        use glidefs_kernels::cache_loss::{Local, Verdict};
+        match self.inner.config.read_attach_id()? {
+            Local::Attached(id) => Ok(id),
+            Local::Absent => Ok(self.persist_attach_id(Verdict::Proceed, rand::random::<u128>() | 1)?.0),
+        }
+    }
+
+    /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`), with the token this cache holds: what every
+    /// writer attach decides before its CAS. A `CacheLost` is refused here (counted, typed) and persists nothing.
+    pub fn decide_attach(&self, head: &crate::head::KernelHead) -> Result<(u128, u128), CacheError> {
+        let (verdict, id) = Self::attach_verdict_on(&self.inner.export_name, &self.inner.config, head)?;
+        self.persist_attach_id(verdict, id)
+    }
+
+    /// Decide an attach over `read` (`Self::attach_verdict_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
+    /// decides (`id` when the verdict is `Proceed`, `0`: leave the head's), returning the handle WITHOUT holding it: the caller that must tell a fence
+    /// from a failure (a create retry, an in-place fork, a handoff successor) sets it. Every writer attach that is not the router's open goes through
+    /// here, so none seizes a head over a mark its directory does not own.
+    pub async fn seize_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read, at: Option<u128>) -> Result<crate::head::HeadHandle, CacheError> {
+        let (mark, own) = self.decide_attach(read.head())?;
+        // `at`: the token of an attempt that stamps its own (a create retry); `None`: the one this cache holds.
+        let held = at.unwrap_or(own);
+        heads.attach_marked(&self.inner.export_name, held, Some(read), None, mark).await.map_err(|e| CacheError::ContentStore(e.into()))
+    }
+
+    /// [`Self::attach_head`] that sets this attach's writer mark, as `cache_loss::mark_to_set` decides (`id` when the verdict is `Proceed`, `0`: leave the
+    /// head's). A fenced seize latches the cache (reads serve, writes are refused) instead of failing.
+    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(), CacheError> {
+        // The seize below is conditioned on the head version the verdict was decided on, under the token the cache holds (the fence).
+        let (mark, held) = self.persist_attach_id(verdict, id)?;
+        self.attach_head_with(heads, read, mark, held).await.map_err(|e| CacheError::ContentStore(e.into()))
+    }
+
+    async fn attach_head_with(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, mark: u128, held: u128) -> Result<(), crate::head::Error> {
+        match heads.attach_marked(&self.inner.export_name, held, read, None, mark).await {
             Ok(handle) => {
                 self.set_head(Arc::new(handle)).await;
                 Ok(())
@@ -475,6 +551,18 @@ impl WriteCache<Active> {
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The drain published every dirty block and the export is quiesced: the head's writer mark goes (`HeadHandle::clear_mark`), so a later fresh attach
+    /// proceeds. A writer superseded in the meantime (a newer token owns the volume) has nothing to clear: the mark is the new owner's.
+    pub async fn clear_writer_mark(&self) -> Result<(), CacheError> {
+        let Some(handle) = self.head_handle() else { return Ok(()) };
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        match handle.clear_mark(held).await {
+            Ok(()) | Err(crate::head::Error::Refused(crate::head::Refusal::Fenced)) => Ok(()),
+            Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
 
@@ -592,7 +680,7 @@ impl WriteCache<Active> {
     /// (`head_kernel::cut_slot`) and refuses a commit whose `cut_hw` is below it. Callers hold `flush_lock`.
     async fn commit_cut(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(u64, u64), CacheError> {
@@ -1263,7 +1351,7 @@ impl WriteCache<Active> {
     /// The flush_scheduler must acquire this lock around the
     /// `flush_packs` + `sync_manifest` sequence to prevent concurrent
     /// manifest uploads from racing with `flush_to_s3` (drain path).
-    pub(crate) fn flush_lock(&self) -> &glidefs_kernels::cut_hold::CutLock {
+    pub(crate) fn flush_lock(&self) -> &crate::block::cut_hold::CutLock {
         &self.inner.flush_lock
     }
 
@@ -2411,7 +2499,7 @@ impl WriteCache<Active> {
     /// nothing.
     pub(crate) async fn flush_until_no_skips(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
@@ -2514,7 +2602,7 @@ impl WriteCache<Active> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         // Mutant `mut_hop_cut_unlocked`: the cut reads and lands without the head's flush lock.
         // (The mutant takes a lock of its own that no other cut contends for.)
-        let _own_lock = glidefs_kernels::cut_hold::CutLock::new();
+        let _own_lock = crate::block::cut_hold::CutLock::new();
         let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { _own_lock.lock().await } else { self.inner.flush_lock.lock().await };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
@@ -2744,16 +2832,23 @@ impl WriteCache<Active> {
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = _flush_guard.hold();
         content_store.put_owner_closed(&hold, &self.inner.export_name, self.snap_inc()?, owner).await?;
-        content_store
-            .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
-            .await?;
+        // `mut_closed_gc_outside_lock`: the sweep runs after the lock is gone, under a hold of a lock nobody else takes (a lie the mutation tells).
+        let swept = if cfg!(feature = "mut_closed_gc_outside_lock") {
+            drop(_flush_guard);
+            let other = crate::block::cut_hold::CutLock::new();
+            let guard = other.lock().await;
+            content_store.gc_closed_owners(&crate::block::cut_hold::CutGuard::hold(&guard), &self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await
+        } else {
+            content_store.gc_closed_owners(&hold, &self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS).await
+        };
+        swept?;
         Ok(())
     }
 
     /// What `owner` cut of this export: one entry per owner marker, with whether its manifest exists.
     pub(crate) async fn owned_cut_view(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         owner: &str,
     ) -> Result<Vec<(u64, bool)>, CacheError> {
@@ -2773,7 +2868,7 @@ impl WriteCache<Active> {
     /// manifest that cannot be read fails the retry loudly, nothing answered.
     async fn retry_answers(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         index: Option<&super::CutIndex>,
         sequence: u64,
@@ -2819,7 +2914,7 @@ impl WriteCache<Active> {
     /// A cut's marker write: the only caller of `ContentStore::put_snapshot_owner`, and only with the cut's hold of the flush lock.
     async fn put_cut_marker(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         owner: &str,
         sequence: u64,
@@ -2831,7 +2926,7 @@ impl WriteCache<Active> {
     /// A cut's index entry write (`D/ix/{vol}/{inc}/{seq}`): after the snapshot and the recheck that committed it, with the cut's hold of the flush lock.
     async fn put_cut_index(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         index: &super::CutIndex,
         sequence: u64,
@@ -2849,7 +2944,7 @@ impl WriteCache<Active> {
     /// cut's hold of the flush lock.
     async fn put_cut_manifest(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         sequence: u64,
         manifest_bytes: Vec<u8>,
@@ -2868,7 +2963,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         owner: &str,
     ) -> Result<Option<u64>, CacheError> {
-        let owned = self.owned_cut_view(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), content_store, owner).await?;
+        let owned = self.owned_cut_view(&crate::block::cut_hold::CutLock::new().lock().await.hold(), content_store, owner).await?;
         Ok(glidefs_kernels::snapshot_owner::retry_answer(&owned))
     }
 }

@@ -42,6 +42,10 @@ pub enum Error {
     Store(#[from] Failure),
     #[error("head {key} is corrupt: {why}")]
     Corrupt { key: String, why: &'static str },
+    /// The head's fmt is not this release's (`hk::FMT`): written by an older release, which carries no writer mark, so decoding it as "no mark" would
+    /// reopen bug 22. Refused, counted (`glidefs_head_fmt_refused_total{fmt}`, paged) and never served.
+    #[error("head {key} is fmt {fmt}; this release reads fmt {want} only and does not serve it. Operator: drain the volume on the older binary (detach it, so its head holds no writer and every acknowledged write is published), then rewrite its head on this release (ARCHITECTURE.md, Head fmt)")]
+    LegacyHead { key: String, fmt: u32, want: u32 },
     #[error("the head kernel refused: {0:?}")]
     Refused(hk::Refusal),
     #[error("no head")]
@@ -227,6 +231,9 @@ fn put_wire(h: &Head) -> [u8; WIRE_LEN] {
     b.put_u128(w.man);
     b.put_u128(w.holder);
     b.put_u8(w.class_tag);
+    b.put_u128(w.mark);
+    b.put_u64(w.mark_since);
+    b.put_u64(w.rollbacks);
     let crc = crc_fast::crc32_iscsi(&b);
     b.put_u32(crc as u32);
     b.as_ref().try_into().expect("WIRE_LEN bytes")
@@ -253,6 +260,12 @@ fn take<const N: usize>(b: &mut &[u8]) -> [u8; N] {
 /// Decode an object: the kernel's decision over the decoded scalars (length, CRC, tags), then the body must be the one the head names.
 pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
     let bad = |why| Error::Corrupt { key: key.to_string(), why };
+    // The fmt is the first field: a head of another fmt (an older release's, shorter or longer, with its own CRC range) is named before anything else is read.
+    if let Some(fmt) = bytes.get(..4).map(|b| u32::from_be_bytes(b.try_into().expect("4 bytes"))).filter(|f| *f != hk::FMT && !cfg!(feature = "mut_head_fmt_unchecked")) {
+        *HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(fmt).or_default() += 1;
+        tracing::error!(key, fmt, want = hk::FMT, "a legacy head: its fmt is not this release's; refused, never served");
+        return Err(Error::LegacyHead { key: key.to_string(), fmt, want: hk::FMT });
+    }
     if bytes.len() < WIRE_LEN + 4 {
         return Err(bad("shorter than a head"));
     }
@@ -273,15 +286,13 @@ pub fn decode(key: &str, bytes: &Bytes) -> Result<(Fresh, Body)> {
         man: u128::from_be_bytes(take(&mut s)),
         holder: u128::from_be_bytes(take(&mut s)),
         class_tag: take::<1>(&mut s)[0],
+        mark: u128::from_be_bytes(take(&mut s)),
+        mark_since: u64::from_be_bytes(take(&mut s)),
+        rollbacks: u64::from_be_bytes(take(&mut s)),
     };
     let Some(fresh) = hk::decode(&w, WIRE_LEN, crc_ok) else {
         // The release's one head fmt (T0.2 b): the kernel refuses any other; a head of another fmt is counted by the fmt it carries and named a legacy
         // head, so anything an older binary wrote into the wiped store is visible and inert (never served, never fast-purged).
-        if w.fmt != hk::FMT {
-            *HEAD_FMT_REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(w.fmt).or_default() += 1;
-            tracing::error!(key, fmt = w.fmt, want = hk::FMT, "a legacy head: its fmt is not this release's; refused, never served");
-            return Err(bad("a legacy head: its fmt is not this release's"));
-        }
         return Err(bad("the kernel refuses its fields"));
     };
     let rest = &bytes[WIRE_LEN..];
@@ -647,13 +658,15 @@ impl HeadRegister {
     /// [`Self::create`] by a test holder (node 0, incarnation 0, an instance): only tests create a head with no holder of their own.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn create_unheld(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes) -> Result<Created> {
-        self.create(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance)).await
+        self.create(name, tok, life, def, manifest, Holder::new(0, 0, Class::Instance), 0).await
     }
 
     /// `W-create`: the incarnation is minted here (D19). `tok` is the caller's token (0: a fork into a new name with no attach stamp).
-    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
+    /// `mark` is the writer mark the head is BORN with (bug 23: the creator's persisted attach id, `0` only for a head no cache writes through), so
+    /// the volume's first session is covered like every later one.
+    pub async fn create(&self, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder, mark: u128) -> Result<Created> {
         let granted = self.grant().await?;
-        self.create_granted(granted, name, tok, life, def, manifest, who).await
+        self.create_granted(granted, name, tok, life, def, manifest, who, mark).await
     }
 
     /// CE-D1: a create is a grant: no write reaches a table that is not the paired one. The wait is for a check of the table that began after
@@ -667,7 +680,7 @@ impl HeadRegister {
     }
 
     /// [`Self::create`] after its grant ([`Self::grant`]).
-    pub async fn create_granted(&self, _granted: Granted, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder) -> Result<Created> {
+    pub async fn create_granted(&self, _granted: Granted, name: &str, tok: u128, life: Life, def: Bytes, manifest: Bytes, who: Holder, mark: u128) -> Result<Created> {
         check_name(name)?;
         let key = key_of(name);
         let draw = rand::random::<u128>();
@@ -677,7 +690,7 @@ impl HeadRegister {
             Form::Inline => Manifest::Inline(cid),
             Form::Spill => Manifest::Spill(cid),
         };
-        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), named, who.id, who.class).map_err(Error::Refused)?;
+        let c = hk::create(vol_id(name), draw, 0, tok, life, content_id(&def), named, who.id, who.class, mark).map_err(Error::Refused)?;
         let mut spill = Bytes::new();
         if matches!(named, Manifest::Spill(_)) {
             let at = self.spills.mint(&key, c.head(), cid)?;
@@ -708,6 +721,13 @@ impl HeadRegister {
     /// holder is not `who` (every holder change moves `ver`). With no `who` (a recovery or a collector attach) the stored holder and class are kept: it writes
     /// only when the token rose.
     pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
+        self.attach_marked(name, held, first, who, 0).await
+    }
+
+    /// [`Self::attach_on`] that also sets the writer mark `mark` (the attach id, `0` = leave the head's) in the seize's own CAS (bug 22,
+    /// `cache_loss::mark_to_set`): the attach writes whenever it carries a mark the head does not hold, so a writer that sets its mark costs no CAS
+    /// beyond the seize it would have made, and one more when the token and holder were unchanged.
+    pub async fn attach_marked(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>, mark: u128) -> Result<HeadHandle> {
         check_name(name)?;
         let key = key_of(name);
         let mut tries = 0u32;
@@ -734,10 +754,10 @@ impl HeadRegister {
             if a.fence == Fence::Reject {
                 return Err(Error::Fenced { stored: stored.tok });
             }
-            if !a.write {
+            if !a.write && (mark == 0 || mark == stored.mark) {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
-            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class) }).map_err(Error::Refused)?;
+            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class), mark }).map_err(Error::Refused)?;
             // `mut_attach_first_cas_on_fresh`: a decision made on the caller's earlier read is stamped with a CAS on the version the head holds NOW.
             let etag = if cfg!(feature = "mut_attach_first_cas_on_fresh") && decided { self.store.get(&key).await?.map_or_else(|| r.etag.clone(), |v| v.etag) } else { r.etag.clone() };
             let io = Io::new(&*self.store, &key, vec![(stored.ver, etag)], r.body.clone());
@@ -813,6 +833,14 @@ impl HeadRegister {
     pub async fn claim_at(&self, name: &str, on: Read) -> Result<Claim> {
         let (o, etag, _) = self.fresh_write(name, Some(on), |h| FreshEvent::Claim { inc: h.inc }).await?;
         Ok(Claim { key: key_of(name), owned: o, etag })
+    }
+
+    /// `W-rollback` (bug 22): the operator accepts that the acknowledged writes of the attach the head's mark names are gone. Clears the mark and counts the
+    /// acceptance (`rollbacks`, the identity a consumer that must not trust older state reads). Returns the head's `rollbacks` after the write.
+    /// [`hk::Refusal::NoMark`] (as `Error::Refused`) when the head holds no mark: nothing to accept, nothing written.
+    pub async fn rollback(&self, name: &str) -> Result<u64> {
+        let (o, _, _) = self.fresh_write(name, None, |h| FreshEvent::Rollback { inc: h.inc }).await?;
+        Ok(o.head().rollbacks)
     }
 
     /// The claim a purge made before it crashed: the head stands `Purging` (a redelivered purge). `None`: no head, or one that is not claimed. This is
@@ -1138,6 +1166,47 @@ impl HeadHandle {
                         st.v_own = o;
                         st.etag = etag;
                         st.body = body;
+                    }
+                    return Ok(());
+                }
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `W-clear`: the drain published every dirty block, so the writer mark goes (bug 22: a later fresh attach proceeds). Idempotent: a head with no
+    /// mark writes nothing. Conditioned on a fresh read (a clear owns only the mark); when that read is this writer's own version, the written head is
+    /// adopted, otherwise the next commit rebases over it. The caller has just drained (`detach::drained`): it clears nothing while a block is dirty.
+    pub async fn clear_mark(&self, held: u128) -> Result<()> {
+        let mut st = self.st.lock().await;
+        // The version this writer owns holds no mark, and only this writer sets one (a newer holder fences it, a rollback needs a mark to act on): there is
+        // nothing to clear and no head to read. A volume born or attached with no mark detaches with no request.
+        if st.v_own.head().mark == 0 {
+            return Ok(());
+        }
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Err(Error::Gone) };
+            if f.head().mark == 0 {
+                return Ok(());
+            }
+            let r = io.last_read(&f)?;
+            let inc = st.v_own.head().inc;
+            let c = hk::step_fresh(&f, &FreshEvent::Clear { inc, held }).map_err(Error::Refused)?;
+            let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    if f.head().ver == st.v_own.head().ver {
+                        let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied clear left no etag" })?;
+                        st.v_own = o;
+                        st.etag = etag;
+                        st.body = r.body;
                     }
                     return Ok(());
                 }

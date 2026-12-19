@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write as IoWrite};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::block::block_map::{Blake3Hash, SequenceNumber, SparseBlockState, SparseStateMap};
 
@@ -248,6 +248,9 @@ fn is_zero_block_u64(data: &[u8]) -> bool {
 /// Caches built while it is set are born `Warming`; caches built after it is
 /// cleared are born `Idle`, so they flush. Process-global because the successor
 /// builds its router before any cache exists to carry the state.
+/// Checkpoint temporaries (`{name}.meta.tmp.{id}`) a failed save could not remove; the next cold open's sweep removes them.
+static CHECKPOINT_TMP_STRAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static SUCCESSOR_PASSIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Set by `run_server_as_successor` before any cache is built; cleared when
@@ -700,7 +703,7 @@ pub(crate) struct CacheInner {
     /// manifests. Without this, two concurrent `flush_to_s3` calls can each
     /// serialize the in-memory VolumeManifest at different points, and
     /// last-writer-wins on S3 can overwrite a correct manifest with a stale one.
-    pub(crate) flush_lock: glidefs_kernels::cut_hold::CutLock,
+    pub(crate) flush_lock: crate::block::cut_hold::CutLock,
 
     /// This writer's hold on its volume's head (`V_own` and `V_a`, DESIGN-v5.1 s2.3), set by the owner of V_own (`WriteCache::set_head`: the attach,
     /// the create, the handoff successor's adopt) and by nothing else. Every publish is `HeadHandle::commit` on it; a cache with none commits
@@ -1741,12 +1744,40 @@ impl CacheInner {
         // the second caller's rename fails with ENOENT.
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_path = path.with_extension(format!("meta.tmp.{id}"));
+        // The temporary is the export's own (`{name}.meta.tmp.{id}`, `local_files::own_file`): a write that fails removes it here, and one a crash left
+        // is swept by the next cold open (`local_tmp::sweep_strays`) or the purge (`remove_local_files`).
+        let tmp = tmp_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| glidefs_kernels::local_files::own_file(&self.config.device_name, n))
+            .ok_or_else(|| CacheError::Io(std::io::Error::other("the checkpoint's temporary is not a file of its export")))?;
+        let saved = self.write_block_states(data_lock_wait, &path, &tmp_path, &tmp, covered_seq, evicted_at_snapshot);
+        if saved.is_err() && !cfg!(feature = "mut_save_leaves_tmp") {
+            // Whatever failed after (or at) the create leaves the temporary: remove it. The save returns the error that caused the cleanup; a temporary
+            // that cannot be removed is counted and logged, and the next cold open's sweep removes it.
+            if let Err(e) = crate::block::local_tmp::discard(&self.config.cache_dir, &tmp) {
+                let strays = CHECKPOINT_TMP_STRAYS.fetch_add(1, Ordering::Relaxed) + 1;
+                error!(path = %tmp_path.display(), error = %e, strays, "a failed checkpoint's temporary file could not be removed: it stays until the next open");
+            }
+        }
+        saved
+    }
 
+    /// The body of [`save_block_states`]: write the snapshot to `tmp_path` (the file `tmp` names), sync it and rename it over `path`.
+    fn write_block_states(
+        &self,
+        data_lock_wait: Option<std::time::Duration>,
+        path: &std::path::Path,
+        tmp_path: &std::path::Path,
+        tmp: &glidefs_kernels::local_files::OwnFile,
+        covered_seq: u64,
+        evicted_at_snapshot: u64,
+    ) -> Result<(u64, u64), CacheError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&tmp_path)?;
+            .open(tmp_path)?;
 
         // Incremental CRC32 hasher — fed every byte written to the file.
         let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
@@ -1776,11 +1807,7 @@ impl CacheInner {
         let entry_count = entries.len() as u64;
         #[cfg(feature = "test-utils")]
         self.sync_gate(FlushStep::MetadataAfterEntries);
-        if let Err(e) = self.sync_data_for_snapshot(data_lock_wait) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(CacheError::Io(e));
-        }
+        self.sync_data_for_snapshot(data_lock_wait).map_err(CacheError::Io)?;
         write_hashed!(&entry_count.to_le_bytes());
 
         for (idx, state) in &entries {
@@ -1806,7 +1833,7 @@ impl CacheInner {
         // Atomic rename (POSIX guarantees this is atomic). The rename is a directory change: it counts toward `dir_epoch` and is durable
         // only once a directory fsync covers its count.
         let rename_epoch = self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        std::fs::rename(&tmp_path, &path)?;
+        crate::block::local_tmp::commit(&self.config.cache_dir, tmp, path)?;
         // A failed directory fsync leaves the change pending: the checkpoint keeps the WAL (`durability::checkpoint_verdict`) and every FLUSH
         // retries the sync until it succeeds (`durability::flush_plan`).
         if let Err(e) = self.sync_cache_dir(rename_epoch) {

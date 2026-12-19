@@ -343,7 +343,15 @@ async fn replay(op: Op) -> usize {
     for k in 0..=n {
         let state = store.state_at(k).await;
         let dir_b = TempDir::new().unwrap();
+        // The crash is the process's, not the node's: the cache directory survives it, and the attach id it holds is the head's writer mark whenever the
+        // head has one, because the process persisted the id (fsync'd, renamed, directory synced) BEFORE the CAS that set it (`WriteCache::persist_attach_id`,
+        // pinned by the router's `a_blank_create_births_a_head_with_the_writer_mark` and `a_fresh_cache_over_an_undrained_head...`). A recovery on an EMPTY
+        // directory would be a lost cache, which the mark refuses (`CacheLost`, bug 22): another crash, covered by the router's cache-loss tests.
         let state: Arc<dyn ObjectStore> = state;
+        let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
+        if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
+            std::fs::write(dir_b.path().join(format!("{VOL}.attach")), r.head().mark.to_le_bytes()).unwrap();
+        }
         let b = node(&dir_b, Arc::clone(&state)).await;
         if let Err(e) = recover(op, &b, &state, &fx, k, n).await {
             let after = if k == 0 { "before any mutation".to_string() } else { format!("after {}", trail[k - 1]) };

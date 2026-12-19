@@ -24,6 +24,8 @@
 //! `abort_verdict`, red in `handoff::predecessor::tests` too: `mut_h_serves_unreaped` (a successor told PREDS_DEAD and not reaped is reported
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
 //! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served), `mut_h_succeeded_reopens` (the predecessor reopens its flush gate after a successful handoff).
+//! `mut_h_incomplete_revival_revived` (a failed or partial revival is reported revived), `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE), `mut_h_unreaped_finish_ok` (an unreaped successor under the export-set fence is not `NotServed`).
+//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it; red in `lemma_a_fair_commit_then_release_reaches_a_write`), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit (`successor::await_commit` reads nothing under it).
 
 use vstd::prelude::*;
 
@@ -221,12 +223,155 @@ pub fn unfreeze(g: Gate, successor_quiet: bool) -> (r: Gate)
     }
 }
 
+/// The successor's gate on the devices it recovered, from the recovery to P's COMMIT: held (`Frozen`), so a guest write that reaches a recovered
+/// device waits at the gate. FINDING-1: the successor used to serve from the recovery, acknowledge writes before ALIVE and COMMIT, and the
+/// predecessor, told nothing, revived over them from its own state.
+#[cfg(not(feature = "mut_h_succ_serves_today"))]
+pub open spec fn succ_hold_spec(g: Gate) -> Gate {
+    freeze_spec(g)
+}
+
+/// Mutation: today's successor, which serves from the device recovery.
+#[cfg(feature = "mut_h_succ_serves_today")]
+pub open spec fn succ_hold_spec(g: Gate) -> Gate {
+    g
+}
+
+/// The successor holds a gate when its devices are recovered (`HandoffCoordinator::hold_gates`).
+pub fn succ_hold(g: Gate) -> (r: Gate)
+    ensures
+        r == succ_hold_spec(g),
+{
+    if cfg!(feature = "mut_h_succ_serves_today") {
+        g
+    } else {
+        freeze(g)
+    }
+}
+
+/// The successor's gate once the predecessor answered ALIVE: a COMMIT opens it; anything else leaves it held.
+#[cfg(not(any(feature = "mut_h_succ_releases_uncommitted", feature = "mut_h_succ_commit_never_opens")))]
+pub open spec fn succ_release_spec(g: Gate, committed: bool) -> Gate {
+    if committed { unfreeze_spec(g, true) } else { g }
+}
+
+/// Mutation (liveness): a COMMIT never opens the held gate.
+#[cfg(feature = "mut_h_succ_commit_never_opens")]
+pub open spec fn succ_release_spec(g: Gate, committed: bool) -> Gate {
+    g
+}
+
+/// Mutation: the gate opens whether or not the predecessor committed.
+#[cfg(feature = "mut_h_succ_releases_uncommitted")]
+pub open spec fn succ_release_spec(g: Gate, committed: bool) -> Gate {
+    unfreeze_spec(g, true)
+}
+
+/// The successor's gate after the wait for COMMIT (`HandoffCoordinator::release_gates`): `committed` only when COMMIT arrived.
+pub fn succ_release(g: Gate, committed: bool) -> (r: Gate)
+    ensures
+        r == succ_release_spec(g, committed),
+{
+    if cfg!(feature = "mut_h_succ_commit_never_opens") {
+        return g;
+    }
+    if committed || cfg!(feature = "mut_h_succ_releases_uncommitted") { unfreeze(g, true) } else { g }
+}
+
+/// What the successor does when its wait for COMMIT ended (`successor.rs`, after `release_gates`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitWait {
+    /// COMMIT arrived: the successor serves.
+    Serve,
+    /// No COMMIT (timeout, EOF, an abort), including a timeout that raced a COMMIT the predecessor already delivered and exited on: the
+    /// successor returns an error and exits with its gates held and its devices released, so the export fails loudly and is never left
+    /// silently unserved.
+    FailLoud,
+}
+
+#[cfg(not(any(feature = "mut_h_succ_serves_today", feature = "mut_h_late_commit_silent")))]
+pub open spec fn commit_wait_spec(arrived: bool) -> CommitWait {
+    if arrived { CommitWait::Serve } else { CommitWait::FailLoud }
+}
+
+/// Mutation: no wait for COMMIT at all (origin/main before the hold: the successor serves after ALIVE and has no exit here).
+#[cfg(feature = "mut_h_succ_serves_today")]
+pub open spec fn commit_wait_spec(arrived: bool) -> CommitWait {
+    CommitWait::Serve
+}
+
+/// Mutation: a wait that ended without COMMIT returns Ok while the gates stay held: the export is silently unserved.
+#[cfg(feature = "mut_h_late_commit_silent")]
+pub open spec fn commit_wait_spec(arrived: bool) -> CommitWait {
+    CommitWait::Serve
+}
+
+/// The successor's verdict on the end of its wait for COMMIT. Liveness partner: [`lemma_a_commit_wait_serves_only_on_commit`].
+pub fn commit_wait(arrived: bool) -> (r: CommitWait)
+    ensures
+        r == commit_wait_spec(arrived),
+{
+    if cfg!(feature = "mut_h_succ_serves_today") || cfg!(feature = "mut_h_late_commit_silent") {
+        return CommitWait::Serve;
+    }
+    if arrived { CommitWait::Serve } else { CommitWait::FailLoud }
+}
+
+/// The go-ahead to serve a guest write as the successor: a struct no one outside this file can build, made only from the wait's verdict
+/// ([`serve_token`]). The fns that open the successor's serving path (`HandoffCoordinator::reopen_caches_after_commit`, the caches' flush gates)
+/// take one, so no path serves before the wait for COMMIT ended in [`CommitWait::Serve`].
+pub struct CommitGoAhead {
+    served: (),
+}
+
+/// The go-ahead for a wait that ended in `v`: `Some` only for [`CommitWait::Serve`].
+pub fn serve_token(v: CommitWait) -> (r: Option<CommitGoAhead>)
+    ensures
+        r is Some <==> v is Serve,
+{
+    match v {
+        CommitWait::Serve => Some(CommitGoAhead { served: () }),
+        CommitWait::FailLoud => None,
+    }
+}
+
+/// A wait that ended without COMMIT fails loudly (never serves with held gates); one that ended with COMMIT serves.
+pub proof fn lemma_a_commit_wait_serves_only_on_commit(arrived: bool)
+    ensures
+        !arrived ==> commit_wait_spec(arrived) is FailLoud,
+        arrived ==> commit_wait_spec(arrived) is Serve,
+{
+}
+
+/// Liveness partner of [`succ_hold`] and [`succ_release`] (in isolation): a held gate refuses a write and a COMMIT opens it. The ranking
+/// proof over every interleaving is [`lemma_a_fair_commit_then_release_reaches_a_write`].
+pub proof fn lemma_a_commit_opens_the_held_gate(g: Gate)
+    requires
+        g.phase is Serving,
+        g.inflight < u64::MAX,
+    ensures
+        enter_spec(succ_hold_spec(g)) is None,
+        enter_spec(succ_release_spec(succ_hold_spec(g), true)) is Some,
+{
+}
+
 /// The predecessor's write gate, its flush gate (every S3 PUT) and the successor, in every interleaving the protocol allows.
 pub struct World {
     pub gate: Gate,
     pub fgate: Gate,
     /// The successor was told `PREDS_DEAD` and is not known dead: it may be replaying the WAL tail, and from there it is the writer.
     pub succ_replaying: bool,
+    /// Sticky: `PREDS_DEAD` was sent.
+    pub preds_dead: bool,
+    /// The successor recovered the devices: from here the guest's writes reach its gate `sgate`.
+    pub succ_recovered: bool,
+    pub sgate: Gate,
+    /// The predecessor sent `COMMIT` (it received ALIVE): it never revives from here (sticky).
+    pub committed: bool,
+    /// Sticky: the successor admitted a guest write, so acknowledged it.
+    pub succ_served: bool,
+    /// Sticky: the predecessor reopened its gates after `PREDS_DEAD` (a revival): it serves from its own state.
+    pub p_resumed: bool,
 }
 
 pub enum WEvent {
@@ -250,6 +395,14 @@ pub enum WEvent {
     SuccDie,
     /// The handoff failed: `unfreeze_all`, with `successor_quiet` = `PREDS_DEAD` not sent, or the successor reaped.
     Unfreeze,
+    /// The successor recovered the devices and holds its gate.
+    SRecover,
+    /// The predecessor received ALIVE and sent COMMIT.
+    Commit,
+    /// The successor received COMMIT and released its gate.
+    SRelease,
+    /// A guest write enters the successor's gate.
+    SWrite,
 }
 
 pub open spec fn start() -> World {
@@ -257,6 +410,12 @@ pub open spec fn start() -> World {
         gate: Gate { phase: Phase::Serving, inflight: 0 },
         fgate: Gate { phase: Phase::Serving, inflight: 0 },
         succ_replaying: false,
+        preds_dead: false,
+        succ_recovered: false,
+        sgate: Gate { phase: Phase::Serving, inflight: 0 },
+        committed: false,
+        succ_served: false,
+        p_resumed: false,
     }
 }
 
@@ -269,10 +428,16 @@ pub open spec fn enabled(w: World, e: WEvent) -> bool {
         WEvent::Freeze => true,
         WEvent::Cut => cut_spec(w.gate) is Some,
         WEvent::FCut => cut_spec(w.fgate) is Some,
-        // PREDS_DEAD follows every cut: both gates are cut.
-        WEvent::Replay => w.gate.phase is Cut && w.fgate.phase is Cut,
+        // PREDS_DEAD follows every cut: both gates are cut. A committed predecessor sends no other.
+        WEvent::Replay => w.gate.phase is Cut && w.fgate.phase is Cut && !w.committed,
         WEvent::SuccDie => true,
-        WEvent::Unfreeze => true,
+        // A committed predecessor never revives: it received ALIVE and sent COMMIT, and exits.
+        WEvent::Unfreeze => !w.committed,
+        WEvent::SRecover => w.succ_replaying && !w.succ_recovered,
+        // COMMIT follows ALIVE, which follows the recovery; a predecessor that revived sends none.
+        WEvent::Commit => w.succ_replaying && w.succ_recovered && !w.p_resumed && !w.committed,
+        WEvent::SRelease => w.succ_replaying && w.succ_recovered,
+        WEvent::SWrite => w.succ_recovered && enter_spec(w.sgate) is Some,
     }
 }
 
@@ -285,21 +450,36 @@ pub open spec fn step(w: World, e: WEvent) -> World {
         WEvent::Freeze => World { gate: freeze_spec(w.gate), fgate: freeze_spec(w.fgate), ..w },
         WEvent::Cut => World { gate: cut_spec(w.gate)->Some_0, ..w },
         WEvent::FCut => World { fgate: cut_spec(w.fgate)->Some_0, ..w },
-        WEvent::Replay => World { succ_replaying: true, ..w },
-        WEvent::SuccDie => World { succ_replaying: false, ..w },
+        WEvent::Replay => World { succ_replaying: true, preds_dead: true, ..w },
+        WEvent::SuccDie => World {
+            succ_replaying: false,
+            succ_recovered: false,
+            sgate: Gate { phase: Phase::Serving, inflight: 0 },
+            ..w
+        },
         WEvent::Unfreeze => World {
             gate: unfreeze_spec(w.gate, !w.succ_replaying),
             fgate: unfreeze_spec(w.fgate, !w.succ_replaying),
+            p_resumed: w.p_resumed || w.preds_dead,
             ..w
         },
+        WEvent::SRecover => World { succ_recovered: true, sgate: succ_hold_spec(w.sgate), ..w },
+        WEvent::Commit => World { committed: true, ..w },
+        WEvent::SRelease => World { sgate: succ_release_spec(w.sgate, w.committed), ..w },
+        WEvent::SWrite => World { succ_served: true, ..w },
     }
 }
 
-/// A replaying successor means both gates are cut and admit nothing. A cut gate has nothing in flight.
+/// A replaying successor means both gates are cut and admit nothing. A cut gate has nothing in flight. A successor's gate admits a write only
+/// after the predecessor committed; a committed predecessor has both gates cut and never reopens them.
 pub open spec fn inv(w: World) -> bool {
     &&& w.succ_replaying ==> w.gate.phase is Cut && !admit_spec(w.gate.phase) && w.fgate.phase is Cut && !admit_spec(w.fgate.phase)
     &&& w.gate.phase is Cut ==> w.gate.inflight == 0
     &&& w.fgate.phase is Cut ==> w.fgate.inflight == 0
+    &&& w.succ_recovered ==> (w.sgate.phase is Serving ==> w.committed)
+    &&& w.succ_served ==> w.committed
+    &&& w.committed ==> w.gate.phase is Cut && w.fgate.phase is Cut
+    &&& w.committed ==> !w.p_resumed
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant()
@@ -341,6 +521,197 @@ pub proof fn thm_no_put_after_preds_dead(w: World)
         flush_enter_spec(w.fgate) is None,
         w.fgate.inflight == 0,
 {
+}
+
+/// P.handoff.glidefs-a-successor-acknowledges-no-write-before-the-predecessor-commits: in every reachable state, a successor that admitted a
+/// guest write has a predecessor that sent COMMIT, so the predecessor never revived (`p_resumed`), and its gates stay cut: the writes the
+/// successor acknowledged are never revived over. Liveness partner: [`lemma_a_fair_commit_then_release_reaches_a_write`] (a run over the environment's events under the named axiom
+/// FA-commit-delivered ends with the gate admitting); the last clause is the first step of it: `Commit` is enabled and lowers [`succ_rank`].
+pub proof fn thm_a_successor_acknowledges_no_write_before_the_predecessor_commits(w: World)
+    requires
+        inv(w),
+    ensures
+        w.succ_served ==> w.committed && !w.p_resumed,
+        w.succ_served ==> w.gate.phase is Cut && w.fgate.phase is Cut,
+        w.succ_recovered && admit_spec(w.sgate.phase) ==> w.committed,
+        w.succ_replaying && w.succ_recovered && !w.p_resumed && !w.committed ==> enabled(w, WEvent::Commit),
+        w.succ_replaying && w.succ_recovered && !w.p_resumed && !w.committed ==> succ_rank(step(w, WEvent::Commit)) < succ_rank(w),
+{
+}
+
+/// Ranking of a successor waiting on the handoff: the steps left before its recovered gate admits a write (COMMIT sent, then the gate released).
+pub open spec fn succ_rank(w: World) -> int {
+    (if w.committed { 0int } else { 1int }) + (if admit_spec(w.sgate.phase) { 0int } else { 1int })
+}
+
+/// A successor that recovered the devices and was told PREDS_DEAD, with a predecessor that did not revive.
+pub open spec fn succ_waiting(w: World) -> bool {
+    w.succ_replaying && w.succ_recovered && !w.p_resumed
+}
+
+/// An event of the environment that ends the wait: the successor died or was reaped, or the predecessor failed the handoff and reopened.
+pub open spec fn disturbs(e: WEvent) -> bool {
+    e is SuccDie || e is Unfreeze
+}
+
+/// The environment axiom **FA-commit-delivered** (named; the same name in `glidefs/src/handoff/ARCHITECTURE.md` and
+/// `models/ARCHITECTURE.md`), in two parts over the environment's event sequence `evs`: [`steady`] (the successor lives and the
+/// predecessor does not revive for as long as the wait lasts, so no timeout or abort fires; a wait that does end that way is
+/// [`CommitWait::FailLoud`], the other branch, not this one) and [`fair_commit`] (the predecessor's COMMIT, once it received ALIVE, is sent,
+/// delivered and received by the successor).
+pub open spec fn steady(evs: Seq<WEvent>) -> bool {
+    forall|i: int| 0 <= i < evs.len() ==> !disturbs(#[trigger] evs[i])
+}
+
+/// A COMMIT occurs, and the successor's receipt of it (`SRelease`) occurs after it.
+pub open spec fn fair_commit(evs: Seq<WEvent>) -> bool {
+    exists|i: int, j: int| 0 <= i < j < evs.len() && evs[i] is Commit && evs[j] is SRelease
+}
+
+/// The world after one event of the environment: taken when the protocol enables it, a no-op otherwise.
+pub open spec fn step_or_stay(w: World, e: WEvent) -> World {
+    if enabled(w, e) { step(w, e) } else { w }
+}
+
+/// The world after the environment's sequence of events `evs`, from `w`.
+pub open spec fn run_w(w: World, evs: Seq<WEvent>) -> World
+    decreases evs.len(),
+{
+    if evs.len() == 0 { w } else { run_w(step_or_stay(w, evs[0]), evs.skip(1)) }
+}
+
+/// The goal: the predecessor committed and the successor's recovered gate admits a guest write (`SWrite` is enabled: the write is served).
+pub open spec fn serves(w: World) -> bool {
+    w.committed && w.succ_recovered && enter_spec(w.sgate) is Some
+}
+
+proof fn lemma_steady_tail(evs: Seq<WEvent>)
+    requires
+        steady(evs),
+        evs.len() > 0,
+    ensures
+        steady(evs.skip(1)),
+{
+    assert forall|i: int| 0 <= i < evs.skip(1).len() implies !disturbs(#[trigger] evs.skip(1)[i]) by {
+        assert(evs.skip(1)[i] == evs[i + 1]);
+    }
+}
+
+/// An event that does not disturb a waiting successor keeps the invariant and the waiting, never lowers `committed`, and leaves an admitting
+/// recovered gate admitting; so it never raises [`succ_rank`].
+proof fn lemma_a_steady_step_keeps_the_wait(w: World, e: WEvent)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        !disturbs(e),
+    ensures
+        inv(step_or_stay(w, e)),
+        succ_waiting(step_or_stay(w, e)),
+        step_or_stay(w, e).sgate.inflight < u64::MAX,
+        w.committed ==> step_or_stay(w, e).committed,
+        serves(w) ==> serves(step_or_stay(w, e)),
+        succ_rank(step_or_stay(w, e)) <= succ_rank(w),
+{
+    if enabled(w, e) {
+        lemma_every_event_keeps_the_invariant(w, e);
+    }
+}
+
+/// The two ranked steps: with the wait on, `Commit` is enabled and lowers [`succ_rank`]; once committed, `SRelease` is enabled and lowers it
+/// unless the gate already admits (then the goal holds).
+proof fn lemma_a_the_two_ranked_steps_lower_the_rank(w: World)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+    ensures
+        !w.committed ==> enabled(w, WEvent::Commit) && succ_rank(step(w, WEvent::Commit)) < succ_rank(w),
+        enabled(w, WEvent::SRelease),
+        w.committed && !admit_spec(w.sgate.phase) ==> succ_rank(step(w, WEvent::SRelease)) < succ_rank(w),
+{
+}
+
+/// A goal state stays one under every event that does not disturb the wait.
+proof fn lemma_a_serving_persists(w: World, evs: Seq<WEvent>)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        steady(evs),
+        serves(w),
+    ensures
+        serves(run_w(w, evs)),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_steady_step_keeps_the_wait(w, evs[0]);
+        lemma_steady_tail(evs);
+        lemma_a_serving_persists(step_or_stay(w, evs[0]), evs.skip(1));
+    }
+}
+
+/// Once the predecessor committed, the successor's receipt of COMMIT (`SRelease`) in the sequence opens its gate: the goal.
+proof fn lemma_a_committed_then_release_serves(w: World, evs: Seq<WEvent>, j: int)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        steady(evs),
+        w.committed,
+        0 <= j < evs.len(),
+        evs[j] is SRelease,
+    ensures
+        serves(run_w(w, evs)),
+    decreases evs.len(),
+{
+    lemma_a_steady_step_keeps_the_wait(w, evs[0]);
+    lemma_steady_tail(evs);
+    if evs[0] is SRelease {
+        lemma_every_event_keeps_the_invariant(w, WEvent::SRelease);
+        assert(enabled(w, WEvent::SRelease));
+        assert(serves(step_or_stay(w, evs[0])));
+        lemma_a_serving_persists(step_or_stay(w, evs[0]), evs.skip(1));
+    } else {
+        assert(evs.skip(1)[j - 1] == evs[j]);
+        lemma_a_committed_then_release_serves(step_or_stay(w, evs[0]), evs.skip(1), j - 1);
+    }
+}
+
+/// Liveness partner of the held successor gate (the refusal of `succ_hold` and of `succ_release` without a COMMIT). Ranking: [`succ_rank`]
+/// (a natural: the COMMIT still to be sent, the gate still to be released), lowered by `Commit` and by `SRelease`
+/// ([`lemma_a_the_two_ranked_steps_lower_the_rank`]) and raised by no event of a [`steady`] sequence ([`lemma_a_steady_step_keeps_the_wait`]).
+/// Under the named axiom FA-commit-delivered (`steady(evs)` and `fair_commit(evs)`, `requires`, never assumed of the result), the run over the
+/// environment's events, from any interleaving, ends with the predecessor committed and the recovered gate admitting a write (the write is
+/// served). Proof by induction on the sequence. `mut_h_succ_commit_never_opens` (a COMMIT never opens the gate) fails it in Verus.
+pub proof fn lemma_a_fair_commit_then_release_reaches_a_write(w: World, evs: Seq<WEvent>)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        steady(evs),
+        fair_commit(evs),
+    ensures
+        serves(run_w(w, evs)),
+        enabled(run_w(w, evs), WEvent::SWrite),
+    decreases evs.len(),
+{
+    let (i, j) = choose|i: int, j: int| 0 <= i < j < evs.len() && evs[i] is Commit && evs[j] is SRelease;
+    lemma_a_steady_step_keeps_the_wait(w, evs[0]);
+    lemma_steady_tail(evs);
+    if w.committed {
+        lemma_a_committed_then_release_serves(w, evs, j);
+    } else if evs[0] is Commit {
+        lemma_a_the_two_ranked_steps_lower_the_rank(w);
+        assert(evs.skip(1)[j - 1] == evs[j]);
+        lemma_a_committed_then_release_serves(step_or_stay(w, evs[0]), evs.skip(1), j - 1);
+    } else {
+        assert(i > 0);
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        assert(evs.skip(1)[j - 1] == evs[j]);
+        assert(fair_commit(evs.skip(1)));
+        lemma_a_fair_commit_then_release_reaches_a_write(step_or_stay(w, evs[0]), evs.skip(1));
+    }
 }
 
 /// Liveness partner of the refusal in `enter` on a frozen gate and of `cut` with writes in flight: a frozen gate cuts once its in-flight
@@ -471,6 +842,9 @@ pub enum Failed {
     PredsDeadSend,
     /// The successor failed, timed out or aborted after PREDS_DEAD: the devices are dropped and the successor may be replaying.
     AfterPredsDead,
+    /// ALIVE arrived but COMMIT was not delivered (the send failed): the successor holds its gates ([`succ_hold`]) and admits no write until a
+    /// COMMIT, so the predecessor reaps it and revives exactly as after `AfterPredsDead`, with no acknowledged write to lose.
+    CommitSend,
 }
 
 /// What the predecessor does after a failure, and so what it may report.
@@ -491,7 +865,7 @@ pub open spec fn devices_untouched(f: Failed) -> bool {
 
 /// Whether PREDS_DEAD may have reached the successor (from there it may be replaying the WAL tail).
 pub open spec fn preds_dead_may_be_sent(f: Failed) -> bool {
-    f is PredsDeadSend || f is AfterPredsDead
+    f is PredsDeadSend || f is AfterPredsDead || f is CommitSend
 }
 
 /// The `successor_quiet` of [`unfreeze`] for a failure: PREDS_DEAD cannot have been sent, or the successor was reaped.
@@ -536,7 +910,7 @@ pub fn abort_verdict(f: Failed, reaped: bool) -> (r: Abort)
     ensures
         r == abort_spec(f, reaped),
 {
-    let sent = matches!(f, Failed::PredsDeadSend | Failed::AfterPredsDead);
+    let sent = matches!(f, Failed::PredsDeadSend | Failed::AfterPredsDead | Failed::CommitSend);
     let quiet = if cfg!(feature = "mut_h_serves_unreaped") { true } else { !sent || reaped };
     if !quiet {
         Abort::NotServed
@@ -642,6 +1016,107 @@ pub proof fn thm_a_revival_is_served_only_when_no_device_is_missing(expected: u6
 {
 }
 
+/// What a revival came to: `missing` is `None` when the revival call itself failed, `Some(n)` when it returned and `n` of the `expected` devices
+/// are not served. Only a call that returned with nothing missing is a revival; a failed call and a partial one leave the daemon `NotServed`.
+#[cfg(not(feature = "mut_h_incomplete_revival_revived"))]
+pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
+    match missing {
+        Some(m) => if revival_complete_spec(expected, m) { Ended::Revived } else { Ended::NotServed },
+        None => Ended::NotServed,
+    }
+}
+
+/// Mutation: a revival that failed or left devices missing counts as revived (the gates reopen over devices nobody serves).
+#[cfg(feature = "mut_h_incomplete_revival_revived")]
+pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
+    Ended::Revived
+}
+
+/// `abort_after_freeze`'s outcome for a revival: the one decision between `RevivedFromFailedHandoff` and `NotServed`, and (via `gate_after`) whether
+/// the gates reopen. The production code and the handoff model both call it.
+pub fn revival_ended(expected: u64, missing: Option<u64>) -> (r: Ended)
+    ensures
+        r == revival_ended_spec(expected, missing),
+{
+    if cfg!(feature = "mut_h_incomplete_revival_revived") {
+        return Ended::Revived;
+    }
+    match missing {
+        Some(m) => if revival_complete(expected, m) { Ended::Revived } else { Ended::NotServed },
+        None => Ended::NotServed,
+    }
+}
+
+/// P.handoff.glidefs-a-failed-or-partial-revival-is-never-revived: the predecessor reports `Revived` (and `gate_after` reopens its gates)
+/// only when the revival call returned and no expected device is missing. Liveness partner: a revival with nothing missing is always `Revived`.
+pub proof fn thm_a_failed_or_partial_revival_is_never_revived(expected: u64, missing: Option<u64>)
+    ensures
+        revival_ended_spec(expected, missing) is Revived ==> missing == Some(0u64),
+        missing == Some(0u64) ==> revival_ended_spec(expected, missing) is Revived,
+        missing is None ==> revival_ended_spec(expected, missing) is NotServed,
+{
+}
+
+/// The successor's verdict on its own device recovery (`CrhStrategy::successor_takeover`): it sends ALIVE, and so serves, only when every device
+/// the predecessor's snapshot listed was recovered (`missing == 0`). A successor that recovered fewer fails before ALIVE: the predecessor
+/// reaps it and revives, so no device is left QUIESCED behind a reported success.
+#[cfg(not(feature = "mut_h_partial_recovery_serves"))]
+pub open spec fn recover_spec(missing: u64) -> Takeover {
+    if missing == 0 { Takeover::Adopt } else { Takeover::Refuse }
+}
+
+/// Mutation (today, FINDING-2): a partial recovery is reported ALIVE and served; the missing devices stay QUIESCED.
+#[cfg(feature = "mut_h_partial_recovery_serves")]
+pub open spec fn recover_spec(missing: u64) -> Takeover {
+    Takeover::Adopt
+}
+
+pub fn recover_verdict(missing: u64) -> (r: Takeover)
+    ensures
+        r == recover_spec(missing),
+{
+    if cfg!(feature = "mut_h_partial_recovery_serves") || missing == 0 { Takeover::Adopt } else { Takeover::Refuse }
+}
+
+/// P.handoff.glidefs-a-successor-serves-only-with-every-device-recovered: a successor adopts its recovery (sends ALIVE) only when no device the
+/// snapshot listed is missing. Liveness partner: a recovery with nothing missing is always adopted.
+pub proof fn thm_a_successor_serves_only_with_every_device_recovered(missing: u64)
+    ensures
+        recover_spec(missing) is Adopt ==> missing == 0,
+        missing == 0 ==> recover_spec(missing) is Adopt,
+{
+}
+
+/// `finish_attempt`: whether an attempt that did not succeed ends `NotServed` after its last reap. A successor that could not be reaped while the
+/// export-set fence is held may still own a WAL slot and be replaying under a resumed export set, so the daemon must not go on serving.
+#[cfg(not(feature = "mut_h_unreaped_finish_ok"))]
+pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
+    !reaped && fence_held
+}
+
+/// Mutation: an unreaped successor never makes the attempt `NotServed` (the export set resumes beside a live successor).
+#[cfg(feature = "mut_h_unreaped_finish_ok")]
+pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
+    false
+}
+
+pub fn finish_not_served(reaped: bool, fence_held: bool) -> (r: bool)
+    ensures
+        r == finish_not_served_spec(reaped, fence_held),
+{
+    !cfg!(feature = "mut_h_unreaped_finish_ok") && !reaped && fence_held
+}
+
+/// P.handoff.glidefs-an-unreaped-successor-under-the-fence-is-not-served: a failed reap while the export-set fence is held is `NotServed`; a
+/// reaped successor, or none to guard (no fence), never is. Liveness partner: a reaped successor never makes an attempt `NotServed`.
+pub proof fn thm_an_unreaped_successor_under_the_fence_is_not_served(reaped: bool, fence_held: bool)
+    ensures
+        finish_not_served_spec(reaped, fence_held) ==> !reaped && fence_held,
+        (!reaped && fence_held) ==> finish_not_served_spec(reaped, fence_held),
+        reaped ==> !finish_not_served_spec(reaped, fence_held),
+{
+}
+
 /// The `successor_quiet` to pass to `unfreeze` for a failure: the exec form of `quiet_spec`, so the coordinator reopens a gate with the
 /// proven answer and never with a literal.
 pub fn abort_quiet(f: Failed, reaped: bool) -> (r: bool)
@@ -651,7 +1126,7 @@ pub fn abort_quiet(f: Failed, reaped: bool) -> (r: bool)
     if cfg!(feature = "mut_h_serves_unreaped") {
         return true;
     }
-    !matches!(f, Failed::PredsDeadSend | Failed::AfterPredsDead) || reaped
+    !matches!(f, Failed::PredsDeadSend | Failed::AfterPredsDead | Failed::CommitSend) || reaped
 }
 
 /// How a handoff ended, from the predecessor's side, when it is about to reset its caches' handoff phase and reopen their flush gates.
@@ -798,6 +1273,33 @@ mod tests {
         assert!(revival_complete(0, 0));
         assert!(!revival_complete(2, 1), "one of two missing");
         assert!(!revival_complete(2, 2));
+    }
+
+    /// `thm_a_failed_or_partial_revival_is_never_revived`.
+    #[test]
+    fn only_a_complete_revival_is_revived() {
+        assert_eq!(revival_ended(2, Some(0)), Ended::Revived);
+        assert_eq!(revival_ended(2, Some(1)), Ended::NotServed, "one of two missing");
+        assert_eq!(revival_ended(2, Some(2)), Ended::NotServed);
+        assert_eq!(revival_ended(2, None), Ended::NotServed, "the revival call failed");
+    }
+
+    /// `thm_a_successor_serves_only_with_every_device_recovered`.
+    #[test]
+    fn a_successor_with_a_device_missing_is_not_adopted() {
+        assert_eq!(recover_verdict(0), Takeover::Adopt);
+        assert_eq!(recover_verdict(1), Takeover::Refuse);
+        assert_eq!(recover_verdict(2), Takeover::Refuse);
+        assert_eq!(recover_verdict(0), Takeover::Adopt);
+    }
+
+    /// `thm_an_unreaped_successor_under_the_fence_is_not_served`.
+    #[test]
+    fn an_unreaped_successor_under_the_fence_is_not_served() {
+        assert!(finish_not_served(false, true));
+        assert!(!finish_not_served(false, false), "no fence, nothing to resume");
+        assert!(!finish_not_served(true, true));
+        assert!(!finish_not_served(true, false));
     }
 
     /// The gates reopen after a revival only if it succeeded; `Serve` at once; `NotServed` never.

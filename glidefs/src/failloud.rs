@@ -36,9 +36,12 @@ pub enum Leak {
     HeadCommitLost,
     /// A bless ran past `SCRATCH_MARKER_TTL_MS` and was refused its publish: the packs it uploaded are unreferenced until the collector takes them.
     BlessExpired,
+    /// An attach was refused because the head holds a writer mark this cache directory does not own: acknowledged writes of that writer may be unpublished
+    /// (`cache_loss::attach_verdict`). Nothing is opened; the operator accepts the loss with a rollback.
+    CacheLost,
 }
 
-const KINDS: [(Leak, &str); 9] = [
+const KINDS: [(Leak, &str); 10] = [
     (Leak::ScratchManifest, "scratch_manifest"),
     (Leak::PendingMarker, "pending_marker"),
     (Leak::OciMarker, "oci_marker"),
@@ -48,6 +51,7 @@ const KINDS: [(Leak, &str); 9] = [
     (Leak::HostMount, "host_mount"),
     (Leak::HeadCommitLost, "head_commit_lost"),
     (Leak::BlessExpired, "bless_expired"),
+    (Leak::CacheLost, "cache_lost"),
 ];
 
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];

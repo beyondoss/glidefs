@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, writes_after_alive: true };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -37,6 +37,12 @@ const TWICE: &str = "two handoffs in a row succeed";
 const ABORTED: &str = "an aborted handoff leaves the predecessor serving";
 const REVIVED: &str = "a failed handoff after the cutover is revived";
 const LOUD: &str = "a handoff fails loudly";
+const COMMIT_LOST: &str = "a COMMIT that was not delivered is revived over a successor that acknowledged nothing";
+const NO_COMMIT: &str = "a successor that got no COMMIT exits holding its gates";
+const LATE_COMMIT: &str = "a COMMIT delivered, then the successor's wait expired: it fails loudly";
+const COMMIT_ERR: &str = "a COMMIT delivered and the send then failed";
+const REFUSED: &str = "a cold open over a lost cache is refused";
+const DRAINED: &str = "a drained volume opens on an empty cache";
 const COLD: &str = "a cold restart takes the slot of a dead owner";
 
 /// One handoff, guest writes and FLUSH, a pack commit, no faults: the happy path and the aborts the protocol itself takes (timeouts, a
@@ -88,26 +94,125 @@ fn h3_an_aborted_freeze_never_leaves_a_gate_frozen() {
 /// Every fault at once, one handoff: a kill, a power loss, a restart, a failed manifest read, two writes and a pack commit.
 #[test]
 fn every_fault_in_one_handoff_keeps_the_three_properties() {
-    check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD]);
+    check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, lock_faults: true, recover_faults: true, disk_loss: 1, drains: 1, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD, REFUSED]);
 }
 
-/// FINDING-1. The successor recovers the devices before it sends ALIVE; the guest's writes reach it in between and it acknowledges them.
-/// If it then fails (a crash, an error, the predecessor's ALIVE wait expiring) the predecessor reaps it and revives from its own state,
-/// which lacks those writes (`revive_after_failed_handoff` replays no WAL tail). This test PASSES while the race exists: it asserts the
-/// checker finds it (and prints the trace); the day the revival stops losing them, it goes red and is deleted.
+/// FINDING-1 (fixed). The successor recovers the devices before it sends ALIVE; the guest's writes reach it in between. It used to
+/// acknowledge them, and if it then failed (a crash, an error, the predecessor's ALIVE wait expiring) the predecessor reaped it and revived
+/// from its own state, which lacks those writes. The successor now holds its write gate from the recovery until the predecessor's COMMIT
+/// (`succ_hold`, `succ_release`), which follows ALIVE; the predecessor revives only when COMMIT was not delivered. Every interleaving of the
+/// writes with ALIVE, COMMIT, a timeout and a failure keeps H2a (`mut_h_succ_serves_today` is the code before the fix: red).
 #[test]
-fn bug_repro_an_alive_timeout_revives_over_a_successor_that_served() {
-    let cfg = Cfg { writes: 2, packs: 1, attempts: 1, writes_after_alive: false, ..NONE };
-    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
-    println!("bug_repro: {} unique states", c.unique_state_count());
-    let p = c.discovery("H2a no acknowledged write is lost: no append from a stale view, every writer has applied every ack").expect("the race is gone: delete this test");
-    for (i, a) in p.into_actions().iter().enumerate() {
-        println!("{:>2}. {a:?}", i + 1);
-    }
+fn h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged() {
+    check("alive timeout, writes at any step", Cfg { writes: 2, packs: 1, attempts: 1, ..NONE }, &[SUCCEEDS, REVIVED, COMMIT_LOST, NO_COMMIT]);
 }
 
-/// Two handoffs in a row with a kill, a restart, a lost manifest read, writes and a pack commit: the widest space the model runs.
+/// The gate opens only on COMMIT (`succ_release`): a successor that waited out no COMMIT keeps its gates held until it exits
+/// (`mut_h_succ_releases_uncommitted`: the gate opens at the failed wait, the successor acknowledges a write, then exits).
+#[test]
+fn h2_a_successor_without_a_commit_acknowledges_no_write() {
+    check("no commit, writes and kills", Cfg { writes: 2, packs: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT]);
+}
+
+/// H3c: the successor's wait for COMMIT may expire with nothing received, also when the predecessor delivered COMMIT a moment later and
+/// exited. The wait then ends in an error (`commit_wait`), the successor exits with its gate held and its devices released: the export fails
+/// loudly and a restart serves it. `mut_h_late_commit_silent` (the wait returns Ok with the gate held) is red on H3c.
+#[test]
+fn h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly() {
+    check("late commit", Cfg { writes: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT, LATE_COMMIT]);
+}
+
+/// Over-approximation of production (`Cfg::commit_err_after_delivery`): the COMMIT send returns an error after the datagram was delivered.
+/// Production cannot take this step (named axiom E-seqpacket-atomic: SEQPACKET `send` queues the whole datagram or nothing, `predecessor.rs::send_one`), so the successor
+/// that holds COMMIT is never reaped and revived over. The model takes it anyway: the predecessor reaps and revives, the reap kills the
+/// successor before the gates reopen, so H1 and H2 hold. NOT covered: a write the successor acknowledges in the window between the delivered
+/// COMMIT and the kill (the model, like the code's `reaping` abstraction, takes no successor step once the abort began); only the atomicity of
+/// the send excludes it.
+#[test]
+fn h1_a_commit_send_error_after_delivery_keeps_one_writer() {
+    check("commit err after delivery", Cfg { writes: 2, packs: 1, attempts: 1, commit_err_after_delivery: true, ..NONE }, &[SUCCEEDS, REVIVED, COMMIT_ERR]);
+}
+
+/// Two handoffs in a row with a kill, a power loss, a restart, a lost manifest read, a partial device recovery, writes and a pack commit: the widest
+/// space the model runs. Not combined here (the bound, see `models/ARCHITECTURE.md`): foreign lockfiles (`lock_faults`, covered by
+/// `h1_a_foreign_lockfile_never_admits_a_second_daemon`) and a second kill.
 #[test]
 fn every_fault_in_two_handoffs_keeps_the_three_properties() {
-    check("two handoffs, every fault", Cfg { writes: 2, packs: 1, kills: 1, power: 0, restarts: 1, attempts: 2, fetch_faults: true, ..NONE }, &[SUCCEEDS, TWICE, ABORTED, LOUD]);
+    check("two handoffs, every fault", Cfg { writes: 2, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 2, fetch_faults: true, recover_faults: true, ..NONE }, &[SUCCEEDS, TWICE, ABORTED, LOUD]);
+}
+
+/// FINDING-2. The successor recovers the predecessor's ublk devices and sends ALIVE with the number it recovered; the predecessor never compared it
+/// with the number the snapshot listed, so a successor that recovered fewer devices (or none) was served and the rest stayed QUIESCED behind a
+/// handoff reported as a success. `recover_verdict` refuses it before ALIVE: the successor exits, the predecessor reaps it and revives
+/// (`mut_h_partial_recovery_serves` is the code before the fix: red on H3, a successor that serves with a device nobody serves).
+#[test]
+fn h3_a_partial_device_recovery_is_never_served() {
+    check("partial device recovery", Cfg { writes: 1, packs: 1, attempts: 1, recover_faults: true, ..NONE }, &[SUCCEEDS, REVIVED]);
+}
+
+/// A lockfile that is not the one the daemon opened (replaced, linked, on another device) is `Busy` (`wal_lock::observe`): a cold start and a
+/// passive open are refused, never admitted beside another daemon.
+#[test]
+fn h1_a_foreign_lockfile_never_admits_a_second_daemon() {
+    check("foreign lockfiles", Cfg { writes: 1, kills: 1, restarts: 1, attempts: 1, lock_faults: true, ..NONE }, &[SUCCEEDS, COLD]);
+}
+
+/// H3 is not vacuous: with no timeout and no EOF on the predecessor's wait for ALIVE, a successor that dies leaves the predecessor waiting with
+/// its gates cut, and the checker reports it. (Passes when it finds the stuck state; the protocol tests above keep the timeout.)
+#[test]
+fn order_h3_a_wait_without_a_timeout_is_stuck() {
+    let cfg = Cfg { attempts: 1, no_alive_timeout: true, ..NONE };
+    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
+    println!("no alive timeout: {} unique states", c.unique_state_count());
+    assert!(c.discovery("H3 never stuck: where nothing can move, the gates are open and the device served, or the failure was raised").is_some(), "the control found no stuck wait: H3 is vacuous");
+}
+
+/// Every step of the model is a row of `CORRESPONDENCE.md` and every `Ho*` row is a step: a depth-first walk of a small space takes every action
+/// at least once and the set of production lines it stands for is exactly the table's.
+#[test]
+fn every_step_is_a_correspondence_row_and_every_row_is_a_step() {
+    use glidefs_models::correspondence::{Site, ALL};
+    use std::collections::HashSet;
+    let cfg = Cfg { writes: 1, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 1, fetch_faults: true, recover_faults: true, disk_loss: 1, drains: 1, ..NONE };
+    let m = Handoff { cfg };
+    let rows: HashSet<Site> = ALL.iter().copied().filter(|s| s.id().starts_with("Ho")).collect();
+    let mut seen: HashSet<Site> = HashSet::new();
+    let mut visited: HashSet<glidefs_models::handoff::State> = HashSet::new();
+    let mut stack = m.init_states();
+    while let Some(s) = stack.pop() {
+        if !visited.insert(s.clone()) {
+            continue;
+        }
+        let mut acts = vec![];
+        m.actions(&s, &mut acts);
+        for a in acts {
+            let site = a.site();
+            assert!(rows.contains(&site), "{a:?} stands for {site:?}, which is no Ho row of CORRESPONDENCE.md");
+            seen.insert(site);
+            if let Some(n) = m.next_state(&s, a) {
+                stack.push(n);
+            }
+        }
+        if seen == rows {
+            return;
+        }
+    }
+    let mut missing: Vec<_> = rows.difference(&seen).map(|s| s.id()).collect();
+    missing.sort();
+    panic!("rows no step stands for: {missing:?}");
+}
+
+/// Bug 22: the node or its SSD is lost with acknowledged writes unpublished. A cold open over the empty directory decides through
+/// `cache_loss::attach_verdict` over the head's mark: refused and loud, never served (H2a), and a volume that was drained first opens (the liveness
+/// partner). `mut_cache_loss_today` is main: no mark is set, the open proceeds over an empty cache and a daemon serves with `app < acked` (red).
+#[test]
+fn h2_a_lost_cache_is_refused_never_served_empty() {
+    check("lost cache, restart", Cfg { writes: 2, packs: 1, restarts: 1, disk_loss: 1, drains: 1, ..NONE }, &[REFUSED, DRAINED]);
+}
+
+/// The handoff successor shares the predecessor's directory: its takeover's attach is a `Replay`, the mark stays the predecessor's, and a handoff
+/// still succeeds with the mark protocol on (a lost cache and a drain in the same run).
+#[test]
+fn h1_a_successor_takes_over_the_mark_with_the_directory() {
+    check("handoff with the writer mark", Cfg { writes: 2, packs: 1, attempts: 1, restarts: 1, disk_loss: 1, drains: 1, ..NONE }, &[SUCCEEDS, REFUSED]);
 }

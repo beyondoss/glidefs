@@ -21,7 +21,7 @@ use object_store::path::Path as ObjectPath;
 use tracing::{error, info, warn};
 
 use crate::block::content_store::{put_claim, ClaimEnd, ContentStore};
-use glidefs_kernels::gc_liveness::{self, ClaimFate, Def, DeleteOutcome, FinalAction, GcAction, Holder};
+use glidefs_kernels::gc_liveness::{self, Def, DeleteOutcome, FinalAction, GcAction, Holder, Quiet, Reclaim};
 use crate::block::pack::PackId;
 use crate::block::volume_manifest::VolumeManifest;
 use crate::config::Settings;
@@ -42,6 +42,20 @@ pub struct GcState {
     /// state files (without this field) still load.
     #[serde(default)]
     pub(crate) dead_layers: HashMap<String, String>,
+    /// `{prefix}/{volume}` -> when a run first saw that head `Creating` at that `(inc, ver)` (`gc_liveness::creating_first_seen`). The metadata store
+    /// keeps no write time and `glidefs gc` is one run per process, so the first sight is kept here, where the next run reads it. `#[serde(default)]`
+    /// so old state files still load.
+    #[serde(default)]
+    pub(crate) creating_seen: HashMap<String, CreatingSeen>,
+}
+
+/// The head a collector run first saw `Creating`: its incarnation (hex) and version, and the clock (ms) of the first sight. A head written since
+/// (another version) or created anew (another incarnation) is a different head and starts its age again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CreatingSeen {
+    pub(crate) inc: String,
+    pub(crate) ver: u64,
+    pub(crate) at_ms: u64,
 }
 
 /// Format a composite key for a (chunk_idx, pack_id) pair.
@@ -122,7 +136,7 @@ impl GcState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-struct GcStateDelta {
+pub(crate) struct GcStateDelta {
     /// Packs newly seen as dead: (key, timestamp)
     newly_dead_packs: Vec<(String, String)>,
     /// Packs that became live again (were in dead state, now referenced)
@@ -135,6 +149,10 @@ struct GcStateDelta {
     revived_layers: Vec<String>,
     /// Layers successfully deleted
     deleted_layers: Vec<String>,
+    /// `Creating` heads this run saw and has not reaped: the first sight to keep (`GcState::creating_seen`).
+    creating_seen: Vec<(String, CreatingSeen)>,
+    /// `Creating` heads of the state that this run found reaped, written since, `Live`, `Purging` or gone: their record goes.
+    creating_forgotten: Vec<String>,
 }
 
 impl GcStateDelta {
@@ -145,11 +163,13 @@ impl GcStateDelta {
         self.newly_dead_layers.extend(other.newly_dead_layers);
         self.revived_layers.extend(other.revived_layers);
         self.deleted_layers.extend(other.deleted_layers);
+        self.creating_seen.extend(other.creating_seen);
+        self.creating_forgotten.extend(other.creating_forgotten);
     }
 }
 
 impl GcState {
-    fn apply_delta(&mut self, delta: GcStateDelta) {
+    pub(crate) fn apply_delta(&mut self, delta: GcStateDelta) {
         // A revived pack's mark is void; a pack marked in the same pass (restarted) takes its new timestamp.
         for key in delta.revived_packs {
             self.dead_packs.remove(&key);
@@ -168,6 +188,12 @@ impl GcState {
         }
         for digest in delta.deleted_layers {
             self.dead_layers.remove(&digest);
+        }
+        for key in delta.creating_forgotten {
+            self.creating_seen.remove(&key);
+        }
+        for (key, seen) in delta.creating_seen {
+            self.creating_seen.insert(key, seen);
         }
     }
 }
@@ -423,13 +449,10 @@ pub async fn run_gc(
     let collector_id = collector_id.context("--collector-id is required: it names this collector's pass records (P/gc.pass/{id}/), stable across restarts")?;
     let collector = pass::Collector::new(&collector_id, quarantine)?;
 
-    // Load GC state
-    let mut state = GcState::load(&state_file)?;
-
-    let stats = gc_orchestrate(
+    let stats = gc_one_shot(
+        &state_file,
         &object_store,
         &db_path,
-        &mut state,
         grace_period,
         max_deletes,
         dry_run,
@@ -440,9 +463,6 @@ pub async fn run_gc(
         &collector,
     )
     .await?;
-
-    // Save updated state
-    state.save(&state_file)?;
 
     // Report
     println!("\n--- GC Report ---");
@@ -557,6 +577,32 @@ fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge
 // ---------------------------------------------------------------------------
 // Orchestration: discover prefixes + reconcile each under a shared budget
 // ---------------------------------------------------------------------------
+
+/// One `glidefs gc` process's work: the state file the run before it left is loaded, the pass runs, and the state is saved for the run after it. The
+/// state file is the only memory two runs share (`glidefs gc` is one run per process): a head first seen `Creating` by one run is reaped by a later one
+/// only through it (`gc_liveness::creating_first_seen`). A dry run reaps nothing and records nothing new: it deletes no head, and its delta carries no
+/// first sight.
+async fn gc_one_shot(
+    state_file: &Path,
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    db_path: &str,
+    grace_period: Duration,
+    max_deletes: usize,
+    dry_run: bool,
+    index_delete: Option<&crate::parse_object_store::S3Delete>,
+    metastore: Option<&Arc<dyn crate::metastore::MetaStore>>,
+    pool_drained: &[String],
+    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
+    collector: &pass::Collector,
+) -> Result<GcStats> {
+    let mut state = GcState::load(state_file)?;
+    let stats = gc_orchestrate(object_store, db_path, &mut state, grace_period, max_deletes, dry_run, index_delete, metastore, pool_drained, cond_delete, collector).await?;
+    // Mutation `mut_gc_state_not_saved`: the state is not written back, so the next run starts with no memory of this one.
+    if !cfg!(feature = "mut_gc_state_not_saved") {
+        state.save(state_file)?;
+    }
+    Ok(stats)
+}
 
 /// Reconcile every export prefix under `db_path`, sharing a global delete
 /// budget across all of them.
@@ -697,7 +743,7 @@ async fn reconcile_snapshot_index(
             error!(key = %path, "the snapshot index entry's version is unknown; it is left");
             continue;
         };
-        match delete_index_entry(object_store, index_delete, &ObjectPath::from(target.key()), &read_etag).await {
+        match delete_index_entry(object_store, index_delete, &target, &read_etag).await {
             Ok(false) => info!(key = %path, "a snapshot index entry changed since it was read; it is left"),
             Ok(true) => {
                 stats.index_orphans_deleted += 1;
@@ -721,9 +767,11 @@ async fn reconcile_snapshot_index(
 async fn delete_index_entry(
     _object_store: &Arc<dyn object_store::ObjectStore>,
     index_delete: Option<&crate::parse_object_store::S3Delete>,
-    key: &ObjectPath,
+    target: &glidefs_kernels::purge_gate::PurgeTarget,
     read_etag: &str,
 ) -> Result<bool, String> {
+    // The key is the one the purge gate passed (`purge_gate_in` minted the target); nothing else names an entry here.
+    let key = &ObjectPath::from(target.key());
     if let Some(d) = index_delete {
         return d.delete_if_match(key, read_etag).await;
     }
@@ -860,8 +908,10 @@ async fn reconcile_layers(
             }
             if cfg!(feature = "mut_g14_today") {
                 // Origin: delete on the first read of the descriptors, no claim, no markers, no second read.
-                let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
-                stats.layers_deleted += deleted.min(1);
+                if let Some(go) = Reclaim::layer(digest.clone(), FinalAction::Delete) {
+                    let deleted = delete_layer_subtree(object_store, db_path, &go).await?;
+                    stats.layers_deleted += deleted.min(1);
+                }
                 delta.deleted_layers.push(digest.clone());
                 continue;
             }
@@ -889,8 +939,8 @@ async fn reconcile_layers(
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
             let decision = gc_liveness::delete_decision(own_claim, blocking, live_now, false, true);
-            if decision == FinalAction::Delete {
-                let deleted = delete_layer_subtree(object_store, db_path, &digest).await?;
+            if let Some(go) = Reclaim::layer(digest.clone(), decision) {
+                let deleted = delete_layer_subtree(object_store, db_path, &go).await?;
                 info!(layer = %digest, objects = deleted, "deleted orphaned layer");
                 stats.layers_deleted += 1;
                 delta.deleted_layers.push(digest.clone());
@@ -958,12 +1008,14 @@ async fn list_layer_digests(
     Ok(digests)
 }
 
-/// Delete every object under `{db_path}/layers/{digest}/`. Returns the count.
+/// Delete every object under `{db_path}/layers/{digest}/`, the digest the licence names ([`Reclaim::layer`]: only a layer the pass decided
+/// `Delete`). Returns the count.
 async fn delete_layer_subtree(
     object_store: &Arc<dyn object_store::ObjectStore>,
     db_path: &str,
-    digest_hex: &str,
+    go: &Reclaim<String>,
 ) -> Result<usize> {
+    let digest_hex = go.key();
     let prefix_str = format!("{}/layers/{}/", db_path.trim_end_matches('/'), digest_hex);
     let prefix = ObjectPath::from(prefix_str);
     let mut deleted = 0usize;
@@ -1143,7 +1195,29 @@ async fn list_all_packs(
 /// the base is running (a live one could still publish, which is what a marker guards); this is the same removal a newer bless's publish
 /// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
+///
+/// What the operator asserts about collectors is checked once, up front: every prefix's `gc.lease` is read and the abandon runs only when none was
+/// live at that read ([`Quiet::after_leases`]: each expired by the reap margin; an unparseable lease refuses). It is NOT held: the lease is not taken, so a
+/// collector that takes a lease after the read can still run while the deletes proceed (open TOCTOU, tracked for the #405 follow-up). A live lease fails the call before anything is deleted; rerun
+/// once it has expired.
 pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<(usize, usize)> {
+    let prefixes = discover_s3_prefixes(&**store, db_path).await?;
+    let mut leases = Vec::new();
+    for prefix in &prefixes {
+        match store.get(&ObjectPath::from(format!("{prefix}/gc.lease"))).await {
+            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease of {prefix} is corrupt: nothing was abandoned (delete it once no collector runs)"))?.1),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e).with_context(|| format!("cannot read the collector lease of {prefix}: the abandon needs to know no collector runs")),
+        }
+    }
+    let Some(quiet) = Quiet::after_leases(&leases, now_ms()) else {
+        anyhow::bail!("a collector lease has not expired: a pass may still act on it, so nothing was abandoned; rerun after it has (its expiry plus {} s)", gc_liveness::REAP_MARGIN_MS / 1000);
+    };
+    abandon_markers(store, db_path, base, cond_delete, &prefixes, &quiet).await
+}
+
+/// The deletes of [`abandon_bless_markers`], under the [`Quiet`] licence it minted from the leases.
+async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>, prefixes: &[String], _quiet: &Quiet) -> Result<(usize, usize)> {
     // The base's own markers and those of its bless scratch caches (`bless-oci-{base}`, `bless-erofs-{base}`): a scratch cache has no
     // definition, so a crashed bless's scratch markers stand until this removes them (`marker_reclaimable`: no manifest is "not published yet").
     let owners = [format!("bases/{base}"), format!("bless-oci-{base}"), format!("bless-erofs-{base}")];
@@ -1167,7 +1241,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
             removed += 1;
         }
     }
-    for prefix in discover_s3_prefixes(&**store, db_path).await? {
+    for prefix in prefixes {
         // A crashed `oci-distribution` publish's markers on its blobs (`oci/pending/{hex}/{tag}.{owner}.mk`, or the older `{tag}.mk`; the tag being the name given): the
         // blobs become collectable by the next pass, which keeps any a manifest names.
         let pending = ObjectPath::from(crate::oci::blob_pool::pending_prefix(&format!("{prefix}/oci")));
@@ -1507,7 +1581,11 @@ async fn reconcile_chunk_packs(
 
     // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
     if !dry_run {
-        let (reaped, failed) = reap_stale_creating_heads_at(content_store, Utc::now()).await;
+        let (reaped, failed, seen) = reap_stale_creating_heads_at(content_store, state, now_ms()).await;
+        // Mutation `mut_gc_creating_delta_dropped`: the first sights are not kept, so no run leaves a record for the next one.
+        if !cfg!(feature = "mut_gc_creating_delta_dropped") {
+            delta.merge(seen);
+        }
         stats.creating_heads_reaped += reaped;
         stats.creating_heads_failed += failed;
         let (reaped, failed) = reap_stale_base_claims_at(content_store, now_ms()).await;
@@ -1726,7 +1804,7 @@ async fn reconcile_chunk_packs(
     // until the DELETE has definitely finished (a paused collector still holds the key; clearing it would let a writer reuse the key and
     // lose the pack). A claim another collector left (crashed, slow) stays: it retires the key for writers and blocks no collector. One that
     // cannot be removed stays for good (the next pass has a new token): it is counted and logged at error, never dropped quietly.
-    let mut own: Vec<(u32, PackId)> = Vec::new();
+    let mut own: Vec<Reclaim<(u32, PackId)>> = Vec::new();
     for &(key, own_claim, _) in &claimed {
         if !own_claim {
             continue;
@@ -1738,9 +1816,9 @@ async fn reconcile_chunk_packs(
         } else {
             DeleteOutcome::NotSent
         };
-        match gc_liveness::claim_fate(outcome) {
-            ClaimFate::Clear => own.push(key),
-            ClaimFate::Keep => stats.claims_kept += 1,
+        match Reclaim::own_claim(key.0, key.1, outcome) {
+            Some(go) => own.push(go),
+            None => stats.claims_kept += 1,
         }
     }
     if !own.is_empty() {
@@ -1764,10 +1842,9 @@ async fn reconcile_chunk_packs(
     // Claims of earlier passes (kept because their DELETE was unconfirmed, or left by a crash) go once their pack is gone and their pass can no
     // longer act (`gc_liveness::stale_claim_reapable`); nothing else removes them. A pack is gone if this pass's DELETE was confirmed or the
     // listing at the start of the pass did not have it. A claim that cannot be removed stays, counted and logged at error.
-    let reapable: Vec<(u32, PackId, u64)> = earlier_claims
+    let reapable: Vec<Reclaim<(u32, PackId, u64)>> = earlier_claims
         .iter()
-        .copied()
-        .filter(|&(c, p, t)| gc_liveness::stale_claim_reapable(deleted_keys.contains(&(c, p)) || !packs.contains_key(&(c, p)), t, now_ms()))
+        .filter_map(|&(c, p, t)| Reclaim::stale_claim(c, p, t, deleted_keys.contains(&(c, p)) || !packs.contains_key(&(c, p)), now_ms()))
         .collect();
     if !reapable.is_empty() {
         let cleared = content_store.clear_stale_claims(&reapable).await;
@@ -1826,7 +1903,14 @@ async fn settle_lease(
     } else {
         match content_store.object_store().get(&lease).await {
             Ok(r) => match r.bytes().await {
-                Ok(b) => parse_lease(&b).1,
+                Ok(b) => match parse_lease(&b) {
+                    Ok(l) => l.1,
+                    Err(e) => {
+                        stats.leases_unreaped += 1;
+                        tracing::error!(prefix = %base, error = %e, "a lone collector lease is corrupt: left in place");
+                        return;
+                    }
+                },
                 Err(e) => {
                     stats.leases_unreaped += 1;
                     tracing::error!(prefix = %base, error = %e, "could not read a lone collector lease");
@@ -2013,11 +2097,11 @@ async fn markers_block(
     pack_id: PackId,
     stats: &mut GcStats,
     reap: bool,
-) -> Result<(bool, Vec<ObjectPath>)> {
+) -> Result<(bool, Vec<Reclaim<ObjectPath>>)> {
     let mut blocking = false;
     let mut reclaim = Vec::new();
     for (key, token) in content_store.list_markers(chunk_idx, pack_id).await? {
-        let reclaimable = match parse_marker_token(&token) {
+        let licence = match parse_marker_token(&token) {
             Some((volume, generation, lease)) => {
                 // Where the holder's stamp is kept is the kernel's call (`stamp_source`): a volume's is its head, a base's its manifest object, and a
                 // bless scratch cache has neither (a base writer: no head, no scratch manifest). A record that exists but does not parse is
@@ -2040,7 +2124,7 @@ async fn markers_block(
                         Ok(Some(r)) => (Some(((r.head().tok >> 64) as u64, r.head().tok as u64)), false),
                         Ok(None) => (None, false),
                         // A head that does not decode is unreadable like an unparsable manifest: it blocks and the pass counts it.
-                        Err(e @ crate::head::Error::Corrupt { .. }) => {
+                        Err(e @ (crate::head::Error::Corrupt { .. } | crate::head::Error::LegacyHead { .. })) => {
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's head does not decode");
                             (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
                         }
@@ -2062,25 +2146,26 @@ async fn markers_block(
                 if stamp.is_none() && matches!(holder, Holder::Base | Holder::Scratch) {
                     stats.markers_held_unpublished += 1;
                 }
-                let reclaimable = !unparsed && gc_liveness::marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms());
-                if reclaimable && reap && holder == Holder::Scratch && let Some(base) = scratch_base_of(&volume) {
+                // The licence to delete the marker is the kernel's verdict ([`Reclaim::marker`]); an unparsed record never licenses.
+                let licence = if unparsed { None } else { Reclaim::marker(key.clone(), stamp, holder, definition, (generation, lease), now_ms()) };
+                if licence.is_some() && reap && holder == Holder::Scratch && let Some(base) = scratch_base_of(&volume) {
                     // The claim goes before the marker. The scratch's token (`scratch_token`, its `.0`) is the claim's.
                     match content_store.drop_base_claim(&format!("bases/{base}"), generation).await {
-                        Ok(_) => true,
+                        Ok(_) => licence,
                         Err(e) => {
                             stats.base_claims_failed += 1;
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the dead bless's claim on its base name could not be deleted");
-                            false
+                            None
                         }
                     }
                 } else {
-                    reclaimable
+                    licence
                 }
             }
-            None => false,
+            None => None,
         };
-        if reclaimable {
-            reclaim.push(key);
+        if let Some(licence) = licence {
+            reclaim.push(licence);
         } else {
             blocking = true;
         }
@@ -2215,26 +2300,38 @@ pub(crate) async fn reap_stale_base_claims_at(content_store: &ContentStore, now_
 /// Delete every head still `Creating` after `CREATING_REAP_MS` (`gc_liveness::creating_head_reapable`: its create died or its rollback delete failed
 /// and was forgotten with its process; a live create is `Live` or rolled back in seconds). The delete is conditional on the version judged
 /// (`HeadRegister::reap_creating`). A head that cannot be read or deleted is counted and left for the next pass; it stays a root meanwhile.
-pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, now: DateTime<Utc>) -> (usize, usize) {
+///
+/// A head's age is the time since a run first saw it at this `(inc, ver)` (`gc_liveness::creating_first_seen`): the store keeps no write time, so
+/// the first sight is kept in the state file (`GcState::creating_seen`), because `glidefs gc` is one run per process and a memory that dies with
+/// it would read every head as just seen. The returned delta carries the first sights to keep and the records to drop. **Axiom** for the liveness
+/// lemma (`lemma_a_recorded_head_is_reaped_by_a_later_run`): the collector keeps running with the same state file.
+pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, state: &GcState, now_ms: u64) -> (usize, usize, GcStateDelta) {
+    let mut delta = GcStateDelta::default();
     let (mut reaped, mut failed) = (0, 0);
-    let Ok(heads) = content_store.heads() else { return (0, 0) };
+    let Ok(heads) = content_store.heads() else { return (0, 0, delta) };
     let names = match heads.names().await {
         Ok(n) => n,
         Err(e) => {
             warn!(error = %e, "the heads could not be listed to find stale Creating ones: retried next pass");
-            return (reaped, failed + 1);
+            return (reaped, failed + 1, delta);
         }
     };
-    // The metadata store keeps no write time (DynamoDB has none), so a head's age is the time since this process first read it `Creating` at this
-    // (inc, ver): never younger than the truth, so a head is reaped late and never early.
-    static FIRST_SEEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<(String, u128, u64), DateTime<Utc>>>> = std::sync::LazyLock::new(Default::default);
+    let prefix = format!("{}/", content_store.base_path());
+    // The keys whose record stays: a head judged `Creating` this run and not reaped, or one this run could not read.
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in names {
+        let key = format!("{prefix}{name}");
         match heads.read(&name).await {
             Ok(Some(r)) if r.head().life == crate::head::HeadLife::Creating => {
                 let (inc, ver) = (r.head().inc, r.head().ver);
-                let first = *FIRST_SEEN.lock().entry((format!("{}/{name}", content_store.base_path()), inc, ver)).or_insert(now);
-                let age_ms = (now - first).num_milliseconds().max(0) as u64;
+                let inc_hex = format!("{inc:032x}");
+                // A record of another incarnation or version is another head's: this one is first seen now.
+                let recorded = state.creating_seen.get(&key).filter(|s| s.inc == inc_hex && s.ver == ver).map(|s| s.at_ms);
+                let first = gc_liveness::creating_first_seen(recorded, now_ms);
+                let age_ms = gc_liveness::creating_age(first, now_ms);
                 if !gc_liveness::creating_head_reapable(true, age_ms) {
+                    delta.creating_seen.push((key.clone(), CreatingSeen { inc: inc_hex, ver, at_ms: first }));
+                    kept.insert(key);
                     continue;
                 }
                 match heads.reap_creating(&name, inc, ver).await {
@@ -2245,6 +2342,8 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, n
                     Ok(false) => {}
                     Err(e) => {
                         warn!(volume = %name, error = %e, "a stale Creating head could not be deleted: retried next pass");
+                        delta.creating_seen.push((key.clone(), CreatingSeen { inc: inc_hex, ver, at_ms: first }));
+                        kept.insert(key);
                         failed += 1;
                     }
                 }
@@ -2252,11 +2351,14 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, n
             Ok(_) => {}
             Err(e) => {
                 warn!(volume = %name, error = %e, "a head could not be read to judge it: retried next pass");
+                kept.insert(key);
                 failed += 1;
             }
         }
     }
-    (reaped, failed)
+    // A record of this prefix whose head is no longer `Creating` (reaped, gone, `Live`, `Purging`) is dropped: the file holds heads still to age.
+    delta.creating_forgotten.extend(state.creating_seen.keys().filter(|k| k.starts_with(&prefix) && !kept.contains(*k)).cloned());
+    (reaped, failed, delta)
 }
 
 /// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
@@ -3057,10 +3159,10 @@ mod tests {
         // The source's snapshot 1 names `captured`; the source then wrote `later` (live manifest only); snapshot 2 names `other_snapshot`.
         let mut at_cut = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         at_cut.append_pack(chunk_idx, PackRef::Chunk(captured), None);
-        content_store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 1, at_cut.serialize().unwrap()).await.unwrap();
+        content_store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 1, at_cut.serialize().unwrap()).await.unwrap();
         let mut at_cut_2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         at_cut_2.append_pack(chunk_idx, PackRef::Chunk(other_snapshot), None);
-        content_store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 2, at_cut_2.serialize().unwrap()).await.unwrap();
+        content_store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 2, at_cut_2.serialize().unwrap()).await.unwrap();
         let mut live = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         live.append_pack(chunk_idx, PackRef::Chunk(captured), None);
         live.append_pack(chunk_idx, PackRef::Chunk(later), None);
@@ -3595,7 +3697,7 @@ mod tests {
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap), None);
         content_store
-            .put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
+            .put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
             .await
             .unwrap();
 
@@ -3941,7 +4043,7 @@ mod tests {
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap_only), None);
         content_store
-            .put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
+            .put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
             .await
             .unwrap();
 
@@ -4005,9 +4107,132 @@ mod tests {
         assert_eq!(cs.list_markers(0, id2).await.unwrap().len(), 1);
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, id2)));
         // The claim stays until its owner drops it; then the key is the content id again.
-        assert!(cs.clear_own_claims(&[(0, pack)], 7).await.failed.is_empty());
+        assert!(cs.clear_own_claims(&[Reclaim::own_claim(0, pack, DeleteOutcome::Confirmed).unwrap()], 7).await.failed.is_empty());
         let (id3, _) = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm3", 1)).await.unwrap();
         assert_eq!(id3, pack);
+    }
+
+    /// `glidefs gc` is one run per process: a `Creating` head (a failed fork's child whose rollback was lost) that run 1 sees must be reaped by a run
+    /// that starts a margin later, which has only the state file to go on. Red under `mut_creating_seen_forgotten` (the shipped in-process memory:
+    /// every run reads the head as just seen, so no run reaps it and the head pins its packs for ever).
+    #[tokio::test]
+    async fn a_creating_head_first_seen_by_one_run_is_reaped_by_a_later_one() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gc-state.json");
+        let margin = gc_liveness::CREATING_REAP_MS;
+        let t0 = 5_000_000u64;
+        // Run 1: a fresh process, no state file. The head is first seen now: not reaped, recorded.
+        let mut state = GcState::load(&file).unwrap();
+        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0).await;
+        assert_eq!((reaped, failed), (0, 0), "no head is reaped on first sight");
+        state.apply_delta(delta);
+        state.save(&file).unwrap();
+        // Run 2: a margin less one millisecond later, in a new process (the state is read from the file again): too young.
+        let mut state = GcState::load(&file).unwrap();
+        assert_eq!(state.creating_seen.len(), 1, "run 1 left a record");
+        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin - 1).await;
+        assert_eq!(reaped, 0, "inside the margin the create may still be running");
+        state.apply_delta(delta);
+        state.save(&file).unwrap();
+        // Run 3: the margin has passed since run 1 first saw it: reaped, and the record goes with the head.
+        let mut state = GcState::load(&file).unwrap();
+        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin).await;
+        assert_eq!((reaped, failed), (1, 0), "a head recorded by an earlier run is reaped once it is a margin old");
+        state.apply_delta(delta);
+        assert!(state.creating_seen.is_empty(), "a reaped head's record is dropped");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_none(), "the head no longer pins its packs");
+    }
+
+    /// Two separate one-shot `glidefs gc` runs (`gc_one_shot`: load the state file, one pass, save it), the only memory they share being the file:
+    /// run 1 first sees the `Creating` head and leaves a record, a dry run reaps nothing and records nothing, run 2 a margin later reaps it. The
+    /// clock is the production one, so "a margin later" is the file's record aged by a margin (what the wall clock would have done). Red under
+    /// `mut_gc_creating_delta_dropped` (run 1 leaves no record) and `mut_gc_state_not_saved` (the file is never written).
+    #[tokio::test]
+    async fn a_creating_head_is_reaped_by_the_second_of_two_one_shot_gc_runs() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd)).with_metastore(Some(Arc::clone(&meta)));
+        cs.put_chunk_pack(0, 0x1111, vec![0u8; 100]).await.unwrap();
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gc-state.json");
+        let key = format!("{}/child", cs.base_path());
+        let run = |dry_run: bool| {
+            let (s3, meta, cd, file) = (Arc::clone(&s3), Arc::clone(&meta), Arc::clone(&cd), file.clone());
+            async move {
+                gc_one_shot(&file, &s3, "test", Duration::from_secs(3600), 100, dry_run, None, Some(&meta), &[], &cd, &test_collector()).await.unwrap()
+            }
+        };
+        let creating_seen = || GcState::load(&file).unwrap().creating_seen;
+
+        // A dry run first: no head is reaped and no first sight is kept.
+        let stats = run(true).await;
+        assert_eq!(stats.creating_heads_reaped, 0);
+        assert!(creating_seen().is_empty(), "a dry run records no first sight");
+
+        // Run 1: first sight. Not reaped, and the file carries the record to the next process.
+        let stats = run(false).await;
+        assert_eq!(stats.creating_heads_reaped, 0, "no head is reaped on first sight");
+        let seen = creating_seen();
+        assert_eq!(seen.len(), 1, "run 1 left its first sight in the state file");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_some());
+
+        // Time passes: the margin since run 1 saw it (the record, written back by the file, is what a later process measures from).
+        let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let at = doc["creating_seen"][&key]["at_ms"].as_u64().unwrap();
+        doc["creating_seen"][&key]["at_ms"] = serde_json::json!(at - gc_liveness::CREATING_REAP_MS);
+        std::fs::write(&file, serde_json::to_string(&doc).unwrap()).unwrap();
+
+        // A dry run past the margin reaps nothing and leaves the record as it was.
+        let stats = run(true).await;
+        assert_eq!(stats.creating_heads_reaped, 0, "a dry run reaps no head");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_some(), "the head stands after a dry run");
+        assert_eq!(creating_seen()[&key].at_ms, at - gc_liveness::CREATING_REAP_MS, "a dry run leaves the record as it found it");
+
+        // Run 2, a new process: the record is old enough, the head is reaped, and its record goes with it.
+        let stats = run(false).await;
+        assert_eq!((stats.creating_heads_reaped, stats.creating_heads_failed), (1, 0), "the second run reaps what the first saw");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_none(), "the head no longer pins its packs");
+        assert!(creating_seen().is_empty(), "a reaped head's record is dropped from the file");
+    }
+
+    /// A head written since it was recorded (another version) or created anew is another head: its age starts again, and a head that went `Live` drops its record.
+    #[tokio::test]
+    async fn a_changed_creating_head_restarts_its_age_and_a_live_one_drops_its_record() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let margin = gc_liveness::CREATING_REAP_MS;
+        let mut state = GcState::default();
+        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000).await;
+        state.apply_delta(delta);
+        // A record that names another version of the head is not this head's: it is first seen at the later run, not reaped by the old record.
+        let key = format!("{}/child", cs.base_path());
+        state.creating_seen.get_mut(&key).unwrap().ver += 1;
+        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000 + margin).await;
+        assert_eq!(reaped, 0, "a record of another version does not age this head");
+        state.apply_delta(delta);
+        assert_eq!(state.creating_seen[&key].at_ms, 1_000 + margin, "the head's age starts at the run that saw this version");
+        // A record whose head is gone is dropped.
+        state.creating_seen.insert(format!("{}/ghost", cs.base_path()), CreatingSeen { inc: "0".repeat(32), ver: 1, at_ms: 1 });
+        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 2_000 + margin).await;
+        state.apply_delta(delta);
+        assert!(!state.creating_seen.contains_key(&format!("{}/ghost", cs.base_path())), "a record with no head is dropped");
+        assert!(state.creating_seen.contains_key(&key), "the child's record stays");
     }
 
     /// The marker blocks the delete at grace ZERO, and goes once the manifest naming the pack is published (`delete_decision`); red under
@@ -4490,7 +4715,8 @@ mod tests {
         let pack: PackId = 0x4040404040404040;
         // The pack is unnamed and was marked dead 25 h ago; the grace is the default 24 h.
         cs.stream_chunk_pack(0, pack, one_block_pack(10), 4096, &owner("vm9", 1)).await.unwrap();
-        let markers: Vec<ObjectPath> = cs.list_markers(0, pack).await.unwrap().into_iter().map(|(k, _)| k).collect();
+        // The upload's own markers, licensed as a superseded holder's (a newer stamp on the volume): they go so the pack's first pass sees none.
+        let markers: Vec<Reclaim<ObjectPath>> = cs.list_markers(0, pack).await.unwrap().into_iter().filter_map(|(k, _)| Reclaim::marker(k, Some((9, 9)), Holder::Volume, Def::Found, (1, 1), now_ms())).collect();
         assert!(cs.delete_reclaimable_markers(&markers).await.is_empty());
         let mut state = new_gc_state_for_test();
         let grace = Duration::from_secs(24 * 3600);
@@ -4686,6 +4912,46 @@ mod tests {
         assert_eq!((stats.base_claims_reaped, stats.base_claims_failed), (1, 0));
         assert!(cs.get_bless_slot("bases/dead").await.unwrap().is_none());
         assert!(cs.get_bless_slot("bases/live").await.unwrap().is_some());
+    }
+
+    /// The operator's abandon runs only when no collector pass can still act: a lease that has not expired (by the margin) fails it before it
+    /// deletes anything (the claim and the marker stay); once the lease is past, the same call goes through. Red under `mut_abandon_ignores_lease`.
+    #[tokio::test]
+    async fn an_abandon_refuses_while_a_collector_lease_stands() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        let lease = ObjectPath::from("test/exports/vm1/gc.lease");
+        s3.put(&lease, format!("7 {}", now_ms() + 600_000).into()).await.unwrap();
+        let err = abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("a live lease refuses the abandon");
+        assert!(err.to_string().contains("lease has not expired"), "{err:#}");
+        assert!(cs.get_bless_slot("bases/x").await.unwrap().is_some(), "nothing was deleted");
+        // Expired, but inside the reap margin: a step may have started before the expiry, so still refused.
+        s3.put(&lease, format!("7 {}", now_ms() - 60_000).into()).await.unwrap();
+        abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("inside the margin");
+        s3.put(&lease, format!("7 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1).into()).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "an expired lease licenses it");
+        assert!(cs.get_bless_slot("bases/x").await.unwrap().is_none());
+    }
+
+    /// BUG 28: an empty or garbled `gc.lease` parsed as `(0, 0)` (expired), so the abandon deleted markers while a collector might be live.
+    /// An unparseable lease now fails the call before anything is deleted; the legacy `{token}` form still reads as expired.
+    #[tokio::test]
+    async fn bug_repro_abandon_refuses_a_corrupt_lease() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        let lease = ObjectPath::from("test/exports/vm1/gc.lease");
+        for bad in ["", "garbage", "7 soon", "7 1 2"] {
+            s3.put(&lease, bad.to_string().into()).await.unwrap();
+            let err = abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("a corrupt lease refuses");
+            assert!(format!("{err:#}").contains("lease"), "{bad:?}: {err:#}");
+            assert!(cs.get_bless_slot("bases/x").await.unwrap().is_some(), "{bad:?}: nothing was deleted");
+        }
+        s3.put(&lease, "7".to_string().into()).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "the legacy `{{token}}` lease is expired");
     }
 
     /// The operator's abandon deletes the claim `If-Match` on the version it read: a base that lands between the read and the delete is not the claim,
@@ -5160,7 +5426,7 @@ mod tests {
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         snap.append_pack(0, PackRef::Chunk(pack), None);
-        cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, snap.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, snap.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
@@ -5202,7 +5468,7 @@ mod tests {
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
         let gets = faulty.gets.lock().unwrap().clone();

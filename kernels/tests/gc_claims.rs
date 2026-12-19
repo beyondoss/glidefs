@@ -2,7 +2,7 @@
 //! collector still holds an unchecked decision to delete), and a marker whose holder cannot publish is reclaimed when a newer holder took the
 //! volume or the store answered the volume's definition absent. Red under `mut_clears_stale_claim` and `mut_marker_never_reclaimed`.
 use glidefs_kernels::gc_liveness::{
-    claim_removable, creating_head_reapable, holder_of, marker_reclaimable, marker_reclaimable_at, scratch_marker_expired, stamp_source, Def, Holder, StampSource, REAP_MARGIN_MS,
+    claim_removable, creating_age, creating_first_seen, creating_head_reapable, holder_of, marker_reclaimable, marker_reclaimable_at, scratch_marker_expired, stamp_source, Def, Holder, StampSource, REAP_MARGIN_MS,
     SCRATCH_MARKER_TTL_MS, CREATING_REAP_MS,
 };
 
@@ -114,4 +114,81 @@ fn only_a_stale_creating_head_is_reaped() {
     assert!(!creating_head_reapable(true, CREATING_REAP_MS - 1));
     assert!(creating_head_reapable(true, CREATING_REAP_MS));
     assert!(!creating_head_reapable(false, CREATING_REAP_MS * 100), "a Live or Purging head is never reaped");
+}
+
+/// Red under `mut_creating_seen_forgotten`: a head a run first saw at `t` is first seen at `t` by every later run, so its age grows across runs
+/// and it is reaped at `t + CREATING_REAP_MS`, never before; a head no run recorded is first seen now (age 0, not reaped on first sight).
+#[test]
+fn a_creating_head_first_seen_by_one_run_ages_in_the_next() {
+    let t = 1_000_000;
+    for now in [t, t + 1, t + CREATING_REAP_MS - 1, t + CREATING_REAP_MS, t + CREATING_REAP_MS * 10] {
+        let first = creating_first_seen(Some(t), now);
+        assert_eq!(first, t, "the recorded first sight stands at {now}");
+        assert_eq!(creating_head_reapable(true, creating_age(first, now)), now >= t + CREATING_REAP_MS, "at {now}");
+    }
+    let unseen = creating_first_seen(None, t);
+    assert_eq!(unseen, t);
+    assert!(!creating_head_reapable(true, creating_age(unseen, t)), "no head is reaped on first sight");
+    assert_eq!(creating_age(t + 5, t), 0, "a clock that stepped back reads as just seen");
+}
+
+/// The upload's pack-id retry is the attempts kernel's: a writer that finds every id it tries claimed uploads exactly `bound(PackId)` ids and then
+/// gives up (never more), and at each step `upload_verdict` and `next_try` say the same. Red under `mut_attempts_off_by_one` and
+/// `mut_attempts_unbounded` (the loop's end is the kernel's).
+#[test]
+fn a_writer_whose_every_pack_id_is_claimed_tries_the_bound_and_gives_up() {
+    use glidefs_kernels::attempts::{bound, next_try, Next, Site};
+    use glidefs_kernels::gc_liveness::{upload_verdict, Slot, UploadVerdict};
+    let max = bound(Site::PackId);
+    let mut ids = 0;
+    let mut attempt = 0;
+    loop {
+        ids += 1;
+        let verdict = upload_verdict(Slot::Claimed, attempt, max);
+        assert_eq!(verdict == UploadVerdict::FreshId, next_try(Site::PackId, attempt + 1, true) == Next::Again, "attempt {attempt}");
+        match verdict {
+            UploadVerdict::FreshId => attempt += 1,
+            UploadVerdict::GiveUp => break,
+            UploadVerdict::Proceed => panic!("a claimed key is never proceeded on"),
+        }
+        assert!(ids <= max + 2, "the loop must end");
+    }
+    assert_eq!(ids, max, "one upload per id the kernel allows");
+    assert_eq!(upload_verdict(Slot::Free, 0, max), UploadVerdict::Proceed);
+}
+
+/// Every licence to delete is minted only on the kernel's verdict on its key: a pack decided `Release`, a claim whose DELETE may still land, a
+/// claim of a pass that can still act, a marker whose holder can still publish and a layer decided `Release` get none. Red under
+/// `mut_reclaim_unjudged` (each mint licenses whatever it is asked about).
+#[test]
+fn a_licence_to_delete_is_minted_only_on_the_kernels_verdict() {
+    use glidefs_kernels::gc_liveness::{DeleteOutcome, FinalAction, Reclaim};
+    let packs = Reclaim::packs(&[(0, 1, FinalAction::Delete), (0, 2, FinalAction::Release), (3, 4, FinalAction::Delete)]).unwrap();
+    assert_eq!(packs.iter().map(|r| *r.key()).collect::<Vec<_>>(), vec![(0, 1), (3, 4)], "only the packs decided Delete");
+    assert!(Reclaim::packs(&[(0, 2, FinalAction::Release)]).is_none(), "no pack decided Delete: no licence");
+    assert!(Reclaim::own_claim(0, 1, DeleteOutcome::Confirmed).is_some());
+    assert!(Reclaim::own_claim(0, 1, DeleteOutcome::NotSent).is_some(), "nothing was sent: the claim goes");
+    assert!(Reclaim::own_claim(0, 1, DeleteOutcome::Unconfirmed).is_none(), "a DELETE that may still land keeps the claim");
+    let (gone, now) = (true, 10_000_000_000_000u64);
+    let (old, fresh) = (1u64 << 16, now << 16); // a token is its issue time in ms, shifted
+    assert!(Reclaim::stale_claim(0, 1, old, !gone, now).is_none(), "the pack still stands");
+    assert!(Reclaim::stale_claim(0, 1, fresh, gone, now).is_none(), "its pass can still act");
+    assert!(Reclaim::stale_claim(0, 1, old, gone, now).is_some());
+    assert!(Reclaim::marker("m", None, Holder::Volume, Def::Found, (1, 0), 0).is_none(), "the volume exists: its holder may yet publish");
+    assert!(Reclaim::marker("m", None, Holder::Volume, Def::Absent, (1, 0), 0).is_some(), "the volume is gone");
+    assert!(Reclaim::layer("l", FinalAction::Release).is_none());
+    assert_eq!(Reclaim::layer("l", FinalAction::Delete).map(|r| *r.key()), Some("l"));
+}
+
+/// The operator's abandon is licensed only when no collector pass can still act: a lease that has not expired by the margin refuses it (and so does
+/// an implausible expiry); no lease at all, or only expired ones, license it. Red under `mut_abandon_ignores_lease`.
+#[test]
+fn an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on() {
+    use glidefs_kernels::gc_liveness::Quiet;
+    let now = 10_000_000_000_000u64;
+    assert!(Quiet::after_leases(&[], now).is_some(), "no lease: no collector holds one");
+    assert!(Quiet::after_leases(&[now - REAP_MARGIN_MS, 1], now).is_some(), "expired by the margin");
+    assert!(Quiet::after_leases(&[now - REAP_MARGIN_MS + 1], now).is_none(), "expired, but a step may have started before it");
+    assert!(Quiet::after_leases(&[1, now + 60_000], now).is_none(), "one live lease refuses");
+    assert!(Quiet::after_leases(&[u64::MAX], now).is_none(), "a lease that never expires");
 }

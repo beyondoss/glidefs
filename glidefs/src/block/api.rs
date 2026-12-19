@@ -209,6 +209,8 @@ pub struct HeadRow {
     pub class: String,
     /// Something was committed, cut or indexed under it.
     pub written: bool,
+    /// Cache losses an operator accepted for the volume (`POST /api/exports/{name}/rollback`); a consumer that must not trust older state keys on it.
+    pub rollbacks: u64,
 }
 
 /// Response for list exports.
@@ -479,6 +481,7 @@ fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
         RouterError::PurgeRunning(_) => error_response(StatusCode::GONE, &format!("lineage_lost: a purge of '{name}' is running")),
         RouterError::ExportNotFound(_) => error_response(StatusCode::NOT_FOUND, &format!("Export '{name}' not found")),
         RouterError::InvalidExportName(_) => error_response(StatusCode::BAD_REQUEST, &format!("Invalid export name '{name}'")),
+        e @ RouterError::Cache(CacheError::CacheLost { .. }) => error_response(StatusCode::CONFLICT, &format!("cache_lost: {e}")),
         e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -926,6 +929,9 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::LineageLost { .. }) => {
             error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
         }
+        // 409: the head holds a writer mark this node's cache does not own (bug 22): acknowledged writes may be unpublished. Typed, so instd and the operator
+        // never read the text of a 500; `POST /api/exports/{name}/rollback` accepts the loss.
+        Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => error_response(StatusCode::CONFLICT, &format!("cache_lost: {e}")),
         // 409: a head of another definition stands at the name (T4.2): a different volume under the same id.
         Err(e @ RouterError::NameExists(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: the name's own head is claimed by a purge that ends within its retry (T4.2).
@@ -1149,6 +1155,7 @@ where
                                     }
                                     .to_string(),
                                     written: h.written,
+                                    rollbacks: h.rollbacks,
                                 })
                                 .collect(),
                         },
@@ -1417,6 +1424,20 @@ where
                     ),
                 ),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        }
+
+        // POST /api/exports/{name}/rollback?pool=&inc= - accept a cache loss (bug 22). An attach refused `cache_lost` found the volume's head marked by a
+        // writer whose cache is gone: its acknowledged writes are unpublished. This clears the mark (one CAS, idempotent) and counts the acceptance; the next
+        // attach proceeds from the last published head.
+        (Method::POST, ["api", "exports", name, "rollback"]) => {
+            let Some((pool, _)) = record.clone() else {
+                return Ok(error_response(StatusCode::BAD_REQUEST, "missing_pool: a rollback names the pool of the volume's record"));
+            };
+            match router.rollback_export(name, &pool).await {
+                Ok((rollbacks, cleared)) => json_response(StatusCode::OK, &serde_json::json!({ "name": name, "rollbacks": rollbacks, "rolled_back": cleared })),
+                Err(e @ RouterError::StillAttached(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
+                Err(e) => record_error(name, e),
             }
         }
 
@@ -2894,6 +2915,8 @@ mod tests {
         // Node B (the new owner) takes the volume at generation 6.
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -2942,6 +2965,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(&node_b, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let cs = crate::block::content_store::ContentStore::new_for_test(Arc::clone(&shared), "test/exports/vol1");
@@ -2991,6 +3016,8 @@ mod tests {
         // Node B attaches with a STALE generation 4 → fenced (409), no clobber.
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -3085,6 +3112,8 @@ mod tests {
         // revision advances to 2 → the fresher incarnation seizes the volume.
         let temp_b = TempDir::new().unwrap();
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         let resp = request(
             &node_b,
             Method::PUT,
@@ -3429,7 +3458,7 @@ mod tests {
     /// byte for byte the same): a change to a field is red here and there.
     #[test]
     fn the_heads_response_wire_shape_is_pinned() {
-        const FIXTURE: &str = r#"{"heads":[{"name":"vm-1","inc":"000000000000000000000000000000ab","ver":7,"life":"live","holder":"1:7","class":"instance","written":true}]}"#;
+        const FIXTURE: &str = r#"{"heads":[{"name":"vm-1","inc":"000000000000000000000000000000ab","ver":7,"life":"live","holder":"1:7","class":"instance","written":true,"rollbacks":0}]}"#;
         let parsed: HeadsResponse = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), FIXTURE);
     }
@@ -4108,6 +4137,8 @@ mod tests {
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
         assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
         let before: Vec<String> = shared.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         let refused = crate::head::tag_fenced_total();
@@ -4623,7 +4654,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT, "a re-attach keeps the stamp, so the lower token is fenced");
         // At the owning generation it is granted.
         let resp = request(&router, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
-        assert!(resp.status().is_success(), "{}", resp.status());
+        let st = resp.status();
+        assert!(st.is_success(), "{st} {}", body_json(resp).await);
     }
 
     #[tokio::test]
@@ -5033,6 +5065,8 @@ mod tests {
         // is blank and costs no request: no index entry is read.
         let temp2 = TempDir::new().unwrap();
         let router2 = create_test_router_with_store(&temp2, store.clone()).await;
+        // The child was born with its writer mark and this node leaves it cleanly (bug 23), so the other node's attach proceeds.
+        router.detach_export("fork1").await.unwrap();
         store.reset();
         let q = attach_q(&router2, "fork1", "base").await;
         let resp = request(&router2, Method::PUT, &format!("/api/exports/fork1?{q}"), Some(r#"{"size_gb": 0.01}"#)).await;
@@ -5155,6 +5189,8 @@ mod tests {
 
         // The fence is unchanged: a node attaching the name with a lower token is refused, the same token is granted.
         let router2 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        // The child was born with its writer mark and this node leaves it cleanly (bug 23), so the other node's attach proceeds.
+        router.detach_export("box1").await.unwrap();
         let q = attach_q(&router2, "box1", "base").await;
         let resp = request(&router2, Method::PUT, &format!("/api/exports/box1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 9}"#)).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "an older token attaches a volume held by (2,1)");
@@ -5650,6 +5686,8 @@ mod tests {
         got.push(("attach on another node: boot prefetch", pre));
         assert_eq!(request(&a, Method::PUT, "/api/exports/held", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await.status(), StatusCode::CREATED);
         let inc = inc_hex(a.head_incarnation("held", "held").await.unwrap().unwrap());
+        // The holder never drained and its cache is on another node: the operator accepts its loss first (bug 22), outside the measured request.
+        b.rollback_export("held", "held").await.unwrap();
         store.reset();
         let resp = request(&b, Method::PUT, &format!("/api/exports/held?{}", q("held", &inc)), Some(at)).await;
         assert!(resp.status().is_success(), "{}", store.table());
@@ -5797,6 +5835,8 @@ mod tests {
     /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     /// T1.9 (the base's manifest inside its entry) moved "create from a base" and "ephemeral: create from a base" from GET 2 to GET 1: the entry is the one read
     /// (with the boot-set's prefetch line a create from a base is 2 GETs, the design's R2).
+    /// Reattach from the tag is one PUT dearer (bug 22): the attach's seize carries the writer mark (`FreshEvent::Seize { mark }`), where an equal token from
+    /// the same holder used to write nothing. A detach of a head with no mark costs no request (`HeadHandle::clear_mark` reads the version it owns).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
@@ -5807,8 +5847,8 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
-        ("churn: reattach from the tag", (1, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
+        ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
@@ -5822,8 +5862,8 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
-        ("churn: reattach from the tag", (1, 0, 0, 0, 0, 0)),
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
+        ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
@@ -5988,6 +6028,8 @@ mod tests {
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         let put = |g: u32| format!(r#"{{"size_gb": 0.01, "generation": {g}}}"#);
         assert_eq!(request(&node_a, Method::PUT, "/api/exports/vol1", Some(&put(5))).await.status(), StatusCode::CREATED);
+        // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
+        node_b.rollback_export("vol1", "vol1").await.unwrap();
         assert_eq!(request(&node_b, Method::PUT, "/api/exports/vol1", Some(&put(6))).await.status(), StatusCode::CREATED);
         let resp = request(&node_a, Method::DELETE, "/api/exports/vol1?purge=true&generation=5&lease_revision=0", None).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT, "a purge on a held version that moved is refused");

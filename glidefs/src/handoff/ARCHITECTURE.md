@@ -38,11 +38,16 @@ SERVING                                   not started
    │
    ├── PREDS_DEAD ───────────────────────────►│   TAKING OVER:
    │                                          │     replay_wal_tail()
+   │                                          │     hold_gates() (before any device is up)
    │                                          │     recover_devices_by_id()
    │                                          │       START_USER_RECOVERY ioctl
    │                                          │       FETCH_REQ per tag (×64 parallel)
    │                                          │       END_USER_RECOVERY ioctl
-   │   ◄── ALIVE {recovered_count} ───────────┤
+   │   ◄── ALIVE {recovered_count} ───────────┤   (every recovered device's write gate and
+   │                                          │    the flush gates stay HELD: no write is
+   │                                          │    admitted, so none acknowledged)
+   ├── COMMIT ───────────────────────────────►│   release_gates(true); reopen_caches(true)
+   │   (P never revives from here)            │   SERVING
    │
    ├── set_all_caches_freeze(false)
 DEAD (exit 0)                            set_freeze_in_progress(false)
@@ -70,6 +75,8 @@ DEAD (exit 0)                            set_freeze_in_progress(false)
 ### One writer through a handoff (`handoff_phase`, theorem W)
 
 Per export the predecessor's gate is `Serving`, `Frozen` (the freeze began: no write admitted, admitted ones may be in flight) or `Cut` (frozen with nothing in flight). The successor replays the WAL tail only after PREDS_DEAD, which is sent only after every handler answered `cut`; so a replaying successor means the predecessor admits no write and has none in flight (`thm_one_writer_through_a_handoff`). Every failure past the freeze (the CUTOVER send, the cutover step, the PREDS_DEAD send, and a socket error, ALIVE timeout or Abort after it) goes through `abort_after_freeze`: it kills and reaps the successor (the kill is retried for 10 s, with a final check), then does what `handoff_phase::abort_verdict` and `gate_after` say, proven in Verus. `Serve` (CUTOVER never left, so the devices are untouched): reopen the gates. `Revive` (the devices were cut over and the successor is reaped): recover the devices with the gates still cut (a write to a recovered device waits at the gate), and reopen them only once the revival succeeded and brought back every device the predecessor held at the freeze (`handoff_phase::revival_complete`: a missing device, a partial revival, is `NotServed` for every export, naming the missing devices; all gates stay cut because the daemon exits for operator action and a restart replays the WAL of every export). `NotServed` (PREDS_DEAD may have left and the successor could not be reaped, or the revival failed): the gates stay cut and the outcome is `HandoffOutcome::NotServed`. At the end of a handoff the caches' flush gates reopen only where `handoff_phase::end_reopens` says: after an abort or a revival, never after `Succeeded` (the successor owns the WAL and the store token; the predecessor only exits) or `NotServed` (`thm_a_predecessor_reopens_no_gate_while_a_successor_owns_the_wal`). The handler gates reopen only through `gate_after`, so the proven decision is the only source of the gate's state (`thm_after_a_failure_the_gates_open_only_with_preds_dead_unsent_or_the_successor_reaped_and_the_devices_served`). That a successor that never got CUTOVER cannot write rests on `successor.rs` (it replays and serves only after PREDS_DEAD, which is not sent on a CUTOVER failure). The daemon reports `NotServed` truthfully (the control-socket verdict says the devices are not served), skips the drain and exits non-zero.
+
+**The successor acknowledges no write before the predecessor commits (FINDING-1).** The successor recovers the devices before it sends ALIVE, and the guest's writes reach a recovered device at once. It used to admit them: if it then failed (a crash, an error, the predecessor's ALIVE wait expiring) the predecessor reaped it and revived from its own state, which lacks the entries the successor appended and the head it advanced, so writes the guest saw acknowledged were lost. Now `CrhStrategy::successor_takeover` calls `hold_gates` (`handoff_phase::succ_hold`: every handler's gate `Frozen`, a write waits at it) before `recover_handoff_devices`; `run_successor` sends ALIVE and waits for COMMIT (`HandoffTimeouts::commit_wait`, 30 s); the predecessor, once it received ALIVE, sends COMMIT and reports `Succeeded` (it never revives from there); the successor then `release_gates(true)` (`succ_release`) and `server.rs` reopens its caches (the flush gates, so no PUT before COMMIT either). A COMMIT that does not arrive (timeout, EOF, Abort) leaves the gates held and the successor exits. A COMMIT whose send fails is `Failed::CommitSend`: the predecessor reaps the successor and revives exactly as after a failed ALIVE, with no acknowledged write to lose (`thm_a_successor_acknowledges_no_write_before_the_predecessor_commits`: a successor that admitted a write has a predecessor that sent COMMIT, so it never resumed and its gates are cut; liveness partner `lemma_a_fair_commit_then_release_reaches_a_write`: a run over the environment's events under the named axiom **FA-commit-delivered** (`steady`: the successor lives and the predecessor does not revive while the wait lasts; `fair_commit`: the COMMIT, once ALIVE arrived, is sent, delivered and received), ranking `succ_rank`). The environment axiom **E-seqpacket-atomic**: `send` on a connected `SOCK_SEQPACKET` queues the whole datagram and returns `Ok`, or queues nothing and returns `Err`, so a COMMIT whose send returned `Err` was not delivered and no acknowledgement by the successor can land in the window between a delivered COMMIT and the predecessor's kill (`predecessor.rs::send_one`; the model's `commit_err_after_delivery` takes the impossible step anyway and shows H1 holds, but does not cover that window). The serving path takes a go-ahead: `HandoffCoordinator::release_gates` returns `CommitGoAhead` (`handoff_phase::serve_token` of `commit_wait`) only when COMMIT arrived, `TakeoverResult` carries it and `reopen_caches_after_commit` takes it. A wait that ends without COMMIT is `successor::await_commit`'s `Err` (tested: timeout, EOF, Abort, a wrong message, every gate stays held): it returns out of `run_server_as_successor` and `main`, the process exits and the kernel quiesces the ublk devices the successor recovered (user-recovery mode: they wait for the predecessor's revival or a restart's recovery); that exit is the cleanup, not an explicit device release. Why not replay the WAL tail in the revival instead: the successor may also have advanced the store's head and its caches, so the predecessor would have to rebuild its cache and manifest as a takeover does; the hold costs one message and one gate transition, and the revival stays what it was. Cost: guest writes wait from the recovery to COMMIT, one round trip inside the existing stall (the predecessor sends COMMIT as soon as ALIVE arrives). Protocol version 4 (a v3 peer aborts the handoff with `VersionMismatch`; the first handoff to this release is a cold restart). Model: `models/src/handoff.rs` (`mut_h_succ_serves_today` is the code before the fix, red).
 
 An ALIVE timeout no longer leaves a slow successor replaying beside the revived predecessor. A zero-copy write counts as in flight while it holds the data file's rotation gate (`BlockHandler::cut_for_handoff`); the zero-copy entries check the gate under that guard. A freeze that cannot cut within 30 s fails (Abort(FreezeFailed), gates reopen); it never proceeds past a flush in flight.
 
@@ -221,6 +228,7 @@ SERVING
    ├── timeout ────────────────────────► revive; unfreeze; RevivedFromFailedHandoff
    ├── recv Abort ─────────────────────► revive; unfreeze; RevivedFromFailedHandoff
    ├── recv Alive{recovered_count}
+   ├── send Commit ── failure ─────────► reap; revive; unfreeze; RevivedFromFailedHandoff
    │
    ├── set_all_caches_freeze(false)
 DEAD (exit 0)                        Succeeded
@@ -238,7 +246,8 @@ DEAD (exit 0)                        Succeeded
 | FROZEN | freeze_all OK | FROZEN | — | Cutover sent; `predecessor_cutover()` drops UblkServer → QUIESCED |
 | FROZEN | freeze fails | SERVING | — | Abort(FreezeFailed); `unfreeze_all()` |
 | FROZEN | cutover fails | SERVING | — | `revive_after_failed_handoff()` + unfreeze |
-| WAITING_ALIVE | recv Alive | DEAD | — | `set_all_caches_freeze(false)`; exit 0 |
+| WAITING_ALIVE | recv Alive | DEAD | COMMIT delivered | COMMIT sent (the successor releases its gates), `set_all_caches_freeze(false)`; exit 0 |
+| WAITING_ALIVE | recv Alive, COMMIT send fails | SERVING | — | `Failed::CommitSend`: reap, `revive_after_failed_handoff()` + unfreeze; RevivedFromFailedHandoff (the successor held its gates: it acknowledged nothing) |
 | WAITING_ALIVE | error / timeout / Abort | SERVING | — | `revive_after_failed_handoff()` + unfreeze; RevivedFromFailedHandoff |
 
 ### Successor
@@ -321,7 +330,7 @@ Between S's WARMING-time `WriteCache::open` and P's `PredsDead`, P continues app
 
 **What the handoff protocol checks (aborts if invalid):**
 
-- Protocol version must be exactly `PROTOCOL_VERSION = 3` (both directions)
+- Protocol version must be exactly `PROTOCOL_VERSION = 4` (both directions)
 - Negotiated capabilities must include at least one common strategy
 - Successor's warmed router must contain every export named in `ExportSnapshot`
 - A contended WAL slot must belong to the passive successor’s direct parent
@@ -361,6 +370,7 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | `HandoffTimeouts.ready_wait` | 180 s | Max time P waits for READY after HelloAck. Combined with `warming` for the outer connect timeout. |
 | `HandoffTimeouts.cutover_wait` | 30 s | Max time S waits for CUTOVER after READY, and for PREDS_DEAD after CUTOVER. |
 | `HandoffTimeouts.alive_wait` | 60 s | Max time P waits for ALIVE after PREDS_DEAD before triggering revival. Set generously to absorb slow device recovery at high cardinality. |
+| `HandoffTimeouts.commit_wait` | 30 s | Max time S waits for COMMIT after sending ALIVE; on expiry S exits with its gates held and P (which never got to send COMMIT) revives. |
 | `RECV_BUF_BYTES` | 64 KiB | Receive buffer per message. Limits effective max exports to ~1,000 (60 bytes/export). Hardcoded. |
 | Handoff socket path | `/run/glidefs/handoff.sock` | `AF_UNIX SOCK_SEQPACKET` socket for the two-process protocol. Configurable via CLI `--handoff-socket`. |
 | CTL socket path | `/run/glidefs/handoff.ctl.sock` | Byte-command socket for triggering handoff without SIGHUP. |
@@ -378,8 +388,10 @@ The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned b
 | S sends Abort(WarmingFailed) | P receives Abort, returns Aborted; freeze cleared | Predecessor stays SERVING; inspect successor logs |
 | `freeze_all()` fails (WAL fsync error) | P sends Abort(FreezeFailed), calls `unfreeze_all()` | Predecessor stays SERVING; investigate WAL/disk |
 | Predecessor cutover fails | P detects error; calls `revive_after_failed_handoff()`; `unfreeze_all()` | `RevivedFromFailedHandoff` — brief stall, no I/O errors if revival succeeds |
-| S crashes after PREDS_DEAD (before ALIVE) | Socket EOF; P calls `revive_after_failed_handoff()` + unfreeze | `RevivedFromFailedHandoff` — P reattaches QUIESCED devices and resumes |
+| S crashes after PREDS_DEAD (before ALIVE or COMMIT) | Socket EOF; P calls `revive_after_failed_handoff()` + unfreeze | `RevivedFromFailedHandoff` — P reattaches QUIESCED devices and resumes |
 | ALIVE timeout (S hung in recovery) | alive_wait (60 s) expires; P kills and reaps S, reopens the gates, then calls `revive_after_failed_handoff()` | Same as above; S is dead before P serves again |
+| COMMIT send fails after ALIVE | `Failed::CommitSend`: P reaps S, revives, unfreezes; S held every gate, so it acknowledged no write | `RevivedFromFailedHandoff`, no write lost |
+| No COMMIT reaches S (P died or hung after ALIVE) | `commit_wait` expires or EOF: S keeps its gates held and exits | Nothing is served until the supervisor's cold restart replays the WALs |
 | `revive_after_failed_handoff()` fails, or S cannot be reaped after PREDS_DEAD | `NotServed`: gates stay cut, ERROR log "NOT serving its devices", control-socket verdict `F...`, daemon exits non-zero | See "After `NotServed`" below |
 | Revival counts a still-LIVE device as missing | `revive_after_failed_handoff` compares the exports' devices with the ones `recover_quiesced_devices` brought back; a device that never went QUIESCED (still live) is not "brought back", so it counts as missing | Fails closed: a false `NotServed` (gates cut, daemon exits for operator action), never a false "serving" |
 | Listener fd count mismatch in HelloAck | S logs warn, uses `InheritedFds::default()` | S calls `bind()` fresh; clients see 1 RST per listener, then reconnect |

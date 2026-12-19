@@ -138,8 +138,8 @@ impl Drop for PackIndexCache {
     }
 }
 
-/// Remove a directory an earlier layout left (`local_files::retired_dirs` named it: the token, not a caller's path, says what goes). A directory that is
-/// not there is gone already (`Ok`); any other failure is returned.
+/// Remove a directory an earlier layout left (`local_files::retired_dir` named it from what a `stat` found: the token, not a caller's path, says what
+/// goes). A directory that is not there is gone already (`Ok`); any other failure is returned.
 fn remove_retired_dir(cache_dir: &Path, retired: &glidefs_kernels::local_files::RetiredDir) -> std::io::Result<()> {
     match std::fs::remove_dir_all(cache_dir.join(retired.dir_name())) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -169,8 +169,14 @@ impl PackIndexCache {
         // block: the 2 GiB default cost 128 fds per cache, so a handful of routers in one
         // process hit EMFILE. FileDevice keeps the whole SSD tier in one file: one fd,
         // whatever the capacity. The v2 directory layout is retired; its blocks are junk.
-        for retired in glidefs_kernels::local_files::retired_dirs() {
-            remove_retired_dir(cache_dir, &retired)?;
+        for name in glidefs_kernels::local_files::retired_names() {
+            let seen = crate::block::local_seen(&cache_dir.join(name));
+            match glidefs_kernels::local_files::retired_dir(name, seen) {
+                Some(retired) => remove_retired_dir(cache_dir, &retired)?,
+                // A path that could not be examined is not known to be gone: the open fails (never opens over an unknown directory).
+                None if seen == glidefs_kernels::local_files::Seen::Unknown => anyhow::bail!("the retired pack-index directory {name} could not be examined"),
+                None => {}
+            }
         }
         let dir = cache_dir.join(glidefs_kernels::local_files::LIVE_PACK_INDEX_DIR);
         std::fs::create_dir_all(&dir)?;
@@ -470,7 +476,7 @@ mod tests {
     }
 
     /// Opening removes the retired v2 layout and nothing else: the live tier's directory (and what sits in it) survives a reopen. Red under
-    /// `mut_retired_dirs_include_live` (the live tier is retired and removed with its contents).
+    /// `mut_retired_dirs_include_live` (the live tier is retired and removed with its contents); `mut_retired_dir_unseen` is red in the kernels test (a directory nothing found is licensed).
     #[tokio::test]
     async fn test_open_removes_the_retired_layout_and_keeps_the_live_tier() {
         let tmp = TempDir::new().unwrap();

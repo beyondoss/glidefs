@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Wire-format version. Bump when adding *non-extensible* changes.
 /// Capability-bit additions (extensible) don't require a bump.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Default handoff socket path. Configurable via CLI / config in case
 /// multiple daemons share a host. This is the `AF_UNIX SOCK_SEQPACKET`
@@ -201,6 +201,11 @@ pub enum HandoffMessage {
     /// listeners accepting. Predecessor exits cleanly after receiving.
     Alive { recovered_count: usize },
 
+    /// Predecessor received ALIVE: it will not revive, and the successor may serve. Until it arrives the successor holds the write gate of
+    /// every device it recovered (`handoff_phase::succ_hold`), so a successor that fails or is reaped after ALIVE has acknowledged no write
+    /// the revived predecessor lacks (FINDING-1). The predecessor reaps and revives only when this was not delivered.
+    Commit,
+
     /// Either side abandoning the handoff. Recipient cleans up and
     /// returns to its prior state (predecessor stays SERVING; successor
     /// exits).
@@ -233,6 +238,8 @@ pub struct HandoffTimeouts {
     /// exceeded, predecessor revives via its own
     /// `recover_quiesced_devices()`.
     pub alive_wait: Duration,
+    /// Max time the successor waits for Commit after sending Alive; it exits (its gates still held) when it does not arrive.
+    pub commit_wait: Duration,
 }
 
 impl Default for HandoffTimeouts {
@@ -242,6 +249,7 @@ impl Default for HandoffTimeouts {
             ready_wait: Duration::from_secs(180),
             cutover_wait: Duration::from_secs(30),
             alive_wait: Duration::from_secs(60),
+            commit_wait: Duration::from_secs(30),
         }
     }
 }
@@ -293,6 +301,7 @@ mod tests {
             HandoffMessage::Cutover,
             HandoffMessage::PredsDead,
             HandoffMessage::Alive { recovered_count: 1 },
+            HandoffMessage::Commit,
             HandoffMessage::Abort(AbortReason::NoCommonStrategy),
             HandoffMessage::StrategyMsg {
                 strategy: "piod".to_string(),

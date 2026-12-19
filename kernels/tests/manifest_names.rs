@@ -43,3 +43,24 @@ fn a_bless_scratch_key_is_not_a_name() {
         assert!(export_name_admitted(n.as_bytes()), "{n}");
     }
 }
+
+/// Red under `mut_sidecar_key_any_name`: a base's sidecar key is minted only for an admitted name, and the key it names is a sidecar the collector and
+/// the lister skip as a non-root, for every kind. A name that is itself a sidecar, a path, empty or a scratch key gets none.
+#[test]
+fn a_sidecar_key_is_minted_only_for_an_admitted_name_and_is_skipped_as_a_root() {
+    use glidefs_kernels::manifest_names::{sidecar_key, Sidecar};
+    for kind in [Sidecar::BootSet, Sidecar::BootSetMeta, Sidecar::Runspec] {
+        for n in ["ubuntu-22.04", "a", "sha256.abc_1"] {
+            let key = sidecar_key(n, kind).unwrap_or_else(|| panic!("{n} is admitted"));
+            let rel = key.rel().strip_prefix("manifests/").expect("under manifests/");
+            assert!(rel.starts_with(&format!("bases/{n}.")), "{rel}");
+            assert!(manifest_sidecar(rel.as_bytes()), "{rel} is skipped as a root");
+            assert!(!manifest_sidecar(format!("bases/{n}").as_bytes()), "the base itself is a root");
+        }
+        for n in ["", "../x", "a/b", "x.boot-set", "x.runspec", "x.boot-set.meta", "x.hot-set", "bless-oci-x", ".hidden", "x y"] {
+            assert!(sidecar_key(n, kind).is_none(), "{n:?} gets no sidecar key");
+        }
+    }
+    let suffixes: Vec<String> = [Sidecar::BootSet, Sidecar::BootSetMeta, Sidecar::Runspec].map(|k| sidecar_key("b", k).unwrap().rel().to_string()).to_vec();
+    assert_eq!(suffixes, ["manifests/bases/b.boot-set", "manifests/bases/b.boot-set.meta", "manifests/bases/b.runspec"]);
+}

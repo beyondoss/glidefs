@@ -11,8 +11,15 @@
 //!   cache flushes its manifest under (red under `mut_oci5_today` too: the same row, one name check).
 //! * [`lemma_an_admitted_name_is_never_skipped_as_a_root`]: an admitted name, bare or under a directory (`bases/`), is not a sidecar.
 //!
-//! Mutation (`scripts/verify-kernels.sh --features mut_oci5_today` must go red): the name check is origin's `validate_export_name` (character
-//! rules only), so a name that ends in a sidecar suffix is admitted and skipped as a root, and a scratch key is admitted.
+//! * [`sidecar_admitted`] and [`SidecarKey`]: which base name a sidecar may be written for. The key is minted only for an admitted name
+//!   ([`sidecar_key`]), and the writer takes the token, so a sidecar PUT cannot name a key no name check passed (`ContentStore::put_sidecar`).
+//!   [`lemma_a_sidecar_key_is_a_sidecar`]: the key of an admitted name ends in its kind's suffix, so [`manifest_sidecar`] skips it as a root;
+//!   liveness [`lemma_an_admitted_name_has_a_sidecar_key`]. Bases are never deleted by design (ARCHITECTURE.md, "Bases are never deleted"), so
+//!   a sidecar has no deleter either: the base it sits beside stays.
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_oci5_today`: the name check is origin's `validate_export_name` (character
+//! rules only), so a name that ends in a sidecar suffix is admitted and skipped as a root, and a scratch key is admitted. `mut_sidecar_key_any_name`:
+//! a sidecar key is minted for any name, `../x` and a name that is itself a sidecar included.
 
 use vstd::prelude::*;
 
@@ -225,6 +232,73 @@ pub fn export_name_admitted(n: &[u8]) -> (ok: bool)
     cfg!(feature = "mut_oci5_today") || (!manifest_sidecar(n) && !bless_scratch_name(n))
 }
 
+/// The sidecars a base carries beside its manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sidecar {
+    BootSet,
+    BootSetMeta,
+    Runspec,
+}
+
+/// The suffix of a base's sidecar of this kind.
+pub open spec fn sidecar_suffix_spec(k: Sidecar) -> Seq<u8> {
+    match k {
+        Sidecar::BootSet => boot_set(),
+        Sidecar::BootSetMeta => boot_set_meta(),
+        Sidecar::Runspec => runspec(),
+    }
+}
+
+/// `manifests/bases/`
+pub open spec fn bases_dir() -> Seq<u8> {
+    seq![98u8, 97u8, 115u8, 101u8, 115u8, 47u8]
+}
+
+/// A sidecar's key relative to `manifests/`: `bases/{name}{suffix}`.
+pub open spec fn sidecar_key_spec(name: Seq<u8>, k: Sidecar) -> Seq<u8> {
+    bases_dir() + name + sidecar_suffix_spec(k)
+}
+
+/// Whether a sidecar may be written for a base of this name: exactly an admitted name. Red under `mut_sidecar_key_any_name`.
+pub fn sidecar_admitted(n: &[u8]) -> (ok: bool)
+    ensures
+        ok == name_ok_spec(n@),
+{
+    export_name_admitted(n) || cfg!(feature = "mut_sidecar_key_any_name")
+}
+
+/// The key of a base's sidecar ends in its kind's suffix, whatever the (admitted or not) name, so [`manifest_sidecar`] skips it as a root.
+pub proof fn lemma_a_sidecar_key_is_a_sidecar(name: Seq<u8>, k: Sidecar)
+    ensures
+        sidecar_spec(sidecar_key_spec(name, k)),
+{
+    let key = sidecar_key_spec(name, k);
+    match k {
+        Sidecar::BootSet => {
+            assert(key.subrange(key.len() - boot_set().len(), key.len() as int) =~= boot_set());
+        }
+        Sidecar::BootSetMeta => {
+            assert(key.subrange(key.len() - boot_set_meta().len(), key.len() as int) =~= boot_set_meta());
+        }
+        Sidecar::Runspec => {
+            assert(key.subrange(key.len() - runspec().len(), key.len() as int) =~= runspec());
+        }
+    }
+}
+
+/// Liveness: an admitted name always has a sidecar key of every kind (the refusal is exactly an unadmitted name).
+pub proof fn lemma_an_admitted_name_has_a_sidecar_key(name: Seq<u8>, k: Sidecar)
+    requires
+        name_ok_spec(name),
+    ensures
+        sidecar_spec(sidecar_key_spec(name, k)),
+        !sidecar_spec(bases_dir() + name),
+{
+    lemma_a_sidecar_key_is_a_sidecar(name, k);
+    assert(bases_dir()[bases_dir().len() - 1] == 47u8);
+    lemma_an_admitted_name_is_never_skipped_as_a_root(bases_dir(), name);
+}
+
 /// A suffix with no `/` ends `d + n` only if it ends `n`, when `d` is empty or ends in `/`.
 proof fn lemma_slash_free_suffix_ends_the_name(d: Seq<u8>, n: Seq<u8>, suf: Seq<u8>)
     requires
@@ -318,3 +392,26 @@ pub proof fn lemma_a_name_clear_of_the_suffixes_is_admitted(n: Seq<u8>)
 }
 
 } // verus!
+
+/// The key of a base's sidecar, as a performer's licence: minted only by [`sidecar_key`], for an admitted name. A private field, no derive.
+pub struct SidecarKey {
+    rel: String,
+}
+
+impl SidecarKey {
+    /// The key relative to the store's base path: `manifests/bases/{name}{suffix}`.
+    pub fn rel(&self) -> &str {
+        &self.rel
+    }
+}
+
+/// The one mint: `Some` only for a name [`sidecar_admitted`] passes. The format is the spec's `sidecar_key_spec` under `manifests/`
+/// (`kernels/tests/manifest_names.rs` pins it against [`manifest_sidecar`] for every kind).
+pub fn sidecar_key(name: &str, kind: Sidecar) -> Option<SidecarKey> {
+    let suffix = match kind {
+        Sidecar::BootSet => ".boot-set",
+        Sidecar::BootSetMeta => ".boot-set.meta",
+        Sidecar::Runspec => ".runspec",
+    };
+    if sidecar_admitted(name.as_bytes()) { Some(SidecarKey { rel: format!("manifests/bases/{name}{suffix}") }) } else { None }
+}

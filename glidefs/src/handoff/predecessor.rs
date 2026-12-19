@@ -11,7 +11,8 @@
 //! 5. Calls `freeze_all()` on its router (gates new writes, fsyncs WALs).
 //! 6. Sends CUTOVER, runs strategy.predecessor_cutover (CRH: drops UblkServer).
 //! 7. Sends PREDS_DEAD.
-//! 8. Waits for ALIVE (successor finished takeover).
+//! 8. Waits for ALIVE (successor finished takeover), then sends COMMIT: the successor serves nothing before it, so the predecessor may
+//!    revive until COMMIT is delivered and never after.
 //! 9. Drops everything and exits.
 //!
 //! **Revival invariant**: if the successor crashes between PREDS_DEAD and
@@ -29,7 +30,7 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
-use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, gate_after, revival_complete, Abort, Ended, Failed};
+use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, finish_not_served, gate_after, revival_ended, Abort, Ended, Failed};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
 /// the largest message (HelloAck with N exports) is ~200 bytes per export
@@ -170,7 +171,8 @@ async fn finish_attempt(
         // The new server stays alive. NotServed already tried to reap.
         Ok(HandoffOutcome::Succeeded { .. } | HandoffOutcome::NotServed { .. }) => {}
         _ => {
-            if !successor.reap().await && fence.is_some() {
+            let reaped = successor.reap().await;
+            if finish_not_served(reaped, fence.is_some()) {
                 let reason = format!("could not reap successor after {result:?}, WAL slots may still be held");
                 tracing::error!(%reason, "handoff: cannot safely resume export changes");
                 result = Ok(HandoffOutcome::NotServed { reason, duration: started.elapsed() });
@@ -464,6 +466,13 @@ async fn run_protocol(
         }
     };
 
+    // ALIVE received: tell the successor it may serve. Until COMMIT is delivered it holds every gate, so a failed send still has a
+    // successor that acknowledged nothing: reap it and revive. After a delivered COMMIT the predecessor never revives (FINDING-1).
+    if let Err(e) = send_one(sock, &HandoffMessage::Commit).await {
+        tracing::error!(error = %e, "handoff: send COMMIT failed");
+        return abort_after_freeze(&coord, successor, Failed::CommitSend, format!("send COMMIT: {e}"), started, &expected).await;
+    }
+
     let duration = started.elapsed();
     let duration_ms = duration.as_millis() as u64;
     tracing::info!(
@@ -558,28 +567,24 @@ async fn abort_after_freeze(
         Abort::Revive => {
             // Devices first, with the gates still cut (a write to a recovered device waits at the gate); the gates reopen only once the
             // revival succeeded. A failed revival leaves them cut: nothing is admitted to devices that are not served.
-            match coord.revive_after_failed_handoff().await {
-                Ok(back) => {
-                    // A revival that left a device missing is not a revival (`handoff_phase::revival_complete`): the gates stay cut for every
-                    // export (the daemon exits for operator action, so serving only the recovered ones would admit writes a restart then
-                    // replays), and the outcome names what is missing.
-                    let missing: Vec<&String> = expected.iter().filter(|n| !back.contains(n)).collect();
-                    let complete = revival_complete(expected.len() as u64, missing.len() as u64);
-                    if gate_after(verdict, complete) {
-                        coord.unfreeze_all(quiet).await;
-                    }
-                    if complete {
-                        Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() })
-                    } else {
-                        not_served(format!("{cause}; the revival brought back {} of {} devices, missing: {missing:?}", expected.len() - missing.len(), expected.len()))
-                    }
-                }
-                Err(rev) => {
-                    if gate_after(verdict, false) {
-                        coord.unfreeze_all(quiet).await;
-                    }
-                    not_served(format!("{cause}; reviving the devices failed: {rev:#}"))
-                }
+            let revival = coord.revive_after_failed_handoff().await;
+            // A revival that left a device missing is not a revival (`handoff_phase::revival_ended`): the gates stay cut for every export (the
+            // daemon exits for operator action, so serving only the recovered ones would admit writes a restart then replays), and the outcome
+            // names what is missing. A revival call that failed is not one either.
+            let (missing, failure): (Option<Vec<&String>>, Option<String>) = match &revival {
+                Ok(back) => (Some(expected.iter().filter(|n| !back.contains(n)).collect()), None),
+                Err(rev) => (None, Some(format!("{rev:#}"))),
+            };
+            let ended = revival_ended(expected.len() as u64, missing.as_ref().map(|m| m.len() as u64));
+            if gate_after(verdict, ended == Ended::Revived) {
+                coord.unfreeze_all(quiet).await;
+            }
+            if ended == Ended::Revived {
+                return Ok(HandoffOutcome::RevivedFromFailedHandoff { duration: started.elapsed() });
+            }
+            match (missing, failure) {
+                (Some(missing), _) => not_served(format!("{cause}; the revival brought back {} of {} devices, missing: {missing:?}", expected.len() - missing.len(), expected.len())),
+                (None, failure) => not_served(format!("{cause}; reviving the devices failed: {}", failure.unwrap_or_default())),
             }
         }
         Abort::NotServed => not_served(format!(
@@ -799,7 +804,9 @@ mod tests {
         AfterReady,
         /// After it received CUTOVER, before PREDS_DEAD is sent.
         AfterCutover,
-        /// It completes the handoff: PREDS_DEAD, then ALIVE, and keeps serving.
+        /// It sends ALIVE and its end goes away before COMMIT can be delivered: the COMMIT send fails.
+        AfterAlive,
+        /// It completes the handoff: PREDS_DEAD, then ALIVE, then COMMIT, and keeps serving.
         Completes,
     }
 
@@ -882,14 +889,18 @@ mod tests {
             let ack = recv_one(&succ_sock).await.unwrap();
             assert!(matches!(ack, HandoffMessage::HelloAck { .. }), "got {ack:?}");
             send_one(&succ_sock, &HandoffMessage::Ready).await.unwrap();
-            if let SuccessorGone::AfterCutover | SuccessorGone::Completes = gone {
+            if let SuccessorGone::AfterCutover | SuccessorGone::AfterAlive | SuccessorGone::Completes = gone {
                 let cutover = recv_one(&succ_sock).await.unwrap();
                 assert!(matches!(cutover, HandoffMessage::Cutover), "got {cutover:?}");
             }
-            if let SuccessorGone::Completes = gone {
+            if let SuccessorGone::AfterAlive | SuccessorGone::Completes = gone {
                 let dead = recv_one(&succ_sock).await.unwrap();
                 assert!(matches!(dead, HandoffMessage::PredsDead), "got {dead:?}");
                 send_one(&succ_sock, &HandoffMessage::Alive { recovered_count: 1 }).await.unwrap();
+            }
+            if let SuccessorGone::Completes = gone {
+                let commit = recv_one(&succ_sock).await.unwrap();
+                assert!(matches!(commit, HandoffMessage::Commit), "got {commit:?}");
             }
             drop(succ_sock); // no await between the last message and the close
         };
@@ -933,6 +944,18 @@ mod tests {
         let outcome = run.outcome.expect("a failed PREDS_DEAD send is an outcome, not an error");
         assert!(matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }), "got {outcome:?}");
         assert!(!run.handler.is_frozen(), "the gates reopen once the successor is reaped");
+    }
+
+    /// FINDING-1: ALIVE arrived but COMMIT could not be delivered. The successor holds its gates until COMMIT, so it acknowledged nothing:
+    /// the predecessor reaps it and revives (`Failed::CommitSend`), and no write is lost. Once COMMIT is delivered it never revives
+    /// (`a_succeeded_handoff_leaves_the_predecessors_flush_gate_cut`).
+    #[tokio::test]
+    async fn a_failed_commit_send_reaps_the_successor_and_revives() {
+        let run = drive(SuccessorGone::AfterAlive, true, false).await;
+        let outcome = run.outcome.expect("a failed COMMIT send is an outcome, not an error");
+        assert!(matches!(outcome, HandoffOutcome::RevivedFromFailedHandoff { .. }), "got {outcome:?}");
+        assert_eq!(run.reap_calls, 1, "the successor is reaped before the revival");
+        assert!(!run.handler.is_frozen());
     }
 
     /// The same failure with a successor that cannot be reaped: it may be replaying, so the gates stay cut and the outcome says nothing is

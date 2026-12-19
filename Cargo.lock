@@ -1752,7 +1752,6 @@ version = "0.1.0"
 dependencies = [
  "glidefs-kernels",
  "stateright",
- "tokio",
  "trybuild",
  "vstd",
 ]
