@@ -513,13 +513,19 @@ impl WriteCache<Active> {
         }
     }
 
+    /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`), with the token this cache holds: what every
+    /// writer attach decides before its CAS. A `CacheLost` is refused here (counted, typed) and persists nothing.
+    pub fn decide_attach(&self, head: &crate::head::KernelHead) -> Result<(u128, u128), CacheError> {
+        let (verdict, id) = Self::attach_verdict_on(&self.inner.export_name, &self.inner.config, head)?;
+        self.persist_attach_id(verdict, id)
+    }
+
     /// Decide an attach over `read` (`Self::attach_verdict_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
     /// decides (`id` when the verdict is `Proceed`, `0`: leave the head's), returning the handle WITHOUT holding it: the caller that must tell a fence
     /// from a failure (a create retry, an in-place fork, a handoff successor) sets it. Every writer attach that is not the router's open goes through
     /// here, so none seizes a head over a mark its directory does not own.
     pub async fn seize_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read, at: Option<u128>) -> Result<crate::head::HeadHandle, CacheError> {
-        let (verdict, id) = Self::attach_verdict_on(&self.inner.export_name, &self.inner.config, read.head())?;
-        let (mark, own) = self.persist_attach_id(verdict, id)?;
+        let (mark, own) = self.decide_attach(read.head())?;
         // `at`: the token of an attempt that stamps its own (a create retry); `None`: the one this cache holds.
         let held = at.unwrap_or(own);
         heads.attach_marked(&self.inner.export_name, held, Some(read), None, mark).await.map_err(|e| CacheError::ContentStore(e.into()))

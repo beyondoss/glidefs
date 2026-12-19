@@ -1668,7 +1668,16 @@ impl ExportRouter {
                 return Ok(Fence::Grant);
             }
         }
-        match content_store.attach_head_as(name, held, who, first).await {
+        // The re-PUT's seize decides through the cache-loss verdict like every writer attach (bug 22): a head whose mark this directory does not own (a
+        // rollback and another node's attach since this writer's, then a higher lease here) refuses it `CacheLost`, and a head that holds none (a rollback
+        // cleared it) takes this writer's own mark, so the writes this cache still holds stay covered. It never keeps a foreign mark.
+        let heads = content_store.heads()?;
+        let read = match first {
+            Some(r) => r,
+            None => heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ManifestMissing(name.to_string()))?,
+        };
+        let (mark, _) = cache.decide_attach(read.head())?;
+        match heads.attach_marked(name, held, Some(read), who, mark).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
