@@ -5042,18 +5042,18 @@ mod tests {
     #[tokio::test]
     async fn a_corrupt_lease_on_one_prefix_fails_that_prefix_and_the_others_collect() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        for vm in ["vm1", "vm2"] {
-            let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{vm}"));
-            cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
-            // A head, so the total-wipe guard has a register to read: the pack is unnamed by it, hence dead.
-            let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
-            cs.heads().unwrap().create_unheld(vm, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into()).await.unwrap();
-        }
         let meta: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
             Arc::clone(&s3),
             Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
             ObjectPath::from("register"),
         ));
+        for vm in ["vm1", "vm2"] {
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{vm}")).with_metastore(Some(Arc::clone(&meta)));
+            cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
+            // A head in the collector's register, so the total-wipe guard has one to read: the pack is unnamed by it, hence dead.
+            let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
+            cs.heads().unwrap().create_unheld(vm, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into()).await.unwrap();
+        }
         let bad = ObjectPath::from("test/exports/vm2/gc.lease");
         s3.put(&bad, "garbage".to_string().into()).await.unwrap();
         let mut state = new_gc_state_for_test();
