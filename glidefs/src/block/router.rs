@@ -7316,6 +7316,29 @@ mod tests {
         assert_eq!(head_of(&b, "vol-reput").await, theirs, "a refusal writes nothing");
     }
 
+    /// A writer a rollback fenced detaches with nothing owed (everything it acknowledged was published) and never clears, or touches, the mark of the
+    /// node that took the volume over: its clear is refused by the fence (`HeadHandle::clear_mark`, `Clear` passes only a token at least the head's), or
+    /// finds no mark to clear, and never reaches the head as an owner's write.
+    #[tokio::test]
+    async fn a_fenced_writers_clear_leaves_the_new_owners_mark() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-clr"), false, None, None).await.unwrap();
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        assert_eq!(c.rollback_export("vol-clr", "vol-clr").await.unwrap(), (1, true));
+        let rolled = head_of(&c, "vol-clr").await;
+        let mut token = [0u8; 16];
+        token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
+        std::fs::write(db.path().join("vol-clr.token"), token).unwrap();
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-clr"), false, None, None).await.unwrap();
+        let theirs = head_of(&b, "vol-clr").await;
+        assert_ne!(theirs.mark, 0);
+        let _ = a.detach_export("vol-clr").await;
+        assert_eq!(head_of(&b, "vol-clr").await, theirs, "the fenced writer's detach wrote nothing over the new owner's head");
+    }
+
     /// The drain that publishes everything clears the mark: a clean detach leaves a head any later attach proceeds on, with no rollback (the liveness
     /// partner of the refusal above).
     #[tokio::test]
