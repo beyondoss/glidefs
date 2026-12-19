@@ -46,6 +46,8 @@ EFFECTS = {
     "fs_write": r"\bfs::write\(",
     "fs_rename": r"\bfs::rename\(|\.rename\(",
     "store_put": r"\.put\(|\.put_opts\(",
+    # a head seize (bug 26): the one write that attaches a writer to a head. The fn that builds it must take the cache-loss verdict's go-ahead (AttachGo).
+    "head_seize": r"\bFreshEvent::Seize\b",
 }
 FAILLOUD = {
     "let_discard": r"\blet\s+_\s*=\s*[^;{}]*?" + VERB + r"[^;]*;",
@@ -249,16 +251,22 @@ def same_value(body, T, helpers=()):  # every construction of the type in a bare
     if helpers: cs += [re.sub(r"\s+", "", m.group(0)) for m in re.finditer(r"(?<![\w:.])(?:" + "|".join(re.escape(h) for h in helpers) + r")\s*\([^()]*\)", body)]
     return len(cs) >= 2 and len(set(cs)) == 1
 CONSTRUCTIVE_OK = {"Debug", "Display", "Drop", "PartialEq", "Eq", "Hash", "PartialOrd", "Ord", "Serialize", "Error", "Send", "Sync"}
-def bool_echo(sig, body):  # an Option/Result-wrapped mint whose condition reads a bool PARAMETER (`if has_map {Some(T)} else {None}`, `if has_map && unconfirmed == 0 {..}`): a bool is a fact the caller asserts (a config flag), not a value the kernel was handed to check. Take the observation itself (a stat's `Seen`, a verdict enum, a count) and decide over it
+def bool_echo(sig, body):  # an Option/Result-wrapped mint whose condition reads a bool PARAMETER (`if has_map {Some(T)} else {None}`, `if has_map && unconfirmed == 0 {..}`, `match has_map {..}`, or the same through leading bindings `let ok = has_map && x; if ok {..}`): a bool is a fact the caller asserts (a config flag), not a value the kernel was handed to check. Take the observation itself (a stat's `Seen`, a verdict enum, a count) and decide over it
     bools = {n for n, ty in (sig_params(sig) or []) if ty.strip() == "bool"}
-    m = re.match(r"\s*if\s+([^{}]*?)\s*\{", body)
-    if not m or not bools: return False
-    cond = m.group(1)
-    while True:  # a bool handed to a call (`reapable(pack_gone, ..)`) is that fn's input, the decision there; only a bool the condition reads itself is the echo
-        c2 = re.sub(r"[A-Za-z_][\w:]*!?\s*\([^()]*\)", " ", cond)
-        if c2 == cond: break
-        cond = c2
-    return any(i in bools for i in re.findall(r"[A-Za-z_]\w*", cond))
+    if not bools: return False
+    def reads(e):  # whether the expression reads a tainted bool itself: a bool handed to a call (`reapable(pack_gone, ..)`) is that fn's input, the decision there
+        while True:
+            e2 = re.sub(r"[A-Za-z_][\w:]*!?\s*\([^()]*\)", " ", e)
+            if e2 == e: break
+            e = e2
+        return any(i in bools for i in re.findall(r"[A-Za-z_]\w*", e))
+    while True:  # leading `let id = <expr>;`: the id carries the bool when its expression reads one
+        m = re.match(r"\s*let\s+(?:mut\s+)?(\w+)\s*(?::[^=;{}]+)?=\s*([^;{}]*);", body)
+        if not m: break
+        if reads(m.group(2)): bools.add(m.group(1))
+        body = body[m.end():]
+    m = re.match(r"\s*(?:if|match)\s+([^{}]*?)\s*\{", body)
+    return bool(m) and reads(m.group(1))
 def verdict_param(sig, body, verdict_enums):  # a param whose type is a verdict enum and that the body branches on (`match v`, `v == X`, `if let P = v`, `matches!(v, ..)`): the mint echoes the caller's verdict
     for n, ty in sig_params(sig) or []:
         if any(w in verdict_enums for w in re.findall(r"\w+", ty)) and re.search(r"\bmatch\s+\*?\s*" + re.escape(n) + r"\b|\b" + re.escape(n) + r"\s*[!=]=|=\s*\*?" + re.escape(n) + r"\s*\{|\bmatches!\(\s*\*?" + re.escape(n) + r"\b", body): return n

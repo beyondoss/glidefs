@@ -480,6 +480,7 @@ mut_stray_ignores_other_process = []
 mut_nbd_shutdown_forgives_map_removal = []
 mut_nbd_map_removed_with_devices_up = []
 mut_nbd_map_removed_unseen = []
+mut_nbd_map_never_removed = []
 mut_tmp_own_pid_is_live = []
 mut_tmp_owner_probe_ignored = []
 mut_tmp_name_unswept = []
@@ -640,7 +641,9 @@ mut_local_file_any = []
 mut_retired_dirs_include_live = []
 mut_readiness_shared_probe = []
 mut_retired_dir_unseen = []
+mut_retired_dir_never_removed = []
 mut_probe_overwrites = []
+mut_probe_never_licensed = []
 # Liveness: a stranded detach is refused forever: `lemma_an_owed_detach_completes`.
 mut_c2_never_resumes = []
 # Liveness: a cache that closed stays recorded as owed: `lemma_an_owed_detach_completes`.
@@ -874,6 +877,10 @@ mut_seize_admits_lower = []
 mut_seize_unconditioned = []
 # Bug 22 (writer mark). `mut_cache_loss_today`: the open path reads no mark (a fresh cache over an undrained head proceeds, as on main).
 mut_cache_loss_today = []
+# Bug 29. `mut_drain_alone_clears_mark`: the mark's clear needs no quiesced export (a drain of a writable export clears it).
+mut_drain_alone_clears_mark = []
+# Bug 26 liveness: `cache_loss::drain_rank` counts a write before the clear as no step, so the bound `k` is too small (`lemma_every_write_before_the_clear_lowers_the_drain_rank` and `lemma_a_delivered_drain_clears_the_mark_in_rank_steps` fail in Verus).
+mut_drain_rank_flat = []
 # A seize overwrites another attach's mark (its unpublished writes are forgotten).
 mut_seize_overwrites_foreign_mark = []
 # The drain's `Clear` leaves the mark (every later attach is refused).

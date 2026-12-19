@@ -41,6 +41,7 @@ use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use crate::spawn_gate::StdGated;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -209,7 +210,7 @@ fn remove_tree(t: &Path) -> Result<()> {
         t,
         mount_points,
         |m| {
-            let _ = Command::new("umount").arg("-l").arg(std::ffi::OsStr::from_bytes(m)).status();
+            let _ = Command::new("umount").arg("-l").arg(std::ffi::OsStr::from_bytes(m)).status_gated();
         },
         remove_any,
     )
@@ -268,7 +269,7 @@ struct Mounts(Vec<PathBuf>);
 impl Drop for Mounts {
     fn drop(&mut self) {
         for p in self.0.iter().rev() {
-            let _ = Command::new("umount").arg("-l").arg(p).status();
+            let _ = Command::new("umount").arg("-l").arg(p).status_gated();
         }
     }
 }
@@ -375,7 +376,7 @@ fn run_and_trace(
     cmd.env("LANG", "C");
 
     info!(?argv, timeout_s = %secs, "boot profiling: running entrypoint under fanotify");
-    let mut child = cmd.spawn().context("spawn chroot workload (need unshare/timeout/chroot)")?;
+    let mut child = cmd.spawn_gated().context("spawn chroot workload (need unshare/timeout/chroot)")?;
 
     // Drain events until the workload exits (or a safety deadline), then a final
     // sweep for anything queued right before exit.
@@ -413,7 +414,7 @@ fn run_and_trace(
 }
 
 fn bind_mount(src: &Path, dst: &Path) -> Result<()> {
-    let st = Command::new("mount").arg("--bind").arg(src).arg(dst).status()?;
+    let st = Command::new("mount").arg("--bind").arg(src).arg(dst).status_gated()?;
     if !st.success() {
         bail!("mount --bind {} {} failed: {st}", src.display(), dst.display());
     }

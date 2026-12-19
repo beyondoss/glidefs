@@ -41,7 +41,6 @@ pub enum Seen {
 pub enum DirClass {
     Retired,
     Live,
-    Other,
 }
 
 pub open spec fn retired_licensed_spec(class: DirClass, seen: Seen) -> bool {
@@ -55,6 +54,10 @@ pub fn retired_licensed(class: DirClass, seen: Seen) -> (r: bool)
     ensures
         r == retired_licensed_spec(class, seen),
 {
+    // Mutation: a retired directory is never licensed (a later release never removes it).
+    if cfg!(feature = "mut_retired_dir_never_removed") {
+        return false;
+    }
     match (class, seen) {
         (DirClass::Retired, Seen::Present) => true,
         _ => false,
@@ -93,9 +96,61 @@ pub proof fn thm_a_retired_dir_is_removed_only_when_retired_and_there(class: Dir
         retired_licensed_spec(class, seen) ==> class == DirClass::Retired && seen == Seen::Present,
         // Absent is done and unknown is an error, neither is a licence.
         seen != Seen::Present ==> !retired_licensed_spec(class, seen),
-        // Liveness partner: a retired directory that is there is removed.
+        // One-step completeness of the decision (the liveness proof is `lemma_a_fair_retired_stat_then_open_removes_the_dir`, over a run of opens).
         (class == DirClass::Retired && seen == Seen::Present) ==> retired_licensed_spec(class, seen),
 {
+}
+
+/// Whether a retired directory is still there after one open that stat'ed it as `seen`: the open removes it exactly when [`retired_licensed_spec`] says so.
+pub open spec fn retired_step(there: bool, class: DirClass, seen: Seen) -> bool {
+    there && !retired_licensed_spec(class, seen)
+}
+
+/// Ranking: the directory still to be removed (1), or gone (0).
+pub open spec fn retired_rank(there: bool) -> nat {
+    if there { 1nat } else { 0nat }
+}
+
+/// Whether the directory is there after the opens whose stats found `evs`, from `there`.
+pub open spec fn retired_run(there: bool, class: DirClass, evs: Seq<Seen>) -> bool
+    decreases evs.len(),
+{
+    if evs.len() == 0 { there } else { retired_run(retired_step(there, class, evs[0]), class, evs.skip(1)) }
+}
+
+/// The environment axiom **FA-stat-answers** (named; the same name in `models/ARCHITECTURE.md`): some stat of the path answers `Present` (a stat that
+/// fails with an error other than `NotFound` is `Unknown`, and the open reports it, never skips it). For a class that is `Retired`.
+pub open spec fn fair_stat_present(class: DirClass, evs: Seq<Seen>) -> bool {
+    class == DirClass::Retired && exists|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == Seen::Present
+}
+
+proof fn lemma_a_retired_gone_stays_gone(class: DirClass, evs: Seq<Seen>)
+    ensures
+        !retired_run(false, class, evs),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_retired_gone_stays_gone(class, evs.skip(1));
+    }
+}
+
+/// Liveness partner of `retired_licensed`'s refusals: under FA-stat-answers (`requires`), the run of opens removes the retired directory ([`retired_rank`]
+/// falls on the open whose stat found it, and no open raises it). Induction on the sequence. `mut_retired_dir_never_removed` fails it in Verus.
+pub proof fn lemma_a_fair_retired_stat_then_open_removes_the_dir(there: bool, class: DirClass, evs: Seq<Seen>)
+    requires
+        fair_stat_present(class, evs),
+    ensures
+        !retired_run(there, class, evs),
+    decreases evs.len(),
+{
+    let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == Seen::Present;
+    if i == 0 {
+        assert(retired_rank(retired_step(there, class, evs[0])) == 0);
+        lemma_a_retired_gone_stays_gone(class, evs.skip(1));
+    } else {
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        lemma_a_fair_retired_stat_then_open_removes_the_dir(retired_step(there, class, evs[0]), class, evs.skip(1));
+    }
 }
 
 pub open spec fn probe_licensed_spec(seen: Seen) -> bool {
@@ -109,6 +164,10 @@ pub fn probe_licensed(seen: Seen) -> (r: bool)
     ensures
         r == probe_licensed_spec(seen),
 {
+    // Mutation: the probe is never licensed (readiness reports every cache directory unwritable).
+    if cfg!(feature = "mut_probe_never_licensed") {
+        return false;
+    }
     match seen {
         Seen::Absent => true,
         _ => false,
@@ -129,9 +188,61 @@ pub proof fn thm_a_probe_never_touches_a_file_it_did_not_create(seen: Seen)
         probe_licensed_spec(seen) ==> seen == Seen::Absent,
         seen == Seen::Present ==> !probe_licensed_spec(seen),
         seen == Seen::Unknown ==> !probe_licensed_spec(seen),
-        // Liveness partner: an absent name is licensed.
+        // One-step completeness of the decision (the liveness proof is `lemma_a_fair_absent_stat_then_probe_runs`, over a run of probes).
         seen == Seen::Absent ==> probe_licensed_spec(seen),
 {
+}
+
+/// Whether the probe still waits to run after one attempt whose stat of its file found `seen`: it runs exactly when [`probe_licensed_spec`] says so.
+pub open spec fn probe_step(waiting: bool, seen: Seen) -> bool {
+    waiting && !probe_licensed_spec(seen)
+}
+
+/// Ranking: the probe still to run (1), or run (0).
+pub open spec fn probe_rank(waiting: bool) -> nat {
+    if waiting { 1nat } else { 0nat }
+}
+
+/// Whether the probe still waits after the attempts whose stats found `evs`, from `waiting`.
+pub open spec fn probe_run(waiting: bool, evs: Seq<Seen>) -> bool
+    decreases evs.len(),
+{
+    if evs.len() == 0 { waiting } else { probe_run(probe_step(waiting, evs[0]), evs.skip(1)) }
+}
+
+/// The environment axiom **FA-probe-name-free** (named; the same name in `models/ARCHITECTURE.md`): some attempt finds nothing at the probe's name (the name
+/// is unique per `(pid, seq)`, so a probe of the next number does; a leftover at one name is reported unwritable, visibly, not licensed).
+pub open spec fn fair_probe_name_free(evs: Seq<Seen>) -> bool {
+    exists|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == Seen::Absent
+}
+
+proof fn lemma_a_probe_ran_stays_ran(evs: Seq<Seen>)
+    ensures
+        !probe_run(false, evs),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_probe_ran_stays_ran(evs.skip(1));
+    }
+}
+
+/// Liveness partner of `probe_licensed`'s refusals: under FA-probe-name-free (`requires`), the run of attempts runs the probe ([`probe_rank`] falls on the
+/// attempt that finds the name free, and none raises it). Induction on the sequence. `mut_probe_never_licensed` fails it in Verus.
+pub proof fn lemma_a_fair_absent_stat_then_probe_runs(waiting: bool, evs: Seq<Seen>)
+    requires
+        fair_probe_name_free(evs),
+    ensures
+        !probe_run(waiting, evs),
+    decreases evs.len(),
+{
+    let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == Seen::Absent;
+    if i == 0 {
+        assert(probe_rank(probe_step(waiting, evs[0])) == 0);
+        lemma_a_probe_ran_stays_ran(evs.skip(1));
+    } else {
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        lemma_a_fair_absent_stat_then_probe_runs(probe_step(waiting, evs[0]), evs.skip(1));
+    }
 }
 
 } // verus!

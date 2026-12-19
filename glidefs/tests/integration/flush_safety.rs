@@ -976,6 +976,9 @@ async fn test_readahead_prefetches_next_pack_index() {
 
     // Drain to S3
     router.drain_export("vm1").await.unwrap();
+    // A clean detach clears the head's writer mark; a router dropped without one leaves it, and a fresh directory over it is `CacheLost` by design.
+    drop(handler);
+    router.detach_export("vm1").await.unwrap();
     drop(router);
 
     // Cold start: new router, fresh cache dir, no pack indices cached

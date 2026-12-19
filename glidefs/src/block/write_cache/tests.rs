@@ -1,4 +1,5 @@
 use super::*;
+use crate::spawn_gate::StdGated;
 use crate::block::block_map::SparseBlockState;
 use crate::block::pack_index_cache::PackIndexCache;
 use crate::block::state::{Active, Initializing};
@@ -4691,7 +4692,7 @@ async fn test_write_acked_during_checkpoint_survives_sigkill() {
             "--nocapture",
         ])
         .env("GLIDEFS_CKPT_CHILD", cd.dir.path())
-        .spawn()
+        .spawn_gated()
         .unwrap();
     let done = cd.dir.path().join("done");
     let t = std::time::Instant::now();
@@ -5769,7 +5770,7 @@ async fn test_a_write_that_finds_its_block_dirty_is_logged_before_it_is_acknowle
         .args(["-a", "--no-target-directory"])
         .arg(cd.dir.path())
         .arg(image.path())
-        .status()
+        .status_gated()
         .unwrap();
     assert!(st.success());
     proceed.send(()).unwrap();
@@ -5800,7 +5801,7 @@ async fn test_a_failed_append_leaves_the_obligation_standing() {
         .args(["-a", "--no-target-directory"])
         .arg(cd.dir.path())
         .arg(image.path())
-        .status()
+        .status_gated()
         .unwrap();
     assert!(st.success());
     let crashed = WriteCache::<Initializing>::open(test_config(image.path())).unwrap().finish_recovery().await.unwrap();
