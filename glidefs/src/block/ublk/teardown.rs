@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glidefs_kernels::ublk_admit_kernel as kernel;
-use glidefs_kernels::ublk_admit_kernel::{DelMode, DelVerdict, TeardownStep};
+use glidefs_kernels::ublk_admit_kernel::{DelCommand, DelMode, DelVerdict, TeardownStep};
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use ublk_core::ctrl::UblkCtrl;
 use ublk_core::UblkError;
@@ -56,7 +56,7 @@ pub(super) trait CtrlOps: Send + Sync {
     fn stop(&self, dev_id: i32) -> Result<(), i32>;
     /// `DEL_DEV_ASYNC` (`DelMode::Async`): the device leaves the kernel's namespace and is released with its last open handle. `DEL_DEV` (`Sync`):
     /// returns once the device is released, every handle closed. Idempotent.
-    fn delete(&self, dev_id: i32, mode: DelMode) -> Result<(), i32>;
+    fn delete(&self, dev_id: i32, cmd: DelCommand) -> Result<(), i32>;
     /// Whether the kernel is believed to have `DEL_DEV_ASYNC`.
     fn async_supported(&self) -> bool;
     /// The kernel answered `DEL_DEV_ASYNC` as an opcode it does not know: every later delete is synchronous.
@@ -85,9 +85,9 @@ impl CtrlOps for KernelOps {
         ctrl.kill_dev().map(|_| ()).map_err(|e| errno(&e))
     }
 
-    fn delete(&self, dev_id: i32, mode: DelMode) -> Result<(), i32> {
+    fn delete(&self, dev_id: i32, cmd: DelCommand) -> Result<(), i32> {
         let ctrl = UblkCtrl::new_simple(dev_id).map_err(|e| errno(&e))?;
-        match mode {
+        match cmd.mode() {
             DelMode::Async => ctrl.del_dev_async(),
             DelMode::Sync => ctrl.del_dev(),
         }
@@ -239,6 +239,14 @@ impl Teardown {
         }
     }
 
+    /// Sends the delete command the kernel chose (`del_command`; a listed performer type, built only there): `0` or the errno.
+    fn issue_delete(&self, cmd: DelCommand) -> i32 {
+        match self.ops.delete(self.dev_id, cmd) {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+
     /// One pass: whatever `teardown_step` allows next, repeated while it makes progress.
     pub(super) fn step(&mut self) -> Step {
         self.advance_queues();
@@ -262,16 +270,14 @@ impl Teardown {
                     // The kernel frees a device's number only at its release, so a delete it took is never sent again: after the number was reused,
                     // a retry would delete the new device. A retry only polls for the release.
                     if kernel::issue_delete(self.delete_taken) {
-                        let mode = kernel::del_mode(self.ops.async_supported());
+                        let cmd = kernel::del_command(self.ops.async_supported());
+                        let mode = cmd.mode();
                         // Under `mut_teardown_closes_before_delete` the handle closes first, so the kernel's put inside the asynchronous delete is the last
                         // one and the release (an SRCU grace period) runs under its global mutex.
                         if kernel::close_before_delete(mode) {
                             self.dev = None;
                         }
-                        let res = match self.ops.delete(self.dev_id, mode) {
-                            Ok(()) => 0,
-                            Err(e) => e,
-                        };
+                        let res = self.issue_delete(cmd);
                         match kernel::del_verdict(mode, res) {
                             DelVerdict::Issued => {
                                 self.delete_taken = true;
@@ -464,7 +470,8 @@ mod tests {
             Ok(())
         }
 
-        fn delete(&self, _: i32, mode: DelMode) -> Result<(), i32> {
+        fn delete(&self, _: i32, cmd: DelCommand) -> Result<(), i32> {
+            let mode = cmd.mode();
             if matches!(mode, DelMode::Async) && !self.async_ok.load(Ordering::SeqCst) {
                 self.log.lock().unwrap().push("del-async-unsupported");
                 return Err(self.async_errno);

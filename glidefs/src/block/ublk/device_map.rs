@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 use glidefs_kernels::attempts::{Next, Site, next_try};
-use glidefs_kernels::device_map_kernel::{Load, load_verdict, needs_write, written_after};
+use glidefs_kernels::device_map_kernel::{Load, SetAside, load_verdict, quarantine_of, needs_write, written_after};
 
 /// Devices that could not be taken down after their map write failed at registration (`glidefs_ublk_unregister_failures_total`): each is leaked.
 pub static UNREGISTER_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -27,6 +27,8 @@ pub static GIVE_UPS: AtomicU64 = AtomicU64::new(0);
 pub static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Startup files that existed and could not be used, set aside (`glidefs_ublk_device_map_quarantined_total`).
 pub static QUARANTINED: AtomicU64 = AtomicU64::new(0);
+/// Stray temporary files of a crashed run that could not be removed at startup (`glidefs_ublk_device_map_stray_tmp_failures_total`): each stays on disk.
+pub static STRAY_TMP_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// The previous run's `{export → device id}`, read once at startup. An absent file is a first start. A file that exists and cannot be read
 /// or parsed is set aside as `<name>.corrupt` (so the next write cannot destroy the evidence), counted and logged at error, and the ids are
@@ -39,21 +41,29 @@ pub(super) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, Err(e.to_string())),
         Err(e) => (false, Err(e.to_string())),
     };
-    match load_verdict(absent, parsed.is_ok()) {
-        Load::Fresh => Ok(HashMap::new()),
-        Load::Use => Ok(parsed.unwrap_or_default()),
-        Load::Quarantine => {
-            QUARANTINED.fetch_add(1, Ordering::Relaxed);
-            let aside = path.with_file_name(format!("{}.corrupt", file_name(path)));
-            let why = parsed.err().unwrap_or_default();
-            // The evidence must survive: when it cannot be set aside the startup fails (the next write would destroy it).
-            std::fs::rename(path, &aside).inspect_err(|e| {
-                tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, rename_error = %e, "ublk device map unusable and could not be set aside: refusing to start over it");
-            })?;
-            tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, "ublk device map unusable: set aside; exports take new device ids");
-            Ok(HashMap::new())
-        }
+    let verdict = load_verdict(absent, parsed.is_ok());
+    if let Some(aside) = quarantine_of(verdict) {
+        QUARANTINED.fetch_add(1, Ordering::Relaxed);
+        set_aside(path, aside, &parsed.err().unwrap_or_default())?;
+        return Ok(HashMap::new());
     }
+    match verdict {
+        Load::Use => Ok(parsed.unwrap_or_default()),
+        // `Fresh`: no file. (`Quarantine` returned above.)
+        _ => Ok(HashMap::new()),
+    }
+}
+
+/// Performs the kernel's `Load::Quarantine` verdict: the unusable file is renamed to `<name>.corrupt`. Takes the go-ahead (`SetAside`, built only by `quarantine_of`) as a parameter
+/// (a listed performer type), so only a caller the kernel sent here can rename; any other verdict leaves the file alone.
+fn set_aside(path: &Path, _go: SetAside, why: &str) -> std::io::Result<()> {
+    let aside = path.with_file_name(format!("{}.corrupt", file_name(path)));
+    // The evidence must survive: when it cannot be set aside the startup fails (the next write would destroy it).
+    std::fs::rename(path, &aside).inspect_err(|e| {
+        tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, rename_error = %e, "ublk device map unusable and could not be set aside: refusing to start over it");
+    })?;
+    tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, "ublk device map unusable: set aside; exports take new device ids");
+    Ok(())
 }
 
 fn file_name(path: &Path) -> &str {
@@ -62,6 +72,11 @@ fn file_name(path: &Path) -> &str {
 
 /// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind; no writer of the previous run is alive.
 pub(crate) fn remove_stray_tmps(path: &Path) {
+    sweep_stray_tmps(path, &STRAY_TMP_FAILURES);
+}
+
+/// [`remove_stray_tmps`], counting a file that cannot be removed in `failures` (a test passes its own).
+fn sweep_stray_tmps(path: &Path, failures: &AtomicU64) {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -72,7 +87,12 @@ pub(crate) fn remove_stray_tmps(path: &Path) {
         let n = e.file_name();
         let n = n.to_string_lossy();
         if n.starts_with(&prefix) && n.ends_with(".tmp") {
-            let _ = std::fs::remove_file(e.path());
+            if let Err(err) = std::fs::remove_file(e.path()) {
+                if err.kind() != std::io::ErrorKind::NotFound && !cfg!(feature = "mut_stray_tmp_failure_silent") {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(path = %e.path().display(), error = %err, "stray ublk device-map temporary file could not be removed: it stays on disk");
+                }
+            }
         }
     }
 }
@@ -460,6 +480,20 @@ mod tests {
         std::fs::write(dir.path().join("ublk_devices.json.corrupt/x"), "y").unwrap();
         assert!(load(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "torn{");
+    }
+
+    /// `mut_stray_tmp_failure_silent`: a stray temporary file that cannot be removed is counted, not left on disk unnoticed.
+    #[test]
+    fn a_stray_tmp_that_cannot_be_removed_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        let stray = dir.path().join("ublk_devices.json.99.3.tmp");
+        std::fs::create_dir(&stray).unwrap();
+        std::fs::write(stray.join("x"), "y").unwrap(); // remove_file on a directory fails
+        let failures = AtomicU64::new(0); // this test's own counter: no parallel test can move it
+        sweep_stray_tmps(&path, &failures);
+        assert_eq!(failures.load(Ordering::Relaxed), 1, "the failure is counted");
+        assert!(stray.exists());
     }
 
     /// A crash between create and rename leaves a temporary file; startup removes it.

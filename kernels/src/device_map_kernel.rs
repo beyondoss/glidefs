@@ -159,6 +159,23 @@ pub open spec fn load_verdict_spec(absent: bool, parsed: bool) -> Load {
     if absent { Load::Fresh } else if parsed { Load::Use } else { Load::Quarantine }
 }
 
+/// The go-ahead to set an unusable map aside: built only by [`quarantine_of`], from the verdict `Load::Quarantine`.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct SetAside {
+    seal: (),
+}
+
+/// `Some` exactly when startup's verdict is `Quarantine`: the only way to a [`SetAside`].
+pub fn quarantine_of(v: Load) -> (r: Option<SetAside>)
+    ensures
+        r.is_some() <==> v == Load::Quarantine,
+{
+    match v {
+        Load::Quarantine => Some(SetAside { seal: () }),
+        _ => None,
+    }
+}
+
 pub proof fn thm_a_failed_write_covers_nothing_and_is_retried(latest: u64, written: u64, rev: u64, r: u64)
     ensures
         // A failed write changes nothing, so it covers no change it did not already cover, and the writer still has the snapshot to write.

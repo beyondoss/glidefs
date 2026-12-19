@@ -1,4 +1,6 @@
 Next	Gc::step	the kernel's answer to the last reply: the one request the pass may make, so a fn that takes it performs what the kernel chose
 DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the performer deletes exactly the keys the kernel licensed for it
 Gauge	gc_pass::gauge	the kernel hands the metrics-file writer the counts to write, and only when every pool's pass had a verdict
+SetAside	device_map_kernel::quarantine_of	opaque go-ahead built only from the kernel's Quarantine verdict; the performer renames only with it
+DelCommand	ublk_admit_kernel::del_command	opaque delete command built only by the kernel (private mode); the performer sends exactly that command
 CutHold	CutHold::under	the capability minted only from a held flush_lock guard (pinned by cut_hold_structure): a fn that takes it writes under the export lock the kernel model serialises

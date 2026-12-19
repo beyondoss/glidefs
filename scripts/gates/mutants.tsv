@@ -515,3 +515,5 @@ mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_nev
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
 mut_runspec_damaged_is_none	-	glidefs:a_damaged_runspec_fails_the_profile	-
 mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
+mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
+mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-
