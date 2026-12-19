@@ -1301,9 +1301,32 @@ mod tests {
         assert_eq!(buf.len(), WAL_RECORD_BYTES);
     }
 
+    /// `true`: run the test's body here. Called from the multi-threaded harness it instead runs the test alone in a process of its own (`--exact`, one
+    /// thread), checks it passed, and returns `false` (the body already ran there). A WAL lock is a flock, and a flock lives as long as ANY descriptor of its
+    /// open file description does: a test in this process that spawns a child (`Command::spawn` forks, and the child holds a copy of every descriptor the
+    /// process has until its exec) keeps another test's just-released lock held for that window. The tests that assert a lock is free after a release (or
+    /// reclaimable) failed with `WouldBlock` at `--test-threads=8`, whichever test forked at that moment (`two_opens_in_one_process_are_exclusive`,
+    /// `delayed_descriptor_cannot_adopt_unlinked_lock`). Alone in a fresh process they have no sibling that forks; the parent holds no lock while it waits.
+    fn runs_alone(name: &str) -> bool {
+        const ISOLATED: &str = "GLIDEFS_TEST_WAL_ISOLATED";
+        if std::env::var_os(ISOLATED).is_some() {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("block::wal::tests::{name}"), "--test-threads=1", "--nocapture"])
+            .env(ISOLATED, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name} failed alone:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
     /// After a reboot a PID may already belong to an unrelated live task.
     #[test]
     fn test_wal_lockfile_reclaims_reused_live_pid() {
+        if !runs_alone("test_wal_lockfile_reclaims_reused_live_pid") {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("reused.wal");
         let sibling = path.with_extension("wal.lock");
@@ -1381,6 +1404,9 @@ mod tests {
     // the parent probes for accidental release.
     #[test]
     fn test_wal_lockfile_successive_handoffs() {
+        if !runs_alone("test_wal_lockfile_successive_handoffs") {
+            return;
+        }
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         const LEVEL: &str = "GLIDEFS_TEST_WAL_GENERATION";
@@ -1427,6 +1453,9 @@ mod tests {
 
     #[test]
     fn test_wal_lockfile_two_opens_in_one_process_are_exclusive() {
+        if !runs_alone("test_wal_lockfile_two_opens_in_one_process_are_exclusive") {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("reopen.wal");
         let owner = Wal::open(&path).unwrap();
@@ -1437,6 +1466,9 @@ mod tests {
 
     #[test]
     fn test_wal_lockfile_delayed_descriptor_cannot_adopt_unlinked_lock() {
+        if !runs_alone("test_wal_lockfile_delayed_descriptor_cannot_adopt_unlinked_lock") {
+            return;
+        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("purged.wal");
         let cleanup = WalPurge::acquire(path.clone()).unwrap();
