@@ -87,7 +87,7 @@ mut_d1_today	claimed	kernels	GATES-1
 mut_d2_today	-	kernels	-
 mut_d4_today	-	kernels	-
 mut_d5_today	-	kernels	-
-mut_d5b_today	-	kernels	-
+mut_d5b_today	-	kernels+models:an_acknowledged_flush_survives_a_crash	-
 mut_d5c_today	-	kernels	-
 mut_d5d_today	-	kernels	-
 mut_d7_today	-	kernels	-
@@ -95,7 +95,7 @@ mut_d7b_today	-	kernels	-
 mut_d9_today	-	kernels	-
 mut_d_ack_ignores_sync	-	kernels	-
 mut_d_gc_end_forgets_ok	-	kernels	-
-mut_d_gc_end_keeps_running	-	kernels	-
+mut_d_gc_end_keeps_running	-	kernels+models:two_fua_writes_survive_a_crash	-
 mut_d_gc_running_covers	-	kernels	-
 mut_d_gc_start_while_running	-	kernels	-
 mut_ddb_condition_drops_inc	y	kernels	-
@@ -527,3 +527,4 @@ mut_map_removed_on_hot_reload	y	kernels	-
 mut_nbd_tuning_set_drops_scheduler	y	glidefs:an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler	-
 mut_run_file_always_removed	y	kernels	-
 mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
+mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+models:a_failed_flush_cycle_loses_no_write	-

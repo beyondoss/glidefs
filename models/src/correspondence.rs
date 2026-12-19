@@ -126,6 +126,8 @@ pub enum Site {
     WpDirSync,
     WpOwedAck,
     WpGetHead,
+    WpRotVerdict,
+    WpRotSync,
     WpRotMarker,
     WpRename,
     WpClaim,
@@ -300,6 +302,8 @@ pub fn info(s: Site) -> SiteInfo {
         WpDirSync => s!("FLUSH: fsync the directory when a change of it is unsynced", "glidefs/src/block/write_cache/flush.rs", "self.inner.sync_cache_dir(dir_epoch)?;"),
         WpOwedAck => s!("write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack)", "glidefs/ublk-core/src/zc.rs", "glidefs_kernels::durability::owed_ack(res, ok)"),
         WpGetHead => s!("flush cycle: the head is read and any commit that may have landed unanswered is settled before a pack is named", "glidefs/src/block/write_cache/flush.rs", "self.resolve_head().await?;"),
+        WpRotVerdict => s!("rotation: under the write lock, the kernel's verdict over the flushing file and the directory epochs (flushing_file::rotate_verdict): refuse, sync the directory first, or rotate", "glidefs/src/block/write_cache/flush.rs", "match rotate_verdict("),
+        WpRotSync => s!("rotation: the directory fsync before the marker is rewritten, when a directory change is unsynced; a failure ends the flush (counted, returned)", "glidefs/src/block/write_cache/flush.rs", "if let Err(e) = self.inner.sync_cache_dir(dir_epoch) {"),
         WpRotMarker => s!("rotation: the boundary sequence is written and synced before the rename, under the data-file write lock", "glidefs/src/block/write_cache/flush.rs", "let rotation_seq = self.inner.sequence.current();"),
         WpRename => s!("rotation: the active file is renamed to the flushing file and a new one created", "glidefs/src/block/write_cache/flush.rs", "if let Err(e) = std::fs::rename(&active_path, &flushing_path) {"),
         WpClaim => s!("rotation: every DIRTY block is claimed (DIRTY to SYNCING, flush_kernel::step Claim)", "glidefs/src/block/write_cache/flush.rs", "if self.inner.transition_dirty_to_syncing(idx) {"),
@@ -350,7 +354,7 @@ pub const ALL: &[Site] = &{
         V51CutSnapshotPut, V51CutTomb, V51RetrySnapshotHead, V51RetryTombHead, V51DeleteTomb, V51TagGet, V51TagPut, V51PromoteRead, V51PromoteBasePut, V51PromoteBaseGet, V51PromoteIxGet, V51PromoteIxPut,
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
-        WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
+        WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
     ]
 };
 

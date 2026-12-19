@@ -63,33 +63,16 @@ fn a_failed_sync_is_never_an_acknowledgement() {
 }
 
 /// A flush cycle fails once, anywhere in it (rotation, the pack PUT, the head CAS, the eviction, the checkpoint, the retiring of the flushing
-/// file), is retried, and a crash lands anywhere: no acknowledged write is lost and no read goes backwards.
+/// file, the directory fsync after it), is retried, and a crash lands anywhere: no acknowledged write is lost and no read goes backwards. Red
+/// under `mut_f1_today` (finding F1: a rotation rewrote the marker with the unlink of the last flushing file unsynced, and a crash that lost the
+/// unlink beside the new marker recopied the old file's zeros over an acknowledged write).
 #[test]
 fn a_failed_flush_cycle_loses_no_write() {
-    holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).fails(1).unlink_sync_fails(false));
+    holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).fails(1));
 }
 
 /// A store reply is lost (the PUT or the CAS may have landed) once, in a cycle, with a crash.
 #[test]
 fn a_lost_store_reply_loses_no_write() {
     holds(Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).timeouts(1));
-}
-
-/// FINDING F1, kept as a test that passes while the bug stands (and goes red the day it is fixed, when it is deleted and the scenario above
-/// takes `unlink_sync_fails(true)`).
-///
-/// The directory fsync after retiring the flushing file fails (`flush.rs`, `retire_flushing_file`): the code logs it, returns `Unlink`, and the
-/// next flush cycle finds no flushing file and rotates, overwriting the rotation marker with the new boundary. A crash that loses both the
-/// unlink and the new rename leaves the OLD flushing file (empty, from a rotation at sequence 0) beside the NEW marker (sequence 1): recovery
-/// reads the WAL's record 1 as written before the rotation (`recopy_verdict`: 1 <= 1) and copies the old file's zeros over the active file's
-/// acknowledged bytes. The acknowledged write is read back as zeros.
-#[test]
-fn bug_repro_a_flushing_files_unsynced_unlink_meets_the_next_rotations_boundary() {
-    let m = Wp::new(vec![W0, FLUSH], Transport::UserCopy).crashes(1).cycles(2).fails(1);
-    let c = m.clone().checker().threads(8).spawn_bfs().join();
-    println!("{} unique states, {} generated", c.unique_state_count(), c.state_count());
-    let p = c.discovery("D1 an acknowledged FLUSH's writes and an acknowledged FUA write are read back, after any crash and recovery").expect("the counterexample is gone: the bug is fixed; delete this test");
-    for (i, (s, a)) in p.clone().into_vec().iter().enumerate() {
-        println!("{:>3}. {:<24} => {}", i, a.as_ref().map_or(String::new(), |a| format!("{a:?}")), m.brief(s));
-    }
 }
