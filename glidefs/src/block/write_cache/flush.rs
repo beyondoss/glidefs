@@ -629,7 +629,7 @@ impl WriteCache<Active> {
     /// (`head_kernel::cut_slot`) and refuses a commit whose `cut_hw` is below it. Callers hold `flush_lock`.
     async fn commit_cut(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
     ) -> Result<(u64, u64), CacheError> {
@@ -1300,7 +1300,7 @@ impl WriteCache<Active> {
     /// The flush_scheduler must acquire this lock around the
     /// `flush_packs` + `sync_manifest` sequence to prevent concurrent
     /// manifest uploads from racing with `flush_to_s3` (drain path).
-    pub(crate) fn flush_lock(&self) -> &glidefs_kernels::cut_hold::CutLock {
+    pub(crate) fn flush_lock(&self) -> &crate::block::cut_hold::CutLock {
         &self.inner.flush_lock
     }
 
@@ -2448,7 +2448,7 @@ impl WriteCache<Active> {
     /// nothing.
     pub(crate) async fn flush_until_no_skips(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         pack_index_cache: &Arc<crate::block::pack_index_cache::PackIndexCache>,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
@@ -2551,7 +2551,7 @@ impl WriteCache<Active> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         // Mutant `mut_hop_cut_unlocked`: the cut reads and lands without the head's flush lock.
         // (The mutant takes a lock of its own that no other cut contends for.)
-        let _own_lock = glidefs_kernels::cut_hold::CutLock::new();
+        let _own_lock = crate::block::cut_hold::CutLock::new();
         let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { _own_lock.lock().await } else { self.inner.flush_lock.lock().await };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
@@ -2790,7 +2790,7 @@ impl WriteCache<Active> {
     /// What `owner` cut of this export: one entry per owner marker, with whether its manifest exists.
     pub(crate) async fn owned_cut_view(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         owner: &str,
     ) -> Result<Vec<(u64, bool)>, CacheError> {
@@ -2810,7 +2810,7 @@ impl WriteCache<Active> {
     /// manifest that cannot be read fails the retry loudly, nothing answered.
     async fn retry_answers(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         index: Option<&super::CutIndex>,
         sequence: u64,
@@ -2856,7 +2856,7 @@ impl WriteCache<Active> {
     /// A cut's marker write: the only caller of `ContentStore::put_snapshot_owner`, and only with the cut's hold of the flush lock.
     async fn put_cut_marker(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         owner: &str,
         sequence: u64,
@@ -2868,7 +2868,7 @@ impl WriteCache<Active> {
     /// A cut's index entry write (`D/ix/{vol}/{inc}/{seq}`): after the snapshot and the recheck that committed it, with the cut's hold of the flush lock.
     async fn put_cut_index(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         index: &super::CutIndex,
         sequence: u64,
@@ -2886,7 +2886,7 @@ impl WriteCache<Active> {
     /// cut's hold of the flush lock.
     async fn put_cut_manifest(
         &self,
-        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,
+        _hold: &crate::block::cut_hold::CutHold<'_>,
         content_store: &ContentStore,
         sequence: u64,
         manifest_bytes: Vec<u8>,
@@ -2905,7 +2905,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         owner: &str,
     ) -> Result<Option<u64>, CacheError> {
-        let owned = self.owned_cut_view(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), content_store, owner).await?;
+        let owned = self.owned_cut_view(&crate::block::cut_hold::CutLock::new().lock().await.hold(), content_store, owner).await?;
         Ok(glidefs_kernels::snapshot_owner::retry_answer(&owned))
     }
 }

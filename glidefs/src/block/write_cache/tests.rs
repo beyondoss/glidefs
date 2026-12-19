@@ -5115,10 +5115,10 @@ fn cut_hold_structure() {
 
     // The sinks take the hold, and nothing else writes a cut's marker or manifest.
     for sig in [
-        "async fn flush_until_no_skips(\n        &self,\n        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,",
-        "async fn owned_cut_view(\n        &self,\n        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,",
-        "async fn put_cut_marker(\n        &self,\n        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,",
-        "async fn put_cut_manifest(\n        &self,\n        _hold: &glidefs_kernels::cut_hold::CutHold<'_>,",
+        "async fn flush_until_no_skips(\n        &self,\n        _hold: &crate::block::cut_hold::CutHold<'_>,",
+        "async fn owned_cut_view(\n        &self,\n        _hold: &crate::block::cut_hold::CutHold<'_>,",
+        "async fn put_cut_marker(\n        &self,\n        _hold: &crate::block::cut_hold::CutHold<'_>,",
+        "async fn put_cut_manifest(\n        &self,\n        _hold: &crate::block::cut_hold::CutHold<'_>,",
     ] {
         assert!(prod.contains(sig), "a cut step must take the hold: {sig}");
     }

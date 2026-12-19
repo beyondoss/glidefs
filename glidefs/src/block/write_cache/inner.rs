@@ -700,7 +700,7 @@ pub(crate) struct CacheInner {
     /// manifests. Without this, two concurrent `flush_to_s3` calls can each
     /// serialize the in-memory VolumeManifest at different points, and
     /// last-writer-wins on S3 can overwrite a correct manifest with a stale one.
-    pub(crate) flush_lock: glidefs_kernels::cut_hold::CutLock,
+    pub(crate) flush_lock: crate::block::cut_hold::CutLock,
 
     /// This writer's hold on its volume's head (`V_own` and `V_a`, DESIGN-v5.1 s2.3), set by the owner of V_own (`WriteCache::set_head`: the attach,
     /// the create, the handoff successor's adopt) and by nothing else. Every publish is `HeadHandle::commit` on it; a cache with none commits
