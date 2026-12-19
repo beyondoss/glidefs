@@ -108,10 +108,7 @@ pub async fn profile_base(
     }
 
     // --- Reconstruct the boot command: cmd > recorded runspec ---
-    let runspec = match content_store.get_runspec(&spec.name).await? {
-        Some(b) => RunSpec::from_json(&b).ok(),
-        None => None,
-    };
+    let runspec = parse_runspec(&spec.name, content_store.get_runspec(&spec.name).await?)?;
     let (argv, env, workdir, mut static_seed, config_digest) = if let Some(cmd) = &spec.cmd {
         (
             vec!["/bin/sh".into(), "-c".into(), cmd.clone()],
@@ -231,4 +228,44 @@ pub async fn profile_base(
         fs_type,
         fingerprint,
     })
+}
+
+/// The recorded runspec: none recorded is `None`; bytes that do not parse are an error (a damaged runspec would otherwise profile the boot with
+/// an empty env, workdir and seed and publish that boot set as if it were the image's). `mut_runspec_damaged_is_none`: today's `.ok()`.
+fn parse_runspec(name: &str, bytes: Option<Vec<u8>>) -> Result<Option<RunSpec>> {
+    if cfg!(feature = "mut_runspec_damaged_is_none") {
+        return Ok(bytes.and_then(|b| RunSpec::from_json(&b).ok()));
+    }
+    bytes
+        .map(|b| RunSpec::from_json(&b).with_context(|| format!("the recorded runspec of '{name}' does not parse")))
+        .transpose()
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+mod tests {
+    use super::*;
+
+    /// A base whose recorded runspec is damaged is not profiled: the profile fails on the runspec, before any sandbox runs.
+    #[tokio::test]
+    async fn a_damaged_runspec_fails_the_profile() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let cs = Arc::new(ContentStore::new_for_test(store, "test/exports/pfx"));
+        cs.put_manifest("bases/b", VolumeManifest::new(1 << 20, 131072).serialize().unwrap(), None).await.unwrap();
+        cs.put_runspec("b", b"{not json".to_vec()).await.unwrap();
+        let spec = ProfileSpec {
+            name: "b".into(),
+            cmd: Some("true".into()),
+            seed_paths: vec![],
+            fs_type: None,
+            sandbox: None,
+            trusted: true,
+            runs: 1,
+            timeout: Duration::from_secs(1),
+            force: true,
+            max_blocks: 16,
+        };
+        let r = profile_base(cs, &ProfileConfig::default(), spec, None).await;
+        let e = r.err().expect("a damaged runspec must fail the profile");
+        assert!(format!("{e:#}").contains("does not parse"), "the failure is the runspec's, got: {e:#}");
+    }
 }

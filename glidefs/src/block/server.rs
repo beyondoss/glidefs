@@ -359,11 +359,7 @@ impl NBDServer {
                     std_listener.set_nonblocking(true)?;
                     UnixListener::from_std(std_listener)?
                 } else {
-                    // Remove existing socket file if it exists
-                    if path.exists() {
-                        warn!("Removing existing Unix socket at {:?}", path);
-                        let _ = std::fs::remove_file(path);
-                    }
+                    prepare_socket_path(path)?;
                     let l = UnixListener::bind(path).map_err(|e| {
                         std::io::Error::new(
                             e.kind(),
@@ -1252,8 +1248,65 @@ impl<R: AsyncRead + Unpin + Send + 'static, W: AsyncWrite + Unpin + Send + 'stat
 
 }
 
+/// Clear the way for a bind at `path`, as `socket_path::path_verdict` says: a socket no peer answers on (a crashed server's) is removed; a live
+/// peer's socket and any other file are refused and left alone (a bind would fail on them, and removing them takes the path from whoever owns it).
+/// A remove that fails is returned; a connect that fails for any reason but a refusal counts as a live peer.
+fn prepare_socket_path(path: &std::path::Path) -> std::io::Result<()> {
+    use glidefs_kernels::socket_path::{Seen, path_verdict};
+    use std::os::unix::fs::FileTypeExt;
+    let seen = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seen::Nothing,
+        Err(e) => return Err(e),
+        Ok(m) if !m.file_type().is_socket() => Seen::OtherFile,
+        Ok(_) => match std::os::unix::net::UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Seen::StaleSocket,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seen::Nothing,
+            _ => Seen::LiveSocket,
+        },
+    };
+    apply_path_act(path, path_verdict(seen))
+}
+
+/// Perform what `path_verdict` chose (a performer: it takes the kernel's answer and does exactly that).
+fn apply_path_act(path: &std::path::Path, act: glidefs_kernels::socket_path::PathAct) -> std::io::Result<()> {
+    use glidefs_kernels::socket_path::PathAct;
+    match act {
+        PathAct::Bind => Ok(()),
+        PathAct::RemoveAndBind => {
+            warn!("Removing the stale Unix socket at {:?}", path);
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        }
+        PathAct::Refuse => Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("NBD Unix socket path {path:?} is a live peer's socket or not a socket: refusing to remove it"),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// `mut_socket_removes_anything`: only a socket nobody answers on is removed; an operator's file and a live peer's socket stay.
+    #[test]
+    fn test_the_socket_path_is_cleared_only_of_a_stale_socket() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("nbd.sock");
+        assert!(super::prepare_socket_path(&p).is_ok(), "a free path binds");
+        std::fs::write(&p, b"an operator's file").unwrap();
+        assert_eq!(super::prepare_socket_path(&p).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(std::fs::read(&p).unwrap(), b"an operator's file", "a regular file is left alone");
+        std::fs::remove_file(&p).unwrap();
+        let live = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        assert_eq!(super::prepare_socket_path(&p).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+        assert!(p.exists(), "a live peer's socket stays");
+        drop(live); // closing the listener leaves the file: a crashed server's socket
+        assert!(p.exists());
+        super::prepare_socket_path(&p).unwrap();
+        assert!(!p.exists(), "a stale socket is removed");
+    }
+
     use super::*;
     use std::io::Cursor;
     use tokio::io::{duplex, AsyncWriteExt};

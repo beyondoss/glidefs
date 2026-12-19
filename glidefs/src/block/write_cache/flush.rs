@@ -1363,6 +1363,35 @@ impl WriteCache<Active> {
         // === Single write lock: everything below is atomic w.r.t. I/O ===
         let mut data_file_guard = self.inner.data_file.write();
 
+        // The rename below replaces whatever is at the flushing path, and a flushing file is the only copy of a claimed block's bytes until the
+        // store has them. Refuse here, before anything is written or flagged, whoever the caller is: the kernel's verdict over the handle and
+        // the path, read under the data-file write lock (a flush holds `flush_lock`, and only a rotation makes the file).
+        {
+            use glidefs_kernels::flushing_file::{Presence, Rotate, rotate_verdict};
+            let held = self.inner.flushing_file.lock().is_some() || flushing_path.exists();
+            // A directory change not yet covered by a directory fsync (the unlink of the last flushing file, a rename) is synced before the
+            // marker below is rewritten: a crash that loses the unlink would leave the old flushing file beside the new marker (finding F1).
+            // The directory fsync runs under the lock (a few ms, only when a change is pending); when it fails the rotation does not run:
+            // counted and returned, and the next flush retries it before anything else.
+            let dir_epoch = self.inner.dir_epoch.load(Ordering::Acquire);
+            match rotate_verdict(
+                if held { Presence::Present } else { Presence::Absent },
+                dir_epoch,
+                self.inner.dir_synced_epoch.load(Ordering::Acquire),
+            ) {
+                Rotate::Refuse => return Err(CacheError::FlushBlocked),
+                Rotate::SyncDirFirst => {
+                    if let Err(e) = self.inner.sync_cache_dir(dir_epoch) {
+                        self.inner.rotation_dir_sync_failures.fetch_add(1, Ordering::Relaxed);
+                        super::ROTATION_DIR_SYNC_FAILURES.fetch_add(1, Ordering::Relaxed);
+                        warn!(error = %e, "directory fsync before a rotation failed: the rotation does not run, the next flush retries it");
+                        return Err(CacheError::Io(e));
+                    }
+                }
+                Rotate::Rotate => {}
+            }
+        }
+
         // Capture rotation_seq under the write lock: all writes with
         // sequence <= this value have completed their pwrite to the current
         // active file (which is about to become the flushing file). Used by
@@ -2711,7 +2740,8 @@ impl WriteCache<Active> {
     /// removes the export's closed markers older than the request bound.
     pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        content_store.put_owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
+        let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
+        content_store.put_owner_closed(&hold, &self.inner.export_name, self.snap_inc()?, owner).await?;
         content_store
             .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
             .await?;
@@ -2792,7 +2822,7 @@ impl WriteCache<Active> {
         owner: &str,
         sequence: u64,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
+        content_store.put_snapshot_owner(_hold, &self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
         Ok(())
     }
 
@@ -2825,7 +2855,7 @@ impl WriteCache<Active> {
         // O5: the snapshot lands under the head's flush lock (`_hold`), after the head committed the packs it names. No epoch follows: the
         // collector scans heads, then snapshots, then manifests (`gc_scan::scan_after`), and holds a pass record that defers snapshot removal.
         let inc = self.snap_inc().map_err(|_| crate::block::content_store::ContentStoreError::PurgeIncomplete("no pack slot: the cut's incarnation is unknown"))?;
-        content_store.put_snapshot(&self.inner.export_name, inc, sequence, manifest_bytes).await
+        content_store.put_snapshot(_hold, &self.inner.export_name, inc, sequence, manifest_bytes).await
     }
 
     /// The sequence `owner` already cut of this export, if any: the highest owner marker that has a manifest. Only the

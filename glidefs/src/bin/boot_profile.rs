@@ -364,9 +364,16 @@ async fn profile_layered(
     })
     .await;
 
+    // Every device is removed before a trace failure is returned.
+    let mut trace_err = None;
     for l in &layers {
         server.remove_device(&l.dev_name).await.ok();
-        l.tracer.finish();
+        if let Err(e) = l.tracer.finish() {
+            trace_err.get_or_insert_with(|| anyhow::anyhow!("boot profiling: the read trace of {} is incomplete: {e}", l.digest));
+        }
+    }
+    if let Some(e) = trace_err {
+        return Err(e);
     }
     match ran {
         Ok(Ok(())) => {}

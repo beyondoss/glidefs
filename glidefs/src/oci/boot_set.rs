@@ -273,7 +273,7 @@ impl Index {
     /// Follow the symlink/hardlink chain to the real file path, or `None`.
     fn resolve_real(&self, path: &str) -> Option<String> {
         let mut cur = norm(path);
-        for _ in 0..40 {
+        for _ in 0..glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::SymlinkChain) {
             if self.is_file(&cur) {
                 return Some(cur);
             }

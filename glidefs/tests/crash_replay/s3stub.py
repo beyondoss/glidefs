@@ -6,7 +6,10 @@ wide enough to hit. `mark` is called under the state lock BEFORE the mutation is
 so anything the daemon did after a response is after that mark in the log.
 
 Supports what glidefs's object_store client issues for small packs: PUT (If-None-Match: *, If-Match), GET (Range),
-HEAD, DELETE, bulk delete, copy, ListObjectsV2. No multipart (packs here are far below its threshold).
+HEAD, DELETE (If-Match: 412 at a stale ETag, 404 for an absent key, as S3 answers), bulk delete, copy, ListObjectsV2, and
+multipart (create, part, create-only completion with If-None-Match: *, abort). The daemon's startup store probe
+(`store_probe`, C3 conditional delete, C1-mp create-only completion) refuses a store without them. A completed multipart
+upload is journalled as one `put`, like any other object write.
 """
 import hashlib
 import json
@@ -27,6 +30,8 @@ class State:
     def __init__(self, mark=None, journal_dir=None, delay=0.0, fault_rate=0.0, fault_seed=1):
         self.lock = threading.Lock()
         self.objs = {}      # key -> bytes
+        self.uploads = {}   # upload id -> (key, {part number: bytes})
+        self.next_upload = 0
         self.mark = mark
         self.n = 0
         self.jdir = journal_dir
@@ -127,6 +132,13 @@ def make_handler(st, bucket):
             if st.delay:
                 time.sleep(st.delay)
             src = self.headers.get("x-amz-copy-source")
+            if "partNumber" in q and "uploadId" in q:
+                with st.lock:
+                    up = st.uploads.get(q["uploadId"][0])
+                    if up is None:
+                        return self._err(404, "NoSuchUpload")
+                    up[1][int(q["partNumber"][0])] = data
+                return self._send(200, b"", {"ETag": st.etag(data)})
             with st.lock:
                 if src:
                     sk = unquote(src).lstrip("/").partition("/")[2]
@@ -194,7 +206,17 @@ def make_handler(st, bucket):
             b, k, q = self._key()
             if self._faulted():
                 return
+            if "uploadId" in q:  # AbortMultipartUpload
+                with st.lock:
+                    if st.uploads.pop(q["uploadId"][0], None) is None:
+                        return self._err(404, "NoSuchUpload")
+                return self._send(204, b"", {"Content-Length": "0"})
+            im = self.headers.get("If-Match")
             with st.lock:
+                if im is not None and k in st.objs and st.etag(st.objs[k]) != im:
+                    return self._err(412, "PreconditionFailed")  # a stale ETag: refused, the object stays
+                if im is not None and k not in st.objs:
+                    return self._err(404, "NoSuchKey")
                 if k in st.objs:
                     st.journal("del", k)
                     del st.objs[k]
@@ -216,6 +238,35 @@ def make_handler(st, bucket):
                             del st.objs[kk]
                         out.append(f"<Deleted><Key>{escape(kk)}</Key></Deleted>")
                 return self._send(200, ("<DeleteResult>" + "".join(out) + "</DeleteResult>").encode(),
+                                  {"Content-Type": "application/xml"})
+            if "uploads" in q:  # CreateMultipartUpload
+                with st.lock:
+                    st.next_upload += 1
+                    uid = f"up{st.next_upload}"
+                    st.uploads[uid] = (k, {})
+                return self._send(200, (f"<InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{escape(k)}</Key>"
+                                        f"<UploadId>{uid}</UploadId></InitiateMultipartUploadResult>").encode(),
+                                  {"Content-Type": "application/xml"})
+            if "uploadId" in q:  # CompleteMultipartUpload
+                with st.lock:
+                    up = st.uploads.get(q["uploadId"][0])
+                    if up is None or up[0] != k:
+                        return self._err(404, "NoSuchUpload")
+                    if self.headers.get("If-None-Match") == "*" and k in st.objs:
+                        return self._err(412, "PreconditionFailed")  # the upload stays open for the caller's abort
+                    im = self.headers.get("If-Match")
+                    if im is not None and (k not in st.objs or st.etag(st.objs[k]) != im):
+                        return self._err(412, "PreconditionFailed")
+                    nums = [int(n) for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]
+                    if not nums or any(n not in up[1] for n in nums):
+                        return self._err(400, "InvalidPart")
+                    data = b"".join(up[1][n] for n in nums)
+                    st.journal("put", k, data)
+                    st.objs[k] = data
+                    del st.uploads[q["uploadId"][0]]
+                    et = st.etag(data)
+                return self._send(200, (f"<CompleteMultipartUploadResult><Key>{escape(k)}</Key>"
+                                        f"<ETag>{escape(et)}</ETag></CompleteMultipartUploadResult>").encode(),
                                   {"Content-Type": "application/xml"})
             self._err(501, "NotImplemented")
 

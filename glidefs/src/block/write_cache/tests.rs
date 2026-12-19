@@ -153,6 +153,32 @@ async fn test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_fl
     cache.flush().expect("the directory fsync succeeds and covers it");
 }
 
+/// Red under `mut_f1_today` (finding F1): a rotation rewrites the rotation marker, so it runs only when every directory change is covered by a
+/// directory fsync. The unlink of the last flushing file whose directory fsync failed is such a change: the next rotation syncs the directory
+/// first, and when that fails it does not run (counted and returned, nothing moved, the marker untouched).
+#[tokio::test]
+async fn test_a_rotation_waits_for_an_unsynced_directory_change() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"x").unwrap();
+    cache.flush().unwrap();
+    cache.rotate_data_file().unwrap();
+    cache.flush().unwrap();
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    assert!(matches!(cache.retire_flushing_file().await, Ok(glidefs_kernels::flushing_file::Unlink::Unlink)));
+    assert!(!dir.path().join("test.flushing").exists());
+    let marker = std::fs::read(dir.path().join("test.rotation")).ok();
+    cache.write(4096, b"acknowledged after the unlink").unwrap();
+    assert!(cache.rotate_data_file().is_err(), "the unlink is not durable: the rotation does not run");
+    assert!(!dir.path().join("test.flushing").exists(), "nothing was renamed");
+    assert_eq!(std::fs::read(dir.path().join("test.rotation")).ok(), marker, "the marker was not rewritten");
+    assert_eq!(cache.inner.rotation_dir_sync_failures.load(Ordering::Relaxed), 1, "the failed directory fsync is counted");
+    cache.inner.dir_sync_fails.store(false, Ordering::Release);
+    cache.rotate_data_file().expect("the directory fsync succeeds and the rotation goes");
+    assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "the unlink and the rotation are both covered");
+}
+
 /// Group commit (`flush`): concurrent writers that each flush are all acknowledged, and share flushes; while the
 /// directory fsync fails no caller is acknowledged, whichever flush it shared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -212,6 +238,44 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
         assert!(fenced(cache.pwrite_and_commit(0, b"x")));
     }
     assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
+}
+
+/// `mut_f20_today` (a rotation renames the active file over an existing flushing file): a rotation never replaces a flushing file, whoever calls
+/// it. The flushing file's bytes (the only copy of a claimed block) stay, and nothing is flagged or written.
+#[tokio::test]
+async fn test_a_rotation_refuses_to_overwrite_a_flushing_file() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    let flushing = dir.path().join("test.flushing");
+    std::fs::write(&flushing, b"the only copy of a claimed block").unwrap();
+    let before = std::fs::read(dir.path().join("test.cache")).unwrap();
+    assert!(matches!(cache.rotate_data_file(), Err(CacheError::FlushBlocked)));
+    assert!(matches!(cache.rotate_and_snapshot(), Err(CacheError::FlushBlocked)));
+    assert_eq!(std::fs::read(&flushing).unwrap(), b"the only copy of a claimed block");
+    assert_eq!(std::fs::read(dir.path().join("test.cache")).unwrap(), before, "the active file did not move");
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert_eq!(cache.dirty_block_count(), 1, "no block was claimed");
+    // With the file gone the rotation goes (the refusal lasts only while the file does).
+    std::fs::remove_file(&flushing).unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(cache.inner.flushing_active.load(Ordering::Acquire));
+}
+
+/// NEW-13 with the guard in the way of the directory trick: the rename itself fails (the active path is gone), and no rotation is left behind.
+#[tokio::test]
+async fn test_a_rotation_whose_active_file_is_gone_resets_the_rotation_flags() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    std::fs::remove_file(dir.path().join("test.cache")).unwrap();
+    assert!(matches!(cache.rotate_data_file(), Err(CacheError::Io(_))));
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert!(cache.inner.flushing_file.lock().is_none());
 }
 
 /// NEW-13: a rotation whose rename fails leaves no rotation behind (`flushing_active` and `rotation_seq` reset), so the next flush is not
@@ -2982,6 +3046,8 @@ async fn test_promote_does_not_zero_not_present_when_ff_stale() {
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
     h.cache.inner.flushing_active.store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
+    // The checkpoint unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
+    std::fs::remove_file(h.cache.inner.config.flushing_path()).unwrap();
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 
     // A NEW flush begins on an unrelated block: block 1 is written and rotated.
@@ -4853,6 +4919,8 @@ async fn a_promote_reread_of_a_clean_block_bails() {
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
     h.cache.inner.flushing_active.store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
+    // The checkpoint unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
+    std::fs::remove_file(h.cache.inner.config.flushing_path()).unwrap();
     h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![1]);
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
@@ -5018,15 +5086,15 @@ fn cut_hold_structure() {
 
     // The mints: exactly two, each on the line after the lock is taken; a third (the mutation's) lives behind its feature.
     let mints: Vec<usize> = prod.match_indices("CutHold::under(").map(|(i, _)| i).collect();
-    assert_eq!(mints.len(), 3, "CutHold::under must be called in snapshot_owned, flush_to_s3 and the mutation only");
-    for &i in &mints[..2] {
+    assert_eq!(mints.len(), 4, "CutHold::under must be called in snapshot_owned, flush_to_s3, close_owner and the mutation only");
+    for &i in &mints[..3] {
         let before = &prod[..i];
         let lock = before.rfind("flush_lock.lock().await").expect("a mint without a lock before it");
         assert!(before[lock..].lines().count() <= 4, "a CutHold must be minted right after the lock is taken");
         assert!(prod[i..].starts_with("CutHold::under(&_flush_guard)"), "a CutHold borrows the lock's guard");
     }
     assert!(
-        prod[..mints[2]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[2] - c < 600),
+        prod[..mints[3]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[3] - c < 600),
         "the third mint must be the mutation's"
     );
 
@@ -5041,6 +5109,8 @@ fn cut_hold_structure() {
     }
     assert_eq!(prod.matches(".put_snapshot_owner(").count(), 1, "only put_cut_marker writes a marker");
     assert_eq!(prod.matches(".put_snapshot(").count(), 1, "only put_cut_manifest writes a cut's manifest");
+    assert_eq!(prod.matches(".put_owner_closed(").count(), 1, "only close_owner writes a closed marker");
+    assert!(prod.contains("content_store.put_owner_closed(&hold,"), "close_owner writes the closed marker under its hold");
 
     // Order inside snapshot_owned: lock, hold, owner check, flush, marker, manifest.
     let start = prod.find("pub async fn snapshot_owned").expect("snapshot_owned");

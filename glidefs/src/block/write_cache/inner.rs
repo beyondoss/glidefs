@@ -783,6 +783,8 @@ pub(crate) struct CacheInner {
     pub(super) dir_synced_epoch: AtomicU64,
     /// Directory fsyncs that failed after the flushing file's unlink, for this cache (also added to the process-wide `UNLINK_DIR_SYNC_FAILURES`).
     pub(super) unlink_dir_sync_failures: AtomicU64,
+    /// Directory fsyncs that failed before a rotation (it did not run).
+    pub(super) rotation_dir_sync_failures: AtomicU64,
 
     /// Group commit of FLUSHes (`WriteCache::flush`, `durability::group_verdict`): the flush in progress and the outcome of the ones done.
     pub(super) flush_group: parking_lot::Mutex<glidefs_kernels::durability::GroupState>,
@@ -1024,13 +1026,13 @@ pub(super) fn finish_copy_back(
     dir: &std::path::Path,
     flushing_path: &std::path::Path,
 ) -> std::io::Result<()> {
-    if plan.sync_data_before_unlink {
+    if plan.sync_data_before_unlink() {
         data_file.sync_all()?;
     }
-    if plan.sync_dir_before_unlink {
+    if plan.sync_dir_before_unlink() {
         File::open(dir)?.sync_all()?;
     }
-    if plan.unlink {
+    if plan.unlink() {
         match std::fs::remove_file(flushing_path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

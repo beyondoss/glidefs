@@ -9,7 +9,7 @@ on and demands a failure). scripts/gates/mutants.tsv is the registry: `mutant<TA
   rust   kernels            `cargo test -p glidefs-kernels --features <mutant>` goes red
          glidefs:<filter>   `cargo test -p glidefs --features test-utils,<mutant> -- <filter>` goes red (filter names a test fn or module)
          models:<test fn>   `cargo test -p glidefs-models --features <mutant> -- <test fn>` goes red (models/Cargo.toml forwards the mutant to the kernels)
-         a+b                a mutant with more than one red leg (glidefs:..+models:..): every leg must go red
+         a+b                a mutant with more than one red leg (kernels+models:.., glidefs:..+models:..): every leg must go red
          -                  no Rust test with teeth: tracked (ref), never a new row
 Checks: the registry is exactly the declared mutants; every kernels mutant is forwarded by glidefs/Cargo.toml; every mutant has a cfg site
 in the code (a mutant that changes nothing is vacuous) and every cfg'd feature is declared (a typo is silently off); a glidefs filter
@@ -64,7 +64,7 @@ for m, r in sorted(rows.items()):
             if not flt or not any(n == last for _, n in tests): bad.append(f"NO-TEST {m}: filter `{flt}` names no test fn")
             if leg.startswith("models:") and f"glidefs-kernels/{m}" not in MODELS_TOML: bad.append(f"NOT-FORWARDED {m}: models/Cargo.toml must have `{m} = [\"glidefs-kernels/{m}\"]` (a model test cannot turn it on)")
         elif leg not in ("kernels", "-", "verus-only"): bad.append(f"BAD-ROW {m}: rust leg {leg!r}")
-    if len(legs) > 1 and any(l in ("kernels", "-", "verus-only") for l in legs): bad.append(f"BAD-ROW {m}: `+` joins glidefs:/models: legs only")
+    if len(legs) > 1 and any(l in ("-", "verus-only") for l in legs): bad.append(f"BAD-ROW {m}: `+` joins kernels/glidefs:/models: legs only")
     if rust.startswith(("glidefs:", "models:")) or "+" in rust:
         pass
     elif rust == "verus-only":

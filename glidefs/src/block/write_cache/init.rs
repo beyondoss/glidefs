@@ -148,7 +148,7 @@ impl WriteCache<Initializing> {
         }
 
         // Initialize sequence counter
-        let sequence = SequenceNumber::new(plan.initial_seq);
+        let sequence = SequenceNumber::new(plan.initial_seq());
 
         // Rewrite the WAL with only valid entries to remove any torn tail.
         //
@@ -172,7 +172,7 @@ impl WriteCache<Initializing> {
         // successor uses the existing inode as-is and lets the
         // predecessor's flush_scheduler / our own post-takeover
         // checkpoint handle WAL hygiene.
-        if plan.rewrite_wal {
+        if plan.rewrite_wal() {
             use crate::block::wal::serialize_entry;
             use std::io::Write as IoWrite;
             // The rewrite is V2 whatever the format it replays: the header, then the entries as records no sync is witnessed to cover (they are
@@ -236,7 +236,7 @@ impl WriteCache<Initializing> {
         // from the flushing file.
         // Copies from the flushing file not covered by a data-file sync (the cache's `copied_epoch` starts here).
         let recovery_copied = 0u64;
-        if !plan.copy_back && flushing_exists {
+        if !plan.copy_back() && flushing_exists {
             // **Handoff successor passive mode**: the flushing file
             // belongs to the still-running predecessor's in-flight
             // S3 upload. We must NOT recover from it here — recovery
@@ -261,7 +261,7 @@ impl WriteCache<Initializing> {
                 rotation_seq,
                 "found flushing file — deferring recovery until after handoff cutover (passive mode)"
             );
-        } else if plan.copy_back {
+        } else if plan.copy_back() {
             info!(rotation_seq, "found flushing file — recovering from interrupted flush");
             let flushing_file = SyncFile::open(&flushing_path, false, config.device_size)?;
             let block_size = config.block_size;
@@ -437,6 +437,7 @@ impl WriteCache<Initializing> {
             dir_epoch: AtomicU64::new(1),
             dir_synced_epoch: AtomicU64::new(0),
             unlink_dir_sync_failures: AtomicU64::new(0),
+            rotation_dir_sync_failures: AtomicU64::new(0),
             flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
             flush_group_cv: parking_lot::Condvar::new(),
             #[cfg(test)]
@@ -645,6 +646,7 @@ impl WriteCache<Initializing> {
             dir_epoch: AtomicU64::new(1),
             dir_synced_epoch: AtomicU64::new(0),
             unlink_dir_sync_failures: AtomicU64::new(0),
+            rotation_dir_sync_failures: AtomicU64::new(0),
             flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
             flush_group_cv: parking_lot::Condvar::new(),
             #[cfg(test)]

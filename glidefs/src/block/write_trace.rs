@@ -55,10 +55,12 @@ pub enum TraceOp {
 /// already serialized by the cache's mmap write lock, so contention
 /// is minimal.
 pub struct WriteTracer {
-    writer: parking_lot::Mutex<BufWriter<File>>,
+    writer: parking_lot::Mutex<BufWriter<Box<dyn Write + Send>>>,
     start: Instant,
     block_size: u32,
     warned: AtomicBool,
+    /// An entry was dropped on an I/O error: the trace is incomplete, and `finish` says so.
+    failed: AtomicBool,
 }
 
 impl WriteTracer {
@@ -73,7 +75,7 @@ impl WriteTracer {
         export_name: &str,
     ) -> std::io::Result<Self> {
         let file = File::create(path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut writer: BufWriter<Box<dyn Write + Send>> = BufWriter::with_capacity(64 * 1024, Box::new(file));
 
         // Header
         writer.write_all(MAGIC)?;
@@ -106,6 +108,7 @@ impl WriteTracer {
             start: Instant::now(),
             block_size,
             warned: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -127,24 +130,35 @@ impl WriteTracer {
         buf[6..8].copy_from_slice(&span.to_le_bytes());
         buf[8..16].copy_from_slice(&elapsed_us.to_le_bytes());
 
-        // Best-effort: drop writes on I/O error rather than failing the
-        // guest write path.
+        // The guest write path is not failed by a trace I/O error, but the trace is now incomplete: the failure is remembered and `finish`
+        // returns it, so a consumer (the boot-set capture) never reads a truncated trace as a whole one.
         let mut w = self.writer.lock();
-        if let Err(e) = w.write_all(&buf)
-            && !self.warned.swap(true, Ordering::Relaxed)
-        {
-            warn!(error = %e, "write trace I/O failed, further errors will be silent");
+        if let Err(e) = w.write_all(&buf) {
+            self.failed.store(true, Ordering::Release);
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                warn!(error = %e, "write trace I/O failed: the trace is incomplete (finish reports it)");
+            }
         }
     }
 
-    /// Flush buffered data to disk. Called on export teardown.
-    pub fn finish(&self) {
+    /// Flush buffered data to disk. Called on export teardown. An error means the trace on disk is incomplete (an entry was dropped, or the
+    /// flush failed): the caller must not use it.
+    pub fn finish(&self) -> std::io::Result<()> {
         let mut w = self.writer.lock();
-        if let Err(e) = w.flush()
+        let flushed = w.flush();
+        if let Err(e) = &flushed
             && !self.warned.swap(true, Ordering::Relaxed)
         {
             warn!(error = %e, "write trace flush failed");
         }
+        // `mut_trace_drop_unreported` is origin/main's finish exactly: the flush error warned above, nothing returned, a dropped entry unreported.
+        if cfg!(feature = "mut_trace_drop_unreported") {
+            return Ok(());
+        }
+        if self.failed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("write trace dropped an entry on an I/O error"));
+        }
+        flushed
     }
 }
 
@@ -251,7 +265,7 @@ mod tests {
         tracer.record(0, 131072, TraceOp::Write); // block 0, 1 block
         tracer.record(131072 * 5, 131072 * 3, TraceOp::Write); // blocks 5-7, 3 blocks
         tracer.record(131072 * 2, 131072, TraceOp::Trim); // block 2, trim
-        tracer.finish();
+        tracer.finish().unwrap();
 
         // Read back
         let data = std::fs::read(&path).unwrap();
@@ -289,7 +303,7 @@ mod tests {
         let path = dir.path().join("empty.trace");
 
         let tracer = WriteTracer::new(&path, 131072, 512, "empty").unwrap();
-        tracer.finish();
+        tracer.finish().unwrap();
 
         let data = std::fs::read(&path).unwrap();
         assert_eq!(data.len(), 64); // header only
@@ -309,10 +323,41 @@ mod tests {
 
         let long_name = "a".repeat(64);
         let tracer = WriteTracer::new(&path, 131072, 100, &long_name).unwrap();
-        tracer.finish();
+        tracer.finish().unwrap();
 
         let data = std::fs::read(&path).unwrap();
         let header = read_header(&data).unwrap();
         assert_eq!(header.export_name.len(), 32);
+    }
+
+    /// A write that fails once, then succeeds: the failed entry is dropped by `record`, and the later flush succeeds, so only the
+    /// remembered failure tells `finish` the trace is incomplete (`mut_trace_drop_unreported`, which is origin/main's finish).
+    struct FailsFirstWrite(bool);
+    impl Write for FailsFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_trace_that_dropped_an_entry_fails_finish() {
+        let tracer = WriteTracer {
+            writer: parking_lot::Mutex::new(BufWriter::with_capacity(16, Box::new(FailsFirstWrite(false)))),
+            start: Instant::now(),
+            block_size: 131072,
+            warned: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        };
+        // A 16-byte buffer holds one entry; the second forces a write, which fails and drops it.
+        tracer.record(0, 131072, TraceOp::Read);
+        tracer.record(131072, 131072, TraceOp::Read);
+        assert!(tracer.finish().is_err(), "a trace that lost an entry must not finish Ok");
     }
 }

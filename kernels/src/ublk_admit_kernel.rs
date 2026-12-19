@@ -292,6 +292,35 @@ pub fn del_mode(async_supported: bool) -> (r: DelMode)
     DelMode::Async
 }
 
+/// The delete command the kernel chose: the one thing `CtrlOps::delete` sends. Its mode is private and only [`del_command`] builds it, so no code can
+/// send a mode the kernel did not pick for this kernel's support.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct DelCommand {
+    mode: DelMode,
+}
+
+impl DelCommand {
+    pub closed spec fn mode_spec(self) -> DelMode {
+        self.mode
+    }
+
+    /// The mode this command deletes in.
+    pub fn mode(&self) -> (r: DelMode)
+        ensures
+            r == self.mode_spec(),
+    {
+        self.mode
+    }
+}
+
+/// The command for a kernel that does (`true`) or does not (`false`) have `DEL_DEV_ASYNC`: the only constructor of [`DelCommand`].
+pub fn del_command(async_supported: bool) -> (r: DelCommand)
+    ensures
+        r.mode_spec() == del_mode_spec(async_supported),
+{
+    DelCommand { mode: del_mode(async_supported) }
+}
+
 pub open spec fn close_before_delete_spec(mode: DelMode) -> bool {
     mode == DelMode::Sync
 }

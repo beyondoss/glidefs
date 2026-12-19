@@ -1816,19 +1816,11 @@ impl ExportRouter {
         }
     }
 
-    /// Delete `index/images/{name}.json` when it is the export's own (`purge_gate::image_entry_goes`: it resolves to `manifests/{name}` in
-    /// the export's `pool`, the manifest the purge deletes; a detach tags the volume so). Any other entry under the name (a base a promote
-    /// registered) is left. Idempotent: no entry, or one already gone, is `Ok`.
-    /// `decided`: the purge plan already read the entry (`ReadImage`) and named it ours, so it is not read again.
-    async fn delete_own_image_entry(&self, name: &str, pool: &str, decided: bool) -> Result<(), RouterError> {
-        if !decided {
-            let Some(entry) = self.load_image_entry(name).await? else {
-                return Ok(());
-            };
-            if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
-                return Ok(());
-            }
-        }
+    /// Delete `index/images/{name}.json`, which the purge plan read (`ReadImage`) and named the export's own (`purge_gate::image_entry_goes`: it
+    /// resolves to `manifests/{name}` in the export's pool, the manifest the purge deletes; a detach tags the volume so). The plan decides: there
+    /// is no second, undecided read here (a read followed by an unconditional DELETE is a window a promote's entry can fall into). Idempotent: an
+    /// entry already gone is `Ok`.
+    async fn delete_own_image_entry(&self, name: &str) -> Result<(), RouterError> {
         let path = self.index_image_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
@@ -1963,7 +1955,7 @@ impl ExportRouter {
                     }
                 },
                 // The plan read the entry (`ReadImage`) and names it ours: delete it, no second GET.
-                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, pool, true).await {
+                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(e);
@@ -4939,12 +4931,22 @@ impl ExportRouter {
         }
     }
 
+    /// The readiness probe file: one per call. Two concurrent checks on one name made the second `remove_file` find it gone and report a
+    /// writable cache as unwritable (the endpoint answered 503 for a healthy node). `mut_readiness_shared_probe`: today's single name.
+    fn readiness_probe_path(&self) -> PathBuf {
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        if cfg!(feature = "mut_readiness_shared_probe") {
+            return self.cache_dir.join(".health-probe");
+        }
+        self.cache_dir.join(format!(".health-probe.{}.{}", std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed)))
+    }
+
     /// Check readiness: exports exist, cache writable, and S3 reachable.
     pub async fn readiness_check(&self) -> ReadinessStatus {
         let exports_count = self.exports.len();
 
         let cache_writable = {
-            let probe = self.cache_dir.join(".health-probe");
+            let probe = self.readiness_probe_path();
             tokio::fs::write(&probe, b"ok").await.is_ok()
                 && tokio::fs::remove_file(&probe).await.is_ok()
         };
@@ -6698,6 +6700,37 @@ mod tests {
         assert!(validate_export_name("ubuntu-22.04").is_ok());
     }
 
+    /// `readiness_check`: two checks never share a probe file (`mut_readiness_shared_probe`), so one's remove cannot fail the other's.
+    #[tokio::test]
+    async fn readiness_probes_are_distinct_files() {
+        let router = ExportRouter::new_for_test().await;
+        assert_ne!(router.readiness_probe_path(), router.readiness_probe_path());
+    }
+
+    /// `readiness_check`: concurrent checks on a healthy cache directory all report it writable (each probes its own file).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_readiness_checks_all_see_a_writable_cache() {
+        let router = Arc::new(ExportRouter::new_for_test().await);
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let r = Arc::clone(&router);
+            tasks.push(tokio::spawn(async move {
+                let mut unwritable = 0u32;
+                for _ in 0..50 {
+                    if !r.readiness_check().await.cache_writable {
+                        unwritable += 1;
+                    }
+                }
+                unwritable
+            }));
+        }
+        let mut bad = 0;
+        for t in tasks {
+            bad += t.await.unwrap();
+        }
+        assert_eq!(bad, 0, "a healthy cache directory was reported unwritable by a racing probe");
+    }
+
     /// OCI-3 (`mut_oci3_today`): a bless that fails leaves no `manifests/bless-oci-{name}` behind in the pool (it would be a live root pinning
     /// the packs the bless uploaded).
     #[tokio::test]
@@ -8124,8 +8157,8 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner("high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
-            cs.put_snapshot("high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
+            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
             router
@@ -8199,7 +8232,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner("crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 

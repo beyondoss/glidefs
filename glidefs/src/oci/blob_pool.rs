@@ -61,36 +61,43 @@ pub enum Hold {
 /// Mark the blob for `tag` (idempotent), then read the collectors' claims (theorem G's writer step, `gc_liveness::upload_verdict`): a claim
 /// removes the marker and is `Retry` while tries remain (`attempt` of `max`), then an error. The caller uploads only on `Held`.
 pub async fn hold_blob_for_publish(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, tag: &str, attempt: u32, max: u32) -> Result<Hold> {
-    use glidefs_kernels::gc_liveness::{Slot, UploadVerdict, upload_verdict};
+    use glidefs_kernels::gc_liveness::{Held, Marked, Slot};
     let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
     store.put(&marker, PutPayload::from_static(b"")).await.context("put blob marker")?;
+    let marked = Marked::landed(());
     let claims = ObjectPath::from(format!("{}/claims/{}", oci_base.trim_end_matches('/'), hex));
     let claim = match store.list(Some(&claims)).next().await {
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
         Some(Err(e)) => {
             // The claims could not be read: the marker goes, and one that cannot is counted (it pins the blob while the publisher lives).
-            if let Err(d) = crate::failloud::gone(store.delete(&marker).await) {
-                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
-            }
-            return Err(e).context("read blob claims");
+            let e = anyhow::Error::from(e).context("read blob claims");
+            return Err(match retract_blob_marker(store, &marker, marked.claims_unreadable()).await {
+                Ok(()) => e,
+                Err(d) => e.context(d.to_string()),
+            });
         }
     };
-    match upload_verdict(claim, attempt, max) {
-        UploadVerdict::Proceed => Ok(Hold::Held),
-        verdict => {
-            // A claim stands: the marker must go before the retry or the failure is reported, or the blob stays pinned while this holder lives.
-            crate::failloud::gone(store.delete(&marker).await).map_err(|d| {
-                crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
-                anyhow::anyhow!("could not remove the marker {marker}: {d}")
-            })?;
-            if verdict == UploadVerdict::FreshId {
-                Ok(Hold::Retry)
-            } else {
-                anyhow::bail!("blob {hex} stays claimed by a collector: retry the publish once it is gone")
-            }
+    match marked.verdict(claim, attempt, max) {
+        Held::Proceed => Ok(Hold::Held),
+        // A claim stands: the marker must go before the retry or the failure is reported, or the blob stays pinned while this holder lives.
+        Held::Retry(r) => {
+            retract_blob_marker(store, &marker, r).await?;
+            Ok(Hold::Retry)
+        }
+        Held::GiveUp(r) => {
+            retract_blob_marker(store, &marker, r).await?;
+            anyhow::bail!("blob {hex} stays claimed by a collector: retry the publish once it is gone")
         }
     }
+}
+
+/// Remove a blob marker the kernel licensed removing (`Retract`); one that cannot be removed is counted and returned.
+async fn retract_blob_marker(store: &Arc<dyn ObjectStore>, marker: &ObjectPath, _licence: glidefs_kernels::gc_liveness::Retract) -> Result<()> {
+    crate::failloud::gone(store.delete(marker).await).map_err(|d| {
+        crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &d);
+        anyhow::anyhow!("could not remove the marker {marker}: {d}")
+    })
 }
 
 /// [`hold_blob_for_publish`] until it holds the blob or runs out of tries.
@@ -109,10 +116,9 @@ pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, 
 pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, hexes: &[String], tag: &str) {
     for hex in hexes {
         let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
-        if let Err(e) = store.delete(&marker).await
-            && !matches!(e, object_store::Error::NotFound { .. })
-        {
-            tracing::warn!(error = %e, blob = %hex, "failed to remove a blob's pending-publish marker");
+        // A marker that stays pins its blob while the publisher lives: counted (`glidefs_failloud_total{kind="oci_marker"}`), as `release_layers` does.
+        if let Err(e) = crate::failloud::gone(store.delete(&marker).await) {
+            crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
     }
 }
@@ -237,5 +243,19 @@ mod failloud_tests {
         assert!(count(Leak::OciMarker) > before, "and it is counted");
         fail.heal();
         assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
+    }
+
+    /// The publish is over: a marker `release_blobs` cannot remove still pins its blob, so it is counted, not only logged.
+    #[tokio::test]
+    async fn a_marker_that_release_cannot_remove_is_counted() {
+        let fail = Arc::new(DeleteFailing::new("/pending/"));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Held);
+        let before = count(Leak::OciMarker);
+        release_blobs(&store, "oci", &["abc".to_string()], "t").await;
+        assert!(count(Leak::OciMarker) > before, "a marker that stayed after the publish is counted");
+        fail.heal();
+        release_blobs(&store, "oci", &["abc".to_string()], "t").await;
+        assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
     }
 }

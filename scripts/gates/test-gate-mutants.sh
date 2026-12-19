@@ -46,7 +46,11 @@ printf 'mut_n\ty\t-\tGAPS:C2\n' >> $R; printf 'mut_n = []\n' >> kernels/Cargo.to
 red "a new mutant with no red Rust test" 'TRACKED-GREW mut_n'
 printf 'mut_a\ty\tglidefs:\t-\n' > $R; red "an empty filter matches no test" 'NO-TEST mut_a'
 printf 'mut_a\ty\tmodels:a_test_that_was_renamed\t-\n' > $R; red "a models leg naming no test" 'NO-TEST mut_a'
-mkdir -p models; printf '[package]\nname = "m"\n' > models/Cargo.toml; printf 'mut_a\ty\tkernels+models:a_model_test\t-\n' > $R; red "a + joining a kernels leg" 'BAD-ROW mut_a'
+mkdir -p models; printf '[package]\nname = "m"\n' > models/Cargo.toml; printf 'mut_a\ty\t-+models:a_model_test\t-\n' > $R; red "a + joining a no-test leg" 'BAD-ROW mut_a'
+mkdir -p models/tests; printf '[package]\nname = "m"\n[features]\nmut_a = ["glidefs-kernels/mut_a"]\n' > models/Cargo.toml; printf '#[test]\nfn a_model_test() {}\n' > models/tests/t.rs
+printf 'mut_a\ty\tkernels+models:a_model_test\t-\n' > $R; git add -A
+g | grep -q 'gate-mutants OK' && echo "green ok: a kernels leg joined to a models leg" || { echo "FAIL: kernels+models must be green"; exit 1; }
+git checkout -q -- . ; git reset -q; git clean -fdq
 printf 'mut_a\ty\tkernels\t-\n' > $R
 out=$(python3 "$here/gate-mutants.py" "$d" no-such-ref 2>&1 || true); if echo "$out" | grep -q BAD-BASE; then echo "red ok: a bad base ref"; else echo "FAIL: bad base must fail"; exit 1; fi
 out=$(python3 "$here/gate-mutants.py" "$d" 2>&1 || true); if echo "$out" | grep -q 'NO-BASE'; then echo "red ok: no base ref"; else echo "FAIL: no base must fail"; exit 1; fi
