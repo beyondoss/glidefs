@@ -271,7 +271,7 @@ mut_n4_today	-	glidefs:test_no_operation_runs_inside_a_resize	-
 mut_n9_flush_ungated	claimed	kernels	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
-mut_nbd_shutdown_forgives_map_removal	-	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
+mut_nbd_shutdown_forgives_map_removal	y	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
 mut_new7_today	-	kernels	-
@@ -522,3 +522,8 @@ mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
 mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-
+mut_stray_ignores_in_flight	y	glidefs:a_sweep_leaves_the_tmp_file_a_write_holds	-
+mut_map_removed_on_hot_reload	y	kernels	-
+mut_nbd_tuning_set_drops_scheduler	y	glidefs:an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler	-
+mut_run_file_always_removed	y	kernels	-
+mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
