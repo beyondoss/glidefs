@@ -152,7 +152,7 @@ fn order_h3_a_wait_without_a_timeout_is_stuck() {
 fn every_step_is_a_correspondence_row_and_every_row_is_a_step() {
     use glidefs_models::correspondence::{Site, ALL};
     use std::collections::HashSet;
-    let cfg = Cfg { writes: 1, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 1, fetch_faults: true, recover_faults: true, ..NONE };
+    let cfg = Cfg { writes: 1, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 1, fetch_faults: true, recover_faults: true, disk_loss: 1, drains: 1, ..NONE };
     let m = Handoff { cfg };
     let rows: HashSet<Site> = ALL.iter().copied().filter(|s| s.id().starts_with("Ho")).collect();
     let mut seen: HashSet<Site> = HashSet::new();
