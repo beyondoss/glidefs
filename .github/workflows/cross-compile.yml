@@ -4,14 +4,12 @@ on:
   push:
     tags:
       - 'v*'
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
 
-# A new push to a PR cancels that PR's older run; main and tags always run to the end.
+# A new on-demand run of a branch cancels that branch's older run; a tag always runs to the end.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -1,16 +1,17 @@
 name: Rust
 
+# CI is a release gate, not a merge gate (fix forward): it runs on a v* tag, and on demand for any branch or PR head
+# (`gh workflow run rust.yml --ref <branch>`, or "Run workflow" in the Actions tab). Merges to main do not wait on it.
 on:
   push:
-    branches: ["main"]
-  pull_request:
-    branches: ["main"]
+    tags:
+      - 'v*'
+  workflow_dispatch:
 
-# A new push to a PR cancels that PR's older run. A push to main or a tag runs to the end: its group is its own commit, because one group
-# holds one running and one pending run and cancels the older pending one, which is every main run but the last when we merge often.
+# A new on-demand run of a branch cancels that branch's older run; a tag always runs to the end.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -552,6 +553,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Ratchet base (a tag diffs against the previous v* tag; a branch against origin/main; main itself against the last tag)
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then base=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)
+          elif [[ "$GITHUB_REF" != refs/heads/main ]]; then base=origin/main
+          else base=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true); fi
+          echo "BASE_REF=${base:-$(git rev-list --max-parents=0 HEAD | tail -1)}" >> "$GITHUB_ENV"
       - name: Gate self-tests
         run: |
           bash scripts/gates/test-gate-sites.sh
@@ -562,22 +569,14 @@ jobs:
           bash scripts/gates/test-gate-correspondence.sh
       - name: Site ratchet (effects, fail-loud, give-up bounds)
         run: python3 scripts/gates/gate-sites.py . "${BASE_REF:-origin/main}"
-        env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
       - name: Mutant registry
         run: python3 scripts/gates/gate-mutants.py . "${BASE_REF:-origin/main}"
-        env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
       - name: Design rules and request budget (T8)
         run: python3 scripts/gates/gate-design.py . "${BASE_REF:-origin/main}"
-        env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
       - name: Model correspondence (every model transition has one row, one production line)
         run: python3 scripts/gates/gate-correspondence.py .
       - name: Unsafe audit (every unsafe site carries a SAFETY comment)
         run: python3 scripts/gates/gate-unsafe.py . "${BASE_REF:-origin/main}"
-        env:
-          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
 
   verus:
     name: Verus kernels
