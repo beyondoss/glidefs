@@ -98,6 +98,8 @@ mut_readiness_shared_probe = ["glidefs-kernels/mut_readiness_shared_probe"]
 mut_image_entry_delete_unconditional = []
 mut_local_file_any = ["glidefs-kernels/mut_local_file_any"]
 mut_retired_dirs_include_live = ["glidefs-kernels/mut_retired_dirs_include_live"]
+mut_retired_dir_unseen = ["glidefs-kernels/mut_retired_dir_unseen"]
+mut_probe_overwrites = ["glidefs-kernels/mut_probe_overwrites"]
 # OCI-3: a failed bless leaves its scratch manifest (today); `test_a_failed_bless_removes_its_scratch_manifest` fails.
 mut_oci3_today = []
 # FAIL-LOUD: a cleanup that fails after a successful operation is logged and swallowed (today); the failloud, bless-scratch and marker tests fail.

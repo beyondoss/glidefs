@@ -80,3 +80,14 @@ pub use server::NBDServer;
 pub use state::{Active, DeviceState, Draining, Initializing, Recovering};
 #[allow(unused_imports)]
 pub use write_cache::{CacheError, WriteCache, WriteCacheConfig};
+
+/// What a `stat` of `path` found, for the decisions in `glidefs_kernels::local_files`: `NotFound` is `Absent`, any other error `Unknown` (nothing can be
+/// said about the path), never `Absent`.
+pub(crate) fn local_seen(path: &std::path::Path) -> glidefs_kernels::local_files::Seen {
+    use glidefs_kernels::local_files::Seen;
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Seen::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Seen::Absent,
+        Err(_) => Seen::Unknown,
+    }
+}
