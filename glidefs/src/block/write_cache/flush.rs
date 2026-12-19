@@ -2722,7 +2722,8 @@ impl WriteCache<Active> {
     /// removes the export's closed markers older than the request bound.
     pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        content_store.put_owner_closed(&self.inner.export_name, self.snap_inc()?, owner).await?;
+        let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
+        content_store.put_owner_closed(&hold, &self.inner.export_name, self.snap_inc()?, owner).await?;
         content_store
             .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
             .await?;
@@ -2803,7 +2804,7 @@ impl WriteCache<Active> {
         owner: &str,
         sequence: u64,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(&self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
+        content_store.put_snapshot_owner(_hold, &self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
         Ok(())
     }
 
@@ -2836,7 +2837,7 @@ impl WriteCache<Active> {
         // O5: the snapshot lands under the head's flush lock (`_hold`), after the head committed the packs it names. No epoch follows: the
         // collector scans heads, then snapshots, then manifests (`gc_scan::scan_after`), and holds a pass record that defers snapshot removal.
         let inc = self.snap_inc().map_err(|_| crate::block::content_store::ContentStoreError::PurgeIncomplete("no pack slot: the cut's incarnation is unknown"))?;
-        content_store.put_snapshot(&self.inner.export_name, inc, sequence, manifest_bytes).await
+        content_store.put_snapshot(_hold, &self.inner.export_name, inc, sequence, manifest_bytes).await
     }
 
     /// The sequence `owner` already cut of this export, if any: the highest owner marker that has a manifest. Only the

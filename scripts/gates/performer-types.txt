@@ -3,3 +3,4 @@ DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the perf
 Gauge	gc_pass::gauge	the kernel hands the metrics-file writer the counts to write, and only when every pool's pass had a verdict
 RecoverPlan	durability::recover_plan	the kernel's recovery plan: finish_copy_back syncs and unlinks the flushing file only as the plan's flags license it, and both callers pass recover_plan's answer
 PathAct	socket_path::path_verdict	the kernel names what a Unix-socket server does with the file at its path (bind, remove a stale socket, refuse): apply_path_act removes only for RemoveAndBind
+CutHold	CutHold::under	the capability minted only from a held flush_lock guard (pinned by cut_hold_structure): a fn that takes it writes under the export lock the kernel model serialises

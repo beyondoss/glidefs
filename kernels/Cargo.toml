@@ -584,6 +584,9 @@ mut_attach_stamp_unconditional = []
 mut_boot_serves_unrecovered = []
 # A cache still held by other references counts as closed: Verus red on `export_lifecycle::owed_after_close`.
 mut_detach_forgives_held_cache = []
+# Reject a cold open even after acquiring both slots (reused live PID).
+mut_wal_live_pid = []
+
 # `detach_handoff` (area C, second pass): a detach that meets a handoff. Each is red in Verus and in `kernels/tests/detach_handoff.rs`.
 # origin/main: a teardown that owes leaves nothing behind (the export already left the map), so the retry reports `Ok`: Verus red on `detach_handoff::thm_a_detach_never_releases_a_volume_a_handoff_holds`.
 mut_c2_today = []

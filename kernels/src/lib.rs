@@ -65,6 +65,7 @@ pub mod snapshot_put;
 pub mod ddb_meta;
 pub mod metastore_reply;
 pub mod store_probe;
+pub mod wal_lock;
 pub mod write_guard;
 pub mod write_order;
 pub mod ublk_admit_kernel;

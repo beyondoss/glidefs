@@ -4,7 +4,7 @@
 //! The predecessor is the *currently serving* daemon. When a handoff is
 //! triggered (SIGHUP or `glidefs handoff` CLI), it:
 //!
-//! 1. fork+execs a successor process with `--handoff-from <socket>`.
+//! 1. Starts the successor with `--handoff-from <socket>`.
 //! 2. Listens on the handoff socket for the successor's HELLO.
 //! 3. Responds with HELLO_ACK carrying its export snapshot.
 //! 4. Waits for READY (successor finished WARMING).
@@ -48,8 +48,8 @@ pub enum HandoffOutcome {
     Aborted { reason: String, duration: std::time::Duration },
     /// Successor crashed after CUTOVER; predecessor revived. Still SERVING.
     RevivedFromFailedHandoff { duration: std::time::Duration },
-    /// The handoff failed past the freeze and this process cannot serve: the successor may be replaying and could not be reaped, or the
-    /// devices could not be revived; the gates stay cut either way. The daemon exits non-zero (see `ARCHITECTURE.md`, "After `NotServed`").
+    /// The successor may still own WAL slots, or the devices could not be revived.
+    /// The daemon exits non-zero with export changes fenced (see `ARCHITECTURE.md`).
     NotServed { reason: String, duration: std::time::Duration },
 }
 
@@ -92,24 +92,10 @@ pub async fn run_predecessor(
 
     tracing::info!(socket = %socket_path.display(), "handoff: socket bound, spawning successor");
 
-    // **CRITICAL**: pause checkpoints + flushes on every cache from
-    // the moment handoff starts, not just from `freeze_all` later.
-    // The successor's WriteCache::open during WARMING reads the WAL
-    // at that moment; if the predecessor's flush_scheduler fires a
-    // checkpoint between then and PREDS_DEAD, the truncate drops
-    // entries the successor's `replay_wal_tail` needs to pick up,
-    // causing silent data loss observable as "verify: bad magic
-    // header 0" in fio. Setting the flag this early covers the
-    // entire WARMING + READY-wait + freeze + cutover window.
-    coord
-        .set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming)
-        .await;
-
-    // One exit path: whatever happens from here (a successor that cannot be spawned, that never connects, a protocol outcome), the caches'
-    // phase is settled by `end_handoff`. The early returns used to skip it, leaving every flush gate frozen and the WAL growing.
+    // During process startup, the successor opens no export WAL. The
+    // predecessor can still checkpoint, resize and purge until HELLO.
     let result = run_with_successor(&coord, &listener, socket_path, successor_binary, config_path, timeouts, dry_run, started).await;
     let _ = std::fs::remove_file(socket_path);
-    end_handoff(&coord, &result).await;
     result
 }
 
@@ -160,19 +146,44 @@ async fn run_with_successor(
         }
     };
 
-    let result = run_protocol(&connected, coord.clone(), &*strategy, timeouts, started, &mut successor).await;
+    // A successor may still hold a WAL slot until it is reaped. In
+    // particular, an abort must not admit a resize between these steps.
+    let mut fence = None;
+    let result = run_protocol(&connected, coord.clone(), &*strategy, timeouts, started, &mut successor, &mut fence).await;
 
+    finish_attempt(coord, &mut successor, result, fence, started).await
+}
+
+type ExportFence = (tokio::sync::OwnedRwLockWriteGuard<()>, Instant);
+
+/// Release lifecycle requests only after the child has dropped its WAL
+/// handles and the predecessor can flush again. An unreaped child can
+/// still own a slot even when cutover was never sent.
+async fn finish_attempt(
+    coord: &crate::handoff::HandoffCoordinator,
+    successor: &mut dyn Successor,
+    mut result: Result<HandoffOutcome>,
+    fence: Option<ExportFence>,
+    started: Instant,
+) -> Result<HandoffOutcome> {
     match &result {
-        // The successor keeps serving; it is detached (the parent's exit reparents it).
-        Ok(HandoffOutcome::Succeeded { .. }) => {
-            if let Ok(Some(status)) = successor.try_wait() {
-                tracing::info!(?status, "successor process already exited");
+        // The new server stays alive. NotServed already tried to reap.
+        Ok(HandoffOutcome::Succeeded { .. } | HandoffOutcome::NotServed { .. }) => {}
+        _ => {
+            if !successor.reap().await && fence.is_some() {
+                let reason = format!("could not reap successor after {result:?}, WAL slots may still be held");
+                tracing::error!(%reason, "handoff: cannot safely resume export changes");
+                result = Ok(HandoffOutcome::NotServed { reason, duration: started.elapsed() });
             }
         }
-        // `abort_after_freeze` already tried to reap it.
-        Ok(HandoffOutcome::NotServed { .. }) => {}
-        _ => {
-            successor.reap().await;
+    }
+    end_handoff(coord, &result).await;
+    if let Some((guard, since)) = fence {
+        let exiting = matches!(&result, Ok(HandoffOutcome::Succeeded { .. } | HandoffOutcome::NotServed { .. }));
+        tracing::info!(fence_held_ms = since.elapsed().as_millis() as u64, exiting, "handoff: export-set fence");
+        if exiting {
+            // Queued mutations must never resume on the retiring daemon.
+            std::mem::forget(guard);
         }
     }
     result
@@ -198,6 +209,7 @@ async fn run_protocol(
     timeouts: HandoffTimeouts,
     started: Instant,
     successor: &mut dyn Successor,
+    fence: &mut Option<ExportFence>,
 ) -> Result<HandoffOutcome> {
     // Wait for HELLO from successor over the accepted connection.
     let msg = match tokio::time::timeout(
@@ -271,15 +283,15 @@ async fn run_protocol(
             duration: started.elapsed(),
         });
     };
-    // Exports created since the handoff began missed the Warming phase set
-    // in `run_predecessor`; without it their checkpoint could truncate the
-    // WAL the successor is about to open and tail-replay. Idempotent, and
-    // waits for a checkpoint already in flight (#112).
-    coord
-        .set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming)
-        .await;
-
-    let fenced_at = Instant::now();
+    *fence = Some((set_fence, Instant::now()));
+    // HELLO_ACK lists serving exports only. Do not lose a pending boot
+    // retry or its typed failure by moving to a fresh successor.
+    if coord.router().withheld_count() != 0 {
+        let reason = "export recovery still pending on predecessor";
+        send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.into()))).await?;
+        return Ok(HandoffOutcome::Aborted { reason: reason.into(), duration: started.elapsed() });
+    }
+    coord.prepare_snapshot().await?;
 
     // Build snapshot of our exports.
     let exports = coord.snapshot().await;
@@ -355,10 +367,7 @@ async fn run_protocol(
             // Send Abort(Other("dry-run-complete")), do NOT initiate
             // cutover — predecessor stays SERVING, successor exits.
             if dry_run {
-                tracing::info!(
-                    fence_held_ms = fenced_at.elapsed().as_millis() as u64,
-                    "handoff: dry-run mode — WARMING succeeded, aborting before cutover"
-                );
+                tracing::info!("handoff: dry-run mode — WARMING succeeded, aborting before cutover");
                 send_one(
                     sock,
                     &HandoffMessage::Abort(AbortReason::Other(
@@ -479,14 +488,6 @@ async fn run_protocol(
         crate::handoff::metrics::HandoffOutcomeKind::Succeeded,
     );
     crate::handoff::metrics::record_stall_ms(duration_ms);
-    // Never release the fence: this process is exiting, and a create or
-    // remove queued behind it must not run here once the successor serves.
-    // The client's connection resets and it retries against the successor.
-    tracing::info!(
-        fence_held_ms = fenced_at.elapsed().as_millis() as u64,
-        "handoff: export-set fence held until exit (creates and removes waited this long)"
-    );
-    std::mem::forget(set_fence);
     Ok(HandoffOutcome::Succeeded {
         recovered_count,
         duration,
@@ -892,8 +893,9 @@ mod tests {
             }
             drop(succ_sock); // no await between the last message and the close
         };
+        let mut fence = None;
         let (outcome, ()) = tokio::join!(
-            run_protocol(&pred_sock, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor),
+            run_protocol(&pred_sock, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor, &mut fence),
             successor_script,
         );
         Run { coord, router, outcome, handler, reap_calls: successor.reap_calls, cutover_ran: strategy.ran.load(Ordering::SeqCst) }
@@ -1053,6 +1055,114 @@ mod tests {
         let state = router.exports_map().get("vol").unwrap();
         let put = state.cache.flush_to_s3(&state.content_store, &state.pack_index_cache, &state.volume_manifest).await;
         (outcome, !matches!(put, Err(crate::block::write_cache::CacheError::HandoffInProgress)))
+    }
+
+    #[tokio::test]
+    async fn wal_ownership_fences_only_after_hello_and_through_reap() {
+        use std::time::Duration;
+        let (router, coord) = router_with_vol().await;
+        let (pred, succ) = seqpacket_pair();
+        let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut fence = None;
+        let mutation = router.export_set_changing().await;
+        let script = async {
+            // The API remains available as the successor starts up.
+            drop(tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap());
+            send_one(&succ, &HandoffMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, capabilities: Capabilities::current(), successor_pid: 1, dry_run: true,
+            }).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err());
+            drop(mutation);
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            send_one(&succ, &HandoffMessage::Ready).await.unwrap();
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
+        };
+        let (result, ()) = tokio::join!(
+            run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor, &mut fence),
+            script,
+        );
+        assert!(matches!(result, Ok(HandoffOutcome::DryRunPassed { .. })));
+        // A protocol result alone cannot release an export the child still has open.
+        assert!(tokio::time::timeout(Duration::from_millis(30), router.export_set_changing()).await.is_err());
+        let outcome = finish_attempt(&coord, &mut successor, result, fence, Instant::now()).await.unwrap();
+        assert!(matches!(outcome, HandoffOutcome::DryRunPassed { .. }));
+        assert_eq!(successor.reap_calls, 1);
+        let _mutation = tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap();
+        router.resize_export("vol", 0.02).await.unwrap();
+    }
+
+    /// A flush owns this guard from before data-file rotation until it
+    /// finishes checkpointing or requeuing. Opening the successor in that
+    /// window can retain a dirty bitmap for a file the flush then retires.
+    #[tokio::test]
+    async fn hello_ack_waits_for_a_flush_admitted_before_warming() {
+        use std::time::Duration;
+        let (router, coord) = router_with_vol().await;
+        let inner = router.exports_map().get("vol").unwrap().cache.inner();
+        let admitted = inner.flush_gate.enter().unwrap();
+        let (pred, succ) = seqpacket_pair();
+        let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut fence = None;
+        let script = async {
+            send_one(&succ, &HandoffMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, capabilities: Capabilities::current(), successor_pid: 1, dry_run: true,
+            }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while inner.flush_gate.admits() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err(),
+                "HELLO_ACK let the successor open the volume during a flush");
+            drop(admitted);
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            send_one(&succ, &HandoffMessage::Ready).await.unwrap();
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
+        };
+        let (result, ()) = tokio::join!(
+            run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor, &mut fence),
+            script,
+        );
+        let outcome = finish_attempt(&coord, &mut successor, result, fence, Instant::now()).await.unwrap();
+        assert!(matches!(outcome, HandoffOutcome::DryRunPassed { .. }));
+        assert!(inner.flush_gate.admits());
+    }
+
+    #[tokio::test]
+    async fn unreaped_passive_successor_keeps_the_export_fence() {
+        use std::time::Duration;
+        use crate::block::write_cache::HandoffPhase;
+        let (router, coord) = router_with_vol().await;
+        let guard = router.fence_export_set(Duration::from_secs(1)).await.unwrap();
+        coord.set_all_caches_phase(HandoffPhase::Warming).await;
+        let mut successor = FakeSuccessor { reaps: false, reap_calls: 0 };
+        let result = Ok(HandoffOutcome::Aborted { reason: "before READY".into(), duration: Duration::ZERO });
+        let outcome = finish_attempt(&coord, &mut successor, result, Some((guard, Instant::now())), Instant::now()).await.unwrap();
+        assert!(matches!(outcome, HandoffOutcome::NotServed { .. }));
+        assert_eq!(successor.reap_calls, 1);
+        assert_eq!(router.exports_map().get("vol").unwrap().cache.handoff_phase(), HandoffPhase::Warming);
+        assert!(tokio::time::timeout(Duration::from_millis(30), router.export_set_changing()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn handoff_preserves_pending_boot_recovery() {
+        let (router, coord) = router_with_vol().await;
+        router.withhold_unreadable("pending", "retry at next pass".into());
+        let (pred, succ) = seqpacket_pair();
+        let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut fence = None;
+        send_one(&succ, &HandoffMessage::Hello {
+            protocol_version: PROTOCOL_VERSION, capabilities: Capabilities::current(), successor_pid: 1, dry_run: true,
+        }).await.unwrap();
+        let result = run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor, &mut fence).await;
+        assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
+        let outcome = finish_attempt(&coord, &mut successor, result, fence, Instant::now()).await.unwrap();
+        assert!(matches!(outcome, HandoffOutcome::Aborted { .. }));
+        assert_eq!(router.withheld_count(), 1);
+        assert!(!strategy.ran.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
