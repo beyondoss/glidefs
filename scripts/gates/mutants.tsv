@@ -280,6 +280,7 @@ mut_n9_flush_ungated	claimed	kernels+models:a_handoff_keeps_one_writer_and_loses
 mut_named_block_reads_zero	-	kernels	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nbd_shutdown_forgives_map_removal	y	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
+mut_nbd_map_removed_with_devices_up	y	glidefs:an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
 mut_new7_today	-	kernels	-

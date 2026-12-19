@@ -25,14 +25,14 @@
 //!   process owns it, and true only for the map's own temporary name. It decides over three facts the shell reads (name shape, a pid probe, the
 //!   in-process registry); it does not prove the probe or the registry true (shell code, tested in `device_map::tests`), and a reused pid keeps a file.
 //! * [`thm_a_map_that_could_not_be_removed_fails_the_shutdown`]: `removal_verdict` is `Some` only when the map was neither removed nor absent.
-//!   `map_removal` is `Some` exactly when the manager has a map (`ensures` clause).
+//!   `map_removal` is `Some` exactly when the manager has a map and no device may still be connected (`thm_a_map_of_a_device_that_may_be_up_is_kept`).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail):
 //! `mut_flush_unwritten` (a change is covered before any write: `device_map::tests::a_flush_waits_for_the_file_write`),
 //! `mut_writer_stops_early` (the writer stops while the newest change is past the last write:
 //! `device_map::tests::a_change_that_arrives_during_a_write_is_written_too`),
 //! `mut_failed_write_marked_written` (a failed write advances `written`: `tests/device_kernels.rs::dm3_...`,
-//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_stray_ignores_in_flight` / `mut_stray_ignores_other_process` (a write of this process, a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_nbd_shutdown_forgives_map_removal`, `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
+//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_stray_ignores_in_flight` / `mut_stray_ignores_other_process` (a write of this process, a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_nbd_shutdown_forgives_map_removal`, `mut_nbd_map_removed_with_devices_up` (the map goes though a device may still be connected: `tests/device_kernels.rs`, `nbd::tests::an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up`), `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
 //! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
 
 use vstd::prelude::*;
@@ -227,22 +227,52 @@ pub proof fn thm_a_sweep_never_removes_a_file_a_live_write_holds(shaped: bool, o
 }
 
 /// The go-ahead to remove the persisted map at a full shutdown: built only by [`map_removal`].
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct MapRemoval {
     seal: (),
 }
 
-/// `Some` exactly when the manager has a map (`has_map`): a restart would read a map of devices this process took down. (A hot reload never reaches
-/// a full shutdown: the process exits and the next one reclaims the devices through the map.)
-pub fn map_removal(has_map: bool) -> (r: Option<MapRemoval>)
+/// `Some` exactly when the manager has a map (`has_map`) and every device it took down is confirmed down (`unconfirmed == 0`: the number of devices
+/// whose netlink disconnect failed for a reason other than "already gone", or whose task did not finish). A restart reads the map to reclaim the
+/// devices of the last run (`nbd/mod.rs` "reclaiming dead nbd device index"), so a map of a device that may still be connected is the only record
+/// of it: it stays, and the shutdown fails naming that device. (A hot reload never reaches a full shutdown: the process exits and the next one
+/// reclaims the devices through the map.)
+#[cfg(not(feature = "mut_nbd_map_removed_with_devices_up"))]
+pub fn map_removal(has_map: bool, unconfirmed: u64) -> (r: Option<MapRemoval>)
     ensures
-        r.is_some() <==> has_map,
+        r.is_some() <==> map_removal_spec(has_map, unconfirmed),
+{
+    if has_map && unconfirmed == 0 {
+        Some(MapRemoval { seal: () })
+    } else {
+        None
+    }
+}
+
+/// Mutation: main's order (the map is removed before the devices are disconnected, so whatever the disconnects say).
+#[cfg(feature = "mut_nbd_map_removed_with_devices_up")]
+pub fn map_removal(has_map: bool, unconfirmed: u64) -> (r: Option<MapRemoval>)
+    ensures
+        r.is_some() <==> map_removal_spec(has_map, unconfirmed),
 {
     if has_map {
         Some(MapRemoval { seal: () })
     } else {
         None
     }
+}
+
+pub open spec fn map_removal_spec(has_map: bool, unconfirmed: u64) -> bool {
+    has_map && unconfirmed == 0
+}
+
+pub proof fn thm_a_map_of_a_device_that_may_be_up_is_kept(has_map: bool, unconfirmed: u64)
+    ensures
+        // The map is never removed while a device may still be connected: it is the only record a restart can reclaim it by.
+        unconfirmed > 0 ==> !map_removal_spec(has_map, unconfirmed),
+        // Liveness partner: a map whose every device is confirmed down is removed.
+        (has_map && unconfirmed == 0) ==> map_removal_spec(has_map, unconfirmed),
+{
 }
 
 /// A map that could not be removed: built only by [`removal_verdict`].

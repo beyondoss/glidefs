@@ -376,8 +376,8 @@ fn dm6_the_map_is_removed_by_a_shutdown_and_a_failed_removal_fails_it() {
     assert!(removal_verdict(false, false).is_some());
     assert!(removal_verdict(true, false).is_none());
     assert!(removal_verdict(false, true).is_none());
-    assert!(map_removal(true).is_some());
-    assert!(map_removal(false).is_none(), "no map, nothing to remove");
+    assert!(map_removal(true, 0).is_some());
+    assert!(map_removal(false, 0).is_none(), "no map, nothing to remove");
 }
 
 /// Red under `mut_nbd_tuning_set_drops_scheduler`: the tuning set is the throttle and the scheduler, once each.
@@ -397,4 +397,14 @@ fn dv14_the_run_file_is_removed_by_its_adder_and_a_deleted_device_only() {
     assert!(run_file_removal(RunEnd::Stopped { for_add_dev: false }).is_none(), "a handle that did not add the device never removes the adder's file");
     assert!(run_file_removal(RunEnd::Deleted { res: 0 }).is_some());
     assert!(run_file_removal(RunEnd::Deleted { res: -16 }).is_none(), "a failed delete keeps the file");
+}
+
+/// Red under `mut_nbd_map_removed_with_devices_up`: the map of a device that may still be connected is kept (a restart reclaims it by the map).
+/// Liveness partner: with every device confirmed down the map is removed.
+#[test]
+fn dm5_a_map_is_kept_while_a_device_may_be_up() {
+    use glidefs_kernels::device_map_kernel::map_removal;
+    assert!(map_removal(true, 1).is_none());
+    assert!(map_removal(true, 7).is_none());
+    assert!(map_removal(true, 0).is_some());
 }
