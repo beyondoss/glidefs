@@ -125,6 +125,7 @@ pub enum Site {
     HoSendPd,
     HoRecvAlive,
     HoAliveFail,
+    HoSendCommit,
     HoReap,
     HoRevive,
     HoFinishReap,
@@ -139,6 +140,8 @@ pub enum Site {
     HoTakeoverVerdict,
     HoRecoverDevices,
     HoSendAlive,
+    HoRecvCommit,
+    HoNoCommit,
     HoSuccessorErr,
     // the write path (`writepath.rs`)
     WpDecodeIo,
@@ -396,7 +399,7 @@ pub const ALL: &[Site] = &{
         V51CutSnapshotPut, V51CutTomb, V51RetrySnapshotHead, V51RetryTombHead, V51DeleteTomb, V51TagGet, V51TagPut, V51PromoteRead, V51PromoteBasePut, V51PromoteBaseGet, V51PromoteIxGet, V51PromoteIxPut,
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
-        HoWriteEnter, HoWalAppend, HoGuestFlush, HoPackEnter, HoPackCommit, HoProcessDies, HoPowerLoss, HoColdOpen, HoSpawn, HoRecvHello, HoRecvReady, HoEarlyAbort, HoCut, HoCutTimeout, HoFlushSync, HoFreezeVerdict, HoSendCutover, HoCutoverStep, HoSendPd, HoRecvAlive, HoAliveFail, HoReap, HoRevive, HoFinishReap, HoEnd, HoExit, HoSendHello, HoWalClaim, HoSendReady, HoRecvCutover, HoRecvPd, HoReplayTail, HoTakeoverVerdict, HoRecoverDevices, HoSendAlive, HoSuccessorErr,
+        HoWriteEnter, HoWalAppend, HoGuestFlush, HoPackEnter, HoPackCommit, HoProcessDies, HoPowerLoss, HoColdOpen, HoSpawn, HoRecvHello, HoRecvReady, HoEarlyAbort, HoCut, HoCutTimeout, HoFlushSync, HoFreezeVerdict, HoSendCutover, HoCutoverStep, HoSendPd, HoRecvAlive, HoAliveFail, HoSendCommit, HoReap, HoRevive, HoFinishReap, HoEnd, HoExit, HoSendHello, HoWalClaim, HoSendReady, HoRecvCutover, HoRecvPd, HoReplayTail, HoTakeoverVerdict, HoRecoverDevices, HoSendAlive, HoRecvCommit, HoNoCommit, HoSuccessorErr,
         WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
     ]
 };

@@ -21,7 +21,7 @@ Common errors:
 Predecessor explicitly aborted before any destructive action. **No I/O impact.** Reason in the log.
 
 Possible reasons (`AbortReason` variants in `handoff::protocol`):
-- `VersionMismatch` — predecessor and successor binaries disagree on protocol version. Indicates mixed-version deploy. Roll back the unmatched binary.
+- `VersionMismatch` — predecessor and successor binaries disagree on protocol version. Indicates mixed-version deploy. Roll back the unmatched binary. Protocol version 4 added COMMIT (the successor serves nothing until the predecessor sends it): a daemon running version 3 cannot hand off to this release, so the first deploy of it is a restart.
 - `NoCommonStrategy` — neither side advertises a usable cutover strategy. Currently impossible (CRH always available); would indicate a build with PIOD-only and the other side unaware.
 - `WarmingFailed` — successor's WARMING (foyer open, S3 prefetch, router build) errored. Detail string says why. Common cause: bad config file or unreachable S3.
 - `ExportMismatch` — the successor could not warm an export the predecessor lists (its head, at the pool the predecessor lists, is missing or unreadable in S3). Check the pool, name, actual device size and writer token against the predecessor.

@@ -149,6 +149,17 @@ impl WriteGate {
         self.reopened.notify_waiters();
     }
 
+    /// The successor's gate once its devices are recovered: held until the predecessor's COMMIT (`handoff_phase::succ_hold`).
+    pub fn hold(&self) {
+        self.apply(|g| Some(kernel::succ_hold(g)));
+    }
+
+    /// The successor's gate after the wait for COMMIT: opens only when `committed` (`handoff_phase::succ_release`).
+    pub fn release(&self, committed: bool) {
+        self.apply(|g| Some(kernel::succ_release(g, committed)));
+        self.reopened.notify_waiters();
+    }
+
     pub fn phase(&self) -> Phase {
         decode(self.word.load(Ordering::Acquire)).phase
     }
@@ -192,6 +203,19 @@ mod tests {
         assert!(gate.enter().is_err(), "a cut gate whose successor may replay stays cut");
         gate.unfreeze(true);
         assert!(gate.enter().is_ok());
+    }
+
+    /// `handoff_phase::thm_a_successor_acknowledges_no_write_before_the_predecessor_commits`: a held gate admits no write, a release without
+    /// COMMIT leaves it held, and a release with COMMIT admits (`lemma_a_commit_opens_the_held_gate`).
+    #[test]
+    fn a_held_gate_admits_only_after_the_commit() {
+        let gate = WriteGate::default();
+        gate.hold();
+        assert!(gate.enter().is_err(), "a held gate admits no write");
+        gate.release(false);
+        assert!(gate.enter().is_err(), "no COMMIT: still held");
+        gate.release(true);
+        assert!(gate.enter().is_ok(), "COMMIT: the gate admits");
     }
 
     /// `handoff_phase::lemma_serving_admits`: a serving gate admits, counts, and releases on drop.

@@ -72,6 +72,10 @@ impl CutoverStrategy for CrhStrategy {
             .await
             .context("CRH successor takeover: an export's cache or manifest is not current")?;
 
+        // The devices recovered below reach the guest at once, and a write the successor acknowledged before the predecessor commits would be
+        // lost to a revival: hold every gate until COMMIT (`run_successor`).
+        ctx.coord.hold_gates();
+
         #[cfg(all(target_os = "linux", feature = "ublk"))]
         {
             // Collect (dev_id, export_name) pairs from the snapshot.

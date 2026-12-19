@@ -9,12 +9,17 @@
 //!
 //! Properties (the tests in `tests/handoff.rs` run them):
 //! * H1 one writer: at most one live daemon is reachable by the guest (device or listener) and admits a write or a store PUT.
+//! * H1b a live successor past PREDS_DEAD is the only daemon admitting a write or a PUT (its replay writes the shared files).
 //! * H2 no acknowledged write is lost: a daemon that admits writes has applied every acknowledged write and holds the store's head; no
 //!   append is made from a view that lacks an earlier append. After a power loss only writes a FLUSH covered are owed.
 //! * H3 never stuck: a state in which nothing can move has every live daemon's gates open and the device served, or the failure was
 //!   raised (`loud`: a `NotServed`), or no daemon is left and a restart was not possible only because the budget is spent.
 //!   Fairness axiom (environment, named): every wait ends: a timeout may fire at any step of a waiting actor and a failed reap is
 //!   reported, so the only states without a move are the ends. The model is acyclic (every cycle of production is bounded by a budget).
+//!
+//! FINDING-1 (fixed): the successor holds the write gate of every device it recovers (`succ_hold`) until the predecessor's COMMIT, which the
+//! predecessor sends after ALIVE; it revives only when COMMIT was not delivered. The model takes every interleaving: a write reaches the
+//! successor at any step after the device recovery, ALIVE and COMMIT are separate steps, and a timeout may fire at any wait.
 //!
 //! Abstractions (each over-approximates production unless a bound says otherwise, see the PR body for what is NOT covered): one volume;
 //! the WAL is a prefix of numbered entries (`wal`), the store's head a number (`head`); a pipelined write is one in-flight counter; the
@@ -50,6 +55,10 @@ pub enum Ss {
     Replayed,
     Adopted,
     Recovered,
+    /// ALIVE sent, waiting for COMMIT with every gate held.
+    AliveSent,
+    /// No COMMIT (timeout, EOF, an abort): `release_gates(false)` ran; the process is about to exit.
+    NoCommit,
     Serving,
 }
 
@@ -110,6 +119,8 @@ pub enum Pp {
     CutoverSent,
     CutDone,
     PdSent,
+    /// ALIVE received: COMMIT is next.
+    AliveRecvd,
     /// A failure past the freeze (`abort_after_freeze`): the `Failed` kind is in `State::fail`.
     Aborting,
     Reviving,
@@ -143,6 +154,7 @@ const READY: u8 = 4;
 const CUT: u8 = 8;
 const PD: u8 = 16;
 const ALIVE: u8 = 32;
+const COMMIT: u8 = 64;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct State {
@@ -205,6 +217,7 @@ pub enum Act {
     PSendPd(bool),
     PRecvAlive,
     PAliveFail,
+    PSendCommit(bool),
     PReap(bool),
     PRevive(u8),
     PFinishReap(bool),
@@ -219,6 +232,8 @@ pub enum Act {
     SFetch(u8),
     SRecover,
     SAlive,
+    SRecvCommit,
+    SNoCommit,
     SExit(u8),
 }
 
@@ -247,6 +262,7 @@ impl Act {
             Act::PSendPd(_) => Site::HoSendPd,
             Act::PRecvAlive => Site::HoRecvAlive,
             Act::PAliveFail => Site::HoAliveFail,
+            Act::PSendCommit(_) => Site::HoSendCommit,
             Act::PReap(_) => Site::HoReap,
             Act::PRevive(_) => Site::HoRevive,
             Act::PFinishReap(_) => Site::HoFinishReap,
@@ -261,6 +277,8 @@ impl Act {
             Act::SFetch(_) => Site::HoTakeoverVerdict,
             Act::SRecover => Site::HoRecoverDevices,
             Act::SAlive => Site::HoSendAlive,
+            Act::SRecvCommit => Site::HoRecvCommit,
+            Act::SNoCommit => Site::HoNoCommit,
             Act::SExit(_) => Site::HoSuccessorErr,
         }
     }
@@ -276,10 +294,6 @@ pub struct Cfg {
     pub attempts: u8,
     /// A successor's takeover may fail its manifest read (a lost reply).
     pub fetch_faults: bool,
-    /// Assumption production does not enforce: the guest's first write reaches the successor only after its ALIVE is sent. Without it the
-    /// successor can acknowledge a write between recovering the devices and ALIVE, then fail, and the predecessor revives from a state
-    /// that lacks it (FINDING-1, `bug_repro_*` in `tests/handoff.rs`).
-    pub writes_after_alive: bool,
 }
 
 pub struct Handoff {
@@ -291,7 +305,8 @@ fn failed(code: u8) -> Failed {
         0 => Failed::CutoverSend,
         1 => Failed::CutoverStep,
         2 => Failed::PredsDeadSend,
-        _ => Failed::AfterPredsDead,
+        3 => Failed::AfterPredsDead,
+        _ => Failed::CommitSend,
     }
 }
 
@@ -391,7 +406,7 @@ impl Model for Handoff {
                 continue;
             }
             // the guest
-            if d.lis && s.w < c.writes && d.gp.admits() && !(c.writes_after_alive && d.ss == Ss::Recovered) {
+            if d.lis && s.w < c.writes && d.gp.admits() {
                 out.push(Act::WriteBegin(u));
             }
             if d.gp.1 > 0 {
@@ -469,9 +484,15 @@ impl Model for Handoff {
             Pp::PdSent => {
                 if s.msg & ALIVE != 0 {
                     out.push(Act::PRecvAlive);
-                } else {
-                    out.push(Act::PAliveFail);
                 }
+                // A timeout may fire at any step of a wait (the fairness axiom), also with ALIVE on its way.
+                out.push(Act::PAliveFail);
+            }
+            Pp::AliveRecvd => {
+                if sa {
+                    out.push(Act::PSendCommit(true));
+                }
+                out.push(Act::PSendCommit(false));
             }
             Pp::Aborting => {
                 out.push(Act::PReap(true));
@@ -496,7 +517,7 @@ impl Model for Handoff {
         }
         // the successor. While the predecessor decides to reap it (`Aborting`, `Ending`) the kill is already on its way: the successor takes
         // no protocol step (only its own failure, above); a reap that fails (`PReap(false)`) lets it run on.
-        let reaping = matches!(s.pp, Pp::Aborting | Pp::Ending(_));
+        let reaping = matches!(s.pp, Pp::Aborting) || matches!(s.pp, Pp::Ending(k) if k != En::Succeeded);
         if s.sx != NONE && sa && !reaping {
             let x = s.sx as usize;
             let pa = s.ap != NONE && s.alive(s.ap as usize);
@@ -518,6 +539,13 @@ impl Model for Handoff {
                 }
                 Ss::Adopted if s.dev == NONE => out.push(Act::SRecover),
                 Ss::Recovered if pa => out.push(Act::SAlive),
+                Ss::AliveSent => {
+                    if s.msg & COMMIT != 0 {
+                        out.push(Act::SRecvCommit);
+                    }
+                    // No COMMIT: a timeout (at any step), the predecessor's EOF or an abort.
+                    out.push(Act::SNoCommit);
+                }
                 _ => {}
             }
         }
@@ -682,9 +710,16 @@ impl Model for Handoff {
                     n.pp = Pp::Aborting;
                 }
             }
-            Act::PRecvAlive => {
-                n.done += 1;
-                n.pp = Pp::Ending(En::Succeeded);
+            Act::PRecvAlive => n.pp = Pp::AliveRecvd,
+            Act::PSendCommit(ok) => {
+                if ok {
+                    n.msg |= COMMIT;
+                    n.done += 1;
+                    n.pp = Pp::Ending(En::Succeeded);
+                } else {
+                    n.fail = 4;
+                    n.pp = Pp::Aborting;
+                }
             }
             Act::PAliveFail => {
                 n.fail = 3;
@@ -819,6 +854,8 @@ impl Model for Handoff {
             }
             Act::SRecover => {
                 let x = s.sx as usize;
+                // `hold_gates` runs before the devices are recovered: the guest's writes reach a held gate.
+                n.d[x].gp = G::of(hp::succ_hold(s.d[x].gp.k()));
                 n.dev = s.sx;
                 n.d[x].lis = true;
                 n.d[x].ss = Ss::Recovered;
@@ -826,8 +863,19 @@ impl Model for Handoff {
             Act::SAlive => {
                 let x = s.sx as usize;
                 n.msg |= ALIVE;
+                n.d[x].ss = Ss::AliveSent;
+            }
+            Act::SRecvCommit => {
+                let x = s.sx as usize;
+                n.d[x].gp = G::of(hp::succ_release(s.d[x].gp.k(), true));
+                // `reopen_caches(true)` (server.rs), after `run_successor` returned.
                 n.d[x].gf = G::of(hp::unfreeze(s.d[x].gf.k(), true));
                 n.d[x].ss = Ss::Serving;
+            }
+            Act::SNoCommit => {
+                let x = s.sx as usize;
+                n.d[x].gp = G::of(hp::succ_release(s.d[x].gp.k(), false));
+                n.d[x].ss = Ss::NoCommit;
             }
             Act::SExit(i) => n.die(i as usize),
         }
@@ -838,6 +886,14 @@ impl Model for Handoff {
         vec![
             Property::always("H1 one writer: at most one live daemon admits a write or a PUT and is reachable", |_, s: &State| {
                 (0..N).filter(|&i| s.writer(i)).count() <= 1
+            }),
+            // Replay writes the shared data file and the flushing file (`replay_wal_tail`, `recover_pending_flush_file`): from PREDS_DEAD to its
+            // end a live successor is the only daemon that may admit a write or a PUT. Since FINDING-1 the successor admits none itself until
+            // COMMIT, so H1 alone no longer sees a predecessor reopened beside an unreaped successor (`mut_h_serves_unreaped`).
+            Property::always("H1b a live successor past PREDS_DEAD is the only daemon admitting a write or a PUT", |_, s: &State| {
+                !s.s_alive()
+                    || !matches!(s.d[s.sx as usize].ss, Ss::GotPd | Ss::Replayed | Ss::Adopted | Ss::Recovered | Ss::AliveSent | Ss::NoCommit)
+                    || (0..N).all(|i| i == s.sx as usize || !s.writer(i))
             }),
             Property::always("H2a no acknowledged write is lost: no append from a stale view, every writer has applied every ack", |_, s: &State| {
                 !s.stale && (0..N).filter(|&i| s.writer(i)).all(|i| s.d[i].app >= s.acked)
@@ -869,6 +925,8 @@ impl Model for Handoff {
             Property::sometimes("an aborted handoff leaves the predecessor serving", |_, s: &State| s.aborted >= 1 && s.pp == Pp::Idle && (0..N).any(|i| s.writer(i))),
             Property::sometimes("a failed handoff after the cutover is revived", |_, s: &State| s.revived >= 1),
             Property::sometimes("a handoff fails loudly", |_, s: &State| s.loud),
+            Property::sometimes("a COMMIT that was not delivered is revived over a successor that acknowledged nothing", |_, s: &State| s.fail == 4 && s.revived >= 1),
+            Property::sometimes("a successor that got no COMMIT exits holding its gates", |_, s: &State| s.d.iter().any(|d| d.ss == Ss::NoCommit && d.lf == Life::Alive)),
             Property::sometimes("a cold restart takes the slot of a dead owner", |_, s: &State| s.restarts >= 1 && s.d[1..].iter().any(|d| d.ss == Ss::Cold && d.lf == Life::Alive)),
         ]
     }
