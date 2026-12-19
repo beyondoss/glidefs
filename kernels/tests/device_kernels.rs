@@ -344,3 +344,16 @@ fn dm4_a_file_that_does_not_parse_is_quarantined() {
     assert_eq!(load_verdict(false, true), Load::Use);
     assert_eq!(load_verdict(false, false), Load::Quarantine);
 }
+
+/// The go-ahead types are built only by the kernel's decision: `quarantine_of` names a `SetAside` for `Quarantine` alone, `del_command` carries the
+/// mode `del_mode` picks. Red under `mut_corrupt_is_fresh` (no `Quarantine` verdict, no go-ahead) and `mut_del_mode_ignores_support`.
+#[test]
+fn the_go_ahead_types_follow_the_kernels_verdict() {
+    use glidefs_kernels::device_map_kernel::quarantine_of;
+    use glidefs_kernels::ublk_admit_kernel::{del_command, DelMode};
+    assert!(quarantine_of(load_verdict(false, false)).is_some(), "an unusable file is set aside");
+    assert!(quarantine_of(load_verdict(true, false)).is_none());
+    assert!(quarantine_of(load_verdict(false, true)).is_none());
+    assert_eq!(del_command(true).mode(), DelMode::Async);
+    assert_eq!(del_command(false).mode(), DelMode::Sync);
+}

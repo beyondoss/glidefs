@@ -174,6 +174,9 @@ mut_fork_recheck_ignores_source_head	y	kernels	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_fork_source_read_fabricated	-	glidefs:a_fork_of_a_purging_source_is_refused	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
+mut_boot_capture_skips_failed_bind_today	-	glidefs:a_failed_runtime_bind_is_an_error	-
+mut_remove_tree_stat_error_is_gone_today	-	glidefs:an_unstattable_tree_is_an_error_not_gone	-
+mut_layer_marker_kept_on_error_today	-	glidefs:test_a_failed_bless_releases_its_layer_markers	-
 mut_g1_today	claimed	glidefs:test_g1_a_claimed_key_is_not_reused_by_a_writer	GATES-1
 mut_g2_today	-	glidefs:test_g2_a_pack_kept_by_a_snapshot_loses_its_dead_mark	-
 mut_g3_manifests_first	-	kernels	-
@@ -515,3 +518,5 @@ mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_ti
 mut_runspec_damaged_is_none	-	glidefs:a_damaged_runspec_fails_the_profile	-
 mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
+mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
+mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-

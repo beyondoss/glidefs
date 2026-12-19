@@ -2269,6 +2269,12 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_ublk_device_map_stray_tmp_failures_total stray ublk_devices.json temporary files of a crashed run that could not be removed at startup (each stays on disk)");
+                    let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_stray_tmp_failures_total counter");
+                    let _ = writeln!(output, "glidefs_ublk_device_map_stray_tmp_failures_total {}", crate::block::device_map::STRAY_TMP_FAILURES.load(Ordering::Relaxed));
+                    let _ = writeln!(output, "# HELP glidefs_nbd_queue_param_failures_total nbd block-queue tuning writes (wbt_lat_usec, scheduler) the kernel refused: the device works, slower");
+                    let _ = writeln!(output, "# TYPE glidefs_nbd_queue_param_failures_total counter");
+                    let _ = writeln!(output, "glidefs_nbd_queue_param_failures_total {}", crate::block::nbd::QUEUE_PARAM_FAILURES.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_nbd_disconnect_failures_total kernel NBD disconnects that failed for a reason other than the device being gone already: the device may still be connected");
                     let _ = writeln!(output, "# TYPE glidefs_nbd_disconnect_failures_total counter");
                     let _ = writeln!(output, "glidefs_nbd_disconnect_failures_total {}", crate::block::nbd::DISCONNECT_FAILURES.load(Ordering::Relaxed));

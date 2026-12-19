@@ -153,11 +153,13 @@ pub async fn capture_boot_blocks_served(
         )
         .await
         {
-            Some(blocks) if !blocks.is_empty() => {
+            Ok(blocks) if !blocks.is_empty() => {
                 tracing::info!(run, blocks = blocks.len(), "captured boot run");
                 captured.push(blocks);
             }
-            _ => tracing::warn!(run, "boot run captured nothing"),
+            Ok(_) => tracing::warn!(run, "boot run captured nothing"),
+            // The run's own failure is named (it was `None`, a bare "captured nothing", for a mkdir, an open or a read that failed).
+            Err(e) => tracing::warn!(run, error = %format!("{e:#}"), "boot run failed"),
         }
     }
 
@@ -192,7 +194,8 @@ async fn capture_once(
     base_name: &str,
     run: u32,
     opts: &BootProfileOptions,
-) -> Option<Vec<u64>> {
+) -> anyhow::Result<Vec<u64>> {
+    use anyhow::Context as _;
     use std::sync::atomic::AtomicU64;
 
     use crate::block::cache::{BlockCache, FoyerBlockCache, FoyerCacheConfig};
@@ -211,10 +214,10 @@ async fn capture_once(
     // back to `std::env::temp_dir()` only for callers that opt out (None).
     let tmp = match opts.scratch_dir.as_deref() {
         Some(dir) => {
-            std::fs::create_dir_all(dir).ok()?;
-            tempfile::TempDir::new_in(dir).ok()?
+            std::fs::create_dir_all(dir).with_context(|| format!("create scratch dir {}", dir.display()))?;
+            tempfile::TempDir::new_in(dir).context("create scratch tempdir")?
         }
-        None => tempfile::TempDir::new().ok()?,
+        None => tempfile::TempDir::new().context("create scratch tempdir")?,
     };
     let rtrace = tmp.path().join("boot.rtrace");
     let tracer = Arc::new(
@@ -224,7 +227,7 @@ async fn capture_once(
             device_size / u64::from(block_size),
             base_name,
         )
-        .ok()?,
+        .context("open write tracer")?,
     );
 
     // A FRESH cold serving stack reading from the same store: cold reads fault to
@@ -236,10 +239,10 @@ async fn capture_once(
             device_size,
             block_size: block_size as usize,
         })
-        .ok()?,
+        .context("open write cache")?,
     );
     let foyer_dir = tmp.path().join("foyer");
-    std::fs::create_dir_all(&foyer_dir).ok()?;
+    std::fs::create_dir_all(&foyer_dir).context("create foyer dir")?;
     let clean: Arc<dyn BlockCache> = Arc::new(
         FoyerBlockCache::open(FoyerCacheConfig {
             memory_bytes: 64 * 1024 * 1024,
@@ -249,7 +252,7 @@ async fn capture_once(
             io_uring: false,
         })
         .await
-        .ok()?,
+        .context("open clean cache")?,
     );
     // Keep a handle to close the foyer clean cache before `tmp` (the TempDir)
     // is dropped. foyer's SSD-tier region files stay open until the storage
@@ -259,8 +262,8 @@ async fn capture_once(
     // $TMPDIR (which is tmpfs on many hosts → node-wide ENOSPC).
     let clean_for_close = Arc::clone(&clean);
 
-    let result = async {
-    let pack_index_cache = Arc::new(PackIndexCache::open(tmp.path()).await.ok()?);
+    let result: anyhow::Result<Vec<u64>> = async {
+    let pack_index_cache = Arc::new(PackIndexCache::open(tmp.path()).await.context("open pack index cache")?);
     let handler = Arc::new(
         BlockHandler::new(
             cache,
@@ -281,13 +284,7 @@ async fn capture_once(
 
     let dev_name = format!("profile-{base_name}-{run}").replace('/', "-");
     let mut server = UblkServer::new();
-    let dev = match server.add_device(&dev_name, Arc::clone(&handler), None).await {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!(error = %e, "boot profiling: ublk add_device failed; skipping");
-            return None;
-        }
-    };
+    let dev = server.add_device(&dev_name, Arc::clone(&handler), None).await.context("ublk add_device")?;
     tracing::info!(dev = %dev.display(), run, ?argv, "boot profiling: serving image, running entrypoint");
 
     // Run the entrypoint through the isolation sandbox (blocking) while ublk
@@ -306,32 +303,21 @@ async fn capture_once(
     let sandbox = Arc::clone(&opts.sandbox);
     let ran = tokio::task::spawn_blocking(move || sandbox.run(&spec)).await;
 
-    // ALWAYS tear the device down (before processing the trace).
-    server.remove_device(&dev_name).await.ok();
-    // A trace that lost an entry is not a boot set: no profile, visibly (the run is retried by the caller).
-    if let Err(e) = tracer.finish() {
-        tracing::warn!(error = %e, run, "boot profiling: the read trace is incomplete; discarding the run");
-        return None;
-    }
+    // ALWAYS tear the device down (before processing the trace). One that cannot be removed is an error: the ublk device would stay.
+    let removed = server.remove_device(&dev_name).await;
+    // A trace that lost an entry is not a boot set: the run fails visibly (the caller warns and retries).
+    let finished = tracer.finish();
+    removed.with_context(|| format!("remove ublk device {dev_name}"))?;
+    finished.context("boot profiling: the read trace is incomplete; discarding the run")?;
 
     match ran {
         Ok(Ok(outcome)) => tracing::info!(?outcome, run, "boot profiling: run finished"),
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, run, "boot profiling: sandbox run failed");
-            return None;
-        }
-        Err(e) => {
-            tracing::warn!("boot profiling task panicked: {e}");
-            return None;
-        }
+        Ok(Err(e)) => return Err(e).context("sandbox run failed"),
+        Err(e) => anyhow::bail!("boot profiling task panicked: {e}"),
     }
 
-    let bytes = std::fs::read(&rtrace).ok()?;
-    let blocks = boot_set_from_trace(&bytes, opts.max_blocks);
-    if blocks.is_empty() {
-        return None;
-    }
-    Some(blocks)
+    let bytes = std::fs::read(&rtrace).with_context(|| format!("read {}", rtrace.display()))?;
+    Ok(boot_set_from_trace(&bytes, opts.max_blocks))
     }
     .await;
 
