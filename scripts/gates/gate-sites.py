@@ -152,10 +152,15 @@ def match_scrutinee(t, i):  # the `match <scrutinee>` whose block holds the arm 
     else: return None
     head = t[max(0, j - 600):j]; k = head.rfind("match ")
     return head[k:] if k >= 0 and not re.search(r"[;{}]", head[k:]) else None
-def ATOMIC_WRITE(body):  # an fs write that is an atomic replace: a temp file made beside the target (`NamedTempFile::new_in`), its bytes synced, `.persist(` renames it over the target, and a sync after the rename: a crash leaves the old file or the new one
-    if not re.search(r"\bNamedTempFile::new_in\(", body): return False
-    p = body.find(".persist(")
-    return p > 0 and ".sync_all()" in body[:p] and ".sync_all()" in body[p:]
+def ATOMIC_WRITE(body, at):  # the fs write at offset `at` of the fn body is one step of an atomic replace: it writes the TEMP file made beside the target (`NamedTempFile::new_in`), its bytes are synced before `.persist(` renames the temp over the target, and a sync follows the rename: a crash leaves the old file or the new one. Any other write in the same fn is not exempted.
+    for nt in re.finditer(r"\blet\s+(?:mut\s+)?(\w+)\s*(?::[^=]*)?=[^;]*?\bNamedTempFile::new_in\(", body):
+        tmp = nt.group(1)
+        if nt.start() > at: continue
+        p = body.find(f"{tmp}.persist(", at)
+        if p < 0: continue
+        if not re.match(r"fs::write\(\s*" + re.escape(tmp) + r"\b", body[at:]): continue   # the write must target the temp file, not the final path
+        if ".sync_all()" in body[at:p] and ".sync_all()" in body[p:]: return True
+    return False
 def scan(read, files, MODS, listread=None):
     KERNEL = kernel_re(MODS); PERFT = performers(read, files, listread)
     """-> {(family, file, fn, kind, calls): (GUARDED|OPEN, [lines])}"""
@@ -178,7 +183,7 @@ def scan(read, files, MODS, listread=None):
                     cand = [x for x in fns if x[0] <= anchor < x[1]]
                     if not cand: continue
                     s, e, fname = min(cand, key=lambda x: x[1] - x[0])
-                    hits[(fam, fname, kind, s, e)].append((t.count("\n", 0, anchor) + 1, m.group(0)))
+                    hits[(fam, fname, kind, s, e)].append((t.count("\n", 0, anchor) + 1, m.group(0), anchor))
         for m in err_arms(t):
             if m.group(1) is not None:
                 if not re.search(VERB, m.group(1)): continue
@@ -195,7 +200,7 @@ def scan(read, files, MODS, listread=None):
             cand = [x for x in fns if x[0] <= m.start() < x[1]]
             if cand:
                 s_, e_, fname = min(cand, key=lambda x: x[1] - x[0])
-                hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0)))
+                hits[("failloud", fname, "log_only", s_, e_)].append((t.count("\n", 0, m.start()) + 1, m.group(0), m.start()))
         for (fam, fname, kind, s, e), ms in hits.items():
             body = t[s:e]
             fm = FNRE.match(t, s); sig = fm.group(0) if fm else ""; inner = t[fm.end():e - 1] if fm else ""
@@ -203,11 +208,11 @@ def scan(read, files, MODS, listread=None):
             if fam == "effect":
                 ps = sig_params(sig) or []
                 perf = any(re.search(r"\b" + re.escape(x) + r"\b", ty) for _, ty in ps for x in PERFT)
-                atomic = kind == "fs_write" and ATOMIC_WRITE(body)
+                atomic = kind == "fs_write" and all(ATOMIC_WRITE(body, x[2] - s) for x in ms)
                 v = "GUARDED" if perf or atomic or (KERNEL.search(body) and LOCK.search(body)) else "OPEN"
             elif fam == "bound": v = "GUARDED" if any(re.search(r"(?:" + "|".join(MODS or ["_no_"]) + r")::\w+|_kernel::", m[1]) for m in ms) else "OPEN"
             else: v = "OPEN"
-            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
+            out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, *_ in ms}))
     return out
 MINTS = "scripts/gates/performer-mints.txt"
 IMPLRE = re.compile(r"\bimpl\b(?:\s*<[^{;]*?>)?\s*(?:!?\s*((?:\w+\s*::\s*)*\w+)\s*(?:<[^{;]*?>)?\s+for\s+)?&?\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?((?:\w+\s*::\s*)*\w+)[^{;]*\{")
@@ -396,7 +401,9 @@ def feature_closure(feats, start):
     while todo:
         f = todo.pop()
         if f in seen: continue
-        seen.add(f); todo += [x for x in feats.get(f, []) if isinstance(x, str) and "/" not in x and not x.startswith("dep:")]
+        seen.add(f)
+        # `dep/feature` and `dep?/feature` turn a feature on in a dependency: kept in the closure as written (not followed), so `x/test-utils` is seen
+        todo += [x for x in feats.get(f, []) if isinstance(x, str) and not x.startswith("dep:")]
     return seen
 def dep_tables(doc):
     yield "dependencies", doc.get("dependencies", {}); yield "build-dependencies", doc.get("build-dependencies", {})
@@ -406,7 +413,7 @@ for f in subprocess.check_output(["git", "-C", tree, "ls-files", "-z"]).decode()
     if not (f == "Cargo.toml" or f.endswith("/Cargo.toml")): continue
     try: doc = tomllib.loads(rd(f))
     except Exception: continue
-    if "test-utils" in feature_closure(doc.get("features", {}), doc.get("features", {}).get("default", [])):
+    if any(x == "test-utils" or x.split("/")[-1] == "test-utils" for x in feature_closure(doc.get("features", {}), doc.get("features", {}).get("default", []))):
         bad.append(f"TESTUTILS-PROD {f}: feature `test-utils` is reachable from the default features: the fns the sites gate exempts as test-only would be compiled into production")
     for tn, tbl in dep_tables(doc):
         for dn, dv in tbl.items():
