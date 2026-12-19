@@ -84,31 +84,16 @@ Closed 12-11: the fork rollback and create unwind with a counted owed list (#199
 5. A18/A19: closed (boot sweep, `boot_sweep`).
 6. A7/A8: decided 12-19: bases and their sidecars are immortal by design (ARCHITECTURE.md); A8's sites are guarded by `manifest_names::sidecar_key`.
 
-## GFSB-1: gc.rs effect sites read, guard outside the gate's text check
+## GFSB-1 and GFSB-2: closed 12-19
 
-Read 12-11 (PR #211). Each is a `gap GFSB-1` row in `sites.tsv` because the gate's guard test (a kernel call plus a lock/CAS/fence name in the same fn) cannot see the guard; none is an open bug. Dropping a row needs the guard moved into the fn that acts.
+Every `gap GFSB-*` row of `sites.tsv` is gone; each site is guarded structurally, not relabelled.
 
-| fn | guard (where it actually is) |
+| fn | how it is guarded now |
 |---|---|
-| `abandon_bless_markers` (3 deletes) | operator-run, the operator asserts no bless or collector runs; deletes the named base's pending markers, every layer claim in the db (layer-claims has no per-base key), and the base's blob and pack markers; errors returned, rerun idempotent |
-| `acquire_lease` (put) | conditional PUT (`PutMode::Create` / `Update` with the read etag); a lost race retries, 16 tries (bound row GAPS:B7), then bails |
-| `delete_index_entry` | S3 `DeleteObject` with `If-Match` on the etag the sweep read (`S3Delete::delete_if_match`); no conditional DELETE returns Err and the entry is left |
-| `delete_layer_subtree` | called only after `gc_liveness::delete_decision == Delete` in `reconcile_layers`; NotFound is a delete done, any other error aborts the pass and the rerun lists what is left |
-| `head_then_delete` | `cfg(test)` only (an in-memory store has no concurrent writer); compiled out of the binary |
-| `GcState::save` | temp file in the state's own directory, `sync_all`, atomic persist, directory fsync; every error returned |
-| `reconcile_chunk_packs` (marker and pack deletes) | `marker_reclaimable` and `gc_liveness::delete_decision` after `claim_pack`, the marker listing and a second scan; the claim is create-if-absent (`ContentStore::claim_pack`, `object_owner::claim_fate`): a standing claim under the token is refused and counted (`token_collisions`) |
-
-## GFSB-2: content_store.rs effect sites read, guard outside the gate's text check
-
-Read 12-11. Each is a `gap GFSB-2` row in `sites.tsv` because the gate's guard test (a kernel call plus a lock/CAS/fence name in the same fn) cannot see the guard; none is an open bug. The one that was (`claim_pack`, a plain put that overwrote another pass's claim) is fixed and now guarded. Dropping a row needs the guard moved into the fn that acts.
-
-| fn | guard (where it actually is) |
-|---|---|
-| `clear_own_claim` | reads the claim first and deletes it only when its body names the pass's token (`claim_removable(owner, token)`); no other pass writes or deletes that key; errors returned, and `reconcile_chunk_packs` counts them (`claims_undeleted`) and logs at error |
-| `delete_all_snapshots` (5 deletes) | `purge_gate` on every key, `purge_tally`/`purge_verdict` fold every failure into a `PurgeIncomplete` the retry reruns |
-| `delete_chunk_pack` | only caller is `reconcile_chunk_packs` after `gc_liveness::delete_decision == Delete`; errors returned |
-| `delete_marker` | only caller deletes what `marker_reclaimable` released; a failure is counted (`markers_undeleted`) and the pack kept |
-| `delete_snapshot` (2 deletes) | manifest first, then `snapshot_owner::markers_to_delete`; errors returned |
-| `gc_closed_owners` | `closed_marker_removable`, and the caller (`close_owner`) holds the flush lock across the closing PUT and this sweep |
-| `put_chunk_pack`, `seed_manifest` | compiled only for tests, benches and `test-utils` |
-| `upload_pack` | `PutMode::Create`; the caller's `upload_verdict` reads the claims after the upload |
+| `head_then_delete`, `put_chunk_pack`, `seed_manifest` | `cfg(test)` / `test-utils` only: `gate-sites.py` exempts exactly those attribute spellings (fixtures in `test-gate-sites.sh`; `TESTUTILS-PROD` checks the feature reaches no production build) |
+| `delete_snapshot`, `gc_closed_owners` | take the kernel's `AfterTomb` go-ahead / the export's `CutHold` (`mut_delete_snapshot_unlicensed`, `mut_closed_gc_outside_lock`) |
+| `delete_paths` (via `delete_bulk`, `delete_reclaimable_markers`), `delete_layer_subtree` | take `gc_liveness::Reclaim<K>`, minted only from the kernel verdict on that key: `Reclaim::packs` (`batch_keys`), `own_claim` (`claim_fate`), `stale_claim` (`stale_claim_reapable`), `marker` (`marker_reclaimable_at`), `layer` (`delete_decision`). `mut_reclaim_unjudged` mints every licence; red in `kernels/tests/gc_claims.rs` |
+| `delete_all_snapshots` | deletes through `delete_purge_target`, which takes the `PurgeTarget` the purge gate minted (`purge_gate_structure` pins it) |
+| `delete_index_entry` | takes the `&PurgeTarget` of the sweep's `purge_gate_in`, plus the store's own `If-Match` |
+| `abandon_bless_markers` | operator precondition made a typed check: it reads every prefix's `gc.lease` and the deletes (`abandon_markers`) take `gc_liveness::Quiet`, minted by `Quiet::after_leases` only when every lease is past its expiry by `REAP_MARGIN_MS`. A live lease fails the call before anything is deleted (`mut_abandon_ignores_lease`; `an_abandon_refuses_while_a_collector_lease_stands`). The bless side is not checked by age: the base's claim goes first, by `If-Match`, so a live bless's late base PUT is refused by the store |
+| `GcState::save` | `gate-sites.py` treats an fs write as guarded only when the fn is an atomic replace (`NamedTempFile::new_in`, `sync_all` before `.persist(`, `sync_all` after); fixtures show a plain `fs::write`, an unsynced replace and an un-fsynced rename stay sites |

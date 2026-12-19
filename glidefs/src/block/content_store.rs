@@ -3420,10 +3420,11 @@ mod tests {
         }
         assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
         let store = include_str!("content_store.rs");
-        let deleters = [
-            body(store, "pub async fn delete_all_snapshots("),
-            body(router, "async fn delete_own_image_entry("),
-        ];
+        // `delete_all_snapshots` deletes through `delete_purge_target`, which takes the gate's `PurgeTarget` and nothing else: its body is part of the deleter.
+        let helper = body(store, "async fn delete_purge_target(");
+        assert!(helper.starts_with("async fn delete_purge_target(&self, target: glidefs_kernels::purge_gate::PurgeTarget)"), "the helper takes the gate's target: {helper}");
+        let all = format!("{}\n{helper}", body(store, "pub async fn delete_all_snapshots("));
+        let deleters = [all.as_str(), body(router, "async fn delete_own_image_entry(")];
         for d in deleters {
             let deletes = d.matches(".delete(").count() + d.matches(".delete_if_match(").count();
             let d = &d.replace("purge_gate::", "");
