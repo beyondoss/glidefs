@@ -3,4 +3,3 @@ Next::derive	Next is a verdict enum a kernel returns per step of a state machine
 DelKind::derive	DelKind names the stage of a delete (a verdict enum the pass loops over); the keys deleted still come only from the kernel's Next::Delete for that stage
 PathAct::derive	PathAct is a three-way verdict enum (bind, remove a stale socket, refuse); apply_path_act removes only for RemoveAndBind, so copying the value licenses nothing it did not already
 claim_kernel::derive	Release in claim_kernel is a verdict enum (the claim outcome), not the gc_liveness Release token; the gc_liveness struct derives no Clone or Copy
-SetAside::derive	TRACKED: remove Clone/Copy from SetAside; kernels/src/device_map_kernel.rs is held by the jared/hold-388 work, so the derive change lands there, not in this PR

@@ -121,15 +121,16 @@ pub fn written_after(written: u64, rev: u64, ok: bool) -> (r: u64)
     rev
 }
 
-/// What startup does with the file the previous run left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What startup does with the file the previous run left. `Quarantine` carries the go-ahead to set the file aside: the verdict IS the licence, so
+/// no value of it exists unless [`load_verdict`] read the file as unusable (it is not `Clone` or `Copy`: one verdict licenses one rename).
+#[derive(Debug, PartialEq, Eq)]
 pub enum Load {
     /// No file: a first start, nothing to recover.
     Fresh,
     /// The file parsed: its ids are preferred.
     Use,
     /// A file exists and cannot be used: set aside, counted and logged at error; the ids are re-derived (the kernel assigns them).
-    Quarantine,
+    Quarantine(SetAside),
 }
 
 /// `absent`: opening the file said it does not exist; `parsed`: its bytes read and parsed as a map.
@@ -143,7 +144,7 @@ pub fn load_verdict(absent: bool, parsed: bool) -> (r: Load)
     } else if parsed {
         Load::Use
     } else {
-        Load::Quarantine
+        Load::Quarantine(SetAside { seal: () })
     }
 }
 
@@ -164,21 +165,11 @@ pub open spec fn load_verdict_spec(absent: bool, parsed: bool) -> Load {
     if absent { Load::Fresh } else if parsed { Load::Use } else { Load::Quarantine }
 }
 
-/// The go-ahead to set an unusable map aside: built only by [`quarantine_of`], from the verdict `Load::Quarantine`.
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+/// The go-ahead to set an unusable map aside: built only inside [`load_verdict`], as the payload of `Load::Quarantine` (no `Clone`, no `Copy`, no
+/// constructor outside this file).
+#[derive(PartialEq, Eq, Debug)]
 pub struct SetAside {
     seal: (),
-}
-
-/// `Some` exactly when startup's verdict is `Quarantine`: the only way to a [`SetAside`].
-pub fn quarantine_of(v: Load) -> (r: Option<SetAside>)
-    ensures
-        r.is_some() <==> v == Load::Quarantine,
-{
-    match v {
-        Load::Quarantine => Some(SetAside { seal: () }),
-        _ => None,
-    }
 }
 
 /// Whether a directory entry is a stray temporary file of the map, to remove at startup. `shaped`: it has the map's temporary name
@@ -300,7 +291,7 @@ pub proof fn thm_only_an_absent_file_is_fresh_and_only_a_parsed_one_is_used(abse
     ensures
         (load_verdict_spec(absent, parsed) == Load::Fresh) <==> absent,
         (load_verdict_spec(absent, parsed) == Load::Use) <==> (!absent && parsed),
-        (load_verdict_spec(absent, parsed) == Load::Quarantine) <==> (!absent && !parsed),
+        (load_verdict_spec(absent, parsed) is Quarantine) <==> (!absent && !parsed),
 {
 }
 
