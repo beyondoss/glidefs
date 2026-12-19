@@ -1,6 +1,6 @@
 //! `glidefs_kernels::local_files`: the files the router removes or writes in its cache directory. Each test is red under the mutant its doc names
 //! (`cargo test -p glidefs-kernels --features mut_x --test local_files`).
-use glidefs_kernels::local_files::{LIVE_PACK_INDEX_DIR, LOCAL_FILE_EXTS, own_file, probe_file, probe_name, retired_dir, retired_names, Seen};
+use glidefs_kernels::local_files::{DirClass, LIVE_PACK_INDEX_DIR, LOCAL_FILE_EXTS, known_dir, own_file, probe_file, probe_name, retired_dir, retired_names, Seen};
 
 /// Red under `mut_local_file_any`: only an export's own files are named; another export's file (a longer name that begins with this one's) and a
 /// near miss are not. Liveness partner: every file the code creates for the export is named.
@@ -30,6 +30,19 @@ fn the_live_tier_is_never_retired() {
     assert!(!retired_names().contains(&LIVE_PACK_INDEX_DIR));
     assert!(retired_dir("foyer_pack_index_v2", Seen::Present).is_some());
     assert!(retired_dir("another_dir", Seen::Present).is_none(), "only a retired name is licensed");
+}
+
+/// The directory name is read into its class by plain parsing: the live tier, a retired directory, or neither.
+#[test]
+fn a_directory_name_is_read_into_its_class() {
+    assert_eq!(known_dir(LIVE_PACK_INDEX_DIR), Some((LIVE_PACK_INDEX_DIR, DirClass::Live)));
+    assert_eq!(known_dir("foyer_pack_index_v2"), Some(("foyer_pack_index_v2", DirClass::Retired)));
+    for other in ["", "foyer_pack_index_v2/", "foyer_pack_index", "x.cache", "../foyer_pack_index_v2"] {
+        assert_eq!(known_dir(other), None, "{other}");
+    }
+    for n in retired_names() {
+        assert_eq!(known_dir(n).map(|(_, c)| c), Some(DirClass::Retired), "{n}");
+    }
 }
 
 /// Red under `mut_retired_dir_unseen`: a directory a stat did not find, or could not examine, is not licensed for removal.

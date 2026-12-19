@@ -21,7 +21,7 @@ over observed state, never an echo of the caller's input, so `gate-sites.py` als
 
 * `MINT-NO-OBSERVATION`: a pub fn (no `self`) returns the type and takes no parameter: anyone can call it for a go-ahead.
 * `MINT-ECHO`: a pub fn (no `self`) returns the type bare (not `Option`/`Result`/a tuple) from a body with no `if`/`match`/`?`/loop, ignoring a seeded
-  `if cfg!(feature = ..)` mutant arm, or whose every branch builds the same value (`if c {Tok} else {Tok}`): the "decision" is its arguments. Make it return `Option`/`Result` on a check, or delist the type and list the effect rows.
+  `if cfg!(feature = ..)` mutant arm, or whose every branch builds the same value (`if c {Tok} else {Tok}`), or an `Option`/`Result` mint whose leading `if` reads a `bool` parameter itself (`if has_map && unconfirmed == 0`; a bool handed to a decision fn, `if reapable(pack_gone, ..)`, is that fn's input and passes): a bool is a fact the caller asserts, a config flag, never an observation, so take the stat's `Seen`, a verdict enum or a count and decide over it. The "decision" is otherwise its arguments. Make it return `Option`/`Result` on a check, or delist the type and list the effect rows.
 * `MINT-TRAIT`: a trait impl for a listed type (or any trait impl whose fn returns it) other than Debug/Display/Drop/PartialEq/Eq/Hash/Ord/Serialize/Error, or a derive of Default/Deserialize: `Tok::from(x)` / `Tok::default()` builds it with no decision. Exempt as `Type::trait` / `Type::derive`.
 * `MINT-OUTSIDE`: a struct literal or tuple-struct call of a listed struct in another file: only the defining module builds it (a name that is also an
   enum variant anywhere in `kernels/src` or `models/src` is skipped: text cannot tell them apart).
