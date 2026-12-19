@@ -644,7 +644,7 @@ async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not(
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a, 0).await.unwrap() else { panic!() };
     let created_ver = r.read("vol").await.unwrap().unwrap().head().ver;
     r.attach_on("vol", 10, None, Some(a)).await.unwrap();
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().ver, created_ver, "the same holder at an equal token writes nothing");
@@ -667,7 +667,7 @@ async fn an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head() 
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a, 0).await.unwrap() else { panic!() };
     let stale = r.read("vol").await.unwrap().unwrap();
     r.attach_on("vol", 12, None, Some(hb)).await.unwrap();
     let moved = *r.read("vol").await.unwrap().unwrap().head();
