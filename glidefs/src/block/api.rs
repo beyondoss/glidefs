@@ -209,6 +209,8 @@ pub struct HeadRow {
     pub class: String,
     /// Something was committed, cut or indexed under it.
     pub written: bool,
+    /// Cache losses an operator accepted for the volume (`POST /api/exports/{name}/rollback`); a consumer that must not trust older state keys on it.
+    pub rollbacks: u64,
 }
 
 /// Response for list exports.
@@ -479,6 +481,7 @@ fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
         RouterError::PurgeRunning(_) => error_response(StatusCode::GONE, &format!("lineage_lost: a purge of '{name}' is running")),
         RouterError::ExportNotFound(_) => error_response(StatusCode::NOT_FOUND, &format!("Export '{name}' not found")),
         RouterError::InvalidExportName(_) => error_response(StatusCode::BAD_REQUEST, &format!("Invalid export name '{name}'")),
+        e @ RouterError::Cache(CacheError::CacheLost { .. }) => error_response(StatusCode::CONFLICT, &format!("cache_lost: {e}")),
         e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -926,6 +929,9 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::LineageLost { .. }) => {
             error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
         }
+        // 409: the head holds a writer mark this node's cache does not own (bug 22): acknowledged writes may be unpublished. Typed, so instd and the operator
+        // never read the text of a 500; `POST /api/exports/{name}/rollback` accepts the loss.
+        Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => error_response(StatusCode::CONFLICT, &format!("cache_lost: {e}")),
         // 409: a head of another definition stands at the name (T4.2): a different volume under the same id.
         Err(e @ RouterError::NameExists(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: the name's own head is claimed by a purge that ends within its retry (T4.2).
@@ -1149,6 +1155,7 @@ where
                                     }
                                     .to_string(),
                                     written: h.written,
+                                    rollbacks: h.rollbacks,
                                 })
                                 .collect(),
                         },
@@ -1417,6 +1424,20 @@ where
                     ),
                 ),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        }
+
+        // POST /api/exports/{name}/rollback?pool=&inc= - accept a cache loss (bug 22). An attach refused `cache_lost` found the volume's head marked by a
+        // writer whose cache is gone: its acknowledged writes are unpublished. This clears the mark (one CAS, idempotent) and counts the acceptance; the next
+        // attach proceeds from the last published head.
+        (Method::POST, ["api", "exports", name, "rollback"]) => {
+            let Some((pool, _)) = record.clone() else {
+                return Ok(error_response(StatusCode::BAD_REQUEST, "missing_pool: a rollback names the pool of the volume's record"));
+            };
+            match router.rollback_export(name, &pool).await {
+                Ok((rollbacks, cleared)) => json_response(StatusCode::OK, &serde_json::json!({ "name": name, "rollbacks": rollbacks, "rolled_back": cleared })),
+                Err(e @ RouterError::StillAttached(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
+                Err(e) => record_error(name, e),
             }
         }
 

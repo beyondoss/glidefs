@@ -167,6 +167,9 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         manifest: Manifest::Inline(content_id(b"m")),
         holder: 0,
         class: hk::Class::DataVolume,
+        mark: 0,
+        mark_since: 0,
+        rollbacks: 0,
     };
     let body = Body { def: b("d"), manifest: b("m"), spill: Bytes::new() };
     assert!(decode("k", &encode(&h, &body)).is_ok(), "this release's fmt decodes");
@@ -201,6 +204,9 @@ fn the_codec_round_trips_and_refuses_a_foreign_body() {
         manifest: Manifest::Inline(content_id(b"m")),
         holder: (9u128 << 64) | 7,
         class: hk::Class::DataVolume,
+        mark: (3u128 << 100) | 5,
+        mark_since: 8,
+        rollbacks: 2,
     };
     let body = Body { def: b("d"), manifest: b("m"), ..Default::default() };
     let bytes = encode(&h, &body);
@@ -568,8 +574,8 @@ fn mint_sites(src: &str) -> Vec<String> {
 }
 
 /// DESIGN-v5.1 s2.1 (M8): `Owned::from_attach` is called at a short, named list of sites, so `step_owned` cannot be handed a version the writer did not write
-/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_on` (the
-/// attach/seize and the create; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
+/// or adopt. The type cannot see a new caller; this walk does. Every production file is read, and a mint outside `head.rs`'s `create` and `attach_marked` (the
+/// attach/seize and the create, `attach_on` being `attach_marked` with no mark; the handoff successor's adopt is `attach_on` through `ContentStore::attach_head`) fails the build.
 /// `resume_claim` is the fourth site (DESIGN v5.2 W1-ROWS 1.4): a crashed purge's `Purging` head of the purge's own incarnation, no kernel step can re-write it.
 #[test]
 fn owned_is_minted_only_at_the_designed_sites() {
@@ -600,7 +606,7 @@ fn owned_is_minted_only_at_the_designed_sites() {
     let mut here = mint_sites(head_rs);
     assert!(!here.is_empty(), "the walk parsed zero mint sites in head.rs: it no longer reads the code");
     here.sort();
-    assert_eq!(here, ["attach_on", "create_granted", "resume_claim"], "the sites that mint an Owned from a read");
+    assert_eq!(here, ["attach_marked", "create_granted", "resume_claim"], "the sites that mint an Owned from a read");
 }
 
 /// The walker has teeth: a fourth function that adopts a read is a site.

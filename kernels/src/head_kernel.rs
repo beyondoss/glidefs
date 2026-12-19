@@ -58,9 +58,9 @@ verus! {
 
 pub const TOK_MAX: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFFu128;
 /// The release's one head fmt (DESIGN-v5.2-delta T0.2 b): a head of any other fmt is refused at decode (`mut_head_fmt_unchecked` accepts it).
-pub const FMT: u32 = 2;
-/// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, holder 16, class 1, crc 4.
-pub const WIRE_LEN: usize = 132;
+pub const FMT: u32 = 3;
+/// The head's encoded length: fmt 4, vol 16, inc 16, ver 8, tok 16, life 1, def 16, published 8, cut_hw 8, indexed 1, manifest tag 1, manifest 16, holder 16, class 1, mark 16, mark_since 8, rollbacks 8, crc 4.
+pub const WIRE_LEN: usize = 164;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Life {
@@ -100,6 +100,14 @@ pub struct Head {
     /// The holder of the last create or attach that wrote: `(node_id << 64) | holder_incarnation` (T4.14 r17). Moves in the same write as `tok`.
     pub holder: u128,
     pub class: Class,
+    /// The writer mark (bug 22): the attach id of a writer whose acknowledged writes may not be published yet, `0` = none. Set by the attach that
+    /// opens the writer, cleared by the drain that publishes everything (`FreshEvent::Clear`) or by the operator's rollback. A fresh cache that
+    /// finds a mark it does not own has lost acknowledged writes (`cache_loss::attach_verdict`).
+    pub mark: u128,
+    /// The head `ver` the mark was set at (what a refusal reports); 0 with no mark.
+    pub mark_since: u64,
+    /// How many times an operator accepted a cache loss (`FreshEvent::Rollback`): the volume's identity for consumers that must not trust older state.
+    pub rollbacks: u64,
 }
 
 /// A pack key `p/{vol}/{inc}/{tok}/{seq}.{cid}` without its content id (D14: the cid only keeps one key to one byte string).
@@ -175,7 +183,12 @@ pub enum OwnedEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FreshEvent {
     /// An attach with a token above the stored one.
-    Seize { inc: u128, tok: u128, holder: u128, class: Class },
+    /// `mark`: the attach id the writer sets (0 = leave the mark as it is).
+    Seize { inc: u128, tok: u128, holder: u128, class: Class, mark: u128 },
+    /// The drain that published every dirty block clears the writer mark; the held token only has to pass the fence.
+    Clear { inc: u128, held: u128 },
+    /// The operator accepts a cache loss: clear the mark and count it (`rollbacks`). No fence: the operator holds no token.
+    Rollback { inc: u128 },
     /// The purge claim: `Purging`, token `MAX`.
     Claim { inc: u128 },
     /// Owns `def`; the held token only has to pass the fence.
@@ -201,6 +214,12 @@ pub enum Refusal {
     OutsideSlot,
     /// `ver` or `published` is at the top of its range (2^64 - 1 writes).
     Exhausted,
+    /// A seize that would overwrite another attach's writer mark: that writer's acknowledged writes are not published (only its owner or a rollback moves it).
+    MarkHeld,
+    /// A rollback of a head with no writer mark: nothing to accept.
+    NoMark,
+    /// `rollbacks` is at the top of its range (2^64 - 1 operator rollbacks).
+    RollbacksFull,
     /// A delete of a head that still has an index or snapshots to clean, or a fresh delete of a `Purging` head.
     NotClean,
 }
@@ -226,6 +245,8 @@ pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { inc, .. } => inc,
         FreshEvent::Claim { inc } => inc,
         FreshEvent::Resize { inc, .. } => inc,
+        FreshEvent::Clear { inc, .. } => inc,
+        FreshEvent::Rollback { inc } => inc,
     }
 }
 
@@ -242,12 +263,14 @@ pub open spec fn ev_held_f(ev: FreshEvent) -> u128 {
         FreshEvent::Seize { tok, .. } => tok,
         FreshEvent::Claim { .. } => 0,
         FreshEvent::Resize { held, .. } => held,
+        FreshEvent::Clear { held, .. } => held,
+        FreshEvent::Rollback { .. } => 0,
     }
 }
 
 /// The fresh events that write under the fence: they carry a held token that must not be below the stored one.
 pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
-    ev is Resize
+    ev is Resize || ev is Clear
 }
 
 pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
@@ -259,9 +282,11 @@ pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
 
 pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
     match ev {
-        FreshEvent::Seize { tok, holder, class, .. } => FreshEvent::Seize { inc, tok, holder, class },
+        FreshEvent::Seize { tok, holder, class, mark, .. } => FreshEvent::Seize { inc, tok, holder, class, mark },
         FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
+        FreshEvent::Clear { held, .. } => FreshEvent::Clear { inc, held },
+        FreshEvent::Rollback { .. } => FreshEvent::Rollback { inc },
     }
 }
 
@@ -382,17 +407,53 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
     match gate_spec(pred, ev_inc_f(ev)) {
         Some(r) => Err(r),
         None => match ev {
-            FreshEvent::Seize { tok, holder, class, .. } => if pred.life != Life::Live {
+            FreshEvent::Seize { tok, holder, class, mark, .. } => if pred.life != Life::Live {
                 Err(Refusal::BadLife)
             } else if tok == TOK_MAX {
                 Err(Refusal::BadToken)
             } else if tok < pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
-            } else if tok == pred.tok && holder == pred.holder && class == pred.class && !cfg!(feature = "mut_seize_admits_lower") {
-                // Nothing changes: an equal token from the same holder writes nothing (T4.14 (b)).
+            } else if mark != 0 && pred.mark != 0 && mark != pred.mark && !cfg!(feature = "mut_seize_overwrites_foreign_mark") {
+                // Another attach's acknowledged writes are not published: only its owner (the same id) or a rollback moves the mark.
+                Err(Refusal::MarkHeld)
+            } else if tok == pred.tok && holder == pred.holder && class == pred.class && (mark == 0 || mark == pred.mark) && !cfg!(feature = "mut_seize_admits_lower") {
+                // Nothing changes: an equal token from the same holder, with no new mark, writes nothing (T4.14 (b)).
                 Err(Refusal::NotHigher)
             } else {
-                Ok(mk_checked(Head { inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc }, ver: (pred.ver + 1) as u64, tok, holder, class, ..pred }, pred.ver))
+                Ok(mk_checked(Head {
+                        inc: if cfg!(feature = "mut_step_changes_inc") { !pred.inc } else { pred.inc },
+                        ver: (pred.ver + 1) as u64,
+                        tok,
+                        holder,
+                        class,
+                        mark: if mark == 0 { pred.mark } else { mark },
+                        mark_since: if mark != 0 && mark != pred.mark { (pred.ver + 1) as u64 } else { pred.mark_since },
+                        ..pred
+                    }, pred.ver))
+            },
+            FreshEvent::Clear { held, .. } => match fence_spec(pred, held) {
+                Some(r) => Err(r),
+                None => Ok(mk_checked(Head {
+                        ver: (pred.ver + 1) as u64,
+                        mark: if cfg!(feature = "mut_clear_keeps_mark") { pred.mark } else { 0 },
+                        mark_since: if cfg!(feature = "mut_clear_keeps_mark") { pred.mark_since } else { 0 },
+                        ..pred
+                    }, pred.ver)),
+            },
+            FreshEvent::Rollback { .. } => if pred.life != Life::Live {
+                Err(Refusal::BadLife)
+            } else if pred.mark == 0 {
+                Err(Refusal::NoMark)
+            } else if pred.rollbacks == u64::MAX {
+                Err(Refusal::RollbacksFull)
+            } else {
+                Ok(mk_checked(Head {
+                        ver: (pred.ver + 1) as u64,
+                        mark: if cfg!(feature = "mut_rollback_keeps_mark") { pred.mark } else { 0 },
+                        mark_since: if cfg!(feature = "mut_rollback_keeps_mark") { pred.mark_since } else { 0 },
+                        rollbacks: if cfg!(feature = "mut_rollback_not_counted") { pred.rollbacks } else { (pred.rollbacks + 1) as u64 },
+                        ..pred
+                    }, pred.ver))
             },
             FreshEvent::Claim { .. } => if pred.life != Life::Live && !cfg!(feature = "mut_claim_admitted_on_creating") {
                 Err(Refusal::BadLife)
@@ -435,6 +496,9 @@ pub open spec fn create_spec(vol: u128, draw: u128, caller_inc: u128, tok: u128,
                 manifest,
                 holder,
                 class,
+                mark: 0,
+                mark_since: 0,
+                rollbacks: 0,
             }, 0))
     }
 }
@@ -496,6 +560,9 @@ pub struct Wire {
     pub man: u128,
     pub holder: u128,
     pub class_tag: u8,
+    pub mark: u128,
+    pub mark_since: u64,
+    pub rollbacks: u64,
 }
 
 pub open spec fn encode_spec(h: Head) -> Wire {
@@ -528,6 +595,9 @@ pub open spec fn encode_spec(h: Head) -> Wire {
             Class::DataVolume => 1u8,
             Class::NodeScoped => 2u8,
         },
+        mark: h.mark,
+        mark_since: h.mark_since,
+        rollbacks: h.rollbacks,
     }
 }
 
@@ -552,6 +622,9 @@ pub open spec fn decode_spec(w: Wire, len: int, crc_ok: bool) -> Option<Head> {
             manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
             holder: w.holder,
             class: if w.class_tag == 0 { Class::Instance } else if w.class_tag == 1 { Class::DataVolume } else { Class::NodeScoped },
+            mark: w.mark,
+            mark_since: w.mark_since,
+            rollbacks: w.rollbacks,
         })
     }
 }
@@ -861,6 +934,9 @@ fn commit(pred: &Head, held: u128, manifest: Manifest, stored: bool, cut: bool, 
                 cut_hw,
                 indexed: pred.indexed,
                 manifest,
+                mark: pred.mark,
+                mark_since: pred.mark_since,
+                rollbacks: pred.rollbacks,
             },
             cond: pred.ver,
         })
@@ -908,6 +984,9 @@ fn step_owned_head(pred: &Head, ev: &OwnedEvent) -> (r: Result<Checked, Refusal>
                         cut_hw: pred.cut_hw,
                         indexed: pred.indexed,
                         manifest: pred.manifest,
+                        mark: pred.mark,
+                        mark_since: pred.mark_since,
+                        rollbacks: pred.rollbacks,
                     },
                     cond: pred.ver,
                 })
@@ -922,7 +1001,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
         r == step_fresh_spec(*pred, *ev),
 {
     match ev {
-        FreshEvent::Seize { inc, tok, holder, class } => match gate(pred, *inc) {
+        FreshEvent::Seize { inc, tok, holder, class, mark } => match gate(pred, *inc) {
             Some(x) => Err(x),
             None => if !life_eq(pred.life, Life::Live) {
                 Err(Refusal::BadLife)
@@ -930,7 +1009,9 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 Err(Refusal::BadToken)
             } else if *tok < pred.tok && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
-            } else if *tok == pred.tok && *holder == pred.holder && class_eq(*class, pred.class) && !cfg!(feature = "mut_seize_admits_lower") {
+            } else if *mark != 0 && pred.mark != 0 && *mark != pred.mark && !cfg!(feature = "mut_seize_overwrites_foreign_mark") {
+                Err(Refusal::MarkHeld)
+            } else if *tok == pred.tok && *holder == pred.holder && class_eq(*class, pred.class) && (*mark == 0 || *mark == pred.mark) && !cfg!(feature = "mut_seize_admits_lower") {
                 Err(Refusal::NotHigher)
             } else {
                 Ok(Checked {
@@ -948,6 +1029,9 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         cut_hw: pred.cut_hw,
                         indexed: pred.indexed,
                         manifest: pred.manifest,
+                        mark: if *mark == 0 { pred.mark } else { *mark },
+                        mark_since: if *mark != 0 && *mark != pred.mark { pred.ver + 1 } else { pred.mark_since },
+                        rollbacks: pred.rollbacks,
                     },
                     // `mut_seize_unconditioned`: the seize's CAS names no version, so it lands over a head that moved since the read.
                     cond: if cfg!(feature = "mut_seize_unconditioned") { 0 } else { pred.ver },
@@ -974,6 +1058,9 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         cut_hw: pred.cut_hw,
                         indexed: pred.indexed,
                         manifest: pred.manifest,
+                        mark: pred.mark,
+                        mark_since: pred.mark_since,
+                        rollbacks: pred.rollbacks,
                     },
                     cond: pred.ver,
                 })
@@ -998,9 +1085,71 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         cut_hw: pred.cut_hw,
                         indexed: if cfg!(feature = "mut_step_takes_unowned_field_from_writer") { false } else { pred.indexed },
                         manifest: pred.manifest,
+                        mark: pred.mark,
+                        mark_since: pred.mark_since,
+                        rollbacks: pred.rollbacks,
                     },
                     cond: pred.ver,
                 }),
+            },
+        },
+        FreshEvent::Clear { inc, held } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => match fence(pred, *held) {
+                Some(x) => Err(x),
+                None => Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        holder: pred.holder,
+                        class: pred.class,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: pred.tok,
+                        life: pred.life,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                        mark: if cfg!(feature = "mut_clear_keeps_mark") { pred.mark } else { 0 },
+                        mark_since: if cfg!(feature = "mut_clear_keeps_mark") { pred.mark_since } else { 0 },
+                        rollbacks: pred.rollbacks,
+                    },
+                    cond: pred.ver,
+                }),
+            },
+        },
+        FreshEvent::Rollback { inc } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => if !life_eq(pred.life, Life::Live) {
+                Err(Refusal::BadLife)
+            } else if pred.mark == 0 {
+                Err(Refusal::NoMark)
+            } else if pred.rollbacks == u64::MAX {
+                Err(Refusal::RollbacksFull)
+            } else {
+                Ok(Checked {
+                    head: Head {
+                        fmt: pred.fmt,
+                        holder: pred.holder,
+                        class: pred.class,
+                        vol: pred.vol,
+                        inc: pred.inc,
+                        ver: pred.ver + 1,
+                        tok: pred.tok,
+                        life: pred.life,
+                        def: pred.def,
+                        published: pred.published,
+                        cut_hw: pred.cut_hw,
+                        indexed: pred.indexed,
+                        manifest: pred.manifest,
+                        mark: if cfg!(feature = "mut_rollback_keeps_mark") { pred.mark } else { 0 },
+                        mark_since: if cfg!(feature = "mut_rollback_keeps_mark") { pred.mark_since } else { 0 },
+                        rollbacks: if cfg!(feature = "mut_rollback_not_counted") { pred.rollbacks } else { pred.rollbacks + 1 },
+                    },
+                    cond: pred.ver,
+                })
             },
         },
     }
@@ -1040,6 +1189,9 @@ pub fn create(vol: u128, draw: u128, caller_inc: u128, tok: u128, life: Life, de
                 manifest,
                 holder,
                 class,
+                mark: 0,
+                mark_since: 0,
+                rollbacks: 0,
             },
             cond: 0,
         })
@@ -1144,6 +1296,9 @@ pub fn decode(w: &Wire, len: usize, crc_ok: bool) -> (r: Option<Fresh>)
                 manifest: if w.man_tag == 0 { Manifest::Inline(w.man) } else { Manifest::Spill(w.man) },
                 holder: w.holder,
                 class: if w.class_tag == 0 { Class::Instance } else if w.class_tag == 1 { Class::DataVolume } else { Class::NodeScoped },
+                mark: w.mark,
+                mark_since: w.mark_since,
+                rollbacks: w.rollbacks,
             },
         })
     }
@@ -1182,6 +1337,9 @@ pub fn encode(h: &Head) -> (w: Wire)
             Class::DataVolume => 1u8,
             Class::NodeScoped => 2u8,
         },
+        mark: h.mark,
+        mark_since: h.mark_since,
+        rollbacks: h.rollbacks,
     }
 }
 
@@ -1827,13 +1985,13 @@ pub proof fn lemma_a_higher_seize_is_admitted(pred: Head, tok: u128, holder: u12
         !(man is Spill),
         all_may_name_spec(pred, tok, keys@),
     ensures
-        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class }) is Ok,
+        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark: 0 }) is Ok,
         step_owned_spec(
-            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class }),
+            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark: 0 }),
             OwnedEvent::Commit { inc: pred.inc, held: tok, manifest: man, content_stored: true, cut: false, keys },
         ) is Ok,
 {
-    let made = made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class });
+    let made = made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark: 0 });
     assert forall|i: int| 0 <= i < keys@.len() implies #[trigger] may_name_spec(made, tok, keys@[i]) by {
         assert(may_name_spec(pred, tok, keys@[i]));
     }
@@ -1849,9 +2007,9 @@ pub proof fn lemma_a_same_generation_refork_is_fenced(pred: Head, generation: u6
         pred.tok as int == fence_token_spec(generation, l1),
         fence_token_spec(generation, l2) != TOK_MAX as int,
     ensures
-        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class }) is Ok,
+        step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class, mark: 0 }) is Ok,
         step_owned_spec(
-            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class }),
+            made_f(pred, FreshEvent::Seize { inc: pred.inc, tok: fence_token_spec(generation, l2) as u128, holder, class, mark: 0 }),
             OwnedEvent::Commit { inc: pred.inc, held: pred.tok, manifest: man, content_stored: true, cut: false, keys },
         ) == Result::<Checked, Refusal>::Err(Refusal::Fenced),
 {
@@ -1949,6 +2107,64 @@ pub proof fn lemma_a_claim_then_delete_removes_the_head(pred: Head, held: u128)
         step_fresh_spec(pred, FreshEvent::Claim { inc: pred.inc }) is Ok,
         delete_spec(made_f(pred, FreshEvent::Claim { inc: pred.inc }), pred.inc, held, false) is Ok,
         (pred.cut_hw == 0 && !pred.indexed && held >= pred.tok) ==> delete_spec(pred, pred.inc, held, true) is Ok,
+{
+}
+
+
+// ---- the writer mark (bug 22) ---------------------------------------------------------------------------------------------------
+
+/// A seize never overwrites another attach's mark: that writer's acknowledged writes are not published, and only its owner (the same id) or a rollback
+/// may move the mark. Refused `MarkHeld`.
+pub proof fn thm_a_seize_never_overwrites_a_foreign_mark(pred: Head, ev: FreshEvent)
+    requires
+        ev is Seize,
+        ev->Seize_mark != 0,
+        pred.mark != 0,
+        ev->Seize_mark != pred.mark,
+        pred.life == Life::Live,
+        ev_held_f(ev) != TOK_MAX,
+        ev_held_f(ev) >= pred.tok,
+        ev_inc_f(ev) == pred.inc,
+        pred.ver < u64::MAX,
+    ensures
+        step_fresh_spec(pred, ev) == Err::<Checked, Refusal>(Refusal::MarkHeld),
+{
+}
+
+/// A seize that is admitted sets the mark it carries (0 leaves the head's), and stamps the version it was set at.
+pub proof fn thm_a_seize_sets_its_mark(pred: Head, ev: FreshEvent)
+    requires
+        ev is Seize,
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).mark == (if ev->Seize_mark == 0 { pred.mark } else { ev->Seize_mark }),
+{
+}
+
+/// A drain that published everything clears the mark (and nothing else but `ver`): the head a `Clear` writes holds no mark.
+pub proof fn thm_a_clear_leaves_no_mark(pred: Head, ev: FreshEvent)
+    requires
+        ev is Clear,
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).mark == 0,
+        made_f(pred, ev).mark_since == 0,
+        made_f(pred, ev).tok == pred.tok,
+        made_f(pred, ev).published == pred.published,
+        made_f(pred, ev).manifest == pred.manifest,
+{
+}
+
+/// The operator's rollback clears the mark and counts the acceptance, so a consumer that must not trust older state sees a new identity; it admits
+/// no head without a mark (nothing to accept).
+pub proof fn thm_a_rollback_clears_the_mark_and_is_counted(pred: Head, ev: FreshEvent)
+    requires
+        ev is Rollback,
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        pred.mark != 0,
+        made_f(pred, ev).mark == 0,
+        made_f(pred, ev).rollbacks == pred.rollbacks + 1,
 {
 }
 
