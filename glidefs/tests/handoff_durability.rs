@@ -1693,6 +1693,39 @@ async fn churn_in_warm_window() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A resize detaches and reopens the volume. Its next write can start a
+/// flush just as the successor requests the final set. Neither an early
+/// successor WAL open nor a bitmap from a half-finished rotation is safe.
+#[tokio::test]
+#[ignore = "requires sudo + ublk_drv + test-fault-injection; runs in CI's kernel-devices job"]
+async fn handoff_export_churn_resize_crh() -> anyhow::Result<()> {
+    require_ublk_env();
+    let scratch = tempfile::tempdir()?;
+    let (mut p, pause) = churn_daemon(scratch.path(), "s_pause_in_warming").await?;
+    let path = format!("/api/exports/grow?{CREATE_QUERY}");
+    let (code, body) = p.api("PUT", &path, Some(r#"{"size_gb":0.03125,"transport":"ublk"}"#)).await?;
+    anyhow::ensure!(code == 201 || code == 200, "create grow: HTTP {code}: {body}");
+    write_acked(&device_of(&body)?, "before-resize").await?;
+
+    let cli = spawn_handoff_cli(false)?;
+    wait_for(&pause.join("s_pause_in_warming.reached"), Duration::from_secs(120), "successor to prepare its router").await?;
+    let (code, body) = p.api("PUT", &path, Some(r#"{"size_gb":0.0625,"transport":"ublk"}"#)).await?;
+    anyhow::ensure!(code == 200, "resize grow: HTTP {code}: {body}");
+    let grown = device_of(&body)?;
+    assert_holds(&grown, "before-resize", "resize while warming").await?;
+    write_acked(&grown, "after-resize").await?;
+    // Release immediately so an admitted rotation overlaps HELLO.
+    std::fs::write(pause.join("s_pause_in_warming.go"), b"")?;
+
+    await_cutover(&mut p, Duration::from_secs(90)).await?;
+    let verdict = cli.wait_with_output().await?;
+    anyhow::ensure!(verdict.status.success(), "handoff failed: {}", String::from_utf8_lossy(&verdict.stderr));
+    let listed = p.listed("grow").await?.ok_or_else(|| anyhow::anyhow!("successor omitted the resized volume"))?;
+    anyhow::ensure!(listed["size_bytes"].as_u64() == Some(64 << 20), "wrong size after handoff: {listed}");
+    let device = p.volume_device("grow").await?.ok_or_else(|| anyhow::anyhow!("successor has no resized device"))?;
+    assert_holds(&device, "after-resize", "acknowledged write lost across handoff after resize").await
+}
+
 /// Creates and removes requested while the predecessor waits for the
 /// successor's READY (the freeze stage) must not run on the predecessor: they
 /// wait, and the client's retry lands on the successor.

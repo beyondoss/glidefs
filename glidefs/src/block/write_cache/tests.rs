@@ -30,6 +30,41 @@ async fn test_open_fresh_cache() {
     assert_eq!(cache.dirty_block_count(), 0);
 }
 
+#[test]
+fn wal_ownership_second_cache_cannot_replace_a_live_wal() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let first = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let original = config.wal_path().metadata().unwrap().ino();
+    let second = WriteCache::<Initializing>::open(config.clone());
+    assert_eq!(config.wal_path().metadata().unwrap().ino(), original);
+    assert!(matches!(second, Err(CacheError::Locked(_))));
+    assert!(matches!(WriteCache::<Initializing>::open_fresh_active(config.clone()), Err(CacheError::Locked(_))));
+    drop(first);
+    WriteCache::<Initializing>::open(config).expect("cold reopen after final close");
+}
+
+#[test]
+fn test_wal_lockfile_conflict_preserves_cache_and_recovery_state() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let wal = config.wal_path();
+    let lock = std::fs::File::create(wal.with_extension("wal.lock")).unwrap();
+    lock.try_lock().unwrap();
+    std::fs::write(&wal, crate::block::wal::WAL_HEADER).unwrap();
+    let original = wal.metadata().unwrap().ino();
+    let token = config.token_path();
+    std::fs::write(&token, [1; 16]).unwrap();
+
+    assert!(matches!(WriteCache::<Initializing>::open(test_config(dir.path())), Err(CacheError::Locked(_))));
+    assert_eq!(wal.metadata().unwrap().ino(), original);
+    assert!(matches!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())), Err(CacheError::Locked(_))));
+    assert_eq!(std::fs::read(token).unwrap(), [1; 16]);
+    assert!(!config.data_path().exists());
+}
+
 #[tokio::test]
 async fn test_write_read() {
     let dir = TempDir::new().unwrap();
@@ -5127,7 +5162,7 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     // The predecessor's later write to block 0, beyond this cache's sequence.
     let mut buf = Vec::new();
     crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
-    let wal = crate::block::wal::Wal::open(&config.wal_path()).unwrap();
+    let wal = &cache.inner.wal;
     wal.append_batch(&mut buf).unwrap();
     wal.sync().unwrap();
 

@@ -7,8 +7,7 @@
 //! 1. Connects to the handoff socket.
 //! 2. Sends HELLO with version + capabilities + its PID.
 //! 3. Receives HELLO_ACK with the predecessor's export snapshot.
-//! 4. Performs WARMING: loads config, opens foyer, replays WAL, builds
-//!    ExportRouter, prefetches S3 chunk metadata. All slow startup work.
+//! 4. Opens the listed exports on the prepared router and replays their WALs.
 //! 5. Sends READY.
 //! 6. Receives CUTOVER, then PREDS_DEAD.
 //! 7. Runs strategy.successor_takeover (CRH: recover_devices_by_id).
@@ -123,11 +122,8 @@ pub async fn run_successor(
         "handoff: HELLO_ACK received"
     );
 
-    // Make our (already-warmed) router match the predecessor's export set.
-    // The predecessor fenced that set at HELLO, so this snapshot is final:
-    // exports created or removed since we started warming are reconciled
-    // here. Only an export we cannot warm at all is a mismatch.
-    let _ = timeouts.warming; // currently unused — kept for future async warm path
+    // Only now is the final set fenced. Each cache starts passive, so
+    // the successor cannot truncate a WAL the predecessor still appends.
     let missing = coord.adopt_snapshot(&exports).await;
     if !missing.is_empty() {
         send_one(
@@ -138,6 +134,10 @@ pub async fn run_successor(
         .ok();
         return Err(anyhow!("successor router missing exports: {missing:?}"));
     }
+
+    // Warm the final set while the predecessor still serves I/O.
+    let prefetched = coord.router().prefetch_chunk_metas().await;
+    tracing::info!(prefetched, "handoff: prefetched chunk metadata");
 
     #[cfg(feature = "test-fault-injection")]
     crate::handoff::fault::inject("s_crash_after_warming");
