@@ -288,7 +288,7 @@ async fn test_delete_snapshot_frees_packs_for_gc() {
     let mut snap_vm = volume_manifest.read().clone();
     snap_vm.append_pack(0, glidefs::block::pack_ref::PackRef::Chunk(orphan_pack_id), None);
     let snap_seq = 1u64;
-    cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vm1", super::head_inc(&cs, "vm1").await, snap_seq, snap_vm.serialize().unwrap())
+    cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", super::head_inc(&cs, "vm1").await, snap_seq, snap_vm.serialize().unwrap())
         .await
         .unwrap();
 

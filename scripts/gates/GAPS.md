@@ -32,6 +32,8 @@ Legend for ends: S = success, F = failure after a partial write, L = write error
 | A21 | `{trace_dir}/{name}.trace` | rt:2431 | none (an operator's directory, opt-in `GLIDEFS_WRITE_TRACE_DIR`; not volume state, so `remove_local_files` does not touch it) | none | R4 (debug only) |
 | A22 | Unix sockets (handoff, API, block) | predecessor.rs:86,111; cli/server.rs:1083; block/server.rs:365 | stale socket removed at next bind; not removed on clean exit | none | Fine (self-healing); R4 |
 | A23 | ublk/nbd kernel devices | ublk/mod.rs, nbd/mod.rs | teardown.rs:201 `ops.delete` (admission via ublk_admit_kernel); crash: device map -> `discover_local_exports` rt:1840-1900 | ublk_admit_kernel, ublk_ctrl_kernel, attach_kernel | Covered, except the map's own durability (A20) |
+| A24 | `{cache_dir}/foyer_pack_index_v2` (retired legacy dir) | none (an older build wrote it) | `open_with_sizes` -> `remove_retired_dir` (pack_index_cache.rs:144): a one-time `remove_dir_all` of the fixed path under `cache_dir`, NotFound is Ok, any other error is returned. The name is a constant (`local_files::retired_dirs`, an echo, so not a performer type): no observation, so no decision to kernelise | none | Fine (a fixed path of ours, errors returned); R4: no kernel names "this dir is retired" |
+| A25 | `{cache_dir}/` readiness probe file | `cache_dir_takes_a_probe` (router.rs, `local_files::probe_file`: unique per call, shared mutant `mut_readiness_shared_probe`) | the same fn removes it; the outcome of the write and of the remove is `ReadinessStatus.cache_writable` (a failure is the answer, never swallowed). Its own scratch, not a decision | store_probe (the verdict), none for the file | Fine (own scratch, outcome reported); R4 |
 
 ## B. Decisions made inline (no kernel call)
 

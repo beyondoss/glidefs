@@ -3375,8 +3375,8 @@ mod tests {
         let store = ContentStore::new_for_test(Arc::clone(&object_store) as Arc<dyn ObjectStore>, "db/exports/vol");
         store.put_chunk_pack(3, 0xab, vec![1, 2, 3]).await.unwrap();
         store.seed_manifest("vol", b"m".to_vec()).await.unwrap();
-        store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
-        store.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, "cap-a", 7).await.unwrap();
+        store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
+        store.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "cap-a", 7).await.unwrap();
         let list = || async { object_store.list(None).map_ok(|m| m.location.to_string()).try_collect::<Vec<String>>().await.unwrap() };
         let keys = list().await;
         let packs: Vec<&String> = keys.iter().filter(|k| k.ends_with(".pack")).collect();
@@ -3432,10 +3432,10 @@ mod tests {
     #[tokio::test]
     async fn a_published_snapshot_is_never_replaced() {
         let store = test_store("test-bucket");
-        let first = store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
-        let again = store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
+        let first = store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
+        let again = store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"first".to_vec()).await.unwrap();
         assert_eq!(first.etag, again.etag, "an identical retry is acknowledged with the stored object's etag");
-        let other = store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"other".to_vec()).await;
+        let other = store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"other".to_vec()).await;
         assert!(matches!(other, Err(ContentStoreError::SnapshotConflict(_))), "other bytes at a published key conflict: {:?}", other.as_ref().err());
         assert_eq!(store.get_snapshot("vol", 0x7e57u128, 7).await.unwrap().unwrap(), b"first", "the published bytes are untouched");
     }
@@ -3590,7 +3590,7 @@ mod tests {
         let cs = ContentStore::new_for_test(Arc::clone(&store), "test/exports/p");
         let vm = VolumeManifest::new(1024 * 1024, 4096);
         cs.put_manifest("src", vm.serialize().unwrap(), None).await.unwrap();
-        cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "src", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "src", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
         for source in [ForkSource::Manifest("src"), ForkSource::Snapshot("src", 0x7e57u128, 1)] {
             let read = match source {
                 ForkSource::Manifest(n) => cs.get_manifest_object(n).await.unwrap().unwrap(),
@@ -4103,12 +4103,12 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
-        let acked = store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the landed PUT is adopted");
+        let acked = store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the landed PUT is adopted");
         assert!(acked.etag.is_some(), "the writer holds the store's version");
-        let again = store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the retry of a landed cut acks");
+        let again = store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the retry of a landed cut acks");
         assert_eq!(again.etag, acked.etag);
         arm(&raw.landed_then_resent);
-        store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 8, b"cut8".to_vec()).await.expect("create landed, re-send got AlreadyExists: identical bytes ack");
+        store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 8, b"cut8".to_vec()).await.expect("create landed, re-send got AlreadyExists: identical bytes ack");
     }
 
     /// A 503 that did not take effect stays an error and nothing is written; one whose re-read cannot answer either is surfaced, never guessed
@@ -4118,13 +4118,13 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.err_before);
-        store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.err().expect("503");
+        store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.err().expect("503");
         assert!(store.get_snapshot_object("vol", 0x7e57u128, 7).await.unwrap().is_none());
         arm(&raw.effect_then_err);
         raw.reads_down.store(true, std::sync::atomic::Ordering::SeqCst);
-        store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.err().expect("503");
+        store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.err().expect("503");
         raw.reads_down.store(false, std::sync::atomic::Ordering::SeqCst);
-        store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the landed object is the identical retry");
+        store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"cut".to_vec()).await.expect("the landed object is the identical retry");
     }
 
     /// An owner marker and a closed marker whose PUT landed and answered 503 are written: the call is Ok, so a cut never fails with its marker
@@ -4134,13 +4134,13 @@ mod tests {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         arm(&raw.effect_then_err);
-        store.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, "own", 7).await.expect("the landed marker is adopted");
+        store.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.expect("the landed marker is adopted");
         assert_eq!(store.list_snapshots_owned("vol", 0x7e57u128, "own").await.unwrap(), vec![7]);
         arm(&raw.effect_then_err);
-        store.put_owner_closed(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, "own").await.expect("the landed close is adopted");
+        store.put_owner_closed(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own").await.expect("the landed close is adopted");
         assert!(store.owner_closed("vol", 0x7e57u128, "own").await.unwrap());
         arm(&raw.err_before);
-        store.put_owner_closed(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, "other").await.unwrap_err();
+        store.put_owner_closed(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "other").await.unwrap_err();
         assert!(!store.owner_closed("vol", 0x7e57u128, "other").await.unwrap(), "a 503 before the effect closes nothing");
     }
 
@@ -4183,8 +4183,8 @@ mod tests {
         arm(&raw.effect_then_err);
         store.delete_manifest("db", "vol").await.unwrap_err();
         store.delete_manifest("db", "vol").await.expect("already gone is done");
-        store.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
-        store.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "vol", 0x7e57u128, "own", 7).await.unwrap();
+        store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, 7, b"s".to_vec()).await.unwrap();
+        store.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vol", 0x7e57u128, "own", 7).await.unwrap();
         arm(&raw.effect_then_err);
         store.delete_snapshot("vol", 0x7e57u128, 7).await.unwrap_err();
         store.delete_snapshot("vol", 0x7e57u128, 7).await.expect("already gone is done");
