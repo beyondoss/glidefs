@@ -24,8 +24,8 @@
 //! `abort_verdict`, red in `handoff::predecessor::tests` too: `mut_h_serves_unreaped` (a successor told PREDS_DEAD and not reaped is reported
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
 //! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served), `mut_h_succeeded_reopens` (the predecessor reopens its flush gate after a successful handoff).
-//! `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE).
-//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit.
+//! `mut_h_incomplete_revival_revived` (a failed or partial revival is reported revived), `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE), `mut_h_unreaped_finish_ok` (an unreaped successor under the export-set fence is not `NotServed`).
+//! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it; red in `lemma_a_fair_commit_then_release_reaches_a_write`), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit (`successor::await_commit` reads nothing under it).
 
 use vstd::prelude::*;
 
@@ -317,6 +317,24 @@ pub fn commit_wait(arrived: bool) -> (r: CommitWait)
     if arrived { CommitWait::Serve } else { CommitWait::FailLoud }
 }
 
+/// The go-ahead to serve a guest write as the successor: a struct no one outside this file can build, made only from the wait's verdict
+/// ([`serve_token`]). The fns that open the successor's serving path (`HandoffCoordinator::reopen_caches_after_commit`, the caches' flush gates)
+/// take one, so no path serves before the wait for COMMIT ended in [`CommitWait::Serve`].
+pub struct CommitGoAhead {
+    served: (),
+}
+
+/// The go-ahead for a wait that ended in `v`: `Some` only for [`CommitWait::Serve`].
+pub fn serve_token(v: CommitWait) -> (r: Option<CommitGoAhead>)
+    ensures
+        r is Some <==> v is Serve,
+{
+    match v {
+        CommitWait::Serve => Some(CommitGoAhead { served: () }),
+        CommitWait::FailLoud => None,
+    }
+}
+
 /// A wait that ended without COMMIT fails loudly (never serves with held gates); one that ended with COMMIT serves.
 pub proof fn lemma_a_commit_wait_serves_only_on_commit(arrived: bool)
     ensures
@@ -507,8 +525,8 @@ pub proof fn thm_no_put_after_preds_dead(w: World)
 
 /// P.handoff.glidefs-a-successor-acknowledges-no-write-before-the-predecessor-commits: in every reachable state, a successor that admitted a
 /// guest write has a predecessor that sent COMMIT, so the predecessor never revived (`p_resumed`), and its gates stay cut: the writes the
-/// successor acknowledged are never revived over. Liveness partner: [`lemma_a_fair_commit_then_release_reaches_a_write`] (a ranking that falls under
-/// [`fair_next`] until the gate admits); the last clause is the first step of it: `Commit` is enabled and lowers [`succ_rank`].
+/// successor acknowledged are never revived over. Liveness partner: [`lemma_a_fair_commit_then_release_reaches_a_write`] (a run over the environment's events under the named axiom
+/// FA-commit-delivered ends with the gate admitting); the last clause is the first step of it: `Commit` is enabled and lowers [`succ_rank`].
 pub proof fn thm_a_successor_acknowledges_no_write_before_the_predecessor_commits(w: World)
     requires
         inv(w),
@@ -531,35 +549,168 @@ pub open spec fn succ_waiting(w: World) -> bool {
     w.succ_replaying && w.succ_recovered && !w.p_resumed
 }
 
-/// The fairness axiom (environment, named): an enabled `Commit` (the predecessor received ALIVE) is taken, and then an enabled `SRelease` (the
-/// successor received COMMIT) is taken, before the world otherwise stands still. The event a fair schedule takes from a waiting successor.
-pub open spec fn fair_next(w: World) -> WEvent {
-    if enabled(w, WEvent::Commit) {
-        WEvent::Commit
-    } else {
-        WEvent::SRelease
+/// An event of the environment that ends the wait: the successor died or was reaped, or the predecessor failed the handoff and reopened.
+pub open spec fn disturbs(e: WEvent) -> bool {
+    e is SuccDie || e is Unfreeze
+}
+
+/// The environment axiom **FA-commit-delivered** (named; the same name in `glidefs/src/handoff/ARCHITECTURE.md` and
+/// `models/ARCHITECTURE.md`), in two parts over the environment's event sequence `evs`: [`steady`] (the successor lives and the
+/// predecessor does not revive for as long as the wait lasts, so no timeout or abort fires; a wait that does end that way is
+/// [`CommitWait::FailLoud`], the other branch, not this one) and [`fair_commit`] (the predecessor's COMMIT, once it received ALIVE, is sent,
+/// delivered and received by the successor).
+pub open spec fn steady(evs: Seq<WEvent>) -> bool {
+    forall|i: int| 0 <= i < evs.len() ==> !disturbs(#[trigger] evs[i])
+}
+
+/// A COMMIT occurs, and the successor's receipt of it (`SRelease`) occurs after it.
+pub open spec fn fair_commit(evs: Seq<WEvent>) -> bool {
+    exists|i: int, j: int| 0 <= i < j < evs.len() && evs[i] is Commit && evs[j] is SRelease
+}
+
+/// The world after one event of the environment: taken when the protocol enables it, a no-op otherwise.
+pub open spec fn step_or_stay(w: World, e: WEvent) -> World {
+    if enabled(w, e) { step(w, e) } else { w }
+}
+
+/// The world after the environment's sequence of events `evs`, from `w`.
+pub open spec fn run_w(w: World, evs: Seq<WEvent>) -> World
+    decreases evs.len(),
+{
+    if evs.len() == 0 { w } else { run_w(step_or_stay(w, evs[0]), evs.skip(1)) }
+}
+
+/// The goal: the predecessor committed and the successor's recovered gate admits a guest write (`SWrite` is enabled: the write is served).
+pub open spec fn serves(w: World) -> bool {
+    w.committed && w.succ_recovered && enter_spec(w.sgate) is Some
+}
+
+proof fn lemma_steady_tail(evs: Seq<WEvent>)
+    requires
+        steady(evs),
+        evs.len() > 0,
+    ensures
+        steady(evs.skip(1)),
+{
+    assert forall|i: int| 0 <= i < evs.skip(1).len() implies !disturbs(#[trigger] evs.skip(1)[i]) by {
+        assert(evs.skip(1)[i] == evs[i + 1]);
     }
 }
 
-/// Liveness partner of the held successor gate (the refusal of `succ_hold` and of `succ_release` without a COMMIT). Under [`fair_next`] a
-/// waiting successor has a fair step enabled that stays waiting, keeps the invariant and strictly lowers [`succ_rank`] (a natural); at rank 0
-/// the recovered gate admits a write (the guest's write is served, `SWrite` enabled). No bound on the number of steps or interleavings.
-pub proof fn lemma_a_fair_commit_then_release_reaches_a_write(w: World)
+/// An event that does not disturb a waiting successor keeps the invariant and the waiting, never lowers `committed`, and leaves an admitting
+/// recovered gate admitting; so it never raises [`succ_rank`].
+proof fn lemma_a_steady_step_keeps_the_wait(w: World, e: WEvent)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        !disturbs(e),
+    ensures
+        inv(step_or_stay(w, e)),
+        succ_waiting(step_or_stay(w, e)),
+        step_or_stay(w, e).sgate.inflight < u64::MAX,
+        w.committed ==> step_or_stay(w, e).committed,
+        serves(w) ==> serves(step_or_stay(w, e)),
+        succ_rank(step_or_stay(w, e)) <= succ_rank(w),
+{
+    if enabled(w, e) {
+        lemma_every_event_keeps_the_invariant(w, e);
+    }
+}
+
+/// The two ranked steps: with the wait on, `Commit` is enabled and lowers [`succ_rank`]; once committed, `SRelease` is enabled and lowers it
+/// unless the gate already admits (then the goal holds).
+proof fn lemma_a_the_two_ranked_steps_lower_the_rank(w: World)
     requires
         inv(w),
         succ_waiting(w),
         w.sgate.inflight < u64::MAX,
     ensures
-        succ_rank(w) >= 0,
-        succ_rank(w) > 0 ==> enabled(w, fair_next(w)),
-        succ_rank(w) > 0 ==> succ_waiting(step(w, fair_next(w))),
-        succ_rank(w) > 0 ==> inv(step(w, fair_next(w))),
-        succ_rank(w) > 0 ==> step(w, fair_next(w)).sgate.inflight < u64::MAX,
-        succ_rank(w) > 0 ==> succ_rank(step(w, fair_next(w))) < succ_rank(w),
-        succ_rank(w) == 0 ==> enabled(w, WEvent::SWrite),
+        !w.committed ==> enabled(w, WEvent::Commit) && succ_rank(step(w, WEvent::Commit)) < succ_rank(w),
+        enabled(w, WEvent::SRelease),
+        w.committed && !admit_spec(w.sgate.phase) ==> succ_rank(step(w, WEvent::SRelease)) < succ_rank(w),
 {
-    if succ_rank(w) > 0 {
-        lemma_every_event_keeps_the_invariant(w, fair_next(w));
+}
+
+/// A goal state stays one under every event that does not disturb the wait.
+proof fn lemma_a_serving_persists(w: World, evs: Seq<WEvent>)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        steady(evs),
+        serves(w),
+    ensures
+        serves(run_w(w, evs)),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_steady_step_keeps_the_wait(w, evs[0]);
+        lemma_steady_tail(evs);
+        lemma_a_serving_persists(step_or_stay(w, evs[0]), evs.skip(1));
+    }
+}
+
+/// Once the predecessor committed, the successor's receipt of COMMIT (`SRelease`) in the sequence opens its gate: the goal.
+proof fn lemma_a_committed_then_release_serves(w: World, evs: Seq<WEvent>, j: int)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        steady(evs),
+        w.committed,
+        0 <= j < evs.len(),
+        evs[j] is SRelease,
+    ensures
+        serves(run_w(w, evs)),
+    decreases evs.len(),
+{
+    lemma_a_steady_step_keeps_the_wait(w, evs[0]);
+    lemma_steady_tail(evs);
+    if evs[0] is SRelease {
+        lemma_every_event_keeps_the_invariant(w, WEvent::SRelease);
+        assert(enabled(w, WEvent::SRelease));
+        assert(serves(step_or_stay(w, evs[0])));
+        lemma_a_serving_persists(step_or_stay(w, evs[0]), evs.skip(1));
+    } else {
+        assert(evs.skip(1)[j - 1] == evs[j]);
+        lemma_a_committed_then_release_serves(step_or_stay(w, evs[0]), evs.skip(1), j - 1);
+    }
+}
+
+/// Liveness partner of the held successor gate (the refusal of `succ_hold` and of `succ_release` without a COMMIT). Ranking: [`succ_rank`]
+/// (a natural: the COMMIT still to be sent, the gate still to be released), lowered by `Commit` and by `SRelease`
+/// ([`lemma_a_the_two_ranked_steps_lower_the_rank`]) and raised by no event of a [`steady`] sequence ([`lemma_a_steady_step_keeps_the_wait`]).
+/// Under the named axiom FA-commit-delivered (`steady(evs)` and `fair_commit(evs)`, `requires`, never assumed of the result), the run over the
+/// environment's events, from any interleaving, ends with the predecessor committed and the recovered gate admitting a write (the write is
+/// served). Proof by induction on the sequence. `mut_h_succ_commit_never_opens` (a COMMIT never opens the gate) fails it in Verus.
+pub proof fn lemma_a_fair_commit_then_release_reaches_a_write(w: World, evs: Seq<WEvent>)
+    requires
+        inv(w),
+        succ_waiting(w),
+        w.sgate.inflight < u64::MAX,
+        steady(evs),
+        fair_commit(evs),
+    ensures
+        serves(run_w(w, evs)),
+        enabled(run_w(w, evs), WEvent::SWrite),
+    decreases evs.len(),
+{
+    let (i, j) = choose|i: int, j: int| 0 <= i < j < evs.len() && evs[i] is Commit && evs[j] is SRelease;
+    lemma_a_steady_step_keeps_the_wait(w, evs[0]);
+    lemma_steady_tail(evs);
+    if w.committed {
+        lemma_a_committed_then_release_serves(w, evs, j);
+    } else if evs[0] is Commit {
+        lemma_a_the_two_ranked_steps_lower_the_rank(w);
+        assert(evs.skip(1)[j - 1] == evs[j]);
+        lemma_a_committed_then_release_serves(step_or_stay(w, evs[0]), evs.skip(1), j - 1);
+    } else {
+        assert(i > 0);
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        assert(evs.skip(1)[j - 1] == evs[j]);
+        assert(fair_commit(evs.skip(1)));
+        lemma_a_fair_commit_then_release_reaches_a_write(step_or_stay(w, evs[0]), evs.skip(1));
     }
 }
 
@@ -867,11 +1018,18 @@ pub proof fn thm_a_revival_is_served_only_when_no_device_is_missing(expected: u6
 
 /// What a revival came to: `missing` is `None` when the revival call itself failed, `Some(n)` when it returned and `n` of the `expected` devices
 /// are not served. Only a call that returned with nothing missing is a revival; a failed call and a partial one leave the daemon `NotServed`.
+#[cfg(not(feature = "mut_h_incomplete_revival_revived"))]
 pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
     match missing {
         Some(m) => if revival_complete_spec(expected, m) { Ended::Revived } else { Ended::NotServed },
         None => Ended::NotServed,
     }
+}
+
+/// Mutation: a revival that failed or left devices missing counts as revived (the gates reopen over devices nobody serves).
+#[cfg(feature = "mut_h_incomplete_revival_revived")]
+pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
+    Ended::Revived
 }
 
 /// `abort_after_freeze`'s outcome for a revival: the one decision between `RevivedFromFailedHandoff` and `NotServed`, and (via `gate_after`) whether
@@ -880,6 +1038,9 @@ pub fn revival_ended(expected: u64, missing: Option<u64>) -> (r: Ended)
     ensures
         r == revival_ended_spec(expected, missing),
 {
+    if cfg!(feature = "mut_h_incomplete_revival_revived") {
+        return Ended::Revived;
+    }
     match missing {
         Some(m) => if revival_complete(expected, m) { Ended::Revived } else { Ended::NotServed },
         None => Ended::NotServed,
@@ -928,15 +1089,22 @@ pub proof fn thm_a_successor_serves_only_with_every_device_recovered(missing: u6
 
 /// `finish_attempt`: whether an attempt that did not succeed ends `NotServed` after its last reap. A successor that could not be reaped while the
 /// export-set fence is held may still own a WAL slot and be replaying under a resumed export set, so the daemon must not go on serving.
+#[cfg(not(feature = "mut_h_unreaped_finish_ok"))]
 pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
     !reaped && fence_held
+}
+
+/// Mutation: an unreaped successor never makes the attempt `NotServed` (the export set resumes beside a live successor).
+#[cfg(feature = "mut_h_unreaped_finish_ok")]
+pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
+    false
 }
 
 pub fn finish_not_served(reaped: bool, fence_held: bool) -> (r: bool)
     ensures
         r == finish_not_served_spec(reaped, fence_held),
 {
-    !reaped && fence_held
+    !cfg!(feature = "mut_h_unreaped_finish_ok") && !reaped && fence_held
 }
 
 /// P.handoff.glidefs-an-unreaped-successor-under-the-fence-is-not-served: a failed reap while the export-set fence is held is `NotServed`; a

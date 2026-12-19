@@ -1024,7 +1024,7 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
     // otherwise). Resume per-export checkpoint truncation — we now
     // own the WAL exclusively.
     coord
-        .reopen_caches(true)
+        .reopen_caches_after_commit(&takeover.go_ahead)
         .await;
     // Caches created from now on (new exports) must be born Idle, or they never flush.
     crate::block::write_cache::set_successor_passive(false);
