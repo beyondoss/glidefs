@@ -1196,8 +1196,9 @@ async fn list_all_packs(
 /// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
 ///
-/// What the operator asserts about collectors is checked, not trusted: every prefix's `gc.lease` is read and the abandon runs only when no pass can
-/// still act on any of them ([`Quiet::after_leases`]: each expired by the reap margin). A live lease fails the call before anything is deleted; rerun
+/// What the operator asserts about collectors is checked once, up front: every prefix's `gc.lease` is read and the abandon runs only when none was
+/// live at that read ([`Quiet::after_leases`]: each expired by the reap margin; an unparseable lease refuses). It is NOT held: the lease is not taken, so a
+/// collector that takes a lease after the read can still run while the deletes proceed (open TOCTOU, tracked for the #405 follow-up). A live lease fails the call before anything is deleted; rerun
 /// once it has expired.
 pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<(usize, usize)> {
     let prefixes = discover_s3_prefixes(&**store, db_path).await?;
