@@ -403,7 +403,7 @@ impl WriteCache<Initializing> {
                 },
             ),
 
-            flush_lock: tokio::sync::Mutex::new(()),
+            flush_lock: glidefs_kernels::cut_hold::CutLock::new(),
             head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(held_token.0),
@@ -612,7 +612,7 @@ impl WriteCache<Initializing> {
                 },
             ),
 
-            flush_lock: tokio::sync::Mutex::new(()),
+            flush_lock: glidefs_kernels::cut_hold::CutLock::new(),
             head: parking_lot::Mutex::new(None),
             manifest_published_epoch: std::sync::atomic::AtomicU64::new(0),
             current_generation: parking_lot::Mutex::new(0),

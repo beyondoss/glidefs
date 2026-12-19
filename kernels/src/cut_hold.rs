@@ -4,7 +4,7 @@
 //! `put_cut_manifest`), so a step cannot be called without a hold, and a hold cannot outlive the guard it borrows.
 //!
 //! * [`CutHold`]: the capability. A private field, no `Clone`, `Copy`, `Debug`, `Display`, `Serialize` or `Deref` (FA-rust-privacy): made
-//!   only by [`CutHold::under`], which borrows the lock's guard. glidefs's `cut_hold_structure` pin sees every mint and every sink.
+//!   only by [`CutGuard::hold`], which borrows the lock's guard (made only by [`CutLock`]). glidefs's `cut_hold_structure` pin sees every mint and every sink.
 //! * The model below ([`Cuts`], [`cstep`]) is every cut of one export with the lock as `holder`: a cut's steps are enabled only for the
 //!   holder, and the lock is taken only when free. [`inv`] is its inductive invariant.
 //! * [`thm_cuts_of_an_export_never_interleave`]: in every reachable state at most one cut is inside its body (between its owner check
@@ -15,16 +15,40 @@
 use std::marker::PhantomData;
 use vstd::prelude::*;
 
-/// Proof that the holder holds an export's `flush_lock`: made only from the lock's guard, and valid for as long as the guard is borrowed.
-/// Every step of an owned cut takes `&CutHold`.
+/// An export's `flush_lock`: the only thing that makes a [`CutGuard`], so the only thing a [`CutHold`] can come from.
+pub struct CutLock(tokio::sync::Mutex<()>);
+
+/// The held lock: made only by [`CutLock::lock`] / [`CutLock::try_lock`], released when dropped.
+pub struct CutGuard<'g>(#[allow(dead_code)] tokio::sync::MutexGuard<'g, ()>);
+
+impl CutLock {
+    pub fn new() -> CutLock {
+        CutLock(tokio::sync::Mutex::new(()))
+    }
+    pub async fn lock(&self) -> CutGuard<'_> {
+        CutGuard(self.0.lock().await)
+    }
+    pub fn try_lock(&self) -> Result<CutGuard<'_>, tokio::sync::TryLockError> {
+        self.0.try_lock().map(CutGuard)
+    }
+}
+
+impl Default for CutLock {
+    fn default() -> Self {
+        CutLock::new()
+    }
+}
+
+/// Proof that the holder holds an export's `flush_lock`: made only from a [`CutGuard`] (itself made only by the lock), and valid for as long as
+/// the guard is borrowed. Every step of an owned cut takes `&CutHold`.
 pub struct CutHold<'g> {
     held: PhantomData<&'g ()>,
 }
 
-impl<'g> CutHold<'g> {
-    /// The one mint: `guard` is the guard `flush_lock.lock().await` returned. glidefs's `cut_hold_structure` test pins every call to a place
+impl CutGuard<'_> {
+    /// The one mint: the hold borrows this guard, so it cannot outlive the lock. glidefs's `cut_hold_structure` test pins every call to a place
     /// that has just taken the lock.
-    pub fn under<G>(_guard: &'g G) -> CutHold<'g> {
+    pub fn hold(&self) -> CutHold<'_> {
         CutHold { held: PhantomData }
     }
 }

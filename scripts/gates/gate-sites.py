@@ -222,6 +222,10 @@ def drop_mutant_arms(b):  # a `if cfg!(feature = "mut_..") { .. }` block is a se
         m = re.search(r"\bif\s+cfg!\(\s*feature\s*=\s*\"?\"?\s*\)\s*\{|\bif\s+cfg!\([^)]*\)\s*\{", b)
         if not m: return b
         b = b[:m.start()] + b[span(b, m.end()):]
+def same_value(body, T):  # every construction of the type in a bare-returning body is the same text, and there are at least two: `if c {Tok} else {Tok}`
+    cs = [re.sub(r"\s+", "", m.group(0)) for m in re.finditer(r"\b(?:" + T + r"|Self)\s*(?:::\s*\w+\s*)?(?:\{[^{}]*\}|\([^()]*\))?", body) if re.match(r"(?:" + T + r"|Self)\s*(?:\{|\(|::)", m.group(0))]
+    return len(cs) >= 2 and len(set(cs)) == 1
+CONSTRUCTIVE_OK = {"Debug", "Display", "Drop", "PartialEq", "Eq", "Hash", "PartialOrd", "Ord", "Serialize", "Error", "Send", "Sync"}
 def mint_check(read, files, PERFT):
     """A performer type is a go-ahead a DECISION made. It is not one when a pub fn can hand it out without deciding, or when code outside its
     defining file can build it. -> [message]. MINT-NO-OBSERVATION: a pub fn returning the type takes no parameter and no self. MINT-ECHO: a fn with no self returns the
@@ -250,6 +254,23 @@ def mint_check(read, files, PERFT):
                     out.append(f"MINT-NO-OBSERVATION {f}: pub fn {key} returns the performer type {T} and takes no observation: anyone can call it for a go-ahead no decision made (list it in {MINTS} with a reason only if it is an identity, not a verdict)")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and not re.search(r"\bif\b|\bmatch\b|\?|\bwhile\b|\bfor\b|\belse\b", drop_mutant_arms(body)):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} from its arguments with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it return Option/Result on a check, or delist {T})")
+                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and same_value(drop_mutant_arms(body), T):
+                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} and builds the same value on every branch: a branch that cannot change the answer decides nothing (make the branches differ on a check, or delist {T})")
+    # a trait impl (Default, From, TryFrom, FromStr, Clone, Deserialize, ..) for a performer type, or any trait impl whose fn returns one, builds it from
+    # something other than a decision, and `Tok::from(x)` / `Tok::default()` then needs no definition-site mint; a derive of Default/Deserialize does the same
+    for f in files:
+        if not f.endswith(".rs") or (SKIP.search(f) and not f.startswith("kernels/")) or re.search(r"(^|/)(tests|benches|examples)/", f): continue
+        t = drop_tests(code(read(f)))
+        for a, b, tr, ty in impls_of(t):
+            if not tr or tr in CONSTRUCTIVE_OK: continue
+            body = t[a:b]
+            for T in sorted(PERFT):
+                if f"{T}::{tr}" in ex or f"{f.split('/')[-1][:-3]}::{tr}" in ex: continue
+                if ty == T or any(re.search(r"\b" + T + r"\b", ret_type(m.group(0)[:-1])) for m in FNRE.finditer(body)):
+                    out.append(f"MINT-TRAIT {f}:{t.count(chr(10), 0, a) + 1}: `impl {tr}` for/returning the performer type {T}: a trait impl builds it without a decision (`{T}::from(..)` from any file); delete the impl or list {T}::{tr} in {MINTS} with a reason")
+        for m in re.finditer(r"#\[derive\(([^)]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?(?:struct|enum)\s+(\w+)", t):
+            if m.group(2) in PERFT and re.search(r"\b(Default|Deserialize)\b", m.group(1)) and f"{m.group(2)}::derive" not in ex:
+                out.append(f"MINT-TRAIT {f}:{t.count(chr(10), 0, m.start()) + 1}: the performer type {m.group(2)} derives {m.group(1).strip()}: it can be built from nothing (list {m.group(2)}::derive in {MINTS} with a reason)")
     variants = {m.group(1) for f in files if f.endswith(".rs") and (f.startswith(("kernels/src/", "models/src/"))) for e in re.finditer(r"\benum\s+\w+[^{;]*\{", code(read(f)))
                 for m in re.finditer(r"(?:^|[,{])\s*(?:#\[[^\]]*\]\s*)*(\w+)\s*(?=[,({}=]|$)", code(read(f))[e.end():span(code(read(f)), e.end())])}
     structs -= variants   # a name that is also an enum variant somewhere cannot be told from it by text

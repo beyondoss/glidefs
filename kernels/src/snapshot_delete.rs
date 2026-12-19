@@ -149,25 +149,41 @@ pub fn step(d: Del, o: Obs) -> (r: (Del, Next))
 }
 
 /// The go-ahead to delete the snapshot's index entry or its owner markers: built only by [`go_of`], from the request the kernel named, and it
-/// remembers which. The performers (`ExportRouter::delete_snapshot_entry`, `delete_snapshot_markers`) take it and each asks [`AfterTomb::is_entry`]
-/// before its delete, so the entry's delete does not run on the markers' go-ahead, nor the markers' on the entry's. A private field, no derive:
-/// nothing else builds one.
+/// remembers which delete and which snapshot (`inc`, `sequence`). The performers (`ExportRouter::delete_snapshot_entry`,
+/// `delete_snapshot_markers`) take it BY VALUE and ask [`AfterTomb::licenses_entry`] / [`AfterTomb::licenses_markers`] before their delete: the
+/// entry's delete does not run on the markers' go-ahead, nor either on another snapshot's, and a go-ahead is consumed by the delete it licenses,
+/// so one go cannot license a second delete. A private field, no derive (no `Clone`, `Copy`): nothing else builds or duplicates one.
 pub struct AfterTomb {
     entry: bool,
+    inc: u128,
+    sequence: u64,
 }
 
 impl AfterTomb {
-    /// The go-ahead is for the index entry's delete.
-    pub closed spec fn entry_spec(&self) -> bool {
-        self.entry
+    /// The go-ahead is for the index entry's delete of snapshot (`inc`, `sequence`).
+    pub closed spec fn entry_spec(&self, inc: u128, sequence: u64) -> bool {
+        self.entry && self.inc == inc && self.sequence == sequence
     }
 
-    /// Whether this go-ahead is for the index entry's delete (as against the owner markers').
-    pub fn is_entry(&self) -> (b: bool)
+    /// The go-ahead is for the owner markers' delete of snapshot (`inc`, `sequence`).
+    pub closed spec fn markers_spec(&self, inc: u128, sequence: u64) -> bool {
+        !self.entry && self.inc == inc && self.sequence == sequence
+    }
+
+    /// Consumes the go-ahead: whether it licenses the index entry's delete of snapshot (`inc`, `sequence`).
+    pub fn licenses_entry(self, inc: u128, sequence: u64) -> (b: bool)
         ensures
-            b == self.entry_spec(),
+            b == self.entry_spec(inc, sequence),
     {
-        self.entry
+        self.entry && self.inc == inc && self.sequence == sequence
+    }
+
+    /// Consumes the go-ahead: whether it licenses the owner markers' delete of snapshot (`inc`, `sequence`).
+    pub fn licenses_markers(self, inc: u128, sequence: u64) -> (b: bool)
+        ensures
+            b == self.markers_spec(inc, sequence),
+    {
+        !self.entry && self.inc == inc && self.sequence == sequence
     }
 }
 
@@ -181,21 +197,22 @@ pub open spec fn go_entry_spec(n: Next) -> bool {
     if cfg!(feature = "mut_snapshot_delete_go_markers_is_entry") { true } else { n is DeleteEntry }
 }
 
-/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`].
+/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`], bound to snapshot (`inc`, `sequence`).
 ///
 /// Mutations: `mut_snapshot_delete_go_any` mints one for every request, the tomb's included; `mut_snapshot_delete_go_markers_is_entry` makes the
-/// markers' go-ahead the entry's.
-pub fn go_of(n: Next) -> (r: Option<AfterTomb>)
+/// markers' go-ahead the entry's; `mut_snapshot_delete_go_unbound` binds it to no snapshot (sequence 0).
+pub fn go_of(n: Next, inc: u128, sequence: u64) -> (r: Option<AfterTomb>)
     ensures
         r.is_some() == go_of_spec(n),
-        r.is_some() ==> r.unwrap().entry_spec() == go_entry_spec(n),
+        r.is_some() ==> (r.unwrap().entry_spec(inc, sequence) == go_entry_spec(n) && r.unwrap().markers_spec(inc, sequence) == !go_entry_spec(n)),
 {
+    let sequence = if cfg!(feature = "mut_snapshot_delete_go_unbound") { 0 } else { sequence };
     if cfg!(feature = "mut_snapshot_delete_go_any") {
-        return Some(AfterTomb { entry: matches!(n, Next::DeleteEntry) });
+        return Some(AfterTomb { entry: matches!(n, Next::DeleteEntry), inc, sequence });
     }
     match n {
-        Next::DeleteEntry => Some(AfterTomb { entry: true }),
-        Next::DeleteMarkers => Some(AfterTomb { entry: cfg!(feature = "mut_snapshot_delete_go_markers_is_entry") }),
+        Next::DeleteEntry => Some(AfterTomb { entry: true, inc, sequence }),
+        Next::DeleteMarkers => Some(AfterTomb { entry: cfg!(feature = "mut_snapshot_delete_go_markers_is_entry"), inc, sequence }),
         _ => None,
     }
 }
