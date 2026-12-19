@@ -233,8 +233,9 @@ pub async fn profile_base(
 /// The recorded runspec: none recorded is `None`; bytes that do not parse are an error (a damaged runspec would otherwise profile the boot with
 /// an empty env, workdir and seed and publish that boot set as if it were the image's).
 fn parse_runspec(name: &str, bytes: Option<Vec<u8>>) -> Result<Option<RunSpec>> {
-    let _ = name;
-    Ok(bytes.and_then(|b| RunSpec::from_json(&b).ok()))
+    bytes
+        .map(|b| RunSpec::from_json(&b).with_context(|| format!("the recorded runspec of '{name}' does not parse")))
+        .transpose()
 }
 
 #[cfg(test)]
