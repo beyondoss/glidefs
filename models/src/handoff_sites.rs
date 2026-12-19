@@ -25,6 +25,8 @@ pub fn info(s: Site) -> Option<SiteInfo> {
         HoPackCommit => s!("the flush cycle commits the head, conditioned on the manifest the cache holds (HeadRegister CAS)", FL, "async fn commit_head("),
         HoProcessDies => s!("environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry)", SV, "pub async fn run_server_as_successor(socket_path: PathBuf)"),
         HoPowerLoss => s!("environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs)", WL, "pub(crate) fn open(self) -> io::Result<Wal> {"),
+        HoDiskLoss => s!("environment: the node or its SSD is lost, with every process and every byte not published; the attach id the directory held goes with it (no production line: the cache directory is empty at the next open)", FL, "fn persist_attach_id(&self, mark: u128) -> Result<(), CacheError> {"),
+        HoDrain => s!("a clean detach: the drain published every dirty block, so the head's writer mark is cleared (a later fresh attach proceeds)", FL, "match handle.clear_mark(held).await {"),
         HoColdOpen => s!("a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold)", WL, "let mode = if passive { Mode::Passive } else { Mode::Cold };"),
         HoSpawn => s!("the predecessor spawns the successor", PR, "let mut successor = spawn_successor(successor_binary, socket_path, config_path, dry_run)?;"),
         HoRecvHello => s!("P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK", PR, "let exports = coord.snapshot().await;"),

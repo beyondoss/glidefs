@@ -480,44 +480,45 @@ impl WriteCache<Active> {
         Ok((verdict, rand::random::<u128>() | 1))
     }
 
-    /// Persist this attach's id in the directory, durably (a temp file, synced, renamed over the old one, the directory synced, as the held token is),
-    /// BEFORE the seize's CAS sets it in the head: a head that holds the mark always has a directory that can own it; a crash between the two leaves an
-    /// id the head never held, which no verdict reads. A failure persists nothing and the attach fails visibly.
-    fn persist_attach_id(&self, mark: u128) -> Result<(), CacheError> {
+    /// The mark this attach's seize carries (`cache_loss::mark_to_set`: `id` for a `Proceed`, `0` otherwise), persisted in the directory, durably (a temp
+    /// file, synced, renamed over the old one, the directory synced, as the held token is) BEFORE the seize's CAS sets it in the head: a head that holds
+    /// the mark always has a directory that can own it; a crash between the two leaves an id the head never held, which no verdict reads. A failure
+    /// persists nothing and the attach fails visibly.
+    /// Returns the mark and the composite fence token the seize holds it under.
+    fn persist_attach_id(&self, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(u128, u128), CacheError> {
         use std::io::Write;
-        let path = self.inner.config.attach_path();
-        let tmp = path.with_extension("attach.tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&mark.to_le_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
-        std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
-        Ok(())
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        let mark = glidefs_kernels::cache_loss::mark_to_set(verdict, id);
+        if mark != 0 {
+            let path = self.inner.config.attach_path();
+            let tmp = path.with_extension("attach.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&mark.to_le_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
+        }
+        Ok((mark, held))
     }
 
     /// Decide an attach over `read` (`Self::attach_verdict_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
     /// decides (`id` when the verdict is `Proceed`, `0`: leave the head's), returning the handle WITHOUT holding it: the caller that must tell a fence
     /// from a failure (a create retry, an in-place fork, a handoff successor) sets it. Every writer attach that is not the router's open goes through
     /// here, so none seizes a head over a mark its directory does not own.
-    pub async fn seize_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read, held: u128) -> Result<crate::head::HeadHandle, CacheError> {
+    pub async fn seize_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read, at: Option<u128>) -> Result<crate::head::HeadHandle, CacheError> {
         let (verdict, id) = Self::attach_verdict_on(&self.inner.export_name, &self.inner.config, read.head())?;
-        let mark = glidefs_kernels::cache_loss::mark_to_set(verdict, id);
-        if mark != 0 {
-            self.persist_attach_id(mark)?;
-        }
+        let (mark, own) = self.persist_attach_id(verdict, id)?;
+        // `at`: the token of an attempt that stamps its own (a create retry); `None`: the one this cache holds.
+        let held = at.unwrap_or(own);
         heads.attach_marked(&self.inner.export_name, held, Some(read), None, mark).await.map_err(|e| CacheError::ContentStore(e.into()))
     }
 
     /// [`Self::attach_head`] that sets this attach's writer mark, as `cache_loss::mark_to_set` decides (`id` when the verdict is `Proceed`, `0`: leave the
     /// head's). A fenced seize latches the cache (reads serve, writes are refused) instead of failing.
     pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(), CacheError> {
-        let mark = glidefs_kernels::cache_loss::mark_to_set(verdict, id);
         // The seize below is conditioned on the head version the verdict was decided on, under the token the cache holds (the fence).
-        let (g, l) = self.held_token();
-        let held = crate::block::fence::compose_token(g, l);
-        if mark != 0 {
-            self.persist_attach_id(mark)?;
-        }
+        let (mark, held) = self.persist_attach_id(verdict, id)?;
         self.attach_head_with(heads, read, mark, held).await.map_err(|e| CacheError::ContentStore(e.into()))
     }
 

@@ -34,6 +34,7 @@ mut_h_succeeded_reopens = ["glidefs-kernels/mut_h_succeeded_reopens"]
 mut_wal_live_pid = ["glidefs-kernels/mut_wal_live_pid"]
 mut_w2_frozen_never_cuts = ["glidefs-kernels/mut_w2_frozen_never_cuts"]
 mut_h_succ_serves_today = ["glidefs-kernels/mut_h_succ_serves_today"]
+mut_cache_loss_today = ["glidefs-kernels/mut_cache_loss_today"]
 mut_h_succ_releases_uncommitted = ["glidefs-kernels/mut_h_succ_releases_uncommitted"]
 mut_h4_today = ["glidefs-kernels/mut_h4_today"]
 # The write path (tests/writepath.rs). mut_write_keeps_syncing and mut_f16..f19_today have a `models:` leg in mutants.tsv; the rest are `kernels` rows

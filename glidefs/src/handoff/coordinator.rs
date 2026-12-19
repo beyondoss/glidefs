@@ -526,7 +526,7 @@ impl HandoffCoordinator {
                     // The successor's attach decides through the cache-loss verdict like every writer's: the head's mark is the predecessor's id, which
                     // this directory (the one the predecessor wrote) owns, so the verdict is `Replay` and the mark stays the directory's; a head that
                     // carries a mark this directory does not own refuses the takeover (the successor sends Abort and the predecessor revives).
-                    Ok(Some(read)) => match cache.seize_marked(&heads, read, held).await {
+                    Ok(Some(read)) => match cache.seize_marked(&heads, read, Some(held)).await {
                         Ok(handle) => {
                             let (_, body) = handle.current().await;
                             match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
