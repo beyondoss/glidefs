@@ -179,6 +179,21 @@ async fn test_a_rotation_waits_for_an_unsynced_directory_change() {
     assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "the unlink and the rotation are both covered");
 }
 
+/// Red under `mut_f1_never_rotates` (the liveness partner of `SyncDirFirst`): with every directory change covered the rotation goes without a
+/// directory fsync, so a failing directory fsync (which `SyncDirFirst` would hit) cannot hold it.
+#[tokio::test]
+async fn test_a_rotation_with_every_directory_change_synced_needs_no_directory_fsync() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"x").unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "everything is covered");
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    cache.rotate_data_file().expect("nothing is unsynced: the rotation goes, the failing directory fsync is not asked");
+    assert_eq!(cache.inner.rotation_dir_sync_failures.load(Ordering::Relaxed), 0);
+}
+
 /// Group commit (`flush`): concurrent writers that each flush are all acknowledged, and share flushes; while the
 /// directory fsync fails no caller is acknowledged, whichever flush it shared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3046,7 +3061,7 @@ async fn test_promote_does_not_zero_not_present_when_ff_stale() {
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
     h.cache.inner.flushing_active.store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
-    // The checkpoint unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
+    // `retire_flushing_file` unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
     std::fs::remove_file(h.cache.inner.config.flushing_path()).unwrap();
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 
@@ -4919,7 +4934,7 @@ async fn a_promote_reread_of_a_clean_block_bails() {
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
     h.cache.inner.flushing_active.store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
-    // The checkpoint unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
+    // `retire_flushing_file` unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
     std::fs::remove_file(h.cache.inner.config.flushing_path()).unwrap();
     h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![1]);
