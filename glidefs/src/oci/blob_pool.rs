@@ -238,4 +238,18 @@ mod failloud_tests {
         fail.heal();
         assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
     }
+
+    /// The publish is over: a marker `release_blobs` cannot remove still pins its blob, so it is counted, not only logged.
+    #[tokio::test]
+    async fn a_marker_that_release_cannot_remove_is_counted() {
+        let fail = Arc::new(DeleteFailing::new("/pending/"));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Held);
+        let before = count(Leak::OciMarker);
+        release_blobs(&store, "oci", &["abc".to_string()], "t").await;
+        assert!(count(Leak::OciMarker) > before, "a marker that stayed after the publish is counted");
+        fail.heal();
+        release_blobs(&store, "oci", &["abc".to_string()], "t").await;
+        assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
+    }
 }
