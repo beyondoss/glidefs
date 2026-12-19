@@ -28,7 +28,7 @@ Owned by another lane (not touched here): `block/ublk/device_map.rs` (g-devmap),
 | `write_cache/init.rs:124,317,334,346`, `block_map.rs:499,725,832` | `let _ = state_map.cas(..)` | A lost CAS means another thread moved the block; the state machine tolerates it by construction (`block_state` kernel). |
 | `block_map.rs:523,678-746` | `cas(..).is_ok()` | The bool is the CAS outcome that the caller branches on. |
 | `block_map.rs:915,997`, `bless.rs:65`, `api.rs:4121` | `env::var(..).ok()`, `get_frame_content_size(..).ok()` | Optional configuration and an optional frame header; absent is the documented default. |
-| `block/wal.rs:34-36`, `wal.rs:352`, `write_cache/init.rs` (WAL header) | lockfile PID parse, header probe `.is_ok()` | `None` is "no live holder / not a v2 header", and the verdict (`wal_open_verdict`) refuses on anything it cannot read. |
+| `block/wal.rs`, `write_cache/init.rs` (WAL header) | header probe `.is_ok()` | A missing v2 header selects the legacy format. Open errors propagate through `wal_open_verdict`. |
 | `block/pack_index_cache.rs:298-308`, `write_trace.rs`, `capacity_monitor.rs:158`, `gc.rs:1242-1308`, `blob_pool.rs:116` | `try_into().ok()?`, `parse().ok()?` | Parsing a key or a fixed-width field of data already length-checked; `None` skips an object that is not ours. |
 | `block/flush_scheduler.rs:261,282`, `capacity_monitor.rs:103,114` | `result.is_err()` of `watch::changed` / `timeout` | A closed shutdown channel or an expired timeout: the loop exits or the pass is skipped, both logged. |
 | `circuit_breaker.rs` | `let _ = compare_exchange(..)`, `allow().is_ok()` | A lost CAS means another thread already moved the state; `allow()` is the breaker's answer. |

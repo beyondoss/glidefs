@@ -298,7 +298,7 @@ fn setup_rootfs(host_root: &Path) -> Result<()> {
 
     // A private tmpfs to host the new root mountpoint (so we don't litter /tmp).
     let base = std::env::temp_dir().join("glidefs-sbx-ns");
-    std::fs::create_dir_all(&base).ok();
+    std::fs::create_dir_all(&base).with_context(|| format!("create {}", base.display()))?;
     mount_syscall(
         Some("tmpfs"),
         &base,
@@ -382,8 +382,9 @@ fn setup_dev(new_root: &Path) -> Result<()> {
         let dst = dev.join(node);
         if src.exists() {
             // Bind target must exist: create an empty file to mount over.
-            let _ = std::fs::File::create(&dst);
-            let _ = mount_syscall(Some(&src), &dst, None, libc::MS_BIND, None);
+            // A device node that did not bind is an error: the workload would write /dev/null into a 1 MiB tmpfs file.
+            std::fs::File::create(&dst).with_context(|| format!("create {}", dst.display()))?;
+            mount_syscall(Some(&src), &dst, None, libc::MS_BIND, None).with_context(|| format!("bind {} onto {}", src.display(), dst.display()))?;
         }
     }
     Ok(())

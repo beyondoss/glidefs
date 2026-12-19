@@ -107,6 +107,17 @@ pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, 
     }
 }
 
+/// A layered bless is over, whatever its outcome `r`: remove the markers of every layer it held, so a failed bless does not pin them until
+/// an operator clears `layer-pending/`. `r` passes through unchanged (a marker that cannot be removed is counted by [`release_layers`]).
+pub async fn settle_layers<T>(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[String], image: &str, r: Result<T>) -> Result<T> {
+    if cfg!(feature = "mut_layer_marker_kept_on_error_today") && r.is_err() {
+        // Origin: only a bless that wrote its descriptor released its markers; a failed one left them standing.
+        return r;
+    }
+    release_layers(object_store, db_path, held, image).await;
+    r
+}
+
 /// Outcome of storing one layer.
 #[derive(Debug, Clone)]
 pub struct StoredLayer {
@@ -386,5 +397,18 @@ mod tests {
         assert!(after_hold > before, "a stranded marker under a claim is counted");
         release_layers(&store, "db", &[digest.to_string()], "img").await;
         assert!(count(Leak::OciMarker) > after_hold, "a release that cannot remove a marker is counted");
+    }
+
+    /// A bless that fails after holding a layer still removes the marker: it must not pin the layer.
+    #[tokio::test]
+    async fn test_a_failed_bless_releases_its_layer_markers() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let digest = "sha256:aa";
+        hold_layer_for_publish(&store, "db", digest, "img").await.unwrap();
+        let marker = ObjectPath::from(layer_marker_key("db", digest, "img"));
+        store.head(&marker).await.expect("marker stands while the bless runs");
+        let r: Result<()> = settle_layers(&store, "db", &[digest.to_string()], "img", Err(anyhow::anyhow!("pull failed"))).await;
+        assert!(r.is_err(), "the failure passes through");
+        assert!(matches!(store.head(&marker).await, Err(object_store::Error::NotFound { .. })), "a failed bless left its marker standing");
     }
 }

@@ -50,19 +50,10 @@ fn init_tracing() {
     }
 }
 
-/// The slow part of daemon startup: load config, open foyer cache, build
-/// router, discover exports from S3, load static exports, prefetch chunk
-/// metadata. Does NOT recover ublk devices, register kernel devices, or
-/// bind listeners — caller does those after the router is built (and
-/// after the handoff protocol, in the successor case).
-///
-/// Used by both:
-/// - [`run_server`] — cold-start: build_router_only → recover_ublk →
-///   register_devices → bind listeners → signal loop.
-/// - [`run_server_as_successor`] — handoff: build_router_only (while
-///   predecessor still serves) → handoff::run_successor (kernel takeover)
-///   → register_devices for new ones → bind listeners → signal loop.
-pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
+/// Prepare storage and the shared caches without opening any export WAL.
+/// Cold starts recover from this node's maps. A successor must wait for
+/// HELLO_ACK and use only that fenced set, even for static exports.
+async fn prepare_router(config_path: PathBuf) -> Result<BuiltRouter> {
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
 
@@ -204,6 +195,21 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         nbd_config.max_exports(),
     );
 
+    Ok(BuiltRouter {
+        router,
+        settings,
+        nbd_connection_limiter,
+        api_connection_limiter,
+    })
+}
+
+/// Cold boot, including the supervisor for exports that failed to recover.
+pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
+    let built = prepare_router(config_path).await?;
+    let router = &built.router;
+    let nbd_config = built.settings.servers.nbd.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("NBD server configuration is required"))?;
+
     // Recover only THIS node's working set — the exports it owns a device for
     // (per the local device maps and the pool each was attached at), not every head in the shared bucket.
     // Anything else attaches on demand by name (resolve-by-name).
@@ -226,7 +232,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
             let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(discovered)
                 .map(|config| {
-                    let router = Arc::clone(&router);
+                    let router = Arc::clone(router);
                     async move { router.boot_recover(config).await }
                 })
                 .buffer_unordered(16)
@@ -252,7 +258,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         use futures::stream::{self, StreamExt};
         let fates: Vec<glidefs_kernels::export_lifecycle::Fate> = stream::iter(exports)
             .map(|config| {
-                let router = Arc::clone(&router);
+                let router = Arc::clone(router);
                 async move {
                     info!("Loading static export '{}' ({}GB)", config.name, config.size_gb);
                     router.boot_recover(config).await
@@ -267,22 +273,12 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
     // FA-supervisor-retry: a withheld export is attempted again on a timer until it serves.
     if router.withheld_count() > 0 {
-        let router = Arc::clone(&router);
+        let router = Arc::clone(router);
         tokio::spawn(async move {
             while router.withheld_count() > 0 {
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let _set = router.export_set_changing().await;
                 router.retry_withheld().await;
-            }
-        });
-    }
-
-    // A cleanup the store would not take after its retries (a create's unwind, a purge) is owed: replayed here until it lands.
-    {
-        let router = Arc::clone(&router);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                router.settle_owed().await;
             }
         });
     }
@@ -295,12 +291,7 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
         }
     }
 
-    Ok(BuiltRouter {
-        router,
-        settings,
-        nbd_connection_limiter,
-        api_connection_limiter,
-    })
+    Ok(built)
 }
 
 pub async fn run_server(config_path: PathBuf) -> Result<()> {
@@ -420,6 +411,17 @@ async fn serve_with_router_inner(
         nbd_connection_limiter,
         api_connection_limiter,
     } = built;
+
+    // A cleanup the store would not take after its retries (a create's unwind, a purge) is owed: replayed here until it lands.
+    {
+        let router = Arc::clone(&router);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                router.settle_owed().await;
+            }
+        });
+    }
 
     let nbd_config = settings
         .servers
@@ -995,27 +997,10 @@ pub async fn run_server_as_successor(socket_path: PathBuf) -> Result<()> {
 
     info!(config = %config_path.display(), "successor: WARMING with config");
 
-    // WARMING: build the router from disk + S3. The predecessor is still
-    // serving I/O while we do this — the whole point of the design.
-    let built = build_router_only(config_path.clone()).await?;
-
-    // Build the handoff coordinator. It wraps the router and owns
-    // every per-export handoff method (freeze_all, recover_handoff_devices,
-    // revive_after_failed_handoff, etc.).
+    // Pre-HELLO the predecessor may still purge or resize any volume.
+    // Opening even a passive WAL here would pin the second lock slot.
+    let built = prepare_router(config_path.clone()).await?;
     let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&built.router)));
-
-    // **Successor passive mode**: each WriteCache starts with
-    // `handoff_phase=Warming` so its flush_scheduler doesn't truncate
-    // the WAL while the predecessor is still appending to it. The flag
-    // is cleared after handoff::run_successor's takeover completes
-    // (in run_successor below). This is the same in-process mechanism
-    // the predecessor uses to suppress its own checkpoint during the
-    // freeze window — applied to the successor side for the whole
-    // WARMING + CUTOVER window since the successor doesn't have
-    // exclusive ownership of the on-disk state until then.
-    coord
-        .set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming)
-        .await;
 
     crate::handoff::fault::pause("s_pause_in_warming").await;
 
