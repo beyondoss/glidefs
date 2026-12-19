@@ -179,6 +179,21 @@ async fn test_a_rotation_waits_for_an_unsynced_directory_change() {
     assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "the unlink and the rotation are both covered");
 }
 
+/// Red under `mut_f1_never_rotates` (the liveness partner of `SyncDirFirst`): with every directory change covered the rotation goes without a
+/// directory fsync, so a failing directory fsync (which `SyncDirFirst` would hit) cannot hold it.
+#[tokio::test]
+async fn test_a_rotation_with_every_directory_change_synced_needs_no_directory_fsync() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"x").unwrap();
+    cache.flush().unwrap();
+    assert_eq!(cache.inner.dir_synced_epoch.load(Ordering::Acquire), cache.inner.dir_epoch.load(Ordering::Acquire), "everything is covered");
+    cache.inner.dir_sync_fails.store(true, Ordering::Release);
+    cache.rotate_data_file().expect("nothing is unsynced: the rotation goes, the failing directory fsync is not asked");
+    assert_eq!(cache.inner.rotation_dir_sync_failures.load(Ordering::Relaxed), 0);
+}
+
 /// Group commit (`flush`): concurrent writers that each flush are all acknowledged, and share flushes; while the
 /// directory fsync fails no caller is acknowledged, whichever flush it shared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
