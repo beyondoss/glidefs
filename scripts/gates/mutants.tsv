@@ -1,6 +1,7 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 mut_a_taken_id_is_fatal	y	kernels	-
 mut_abandon_ignores_lease	y	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
+mut_abandon_skips_blob_and_layer_leases	-	glidefs:bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
 mut_absent_head_reads_pending	y	kernels	-

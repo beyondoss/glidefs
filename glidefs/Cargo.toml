@@ -246,6 +246,8 @@ mut_oci_marker_by_name_today = []
 mut_oci_descriptor_overwrite_today = []
 mut_whiteout_remove_error_ignored_today = []
 mut_gc_claim_delete_uncounted = []
+# The abandon reads only the pack collectors' `gc.lease`, not `gc.oci.lease` / `gc.layers.lease` (BUG 30): `bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands`.
+mut_abandon_skips_blob_and_layer_leases = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
 # `gc_one_shot` does not write the state file back / `reconcile_chunk_packs` does not keep the Creating first sights: two one-shot runs share no memory.
