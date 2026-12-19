@@ -4327,12 +4327,12 @@ impl ExportRouter {
             let reply = match next {
                 Next::PutTomb => cs.put_snapshot_tomb(name, inc, sequence).await.map_err(RouterError::ContentStore),
                 // The kernel's go-ahead for the two deletes that follow the tomb: the performers take it, so neither runs on any other say-so.
-                Next::DeleteEntry => match go_of(next) {
-                    Some(go) => self.delete_snapshot_entry(name, inc, sequence, &go).await,
+                Next::DeleteEntry => match go_of(next, inc, sequence) {
+                    Some(go) => self.delete_snapshot_entry(name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its entry delete"))),
                 },
-                Next::DeleteMarkers => match go_of(next) {
-                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, &go).await,
+                Next::DeleteMarkers => match go_of(next, inc, sequence) {
+                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its marker delete"))),
                 },
                 Next::Done => return Ok(()),
@@ -4354,7 +4354,10 @@ impl ExportRouter {
     /// Delete a snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (a missing entry is success): the second request of `snapshot_delete::step`, after
     /// the tomb landed. The key is `(name, inc, sequence)`, a sequence never reused, so it removes only the tombed snapshot's own entry; the
     /// `AfterTomb` the kernel minted for this request is the performer's licence.
-    async fn delete_snapshot_entry(&self, name: &str, inc: u128, sequence: u64, _go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+    async fn delete_snapshot_entry(&self, name: &str, inc: u128, sequence: u64, go: glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+        if !go.licenses_entry(inc, sequence) {
+            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its entry's delete of this snapshot")));
+        }
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, inc, sequence))?;
         match self.object_store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -4363,7 +4366,10 @@ impl ExportRouter {
     }
 
     /// Delete a snapshot's owner markers (none is success): the third request of `snapshot_delete::step`, after the entry went.
-    async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, _go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+    async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, go: glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+        if !go.licenses_markers(inc, sequence) {
+            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its markers' delete of this snapshot")));
+        }
         cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore)
     }
 
@@ -4878,54 +4884,6 @@ impl ExportRouter {
             }
         }
         paths
-    }
-
-    /// Shutdown all device managers (full shutdown — disconnects kernel devices).
-    ///
-    /// For hot reload, do NOT call this. Let the process exit so devices stay
-    /// alive and the new process can reconfigure them.
-    pub async fn shutdown_devices(&self) -> Result<(), RouterError> {
-        #[cfg(target_os = "linux")]
-        {
-            info!("Shutting down NBD kernel devices...");
-            let nbd = {
-                let mut guard = self.nbd_devices.lock().await;
-                let replacement = crate::block::nbd::NbdDeviceManager::new()
-                    .with_cache_dir(self.cache_dir.clone());
-                std::mem::replace(&mut *guard, replacement)
-            };
-            let mut failed: Vec<String> = Vec::new();
-            #[cfg(any(test, feature = "test-utils"))]
-            let nbd_result = if self.device_fault.load(Ordering::Relaxed) { Err(anyhow::anyhow!("injected device fault")) } else { nbd.shutdown().await };
-            #[cfg(not(any(test, feature = "test-utils")))]
-            let nbd_result = nbd.shutdown().await;
-            if let Err(e) = nbd_result {
-                error!("NBD device shutdown failed: {}", e);
-                failed.push(format!("nbd: {e}"));
-            }
-
-            #[cfg(feature = "ublk")]
-            {
-                info!("Shutting down ublk devices...");
-                let ublk = match self.take_ublk_server_idle().await {
-                    Ok(u) => u,
-                    Err(e) => {
-                        error!("ublk device shutdown refused: {e}");
-                        return Err(e);
-                    }
-                };
-                let ublk_result = ublk.shutdown().await;
-                if let Err(e) = ublk_result {
-                    error!("ublk device shutdown failed: {}", e);
-                    failed.push(format!("ublk: {e}"));
-                }
-            }
-            // Reported done only when no manager failed (`device_teardown::shutdown_done`): a device that is still up is the caller's to know.
-            if !glidefs_kernels::device_teardown::shutdown_done(failed.len() as u64) {
-                return Err(RouterError::Io(std::io::Error::other(format!("device shutdown incomplete: {}", failed.join("; ")))));
-            }
-        }
-        Ok(())
     }
 
     /// Recover QUIESCED ublk devices left by a previous daemon crash.
@@ -7647,19 +7605,6 @@ mod tests {
         router.ublk_teardown_settled("u", |_| false).expect("the record was dropped");
     }
 
-    /// `device_teardown::shutdown_done` (`mut_shutdown_devices_swallows`): a device manager that failed to shut down is returned, never `Ok`.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_failed_device_shutdown_is_returned() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        router.device_fault.store(true, Ordering::Relaxed);
-        let err = router.shutdown_devices().await.expect_err("a failed manager is not reported done");
-        assert!(err.to_string().contains("nbd"), "the error names the manager: {err}");
-        router.device_fault.store(false, Ordering::Relaxed);
-        router.shutdown_devices().await.expect("a shutdown with nothing failing is done");
-    }
-
     #[tokio::test]
     async fn live_purge_holds_name_during_store_cleanup_and_releases_it_on_cancellation() {
         let dir = TempDir::new().unwrap();
@@ -8235,8 +8180,8 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
-            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
+            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
             router
@@ -8310,7 +8255,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 
@@ -10014,16 +9959,6 @@ mod tests {
         // Transport should be preserved
         let exports = router.list_exports().await;
         assert_eq!(exports[0].transport, "nbd");
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_devices_is_idempotent() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        // Shutdown devices with nothing registered — should be a no-op
-        router.shutdown_devices().await.unwrap();
-        router.shutdown_devices().await.unwrap();
     }
 
     // =========================================================================

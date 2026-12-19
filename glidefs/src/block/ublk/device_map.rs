@@ -71,7 +71,7 @@ fn file_name(path: &Path) -> &str {
 }
 
 /// The temporary files the writes of this process hold right now (registered before the file exists, until the write is over). The stray sweep
-/// holds this lock while it runs, so a write cannot start under it, and it never removes a file listed here (`is_stray`).
+/// holds this lock while it runs, so a write cannot start under it, and it never removes a file listed here (`is_stray`). Writes of another process are told apart by the pid in the name.
 static IN_FLIGHT: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
 /// A registration in [`IN_FLIGHT`]; the write's tmp file is released when it drops.
@@ -98,20 +98,60 @@ fn dir_of(path: &Path) -> &Path {
     }
 }
 
+/// Whether process `pid` is alive in this pid namespace, by `stat` of `/proc/<pid>`. Only `NotFound` says it is gone: any other answer (`EACCES`
+/// under `hidepid`, an I/O error) cannot say, so the pid reads as alive and its file is kept. Without a readable `/proc` (`/proc/self` does not
+/// stat) nothing can be told either, so every pid reads as alive. A reused pid also reads as alive: a stray file is kept (a leak), never a live
+/// write's file removed.
+fn pid_alive(pid: u32) -> bool {
+    pid_alive_with(pid, |p| std::fs::metadata(p).map(|_| ()))
+}
+
+/// [`pid_alive`] with the `stat` given (tests inject the errors `/proc` can answer).
+fn pid_alive_with(pid: u32, stat: impl Fn(&Path) -> std::io::Result<()>) -> bool {
+    if let Err(_no_proc) = stat(Path::new("/proc/self")) {
+        return true;
+    }
+    match stat(Path::new(&format!("/proc/{pid}"))) {
+        Ok(()) => true,
+        Err(e) if cfg!(feature = "mut_pid_alive_exists_today") => {
+            let _ = e;
+            false // `Path::exists()`: every stat error reads as gone
+        }
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The pid in a temporary file's name `<map>.<pid>.<n>.tmp` (`prefix` is `<map>.`), or `None` when the name is not of that shape.
+fn tmp_owner(name: &str, prefix: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+    let (pid, n) = rest.split_once('.')?;
+    n.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
 /// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind. The kernel's `is_stray` names the files to remove:
-/// ones of that name that no write of this process holds ([`IN_FLIGHT`], read under the lock the sweep keeps for its whole run), so a write of
-/// another map in the directory, or one in flight on a restart that did not stop the old writers, never loses its file.
-/// A file that cannot be removed is counted in `failures` (production: [`STRAY_TMP_FAILURES`]; a test passes its own).
+/// ones of that shape that no write of this process holds ([`IN_FLIGHT`], read under the lock the sweep keeps for its whole run) and whose `<pid>` is
+/// not another live process. During a handoff the predecessor and the successor share the directory, so a predecessor's write in flight is kept
+/// by the pid probe ([`pid_alive`]). What the proof covers is the decision over those three facts; that the facts are true (the name parse, the
+/// registry, the probe) is shell code, tested here. A file that cannot be removed is counted in `failures` (production: [`STRAY_TMP_FAILURES`]).
 pub(crate) fn remove_stray_tmps(path: &Path, failures: &AtomicU64) {
+    remove_stray_tmps_with(path, failures, pid_alive);
+}
+
+/// [`remove_stray_tmps`] with the process-liveness probe given (tests stand in a second process).
+fn remove_stray_tmps_with(path: &Path, failures: &AtomicU64, alive: impl Fn(u32) -> bool) {
     let dir = dir_of(path);
     let prefix = format!("{}.", file_name(path));
+    let me = std::process::id();
     let held = IN_FLIGHT.lock();
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let n = e.file_name();
         let n = n.to_string_lossy();
+        let owner = tmp_owner(&n, &prefix);
         let in_flight = held.iter().any(|h| h.file_name() == Some(e.file_name().as_os_str()) && dir_of(h) == dir);
-        if glidefs_kernels::device_map_kernel::is_stray(n.starts_with(&prefix), n.ends_with(".tmp"), in_flight) {
+        let owner_live = owner.is_some_and(|p| p != me && alive(p));
+        if glidefs_kernels::device_map_kernel::is_stray(owner.is_some(), owner_live, in_flight) {
             if let Err(err) = std::fs::remove_file(e.path()) {
                 if err.kind() != std::io::ErrorKind::NotFound && !cfg!(feature = "mut_stray_tmp_failure_silent") {
                     failures.fetch_add(1, Ordering::Relaxed);
@@ -509,11 +549,11 @@ mod tests {
     fn a_stray_tmp_that_cannot_be_removed_is_counted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        let stray = dir.path().join("ublk_devices.json.99.3.tmp");
+        let stray = dir.path().join("ublk_devices.json.2000000000.3.tmp");
         std::fs::create_dir(&stray).unwrap();
         std::fs::write(stray.join("x"), "y").unwrap(); // remove_file on a directory fails
         let failures = AtomicU64::new(0); // this test's own counter: no parallel test can move it
-        remove_stray_tmps(&path, &failures);
+        remove_stray_tmps_with(&path, &failures, |_| false);
         assert_eq!(failures.load(Ordering::Relaxed), 1, "the failure is counted");
         assert!(stray.exists());
     }
@@ -523,14 +563,70 @@ mod tests {
     fn a_sweep_leaves_the_tmp_file_a_write_holds() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        let held = dir.path().join("ublk_devices.json.7.1.tmp");
+        let held = dir.path().join(format!("ublk_devices.json.{}.1.tmp", std::process::id()));
         std::fs::write(&held, "half").unwrap();
         let guard = InFlight::register(held.clone());
-        remove_stray_tmps(&path, &AtomicU64::new(0));
+        remove_stray_tmps_with(&path, &AtomicU64::new(0), |_| false);
         assert!(held.exists(), "a write in flight keeps its file");
         drop(guard);
-        remove_stray_tmps(&path, &AtomicU64::new(0));
+        remove_stray_tmps_with(&path, &AtomicU64::new(0), |_| false);
         assert!(!held.exists(), "a file no write holds is stray");
+    }
+
+    /// `mut_pid_alive_exists_today`: only `NotFound` on `/proc/<pid>` says the owner is gone; a stat that fails otherwise (`EACCES` under `hidepid`)
+    /// reads it alive, so its in-flight file is kept.
+    #[test]
+    fn a_pid_whose_proc_entry_cannot_be_statted_reads_alive() {
+        use std::io::{Error, ErrorKind};
+        let stat = |err: Option<ErrorKind>| move |p: &Path| match err {
+            Some(k) if p != Path::new("/proc/self") => Err(Error::from(k)),
+            _ => Ok(()),
+        };
+        assert!(pid_alive_with(7, stat(None)), "present");
+        assert!(!pid_alive_with(7, stat(Some(ErrorKind::NotFound))), "gone");
+        assert!(pid_alive_with(7, stat(Some(ErrorKind::PermissionDenied))), "hidepid: cannot tell, keep");
+        assert!(pid_alive_with(7, stat(Some(ErrorKind::Other))), "I/O error: cannot tell, keep");
+        assert!(pid_alive_with(7, |_| Err(Error::from(ErrorKind::NotFound))), "no /proc at all: every pid reads alive");
+        assert!(pid_alive(std::process::id()), "this process is alive");
+    }
+
+    /// `mut_stray_ignores_other_process`: during a handoff the predecessor (a second process, its pid alive) is mid-write while the successor's
+    /// startup sweeps the shared directory: its file stays; once that process is gone the file is stray.
+    #[test]
+    fn a_sweep_leaves_the_tmp_file_another_live_process_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        let theirs = dir.path().join("ublk_devices.json.4242.1.tmp");
+        std::fs::write(&theirs, "half").unwrap();
+        remove_stray_tmps_with(&path, &AtomicU64::new(0), |pid| pid == 4242);
+        assert!(theirs.exists(), "a live predecessor's write keeps its file");
+        remove_stray_tmps_with(&path, &AtomicU64::new(0), |_| false);
+        assert!(!theirs.exists(), "its file is stray once it is gone");
+    }
+
+    /// The real probe: a child process that is running keeps its tmp file; once it has exited and been reaped the file is stray.
+    #[test]
+    fn the_pid_probe_tells_a_running_process_from_a_gone_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let theirs = dir.path().join(format!("ublk_devices.json.{}.1.tmp", child.id()));
+        std::fs::write(&theirs, "half").unwrap();
+        remove_stray_tmps(&path, &AtomicU64::new(0));
+        assert!(theirs.exists(), "a running process keeps its file");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        remove_stray_tmps(&path, &AtomicU64::new(0));
+        assert!(!theirs.exists(), "a reaped process's file is stray");
+    }
+
+    /// Names that are not `<map>.<pid>.<n>.tmp` are never the sweep's to remove.
+    #[test]
+    fn a_sweep_removes_only_names_of_the_tmp_shape() {
+        assert_eq!(tmp_owner("m.json.7.3.tmp", "m.json."), Some(7));
+        for bad in ["m.json", "m.json.corrupt", "m.json.7.tmp", "m.json.x.3.tmp", "m.json.7.y.tmp", "other.7.3.tmp"] {
+            assert_eq!(tmp_owner(bad, "m.json."), None, "{bad}");
+        }
     }
 
     /// A crash between create and rename leaves a temporary file; startup removes it.
@@ -538,7 +634,7 @@ mod tests {
     fn a_stray_tmp_is_removed_at_startup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        let stray = dir.path().join("ublk_devices.json.99.3.tmp");
+        let stray = dir.path().join("ublk_devices.json.2000000000.3.tmp");
         std::fs::write(&stray, "half").unwrap();
         assert!(load(&path).unwrap().is_empty());
         assert!(!stray.exists());

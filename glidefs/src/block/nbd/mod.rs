@@ -22,7 +22,7 @@ pub(crate) mod netlink;
 
 use crate::block::protocol::TRANSMISSION_FLAGS;
 use glidefs_kernels::attempts::{next_try, Next, Site};
-use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict, MapRemoval, Removal};
+use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict, MapRemoval};
 use glidefs_kernels::nbd_queue::{param_file, queue_tuning, QueueParam};
 use crate::block::router::ExportRouter;
 use crate::block::server::handle_client_stream;
@@ -534,8 +534,7 @@ impl NbdDeviceManager {
 
     /// Shutdown all NBD devices (full shutdown — disconnects kernel devices).
     ///
-    /// Removes the persisted device mapping. For hot reload, do NOT call this —
-    /// just drop the manager so devices stay alive for reconfigure.
+    /// Removes the persisted device mapping. A hot reload never calls this: it lets the process exit so the next one reclaims the devices through the map.
     ///
     /// Every device is tried; a disconnect that fails for a reason other than "already gone" ([`disconnect_means_gone`]) is counted
     /// ([`DISCONNECT_FAILURES`]) and named in the error, after its session is stopped.
@@ -546,12 +545,11 @@ impl NbdDeviceManager {
         // Remove persisted mapping first — devices are being disconnected.
         // A map that cannot be removed is a failure of the shutdown (named in its error): a restart would read a map of devices this process
         // disconnected. `NotFound` is done.
-        // The kernel's go-ahead: this is the full shutdown, the devices are being disconnected (a hot reload drops the manager instead and leaves the map).
-        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(true)) {
+        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(self.cache_dir.is_some())) {
             let map = cache_dir.join(DEVICE_MAP_FILE);
             let removed = remove_map(&map, go);
             let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-            if let (Removal::Failed, Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
+            if let (Some(_failed), Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
                 failed.push(format!("device map {}: {e}", map.display()));
             }
         }
@@ -863,7 +861,8 @@ mod tests {
         mgr.devices.insert("a".into(), fake(3));
         mgr.devices.insert("b".into(), fake(7));
         mgr.persist_devices().await.unwrap();
-        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.1.0.tmp")), b"{\"torn").unwrap();
+        // A pid above the kernel's maximum (4194304): no process has it, so its file is a crash's leftover (pid 1 is alive, its file is kept).
+        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.4194305.0.tmp")), b"{\"torn").unwrap();
         let loaded = mgr.load_persisted_indices().unwrap();
         assert_eq!(loaded, HashMap::from([("a".to_string(), 3), ("b".to_string(), 7)]));
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();

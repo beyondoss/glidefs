@@ -461,8 +461,6 @@ mut_dv6_today = []
 mut_dv4_today = []
 # `device_teardown`: a failed device removal lets the export leave the map: Verus red on `device_teardown::leaves_after_device`.
 mut_device_removal_forgiven = []
-# `device_teardown`: a failed device manager is reported done: Verus red on `device_teardown::shutdown_done`.
-mut_shutdown_devices_swallows = []
 # device_map_kernel: a change is covered before it is written / the writer stops with a change unwritten: glidefs `ublk::device_map::tests`.
 mut_flush_unwritten = []
 mut_writer_stops_early = []
@@ -471,8 +469,8 @@ mut_failed_write_marked_written = []
 mut_corrupt_is_fresh = []
 # device_map_kernel: a temporary file of the name is stray whoever writes it / a failed map removal is forgiven / the map is removed without a disconnect: glidefs `ublk::device_map::tests`, `nbd::tests`.
 mut_stray_ignores_in_flight = []
+mut_stray_ignores_other_process = []
 mut_nbd_shutdown_forgives_map_removal = []
-mut_map_removed_on_hot_reload = []
 # nbd_queue: the scheduler is not in the tuning set: glidefs `nbd::tests::an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler`.
 mut_nbd_tuning_set_drops_scheduler = []
 # ublk_ctrl_kernel: every handle removes the run file: `device_kernels::dv14_the_run_file_is_removed_by_its_adder_and_a_deleted_device_only`.
@@ -827,6 +825,8 @@ mut_snapshot_delete_markers_before_ix = []
 mut_snapshot_delete_error_is_done = []
 mut_snapshot_delete_stops_after_the_tomb = []
 mut_snapshot_delete_go_any = []
+mut_snapshot_delete_go_markers_is_entry = []
+mut_snapshot_delete_go_unbound = []
 mut_cut_plan_refused_cut_indexed = []
 mut_cut_plan_index_without_recheck = []
 mut_empty_cut_skips_commit = []
@@ -893,6 +893,7 @@ mut_pass_ignores_snapshots = []
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"
+tokio = { version = "1.49", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 glidefs-kernels = { path = ".", features = ["gc_one_pass"] }

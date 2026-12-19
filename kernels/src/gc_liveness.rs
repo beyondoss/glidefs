@@ -2138,7 +2138,7 @@ pub trait MarkerPut {
 /// Licence to remove the writer's own marker (`{name}.{owner}.mk`) once the descriptor or manifests naming the blob are written, or the
 /// writer fails. Minted only by [`Held::Proceed`]: a writer whose marker was retracted holds none, and a licence names one owner, so a
 /// writer cannot remove another writer's marker of the same name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 #[must_use = "a Release licenses removing the marker; dropping it strands the marker"]
 pub struct Release(Owner);
 

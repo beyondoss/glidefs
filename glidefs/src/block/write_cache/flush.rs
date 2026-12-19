@@ -1263,7 +1263,7 @@ impl WriteCache<Active> {
     /// The flush_scheduler must acquire this lock around the
     /// `flush_packs` + `sync_manifest` sequence to prevent concurrent
     /// manifest uploads from racing with `flush_to_s3` (drain path).
-    pub(crate) fn flush_lock(&self) -> &tokio::sync::Mutex<()> {
+    pub(crate) fn flush_lock(&self) -> &glidefs_kernels::cut_hold::CutLock {
         &self.inner.flush_lock
     }
 
@@ -2464,7 +2464,7 @@ impl WriteCache<Active> {
     ) -> Result<FlushStats, CacheError> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
-        let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
+        let hold = _flush_guard.hold();
         let (stats, _seq_cutpoint) = self
             .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
             .await?;
@@ -2513,10 +2513,12 @@ impl WriteCache<Active> {
         // The cut PUTs a marker, the manifests and the packs of its flush: it holds the flush gate for all of it.
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         // Mutant `mut_hop_cut_unlocked`: the cut reads and lands without the head's flush lock.
-        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { None } else { Some(self.inner.flush_lock.lock().await) };
+        // (The mutant takes a lock of its own that no other cut contends for.)
+        let _own_lock = glidefs_kernels::cut_hold::CutLock::new();
+        let _flush_guard = if cfg!(feature = "mut_hop_cut_unlocked") { _own_lock.lock().await } else { self.inner.flush_lock.lock().await };
         // The cut's one hold of the lock: its owner check, flush, marker and manifest each take it (`glidefs_kernels::cut_hold`: cuts of an
         // export never interleave).
-        let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
+        let hold = _flush_guard.hold();
 
         // A retry of an owned cut answers the sequence the first one persisted. Decided under the flush lock, so a
         // retry that overlaps its still-running first cut waits for it and then answers it, never cuts a second.
@@ -2740,7 +2742,7 @@ impl WriteCache<Active> {
     /// removes the export's closed markers older than the request bound.
     pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
         let _flush_guard = self.inner.flush_lock.lock().await;
-        let hold = glidefs_kernels::cut_hold::CutHold::under(&_flush_guard);
+        let hold = _flush_guard.hold();
         content_store.put_owner_closed(&hold, &self.inner.export_name, self.snap_inc()?, owner).await?;
         content_store
             .gc_closed_owners(&self.inner.export_name, self.snap_inc()?, glidefs_kernels::snapshot_owner::CLOSED_MARKER_KEEP_SECS)
@@ -2866,7 +2868,7 @@ impl WriteCache<Active> {
         content_store: &ContentStore,
         owner: &str,
     ) -> Result<Option<u64>, CacheError> {
-        let owned = self.owned_cut_view(&glidefs_kernels::cut_hold::CutHold::under(&()), content_store, owner).await?;
+        let owned = self.owned_cut_view(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), content_store, owner).await?;
         Ok(glidefs_kernels::snapshot_owner::retry_answer(&owned))
     }
 }

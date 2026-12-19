@@ -358,26 +358,26 @@ fn the_go_ahead_types_follow_the_kernels_verdict() {
     assert_eq!(del_command(false).mode(), DelMode::Sync);
 }
 
-/// Red under `mut_stray_ignores_in_flight`: a temporary file of the map's name that a write holds is not stray; one nobody holds is; other files never are.
+/// Red under `mut_stray_ignores_in_flight` and `mut_stray_ignores_other_process`: a temporary file of the map's shape is stray only when neither a
+/// write of this process nor a live other process holds it; other files never are.
 #[test]
-fn dm5_a_sweep_removes_only_the_files_no_write_holds() {
+fn dm5_a_sweep_removes_only_the_files_no_live_process_holds() {
     use glidefs_kernels::device_map_kernel::is_stray;
-    assert!(is_stray(true, true, false));
-    assert!(!is_stray(true, true, true), "a write in flight keeps its file");
-    assert!(!is_stray(false, true, false), "another map's temporary file");
-    assert!(!is_stray(true, false, false), "the map itself or a .corrupt file");
+    assert!(is_stray(true, false, false));
+    assert!(!is_stray(true, false, true), "a write of this process in flight keeps its file");
+    assert!(!is_stray(true, true, false), "a live other process (a handoff predecessor) keeps its file");
+    assert!(!is_stray(false, false, false), "not the map's temporary name (the map itself, another map, a .corrupt file)");
 }
 
 /// Red under `mut_nbd_shutdown_forgives_map_removal`: a map that could not be removed (neither removed nor absent) is a failure.
-/// Red under `mut_map_removed_on_hot_reload`: only a shutdown that disconnects the devices removes the map.
 #[test]
 fn dm6_the_map_is_removed_by_a_shutdown_and_a_failed_removal_fails_it() {
-    use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict, Removal};
-    assert_eq!(removal_verdict(false, false), Removal::Failed);
-    assert_eq!(removal_verdict(true, false), Removal::Done);
-    assert_eq!(removal_verdict(false, true), Removal::Done);
+    use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict};
+    assert!(removal_verdict(false, false).is_some());
+    assert!(removal_verdict(true, false).is_none());
+    assert!(removal_verdict(false, true).is_none());
     assert!(map_removal(true).is_some());
-    assert!(map_removal(false).is_none(), "a hot reload leaves the map for the next process");
+    assert!(map_removal(false).is_none(), "no map, nothing to remove");
 }
 
 /// Red under `mut_nbd_tuning_set_drops_scheduler`: the tuning set is the throttle and the scheduler, once each.
@@ -392,9 +392,9 @@ fn nq1_the_tuning_set_is_the_throttle_and_the_scheduler() {
 /// failed delete keeps it.
 #[test]
 fn dv14_the_run_file_is_removed_by_its_adder_and_a_deleted_device_only() {
-    use glidefs_kernels::ublk_ctrl_kernel::{run_file_of_deleted, run_file_of_stopped};
-    assert!(run_file_of_stopped(true).is_some());
-    assert!(run_file_of_stopped(false).is_none(), "a handle that did not add the device never removes the adder's file");
-    assert!(run_file_of_deleted(0).is_some());
-    assert!(run_file_of_deleted(-16).is_none(), "a failed delete keeps the file");
+    use glidefs_kernels::ublk_ctrl_kernel::{run_file_removal, RunEnd};
+    assert!(run_file_removal(RunEnd::Stopped { for_add_dev: true }).is_some());
+    assert!(run_file_removal(RunEnd::Stopped { for_add_dev: false }).is_none(), "a handle that did not add the device never removes the adder's file");
+    assert!(run_file_removal(RunEnd::Deleted { res: 0 }).is_some());
+    assert!(run_file_removal(RunEnd::Deleted { res: -16 }).is_none(), "a failed delete keeps the file");
 }

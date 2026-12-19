@@ -4363,7 +4363,7 @@ async fn publish_flush_fails_on_unexplained_crc_skip() {
     h.cache.inner().data_file.read().write_all_at(&vec![0xFFu8; 4096], 0).unwrap();
 
     let _g = h.cache.flush_lock().lock().await;
-    let hold = glidefs_kernels::cut_hold::CutHold::under(&_g);
+    let hold = _g.hold();
     let res = h
         .cache
         .flush_until_no_skips(&hold, &h.content_store, &h.pack_index_cache, &h.volume_manifest, 3)
@@ -4392,7 +4392,7 @@ async fn publish_flush_fails_when_the_rotation_is_blocked() {
 
     {
         let _g = h.cache.flush_lock().lock().await;
-        let hold = glidefs_kernels::cut_hold::CutHold::under(&_g);
+        let hold = _g.hold();
         let res = h
             .cache
             .flush_until_no_skips(&hold, &h.content_store, &h.pack_index_cache, &h.volume_manifest, 3)
@@ -4403,7 +4403,7 @@ async fn publish_flush_fails_when_the_rotation_is_blocked() {
 
     std::fs::remove_dir(&blocker).unwrap();
     let _g = h.cache.flush_lock().lock().await;
-    let hold = glidefs_kernels::cut_hold::CutHold::under(&_g);
+    let hold = _g.hold();
     h.cache
         .flush_until_no_skips(&hold, &h.content_store, &h.pack_index_cache, &h.volume_manifest, 3)
         .await
@@ -5090,7 +5090,7 @@ async fn a_promoter_takes_over_a_materialization_claim_of_a_not_present_block() 
 }
 
 /// Cuts of one export never interleave (`glidefs_kernels::cut_hold::thm_cuts_of_an_export_never_interleave`): the proof's sink is the type.
-/// Every step of an owned cut takes `&CutHold`, and a `CutHold` is made only by `CutHold::under(&guard)` right after `flush_lock.lock().await`:
+/// Every step of an owned cut takes `&CutHold`, and a `CutHold` is made only by `guard.hold()` right after `flush_lock.lock().await`:
 /// in `snapshot_owned` and `flush_to_s3`, and (a lie the mutation tells) in `owned_cut_answer` under `mut_owner_check_outside_lock`; tests
 /// mint their own. The owner check sits between the lock and the flush, the flush before the marker, the marker before the manifest. A second
 /// mint, a step without the hold, or a store write outside `put_cut_marker` and `put_cut_manifest` turns this red.
@@ -5100,13 +5100,13 @@ fn cut_hold_structure() {
     let prod = &flush[..flush.find("\n#[cfg(test)]").unwrap_or(flush.len())];
 
     // The mints: exactly two, each on the line after the lock is taken; a third (the mutation's) lives behind its feature.
-    let mints: Vec<usize> = prod.match_indices("CutHold::under(").map(|(i, _)| i).collect();
-    assert_eq!(mints.len(), 4, "CutHold::under must be called in snapshot_owned, flush_to_s3, close_owner and the mutation only");
+    let mints: Vec<usize> = prod.match_indices(".hold()").map(|(i, _)| i).collect();
+    assert_eq!(mints.len(), 4, ".hold() must be called in snapshot_owned, flush_to_s3, close_owner and the mutation only");
     for &i in &mints[..3] {
         let before = &prod[..i];
         let lock = before.rfind("flush_lock.lock().await").expect("a mint without a lock before it");
         assert!(before[lock..].lines().count() <= 4, "a CutHold must be minted right after the lock is taken");
-        assert!(prod[i..].starts_with("CutHold::under(&_flush_guard)"), "a CutHold borrows the lock's guard");
+        assert!(prod[..i].ends_with("_flush_guard"), "a CutHold borrows the lock's guard");
     }
     assert!(
         prod[..mints[3]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[3] - c < 600),
@@ -5134,7 +5134,7 @@ fn cut_hold_structure() {
     let body = &body[..end];
     let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("snapshot_owned has no {needle}"));
     let lock = at("flush_lock.lock().await");
-    let mint = at("CutHold::under(");
+    let mint = at(".hold()");
     let check = at("owned_cut_view(&hold");
     let flush_pass = at("flush_until_no_skips(&hold");
     let marker = at("put_cut_marker(&hold");

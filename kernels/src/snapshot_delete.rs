@@ -148,12 +148,44 @@ pub fn step(d: Del, o: Obs) -> (r: (Del, Next))
     }
 }
 
-/// The go-ahead to delete the snapshot's index entry or its owner markers: built only by [`go_of`], from the request the kernel named. The
-/// performers (`ExportRouter::delete_snapshot_entry`, `delete_snapshot_markers`) take it, so neither deletes on any other say-so. A private
-/// field, no derive: nothing else builds one.
-#[allow(dead_code)] // the private `seal` is the guarantee: nothing else builds one, and nothing reads it
+/// The go-ahead to delete the snapshot's index entry or its owner markers: built only by [`go_of`], from the request the kernel named, and it
+/// remembers which delete and which snapshot (`inc`, `sequence`). The performers (`ExportRouter::delete_snapshot_entry`,
+/// `delete_snapshot_markers`) take it BY VALUE and ask [`AfterTomb::licenses_entry`] / [`AfterTomb::licenses_markers`] before their delete: the
+/// entry's delete does not run on the markers' go-ahead, nor either on another snapshot's, and a go-ahead is consumed by the delete it licenses,
+/// so one go cannot license a second delete. A private field, no derive (no `Clone`, `Copy`): nothing else builds or duplicates one.
 pub struct AfterTomb {
-    seal: (),
+    entry: bool,
+    inc: u128,
+    sequence: u64,
+}
+
+impl AfterTomb {
+    /// The go-ahead is for the index entry's delete of snapshot (`inc`, `sequence`).
+    pub closed spec fn entry_spec(&self, inc: u128, sequence: u64) -> bool {
+        self.entry && self.inc == inc && self.sequence == sequence
+    }
+
+    /// The go-ahead is for the owner markers' delete of snapshot (`inc`, `sequence`).
+    pub closed spec fn markers_spec(&self, inc: u128, sequence: u64) -> bool {
+        !self.entry && self.inc == inc && self.sequence == sequence
+    }
+
+    /// Consumes the go-ahead: whether it licenses the index entry's delete of snapshot (`inc`, `sequence`).
+    pub fn licenses_entry(self, inc: u128, sequence: u64) -> (b: bool)
+        ensures
+            b == self.entry_spec(inc, sequence),
+    {
+        // mut_snapshot_delete_go_unbound: the pre-#389 behaviour, a go-ahead bound to no snapshot (only entry-versus-markers is checked)
+        self.entry && (cfg!(feature = "mut_snapshot_delete_go_unbound") || (self.inc == inc && self.sequence == sequence))
+    }
+
+    /// Consumes the go-ahead: whether it licenses the owner markers' delete of snapshot (`inc`, `sequence`).
+    pub fn licenses_markers(self, inc: u128, sequence: u64) -> (b: bool)
+        ensures
+            b == self.markers_spec(inc, sequence),
+    {
+        !self.entry && (cfg!(feature = "mut_snapshot_delete_go_unbound") || (self.inc == inc && self.sequence == sequence))
+    }
 }
 
 /// Whether a request is one of the two deletes that follow the tomb.
@@ -161,18 +193,26 @@ pub open spec fn go_of_spec(n: Next) -> bool {
     if cfg!(feature = "mut_snapshot_delete_go_any") { true } else { n is DeleteEntry || n is DeleteMarkers }
 }
 
-/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`].
+/// Whether the go-ahead minted for `n` is the index entry's (as against the markers').
+pub open spec fn go_entry_spec(n: Next) -> bool {
+    if cfg!(feature = "mut_snapshot_delete_go_markers_is_entry") { true } else { n is DeleteEntry }
+}
+
+/// `Some` exactly for [`Next::DeleteEntry`] and [`Next::DeleteMarkers`]: the only way to a [`AfterTomb`], bound to snapshot (`inc`, `sequence`).
 ///
-/// Mutation: `mut_snapshot_delete_go_any` mints one for every request, the tomb's included.
-pub fn go_of(n: Next) -> (r: Option<AfterTomb>)
+/// Mutations: `mut_snapshot_delete_go_any` mints one for every request, the tomb's included; `mut_snapshot_delete_go_markers_is_entry` makes the
+/// markers' go-ahead the entry's; `mut_snapshot_delete_go_unbound` the pre-#389 behaviour: `licenses_*` ignore (`inc`, `sequence`), so one snapshot's go-ahead licenses another snapshot's delete.
+pub fn go_of(n: Next, inc: u128, sequence: u64) -> (r: Option<AfterTomb>)
     ensures
         r.is_some() == go_of_spec(n),
+        r.is_some() ==> (r.unwrap().entry_spec(inc, sequence) == go_entry_spec(n) && r.unwrap().markers_spec(inc, sequence) == !go_entry_spec(n)),
 {
     if cfg!(feature = "mut_snapshot_delete_go_any") {
-        return Some(AfterTomb { seal: () });
+        return Some(AfterTomb { entry: matches!(n, Next::DeleteEntry), inc, sequence });
     }
     match n {
-        Next::DeleteEntry | Next::DeleteMarkers => Some(AfterTomb { seal: () }),
+        Next::DeleteEntry => Some(AfterTomb { entry: true, inc, sequence }),
+        Next::DeleteMarkers => Some(AfterTomb { entry: cfg!(feature = "mut_snapshot_delete_go_markers_is_entry"), inc, sequence }),
         _ => None,
     }
 }
@@ -182,6 +222,14 @@ pub proof fn thm_a_go_ahead_follows_a_landed_step(d: Del, o: Obs)
     ensures
         !go_of_spec(first_spec()),
         go_of_spec(step_spec(d, o).1) ==> (o is Ok && (d.phase is Tomb || d.phase is Entry)),
+{
+}
+
+/// Safety: the go-ahead names its delete: the entry's request yields the entry's, the markers' request the markers'.
+pub proof fn thm_a_go_ahead_names_its_delete()
+    ensures
+        go_entry_spec(Next::DeleteEntry),
+        !go_entry_spec(Next::DeleteMarkers),
 {
 }
 

@@ -445,7 +445,7 @@ pub proof fn lemma_removable_iff_no_mount_below(t: Seq<u8>, mounts: Seq<Seq<u8>>
 /// A path the kernel licensed for removal, and the only thing the profile run's remover takes. It has no public constructor but the two
 /// below, each of which asks the proven decision: [`Removal::entry`] ([`confined`]: the path is the scratch root or below it, on a component
 /// boundary) and [`Removal::tree`] ([`tree_removable`]: no mount of the table is at or under the tree).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Removal {
     path: Vec<u8>,
 }
