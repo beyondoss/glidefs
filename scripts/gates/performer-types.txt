@@ -11,3 +11,5 @@ SweepHeld	detach_handoff::hold	opaque go-ahead built only from the claim decisio
 OwnFile	local_files::own_file	opaque file token built only for a name the export owns (its extensions or a checkpoint temporary); the local remove takes it, never a caller's path
 RetiredDir	local_files::retired_dirs	opaque directory token built only for a layout a release retired, never the live tier; the one-time removal takes it
 ProbeFile	local_files::probe_file	opaque scratch-file token for the readiness probe, distinct per call and a dot file no export owns; the probe writes and removes only it
+Retract	Marked::verdict, Marked::claims_unreadable	the licence to remove a writer marker, minted only by theorem G writer verdict (a claim stands) or an unreadable claims listing; the fn that deletes a marker takes it
+Removal	Removal::entry, Removal::tree	the licence to remove a path of the profile rootfs, minted only by confined (below the scratch root) or tree_removable (no mount under the tree); the remover takes it
