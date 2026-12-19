@@ -121,20 +121,14 @@ fn h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly() {
 }
 
 /// Over-approximation of production (`Cfg::commit_err_after_delivery`): the COMMIT send returns an error after the datagram was delivered.
-/// Production cannot take this step (SEQPACKET `send` queues the whole datagram or nothing), so this documents what the reliance protects:
-/// the predecessor reaps and revives while the successor, holding COMMIT, may already serve. Expected RED on H2a, with the successor's
-/// acknowledged write lost; see the PR body. H1 holds (the reap kills the successor before the predecessor reopens).
+/// Production cannot take this step (SEQPACKET `send` queues the whole datagram or nothing, `predecessor.rs::send_one`), so the successor
+/// that holds COMMIT is never reaped and revived over. The model takes it anyway: the predecessor reaps and revives, the reap kills the
+/// successor before the gates reopen, so H1 and H2 hold. NOT covered: a write the successor acknowledges in the window between the delivered
+/// COMMIT and the kill (the model, like the code's `reaping` abstraction, takes no successor step once the abort began); only the atomicity of
+/// the send excludes it.
 #[test]
-fn order_h2_a_commit_send_error_after_delivery_loses_a_write() {
-    let cfg = Cfg { writes: 2, packs: 1, attempts: 1, commit_err_after_delivery: true, ..NONE };
-    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
-    println!("commit err after delivery: {} unique states", c.unique_state_count());
-    let h1 = "H1 one writer: at most one live daemon admits a write or a PUT and is reachable";
-    let h2a = "H2a no acknowledged write is lost: no append from a stale view, every writer has applied every ack";
-    assert!(c.discovery(h1).is_none(), "H1 broke: two writers after a COMMIT that was delivered and a send that failed");
-    assert!(c.discovery("a COMMIT delivered and the send then failed").is_some(), "{COMMIT_ERR} is not reachable: the scenario is vacuous");
-    let found = c.discovery(h2a);
-    assert!(found.is_some(), "H2a held: the fault no longer loses a write, so the model's reliance note is stale");
+fn h1_a_commit_send_error_after_delivery_keeps_one_writer() {
+    check("commit err after delivery", Cfg { writes: 2, packs: 1, attempts: 1, commit_err_after_delivery: true, ..NONE }, &[SUCCEEDS, REVIVED, COMMIT_ERR]);
 }
 
 /// Two handoffs in a row with a kill, a power loss, a restart, a lost manifest read, a partial device recovery, writes and a pack commit: the widest

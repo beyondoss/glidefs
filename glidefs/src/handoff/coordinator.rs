@@ -11,6 +11,7 @@
 //! and the coordinator is threaded through `run_predecessor` /
 //! `run_successor` and the `CutoverStrategy` contexts.
 
+use std::marker::PhantomData;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -39,6 +40,9 @@ pub struct HandoffCoordinator {
     #[cfg(test)]
     pub(crate) devices_seam: std::sync::Mutex<Option<(Vec<String>, Vec<String>)>>,
 }
+
+/// Proof that the successor's write gates are held (`handoff_phase::succ_hold`), minted only by [`HandoffCoordinator::hold_gates`].
+pub struct GatesHeld(PhantomData<()>);
 
 impl HandoffCoordinator {
     /// Wrap an existing router. The router stays the source of truth
@@ -445,10 +449,24 @@ impl HandoffCoordinator {
 
     /// Successor-side, before the devices are recovered: every handler holds its write gate until the predecessor's COMMIT, so no guest write
     /// is admitted (and acknowledged) before the predecessor can no longer revive (`handoff_phase::succ_hold`).
-    pub fn hold_gates(&self) {
+    ///
+    /// Returns the proof the gates are held. [`Self::recover_handoff_devices`], the step that makes a device reach the guest, takes it, so a
+    /// strategy (CRH, a future per-I/O daemon) cannot recover a device without the hold: the writes it would serve need the gate, and the gate
+    /// opens only through [`Self::release_gates`] (`handoff_phase::succ_release`).
+    ///
+    /// ```compile_fail
+    /// # async fn f(coord: &glidefs::handoff::HandoffCoordinator, ids: &[(i32, String)]) {
+    /// // `GatesHeld`'s field is private: only `hold_gates` mints one
+    /// let held = glidefs::handoff::coordinator::GatesHeld(std::marker::PhantomData);
+    /// let _ = coord.recover_handoff_devices(ids, &held).await;
+    /// # }
+    /// ```
+    #[must_use = "recovering a device needs the proof the gates are held"]
+    pub fn hold_gates(&self) -> GatesHeld {
         for e in self.router.exports_map().iter() {
             e.value().handler.hold_for_commit();
         }
+        GatesHeld(PhantomData)
     }
 
     /// Successor-side, after ALIVE: the wait for COMMIT ended. `committed` opens every handler's gate; otherwise they stay held and the
@@ -577,6 +595,7 @@ impl HandoffCoordinator {
     pub async fn recover_handoff_devices(
         &self,
         ids: &[(i32, String)],
+        _held: &GatesHeld,
     ) -> Result<usize, RouterError> {
         let mut server = self.router.ublk_server_mutex().lock().await;
         let exports = self.router.exports_map();
@@ -630,6 +649,7 @@ impl HandoffCoordinator {
     pub async fn recover_handoff_devices(
         &self,
         _ids: &[(i32, String)],
+        _held: &GatesHeld,
     ) -> Result<usize, RouterError> {
         Ok(0)
     }
