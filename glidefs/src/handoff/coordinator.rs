@@ -437,6 +437,22 @@ impl HandoffCoordinator {
         info!("handoff: handlers unfrozen (handoff aborted)");
     }
 
+    /// Successor-side, before the devices are recovered: every handler holds its write gate until the predecessor's COMMIT, so no guest write
+    /// is admitted (and acknowledged) before the predecessor can no longer revive (`handoff_phase::succ_hold`).
+    pub fn hold_gates(&self) {
+        for e in self.router.exports_map().iter() {
+            e.value().handler.hold_for_commit();
+        }
+    }
+
+    /// Successor-side, after ALIVE: the wait for COMMIT ended. `committed` opens every handler's gate; otherwise they stay held and the
+    /// successor exits (`handoff_phase::succ_release`).
+    pub fn release_gates(&self, committed: bool) {
+        for e in self.router.exports_map().iter() {
+            e.value().handler.release_after_commit(committed);
+        }
+    }
+
     /// Take the UblkServer out of the router and drop it. This is the
     /// kernel-level CRH cutover: dropping closes io_uring fds, which
     /// causes the kernel to transition every device to QUIESCED.

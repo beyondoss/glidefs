@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, writes_after_alive: true };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -37,6 +37,8 @@ const TWICE: &str = "two handoffs in a row succeed";
 const ABORTED: &str = "an aborted handoff leaves the predecessor serving";
 const REVIVED: &str = "a failed handoff after the cutover is revived";
 const LOUD: &str = "a handoff fails loudly";
+const COMMIT_LOST: &str = "a COMMIT that was not delivered is revived over a successor that acknowledged nothing";
+const NO_COMMIT: &str = "a successor that got no COMMIT exits holding its gates";
 const COLD: &str = "a cold restart takes the slot of a dead owner";
 
 /// One handoff, guest writes and FLUSH, a pack commit, no faults: the happy path and the aborts the protocol itself takes (timeouts, a
@@ -91,19 +93,21 @@ fn every_fault_in_one_handoff_keeps_the_three_properties() {
     check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD]);
 }
 
-/// FINDING-1. The successor recovers the devices before it sends ALIVE; the guest's writes reach it in between and it acknowledges them.
-/// If it then fails (a crash, an error, the predecessor's ALIVE wait expiring) the predecessor reaps it and revives from its own state,
-/// which lacks those writes (`revive_after_failed_handoff` replays no WAL tail). This test PASSES while the race exists: it asserts the
-/// checker finds it (and prints the trace); the day the revival stops losing them, it goes red and is deleted.
+/// FINDING-1 (fixed). The successor recovers the devices before it sends ALIVE; the guest's writes reach it in between. It used to
+/// acknowledge them, and if it then failed (a crash, an error, the predecessor's ALIVE wait expiring) the predecessor reaped it and revived
+/// from its own state, which lacks those writes. The successor now holds its write gate from the recovery until the predecessor's COMMIT
+/// (`succ_hold`, `succ_release`), which follows ALIVE; the predecessor revives only when COMMIT was not delivered. Every interleaving of the
+/// writes with ALIVE, COMMIT, a timeout and a failure keeps H2a (`mut_h_succ_serves_today` is the code before the fix: red).
 #[test]
-fn bug_repro_an_alive_timeout_revives_over_a_successor_that_served() {
-    let cfg = Cfg { writes: 2, packs: 1, attempts: 1, writes_after_alive: false, ..NONE };
-    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
-    println!("bug_repro: {} unique states", c.unique_state_count());
-    let p = c.discovery("H2a no acknowledged write is lost: no append from a stale view, every writer has applied every ack").expect("the race is gone: delete this test");
-    for (i, a) in p.into_actions().iter().enumerate() {
-        println!("{:>2}. {a:?}", i + 1);
-    }
+fn h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged() {
+    check("alive timeout, writes at any step", Cfg { writes: 2, packs: 1, attempts: 1, ..NONE }, &[SUCCEEDS, REVIVED, COMMIT_LOST, NO_COMMIT]);
+}
+
+/// The gate opens only on COMMIT (`succ_release`): a successor that waited out no COMMIT keeps its gates held until it exits
+/// (`mut_h_succ_releases_uncommitted`: the gate opens at the failed wait, the successor acknowledges a write, then exits).
+#[test]
+fn h2_a_successor_without_a_commit_acknowledges_no_write() {
+    check("no commit, writes and kills", Cfg { writes: 2, packs: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT]);
 }
 
 /// Two handoffs in a row with a kill, a restart, a lost manifest read, writes and a pack commit: the widest space the model runs.

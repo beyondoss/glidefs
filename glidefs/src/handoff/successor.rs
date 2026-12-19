@@ -11,7 +11,7 @@
 //! 5. Sends READY.
 //! 6. Receives CUTOVER, then PREDS_DEAD.
 //! 7. Runs strategy.successor_takeover (CRH: recover_devices_by_id).
-//! 8. Sends ALIVE.
+//! 8. Sends ALIVE and waits for COMMIT, holding every recovered device's write gate until it arrives.
 //! 9. Continues SERVING — same code path as a cold-start daemon from
 //!    here on, just without the kernel device cold scan.
 
@@ -202,9 +202,23 @@ pub async fn run_successor(
         .await
         .context("send ALIVE")?;
 
+    // The predecessor revives unless it received ALIVE and sent COMMIT: serve nothing before it arrives. A successor that fails here
+    // exits with every gate held, so the guest's writes were never acknowledged by it.
+    let commit = tokio::time::timeout(timeouts.commit_wait, recv_one(&sock)).await;
+    let committed = matches!(commit, Ok(Ok(HandoffMessage::Commit)));
+    coord.release_gates(committed);
+    if !committed {
+        return Err(match commit {
+            Err(_) => anyhow!("timeout waiting for COMMIT"),
+            Ok(Err(e)) => anyhow!("recv COMMIT: {e}"),
+            Ok(Ok(HandoffMessage::Abort(r))) => anyhow!("predecessor aborted after ALIVE: {r:?}"),
+            Ok(Ok(other)) => anyhow!("expected COMMIT, got {other:?}"),
+        });
+    }
+
     tracing::info!(
         recovered_count,
-        "handoff: ALIVE sent — successor is now SERVING"
+        "handoff: COMMIT received — successor is now SERVING"
     );
 
     Ok(TakeoverResult {
