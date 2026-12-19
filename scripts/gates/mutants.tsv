@@ -75,7 +75,7 @@ mut_compaction_swap_needs_exact_list	y	kernels	-
 mut_corrupt_is_fresh	-	kernels	-
 mut_count_by_deltas	claimed	kernels	GATES-1
 mut_counter_wraps	y	kernels	-
-mut_create_births_no_mark	y	kernels+glidefs:a_blank_create_births_a_head_with_the_writer_mark	-
+mut_create_births_no_mark	y	kernels+glidefs:a_blank_create_births_a_head_with_the_writer_mark+models:h2_a_lost_cache_is_refused_never_served_empty	-
 mut_create_conflict_retries	y	kernels	-
 mut_create_retry_adopts_other	y	kernels	-
 mut_create_takes_caller_inc	y	kernels	head_kernel
