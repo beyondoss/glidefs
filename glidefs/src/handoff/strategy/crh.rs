@@ -76,7 +76,7 @@ impl CutoverStrategy for CrhStrategy {
 
         // The devices recovered below reach the guest at once, and a write the successor acknowledged before the predecessor commits would be
         // lost to a revival: hold every gate until COMMIT (`run_successor`).
-        ctx.coord.hold_gates();
+        let held = ctx.coord.hold_gates();
 
         #[cfg(all(target_os = "linux", feature = "ublk"))]
         {
@@ -98,7 +98,7 @@ impl CutoverStrategy for CrhStrategy {
             // the UblkServer that does the actual recovery work.
             let recovered = ctx
                 .coord
-                .recover_handoff_devices(&ids)
+                .recover_handoff_devices(&ids, &held)
                 .await
                 .context("CRH successor takeover failed during recover_devices_by_id")?;
 

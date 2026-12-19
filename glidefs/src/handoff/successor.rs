@@ -16,6 +16,7 @@
 //!    here on, just without the kernel device cold scan.
 
 use anyhow::{anyhow, Context, Result};
+use glidefs_kernels::handoff_phase::{commit_wait, CommitWait};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixDatagram;
@@ -207,7 +208,7 @@ pub async fn run_successor(
     let commit = tokio::time::timeout(timeouts.commit_wait, recv_one(&sock)).await;
     let committed = matches!(commit, Ok(Ok(HandoffMessage::Commit)));
     coord.release_gates(committed);
-    if !committed {
+    if matches!(commit_wait(committed), CommitWait::FailLoud) {
         return Err(match commit {
             Err(_) => anyhow!("timeout waiting for COMMIT"),
             Ok(Err(e)) => anyhow!("recv COMMIT: {e}"),

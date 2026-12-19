@@ -211,6 +211,8 @@ pub struct State {
     pub aborted: u8,
     pub revived: u8,
     pub loud: bool,
+    /// Sticky: a successor's wait for COMMIT ended without it and the successor returned an error (`commit_wait` = `FailLoud`).
+    pub raised: bool,
     /// Sticky: an append made by a daemon whose view lacked an earlier append.
     pub stale: bool,
     /// The head's writer mark (`0` = none) and the attach id the local directory holds (`0` = lost or fresh); the ids minted so far.
@@ -251,6 +253,8 @@ pub enum Act {
     PRecvAlive,
     PAliveFail,
     PSendCommit(bool),
+    /// The COMMIT datagram was delivered and the send then returned an error (`Cfg::commit_err_after_delivery`).
+    PSendCommitErr,
     PReap(bool),
     PRevive(u8),
     PFinishReap(bool),
@@ -297,7 +301,7 @@ impl Act {
             Act::PSendPd(_) => Site::HoSendPd,
             Act::PRecvAlive => Site::HoRecvAlive,
             Act::PAliveFail => Site::HoAliveFail,
-            Act::PSendCommit(_) => Site::HoSendCommit,
+            Act::PSendCommit(_) | Act::PSendCommitErr => Site::HoSendCommit,
             Act::PReap(_) => Site::HoReap,
             Act::PRevive(_) => Site::HoRevive,
             Act::PFinishReap(_) => Site::HoFinishReap,
@@ -336,6 +340,10 @@ pub struct Cfg {
     /// Negative control, never set by a protocol test: the predecessor's wait for ALIVE has no timeout and no EOF, so a successor that dies
     /// leaves it waiting for good. H3 must be red (`order_h3_*`): it is how the property is shown not to be vacuous.
     pub no_alive_timeout: bool,
+    /// Over-approximation of production, never set by a protocol test: the COMMIT send may return an error after the datagram was delivered.
+    /// Production relies on SEQPACKET atomicity (`send` on a connected SOCK_SEQPACKET queues the whole datagram or fails with nothing queued,
+    /// `predecessor.rs::send_one`), so the step cannot happen; the model takes it anyway to show what that reliance protects.
+    pub commit_err_after_delivery: bool,
     /// Directories that may be lost (bug 22), and clean drains of the serving daemon.
     pub disk_loss: u8,
     pub drains: u8,
@@ -521,6 +529,7 @@ impl Model for Handoff {
             aborted: 0,
             revived: 0,
             loud: false,
+            raised: false,
             stale: false,
             hmark,
             disk,
@@ -663,6 +672,9 @@ impl Model for Handoff {
                     out.push(Act::PSendCommit(true));
                 }
                 out.push(Act::PSendCommit(false));
+                if c.commit_err_after_delivery {
+                    out.push(Act::PSendCommitErr);
+                }
             }
             Pp::Aborting => {
                 out.push(Act::PReap(true));
@@ -925,6 +937,11 @@ impl Model for Handoff {
                     n.pp = Pp::Aborting;
                 }
             }
+            Act::PSendCommitErr => {
+                n.msg |= COMMIT;
+                n.fail = 4;
+                n.pp = Pp::Aborting;
+            }
             Act::PAliveFail => {
                 n.fail = 3;
                 n.pp = Pp::Aborting;
@@ -1099,7 +1116,15 @@ impl Model for Handoff {
             Act::SNoCommit => {
                 let x = s.sx as usize;
                 n.d[x].gp = G::of(hp::succ_release(s.d[x].gp.k(), false));
-                n.d[x].ss = Ss::NoCommit;
+                // The wait ended without COMMIT, also when the predecessor delivered one a moment later: `commit_wait(false)` says whether the
+                // successor returns an error (loud, exits with its devices released) or goes on to serve with its gate held.
+                match hp::commit_wait(false) {
+                    hp::CommitWait::FailLoud => {
+                        n.raised = true;
+                        n.d[x].ss = Ss::NoCommit;
+                    }
+                    hp::CommitWait::Serve => n.d[x].ss = Ss::Serving,
+                }
             }
             Act::SExit(i) => n.die(i as usize),
         }
@@ -1153,6 +1178,16 @@ impl Model for Handoff {
                 let claimed = |ss: Ss| matches!(ss, Ss::Warm | Ss::ReadySent | Ss::GotCutover | Ss::GotPd | Ss::Replayed | Ss::Adopted | Ss::Recovered | Ss::AliveSent | Ss::NoCommit);
                 !(s.pp == Pp::Idle && s.ap != NONE && s.alive(s.ap as usize) && s.s_alive() && claimed(s.d[s.sx as usize].ss) && s.msg & COMMIT == 0)
             }),
+            // A wait for COMMIT that ended without it (a timeout, also one that raced a delivered COMMIT) ends in an error, never in a successor that
+            // serves with its gate held: the export fails loudly, its devices released when the process exits.
+            Property::always("H3c a successor whose COMMIT wait failed raised an error and never serves with a held gate", |_, s: &State| {
+                (0..N).filter(|&i| s.alive(i) && s.d[i].ss == Ss::NoCommit).all(|_| s.raised)
+                    && (0..N).filter(|&i| s.alive(i) && s.d[i].ss == Ss::Serving && s.ap != i as u8).all(|i| s.d[i].gp.serving())
+            }),
+            Property::sometimes("a COMMIT delivered, then the successor's wait expired: it fails loudly", |_, s: &State| {
+                s.msg & COMMIT != 0 && s.raised && s.d.iter().any(|d| d.ss == Ss::NoCommit)
+            }),
+            Property::sometimes("a COMMIT delivered and the send then failed", |_, s: &State| s.fail == 4 && s.msg & COMMIT != 0 && s.pp == Pp::Aborting),
             Property::sometimes("a cold open over a lost cache is refused", |_, s: &State| s.lost >= 1 && s.refused >= 1 && s.loud),
             Property::sometimes("a drained volume opens on an empty cache", |_, s: &State| s.lost >= 1 && s.drains >= 1 && s.restarts >= 1 && (0..N).any(|i| s.writer(i))),
             Property::sometimes("a handoff succeeds", |_, s: &State| s.done >= 1),

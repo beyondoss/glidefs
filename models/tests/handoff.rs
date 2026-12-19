@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0 };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -39,6 +39,8 @@ const REVIVED: &str = "a failed handoff after the cutover is revived";
 const LOUD: &str = "a handoff fails loudly";
 const COMMIT_LOST: &str = "a COMMIT that was not delivered is revived over a successor that acknowledged nothing";
 const NO_COMMIT: &str = "a successor that got no COMMIT exits holding its gates";
+const LATE_COMMIT: &str = "a COMMIT delivered, then the successor's wait expired: it fails loudly";
+const COMMIT_ERR: &str = "a COMMIT delivered and the send then failed";
 const REFUSED: &str = "a cold open over a lost cache is refused";
 const DRAINED: &str = "a drained volume opens on an empty cache";
 const COLD: &str = "a cold restart takes the slot of a dead owner";
@@ -110,6 +112,25 @@ fn h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged() {
 #[test]
 fn h2_a_successor_without_a_commit_acknowledges_no_write() {
     check("no commit, writes and kills", Cfg { writes: 2, packs: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT]);
+}
+
+/// H3c: the successor's wait for COMMIT may expire with nothing received, also when the predecessor delivered COMMIT a moment later and
+/// exited. The wait then ends in an error (`commit_wait`), the successor exits with its gate held and its devices released: the export fails
+/// loudly and a restart serves it. `mut_h_late_commit_silent` (the wait returns Ok with the gate held) is red on H3c.
+#[test]
+fn h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly() {
+    check("late commit", Cfg { writes: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT, LATE_COMMIT]);
+}
+
+/// Over-approximation of production (`Cfg::commit_err_after_delivery`): the COMMIT send returns an error after the datagram was delivered.
+/// Production cannot take this step (SEQPACKET `send` queues the whole datagram or nothing, `predecessor.rs::send_one`), so the successor
+/// that holds COMMIT is never reaped and revived over. The model takes it anyway: the predecessor reaps and revives, the reap kills the
+/// successor before the gates reopen, so H1 and H2 hold. NOT covered: a write the successor acknowledges in the window between the delivered
+/// COMMIT and the kill (the model, like the code's `reaping` abstraction, takes no successor step once the abort began); only the atomicity of
+/// the send excludes it.
+#[test]
+fn h1_a_commit_send_error_after_delivery_keeps_one_writer() {
+    check("commit err after delivery", Cfg { writes: 2, packs: 1, attempts: 1, commit_err_after_delivery: true, ..NONE }, &[SUCCEEDS, REVIVED, COMMIT_ERR]);
 }
 
 /// Two handoffs in a row with a kill, a power loss, a restart, a lost manifest read, a partial device recovery, writes and a pack commit: the widest
