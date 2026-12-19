@@ -1,6 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, recovered_phase, wal_open_verdict};
-use std::collections::HashSet;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -10,10 +9,27 @@ use crate::block::block_map::{
     SequenceNumber, SparseBlockState, SparseStateMap, shared_zero_block,
 };
 use crate::block::state::{Active, Initializing, Recovering};
-use crate::block::wal::Wal;
+use crate::block::wal::{Wal, WalLease};
 
 use super::inner::{CacheInner, SyncFile};
 use super::{CacheError, WriteCache, WriteCacheConfig};
+
+fn checked_wal<T>(path: &std::path::Path, opened: std::io::Result<T>) -> Result<T, CacheError> {
+    let result = match &opened {
+        Ok(_) => WalOpenResult::Opened,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => WalOpenResult::WouldBlock,
+        Err(_) => WalOpenResult::Failed,
+    };
+    match (wal_open_verdict(result), opened) {
+        (WalOpen::Proceed, Ok(w)) => Ok(w),
+        (WalOpen::RefuseLocked, _) => Err(CacheError::Locked(path.to_owned())),
+        (_, Err(source)) => {
+            warn!(error = %source, path = %path.display(), "failed to open WAL; leaving it in place and refusing to open the cache");
+            Err(CacheError::WalUnreadable { path: path.to_owned(), source })
+        }
+        (_, Ok(_)) => unreachable!("wal_open_verdict refuses only a WAL that failed to open"),
+    }
+}
 
 impl WriteCache<Initializing> {
     /// Open or create a write cache.
@@ -30,6 +46,12 @@ impl WriteCache<Initializing> {
         // Ensure cache directory exists
         std::fs::create_dir_all(&config.cache_dir)?;
 
+        // A losing opener must not resize the cache, replay stale state
+        // or replace the active writer's WAL.
+        let wal_path = config.wal_path();
+        let in_successor_passive_mode = super::inner::successor_passive();
+        let lease = checked_wal(&wal_path, WalLease::acquire(&wal_path, in_successor_passive_mode))?;
+
         // Open or create data file for positional I/O (pread/pwrite)
         let data_path = config.data_path();
         let data_file = super::inner::SyncFile::open(&data_path, true, config.device_size)?;
@@ -41,7 +63,6 @@ impl WriteCache<Initializing> {
         let present_count = state_map.count_present();
         let held_token = Self::read_held_token(&config)?;
 
-        let wal_path = config.wal_path();
         let export_name = config.device_name.clone();
 
 
@@ -53,7 +74,6 @@ impl WriteCache<Initializing> {
         let wal_min_seq = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
         // A handoff successor opens while its predecessor is alive: no power was lost, so every record marks (its tail replay and the freeze's
         // FLUSH finish the job). Any other open may follow a power loss: only records below a durable marker mark their blocks.
-        let in_successor_passive_mode = super::inner::successor_passive();
         // The `.meta`'s phases before the WAL marks anything: recovery's copy-or-keep choice reads them (`flushing_file::recopy_verdict`).
         let meta_phases: std::collections::HashMap<usize, u8> = if config.flushing_path().exists() {
             state_map.iter_present().collect()
@@ -191,30 +211,7 @@ impl WriteCache<Initializing> {
             }
         }
 
-        // Open WAL for new appends (clean file, no torn tail).
-        //
-        // `Wal::open` acquires LOCK_EX|LOCK_NB on the fd. If a previous
-        // daemon is still alive (handoff bug), the lock is held and we
-        // get WouldBlock — propagate as Locked so the caller (successor
-        // process during handoff) knows to abort cleanly. Any other error
-        // is refused with a typed error and the file stays where it is: it
-        // holds the dirty marks of writes the guest was told are durable
-        // (`flushing_file::wal_open_verdict`).
-        let wal_opened = Wal::open(&wal_path);
-        let wal_result = match &wal_opened {
-            Ok(_) => WalOpenResult::Opened,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => WalOpenResult::WouldBlock,
-            Err(_) => WalOpenResult::Failed,
-        };
-        let wal = match (wal_open_verdict(wal_result), wal_opened) {
-            (WalOpen::Proceed, Ok(w)) => w,
-            (WalOpen::RefuseLocked, _) => return Err(CacheError::Locked(wal_path.clone())),
-            (_, Err(e)) => {
-                warn!(error = %e, path = %wal_path.display(), "failed to open WAL; leaving it in place and refusing to open the cache");
-                return Err(CacheError::WalUnreadable { path: wal_path.clone(), source: e });
-            }
-            (_, Ok(_)) => unreachable!("wal_open_verdict refuses only a WAL that failed to open"),
-        };
+        let wal = checked_wal(&wal_path, lease.open())?;
 
         let block_size = config.block_size;
         let (zbb, zbh) = shared_zero_block(block_size);
@@ -394,15 +391,9 @@ impl WriteCache<Initializing> {
             zero_block_hash: zbh,
             zero_block_bytes: zbb,
             recovery_warnings: AtomicU64::new(recovery_warning_count),
-            // Default to `Warming` if the process-global successor-passive flag
-            // is set in the env. The handoff successor sets it before
-            // calling `build_router_only` so every WriteCache is born
-            // in passive mode (no flushing, no checkpoint truncate)
-            // until takeover completes. Without this, the per-export
-            // flush_scheduler — started inside `create_export` BEFORE
-            // `set_all_caches_phase(Warming)` runs in `run_server_as_successor`
-            // — could fire a rotation during the brief window and break
-            // cross-process file-handle sharing with the predecessor.
+            // The successor opens only after HELLO_ACK. Each cache must
+            // start passive before create_export launches its scheduler,
+            // or a rotation can separate it from the predecessor's file.
             handoff_phase: std::sync::atomic::AtomicU8::new(
                 if super::inner::successor_passive()
                 {
@@ -555,6 +546,9 @@ impl WriteCache<Initializing> {
         config.validate()?;
         std::fs::create_dir_all(&config.cache_dir)?;
 
+        let wal_path = config.wal_path();
+        let lease = checked_wal(&wal_path, WalLease::acquire(&wal_path, false))?;
+
         // A fresh cache replays nothing, so an earlier export's unflushed state in this directory (a flushing file, a WAL with entries, a
         // `.meta` listing SYNCING or DIRTY blocks, or one that cannot be read) would be replayed by the next `open()` as DIRTY over stale
         // cache bytes. Refuse and touch nothing (`flushing_file::fresh_open_verdict`).
@@ -572,14 +566,7 @@ impl WriteCache<Initializing> {
         let state_map = SparseStateMap::new(num_blocks);
         let block_size = config.block_size;
         let sequence = SequenceNumber::new(0);
-        let wal_path = config.wal_path();
-        let wal = Wal::open(&wal_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
-                CacheError::Locked(wal_path.clone())
-            } else {
-                CacheError::Io(e)
-            }
-        })?;
+        let wal = checked_wal(&wal_path, lease.open())?;
         let export_name = config.device_name.clone();
         let (zbb, zbh) = shared_zero_block(block_size);
         let rotation_file = Self::open_rotation_file(&config)?;

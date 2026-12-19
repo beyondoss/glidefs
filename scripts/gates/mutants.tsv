@@ -32,6 +32,7 @@ mut_bless_publish_unbounded	-	glidefs:a_bless_scratch_publish_that_outlasts_its_
 mut_bless_publish_ungated	-	glidefs:a_bless_scratch_past_its_ttl_does_not_publish	-
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
+mut_wal_live_pid	y	glidefs:test_wal_lockfile_reclaims_reused_live_pid	-
 mut_c2_claim_skipped	y	kernels	-
 mut_c2_close_owed	-	kernels	-
 mut_c2_closed_stays_stranded	-	kernels	-

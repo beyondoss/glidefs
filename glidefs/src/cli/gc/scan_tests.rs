@@ -245,7 +245,7 @@ async fn a_cut_between_the_head_list_and_its_read_keeps_the_pack() {
     let hop = Hop::Run(Arc::new(move || {
         let (cs, head) = (Arc::clone(&cs2), Arc::clone(&head));
         Box::pin(async move {
-            cs.put_snapshot("V", INC, 1, manifest(&[P])).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "V", INC, 1, manifest(&[P])).await.unwrap();
             let commit = crate::head::Commit { manifest: manifest(&[]).into(), held: tok(), cut: false, keys: vec![] };
             head.commit(commit).await.unwrap();
         })

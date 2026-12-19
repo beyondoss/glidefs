@@ -15,7 +15,7 @@
 //! * [`entry`]: what a request does given where the export's state lives ([`Loc`]): a detach of a live export drains it; of a `Stranded` one
 //!   (torn down, cache retained because something is owed) resumes the close of the retained cache; of one `Closing` (another teardown runs)
 //!   is refused; of an absent one has nothing to remove. A create or attach is refused while the name's cache is `Closing` or `Stranded`.
-//!   A purge drops a stranded record (the data is thrown away) and is refused while a teardown runs.
+//!   A purge drops a stranded record only once its other holders are gone ([`claim_action`]).
 //! * [`may_close`]: a detach closes (unwraps and shuts down) the cache only once nothing is owed; a cache that owes blocks is retained.
 //! * [`teardown_end`]: where the state lives after a teardown attempt, and what is owed: nothing owed leaves; owed with a surviving cache
 //!   (retained, or still held by a clone) is `Stranded` and the detach is retried against it.
@@ -36,7 +36,9 @@
 //! reopens (`unfreeze_flushes`) or its process exits, and a retry of the detach runs in a gap between handoffs. Nothing here assumes anything
 //! about the detach's own code.
 //!
-//! Not covered: a purge's effect on a holder (the files it deletes are the holder's, the data is being thrown away); a cache whose `shutdown`
+//! The purge step samples outstanding holders after the bounded close wait. A held cache stays stranded. A completed close holds the name
+//! through the local and remote sweep. Only an explicit drop event consumes a holder. Locks held by independent processes are outside this
+//! model and tested separately. Also outside the model is a cache whose `shutdown`
 //! failed after the last clone dropped (consumed, nothing holds it, every block is in the store: owed once, then absent).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_c2_today` (a teardown that owes leaves nothing behind: origin/main),
@@ -148,6 +150,24 @@ pub fn entry(op: Op, loc: Loc) -> (a: Act)
             Loc::Absent | Loc::Serving => Act::Proceed,
             Loc::Closing | Loc::Stranded => if cfg!(feature = "mut_c2_create_over_strand") { Act::Proceed } else { Act::Refuse },
         },
+    }
+}
+
+/// The final claim also sees whether a stranded cache is still in use.
+/// Its router-owned reference is excluded from `held`.
+pub open spec fn claim_action_spec(op: Op, loc: Loc, held: bool) -> Act {
+    let action = entry_spec(op, loc);
+    if held && action is DropStrand { Act::Refuse } else { action }
+}
+
+pub fn claim_action(op: Op, loc: Loc, held: bool) -> (a: Act)
+    ensures
+        a == claim_action_spec(op, loc, held),
+{
+    let action = entry(op, loc);
+    match action {
+        Act::DropStrand if held => Act::Refuse,
+        _ => action,
     }
 }
 
@@ -326,8 +346,9 @@ pub enum WEvent {
     Created,
     /// A create that holds the name fails and cleans up: the name is absent again.
     CreateFailed,
-    /// A purge that holds an absent name ends its sweep.
+    /// A purge finishes its sweep or releases its claim on cancellation.
     Swept,
+    SweepCancelled,
     /// A teardown attempt ends: the drain's result is the world's `unflushed`, the clones' the world's `holders`.
     End { metadata_saved: bool },
 }
@@ -346,7 +367,7 @@ pub open spec fn enabled(w: World, e: WEvent) -> bool {
         WEvent::Flush => (w.loc is Serving || w.loc is Closing) && !w.frozen,
         WEvent::Begin { op } => true,
         WEvent::Created | WEvent::CreateFailed => w.creating,
-        WEvent::Swept => w.sweeping,
+        WEvent::Swept | WEvent::SweepCancelled => w.sweeping,
         WEvent::End { metadata_saved } => w.loc is Closing && !w.creating && !w.sweeping,
     }
 }
@@ -359,20 +380,22 @@ pub open spec fn step(w: World, e: WEvent) -> World {
         WEvent::Freeze => World { frozen: true, ..w },
         WEvent::Unfreeze => World { frozen: false, ..w },
         WEvent::Flush => World { unflushed: 0, ..w },
-        WEvent::Begin { op } => match entry_spec(op, w.loc) {
+        WEvent::Begin { op } => match claim_action_spec(op, w.loc, w.holders > 0) {
             Act::Drain | Act::Resume => World { loc: Loc::Closing, reported: false, ..w },
             Act::Done => World { reported: true, ..w },
             Act::Refuse => World { reported: false, ..w },
             Act::Proceed => match op {
                 Op::Detach => w,
-                // The purge discards the cache whole.
+                // Only a successful close can begin the sweep.
                 Op::Purge => if w.loc is Stranded {
                     World { purged: true, ..w }
                 } else if w.loc is Absent {
                     // A purge of a name nothing serves holds it for its sweep (`claim_loc`), and ends it with `Swept`.
                     World { loc: claim_loc_spec(Op::Purge, w.loc), sweeping: true, reported: false, purged: false, ..w }
+                } else if w.holders > 0 {
+                    World { loc: Loc::Stranded, reported: false, ..w }
                 } else {
-                    World { loc: Loc::Absent, holders: 0, unflushed: 0, purged: true, ..w }
+                    World { loc: Loc::Closing, sweeping: true, unflushed: 0, reported: false, ..w }
                 },
                 Op::Create => if w.loc is Absent {
                     // A create of an absent name holds it while it builds its export (`claim_loc`), and ends with `Created` or `CreateFailed`.
@@ -388,10 +411,11 @@ pub open spec fn step(w: World, e: WEvent) -> World {
                     World { reported: false, shadow: w.shadow || w.loc is Closing || w.loc is Stranded, purged: false, ..w }
                 },
             },
-            Act::DropStrand => World { loc: Loc::Absent, holders: 0, unflushed: 0, purged: true, ..w },
+            Act::DropStrand => World { loc: Loc::Closing, sweeping: true, unflushed: 0, reported: false, ..w },
         },
         WEvent::Created => World { loc: Loc::Serving, creating: false, reported: false, purged: false, ..w },
         WEvent::CreateFailed => World { loc: Loc::Absent, creating: false, ..w },
+        WEvent::SweepCancelled => World { loc: Loc::Absent, sweeping: false, ..w },
         WEvent::Swept => World { loc: Loc::Absent, sweeping: false, purged: true, ..w },
         WEvent::End { metadata_saved } => {
             let attempted = may_close_spec(w.unflushed, true);
@@ -413,8 +437,21 @@ pub open spec fn inv(w: World) -> bool {
     // A create or a sweep holds its name `Closing`, and never both at once: a purge never sees a name absent while a create has files open.
     &&& (w.creating || w.sweeping) ==> w.loc is Closing
     &&& !(w.creating && w.sweeping)
-    // A name that is held for a create or a sweep was absent: it has no holder and owes no block.
+    // A sweep or create may run only once the old cache is closed.
     &&& (w.creating || w.sweeping) ==> w.holders == 0 && w.unflushed == 0
+}
+
+/// A purge request cannot consume another user's handle. Every remaining
+/// external reference must be released by a separate Drop event.
+pub proof fn thm_purge_preserves_outstanding_holders(w: World)
+    requires
+        inv(w),
+        w.holders > 0,
+    ensures
+        step(w, WEvent::Begin { op: Op::Purge }).holders == w.holders,
+        !step(w, WEvent::Begin { op: Op::Purge }).sweeping,
+        !step(w, WEvent::Begin { op: Op::Purge }).purged,
+{
 }
 
 pub proof fn lemma_the_start_is_in_the_invariant()
@@ -483,7 +520,8 @@ pub proof fn lemma_an_in_flight_create_or_sweep_ends(w: World)
         w.creating || w.sweeping,
     ensures
         w.creating ==> enabled(w, WEvent::Created) && enabled(w, WEvent::CreateFailed),
-        w.sweeping ==> enabled(w, WEvent::Swept),
+        w.sweeping ==> enabled(w, WEvent::Swept) && enabled(w, WEvent::SweepCancelled),
+        w.sweeping ==> step(w, WEvent::SweepCancelled).loc is Absent && !step(w, WEvent::SweepCancelled).purged,
         w.creating ==> closing_rank(step(w, WEvent::Created)) < closing_rank(w) && closing_rank(step(w, WEvent::CreateFailed)) < closing_rank(w),
         w.sweeping ==> closing_rank(step(w, WEvent::Swept)) < closing_rank(w),
         w.creating ==> step(w, WEvent::CreateFailed).loc is Absent,
@@ -499,7 +537,7 @@ pub open spec fn closing_rank(w: World) -> int {
 /// Liveness partner of every refusal on a `Closing` name (`entry`'s `Refuse` of create, attach, detach and purge while a teardown runs): a
 /// closing name leaves `Closing`. The teardown's `End` step is always enabled while closing and always moves the name to `Absent` (closed) or
 /// `Stranded` (owed, cache kept), so the closing rank falls to zero; the refused create is then admitted (`Absent`), the refused purge is
-/// admitted (`Absent`) or drops the record (`Stranded`), and the refused detach reports (`Absent`) or resumes (`Stranded`), whose completion is
+/// admitted (`Absent`) or drops an unheld record (`Stranded`), and the refused detach reports (`Absent`) or resumes (`Stranded`), whose completion is
 /// [`lemma_an_owed_detach_completes`]. Axiom (environment, named) FA-teardown-bounded: a running teardown takes its `End` step: its waits are
 /// bounded (the cache-reference wait is `CACHE_REF_WAIT_POLLS` polls, the drain `MAX_DRAIN_ITERATIONS` passes), and it runs in a spawned task
 /// that records its outcome whatever becomes of the request.
@@ -514,7 +552,8 @@ pub proof fn lemma_a_closing_name_leaves_closing(w: World, metadata_saved: bool)
         step(w, WEvent::End { metadata_saved }).loc is Absent || step(w, WEvent::End { metadata_saved }).loc is Stranded,
         entry_spec(Op::Create, Loc::Absent) == Act::Proceed,
         entry_spec(Op::Purge, Loc::Absent) == Act::Proceed,
-        entry_spec(Op::Purge, Loc::Stranded) == Act::DropStrand,
+        claim_action_spec(Op::Purge, Loc::Stranded, false) == Act::DropStrand,
+        claim_action_spec(Op::Purge, Loc::Stranded, true) == Act::Refuse,
         entry_spec(Op::Detach, Loc::Absent) == Act::Done,
         entry_spec(Op::Detach, Loc::Stranded) == Act::Resume,
 {
