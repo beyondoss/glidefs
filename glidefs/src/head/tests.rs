@@ -342,7 +342,7 @@ async fn a_grant_on_a_restored_table_is_refused_before_any_head_is_made() {
 async fn a_granted_create_asks_the_gate_once() {
     let (r, m) = reg();
     let g = r.grant().await.unwrap();
-    assert!(matches!(r.create_granted(g, "vol", 10, Life::Live, b("def0"), b("m0"), Holder::new(0, 0, Class::Instance)).await, Ok(Created::Created(_))));
+    assert!(matches!(r.create_granted(g, "vol", 10, Life::Live, b("def0"), b("m0"), Holder::new(0, 0, Class::Instance), 0).await, Ok(Created::Created(_))));
     assert_eq!(*m.grants.lock().unwrap(), 1, "one gate for the create");
     r.create_unheld("vol2", 10, Life::Live, b("def0"), b("m0")).await.unwrap();
     assert_eq!(*m.grants.lock().unwrap(), 2, "a plain create asks its own");
@@ -448,7 +448,7 @@ async fn a_resize_rebases_a_peers_commit_and_keeps_the_handle_current() {
 #[tokio::test]
 async fn a_commit_of_a_creating_head_is_never_elided() {
     let (r, _) = reg();
-    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0"), Holder::new(0, 0, Class::Instance)).await.unwrap() else { panic!() };
+    let Created::Created(h) = r.create("vol", 10, Life::Creating, b("d"), b("m0"), Holder::new(0, 0, Class::Instance), 0).await.unwrap() else { panic!() };
     assert!(matches!(h.commit(commit("m0", 10)).await, Err(Error::Refused(Refusal::BadLife))), "the unchanged commit of a Creating head is refused, not elided");
 }
 
@@ -644,7 +644,7 @@ async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not(
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a, 0).await.unwrap() else { panic!() };
     let created_ver = r.read("vol").await.unwrap().unwrap().head().ver;
     r.attach_on("vol", 10, None, Some(a)).await.unwrap();
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().ver, created_ver, "the same holder at an equal token writes nothing");
@@ -667,7 +667,7 @@ async fn an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head() 
     let (r, _) = reg();
     let a = Holder::new(1, 100, Class::Instance);
     let hb = Holder::new(2, 200, Class::DataVolume);
-    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a).await.unwrap() else { panic!() };
+    let Created::Created(_) = r.create("vol", 10, Life::Live, b("d"), b("m"), a, 0).await.unwrap() else { panic!() };
     let stale = r.read("vol").await.unwrap().unwrap();
     r.attach_on("vol", 12, None, Some(hb)).await.unwrap();
     let moved = *r.read("vol").await.unwrap().unwrap().head();

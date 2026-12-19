@@ -122,7 +122,7 @@ If the server sends an error reply type (`≥ 0x80000000`), `client_handshake()`
 `nbd_devices.json` maps export names to device indices. This file:
 - Is written after each successful `add_device()`
 - Is **not deleted** when the process drops `NbdDeviceManager` (hot reload path)
-- Is **deleted** on `shutdown()` (clean exit path)
+- Is **deleted** on `shutdown()` (clean exit path), after every device's disconnect is confirmed: `device_map_kernel::map_removal(has_map, unconfirmed)` licenses the removal only with no device whose disconnect failed (other than "already gone"), because a restart reclaims a possibly-connected device by this map (`thm_a_map_of_a_device_that_may_be_up_is_kept`, red `mut_nbd_map_removed_with_devices_up`); the shutdown then fails naming it
 - Is silently ignored if missing or corrupted
 
 On `add_device()`, if a persisted index exists:
@@ -194,7 +194,7 @@ After device creation or recovery, `wait_for_exclusive_access()` polls the devic
 | absent | `add_device()` | running | socketpair created, session spawned, kernel device created |
 | running | `remove_device()` | absent | kernel device disconnected, session task cancelled |
 | running | process drop (hot reload) | running | devices stay alive in kernel; nbd_devices.json persists |
-| running | `shutdown()` | absent | all devices disconnected, nbd_devices.json deleted |
+| running | `shutdown()` | absent | all devices disconnected, nbd_devices.json deleted (kept if a disconnect failed) |
 | running | kernel EBUSY | retrying | 100ms wait, retry up to 10× |
 | retrying | max retries | absent | session task cancelled, return Err |
 

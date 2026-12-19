@@ -27,7 +27,8 @@
 //! that published everything clears it (`step_fresh` Clear). A lost directory (`DiskLoss`: the node or its SSD, with every process and every byte
 //! not published) leaves the acknowledged writes owed only by the head, so a cold open over it is refused (`refused`, `loud`), never served: H2a
 //! sees a daemon that serves with `app < acked` (`mut_cache_loss_today` is main: no mark, red). A handoff successor shares the predecessor's
-//! directory, so its verdict is `Replay` and the mark stays.
+//! directory, so its verdict is `Replay` and the mark stays. The volume's first daemon is not an attach: its head is BORN with the creator's mark
+//! (`birth`, `head_kernel::create`, bug 23), so the first session is covered like every later one (`mut_create_births_no_mark`: no mark, red).
 //!
 //! Abstractions (each over-approximates production unless a bound says otherwise, see the PR body for what is NOT covered): one volume;
 //! the WAL is a prefix of numbered entries (`wal`), the store's head a number (`head`); a pipelined write is one in-flight counter; the
@@ -393,10 +394,41 @@ fn attach(hmark: u8, disk: u8, id: u8) -> Option<(u8, u8, bool)> {
     Some((c.head().mark as u8, mark as u8, true))
 }
 
+/// The first session of a volume (bug 23): a head is BORN carrying the writer mark (`head_kernel::create`), the id the directory persisted before the
+/// create's CAS (`cache_loss::mark_to_set` of a `Proceed`, the verdict over a head that does not exist yet): the head's mark and the directory's id.
+fn birth(id: u8) -> (u8, u8) {
+    let mark = cache_loss::mark_to_set(cache_loss::attach_verdict(0, Local::Absent), u128::from(id));
+    let c = hk::create(1, 1, 0, 1, hk::Life::Live, 0, hk::Manifest::Inline(0), 0, hk::Class::Instance, mark).expect("a create at a token below MAX is admitted");
+    (c.head().mark as u8, mark as u8)
+}
+
 /// The drain that published everything clears the head's mark (`head_kernel::step_fresh` Clear, fenced by the token the writer holds).
 fn clear(hmark: u8) -> u8 {
     let c = hk::step_fresh(&head_with(hmark), &hk::FreshEvent::Clear { inc: 1, held: 1 }).expect("a clear by the holder is admitted");
     c.head().mark as u8
+}
+
+/// The version a flush cycle's head commit is conditioned on: the kernel's own `Checked::cond` of a `Commit` over the head the writer holds
+/// (`head_kernel::attach` adopts the read, `step_owned` builds the write). Version `man + 1` is the writer's view (the register's `ver`).
+fn commit_cond(man: u8) -> u64 {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    struct Held(hk::Fresh);
+    impl hk::HeadStore for Held {
+        type Error = std::convert::Infallible;
+        async fn read(&self) -> Result<Option<hk::Fresh>, Self::Error> {
+            Ok(Some(self.0.clone()))
+        }
+        async fn cas(&self, _: &hk::Checked) -> Result<hk::Cas, Self::Error> {
+            unreachable!("the model reads the writer's head and builds the write; the store compares it")
+        }
+    }
+    let w = hk::Wire { fmt: hk::FMT, vol: 1, inc: 1, ver: u64::from(man) + 1, tok: 1, life_tag: 1, def: 0, published: 1, cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0, mark: 0, mark_since: 0, rollbacks: 0 };
+    let held = Held(hk::decode(&w, hk::WIRE_LEN, true).expect("a valid head decodes"));
+    let mut read = std::pin::pin!(hk::attach(&held));
+    let Poll::Ready(Ok(Some(own))) = read.as_mut().poll(&mut Context::from_waker(Waker::noop())) else { unreachable!("an in-memory read is ready and finds the head") };
+    let ev = hk::OwnedEvent::Commit { inc: 1, held: 1, manifest: hk::Manifest::Inline(0), content_stored: true, cut: false, keys: vec![] };
+    hk::step_owned(&own, &ev).expect("a commit by the holder is admitted").cond()
 }
 
 fn failed(code: u8) -> Failed {
@@ -417,10 +449,12 @@ impl State {
     fn writer(&self, i: usize) -> bool {
         self.alive(i) && self.d[i].lis && (self.d[i].gp.admits() || hp::flush_enter(self.d[i].gf.k()).is_some())
     }
-    /// A daemon the operator can hand off from: serving (a cold daemon or a finished successor), reachable, every gate open.
+    /// A daemon the operator can hand off from: in its serve loop (a cold daemon or a finished successor) and reachable. Production's guard is the
+    /// `handoff_in_progress` lock (`pp == Idle`, checked at the call) and the loop itself; whether the gates are open then is NOT a guard but a
+    /// consequence the properties check (a daemon whose revival failed is `NotServed` and exits).
     fn can_hand_off(&self, i: usize) -> bool {
         let d = &self.d[i];
-        self.alive(i) && matches!(d.ss, Ss::Cold | Ss::Serving) && d.lis && d.gp.serving() && d.gf.serving()
+        self.alive(i) && matches!(d.ss, Ss::Cold | Ss::Serving) && d.lis
     }
     fn s_alive(&self) -> bool {
         self.sx != NONE && self.alive(self.sx as usize)
@@ -490,8 +524,8 @@ impl Model for Handoff {
         let mut d = std::array::from_fn(|_| Dm { lf: Life::Unborn, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: 0, man: 0, lis: false });
         d[0].lf = Life::Alive;
         d[0].lis = true;
-        // The first daemon attached before the model starts: through the same verdict, so a kernel that sets no mark leaves none.
-        let (hmark, disk, _) = attach(0, 0, 1).expect("an attach over no mark proceeds");
+        // The first daemon created the volume before the model starts: the head is born with its mark, so a kernel that births none leaves none.
+        let (hmark, disk) = birth(1);
         vec![State {
             d,
             slot: [0, NONE],
@@ -766,8 +800,9 @@ impl Model for Handoff {
             }
             Act::PackEnd(i) => {
                 let i = i as usize;
-                // The head CAS is conditioned on the manifest the daemon holds: a stale holder commits nothing.
-                if s.d[i].man == s.head {
+                // The head CAS is conditioned on the version the daemon holds (`commit_cond`, the kernel's `Checked::cond`); the store applies it only
+                // while that is the stored version (the If-Match compare is the store's: the environment). A stale holder commits nothing.
+                if commit_cond(s.d[i].man) == u64::from(s.head) + 1 {
                     n.head = s.d[i].app;
                     n.d[i].man = s.d[i].app;
                 }
@@ -990,8 +1025,10 @@ impl Model for Handoff {
             }
             Act::PEnd => {
                 let Pp::Ending(k) = s.pp else { return None };
-                if hp::end_reopens(k.k()) {
-                    n.d[p].gf = G::of(hp::unfreeze(s.d[p].gf.k(), true));
+                // `reopen_caches(reopen)` passes `reopen` itself as the flush gate's `successor_quiet` (`unfreeze_flushes(reopen)`).
+                let reopen = hp::end_reopens(k.k());
+                if reopen {
+                    n.d[p].gf = G::of(hp::unfreeze(s.d[p].gf.k(), reopen));
                 }
                 match k {
                     En::Aborted => {
@@ -1147,11 +1184,15 @@ impl Model for Handoff {
             Property::always("H3b a gate reopens after a cutover only with the device back", |_, s: &State| {
                 !(s.dropped && s.ap != NONE && s.alive(s.ap as usize) && s.d[s.ap as usize].gp.serving())
             }),
-            Property::always("H3 never stuck: where nothing can move, the gates are open and the device served, or the failure was raised", |m, s: &State| {
+            // Liveness under the named fairness axiom FA-wait-ends: every wait ends (a timeout or an EOF is always enabled for a waiting actor, a
+            // failed reap is reported, a daemon's every `Err` return is `SExit`), so no run stops waiting. Every maximal run reaches a state where
+            // nothing can move and the gates are open and the device is served, or the failure was raised. `eventually`, not `always`: a run
+            // that stops anywhere else, or cycles without arriving, is the counterexample (`order_h3_*` removes the axiom's timeout).
+            Property::eventually("H3 never stuck: where nothing can move, the gates are open and the device served, or the failure was raised", |m, s: &State| {
                 let mut v = vec![];
                 m.actions(s, &mut v);
                 if !v.is_empty() {
-                    return true;
+                    return false;
                 }
                 let live: Vec<usize> = (0..N).filter(|&i| s.alive(i)).collect();
                 if live.is_empty() {

@@ -542,17 +542,9 @@ impl NbdDeviceManager {
         let disconnect = self.disconnect;
         let mut failed: Vec<String> = Vec::new();
 
-        // Remove persisted mapping first — devices are being disconnected.
-        // A map that cannot be removed is a failure of the shutdown (named in its error): a restart would read a map of devices this process
-        // disconnected. `NotFound` is done.
-        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(self.cache_dir.is_some())) {
-            let map = cache_dir.join(DEVICE_MAP_FILE);
-            let removed = remove_map(&map, go);
-            let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-            if let (Some(_failed), Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
-                failed.push(format!("device map {}: {e}", map.display()));
-            }
-        }
+        // Devices whose disconnect is not confirmed (failed for a reason other than "already gone", or the task did not finish): the map is the only
+        // record a restart can reclaim them by, so it stays while any is counted (`map_removal`).
+        let mut unconfirmed: u64 = 0;
 
         for (name, device) in self.devices {
             info!(export = %name, index = device.dev_index, "shutting down nbd kernel device");
@@ -560,11 +552,13 @@ impl NbdDeviceManager {
             let index = device.dev_index;
             let disconnected = match tokio::task::spawn_blocking(move || disconnect(index)).await {
                 Err(e) => {
+                    unconfirmed += 1;
                     failed.push(format!("{name}: task join failed: {e}"));
                     continue;
                 }
                 Ok(Err(e)) if disconnect_means_gone(&e) => false,
                 Ok(Err(e)) => {
+                    unconfirmed += 1;
                     self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     tracing::error!(export = %name, index, error = %e, "nbd netlink disconnect failed during shutdown: the kernel device may still be connected");
                     failed.push(format!("{name}: disconnect of index {index} failed: {e}"));
@@ -574,6 +568,17 @@ impl NbdDeviceManager {
             };
 
             stop_session_of(device.shutdown, device.session_handle, disconnected).await;
+        }
+
+        // Remove the persisted mapping once every device is down. A map that cannot be removed is a failure of the shutdown (named in its error): a
+        // restart would read a map of devices this process disconnected. `NotFound` is done.
+        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(self.cache_dir.is_some(), unconfirmed)) {
+            let map = cache_dir.join(DEVICE_MAP_FILE);
+            let removed = remove_map(&map, go);
+            let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if let (Some(_failed), Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
+                failed.push(format!("device map {}: {e}", map.display()));
+            }
         }
 
         if !failed.is_empty() {
@@ -977,6 +982,24 @@ mod tests {
         assert!(err.to_string().contains("device map"), "{err}");
         let dir = tempfile::tempdir().unwrap();
         manager().with_cache_dir(dir.path().to_path_buf()).shutdown().await.expect("no map is done");
+    }
+
+    /// `mut_nbd_map_removed_with_devices_up`: a shutdown whose disconnect failed keeps the device map (it is the only record a restart reclaims the
+    /// device by); one whose devices are all down removes it.
+    #[tokio::test]
+    async fn an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DEVICE_MAP_FILE), "{\"a\":3}").unwrap();
+        let mut mgr = manager().with_cache_dir(dir.path().to_path_buf());
+        mgr.devices.insert("a".into(), fake(3));
+        mgr.disconnect = eio;
+        mgr.shutdown().await.expect_err("a failed disconnect fails the shutdown");
+        assert!(dir.path().join(DEVICE_MAP_FILE).exists(), "the map of a device that may still be connected stays");
+        let mut mgr = manager().with_cache_dir(dir.path().to_path_buf());
+        mgr.devices.insert("a".into(), fake(3));
+        mgr.disconnect = ok;
+        mgr.shutdown().await.expect("every device is down");
+        assert!(!dir.path().join(DEVICE_MAP_FILE).exists(), "the map of confirmed-down devices is removed");
     }
 
     /// A shutdown whose disconnect fails for a reason other than "already gone" returns it, counted, and still stops every session.

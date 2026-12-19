@@ -32,7 +32,7 @@ mut_bless_publish_unbounded	-	glidefs:a_bless_scratch_publish_that_outlasts_its_
 mut_bless_publish_ungated	-	glidefs:a_bless_scratch_past_its_ttl_does_not_publish	-
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
-mut_cache_loss_today	y	glidefs:a_fresh_cache_over_an_undrained_head_is_refused_until_the_operator_rolls_back+glidefs:an_in_place_fork_on_a_fresh_cache_over_a_foreign_mark_is_refused+glidefs:seize_marked_refuses_an_empty_cache_over_a_foreign_mark+glidefs:a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover+models:h2_a_lost_cache_is_refused_never_served_empty	-
+mut_cache_loss_today	y	kernels+glidefs:a_create_retry_over_a_foreign_mark_is_refused+glidefs:a_fresh_cache_over_an_undrained_head_is_refused_until_the_operator_rolls_back+glidefs:an_in_place_fork_on_a_fresh_cache_over_a_foreign_mark_is_refused+glidefs:seize_marked_refuses_an_empty_cache_over_a_foreign_mark+glidefs:a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover+models:h2_a_lost_cache_is_refused_never_served_empty	-
 mut_clear_keeps_mark	y	kernels	-
 mut_rollback_keeps_mark	y	kernels	-
 mut_rollback_not_counted	y	kernels	-
@@ -75,6 +75,7 @@ mut_compaction_swap_needs_exact_list	y	kernels	-
 mut_corrupt_is_fresh	-	kernels	-
 mut_count_by_deltas	claimed	kernels	GATES-1
 mut_counter_wraps	y	kernels	-
+mut_create_births_no_mark	y	kernels+glidefs:a_blank_create_births_a_head_with_the_writer_mark+models:h2_a_lost_cache_is_refused_never_served_empty	-
 mut_create_conflict_retries	y	kernels	-
 mut_create_retry_adopts_other	y	kernels	-
 mut_create_takes_caller_inc	y	kernels	head_kernel
@@ -284,6 +285,9 @@ mut_n9_flush_ungated	claimed	kernels+models:a_handoff_keeps_one_writer_and_loses
 mut_named_block_reads_zero	-	kernels	-
 mut_nbd_forgets_failed_disconnect	-	glidefs:a_failed_nbd_disconnect_is_retried_and_the_device_is_gone_only_after_it_worked	-
 mut_nbd_shutdown_forgives_map_removal	y	glidefs:an_nbd_shutdown_whose_device_map_cannot_be_removed_fails	-
+mut_tmp_name_unswept	-	kernels	-
+mut_sweep_ignores_lease	y	kernels	-
+mut_nbd_map_removed_with_devices_up	y	glidefs:an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
 mut_new7_today	-	kernels	-
@@ -539,8 +543,11 @@ mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
 mut_image_entry_delete_unconditional	-	glidefs:an_image_entry_registered_after_the_purge_read_is_not_deleted	-
 mut_local_file_any	-	kernels	-
 mut_retired_dirs_include_live	-	kernels	-
+mut_retired_dir_unseen	-	kernels	-
+mut_probe_overwrites	-	kernels	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
+mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-
 mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-
 mut_stray_ignores_in_flight	y	glidefs:a_sweep_leaves_the_tmp_file_a_write_holds	-
 mut_pid_alive_exists_today	-	glidefs:a_pid_whose_proc_entry_cannot_be_statted_reads_alive	-
@@ -555,6 +562,4 @@ mut_h_succ_releases_uncommitted	y	kernels+models:h2_a_successor_without_a_commit
 mut_h_succ_commit_never_opens	y	kernels	-
 mut_h_late_commit_silent	y	kernels+models:h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly	-
 mut_marker_put_any_key	-	glidefs:a_marker_put_cannot_write_another_owners_key	-
-mut_h_incomplete_revival_revived	y	glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
-mut_h_partial_recovery_serves	y	models:h3_a_partial_device_recovery_is_never_served	-
-mut_h_unreaped_finish_ok	y	models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
+mut_h_partial_recovery_serves	y	glidefs:a_takeover_that_recovered_fewer_devices_than_listed_fails+models:h3_a_partial_device_recovery_is_never_served	-

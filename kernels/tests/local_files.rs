@@ -1,6 +1,6 @@
 //! `glidefs_kernels::local_files`: the files the router removes or writes in its cache directory. Each test is red under the mutant its doc names
 //! (`cargo test -p glidefs-kernels --features mut_x --test local_files`).
-use glidefs_kernels::local_files::{LIVE_PACK_INDEX_DIR, LOCAL_FILE_EXTS, own_file, probe_file, retired_dirs};
+use glidefs_kernels::local_files::{LIVE_PACK_INDEX_DIR, LOCAL_FILE_EXTS, own_file, probe_file, probe_name, retired_dir, retired_names, Seen};
 
 /// Red under `mut_local_file_any`: only an export's own files are named; another export's file (a longer name that begins with this one's) and a
 /// near miss are not. Liveness partner: every file the code creates for the export is named.
@@ -20,19 +20,40 @@ fn an_export_owns_its_files_and_no_others() {
     assert!(own_file("vol", "../vol.cache").is_none() && own_file("vol", "vol.cache/../x").is_none());
 }
 
-/// Red under `mut_retired_dirs_include_live`: the live tier's directory is never retired. Liveness partner: the v2 directory is.
+/// Red under `mut_retired_dirs_include_live`: the live tier's directory is never retired, whatever a stat found. Liveness partner: the v2 directory is,
+/// when it is there.
 #[test]
 fn the_live_tier_is_never_retired() {
-    let names: Vec<&str> = retired_dirs().iter().map(|d| d.dir_name()).collect();
-    assert!(!names.contains(&LIVE_PACK_INDEX_DIR), "retired: {names:?}");
-    assert!(names.contains(&"foyer_pack_index_v2"));
+    for seen in [Seen::Absent, Seen::Present, Seen::Unknown] {
+        assert!(retired_dir(LIVE_PACK_INDEX_DIR, seen).is_none(), "the live tier licensed on {seen:?}");
+    }
+    assert!(!retired_names().contains(&LIVE_PACK_INDEX_DIR));
+    assert!(retired_dir("foyer_pack_index_v2", Seen::Present).is_some());
+    assert!(retired_dir("another_dir", Seen::Present).is_none(), "only a retired name is licensed");
+}
+
+/// Red under `mut_retired_dir_unseen`: a directory a stat did not find, or could not examine, is not licensed for removal.
+#[test]
+fn a_retired_dir_is_licensed_only_when_it_is_there() {
+    assert!(retired_dir("foyer_pack_index_v2", Seen::Absent).is_none());
+    assert!(retired_dir("foyer_pack_index_v2", Seen::Unknown).is_none());
+    assert!(retired_dir("foyer_pack_index_v2", Seen::Present).is_some());
 }
 
 /// Red under `mut_readiness_shared_probe`: two probes never share a file, and no probe file is an export's file (an export's name starts alphanumeric).
 #[test]
 fn probes_are_distinct_scratch_files() {
-    let (a, b, c) = (probe_file(7, 0), probe_file(7, 1), probe_file(8, 0));
-    assert!(a.file_name() != b.file_name() && a.file_name() != c.file_name() && b.file_name() != c.file_name());
-    assert!(a.file_name().starts_with('.'), "a dot file is never an export's file");
-    assert!(own_file("", a.file_name()).is_none());
+    let (a, b, c) = (probe_name(7, 0), probe_name(7, 1), probe_name(8, 0));
+    assert!(a != b && a != c && b != c);
+    assert!(a.starts_with('.'), "a dot file is never an export's file");
+    assert!(own_file("", &a).is_none());
+}
+
+/// Red under `mut_probe_overwrites`: a probe is licensed only for a name nothing is at (it never writes over, then removes, a file it did not
+/// create). Liveness partner: an absent name is licensed.
+#[test]
+fn a_probe_is_licensed_only_where_nothing_is() {
+    assert!(probe_file(probe_name(7, 0), Seen::Absent).is_some());
+    assert!(probe_file(probe_name(7, 0), Seen::Present).is_none());
+    assert!(probe_file(probe_name(7, 0), Seen::Unknown).is_none());
 }
