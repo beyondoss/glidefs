@@ -15,13 +15,24 @@ pub(crate) fn now_ms() -> u64 {
         .min(0xFFFF_FFFF_FFFF)
 }
 
-/// A lease's `(token, expires_ms)`; one written by an older version (`{token}` alone) has already expired.
-pub(crate) fn parse_lease(body: &[u8]) -> (u64, u64) {
+/// A lease's `(token, expires_ms)`; one written by an older version (`{token}` alone) has already expired (`expires_ms` 0). Empty or garbled
+/// text is an error, never `(0, 0)`: reading it as an expired lease would let a caller act while a collector may still hold it.
+pub(crate) fn parse_lease(body: &[u8]) -> Result<(u64, u64)> {
     let text = String::from_utf8_lossy(body);
     let mut words = text.split_whitespace();
-    let token = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-    let expires = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
-    (token, expires)
+    let token = words
+        .next()
+        .and_then(|w| w.parse().ok())
+        .with_context(|| format!("collector lease is empty or unparseable: {text:?}"))?;
+    let expires = match words.next() {
+        None => 0,
+        Some(w) => w
+            .parse()
+            .ok()
+            .with_context(|| format!("collector lease expiry is unparseable: {text:?}"))?,
+    };
+    anyhow::ensure!(words.next().is_none(), "collector lease has trailing text: {text:?}");
+    Ok((token, expires))
 }
 
 /// Take the lease at the clock `now_ms`: `(token, expires_ms)`.
@@ -37,7 +48,8 @@ pub(crate) async fn acquire_lease(
         let (prev, opts) = match store.get(&path).await {
             Ok(r) => {
                 let etag = r.meta.e_tag.clone();
-                let (n, _) = parse_lease(&r.bytes().await?);
+                let (n, _) = parse_lease(&r.bytes().await?)
+                    .with_context(|| format!("the lease at {key} is corrupt: delete it once no collector runs"))?;
                 (
                     n.min(u64::MAX - 1),
                     object_store::PutOptions::from(object_store::PutMode::Update(
