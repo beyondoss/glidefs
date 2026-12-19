@@ -152,6 +152,17 @@ mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no ob
 mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { Tok { s: () } } }'; red "a mint that builds the same value on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(has: bool, hot: bool) -> Option<Tok> { if has && !hot { Some(Tok { s: () }) } else { None } }'; red "an Option mint that is a bool echo" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+# a removal go-ahead (MapRemoval) minted from a CONFIG bool beside an observed count (`has_map && unconfirmed == 0`, #390): the bool says a map should exist, the kernel never looked
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { if has_map && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint whose condition reads a config bool beside a count" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(unconfirmed: u64, has_map: bool) -> Option<Tok> { if !has_map { return None; } if unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint that reads a config bool first" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+git checkout -q -- .; git reset -q; git clean -fdq
+# the same decision over an OBSERVATION (a stat's Seen) is green, and so is a bool handed to a decision fn the kernel proves
+mintfix 'pub enum Seen { Absent, Present } pub fn decide(seen: Seen, unconfirmed: u64) -> Option<Tok> { if seen == Seen::Present && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a removal minted from an observed Seen must be green"; exit 1; }; echo "green ok: a mint over an observation"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'fn ok(b: bool, n: u64) -> bool { b && n == 0 } pub fn decide(b: bool, n: u64) -> Option<Tok> { if ok(b, n) { Some(Tok { s: () }) } else { None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a bool handed to a decision fn must be green"; exit 1; }; echo "green ok: a bool handed to a decision fn"
+git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'fn mk() -> Tok { Tok { s: () } } pub fn decide(ok: bool) -> Tok { if ok { mk() } else { mk() } }'; red "a mint that echoes through a helper on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { match ok { true => Tok { s: () }, false => Tok { s: () } } }'; red "a mint that builds the same value in every arm" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 vmint() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\tV\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }

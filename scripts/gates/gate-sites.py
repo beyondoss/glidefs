@@ -249,12 +249,16 @@ def same_value(body, T, helpers=()):  # every construction of the type in a bare
     if helpers: cs += [re.sub(r"\s+", "", m.group(0)) for m in re.finditer(r"(?<![\w:.])(?:" + "|".join(re.escape(h) for h in helpers) + r")\s*\([^()]*\)", body)]
     return len(cs) >= 2 and len(set(cs)) == 1
 CONSTRUCTIVE_OK = {"Debug", "Display", "Drop", "PartialEq", "Eq", "Hash", "PartialOrd", "Ord", "Serialize", "Error", "Send", "Sync"}
-def bool_echo(sig, body):  # an Option/Result-wrapped mint whose Some/Ok is exactly a boolean combination of bool params (`if has_map {Some(T)} else {None}`): the "decision" is the caller's own bool
+def bool_echo(sig, body):  # an Option/Result-wrapped mint whose condition reads a bool PARAMETER (`if has_map {Some(T)} else {None}`, `if has_map && unconfirmed == 0 {..}`): a bool is a fact the caller asserts (a config flag), not a value the kernel was handed to check. Take the observation itself (a stat's `Seen`, a verdict enum, a count) and decide over it
     bools = {n for n, ty in (sig_params(sig) or []) if ty.strip() == "bool"}
     m = re.match(r"\s*if\s+([^{}]*?)\s*\{", body)
     if not m or not bools: return False
-    ids = re.findall(r"[A-Za-z_]\w*", m.group(1))
-    return bool(ids) and all(i in bools for i in ids) and not re.search(r"[^\w\s&|!()]", m.group(1))
+    cond = m.group(1)
+    while True:  # a bool handed to a call (`reapable(pack_gone, ..)`) is that fn's input, the decision there; only a bool the condition reads itself is the echo
+        c2 = re.sub(r"[A-Za-z_][\w:]*!?\s*\([^()]*\)", " ", cond)
+        if c2 == cond: break
+        cond = c2
+    return any(i in bools for i in re.findall(r"[A-Za-z_]\w*", cond))
 def verdict_param(sig, body, verdict_enums):  # a param whose type is a verdict enum and that the body branches on (`match v`, `v == X`, `if let P = v`, `matches!(v, ..)`): the mint echoes the caller's verdict
     for n, ty in sig_params(sig) or []:
         if any(w in verdict_enums for w in re.findall(r"\w+", ty)) and re.search(r"\bmatch\s+\*?\s*" + re.escape(n) + r"\b|\b" + re.escape(n) + r"\s*[!=]=|=\s*\*?" + re.escape(n) + r"\s*\{|\bmatches!\(\s*\*?" + re.escape(n) + r"\b", body): return n
@@ -290,7 +294,7 @@ def mint_check(read, files, PERFT):
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and not re.search(r"\bif\b|\bmatch\b|\?|\bwhile\b|\bfor\b|\belse\b", drop_mutant_arms(body)):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} from its arguments with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it return Option/Result on a check, or delist {T})")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and re.search(r"Option\s*<|Result\s*<", rt) and bool_echo(sig, drop_mutant_arms(body)):
-                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} wrapped in Option/Result on exactly the caller's own bool parameters: the go-ahead is an echo of a caller fact, not a decision over observed state (make it check something it observed, or delist {T})")
+                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} wrapped in Option/Result on the caller's own bool parameter: the go-ahead is an echo of a caller fact (a config flag), not a decision over observed state (take the observation itself: a stat's Seen, a verdict enum, a count; or delist {T})")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and (hv := verdict_param(sig, drop_mutant_arms(body), verdicts.get(T, set()))):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} by branching on `{hv}`, a verdict enum performer-types.txt lists for {T} that the caller hands in: the licence is the caller's decision, not the kernel's (take the facts the deciding fn reads and call it here)")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and same_value(drop_mutant_arms(body), T, {n2 for n2, _i2, _p2, s2, _b2 in kernel_fns(t) if n2 != name and re.search(r"\b" + T + r"\b", ret_type(s2))}):

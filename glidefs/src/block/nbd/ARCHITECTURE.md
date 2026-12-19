@@ -122,7 +122,7 @@ If the server sends an error reply type (`≥ 0x80000000`), `client_handshake()`
 `nbd_devices.json` maps export names to device indices. This file:
 - Is written after each successful `add_device()`
 - Is **not deleted** when the process drops `NbdDeviceManager` (hot reload path)
-- Is **deleted** on `shutdown()` (clean exit path), after every device's disconnect is confirmed: `device_map_kernel::map_removal(has_map, unconfirmed)` licenses the removal only with no device whose disconnect failed (other than "already gone"), because a restart reclaims a possibly-connected device by this map (`thm_a_map_of_a_device_that_may_be_up_is_kept`, red `mut_nbd_map_removed_with_devices_up`); the shutdown then fails naming it
+- Is **deleted** on `shutdown()` (clean exit path), after every device's disconnect is confirmed: `device_map_kernel::map_removal(seen, unconfirmed)` (`seen`: a `stat` of the map taken in `shutdown`, never a config flag) licenses the removal only when the map is not absent and no device's disconnect failed (other than "already gone"), because a restart reclaims a possibly-connected device by this map (`thm_a_map_of_a_device_that_may_be_up_is_kept`, red `mut_nbd_map_removed_with_devices_up`, `mut_nbd_map_removed_unseen`); the shutdown then fails naming it
 - Is silently ignored if missing or corrupted
 
 On `add_device()`, if a persisted index exists:

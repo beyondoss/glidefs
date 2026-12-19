@@ -572,12 +572,15 @@ impl NbdDeviceManager {
 
         // Remove the persisted mapping once every device is down. A map that cannot be removed is a failure of the shutdown (named in its error): a
         // restart would read a map of devices this process disconnected. `NotFound` is done.
-        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(self.cache_dir.is_some(), unconfirmed)) {
+        // The removal is licensed by a `stat` of the map taken here (`map_removal`), never by the fact that a cache directory is configured.
+        if let Some(cache_dir) = &self.cache_dir {
             let map = cache_dir.join(DEVICE_MAP_FILE);
-            let removed = remove_map(&map, go);
-            let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-            if let (Some(_failed), Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
-                failed.push(format!("device map {}: {e}", map.display()));
+            if let Some(go) = map_removal(crate::block::local_seen(&map), unconfirmed) {
+                let removed = remove_map(&map, go);
+                let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                if let (Some(_failed), Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
+                    failed.push(format!("device map {}: {e}", map.display()));
+                }
             }
         }
 
