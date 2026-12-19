@@ -370,6 +370,9 @@ pub open spec fn drain_rank(evs: Seq<TEv>, inc: u128, held: u128) -> nat
         0
     } else if is_the_clear(evs[0], inc, held) {
         1
+    } else if cfg!(feature = "mut_drain_rank_flat") {
+        // Mutation: a write before the clear does not count, so the bound `k` is too small for the writes the drain still needs.
+        1
     } else {
         1 + drain_rank(evs.skip(1), inc, held)
     }
