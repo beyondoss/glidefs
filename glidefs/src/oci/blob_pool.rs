@@ -109,10 +109,9 @@ pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, 
 pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, hexes: &[String], tag: &str) {
     for hex in hexes {
         let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
-        if let Err(e) = store.delete(&marker).await
-            && !matches!(e, object_store::Error::NotFound { .. })
-        {
-            tracing::warn!(error = %e, blob = %hex, "failed to remove a blob's pending-publish marker");
+        // A marker that stays pins its blob while the publisher lives: counted (`glidefs_failloud_total{kind="oci_marker"}`), as `release_layers` does.
+        if let Err(e) = crate::failloud::gone(store.delete(&marker).await) {
+            crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
     }
 }
@@ -237,5 +236,19 @@ mod failloud_tests {
         assert!(count(Leak::OciMarker) > before, "and it is counted");
         fail.heal();
         assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Retry, "healed: the marker goes and the hold retries");
+    }
+
+    /// The publish is over: a marker `release_blobs` cannot remove still pins its blob, so it is counted, not only logged.
+    #[tokio::test]
+    async fn a_marker_that_release_cannot_remove_is_counted() {
+        let fail = Arc::new(DeleteFailing::new("/pending/"));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
+        assert_eq!(hold_blob_for_publish(&store, "oci", "abc", "t", 0, 3).await.unwrap(), Hold::Held);
+        let before = count(Leak::OciMarker);
+        release_blobs(&store, "oci", &["abc".to_string()], "t").await;
+        assert!(count(Leak::OciMarker) > before, "a marker that stayed after the publish is counted");
+        fail.heal();
+        release_blobs(&store, "oci", &["abc".to_string()], "t").await;
+        assert_eq!(count(Leak::OciMarker), before + 1, "a release that removes the marker counts nothing");
     }
 }

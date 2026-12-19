@@ -58,7 +58,7 @@ jobs:
           RUSTFLAGS: "--cfg=io_uring_skip_arch_check --cfg tokio_unstable"
         run: cargo build -p glidefs --profile ci --features glidefs/ublk --bin glidefs --bin ublk_cleanup
       - name: Harness exit-status test
-        run: cd glidefs/tests/crash_replay && python3 -m unittest test_exit
+        run: cd glidefs/tests/crash_replay && python3 -m unittest test_exit test_s3stub
       - name: Crash replay (${{ matrix.s3 }})
         run: |
           set -o pipefail

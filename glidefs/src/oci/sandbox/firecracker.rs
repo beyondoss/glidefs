@@ -149,7 +149,7 @@ impl Sandbox for FirecrackerSandbox {
         let console_text = std::fs::read_to_string(&console).unwrap_or_default();
         // Debug affordance: persist the guest console (scratch is RAII-removed).
         if let Some(dst) = std::env::var_os("GLIDEFS_FC_KEEP_CONSOLE") {
-            let _ = std::fs::write(dst, &console_text);
+            std::fs::write(&dst, &console_text).with_context(|| format!("persist the guest console to {}", dst.to_string_lossy()))?;
         }
         let outcome = outcome_from_console(&console_text, status.success());
         info!(?outcome, "firecracker run complete");
