@@ -8180,8 +8180,8 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
-            cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
+            cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
             router
@@ -8255,7 +8255,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 

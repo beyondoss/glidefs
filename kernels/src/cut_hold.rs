@@ -1,10 +1,11 @@
 //! Cuts of one export are serialised: the owner check of an owned cut, its flush, its marker and its manifest all run under one hold of the
 //! export's `flush_lock`, so two cuts of an export never interleave. `WriteCache::snapshot_owned` (and `flush_to_s3`) take the lock and mint
-//! the one [`CutHold`]; every step of a cut takes `&CutHold` (`owned_cut_view`, `flush_until_no_skips`, `put_cut_marker`,
+//! the one `CutHold`; every step of a cut takes `&CutHold` (`owned_cut_view`, `flush_until_no_skips`, `put_cut_marker`,
 //! `put_cut_manifest`), so a step cannot be called without a hold, and a hold cannot outlive the guard it borrows.
 //!
-//! * [`CutHold`]: the capability. A private field, no `Clone`, `Copy`, `Debug`, `Display`, `Serialize` or `Deref` (FA-rust-privacy): made
-//!   only by [`CutGuard::hold`], which borrows the lock's guard (made only by [`CutLock`]). glidefs's `cut_hold_structure` pin sees every mint and every sink.
+//! * `CutHold`: the capability. A private field, no `Clone`, `Copy`, `Debug`, `Display`, `Serialize` or `Deref` (FA-rust-privacy): made
+//!   only by `CutGuard::hold`, which borrows the lock's guard (made only by `CutLock`). Those three types are tokio-backed, so they live in
+//!   glidefs (`glidefs/src/block/cut_hold.rs`), not here: a kernel crate has no tokio. glidefs's `cut_hold_structure` pin sees every mint and every sink.
 //! * The model below ([`Cuts`], [`cstep`]) is every cut of one export with the lock as `holder`: a cut's steps are enabled only for the
 //!   holder, and the lock is taken only when free. [`inv`] is its inductive invariant.
 //! * [`thm_cuts_of_an_export_never_interleave`]: in every reachable state at most one cut is inside its body (between its owner check
@@ -12,50 +13,7 @@
 //!
 //! Mutation (`scripts/verify-kernels.sh --features mut_cut_steps_skip_the_lock` must go red): a body step is enabled without the hold.
 
-use std::marker::PhantomData;
 use vstd::prelude::*;
-
-/// An export's `flush_lock`: the only thing that makes a [`CutGuard`], so the only thing a [`CutHold`] can come from.
-pub struct CutLock(tokio::sync::Mutex<()>);
-
-/// The held lock: made only by [`CutLock::lock`] / [`CutLock::try_lock`], released when dropped.
-pub struct CutGuard<'g>(#[allow(dead_code)] tokio::sync::MutexGuard<'g, ()>);
-
-impl CutLock {
-    /// A new lock. It stays `pub` because it is called across crates and no visibility reaches both: production builds exactly one per export
-    /// (`WriteCache::open`, `open_fresh_active`: `init.rs`, the `flush_lock` field), and the other callers are the mutants
-    /// (`mut_hop_cut_unlocked`, `mut_owner_check_outside_lock`) and tests/benches of `glidefs` (a separate crate: `cfg(test)` of
-    /// `kernels` does not reach them). A fresh lock cannot make a hold of an export's lock, only of its own, so a hold from `new()` guards nothing else.
-    pub fn new() -> CutLock {
-        CutLock(tokio::sync::Mutex::new(()))
-    }
-    pub async fn lock(&self) -> CutGuard<'_> {
-        CutGuard(self.0.lock().await)
-    }
-    pub fn try_lock(&self) -> Result<CutGuard<'_>, tokio::sync::TryLockError> {
-        self.0.try_lock().map(CutGuard)
-    }
-}
-
-impl Default for CutLock {
-    fn default() -> Self {
-        CutLock::new()
-    }
-}
-
-/// Proof that the holder holds an export's `flush_lock`: made only from a [`CutGuard`] (itself made only by the lock), and valid for as long as
-/// the guard is borrowed. Every step of an owned cut takes `&CutHold`.
-pub struct CutHold<'g> {
-    held: PhantomData<&'g ()>,
-}
-
-impl CutGuard<'_> {
-    /// The one mint: the hold borrows this guard, so it cannot outlive the lock. glidefs's `cut_hold_structure` test pins every call to a place
-    /// that has just taken the lock.
-    pub fn hold(&self) -> CutHold<'_> {
-        CutHold { held: PhantomData }
-    }
-}
 
 verus! {
 

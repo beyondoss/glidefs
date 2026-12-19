@@ -3057,10 +3057,10 @@ mod tests {
         // The source's snapshot 1 names `captured`; the source then wrote `later` (live manifest only); snapshot 2 names `other_snapshot`.
         let mut at_cut = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         at_cut.append_pack(chunk_idx, PackRef::Chunk(captured), None);
-        content_store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 1, at_cut.serialize().unwrap()).await.unwrap();
+        content_store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 1, at_cut.serialize().unwrap()).await.unwrap();
         let mut at_cut_2 = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         at_cut_2.append_pack(chunk_idx, PackRef::Chunk(other_snapshot), None);
-        content_store.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 2, at_cut_2.serialize().unwrap()).await.unwrap();
+        content_store.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "source", 0x7e57u128, 2, at_cut_2.serialize().unwrap()).await.unwrap();
         let mut live = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         live.append_pack(chunk_idx, PackRef::Chunk(captured), None);
         live.append_pack(chunk_idx, PackRef::Chunk(later), None);
@@ -3595,7 +3595,7 @@ mod tests {
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap), None);
         content_store
-            .put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
+            .put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
             .await
             .unwrap();
 
@@ -3941,7 +3941,7 @@ mod tests {
         let mut vm_snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm_snap.append_pack(chunk_idx, PackRef::Chunk(pack_snap_only), None);
         content_store
-            .put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
+            .put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm_snap.serialize().unwrap())
             .await
             .unwrap();
 
@@ -5160,7 +5160,7 @@ mod tests {
         cs.put_chunk_pack(0, pack, vec![0u8; 100]).await.unwrap();
         let mut snap = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         snap.append_pack(0, PackRef::Chunk(pack), None);
-        cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, snap.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, snap.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         inject_dead_pack_for_test(&mut state, 0, pack, Utc::now() - chrono::Duration::hours(48));
         let report = reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
@@ -5202,7 +5202,7 @@ mod tests {
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         vm.append_pack(0, PackRef::Chunk(pack), None);
         cs.put_manifest("vm1", vm.serialize().unwrap(), None).await.unwrap();
-        cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
+        cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "vm1", 0x7e57u128, 1, vm.serialize().unwrap()).await.unwrap();
         let mut state = new_gc_state_for_test();
         reconcile_prefix_for_test(&cs, &mut state, Duration::from_secs(3600), 100, false).await.unwrap();
         let gets = faulty.gets.lock().unwrap().clone();

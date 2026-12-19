@@ -4,6 +4,7 @@ pub mod base_trailer;
 #[allow(unsafe_code)] // Lock-free AtomicPtr page table requires raw pointer ops
 pub mod block_map;
 pub mod cache;
+pub mod cut_hold;
 #[allow(unsafe_code)] // libc::statvfs FFI
 pub mod capacity_monitor;
 pub mod error;
