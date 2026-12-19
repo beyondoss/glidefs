@@ -2084,3 +2084,53 @@ pub proof fn lemma_a_kept_pack_loses_its_mark(in_manifest: bool, in_snapshot: bo
 }
 
 } // verus!
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The marker-then-claims order of a layer or blob writer, as types (the shells `oci::layer_store::hold_layer_for_publish` and
+// `oci::blob_pool::hold_blob_for_publish`). Theorem G's writer step is: PUT the marker, THEN read the claims, THEN `upload_verdict`.
+// `Marked` is what the marker PUT yields and `Marked::verdict` the only way to a verdict, so a writer cannot reach the claims decision
+// without having put its marker first; `Retract` is the only licence to remove the marker, minted by the verdict (a claim stands) or by an
+// unreadable claims listing, so a marker is never removed on any other ground.
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The writer's marker PUT landed (what `Marked::landed` is called with the result of).
+#[derive(Debug)]
+pub struct Marked(());
+
+/// Licence to remove the writer's marker: a claim stands (the writer retries or gives up) or the claims could not be read.
+#[derive(Debug)]
+#[must_use = "a Retract licenses removing the marker; dropping it strands the marker"]
+pub struct Retract(());
+
+/// What the claims decided for a writer that holds its marker.
+#[derive(Debug)]
+pub enum Held {
+    /// No claim stands: the marker stays until the descriptor or manifests naming the blob are written.
+    Proceed,
+    /// A claim stands and tries remain: remove the marker, then hold again.
+    Retry(Retract),
+    /// A claim stands and no tries remain: remove the marker, then fail.
+    GiveUp(Retract),
+}
+
+impl Marked {
+    /// The marker PUT succeeded. Call it with the PUT's `Ok` only.
+    pub fn landed(put_ok: ()) -> Marked {
+        let () = put_ok;
+        Marked(())
+    }
+
+    /// Theorem G's writer verdict ([`upload_verdict`]) on the claims read after the marker.
+    pub fn verdict(self, claim: Slot, attempt: u32, max: u32) -> Held {
+        match upload_verdict(claim, attempt, max) {
+            UploadVerdict::Proceed => Held::Proceed,
+            UploadVerdict::FreshId => Held::Retry(Retract(())),
+            UploadVerdict::GiveUp => Held::GiveUp(Retract(())),
+        }
+    }
+
+    /// The claims could not be read: nothing is known, so the marker goes.
+    pub fn claims_unreadable(self) -> Retract {
+        Retract(())
+    }
+}

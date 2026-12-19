@@ -441,3 +441,34 @@ pub proof fn lemma_removable_iff_no_mount_below(t: Seq<u8>, mounts: Seq<Seq<u8>>
 }
 
 } // verus!
+
+/// A path the kernel licensed for removal, and the only thing the profile run's remover takes. It has no public constructor but the two
+/// below, each of which asks the proven decision: [`Removal::entry`] ([`confined`]: the path is the scratch root or below it, on a component
+/// boundary) and [`Removal::tree`] ([`tree_removable`]: no mount of the table is at or under the tree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal {
+    path: Vec<u8>,
+}
+
+impl Removal {
+    /// `parent/name` for a whiteout or an opaque directory's entry, where `parent` is the resolved (canonical) directory part and `name` one
+    /// plain component (non-empty, no `/`, not `.` or `..`). `None` unless the joined path is below `root`.
+    pub fn entry(root: &[u8], parent: &[u8], name: &[u8]) -> Option<Removal> {
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+            return None;
+        }
+        let mut path = parent.to_vec();
+        path.push(b'/');
+        path.extend_from_slice(name);
+        if confined(root, &path) { Some(Removal { path }) } else { None }
+    }
+
+    /// The scratch tree `t` itself, once no mount of `mounts` is at or under it.
+    pub fn tree(t: &[u8], mounts: &[Vec<u8>]) -> Option<Removal> {
+        if tree_removable(t, mounts) { Some(Removal { path: t.to_vec() }) } else { None }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.path
+    }
+}
