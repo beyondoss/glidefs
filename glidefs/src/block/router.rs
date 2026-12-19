@@ -4886,55 +4886,6 @@ impl ExportRouter {
         paths
     }
 
-    /// Shutdown all device managers (full shutdown — disconnects kernel devices).
-    ///
-    /// For hot reload, do NOT call this. Let the process exit so devices stay
-    /// alive and the new process can reconfigure them. `hot_reload` is the caller's fact that the next process reclaims the NBD devices
-    /// through their map: the map is then left in place.
-    pub async fn shutdown_devices(&self, hot_reload: bool) -> Result<(), RouterError> {
-        #[cfg(target_os = "linux")]
-        {
-            info!("Shutting down NBD kernel devices...");
-            let nbd = {
-                let mut guard = self.nbd_devices.lock().await;
-                let replacement = crate::block::nbd::NbdDeviceManager::new()
-                    .with_cache_dir(self.cache_dir.clone());
-                std::mem::replace(&mut *guard, replacement)
-            };
-            let mut failed: Vec<String> = Vec::new();
-            #[cfg(any(test, feature = "test-utils"))]
-            let nbd_result = if self.device_fault.load(Ordering::Relaxed) { Err(anyhow::anyhow!("injected device fault")) } else { nbd.shutdown(hot_reload).await };
-            #[cfg(not(any(test, feature = "test-utils")))]
-            let nbd_result = nbd.shutdown(hot_reload).await;
-            if let Err(e) = nbd_result {
-                error!("NBD device shutdown failed: {}", e);
-                failed.push(format!("nbd: {e}"));
-            }
-
-            #[cfg(feature = "ublk")]
-            {
-                info!("Shutting down ublk devices...");
-                let ublk = match self.take_ublk_server_idle().await {
-                    Ok(u) => u,
-                    Err(e) => {
-                        error!("ublk device shutdown refused: {e}");
-                        return Err(e);
-                    }
-                };
-                let ublk_result = ublk.shutdown().await;
-                if let Err(e) = ublk_result {
-                    error!("ublk device shutdown failed: {}", e);
-                    failed.push(format!("ublk: {e}"));
-                }
-            }
-            // Reported done only when no manager failed (`device_teardown::shutdown_done`): a device that is still up is the caller's to know.
-            if !glidefs_kernels::device_teardown::shutdown_done(failed.len() as u64) {
-                return Err(RouterError::Io(std::io::Error::other(format!("device shutdown incomplete: {}", failed.join("; ")))));
-            }
-        }
-        Ok(())
-    }
-
     /// Recover QUIESCED ublk devices left by a previous daemon crash.
     ///
     /// Scans `/sys/class/ublk-char/` for glidefs-owned devices in QUIESCED
@@ -7654,19 +7605,6 @@ mod tests {
         router.ublk_teardown_settled("u", |_| false).expect("the record was dropped");
     }
 
-    /// `device_teardown::shutdown_done` (`mut_shutdown_devices_swallows`): a device manager that failed to shut down is returned, never `Ok`.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_failed_device_shutdown_is_returned() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-        router.device_fault.store(true, Ordering::Relaxed);
-        let err = router.shutdown_devices(false).await.expect_err("a failed manager is not reported done");
-        assert!(err.to_string().contains("nbd"), "the error names the manager: {err}");
-        router.device_fault.store(false, Ordering::Relaxed);
-        router.shutdown_devices(false).await.expect("a shutdown with nothing failing is done");
-    }
-
     #[tokio::test]
     async fn live_purge_holds_name_during_store_cleanup_and_releases_it_on_cancellation() {
         let dir = TempDir::new().unwrap();
@@ -10021,16 +9959,6 @@ mod tests {
         // Transport should be preserved
         let exports = router.list_exports().await;
         assert_eq!(exports[0].transport, "nbd");
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_devices_is_idempotent() {
-        let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
-
-        // Shutdown devices with nothing registered — should be a no-op
-        router.shutdown_devices(false).await.unwrap();
-        router.shutdown_devices(false).await.unwrap();
     }
 
     // =========================================================================

@@ -25,14 +25,14 @@
 //!   process owns it, and true only for the map's own temporary name. It decides over three facts the shell reads (name shape, a pid probe, the
 //!   in-process registry); it does not prove the probe or the registry true (shell code, tested in `device_map::tests`), and a reused pid keeps a file.
 //! * [`thm_a_map_that_could_not_be_removed_fails_the_shutdown`]: `removal_verdict` is `Some` only when the map was neither removed nor absent.
-//!   `map_removal` is `Some` exactly when there is a map and the caller's `hot_reload` fact is false (`ensures` clause; the tests drive both facts).
+//!   `map_removal` is `Some` exactly when the manager has a map (`ensures` clause).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail):
 //! `mut_flush_unwritten` (a change is covered before any write: `device_map::tests::a_flush_waits_for_the_file_write`),
 //! `mut_writer_stops_early` (the writer stops while the newest change is past the last write:
 //! `device_map::tests::a_change_that_arrives_during_a_write_is_written_too`),
 //! `mut_failed_write_marked_written` (a failed write advances `written`: `tests/device_kernels.rs::dm3_...`,
-//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_stray_ignores_in_flight` / `mut_stray_ignores_other_process` (a write of this process, a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_map_removed_on_hot_reload`, `mut_nbd_shutdown_forgives_map_removal`, `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
+//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_stray_ignores_in_flight` / `mut_stray_ignores_other_process` (a write of this process, a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_nbd_shutdown_forgives_map_removal`, `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
 //! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
 
 use vstd::prelude::*;
@@ -232,25 +232,11 @@ pub struct MapRemoval {
     seal: (),
 }
 
-/// `Some` exactly when the manager has a map (`has_map`) and this is not a hot reload (`hot_reload`): a restart would read a map of devices this
-/// process took down. A hot reload leaves the map for the next process to reclaim the live devices.
-#[cfg(not(feature = "mut_map_removed_on_hot_reload"))]
-pub fn map_removal(has_map: bool, hot_reload: bool) -> (r: Option<MapRemoval>)
+/// `Some` exactly when the manager has a map (`has_map`): a restart would read a map of devices this process took down. (A hot reload never reaches
+/// a full shutdown: the process exits and the next one reclaims the devices through the map.)
+pub fn map_removal(has_map: bool) -> (r: Option<MapRemoval>)
     ensures
-        r.is_some() <==> (has_map && !hot_reload),
-{
-    if has_map && !hot_reload {
-        Some(MapRemoval { seal: () })
-    } else {
-        None
-    }
-}
-
-/// Mutation: the map is removed on a hot reload too (the next process would lose the devices it should reclaim).
-#[cfg(feature = "mut_map_removed_on_hot_reload")]
-pub fn map_removal(has_map: bool, hot_reload: bool) -> (r: Option<MapRemoval>)
-    ensures
-        r.is_some() <==> (has_map && !hot_reload),
+        r.is_some() <==> has_map,
 {
     if has_map {
         Some(MapRemoval { seal: () })

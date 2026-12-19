@@ -98,10 +98,27 @@ fn dir_of(path: &Path) -> &Path {
     }
 }
 
-/// Whether process `pid` is alive in this pid namespace: `/proc/<pid>` exists. Without a readable `/proc` nothing can be told, so every pid reads
-/// as alive (files kept). A reused pid also reads as alive: a stray file is kept (a leak), never a live write's file removed.
+/// Whether process `pid` is alive in this pid namespace, by `stat` of `/proc/<pid>`. Only `NotFound` says it is gone: any other answer (`EACCES`
+/// under `hidepid`, an I/O error) cannot say, so the pid reads as alive and its file is kept. Without a readable `/proc` (`/proc/self` does not
+/// stat) nothing can be told either, so every pid reads as alive. A reused pid also reads as alive: a stray file is kept (a leak), never a live
+/// write's file removed.
 fn pid_alive(pid: u32) -> bool {
-    !Path::new("/proc/self").exists() || Path::new(&format!("/proc/{pid}")).exists()
+    pid_alive_with(pid, |p| std::fs::metadata(p).map(|_| ()))
+}
+
+/// [`pid_alive`] with the `stat` given (tests inject the errors `/proc` can answer).
+fn pid_alive_with(pid: u32, stat: impl Fn(&Path) -> std::io::Result<()>) -> bool {
+    if let Err(_no_proc) = stat(Path::new("/proc/self")) {
+        return true;
+    }
+    match stat(Path::new(&format!("/proc/{pid}"))) {
+        Ok(()) => true,
+        Err(e) if cfg!(feature = "mut_pid_alive_exists_today") => {
+            let _ = e;
+            false // `Path::exists()`: every stat error reads as gone
+        }
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The pid in a temporary file's name `<map>.<pid>.<n>.tmp` (`prefix` is `<map>.`), or `None` when the name is not of that shape.
@@ -554,6 +571,23 @@ mod tests {
         drop(guard);
         remove_stray_tmps_with(&path, &AtomicU64::new(0), |_| false);
         assert!(!held.exists(), "a file no write holds is stray");
+    }
+
+    /// `mut_pid_alive_exists_today`: only `NotFound` on `/proc/<pid>` says the owner is gone; a stat that fails otherwise (`EACCES` under `hidepid`)
+    /// reads it alive, so its in-flight file is kept.
+    #[test]
+    fn a_pid_whose_proc_entry_cannot_be_statted_reads_alive() {
+        use std::io::{Error, ErrorKind};
+        let stat = |err: Option<ErrorKind>| move |p: &Path| match err {
+            Some(k) if p != Path::new("/proc/self") => Err(Error::from(k)),
+            _ => Ok(()),
+        };
+        assert!(pid_alive_with(7, stat(None)), "present");
+        assert!(!pid_alive_with(7, stat(Some(ErrorKind::NotFound))), "gone");
+        assert!(pid_alive_with(7, stat(Some(ErrorKind::PermissionDenied))), "hidepid: cannot tell, keep");
+        assert!(pid_alive_with(7, stat(Some(ErrorKind::Other))), "I/O error: cannot tell, keep");
+        assert!(pid_alive_with(7, |_| Err(Error::from(ErrorKind::NotFound))), "no /proc at all: every pid reads alive");
+        assert!(pid_alive(std::process::id()), "this process is alive");
     }
 
     /// `mut_stray_ignores_other_process`: during a handoff the predecessor (a second process, its pid alive) is mid-write while the successor's
