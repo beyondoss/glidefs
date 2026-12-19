@@ -341,7 +341,7 @@ pub struct Cfg {
     /// leaves it waiting for good. H3 must be red (`order_h3_*`): it is how the property is shown not to be vacuous.
     pub no_alive_timeout: bool,
     /// Over-approximation of production, never set by a protocol test: the COMMIT send may return an error after the datagram was delivered.
-    /// Production relies on SEQPACKET atomicity (`send` on a connected SOCK_SEQPACKET queues the whole datagram or fails with nothing queued,
+    /// Production relies on the named axiom E-seqpacket-atomic (`models/ARCHITECTURE.md`; `send` on a connected SOCK_SEQPACKET queues the whole datagram or fails with nothing queued,
     /// `predecessor.rs::send_one`), so the step cannot happen; the model takes it anyway to show what that reliance protects.
     pub commit_err_after_delivery: bool,
     /// Directories that may be lost (bug 22), and clean drains of the serving daemon.
@@ -629,7 +629,10 @@ impl Model for Handoff {
                 }
             }
         }
-        // the predecessor
+        // the predecessor. `pp == Idle` is production's `handoff_in_progress.try_lock_owned()` (`cli/server.rs:688`, SIGHUP; `:894`, the control
+        // socket), held for the whole `dispatch_handoff` and dropped after it; `can_hand_off` is the serve loop itself (it runs only in a daemon
+        // that serves: `Cold`/`Serving`, listeners up; a `NotServed` or `Succeeded` outcome breaks the loop, `server.rs:690`/`:703`). `attempts` and
+        // `first_unborn` are the model's resource bounds, not guards of production.
         if s.pp == Pp::Idle && s.attempts < c.attempts && s.first_unborn().is_some() {
             // The operator (SIGHUP, `glidefs handoff`) reaches any daemon that serves; which one is the environment's choice.
             for i in 0..N {
@@ -800,8 +803,11 @@ impl Model for Handoff {
             }
             Act::PackEnd(i) => {
                 let i = i as usize;
-                // The head CAS is conditioned on the version the daemon holds (`commit_cond`, the kernel's `Checked::cond`); the store applies it only
-                // while that is the stored version (the If-Match compare is the store's: the environment). A stale holder commits nothing.
+                // The head CAS is conditioned on the version the daemon holds (`commit_cond`, the kernel's `Checked::cond`; it echoes the writer's own
+                // view `man + 1` by construction, the kernel decides only WHICH version a commit is conditioned on). The compare against the stored
+                // version is ENVIRONMENT, not a restated decision: production's is the metadata store's `put_if` (If-Match on the etag,
+                // `glidefs/src/head.rs:384`), which returns `Cas::Precondition` (`Refused`) and decides nothing in any kernel; the model's store takes
+                // the same step. A stale holder commits nothing.
                 if commit_cond(s.d[i].man) == u64::from(s.head) + 1 {
                     n.head = s.d[i].app;
                     n.d[i].man = s.d[i].app;
