@@ -197,6 +197,61 @@ pub fn claim_loc(op: Op, loc: Loc) -> (l: Loc)
     }
 }
 
+/// The claim holds the name `Closing` for the sweep that follows (a teardown, or a purge's S3 sweep): built only by [`hold`]. The store sweep
+/// (`ExportRouter::purge_s3_state`, reached from `remove_export` and `purge_absent_export`) takes it, so none runs on a name this claim did not hold.
+/// A private field, no derive: nothing else builds one.
+#[allow(dead_code)] // the private `seal` is the guarantee: nothing else builds one, and nothing reads it
+pub struct SweepHeld {
+    seal: (),
+}
+
+/// Whether the claim `claim_action` answered `act` leaves the name `Closing`: a resume and a dropped strand always (`claim_export` inserts `Closing`),
+/// a drain or an admitted purge when the export left the map (`removed`) or the name was absent and [`claim_loc_spec`] holds it `Closing`. A detach of
+/// an absent name, a refusal and a `Done` hold nothing.
+pub open spec fn hold_spec(op: Op, act: Act, removed: bool) -> bool {
+    if cfg!(feature = "mut_c2_hold_any") {
+        true
+    } else {
+        match act {
+            Act::Resume | Act::DropStrand => true,
+            Act::Drain | Act::Proceed => removed || claim_loc_spec(op, Loc::Absent) == Loc::Closing,
+            Act::Done | Act::Refuse => false,
+        }
+    }
+}
+
+/// `Some` exactly when [`hold_spec`]: the only way to a [`SweepHeld`].
+///
+/// Mutation: `mut_c2_hold_any` mints one for every answer.
+pub fn hold(op: Op, act: Act, removed: bool) -> (r: Option<SweepHeld>)
+    ensures
+        r.is_some() == hold_spec(op, act, removed),
+{
+    if cfg!(feature = "mut_c2_hold_any") {
+        return Some(SweepHeld { seal: () });
+    }
+    match act {
+        Act::Resume | Act::DropStrand => Some(SweepHeld { seal: () }),
+        Act::Drain | Act::Proceed => if removed || matches!(claim_loc(op, Loc::Absent), Loc::Closing) { Some(SweepHeld { seal: () }) } else { None },
+        Act::Done | Act::Refuse => None,
+    }
+}
+
+/// A refusal and a `Done` never hold the name; a purge that finds nothing to drain holds it (the sweep's claim), a detach that finds nothing does not.
+pub proof fn thm_only_an_admitted_claim_holds_the_name(op: Op, loc: Loc, held: bool, removed: bool)
+    ensures
+        claim_action_spec(op, loc, held) is Refuse ==> !hold_spec(op, claim_action_spec(op, loc, held), removed),
+        claim_action_spec(op, loc, held) is Done ==> !hold_spec(op, claim_action_spec(op, loc, held), removed),
+{
+}
+
+/// Liveness partner: a purge of an absent name is admitted and holds it (so its sweep has a [`SweepHeld`] to take).
+pub proof fn lemma_a_purge_of_an_absent_name_holds_it()
+    ensures
+        hold_spec(Op::Purge, claim_action_spec(Op::Purge, Loc::Absent, false), false),
+{
+}
+
 /// Whether the teardown may close the cache (unwrap it and save its metadata, which consumes it): `retain` is a detach (its state is kept
 /// when something is owed), as against a process shutdown, which closes whatever it holds. A detach closes only a cache that owes nothing.
 pub open spec fn may_close_spec(remaining: u64, retain: bool) -> bool {

@@ -28,6 +28,22 @@ impl CondDelete for StoreCondDelete {
     }
 }
 
+/// `mut_image_entry_delete_unconditional`: origin/main's unconditional DELETE of an image entry (`self.object_store.delete(..)`, `NotFound` is done):
+/// the version asked for is ignored.
+#[cfg(feature = "mut_image_entry_delete_unconditional")]
+pub struct UnconditionalDelete(pub Arc<dyn ObjectStore>);
+
+#[cfg(feature = "mut_image_entry_delete_unconditional")]
+#[async_trait]
+impl CondDelete for UnconditionalDelete {
+    async fn delete_if_match(&self, key: &Path, _etag: &str) -> std::result::Result<bool, String> {
+        match self.0.delete(key).await {
+            Ok(()) | Err(Error::NotFound { .. }) => Ok(true),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 /// A DynamoDB-shaped in-memory [`MetaStore`](super::MetaStore): the item is `(ver, bytes)`, the etag is `ver`, and nothing touches an object store.
 /// Tests that run the data path on it prove where heads land (`keys`).
 #[derive(Default)]
