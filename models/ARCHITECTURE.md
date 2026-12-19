@@ -71,6 +71,7 @@ handoff reads the store at one point (the takeover's manifest read) and the head
 | H1b | a live successor past PREDS_DEAD (replaying, recovered, waiting for COMMIT) is the only daemon admitting a write or a PUT (its replay writes the shared files; since FINDING-1 the successor itself admits none before COMMIT, so H1 alone no longer sees a predecessor reopened beside an unreaped successor) |
 | H2a | no append is made from a view that lacks an earlier append, and every writer has applied every acknowledged write; a power loss owes only what a FLUSH covered |
 | H2b | a writer holds the store's head: the manifest it serves is current |
+| H4 | the writer mark (bug 22): a writer's directory owns the head's mark. An attach decides through `cache_loss::attach_verdict` and sets the mark in `head_kernel::step_fresh` (Seize), a drain that published everything clears it (Clear), a lost directory (`DiskLoss`: every process and byte not published) makes the cold open refused and loud, never served empty (H2a sees `mut_cache_loss_today`, which is main: no mark, red); a handoff successor shares the directory, so its attach is `Replay` and the mark stays. Steps `DiskLoss`, `Drain` |
 | H3 | where nothing can move, every live daemon's gates are open and the device is served, or the failure was raised (`NotServed`), or the daemons and restarts are spent |
 | H3b | a gate reopens after the cutover only with the device back |
 
