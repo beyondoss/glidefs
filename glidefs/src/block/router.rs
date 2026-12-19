@@ -10801,17 +10801,18 @@ mod tests {
         other.create_export(test_export_config("landed"), false, None, None).await.unwrap();
         let got = other.get_handler("landed").await.unwrap().read(0, 4096).await.unwrap();
         assert_eq!(&got[..4], &[0xCD; 4], "the block written before the detach is in the store for the next attach");
-        // A clean detach of the volume the second node attached adds no head version.
+        // A clean detach of the volume the second node attached adds no commit (`published`): the writer mark's own writes (the attach's seize, the
+        // drain's clear) move `ver`, not the chain of commits.
         let head = |r: &ExportRouter| {
             let cs = Arc::clone(&r.exports.get("landed").unwrap().value().content_store);
-            async move { cs.heads().unwrap().read("landed").await.unwrap().unwrap().head().ver }
+            async move { cs.heads().unwrap().read("landed").await.unwrap().unwrap().head().published }
         };
         let before = head(&other).await;
         other.detach_export("landed").await.unwrap();
         let temp3 = TempDir::new().unwrap();
         let third = create_test_router_on(&temp3, store.clone()).await;
         third.create_export(test_export_config("landed"), false, None, None).await.unwrap();
-        assert_eq!(head(&third).await, before, "a clean detach wrote no head version");
+        assert_eq!(head(&third).await, before, "a clean detach committed nothing");
     }
 
     /// A holder of the cache (a handoff clone, a snapshot, a bless) outlives the teardown's wait: the detach is owed, not reported, and the retry

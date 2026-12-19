@@ -19,6 +19,7 @@
 //! Mutation (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cache_loss_today` is main before this module: the open path reads no
 //! mark (every verdict is `Proceed`) and sets none (`mark_to_set` is `0`, so no `.attach` is written and no head gains a mark).
 
+#[allow(unused_imports)] // used inside `verus!` only: a build without Verus strips the proofs that name them
 use crate::head_kernel::{self as hk, Head, FreshEvent};
 use vstd::prelude::*;
 

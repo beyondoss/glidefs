@@ -1182,6 +1182,11 @@ impl HeadHandle {
     /// adopted, otherwise the next commit rebases over it. The caller has just drained (`detach::drained`): it clears nothing while a block is dirty.
     pub async fn clear_mark(&self, held: u128) -> Result<()> {
         let mut st = self.st.lock().await;
+        // The version this writer owns holds no mark, and only this writer sets one (a newer holder fences it, a rollback needs a mark to act on): there is
+        // nothing to clear and no head to read. A volume born or attached with no mark detaches with no request.
+        if st.v_own.head().mark == 0 {
+            return Ok(());
+        }
         let mut tries = 0u32;
         loop {
             let io = Io::new(&*self.store, &self.key, vec![], Body::default());

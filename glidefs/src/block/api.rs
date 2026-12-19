@@ -3450,7 +3450,7 @@ mod tests {
     /// byte for byte the same): a change to a field is red here and there.
     #[test]
     fn the_heads_response_wire_shape_is_pinned() {
-        const FIXTURE: &str = r#"{"heads":[{"name":"vm-1","inc":"000000000000000000000000000000ab","ver":7,"life":"live","holder":"1:7","class":"instance","written":true}]}"#;
+        const FIXTURE: &str = r#"{"heads":[{"name":"vm-1","inc":"000000000000000000000000000000ab","ver":7,"life":"live","holder":"1:7","class":"instance","written":true,"rollbacks":0}]}"#;
         let parsed: HeadsResponse = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), FIXTURE);
     }
@@ -5818,6 +5818,8 @@ mod tests {
     /// The tag is one GET dearer (`HeadHandle::holds`: it reads the stored head to refuse a fenced holder's tag, `a_fenced_holders_tag_is_refused_409_and_writes_nothing`).
     /// T1.9 (the base's manifest inside its entry) moved "create from a base" and "ephemeral: create from a base" from GET 2 to GET 1: the entry is the one read
     /// (with the boot-set's prefetch line a create from a base is 2 GETs, the design's R2).
+    /// Reattach from the tag is one PUT dearer (bug 22): the attach's seize carries the writer mark (`FreshEvent::Seize { mark }`), where an equal token from
+    /// the same holder used to write nothing. A detach of a head with no mark costs no request (`HeadHandle::clear_mark` reads the version it owns).
     const BUDGET_WARM: &[(&str, Reqs)] = &[
         ("create from a base", (1, 0, 1, 0, 0, 0)),
         ("create: boot prefetch", (1, 0, 0, 0, 0, 0)),
@@ -5829,7 +5831,7 @@ mod tests {
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
-        ("churn: reattach from the tag", (1, 0, 0, 0, 0, 0)),
+        ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
@@ -5844,7 +5846,7 @@ mod tests {
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
         ("detach clean: retaining delete", (0, 0, 0, 0, 0, 0)),
-        ("churn: reattach from the tag", (1, 0, 0, 0, 0, 0)),
+        ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
     ];
