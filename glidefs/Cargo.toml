@@ -215,6 +215,12 @@ mut_batch_drops_a_decision = ["glidefs-kernels/mut_batch_drops_a_decision"]
 mut_clear_claim_after_failed_delete = ["glidefs-kernels/mut_clear_claim_after_failed_delete"]
 # Origin's layered bless and layer collection: no marker, no claim, no second read (glidefs only).
 mut_g14_today = []
+# Profiling goes on without /proc, /dev or /sys when their mkdir or bind failed.
+mut_boot_capture_skips_failed_bind_today = []
+# A stat error other than NotFound on a tree to remove reads as already gone.
+mut_remove_tree_stat_error_is_gone_today = []
+# A layered bless that fails keeps the markers it held (they pin their layers until an operator clears layer-pending/).
+mut_layer_marker_kept_on_error_today = []
 mut_gc_claim_delete_uncounted = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
