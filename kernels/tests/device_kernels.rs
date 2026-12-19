@@ -162,10 +162,10 @@ fn dv15_a_failed_cache_write_gives_its_claims_back() {
 
 #[test]
 fn a_release_gives_back_only_its_own_claim() {
-    use glidefs_kernels::claim_kernel::{Release, release_verdict};
-    assert_eq!(release_verdict(Some(7), 7), Release::Yes);
-    assert_eq!(release_verdict(Some(8), 7), Release::No);
-    assert_eq!(release_verdict(None, 7), Release::No);
+    use glidefs_kernels::claim_kernel::{GiveBack, release_verdict};
+    assert_eq!(release_verdict(Some(7), 7), GiveBack::Yes);
+    assert_eq!(release_verdict(Some(8), 7), GiveBack::No);
+    assert_eq!(release_verdict(None, 7), GiveBack::No);
 }
 
 #[test]
@@ -342,18 +342,17 @@ fn dm3_a_failed_write_marks_nothing_written() {
 fn dm4_a_file_that_does_not_parse_is_quarantined() {
     assert_eq!(load_verdict(true, false), Load::Fresh);
     assert_eq!(load_verdict(false, true), Load::Use);
-    assert_eq!(load_verdict(false, false), Load::Quarantine);
+    assert!(matches!(load_verdict(false, false), Load::Quarantine(_)));
 }
 
-/// The go-ahead types are built only by the kernel's decision: `quarantine_of` names a `SetAside` for `Quarantine` alone, `del_command` carries the
+/// The go-ahead types are built only by the kernel's decision: `load_verdict` carries a `SetAside` in `Quarantine` alone, `del_command` carries the
 /// mode `del_mode` picks. Red under `mut_corrupt_is_fresh` (no `Quarantine` verdict, no go-ahead) and `mut_del_mode_ignores_support`.
 #[test]
 fn the_go_ahead_types_follow_the_kernels_verdict() {
-    use glidefs_kernels::device_map_kernel::quarantine_of;
     use glidefs_kernels::ublk_admit_kernel::{del_command, DelMode};
-    assert!(quarantine_of(load_verdict(false, false)).is_some(), "an unusable file is set aside");
-    assert!(quarantine_of(load_verdict(true, false)).is_none());
-    assert!(quarantine_of(load_verdict(false, true)).is_none());
+    assert!(matches!(load_verdict(false, false), Load::Quarantine(_)), "an unusable file is set aside");
+    assert!(!matches!(load_verdict(true, false), Load::Quarantine(_)));
+    assert!(!matches!(load_verdict(false, true), Load::Quarantine(_)));
     assert_eq!(del_command(true).mode(), DelMode::Async);
     assert_eq!(del_command(false).mode(), DelMode::Sync);
 }

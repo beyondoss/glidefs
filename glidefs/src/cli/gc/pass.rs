@@ -193,7 +193,7 @@ impl Io<'_> {
             Next::Get { key } => self.get(key).await,
             Next::Head { key } => self.head(key).await,
             Next::PairCheck => self.pair_check().await,
-            Next::Delete { kind, keys } => self.delete(kind, keys).await,
+            n @ Next::Delete { .. } => self.delete(n).await,
             Next::Done { .. } | Next::NoVerdict { .. } => unreachable!("the loop ends at Done and NoVerdict"),
         }
     }
@@ -400,7 +400,8 @@ impl Io<'_> {
         }
     }
 
-    async fn delete(&self, kind: DelKind, keys: Vec<Vec<u8>>) -> Obs {
+    async fn delete(&self, next: Next) -> Obs {
+        let Next::Delete { kind, keys } = next else { unreachable!("delete is called with the kernel's Delete") };
         let data = !matches!(kind, DelKind::Stale | DelKind::Record);
         let mut failed: Vec<Vec<u8>> = Vec::new();
         let mut send: Vec<Vec<u8>> = Vec::new();

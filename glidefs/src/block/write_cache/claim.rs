@@ -37,7 +37,7 @@
 use super::inner::{CacheInner, ClaimToken};
 use super::WriteCache;
 use crate::block::state::Active;
-use glidefs_kernels::claim_kernel::{Fate, Release, cache_write_fate, release_verdict, zc_write_fate};
+use glidefs_kernels::claim_kernel::{Fate, GiveBack, cache_write_fate, release_verdict, zc_write_fate};
 use std::sync::Arc;
 
 /// Proof that the holder is a [`ClaimSet`]: required to make a block CLEAN. Constructible only in this module.
@@ -231,7 +231,7 @@ impl Drop for ClaimSet {
                 continue;
             }
             // Give the block back only if this set's CLEAN is still the live one.
-            if release_verdict(live, owner) == Release::Yes {
+            if release_verdict(live, owner) == GiveBack::Yes {
                 self.inner.state_map.drop_clean(idx);
                 owners.remove(&idx);
             }

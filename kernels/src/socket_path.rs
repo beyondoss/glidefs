@@ -25,18 +25,27 @@ pub enum Seen {
     OtherFile,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What to do with the file at the path. `RemoveAndBind` carries the go-ahead to unlink it ([`RemoveStale`]): the verdict IS the licence, so no
+/// removal exists unless [`path_verdict`] read a stale socket (not `Clone` or `Copy`: one verdict licenses one unlink).
+#[derive(Debug, PartialEq, Eq)]
 pub enum PathAct {
     Bind,
-    RemoveAndBind,
+    RemoveAndBind(RemoveStale),
     Refuse,
 }
 
+/// The go-ahead to unlink a stale socket: built only inside this file, as the payload of `PathAct::RemoveAndBind` (no `Clone`, no `Copy`, no
+/// constructor outside it).
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemoveStale {
+    seal: (),
+}
+
 #[cfg(not(feature = "mut_socket_removes_anything"))]
-pub open spec fn path_spec(s: Seen) -> PathAct {
+pub closed spec fn path_spec(s: Seen) -> PathAct {
     match s {
         Seen::Nothing => PathAct::Bind,
-        Seen::StaleSocket => PathAct::RemoveAndBind,
+        Seen::StaleSocket => PathAct::RemoveAndBind(RemoveStale { seal: () }),
         Seen::LiveSocket => PathAct::Refuse,
         Seen::OtherFile => PathAct::Refuse,
     }
@@ -44,10 +53,10 @@ pub open spec fn path_spec(s: Seen) -> PathAct {
 
 /// Today: whatever exists is removed.
 #[cfg(feature = "mut_socket_removes_anything")]
-pub open spec fn path_spec(s: Seen) -> PathAct {
+pub closed spec fn path_spec(s: Seen) -> PathAct {
     match s {
         Seen::Nothing => PathAct::Bind,
-        _ => PathAct::RemoveAndBind,
+        _ => PathAct::RemoveAndBind(RemoveStale { seal: () }),
     }
 }
 
@@ -57,16 +66,16 @@ pub fn path_verdict(s: Seen) -> (r: PathAct)
 {
     match s {
         Seen::Nothing => PathAct::Bind,
-        Seen::StaleSocket => PathAct::RemoveAndBind,
-        Seen::LiveSocket => if cfg!(feature = "mut_socket_removes_anything") { PathAct::RemoveAndBind } else { PathAct::Refuse },
-        Seen::OtherFile => if cfg!(feature = "mut_socket_removes_anything") { PathAct::RemoveAndBind } else { PathAct::Refuse },
+        Seen::StaleSocket => PathAct::RemoveAndBind(RemoveStale { seal: () }),
+        Seen::LiveSocket => if cfg!(feature = "mut_socket_removes_anything") { PathAct::RemoveAndBind(RemoveStale { seal: () }) } else { PathAct::Refuse },
+        Seen::OtherFile => if cfg!(feature = "mut_socket_removes_anything") { PathAct::RemoveAndBind(RemoveStale { seal: () }) } else { PathAct::Refuse },
     }
 }
 
 /// A file is removed only when it is a socket nobody answers on.
 pub proof fn thm_a_path_is_removed_only_when_it_is_a_stale_socket(s: Seen)
     requires
-        path_spec(s) == PathAct::RemoveAndBind,
+        path_spec(s) is RemoveAndBind,
     ensures
         s == Seen::StaleSocket,
 {
@@ -76,7 +85,7 @@ pub proof fn thm_a_path_is_removed_only_when_it_is_a_stale_socket(s: Seen)
 pub proof fn lemma_a_stale_socket_or_a_free_path_binds()
     ensures
         path_spec(Seen::Nothing) == PathAct::Bind,
-        path_spec(Seen::StaleSocket) == PathAct::RemoveAndBind,
+        path_spec(Seen::StaleSocket) is RemoveAndBind,
 {
 }
 
