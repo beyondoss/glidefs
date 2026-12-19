@@ -2829,12 +2829,10 @@ impl ExportRouter {
                 let (g, l) = cache.held_token();
                 let held = crate::block::fence::compose_token(g, l);
                 // Bug 22: this cache is fresh, so a head whose writer mark is not this directory's is a cache lost with acknowledged writes
-                // unpublished: refused before the attach seizes anything (`cache_loss::attach_verdict`). No mark is set here: the in-place fork
-                // reconstitutes the volume from its own head, and the next attach through the normal path sets one.
-                if let Some(read) = heads.read(&name).await.map_err(|e| RouterError::ContentStore(e.into()))? {
-                    Self::cache_loss_verdict(&name, &attach_config, read.head())?;
-                }
-                let handle = content_store.attach_head(&name, held).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                // unpublished: refused before the attach seizes anything, and the seize that proceeds sets this attach's mark
+                // (`WriteCache::seize_marked`, `cache_loss::attach_verdict`).
+                let read = heads.read(&name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ContentStore(crate::head::Error::NotFound.into()))?;
+                let handle = cache.seize_marked(&heads, read, held).await?;
                 cache.set_head(Arc::new(handle)).await;
                 cache.publish_live(&content_store, &volume_manifest).await?;
                 // `W-resize`: the head's definition names the size the volume now has, after the commit that grew its manifest.
@@ -2995,7 +2993,8 @@ impl ExportRouter {
                             }
                             let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                             vm = stored;
-                            let handle = content_store.attach_head(&name, tok).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+                            // The retry attaches through the verdict as every writer does: a mark this directory does not own refuses it.
+                            let handle = cache.seize_marked(&heads, read, tok).await?;
                             cache.set_head(Arc::new(handle)).await;
                         }
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
@@ -5091,15 +5090,7 @@ impl ExportRouter {
     /// A refusal is counted (`failloud` `cache_lost`, paged) and typed (`CacheError::CacheLost`): nothing is opened. The id is minted only for a head that
     /// holds no mark (`Proceed`); `mark_to_set` leaves it unused otherwise.
     fn cache_loss_verdict(name: &str, config: &WriteCacheConfig, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::Verdict, u128), RouterError> {
-        use glidefs_kernels::cache_loss::{Verdict, attach_verdict};
-        let verdict = attach_verdict(head.mark, config.read_attach_id()?);
-        if verdict == Verdict::CacheLost {
-            let err = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
-            crate::failloud::record(crate::failloud::Leak::CacheLost, name, &err);
-            return Err(err.into());
-        }
-        // `| 1`: never `0`, which means "no mark".
-        Ok((verdict, rand::random::<u128>() | 1))
+        Ok(WriteCache::attach_verdict_on(name, config, head)?)
     }
 
     /// Drain an export's dirty blocks to S3.

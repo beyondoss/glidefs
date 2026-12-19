@@ -520,18 +520,28 @@ impl HandoffCoordinator {
                 crate::block::fence::compose_token(g, l)
             };
             let (fetch, fetched) = match cs.heads() {
-                Ok(_) => match cs.attach_head(&snap.name, held).await {
-                    Ok(handle) => {
-                        let (_, body) = handle.current().await;
-                        match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
-                            Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
-                            Err(e) => {
-                                tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
-                                (Fetch::Failed, None)
+                Ok(heads) => match heads.read(&snap.name).await {
+                    // No head: the verdict reads `Absent`, as a head fetch that finds nothing always has.
+                    Ok(None) => (Fetch::Absent, None),
+                    // The successor's attach decides through the cache-loss verdict like every writer's: the head's mark is the predecessor's id, which
+                    // this directory (the one the predecessor wrote) owns, so the verdict is `Replay` and the mark stays the directory's; a head that
+                    // carries a mark this directory does not own refuses the takeover (the successor sends Abort and the predecessor revives).
+                    Ok(Some(read)) => match cache.seize_marked(&heads, read, held).await {
+                        Ok(handle) => {
+                            let (_, body) = handle.current().await;
+                            match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+                                Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
+                                Err(e) => {
+                                    tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                                    (Fetch::Failed, None)
+                                }
                             }
                         }
-                    }
-                    Err(crate::head::Error::NotFound) => (Fetch::Absent, None),
+                        Err(e) => {
+                            tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
+                            (Fetch::Failed, None)
+                        }
+                    },
                     Err(e) => {
                         tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
                         (Fetch::Failed, None)
