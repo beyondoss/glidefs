@@ -555,6 +555,7 @@ impl From<crate::head::Error> for ContentStoreError {
             H::LivePeer | H::Exists => Self::PreconditionFailed(object_store::Error::Precondition { path: "head".to_string(), source: e.to_string().into() }),
             H::Store(f) => Self::HeadStore(f.to_string()),
             H::Corrupt { key, why } => Self::Undecodable(format!("head {key}: {why}")),
+            e @ H::LegacyHead { .. } => Self::Undecodable(e.to_string()),
             // `HeadHandle::commit` is the only call that returns it, and `WriteCache::commit_head` takes it before this conversion.
             H::SlotLost(_) => Self::HeadRefused("a slot-lost commit reached a caller that does not restage".to_string()),
             H::Refused(r) => Self::HeadRefused(format!("{r:?}")),

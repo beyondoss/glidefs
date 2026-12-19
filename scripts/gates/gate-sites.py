@@ -74,6 +74,7 @@ def strip_logs(b):  # the body without its log macro calls (their `error = ?e` a
 sys.dont_write_bytecode = True   # the shared parser is imported, never compiled into the tree
 from _parse import TOK, code, span, drop_tests, FNRE  # noqa: E402 (shared with gate-design.py)
 PERF = "scripts/gates/performer-types.txt"
+CUTHOLD = "glidefs/src/block/cut_hold.rs"  # a performer type defined outside kernels/ since #394 moved it (kernels depend on no tokio); the same mint checks apply
 def split_top(x):  # split on top-level commas
     out, d, cur = [], 0, ""
     for c in x:
@@ -106,7 +107,7 @@ def performers(read, files, listread=None):  # listed types that are defined und
     listed = {r[0].strip() for r in tab(txt) if len(r) >= 3 and len(r[2].strip()) >= 20}
     defd = set()
     for f in files:
-        if f.startswith("kernels/src/") and f.endswith(".rs"):
+        if (f.startswith("kernels/src/") or f == CUTHOLD) and f.endswith(".rs"):
             defd |= {m.group(1) for m in re.finditer(r"\b(?:struct|enum|type|union)\s+(\w+)", code(read(f)))}
     return listed & defd
 class _M:  # a match-like record for one Err arm: start, end (after `=>` / `{`), group(1) = the `if let` scrutinee or None, group(2) = `{` or None
@@ -242,13 +243,13 @@ def mint_check(read, files, PERFT):
     except Exception: ex = set()
     out, structs, home = [], set(), {}
     for f in files:
-        if f.startswith("kernels/src/") and f.endswith(".rs"):
+        if (f.startswith("kernels/src/") or f == CUTHOLD) and f.endswith(".rs"):
             for m in re.finditer(r"\b(struct|enum|type|union)\s+(\w+)", code(read(f))):
                 if m.group(2) in PERFT:
                     home[m.group(2)] = f
                     if m.group(1) == "struct": structs.add(m.group(2))
     for f in files:
-        if not (f.startswith("kernels/src/") and f.endswith(".rs")): continue
+        if not ((f.startswith("kernels/src/") or f == CUTHOLD) and f.endswith(".rs")): continue
         t = code(read(f))
         for name, impl, pub, sig, body in kernel_fns(t):
             if not pub: continue

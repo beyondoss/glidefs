@@ -2040,7 +2040,7 @@ async fn markers_block(
                         Ok(Some(r)) => (Some(((r.head().tok >> 64) as u64, r.head().tok as u64)), false),
                         Ok(None) => (None, false),
                         // A head that does not decode is unreadable like an unparsable manifest: it blocks and the pass counts it.
-                        Err(e @ crate::head::Error::Corrupt { .. }) => {
+                        Err(e @ (crate::head::Error::Corrupt { .. } | crate::head::Error::LegacyHead { .. })) => {
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's head does not decode");
                             (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
                         }
