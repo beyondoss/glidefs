@@ -2994,7 +2994,7 @@ impl ExportRouter {
                             let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                             vm = stored;
                             // The retry attaches through the verdict as every writer does: a mark this directory does not own refuses it.
-                            let handle = cache.seize_marked(&heads, read, tok).await?;
+                            let handle = cache.seize_marked(&heads, *read, tok).await?;
                             cache.set_head(Arc::new(handle)).await;
                         }
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
