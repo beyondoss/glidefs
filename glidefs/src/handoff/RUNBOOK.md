@@ -68,9 +68,13 @@ lock implementation and this version. Mixed-version handoff is unverified.
 The successor first prepares storage and shared caches with no volume
 open. Creates, deletes and resizes remain available until HELLO. At
 HELLO the predecessor waits up to 30 seconds for active export changes
-and boot retries to finish. It then pauses checkpoints and sends the
-final export list. The successor opens the listed volumes and prefetches
-their metadata while the predecessor continues serving device I/O.
+and boot retries to finish. It then closes flush admission and waits up
+to 30 seconds for active flushes before pausing checkpoint truncation
+and sending the final export list. A flush timeout aborts the handoff.
+Check the named volume and storage latency before retrying.
+
+The successor opens the listed volumes and prefetches their metadata
+while the predecessor continues serving device I/O.
 
 New changes wait through volume recovery and cutover. Check
 `fence_held_ms` in the handoff logs. On abort or dry run, changes resume

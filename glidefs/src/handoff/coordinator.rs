@@ -258,6 +258,36 @@ impl HandoffCoordinator {
         failed
     }
 
+    /// The export set is fenced, but clients may still write. Stop new
+    /// rotations and let each admitted flush finish *before* HELLO_ACK.
+    /// Otherwise the successor can open the new active file with a bitmap
+    /// that still points at blocks in the predecessor's flushing file.
+    /// That file can disappear before takeover when the flush commits.
+    pub(crate) async fn prepare_snapshot(&self) -> Result<(), RouterError> {
+        let mut pending: Vec<_> = self.router.exports_map().iter().filter_map(|entry| {
+            let cache = &entry.value().cache;
+            cache.freeze_flushes();
+            (!cache.cut_flushes()).then(|| (entry.key().clone(), Arc::clone(cache)))
+        }).collect();
+
+        // One deadline for the whole set. No map guard crosses an await.
+        let deadline = tokio::time::Instant::now() + CUT_WAIT;
+        while let Some((name, _)) = pending.first() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RouterError::ShutdownIncomplete {
+                    incomplete_count: pending.len(),
+                    details: format!("flush on '{name}' still active after {}s, refusing successor open", CUT_WAIT.as_secs()),
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            pending.retain(|(_, cache)| !cache.cut_flushes());
+        }
+        // Take the checkpoint lock after the last rotation and before the
+        // successor can read metadata. A later checkpoint must keep the WAL.
+        self.set_all_caches_phase(HandoffPhase::Warming).await;
+        Ok(())
+    }
+
     /// Set the per-export handoff phase on every WriteCache and freeze its flush gate (any phase but `Idle`: [`Self::reopen_caches`]).
     pub async fn set_all_caches_phase(&self, phase: HandoffPhase) {
         debug_assert!(!matches!(phase, HandoffPhase::Idle), "Idle goes through reopen_caches");
@@ -296,14 +326,8 @@ impl HandoffCoordinator {
     /// wait for any in-flight atomic flush to complete, then
     /// `cache.flush()` to fsync each WAL. See `ARCHITECTURE.md`.
     ///
-    /// Atomic `flush_packs` (Upload→ManifestSync→Evict→Checkpoint→Cleanup)
-    /// makes S3 self-consistent at every point, BUT the predecessor must
-    /// not exit while a flush cycle is mid-flight — the successor opens
-    /// its `data_file` handle during WARMING (before this freeze) and
-    /// expects the predecessor's flushing-file/checkpoint state to be
-    /// quiesced by the time PREDS_DEAD fires. Acquiring `flush_lock`
-    /// blocks until the cycle finishes; the bound is the atomic flush
-    /// latency itself (seconds, not the old 8s fence floor).
+    /// The flush gates have already drained before HELLO_ACK. Recheck
+    /// them at the write cut so PREDS_DEAD requires both cuts.
     pub async fn freeze_all(&self) -> Result<(), RouterError> {
         let states: Vec<(String, Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router

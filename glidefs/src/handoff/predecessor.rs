@@ -291,12 +291,7 @@ async fn run_protocol(
         send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.into()))).await?;
         return Ok(HandoffOutcome::Aborted { reason: reason.into(), duration: started.elapsed() });
     }
-    // Drain any checkpoint in flight and pause truncation before the
-    // first successor WAL open. Otherwise tail replay can miss writes
-    // between that open and the final freeze (#112).
-    coord
-        .set_all_caches_phase(crate::block::write_cache::HandoffPhase::Warming)
-        .await;
+    coord.prepare_snapshot().await?;
 
     // Build snapshot of our exports.
     let exports = coord.snapshot().await;
@@ -1095,6 +1090,44 @@ mod tests {
         assert_eq!(successor.reap_calls, 1);
         let _mutation = tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap();
         router.resize_export("vol", 0.02).await.unwrap();
+    }
+
+    /// A flush owns this guard from before data-file rotation until it
+    /// finishes checkpointing or requeuing. Opening the successor in that
+    /// window can retain a dirty bitmap for a file the flush then retires.
+    #[tokio::test]
+    async fn hello_ack_waits_for_a_flush_admitted_before_warming() {
+        use std::time::Duration;
+        let (router, coord) = router_with_vol().await;
+        let inner = router.exports_map().get("vol").unwrap().cache.inner();
+        let admitted = inner.flush_gate.enter().unwrap();
+        let (pred, succ) = seqpacket_pair();
+        let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut fence = None;
+        let script = async {
+            send_one(&succ, &HandoffMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, capabilities: Capabilities::current(), successor_pid: 1, dry_run: true,
+            }).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while inner.flush_gate.admits() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(30), recv_one(&succ)).await.is_err(),
+                "HELLO_ACK let the successor open the volume during a flush");
+            drop(admitted);
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::HelloAck { .. }));
+            send_one(&succ, &HandoffMessage::Ready).await.unwrap();
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
+        };
+        let (result, ()) = tokio::join!(
+            run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), Instant::now(), &mut successor, &mut fence),
+            script,
+        );
+        let outcome = finish_attempt(&coord, &mut successor, result, fence, Instant::now()).await.unwrap();
+        assert!(matches!(outcome, HandoffOutcome::DryRunPassed { .. }));
+        assert!(inner.flush_gate.admits());
     }
 
     #[tokio::test]

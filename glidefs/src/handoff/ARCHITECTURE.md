@@ -19,7 +19,8 @@ SERVING                                   not started
    │                              connect to handoff.sock
    │   ◄── HELLO {version=3, caps, pid} ──────┤
    │                                          │
-   ├── fence export changes, pause checkpoints │
+   ├── fence changes, drain flushes            │
+   ├── pause checkpoint truncation            │
    ├── HELLO_ACK {version, caps, strategy,    │
    │   exports[], listener_kinds[]}           │   WARMING:
    │   + SCM_RIGHTS: dup'd listener fds ─────►│     open listed exports passively
@@ -72,7 +73,7 @@ Per export the predecessor's gate is `Serving`, `Frozen` (the freeze began: no w
 
 An ALIVE timeout no longer leaves a slow successor replaying beside the revived predecessor. A zero-copy write counts as in flight while it holds the data file's rotation gate (`BlockHandler::cut_for_handoff`); the zero-copy entries check the gate under that guard. A freeze that cannot cut within 30 s fails (Abort(FreezeFailed), gates reopen); it never proceeds past a flush in flight.
 
-The cache has a second gate of the same kernel type, the flush gate (`WriteCache::flush_gate`, `handoff_phase::flush_enter`): every path that PUTs to the store (`flush_dirty_inner`, which both the background `flush_packs` and the snapshot/drain `flush_until_no_skips` call; `flush_to_s3`; `snapshot_owned`; `sync_manifest`; the attach stamp) holds a guard from it. `set_all_caches_phase` freezes it for every phase but Idle, `freeze_all` cuts it with the write gate, and the successor's starts frozen. So the predecessor issues no PUT and runs no rotation once PREDS_DEAD is sent (`thm_no_put_after_preds_dead`).
+The cache has a second gate of the same kernel type, the flush gate (`WriteCache::flush_gate`, `handoff_phase::flush_enter`): every path that PUTs to the store (`flush_dirty_inner`, which both the background `flush_packs` and the snapshot/drain `flush_until_no_skips` call; `flush_to_s3`; `snapshot_owned`; `sync_manifest`; the attach stamp) holds a guard from it. `prepare_snapshot` cuts the flush gate before HELLO_ACK. `freeze_all` rechecks the cut with the write gate. The successor starts with its flush gate frozen. So the predecessor issues no PUT and runs no rotation once PREDS_DEAD is sent (`thm_no_put_after_preds_dead`).
 
 The successor adopts each export, ublk or NBD, only after `HandoffCoordinator::takeover_exports`: WAL tail replay, flush-file recovery, manifest reload, and `handoff_phase::takeover_verdict` (the replay reached the snapshot's `last_wal_seq`; the manifest is the store's, or absent while the warmed one is empty). A refusal fails the takeover; the predecessor revives. The snapshot's token is adopted only when it equals the store's (`fence_kernel::adopt_seed`). The fencing token travels in `ExportSnapshot` (`generation`, `lease_revision`; protocol version 2) so the successor syncs under the predecessor's token.
 
@@ -133,9 +134,11 @@ Opening even a passive volume during this interval would prevent both.
    shared. At HELLO, P waits up to 30 seconds for the exclusive lock.
    P aborts if an export is still withheld, because HELLO_ACK cannot
    convey an outstanding boot retry or its error.
-2. P drains in-flight checkpoints and pauses truncation before sending
-   HELLO_ACK. S opens exactly the listed volumes from the heads in the
-   indicated pools. Only cold starts recover from device maps and static
+2. P closes flush admission and waits up to 30 seconds across all
+   volumes for admitted flushes to finish. It then drains in-flight
+   checkpoints and pauses truncation before sending HELLO_ACK. S opens
+   exactly the listed volumes from the heads in the indicated pools.
+   Only cold starts recover from device maps and static
    configuration. S checks the name, pool, actual device size, read-only
    state and writer token, then prefetches metadata before READY.
 3. P retains the fence through cutover or abort. A returning predecessor
@@ -151,10 +154,13 @@ cache retains its slot across WAL replacement. These rules require
 matching binaries and a shared view of the lock inodes and kernel locks.
 
 The kernel-device integration cases `handoff_export_churn_warm_window_crh`,
-`handoff_export_churn_frozen_crh` and `handoff_dry_run_outcome_crh` exercise
-both ublk transports. Unit tests cover a withheld boot retry, an unreaped
-passive child and a mismatched listed size. The lock decision model
-assumes accurate inode and kernel ownership observations.
+`handoff_export_churn_frozen_crh`, `handoff_export_churn_resize_crh` and
+`handoff_dry_run_outcome_crh` exercise both ublk transports. The resize
+case writes a marker using direct
+synchronous I/O immediately before HELLO and reads it from the successor.
+Unit tests keep a flush admitted until the protocol is waiting, then
+cover a withheld boot retry, an unreaped child and a mismatched size.
+The lock decision model assumes accurate inode and kernel ownership observations.
 
 ### WAL tail replay
 
@@ -190,7 +196,7 @@ SERVING
    │     version mismatch ──────────────► send Abort, Aborted; unfreeze; SERVING
    │     no common strategy ────────────► send Abort, Aborted; unfreeze; SERVING
    │
-   ├── fence export changes, pause checkpoints
+   ├── fence changes, drain flushes, pause truncation
    ├── send HelloAck + SCM_RIGHTS fds
    │
    WAITING_READY
@@ -283,8 +289,12 @@ SERVING
 
 ### Checkpoint ordering
 
-S opens no volume until it receives HELLO_ACK. P must pause checkpoints
-before sending that message. Truncating a WAL between S's first open
+S opens no volume until it receives HELLO_ACK. Closing admission alone
+leaves a race. A flush may have already rotated the data file when S
+reads a bitmap that still names blocks in the old file. If the flush
+then commits and retires that file, the bitmap can direct reads to
+unwritten offsets in the new file. P must finish the rotation and pause
+checkpoint truncation before sending HELLO_ACK. Truncating a WAL between S's first open
 and the final freeze could remove entries needed by `replay_wal_tail`.
 
 ### Why the predecessor's ExportRouter survives past `predecessor_cutover()`

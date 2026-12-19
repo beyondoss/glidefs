@@ -391,15 +391,9 @@ impl WriteCache<Initializing> {
             zero_block_hash: zbh,
             zero_block_bytes: zbb,
             recovery_warnings: AtomicU64::new(recovery_warning_count),
-            // Default to `Warming` if the process-global successor-passive flag
-            // is set in the env. The handoff successor sets it before
-            // calling `build_router_only` so every WriteCache is born
-            // in passive mode (no flushing, no checkpoint truncate)
-            // until takeover completes. Without this, the per-export
-            // flush_scheduler — started inside `create_export` BEFORE
-            // `set_all_caches_phase(Warming)` runs in `run_server_as_successor`
-            // — could fire a rotation during the brief window and break
-            // cross-process file-handle sharing with the predecessor.
+            // The successor opens only after HELLO_ACK. Each cache must
+            // start passive before create_export launches its scheduler,
+            // or a rotation can separate it from the predecessor's file.
             handoff_phase: std::sync::atomic::AtomicU8::new(
                 if super::inner::successor_passive()
                 {
