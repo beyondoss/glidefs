@@ -7239,6 +7239,25 @@ mod tests {
         assert_eq!(head_of(&b, "vol-seize").await.mark, marked.mark);
     }
 
+    /// Bug 23: a head is BORN with its writer mark, so the volume's first session is covered like every later one. A blank create writes, flushes and
+    /// loses its cache before any drain: the next attach on an empty directory is refused `CacheLost`. Red while a create births a head with no mark.
+    #[tokio::test]
+    async fn a_blank_create_births_a_head_with_the_writer_mark() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-born"), false, None, None).await.unwrap();
+        let h = a.get_handler("vol-born").await.unwrap();
+        h.write(0, &[0xCD; 4096], false).await.unwrap();
+        h.flush().unwrap();
+        let born = head_of(&a, "vol-born").await;
+        assert_ne!(born.mark, 0, "the create's own CAS carried the mark");
+        assert_eq!(std::fs::read(da.path().join("vol-born.attach")).unwrap(), born.mark.to_le_bytes(), "the directory owns the id the head was born with");
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(test_export_config("vol-born"), false, None, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == born.mark), "{err}");
+    }
+
     /// The rollback fences: it raises the head's token, so the writer that was live on another node when the operator rolled back is `Fenced` at its next
     /// commit and can never publish over the rollback (the local `StillAttached` check cannot see another node's writer). Red under `mut_rollback_no_fence`.
     #[tokio::test]
