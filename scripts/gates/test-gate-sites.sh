@@ -123,6 +123,20 @@ python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAI
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
+mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { Tok { s: () } } }'; red "a mint that builds the same value on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
+mintfix 'pub fn decide(ok: bool) -> Tok { match ok { true => Tok { s: () }, false => Tok { s: () } } }'; red "a mint that builds the same value in every arm" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
+mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { panic!("no") } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must be green"; exit 1; }; echo "green ok: a branch that refuses"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'impl Default for Tok { fn default() -> Self { Tok { s: () } } }'; red "impl Default for a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl Default'
+mintfix 'impl From<u32> for Tok { fn from(_: u32) -> Tok { Tok { s: () } } }'; printf 'fn forge() -> Tok { Tok::from(1) }\n' > glidefs/src/forge.rs; git add -A; red "impl From for a performer type, called from another file" 'MINT-TRAIT kernels/src/dec.rs:.*impl From'
+mintfix 'impl core::str::FromStr for Tok { type Err = (); fn from_str(_: &str) -> Result<Tok, ()> { Ok(Tok { s: () }) } }'; red "impl FromStr for a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl FromStr'
+mintfix 'pub struct Other; impl From<Other> for u8 { fn from(_: Other) -> u8 { 0 } } impl Mk for Other { fn mk() -> Tok { Tok { s: () } } }'; red "a trait impl of another type returning a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl Mk'
+mintfix 'impl core::fmt::Debug for Tok { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { Ok(()) } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: Debug for a performer type must be green"; exit 1; }; echo "green ok: Debug impl"
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf '#[derive(Debug, Default)]\npub struct Tok { s: () }\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; red "a performer type deriving Default" 'MINT-TRAIT kernels/src/dec.rs:.*derives'
+git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(pid: u32) -> Tok { Tok { s: () } }'; printf 'dec::decide\tidentity of the process, not a verdict: nothing is decided by it\n' > scripts/gates/performer-mints.txt; git add -A
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a listed mint exemption must be green"; exit 1; }; echo "green ok: an exempted mint"
 git checkout -q -- .; git reset -q; git clean -fdq

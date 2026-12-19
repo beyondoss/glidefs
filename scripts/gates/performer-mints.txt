@@ -1,0 +1,1 @@
+snapshot_delete::start	the first request of every delete is the tomb PUT, a constant: no observation exists before the first request; it carries no go-ahead (go_of_spec(first_spec()) is false, thm_a_go_ahead_follows_a_landed_step) and the one thing it licenses, the tomb PUT, deletes nothing

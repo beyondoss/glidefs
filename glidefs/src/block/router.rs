@@ -4327,12 +4327,12 @@ impl ExportRouter {
             let reply = match next {
                 Next::PutTomb => cs.put_snapshot_tomb(name, inc, sequence).await.map_err(RouterError::ContentStore),
                 // The kernel's go-ahead for the two deletes that follow the tomb: the performers take it, so neither runs on any other say-so.
-                Next::DeleteEntry => match go_of(next) {
-                    Some(go) => self.delete_snapshot_entry(name, inc, sequence, &go).await,
+                Next::DeleteEntry => match go_of(next, inc, sequence) {
+                    Some(go) => self.delete_snapshot_entry(name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its entry delete"))),
                 },
-                Next::DeleteMarkers => match go_of(next) {
-                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, &go).await,
+                Next::DeleteMarkers => match go_of(next, inc, sequence) {
+                    Some(go) => Self::delete_snapshot_markers(&cs, name, inc, sequence, go).await,
                     None => Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': no go-ahead for its marker delete"))),
                 },
                 Next::Done => return Ok(()),
@@ -4354,9 +4354,9 @@ impl ExportRouter {
     /// Delete a snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (a missing entry is success): the second request of `snapshot_delete::step`, after
     /// the tomb landed. The key is `(name, inc, sequence)`, a sequence never reused, so it removes only the tombed snapshot's own entry; the
     /// `AfterTomb` the kernel minted for this request is the performer's licence.
-    async fn delete_snapshot_entry(&self, name: &str, inc: u128, sequence: u64, go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
-        if !go.is_entry() {
-            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its entry")));
+    async fn delete_snapshot_entry(&self, name: &str, inc: u128, sequence: u64, go: glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+        if !go.licenses_entry(inc, sequence) {
+            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its entry's delete of this snapshot")));
         }
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, inc, sequence))?;
         match self.object_store.delete(&path).await {
@@ -4366,9 +4366,9 @@ impl ExportRouter {
     }
 
     /// Delete a snapshot's owner markers (none is success): the third request of `snapshot_delete::step`, after the entry went.
-    async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
-        if go.is_entry() {
-            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its markers")));
+    async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, go: glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+        if !go.licenses_markers(inc, sequence) {
+            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its markers' delete of this snapshot")));
         }
         cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore)
     }
@@ -8180,8 +8180,8 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
-            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
+            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
             router
@@ -8255,7 +8255,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutLock::new().lock().await.hold(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 
