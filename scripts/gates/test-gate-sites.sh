@@ -19,7 +19,9 @@ printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tgap\tGAPS:D3\tknown
 printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tGAPS:A1\tknown audit row\n' >> $rows
 touch scripts/gates/gate-sites.py   # the base has the gate (else the run is a bootstrap)
 git add -A; git commit -qm base
-g() { python3 "$here/gate-sites.py" "$d" HEAD; }
+# the compiler test of the performer types (glidefs/tests/performer_types_unforgeable.rs) names every listed type; the fixtures regenerate it from the list
+sync_pt() { [ -n "${NOSYNC:-}" ] && return 0; mkdir -p glidefs/tests; if [ -f scripts/gates/performer-types.txt ]; then awk -F'\t' '!/^#/ && NF {print "assert_not_impl_any!(glidefs_kernels::x::" $1 ": Clone, Copy);"}' scripts/gates/performer-types.txt > glidefs/tests/performer_types_unforgeable.rs; else rm -f glidefs/tests/performer_types_unforgeable.rs; fi; }
+g() { sync_pt; python3 "$here/gate-sites.py" "$d" HEAD; }
 out=$(g); echo "$out" | grep -q 'effect 2 sites (1 guarded, 0 ok, 1 gap, 0 new)' && echo "$out" | grep -q 'gate-sites OK' || { echo "FAIL: fixture not green"; echo "$out"; exit 1; }
 red() { if out=$(g); then echo "FAIL: $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; git checkout -q -- . ; git reset -q; git clean -fdq; }
 echo 'fn fresh(p: &str) { std::fs::remove_dir_all(p).unwrap(); }' >> glidefs/src/a.rs; red "new effect site" 'NEW-SITE .*effect/fs_remove'
@@ -31,10 +33,10 @@ done
 echo 'fn iflet(s: &S) { if let Err(E::Put(e)) = s.object_store.delete(&p).await { warn!("x {}", e); } }' >> glidefs/src/a.rs; red "log-only if-let nested Err" 'NEW-SITE .*failloud/log_only'
 { printf 'fn long(s: &S) { match s.object_store.delete(&p).await { Ok(()) => {}\n'; for i in $(seq 1 40); do printf '    Err(E::K%s) => return Err(1),\n' $i; done; printf '    Err(E::Put(e)) => { warn!("x {}", e); } } }\n'; } >> glidefs/src/a.rs; red "log-only nested arm far from its match" 'NEW-SITE .*failloud/log_only'
 printf 'fn ret(s: &S) -> R { match s.tx.send(1).await { Ok(()) => Ok(()), Err(E::Put(e)) => { warn!("x {}", e); return Err(e); } Err(e @ E::Gone { .. }) if e.x() => { warn!("g"); Err(e) } } }\n' >> glidefs/src/a.rs
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: nested Err arms that return the error must be green"; exit 1; }; echo "green ok: nested Err arms that return the error"; git checkout -q -- .
+g | grep -q 'gate-sites OK' || { echo "FAIL: nested Err arms that return the error must be green"; exit 1; }; echo "green ok: nested Err arms that return the error"; git checkout -q -- .
 echo 'fn retry(s: &S) { for _ in 0..3 { s.try_it(); } }' >> glidefs/src/a.rs; red "new inline give-up bound" 'NEW-SITE .*bound/for_bound'
 echo 'fn kbound(s: &S) { for _ in 0..purge_gate::MAX { s.try_it(); } }' >> glidefs/src/a.rs
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a kernel-owned bound must be green"; exit 1; }; echo "green ok: kernel-owned bound"; git checkout -q -- .
+g | grep -q 'gate-sites OK' || { echo "FAIL: a kernel-owned bound must be green"; exit 1; }; echo "green ok: kernel-owned bound"; git checkout -q -- .
 echo 'fn extra(s: &S) { let _ = s.object_store.put(&p, b).await; }' >> glidefs/src/a.rs
 printf 'failloud\tglidefs/src/a.rs\textra\tlet_discard\t1\tgap\tUNREVIEWED\tnew\n' >> $rows; printf 'effect\tglidefs/src/a.rs\textra\tstore_put\t1\tgap\tUNREVIEWED\tnew\n' >> $rows
 red "gap rows added vs base" GAP-GREW
@@ -56,7 +58,7 @@ sed -i '/tracked/d' $rows; red "known gap row deleted while the site stays" NEW-
 printf 'failloud\tglidefs/src/a.rs\tquiet\tlet_discard\t1\tok\t-\tchannel closed means the peer is gone, nobody to tell\n' > $rows
 printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tok\t-\tvisible: metric probe_delete_failed counts it; the next probe overwrites\n' >> $rows
 printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tGAPS:A1\tknown audit row\n' >> $rows
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a failloud gap flipped to ok WITH a visible: reason must be green"; exit 1; }; echo "green ok: failloud gap moved to ok with a visible outcome"
+g | grep -q 'gate-sites OK' || { echo "FAIL: a failloud gap flipped to ok WITH a visible: reason must be green"; exit 1; }; echo "green ok: failloud gap moved to ok with a visible outcome"
 sed -i 's/visible: metric probe_delete_failed counts it; the next probe overwrites/the probe object delete may fail; the next probe overwrites it/' $rows
 red "a failloud gap flipped to ok with no visible outcome" ALLOW-GREW
 git checkout -q -- .
@@ -74,7 +76,7 @@ printf 'struct A; struct B;\nimpl A { fn cleanup(s: &S) { s.object_store.delete(
 git add glidefs/src/b.rs
 red "same-named fns: the unguarded one is not hidden by the guarded one" 'NEW-SITE glidefs/src/b.rs.*cleanup#1'
 mkdir -p glidefs/src/oci; printf 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }\n#[cfg(feature = "mut_x")]\nimpl MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/oci/blob_pool.rs; git add glidefs/src/oci/blob_pool.rs
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: StoreMarkers (in blob_pool.rs) and a cfg(mut_) impl must be green"; exit 1; }; echo "green ok: StoreMarkers and a mutant's impl"
+g | grep -q 'gate-sites OK' || { echo "FAIL: StoreMarkers (in blob_pool.rs) and a cfg(mut_) impl must be green"; exit 1; }; echo "green ok: StoreMarkers and a mutant's impl"
 printf 'impl glidefs_kernels::gc_liveness::MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/c.rs; git add glidefs/src/c.rs
 red "a no-op MarkerPut impl in production" SEALED-IMPL
 # the bypasses a single-line regex missed: a header split across lines, `for &T`, `for &mut T`, generics, a same-named type elsewhere, and kernels/
@@ -89,16 +91,16 @@ if out=$(python3 "$here/gate-sites.py" "$d"); then echo "FAIL: no base stayed gr
 echo 'fn olddebt(s: &S) { let _ = s.object_store.put(&p, b).await; }' >> glidefs/src/a.rs; git commit -qam "old unlisted site"   # a site on the base that no row lists: pre-existing debt
 red "an old unlisted site stays NEW until listed" 'NEW-SITE .*olddebt' 2>/dev/null || true
 printf 'failloud\tglidefs/src/a.rs\tolddebt\tlet_discard\t1\tgap\tUNREVIEWED\told debt found by the gate\n' >> $rows; printf 'effect\tglidefs/src/a.rs\tolddebt\tstore_put\t1\tgap\tUNREVIEWED\told debt found by the gate\n' >> $rows
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: listing a site that exists unlisted on the base must be green"; exit 1; }; echo "green ok: pre-existing unlisted site listed as gap"
+g | grep -q 'gate-sites OK' || { echo "FAIL: listing a site that exists unlisted on the base must be green"; exit 1; }; echo "green ok: pre-existing unlisted site listed as gap"
 git commit -qam "list old debt"
 # documented limit: the key is a call count, so a different argument in the same fn/kind/count keeps the row and stays green
 sed -i 's|delete(&m)|delete(\&other)|' glidefs/src/a.rs
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' && echo "green (documented key limit): a changed argument in the same fn/kind/count is not seen" || { echo "FAIL: key limit changed; update the docstring"; exit 1; }
+g | grep -q 'gate-sites OK' && echo "green (documented key limit): a changed argument in the same fn/kind/count is not seen" || { echo "FAIL: key limit changed; update the docstring"; exit 1; }
 git checkout -q -- .
 # pass-through and kernel-performer effect sites (the two narrow gate exceptions)
 git checkout -q -- .; git reset -q; git clean -fdq
 printf 'impl Store for W {\n  async fn delete(&self, loc: &Path) -> R {\n    // forwarded\n    self.inner.delete(loc).await\n  }\n}\n' > glidefs/src/p.rs
-git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a pure pass-through must not be a site"; exit 1; }; echo "green ok: pass-through"
+git add -A; g | grep -q 'gate-sites OK' || { echo "FAIL: a pure pass-through must not be a site"; exit 1; }; echo "green ok: pass-through"
 printf 'impl Store for W {\n  async fn delete(&self, loc: &Path) -> R {\n    self.inner.delete(loc).await?;\n    log();\n    Ok(())\n  }\n}\n' > glidefs/src/p.rs
 git add -A; red "pass-through with an extra statement" 'NEW-SITE glidefs/src/p.rs.*store_delete'
 printf 'impl Store for W {\n  async fn copy(&self, a: &Path, b: &Path) -> R {\n    self.inner.delete(b, a).await\n  }\n}\n' > glidefs/src/p.rs
@@ -109,7 +111,7 @@ git checkout -q -- .; git reset -q; git clean -fdq
 printf 'pub struct Decided;\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs
 printf 'Decided\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt
 printf 'fn perform(s: &S, d: &Decided) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
-git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer of a listed kernels/src type must be guarded"; exit 1; }; echo "green ok: kernel performer"
+git add -A; g | grep -q 'gate-sites OK' || { echo "FAIL: a performer of a listed kernels/src type must be guarded"; exit 1; }; echo "green ok: kernel performer"
 printf 'fn perform(s: &S, d: &Other) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
 git add -A; red "performer of an unlisted type" 'NEW-SITE glidefs/src/q.rs.*store_delete'
 printf 'pub struct Elsewhere;\n' > glidefs/src/types.rs
@@ -120,7 +122,7 @@ git add -A; red "listed type defined outside kernels/src" 'NEW-SITE glidefs/src/
 # and only those exact spellings exempt: a plain fn, cfg(not(test)), another feature, a cfg(test) STATEMENT inside a production fn stay sites
 git checkout -q -- .; git reset -q; git clean -fdq
 printf '#[cfg(test)]\nasync fn t1(s: &S) { s.object_store.delete(&p).await?; }\n#[cfg(any(test, feature = "test-utils"))]\n#[instrument(skip(self))]\npub async fn t2(s: &S) { s.object_store.delete(&p).await?; }\n#[cfg(feature = "test-utils")]\npub fn t3(s: &S) { let _ = s.object_store.delete(&p).await; }\n' > glidefs/src/t.rs
-git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: effects in cfg(test) / test-utils fns must not be sites"; exit 1; }; echo "green ok: test-only fns are no sites"
+git add -A; g | grep -q 'gate-sites OK' || { echo "FAIL: effects in cfg(test) / test-utils fns must not be sites"; exit 1; }; echo "green ok: test-only fns are no sites"
 for attr in '' '#[cfg(not(test))]' '#[cfg(any(test, feature = "other"))]' '#[cfg(all(test, unix))]' '#[cfg(feature = "test-utils-not")]' '#[cfg(any(feature = "test-utils", unix))]'; do
   printf '%s\nasync fn t1(s: &S) { s.object_store.delete(&p).await?; }\n' "$attr" > glidefs/src/t.rs; git add -A; red "a non-test fn ($attr) is a site" 'NEW-SITE glidefs/src/t.rs.*store_delete'
 done
@@ -131,16 +133,16 @@ git checkout -q -- .; git reset -q; git clean -fdq
 printf '[features]\ndefault = ["a"]\na = ["test-utils"]\ntest-utils = []\n' > glidefs/Cargo.toml; git add -A; red "test-utils reachable from the default features" TESTUTILS-PROD
 printf '[features]\ndefault = []\ntest-utils = []\n[dependencies]\nglidefs = { path = "../glidefs", features = ["test-utils"] }\n' > glidefs/Cargo.toml; git add -A; red "a non-dev dependency enables test-utils" TESTUTILS-PROD
 printf '[features]\ndefault = []\ntest-utils = []\n[dev-dependencies]\nglidefs = { path = "../glidefs", features = ["test-utils"] }\n' > glidefs/Cargo.toml; git add -A
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a dev-dependency may enable test-utils"; exit 1; }; echo "green ok: dev-dependency test-utils"
+g | grep -q 'gate-sites OK' || { echo "FAIL: a dev-dependency may enable test-utils"; exit 1; }; echo "green ok: dev-dependency test-utils"
 git checkout -q -- .; git reset -q; git clean -fdq
 # mint check: a performer type a caller can mint without a decision is not a guard (#384: retired_dirs() took nothing, probe_file(pid, seq) echoed its arguments)
 mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
+g | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
 git checkout -q -- .; git reset -q; git clean -fdq
 # the successor's go-ahead to serve (CommitGoAhead): minted from the wait's verdict enum is green; from the caller's own bool (a flag that says COMMIT came) is a bypass
 mintfix 'pub enum Wait { Serve, FailLoud } pub fn decide(w: Wait) -> Option<Tok> { match w { Wait::Serve => Some(Tok { s: () }), Wait::FailLoud => None } }'
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a go-ahead minted from the wait verdict must be green"; exit 1; }; echo "green ok: a go-ahead from the verdict"
+g | grep -q 'gate-sites OK' || { echo "FAIL: a go-ahead minted from the wait verdict must be green"; exit 1; }; echo "green ok: a go-ahead from the verdict"
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(committed: bool) -> Option<Tok> { if committed { Some(Tok { s: () }) } else { None } }'; red "a go-ahead minted from the caller's own COMMIT flag" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
 git checkout -q -- .; git reset -q; git clean -fdq
@@ -153,27 +155,57 @@ mintfix 'pub fn decide(has: bool, hot: bool) -> Option<Tok> { if has && !hot { S
 mintfix 'fn mk() -> Tok { Tok { s: () } } pub fn decide(ok: bool) -> Tok { if ok { mk() } else { mk() } }'; red "a mint that echoes through a helper on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { match ok { true => Tok { s: () }, false => Tok { s: () } } }'; red "a mint that builds the same value in every arm" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { panic!("no") } }'
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must be green"; exit 1; }; echo "green ok: a branch that refuses"
+g | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must be green"; exit 1; }; echo "green ok: a branch that refuses"
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'impl Default for Tok { fn default() -> Self { Tok { s: () } } }'; red "impl Default for a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl Default'
 mintfix 'impl From<u32> for Tok { fn from(_: u32) -> Tok { Tok { s: () } } }'; printf 'fn forge() -> Tok { Tok::from(1) }\n' > glidefs/src/forge.rs; git add -A; red "impl From for a performer type, called from another file" 'MINT-TRAIT kernels/src/dec.rs:.*impl From'
 mintfix 'impl core::str::FromStr for Tok { type Err = (); fn from_str(_: &str) -> Result<Tok, ()> { Ok(Tok { s: () }) } }'; red "impl FromStr for a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl FromStr'
 mintfix 'pub struct Other; impl From<Other> for u8 { fn from(_: Other) -> u8 { 0 } } impl Mk for Other { fn mk() -> Tok { Tok { s: () } } }'; red "a trait impl of another type returning a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl Mk'
 mintfix 'impl core::fmt::Debug for Tok { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { Ok(()) } }'
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: Debug for a performer type must be green"; exit 1; }; echo "green ok: Debug impl"
+g | grep -q 'gate-sites OK' || { echo "FAIL: Debug for a performer type must be green"; exit 1; }; echo "green ok: Debug impl"
 git checkout -q -- .; git reset -q; git clean -fdq
 printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf '#[derive(Debug, Default)]\npub struct Tok { s: () }\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; red "a performer type deriving Default" 'MINT-TRAIT kernels/src/dec.rs:.*derives'
 for dv in Clone Copy; do printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf '#[derive(Debug, %s)]\npub struct Tok { s: () }\n' $dv > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; red "a performer type deriving $dv" "MINT-TRAIT kernels/src/dec.rs:.*derives.*$dv"; done
 mintfix 'impl Clone for Tok { fn clone(&self) -> Tok { Tok { s: () } } }'; red "a manual Clone for a performer type" 'MINT-TRAIT kernels/src/dec.rs:.*impl Clone'
+# the #391 bypasses of the old text matching: a second #[derive], a derive on its own line, Self::mk(), a nested argument, a helper in another file, a Verus
+# named return `-> (r: Tok)`. The parser reads the tree, so none of them is a formatting game.
+printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt
+printf '#[derive(Debug)]\n#[derive(\n    Clone,\n)]\npub struct Tok { s: () }\n' > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; red "a second #[derive] that copies the performer type" 'MINT-TRAIT kernels/src/dec.rs:.*derives Clone'
+printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf '#[derive(Debug)]\n#[cfg_attr(not(test), derive(Copy, Clone))]\npub struct Tok { s: () }\n' > kernels/src/dec.rs; git add -A; red "a cfg_attr derive that copies the performer type" 'MINT-TRAIT kernels/src/dec.rs:.*derives Copy, Clone'
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'impl Tok { fn mk() -> Tok { Tok { s: () } } } pub fn decide(n: u32) -> Tok { let _ = n; Tok::mk() }'; red "a mint through Tok::mk()" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix 'impl Tok { fn mk() -> Tok { Tok { s: () } } pub fn decide(n: u32) -> Tok { let _ = n; Self::mk() } }'; red "a mint through Self::mk()" 'MINT-ECHO kernels/src/dec.rs: pub fn Tok::decide .*no branch'
+mintfix 'fn mk<X>(x: X) -> Tok { let _ = x; Tok { s: () } } fn f(n: u32) -> u32 { n } pub fn decide(n: u32) -> Tok { mk(f(n)) }'; red "a mint through a nested argument mk(f(x))" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix 'pub fn decide(n: u32) -> Tok { crate::helper::mk(n) }'; printf 'use crate::dec::Tok;\npub fn mk(n: u32) -> Tok { let _ = n; Tok { s: () } }\n' > kernels/src/helper.rs; echo 'pub mod helper;' >> kernels/src/lib.rs; git add -A; red "a mint through a helper in another file" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix 'pub fn decide(n: u32) -> Option<Tok> { let _ = n; Some(Tok { s: () }) }'; red "an Option mint with no branch at all" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix 'fn mk(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } } pub fn decide(ok: bool) -> Option<Tok> { mk(ok) }'; red "a bool echo through a helper" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(ok: bool) -> Option<Tok> { ok.then(|| Tok { s: () }) }'; red "a bool echo through .then" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'x'; printf 'verus! {\npub struct Tok { s: () }\npub fn decide(n: u32) -> (r: Tok) ensures true { let _ = n; Tok { s: () } }\n}\n' > kernels/src/dec.rs; git add -A; red "a Verus named-return mint (-> (r: Tok))" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix 'pub fn decide(n: u32) -> Tok { if n > 3 { Tok { s: () } } else { panic!("no") } }'
+g | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must still be green"; exit 1; }; echo "green ok: a refusing branch (AST)"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'fn pick(n: u32) -> u8 { if n > 3 { 1 } else { 0 } } pub fn decide(n: u32) -> Tok { Tok { s: pick(n) } }'; sed -i 's/pub struct Tok { s: () }/pub struct Tok { s: u8 }/' kernels/src/dec.rs; git add -A
+g | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose field is a kernel decision must be green"; exit 1; }; echo "green ok: a field that is a decision"
+git checkout -q -- .; git reset -q; git clean -fdq
+# the compiler test: every performer type is asserted not Clone and not Copy, or carries a reviewed `Type::derive` row
+ok_mint='pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
+mkdir -p glidefs/tests; mintfix "$ok_mint"; export NOSYNC=1
+red "no compile test file for a listed performer type" 'PERFORMER-TYPES-TEST glidefs/tests/performer_types_unforgeable.rs: missing'
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf 'assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "a compile test that asserts only Clone" 'PERFORMER-TYPES-TEST .*the performer type Tok is not asserted'
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf 'assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\nassert_not_impl_any!(glidefs_kernels::dec::Gone: Clone, Copy);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "a compile test that names a type the list does not" 'PERFORMER-TYPES-TEST .*asserts Gone'
+mintfix "$ok_mint"; printf 'Tok::derive\tdata, not a licence: reviewed reason of at least twenty chars\n' > scripts/gates/performer-mints.txt; mkdir -p glidefs/tests; : > glidefs/tests/performer_types_unforgeable.rs; git add -A
+g | grep -q 'gate-sites OK' || { echo "FAIL: an exempt performer type needs no assertion"; exit 1; }; echo "green ok: an exempt type is not asserted"
+mkdir -p glidefs/tests; printf 'assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "a type both asserted and exempt" 'PERFORMER-TYPES-TEST .*asserted and also exempt'
+unset NOSYNC
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(pid: u32) -> Tok { Tok { s: () } }'; printf 'dec::decide\tidentity of the process, not a verdict: nothing is decided by it\n' > scripts/gates/performer-mints.txt; git add -A
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a listed mint exemption must be green"; exit 1; }; echo "green ok: an exempted mint"
+g | grep -q 'gate-sites OK' || { echo "FAIL: a listed mint exemption must be green"; exit 1; }; echo "green ok: an exempted mint"
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
 red "a performer type built outside its defining file" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
 # an atomic file replace (temp file beside the target, synced, persisted, synced again) is no open fs_write; a plain fs::write, or a replace with a step missing, is
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs
-git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: an atomic replace must be guarded"; exit 1; }; echo "green ok: an atomic replace is guarded"
+git add -A; g | grep -q 'gate-sites OK' || { echo "FAIL: an atomic replace must be guarded"; exit 1; }; echo "green ok: an atomic replace is guarded"
 printf 'fn save(p: &P) { std::fs::write(p, &j)?; }\n' > glidefs/src/t.rs; git add -A; red "a plain fs::write is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a replace whose bytes are not synced before the rename is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; }\n' > glidefs/src/t.rs; git add -A; red "a replace whose rename is not synced after is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'

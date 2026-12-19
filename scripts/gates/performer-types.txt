@@ -1,5 +1,4 @@
 Next	Gc::step	the kernel's answer to the last reply: the one request the pass may make, so a fn that takes it performs what the kernel chose
-DelKind	Gc::step	the kernel names the stage of a delete (Next::Delete); the performer deletes exactly the keys the kernel licensed for it
 Gauge	gc_pass::gauge	the kernel hands the metrics-file writer the counts to write, and only when every pool's pass had a verdict
 RecoverPlan	durability::recover_plan	the kernel's recovery plan: finish_copy_back syncs and unlinks the flushing file only as the plan's flags license it, and both callers pass recover_plan's answer
 PathAct	socket_path::path_verdict	the kernel names what a Unix-socket server does with the file at its path (bind, remove a stale socket, refuse): apply_path_act removes only for RemoveAndBind

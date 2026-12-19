@@ -1272,7 +1272,7 @@ fn apply_path_act(path: &std::path::Path, act: glidefs_kernels::socket_path::Pat
     use glidefs_kernels::socket_path::PathAct;
     match act {
         PathAct::Bind => Ok(()),
-        PathAct::RemoveAndBind => {
+        PathAct::RemoveAndBind(_go) => {
             warn!("Removing the stale Unix socket at {:?}", path);
             match std::fs::remove_file(path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),

@@ -162,10 +162,10 @@ fn dv15_a_failed_cache_write_gives_its_claims_back() {
 
 #[test]
 fn a_release_gives_back_only_its_own_claim() {
-    use glidefs_kernels::claim_kernel::{Release, release_verdict};
-    assert_eq!(release_verdict(Some(7), 7), Release::Yes);
-    assert_eq!(release_verdict(Some(8), 7), Release::No);
-    assert_eq!(release_verdict(None, 7), Release::No);
+    use glidefs_kernels::claim_kernel::{GiveBack, release_verdict};
+    assert_eq!(release_verdict(Some(7), 7), GiveBack::Yes);
+    assert_eq!(release_verdict(Some(8), 7), GiveBack::No);
+    assert_eq!(release_verdict(None, 7), GiveBack::No);
 }
 
 #[test]

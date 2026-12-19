@@ -210,46 +210,49 @@ def scan(read, files, MODS, listread=None):
             out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
     return out
 MINTS = "scripts/gates/performer-mints.txt"
-IMPLRE = re.compile(r"\bimpl\b(?:\s*<[^{;]*?>)?\s*(?:!?\s*((?:\w+\s*::\s*)*\w+)\s*(?:<[^{;]*?>)?\s+for\s+)?&?\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?((?:\w+\s*::\s*)*\w+)[^{;]*\{")
-def impls_of(t):  # the ONE impl scanner (comment/string-free text, whitespace and newlines insensitive) -> [(start, end, trait or None, self type)] with last path segments
+HERE = os.path.dirname(os.path.abspath(__file__))
+MINTCHECK_TARGET = os.environ.get("MINTCHECK_TARGET_DIR") or os.path.join(HERE, "mintcheck", "target")
+SEALED = [("MarkerPut", "StoreMarkers", "glidefs/src/oci/blob_pool.rs")]   # `MarkerPut` (kernels/src/gc_liveness.rs) cannot be sealed across the crate boundary without sealing the store's own impl, so the gate seals it
+_mc_bin = []
+def mintcheck_bin():  # build the AST tool once per run (offline: its one dependency, verus_syn, is in the cargo registry the kernels already use); a failed build is a finding, never a skip
+    if _mc_bin: return _mc_bin[0]
+    env = dict(os.environ, CARGO_TARGET_DIR=MINTCHECK_TARGET)
+    r = subprocess.run(["cargo", "build", "--release", "--offline", "--quiet", "--manifest-path", os.path.join(HERE, "mintcheck", "Cargo.toml")], env=env, capture_output=True, text=True)
+    if r.returncode: raise RuntimeError("mintcheck did not build: " + (r.stdout + r.stderr)[-800:])
+    _mc_bin.append(os.path.join(MINTCHECK_TARGET, "release", "mintcheck")); return _mc_bin[0]
+def mintcheck_ast(files, PERFT, ex):
+    """MINT-NO-OBSERVATION / MINT-ECHO / MINT-TRAIT / SEALED-IMPL over the Rust AST (scripts/gates/mintcheck, verus_syn): formatting, attribute order, helper
+    shape and file layout cannot hide a mint. Files: M = defines performer types (its pub fns that return one are checked), T = trait impls and derives
+    (test code skipped), S = sealed-trait impls (tests included)."""
+    args = [f"--perf={','.join(sorted(PERFT))}", f"--exempt={','.join(sorted(ex))}"] + [f"--sealed={tr}:{ty}:{hf}" for tr, ty, hf in SEALED]
+    for f in files:
+        if not f.endswith(".rs"): continue
+        fl = "S"
+        if f.startswith("kernels/src/") or f == CUTHOLD: fl += "M"
+        if not ((SKIP.search(f) and not f.startswith("kernels/")) or re.search(r"(^|/)(tests|benches|examples)/", f)): fl += "T"
+        args.append(f"{fl}:{f}")
+    try: r = subprocess.run([mintcheck_bin()] + args, env=dict(os.environ, MINTCHECK_ROOT=tree), capture_output=True, text=True, check=True)
+    except (RuntimeError, subprocess.CalledProcessError, OSError) as e: return [f"MINTCHECK-FAILED: {str(e)[-600:]} (fail closed: the performer-type checks did not run)"]
+    return [l for l in r.stdout.split("\n") if l.strip()]
+PTEST = "glidefs/tests/performer_types_unforgeable.rs"
+def performer_test_check(read, PERFT, ex):
+    """The compiler, not a regex, says a performer type is not Clone or Copy: PTEST asserts `assert_not_impl_any!(path::Type: Clone, Copy)` for every performer
+    type. Every type of the list is named there once, or carries a reviewed `<Type>::derive` row in performer-mints.txt (it is data, not a licence); a type
+    named there that is not listed, or that is both asserted and exempt, is stale."""
+    if not PERFT: return []
+    try: t = re.sub(r"//[^\n]*", "", read(PTEST))
+    except Exception: return [f"PERFORMER-TYPES-TEST {PTEST}: missing; it must assert_not_impl_any!(.. : Clone, Copy) for every type of {PERF} ({', '.join(sorted(PERFT))})"]
+    asserted = {}
+    for m in re.finditer(r"assert_not_impl_any!\s*\(\s*(?:\w+\s*::\s*)*(\w+)\s*(?:<[^;]*?>)?\s*:\s*([^;]*?)\)\s*;", t):
+        tr = {x.strip() for x in m.group(2).split(",")}
+        if {"Clone", "Copy"} <= tr: asserted[m.group(1)] = True
+    exempt = {T for T in PERFT if f"{T}::derive" in ex}
     out = []
-    for m in IMPLRE.finditer(t):
-        last = lambda x: re.split(r"\s*::\s*", x)[-1] if x else None
-        out.append((m.start(), span(t, m.end()), last(m.group(1)), last(m.group(2))))
+    for T in sorted(PERFT - set(asserted) - exempt): out.append(f"PERFORMER-TYPES-TEST {PTEST}: the performer type {T} is not asserted `assert_not_impl_any!(.. {T}: Clone, Copy)`; add the line, or list {T}::derive in {MINTS} with a reason it is data")
+    listed = {r[0].strip() for r in tab(read(PERF)) if r and r[0].strip()}
+    for T in sorted(set(asserted) - listed): out.append(f"PERFORMER-TYPES-TEST {PTEST}: asserts {T}, which is not a performer type of {PERF}; delete the line")
+    for T in sorted(set(asserted) & exempt): out.append(f"PERFORMER-TYPES-TEST {PTEST}: {T} is asserted and also exempt ({T}::derive in {MINTS}); drop the exemption")
     return out
-def kernel_fns(t):  # -> [(name, impl type or None, is_pub, sig text, body text)] of the fns of one kernels/src file (comments/strings stripped)
-    impls = [(a, b, ty) for a, b, _tr, ty in impls_of(t)]
-    out = []
-    for m in FNRE.finditer(t):
-        e = span(t, m.end()); head = t[max(0, m.start() - 48):m.start()]
-        pub = bool(re.search(r"\bpub(?:\([a-z]+\))?\s+(?:(?:const|async|unsafe|exec)\s+)*$", head)) and not re.search(r"\b(?:spec|proof)\s+(?:fn\s+)?$|\b(?:spec|proof)\s+fn\b", head + "fn")
-        cand = [i for i in impls if i[0] < m.start() < i[1]]
-        if re.search(r"#\[cfg\(feature\s*=[^\]]*\]\s*(?:pub(?:\([a-z]+\))?\s+)?$", head): pub = False   # compiled only into a seeded mutant, never into production
-        out.append((m.group(1), min(cand, key=lambda i: i[1] - i[0])[2] if cand else None, pub, m.group(0)[:-1], t[m.end():e - 1]))
-    return out
-def ret_type(sig):  # the text after the param list's `->`, up to a Verus clause
-    i = sig.find("(")
-    if i < 0: return ""
-    d, j = 1, i + 1
-    while j < len(sig) and d: d += (sig[j] == "(") - (sig[j] == ")"); j += 1
-    m = re.match(r"\s*->\s*(.*?)\s*(?:\b(?:ensures|requires|decreases|recommends)\b.*)?$", sig[j:], re.S)
-    return m.group(1) if m else ""
-def drop_mutant_arms(b):  # a `if cfg!(feature = "mut_..") { .. }` block is a seeded bug, not the fn's logic
-    while True:
-        m = re.search(r"\bif\s+cfg!\(\s*feature\s*=\s*\"?\"?\s*\)\s*\{|\bif\s+cfg!\([^)]*\)\s*\{", b)
-        if not m: return b
-        b = b[:m.start()] + b[span(b, m.end()):]
-def same_value(body, T, helpers=()):  # every construction of the type in a bare-returning body is the same text, and there are at least two: `if c {Tok} else {Tok}`; a call of a helper fn that returns the type counts as a construction (`if c {mk()} else {mk()}`)
-    cs = [re.sub(r"\s+", "", m.group(0)) for m in re.finditer(r"\b(?:" + T + r"|Self)\s*(?:::\s*\w+\s*)?(?:\{[^{}]*\}|\([^()]*\))?", body) if re.match(r"(?:" + T + r"|Self)\s*(?:\{|\(|::)", m.group(0))]
-    if helpers: cs += [re.sub(r"\s+", "", m.group(0)) for m in re.finditer(r"(?<![\w:.])(?:" + "|".join(re.escape(h) for h in helpers) + r")\s*\([^()]*\)", body)]
-    return len(cs) >= 2 and len(set(cs)) == 1
-CONSTRUCTIVE_OK = {"Debug", "Display", "Drop", "PartialEq", "Eq", "Hash", "PartialOrd", "Ord", "Serialize", "Error", "Send", "Sync"}
-def bool_echo(sig, body):  # an Option/Result-wrapped mint whose Some/Ok is exactly a boolean combination of bool params (`if has_map {Some(T)} else {None}`): the "decision" is the caller's own bool
-    bools = {n for n, ty in (sig_params(sig) or []) if ty.strip() == "bool"}
-    m = re.match(r"\s*if\s+([^{}]*?)\s*\{", body)
-    if not m or not bools: return False
-    ids = re.findall(r"[A-Za-z_]\w*", m.group(1))
-    return bool(ids) and all(i in bools for i in ids) and not re.search(r"[^\w\s&|!()]", m.group(1))
 def mint_check(read, files, PERFT):
     """A performer type is a go-ahead a DECISION made. It is not one when a pub fn can hand it out without deciding, or when code outside its
     defining file can build it. -> [message]. MINT-NO-OBSERVATION: a pub fn returning the type takes no parameter and no self. MINT-ECHO: a fn with no self returns the
@@ -264,39 +267,8 @@ def mint_check(read, files, PERFT):
                 if m.group(2) in PERFT:
                     home[m.group(2)] = f
                     if m.group(1) == "struct": structs.add(m.group(2))
-    for f in files:
-        if not ((f.startswith("kernels/src/") or f == CUTHOLD) and f.endswith(".rs")): continue
-        t = code(read(f))
-        for name, impl, pub, sig, body in kernel_fns(t):
-            if not pub: continue
-            rt = ret_type(sig)
-            for T in sorted(PERFT):
-                hit = re.search(r"\b" + T + r"\b", rt) or (impl == T and re.search(r"\bSelf\b", rt))
-                if not hit or f"{T}::{name}" in ex or (impl and f"{impl}::{name}" in ex) or f"{f.split('/')[-1][:-3]}::{name}" in ex: continue
-                key = f"{impl + '::' if impl else ''}{name}"
-                if not sig_params(sig) and not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig):
-                    out.append(f"MINT-NO-OBSERVATION {f}: pub fn {key} returns the performer type {T} and takes no observation: anyone can call it for a go-ahead no decision made (list it in {MINTS} with a reason only if it is an identity, not a verdict)")
-                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and not re.search(r"\bif\b|\bmatch\b|\?|\bwhile\b|\bfor\b|\belse\b", drop_mutant_arms(body)):
-                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} from its arguments with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it return Option/Result on a check, or delist {T})")
-                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and re.search(r"Option\s*<|Result\s*<", rt) and bool_echo(sig, drop_mutant_arms(body)):
-                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} wrapped in Option/Result on exactly the caller's own bool parameters: the go-ahead is an echo of a caller fact, not a decision over observed state (make it check something it observed, or delist {T})")
-                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and same_value(drop_mutant_arms(body), T, {n2 for n2, _i2, _p2, s2, _b2 in kernel_fns(t) if n2 != name and re.search(r"\b" + T + r"\b", ret_type(s2))}):
-                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} and builds the same value on every branch: a branch that cannot change the answer decides nothing (make the branches differ on a check, or delist {T})")
-    # a trait impl (Default, From, TryFrom, FromStr, Clone, Deserialize, ..) for a performer type, or any trait impl whose fn returns one, builds it from
-    # something other than a decision, and `Tok::from(x)` / `Tok::default()` then needs no definition-site mint; a derive of Default/Deserialize does the same
-    for f in files:
-        if not f.endswith(".rs") or (SKIP.search(f) and not f.startswith("kernels/")) or re.search(r"(^|/)(tests|benches|examples)/", f): continue
-        t = drop_tests(code(read(f)))
-        for a, b, tr, ty in impls_of(t):
-            if not tr or tr in CONSTRUCTIVE_OK: continue
-            body = t[a:b]
-            for T in sorted(PERFT):
-                if f"{T}::{tr}" in ex or f"{f.split('/')[-1][:-3]}::{tr}" in ex: continue
-                if ty == T or any(re.search(r"\b" + T + r"\b", ret_type(m.group(0)[:-1])) for m in FNRE.finditer(body)):
-                    out.append(f"MINT-TRAIT {f}:{t.count(chr(10), 0, a) + 1}: `impl {tr}` for/returning the performer type {T}: a trait impl builds it without a decision (`{T}::from(..)` from any file); delete the impl or list {T}::{tr} in {MINTS} with a reason")
-        for m in re.finditer(r"#\[derive\(([^)]*)\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?(?:struct|enum)\s+(\w+)", t):
-            if m.group(2) in PERFT and re.search(r"\b(Default|Deserialize|Clone|Copy)\b", m.group(1)) and f"{m.group(2)}::derive" not in ex and f"{f.split(chr(47))[-1][:-3]}::derive" not in ex:
-                out.append(f"MINT-TRAIT {f}:{t.count(chr(10), 0, m.start()) + 1}: the performer type {m.group(2)} derives {m.group(1).strip()}: it can be built from nothing or copied, so one decision licenses many effects (list {m.group(2)}::derive in {MINTS} with a reason)")
+    out += mintcheck_ast(files, PERFT, ex)
+    out += performer_test_check(read, PERFT, ex)
     variants = {m.group(1) for f in files if f.endswith(".rs") and (f.startswith(("kernels/src/", "models/src/"))) for e in re.finditer(r"\benum\s+\w+[^{;]*\{", code(read(f)))
                 for m in re.finditer(r"(?:^|[,{])\s*(?:#\[[^\]]*\]\s*)*(\w+)\s*(?=[,({}=]|$)", code(read(f))[e.end():span(code(read(f)), e.end())])}
     structs -= variants   # a name that is also an enum variant somewhere cannot be told from it by text
@@ -373,20 +345,8 @@ if base:
             if r[5] == "ok" and k not in bok:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
-# SEALED-IMPL: `MarkerPut` (kernels/src/gc_liveness.rs) cannot be sealed across the crate boundary without sealing the store's own impl, so
-# the gate seals it: a no-op impl would mint a `Marked` with no PUT. The only impl is `StoreMarkers` in glidefs/src/oci/blob_pool.rs (any file, kernels/
-# included, is scanned; a same-named type elsewhere is another type); a mutant's no-op impl is allowed only when the line above it is a
-# `#[cfg(feature = "mut_...")]` attribute (compiled out of production). The scan is `impls_of`, the same one the mint check uses: it reads the impl
-# header across lines, with generics, `for &T`, `for &mut T` and a qualified trait path.
-SEALED_HOME = ("StoreMarkers", "glidefs/src/oci/blob_pool.rs")
-for f in lsfiles():
-    t = code(rd(f)); raw = rd(f).split("\n")
-    for a_, _b, tr, ty in impls_of(t):
-        if tr != "MarkerPut": continue
-        ln = t.count("\n", 0, a_) + 1
-        above = raw[ln - 2] if ln >= 2 else ""
-        if (ty, f) != SEALED_HOME and not re.match(r'\s*#\[cfg\(feature\s*=\s*"mut_\w+"\)\]\s*$', above):
-            bad.append(f"SEALED-IMPL {f}:{ln}: `impl MarkerPut for {ty}`; the only impl is {SEALED_HOME[0]} in {SEALED_HOME[1]} (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above")
+# SEALED-IMPL: now part of mintcheck_ast (above): `impl MarkerPut for X` anywhere but StoreMarkers in glidefs/src/oci/blob_pool.rs is red, unless a
+# seeded mutant's (`#[cfg(feature = "mut_...")]` on the impl).
 # TESTUTILS-PROD: a fn gated on feature `test-utils` is exempt above only because no production build turns the feature on. So it must not be
 # reachable from a crate's `default` features, and no non-dev dependency may ask for it (a `[dependencies]` / `[target.*.dependencies]` entry with
 # `features = [.., "test-utils"]`).

@@ -134,44 +134,44 @@ pub proof fn thm_a_cache_write_never_leaves_its_block_clean(written: u64, reques
 // ---- who may give a CLEAN block back ----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Release {
+pub enum GiveBack {
     Yes,
     No,
 }
 
-pub open spec fn release_verdict_spec(live: Option<u64>, mine: u64) -> Release {
-    if live == Some(mine) { Release::Yes } else { Release::No }
+pub open spec fn release_verdict_spec(live: Option<u64>, mine: u64) -> GiveBack {
+    if live == Some(mine) { GiveBack::Yes } else { GiveBack::No }
 }
 
 /// `live`: the block's current owner id (none if no claim set owns its CLEAN); `mine`: the owner id this set recorded when it made the block
 /// CLEAN. A block is given back only by the claim that made it.
 #[cfg(not(feature = "mut_release_ignores_token"))]
-pub fn release_verdict(live: Option<u64>, mine: u64) -> (r: Release)
+pub fn release_verdict(live: Option<u64>, mine: u64) -> (r: GiveBack)
     ensures
         r == release_verdict_spec(live, mine),
         r is Yes ==> live == Some(mine),
 {
     match live {
-        Some(l) => if l == mine { Release::Yes } else { Release::No },
-        None => Release::No,
+        Some(l) => if l == mine { GiveBack::Yes } else { GiveBack::No },
+        None => GiveBack::No,
     }
 }
 
 /// Mutation (a release without the claim's token): whatever CLEAN is there is given back.
 #[cfg(feature = "mut_release_ignores_token")]
-pub fn release_verdict(live: Option<u64>, mine: u64) -> (r: Release)
+pub fn release_verdict(live: Option<u64>, mine: u64) -> (r: GiveBack)
     ensures
         r == release_verdict_spec(live, mine),
         r is Yes ==> live == Some(mine),
 {
-    Release::Yes
+    GiveBack::Yes
 }
 
 pub proof fn thm_a_release_gives_back_only_its_own_claim(live: Option<u64>, mine: u64)
     ensures
-        release_verdict_spec(live, mine) == Release::Yes ==> live == Some(mine),
+        release_verdict_spec(live, mine) == GiveBack::Yes ==> live == Some(mine),
         // Liveness partner: the claim that still owns its CLEAN gives it back.
-        live == Some(mine) ==> release_verdict_spec(live, mine) == Release::Yes,
+        live == Some(mine) ==> release_verdict_spec(live, mine) == GiveBack::Yes,
 {
 }
 
