@@ -635,6 +635,8 @@ mut_f18_today = []
 mut_f19_today = []
 # A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
 mut_f20_today = []
+# Main's rotation before F1's fix: the marker is rewritten with a directory change unsynced (a lost unlink beside the new marker is recopied over acknowledged writes): `thm_f1_a_rotation_runs_only_with_every_directory_change_synced`.
+mut_f1_today = []
 # `socket_path`: the server removes whatever file is at its Unix socket path, a regular file or a live peer's socket: Verus red on `socket_path::thm_a_path_is_removed_only_when_it_is_a_stale_socket`; `kernels/tests/socket_path.rs`.
 mut_socket_removes_anything = []
 

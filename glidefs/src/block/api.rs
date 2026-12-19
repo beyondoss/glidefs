@@ -2044,6 +2044,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_unlink_dir_sync_failures_total Directory fsyncs that failed after the flushing file was unlinked (every FLUSH retries it and fails until it succeeds)");
                 let _ = writeln!(output, "# TYPE glidefs_unlink_dir_sync_failures_total counter");
                 let _ = writeln!(output, "glidefs_unlink_dir_sync_failures_total {}", crate::block::write_cache::UNLINK_DIR_SYNC_FAILURES.load(std::sync::atomic::Ordering::Relaxed));
+                let _ = writeln!(output, "# HELP glidefs_rotation_dir_sync_failures_total Directory fsyncs that failed before a rotation (the rotation did not run and the flush failed; the next flush retries it)");
+                let _ = writeln!(output, "# TYPE glidefs_rotation_dir_sync_failures_total counter");
+                let _ = writeln!(output, "glidefs_rotation_dir_sync_failures_total {}", crate::block::write_cache::ROTATION_DIR_SYNC_FAILURES.load(std::sync::atomic::Ordering::Relaxed));
                 let _ = writeln!(output, "# HELP glidefs_profile_cgroup_failures_total Profiling cgroup limit writes, kills and removals that failed (a run without its limits, or with processes the kill did not reach)");
                 let _ = writeln!(output, "# TYPE glidefs_profile_cgroup_failures_total counter");
                 let _ = writeln!(output, "glidefs_profile_cgroup_failures_total {}", crate::oci::sandbox::cgroup::CGROUP_FAILURES.load(std::sync::atomic::Ordering::Relaxed));

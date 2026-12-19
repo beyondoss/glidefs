@@ -36,7 +36,7 @@ use glidefs_kernels::durability::{
     decode_io, flush_marker, flush_plan, owed_ack, recover_plan, replay_action, replay_floor, wal_record_verdict, write_admit,
 };
 use glidefs_kernels::flush_kernel::{self, Event, Phase};
-use glidefs_kernels::flushing_file::{self, Recopy, Unlink, recopy_verdict, recovered_phase, unlink_verdict};
+use glidefs_kernels::flushing_file::{self, Presence, Recopy, Rotate, Unlink, recopy_verdict, recovered_phase, rotate_verdict, unlink_verdict};
 use glidefs_kernels::manifest_cover;
 use glidefs_kernels::promote::{self, CopyV, ReadV};
 use glidefs_kernels::write_order::{self, ObEv};
@@ -294,6 +294,8 @@ enum Bg {
     WaitGet,
     Got,
     RotA,
+    /// The directory fsync before the marker is rewritten (a directory change is unsynced): under the write lock; it may fail.
+    RotSync,
     RotB,
     RotDir(u8),
     PackPut,
@@ -411,8 +413,8 @@ pub struct Wp {
     pub cycles: u8,
     /// Check D3 (the liveness hook).
     pub liveness: bool,
-    /// The directory fsync after retiring the flushing file may fail (the one place production swallows a failed directory fsync and goes on to
-    /// rotate: finding F1, `tests/writepath.rs::bug_repro_a_flushing_files_unsynced_unlink_meets_the_next_rotations_boundary`).
+    /// The directory fsync after retiring the flushing file may fail (finding F1: the next rotation used to go on and rewrite the marker; it now
+    /// syncs the directory first, `flushing_file::rotate_verdict`, and `mut_f1_today` is the old behaviour).
     pub unlink_sync_fails: bool,
 }
 
@@ -770,7 +772,7 @@ impl Wp {
                 }
             }
             Bg::RetireDir(_) if !self.unlink_sync_fails => go(out),
-            Bg::RotDir(_) | Bg::CkDir(_) | Bg::RetireDir(_) => go_fail(out),
+            Bg::RotSync | Bg::RotDir(_) | Bg::CkDir(_) | Bg::RetireDir(_) => go_fail(out),
         }
     }
 }
@@ -949,6 +951,12 @@ macro_rules! parts {
             _ => return None,
         }
     }};
+}
+
+/// Site::WpRotMarker: the boundary is durable before the rename, under the write lock.
+fn rot_marker(d: &mut Dmn, disk: &mut Disk) {
+    d.rotation_seq = d.seq;
+    disk.rot_marker = Some(d.seq);
 }
 
 /// A directory fsync covering the changes with `dir_epoch <= epoch`.
@@ -1285,11 +1293,31 @@ impl S {
                 d.bg = if disk.vdir().flushing.is_some() { Bg::Retire } else { Bg::RotA };
             }
             Bg::RotA => {
-                // Site::WpRotMarker: the boundary is durable before the rename, under the write lock.
-                d.rotation_seq = d.seq;
-                disk.rot_marker = Some(d.seq);
+                // Site::WpRotVerdict: under the write lock, the kernel's verdict over the flushing file and the directory epochs.
                 d.wlock = true;
-                d.bg = Bg::RotB;
+                let held = disk.vdir().flushing.is_some();
+                match rotate_verdict(if held { Presence::Present } else { Presence::Absent }, d.dir_epoch as u64, d.dir_synced as u64) {
+                    Rotate::Refuse => {
+                        d.wlock = false;
+                        d.bg = Bg::Idle;
+                    }
+                    Rotate::SyncDirFirst => d.bg = Bg::RotSync,
+                    Rotate::Rotate => {
+                        rot_marker(d, disk);
+                        d.bg = Bg::RotB;
+                    }
+                }
+            }
+            Bg::RotSync => {
+                // Site::WpRotSync: the directory fsync before the marker; a failure ends the flush (the rotation did not run) and the next one retries.
+                if fail {
+                    d.wlock = false;
+                    d.bg = Bg::Idle;
+                } else {
+                    sync_dir(d, disk, d.dir_epoch);
+                    rot_marker(d, disk);
+                    d.bg = Bg::RotB;
+                }
             }
             Bg::RotB => {
                 // Site::WpRename: the active file becomes the flushing file, a new one the active; the dirty blocks are claimed.
