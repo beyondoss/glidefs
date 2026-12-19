@@ -584,6 +584,9 @@ mut_abandon_ignores_lease = ["glidefs-kernels/mut_abandon_ignores_lease"]
 mut_reclaim_unjudged = ["glidefs-kernels/mut_reclaim_unjudged"]
 # `WriteCache::close_owner` sweeps the closed markers after releasing `flush_lock`: `test_close_owner_sweeps_closed_markers_under_the_flush_lock` must fail.
 mut_closed_gc_outside_lock = []
+# The crash replay's directory-ahead-of-head states (`tests/g4_crash_replay`): an attach persists no id for the mark it sets / refuses a directory ahead of a clear mark.
+mut_attach_mark_not_persisted = []
+mut_attach_dir_ahead_refused = []
 # G4 gate: the TODO entries of tests/g4_crash_replay (v5.1 ops not wired yet) are compiled in and FAIL until wired.
 g4-gate = ["test-utils"]
 # Docker-based integration tests (testcontainers + MinIO)
