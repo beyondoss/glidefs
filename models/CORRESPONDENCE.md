@@ -135,14 +135,14 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpRetire` | flush cycle: the kernel's verdict on the flushing file (flushing_file::unlink_verdict) | `glidefs/src/block/write_cache/flush.rs:1729` |
 | `WpRetireSync` | flush cycle: copies from the flushing file are made durable before it goes | `glidefs/src/block/write_cache/flush.rs:1733` |
 | `WpUnlink` | flush cycle: the flushing file is unlinked (a directory change) | `glidefs/src/block/write_cache/flush.rs:1748` |
-| `WpFloor` | recovery: the WAL sequence from which replay starts (durability::replay_floor) | `glidefs/src/block/write_cache/init.rs:53` |
-| `WpReplay` | recovery: the WAL is replayed after a power loss; every record is judged and only those below a durable marker mark their block | `glidefs/src/block/write_cache/init.rs:63` |
-| `WpRecordVerdict` | recovery: one WAL record's verdict, torn or corrupt (durability::wal_record_verdict) | `glidefs/src/block/wal.rs:730` |
-| `WpReplayAction` | recovery: whether a replayed record marks its block (durability::replay_action) | `glidefs/src/block/wal.rs:784` |
-| `WpRecoverPlan` | recovery: the plan (durability::recover_plan): refuse a corrupt WAL, copy back and sync before the unlink | `glidefs/src/block/write_cache/init.rs:90` |
-| `WpWalMark` | recovery: a block the WAL names after the `.meta` is DIRTY (flushing_file::recovered_phase) | `glidefs/src/block/write_cache/init.rs:119` |
-| `WpRewrite` | recovery: the WAL is rewritten with the records recovery trusts, over a marker, once their data is synced | `glidefs/src/block/write_cache/init.rs:155` |
-| `WpRecopy` | recovery: copy a block from the flushing file or keep the active file's (flushing_file::recopy_verdict) | `glidefs/src/block/write_cache/init.rs:293` |
+| `WpFloor` | recovery: the WAL sequence from which replay starts (durability::replay_floor) | `glidefs/src/block/write_cache/init.rs:74` |
+| `WpReplay` | recovery: the WAL is replayed after a power loss; every record is judged and only those below a durable marker mark their block | `glidefs/src/block/write_cache/init.rs:83` |
+| `WpRecordVerdict` | recovery: one WAL record's verdict, torn or corrupt (durability::wal_record_verdict) | `glidefs/src/block/wal.rs:749` |
+| `WpReplayAction` | recovery: whether a replayed record marks its block (durability::replay_action) | `glidefs/src/block/wal.rs:803` |
+| `WpRecoverPlan` | recovery: the plan (durability::recover_plan): refuse a corrupt WAL, copy back and sync before the unlink | `glidefs/src/block/write_cache/init.rs:110` |
+| `WpWalMark` | recovery: a block the WAL names after the `.meta` is DIRTY (flushing_file::recovered_phase) | `glidefs/src/block/write_cache/init.rs:139` |
+| `WpRewrite` | recovery: the WAL is rewritten with the records recovery trusts, over a marker, once their data is synced | `glidefs/src/block/write_cache/init.rs:175` |
+| `WpRecopy` | recovery: copy a block from the flushing file or keep the active file's (flushing_file::recopy_verdict) | `glidefs/src/block/write_cache/init.rs:290` |
 | `WpFinishSync` | recovery: the copied blocks are synced before the flushing file goes | `glidefs/src/block/write_cache/inner.rs:1027` |
 | `WpFinishDir` | recovery: the directory is synced before the flushing file goes | `glidefs/src/block/write_cache/inner.rs:1030` |
 | `WpFinishUnlink` | recovery: the flushing file is unlinked | `glidefs/src/block/write_cache/inner.rs:1033` |
