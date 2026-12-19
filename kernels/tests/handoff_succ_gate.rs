@@ -21,3 +21,10 @@ fn a_commit_opens_the_held_gate() {
     let held = succ_hold(SERVING);
     assert!(enter(succ_release(held, true)).is_some(), "COMMIT: the gate admits (liveness partner)");
 }
+
+#[test]
+fn a_commit_wait_without_a_commit_fails_loudly() {
+    use glidefs_kernels::handoff_phase::{commit_wait, CommitWait};
+    assert_eq!(commit_wait(false), CommitWait::FailLoud, "no COMMIT: the successor returns an error, never serves with its gates held");
+    assert_eq!(commit_wait(true), CommitWait::Serve);
+}
