@@ -17,6 +17,7 @@ use crate::block::registry::{FromRef, ImageEntry, ResolvedSource, SnapshotEntry}
 use crate::block::metrics::{ExportMetrics, MetricsSnapshot};
 use crate::block::state::Active;
 use crate::block::volume_manifest::VolumeManifest;
+use crate::block::wal::WalPurge;
 use crate::block::write_cache::{CacheError, CutIndex, SnapshotResult, WriteCache, WriteCacheConfig};
 use crate::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 use crate::config::ExportConfig;
@@ -553,10 +554,10 @@ enum Creating {
     Serving,
 }
 
-/// A create held after it claimed its name, for tests that interleave it with a purge.
+/// Pause a lifecycle operation after it claimed the export name.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
-struct CreateGate {
+struct LifecycleGate {
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -589,33 +590,27 @@ struct Teardown {
     strand: Option<Stranded>,
 }
 
-/// Clears a name's `Closing` mark when the teardown task ends without recording its outcome (a panic), so a name is never refused forever.
+/// Keep the name reserved through teardown and the entire purge sweep.
+/// A cancelled caller drops the returned guard when the worker finishes.
 struct ClosingMark {
     detaching: Arc<parking_lot::Mutex<std::collections::HashMap<String, Detaching>>>,
     name: String,
+    strand: Option<Stranded>,
 }
 
 impl ClosingMark {
-    /// Record the teardown's outcome: retain the stranded state, or clear the mark.
-    fn finish(self, strand: Option<Stranded>) {
-        let mut m = self.detaching.lock();
-        match strand {
-            Some(s) => {
-                m.insert(self.name.clone(), Detaching::Stranded(s));
-            }
-            None => {
-                m.remove(&self.name);
-            }
-        }
-        drop(m);
-        std::mem::forget(self);
+    fn finish(mut self, teardown: Teardown) -> (u64, Self) {
+        self.strand = teardown.strand;
+        (teardown.owed, self)
     }
 }
 
 impl Drop for ClosingMark {
     fn drop(&mut self) {
         let mut m = self.detaching.lock();
-        if matches!(m.get(&self.name), Some(Detaching::Closing)) {
+        if let Some(strand) = self.strand.take() {
+            m.insert(std::mem::take(&mut self.name), Detaching::Stranded(strand));
+        } else if matches!(m.get(&self.name), Some(Detaching::Closing)) {
             m.remove(&self.name);
         }
     }
@@ -835,7 +830,9 @@ pub struct ExportRouter {
     meta: Option<Arc<dyn crate::metastore::MetaStore>>,
     /// Test seam (`test-utils` and unit tests): a create stops here, holding its claim, until released.
     #[cfg(any(test, feature = "test-utils"))]
-    create_gate: parking_lot::Mutex<Option<Arc<CreateGate>>>,
+    create_gate: parking_lot::Mutex<Option<Arc<LifecycleGate>>>,
+    #[cfg(test)]
+    purge_gate: parking_lot::Mutex<Option<Arc<LifecycleGate>>>,
     /// Test seam: a create's PUT stops after its read of the map, before it reads the going-live hold, until released (`after_map_lookup`).
     #[cfg(any(test, feature = "test-utils"))]
     lookup_gate: parking_lot::Mutex<Option<Arc<LookupGate>>>,
@@ -916,11 +913,11 @@ pub struct ExportRouter {
 
 /// Validate an export name: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// must start with an alphanumeric character. Rejects path traversal attempts.
-/// The files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfile, the WAL's two
+/// The files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfiles, the WAL's two
 /// rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary and the pool record (`{name}.pool`, `ExportRouter::write_local_pool`) with its temporary. `{name}.meta.tmp.{id}` carries a counter and
 /// is swept by `remove_local_files`. The write trace (`GLIDEFS_WRITE_TRACE_DIR`) is an operator's diagnostic output in a directory of the operator's,
 /// not volume state, and is not removed.
-const LOCAL_FILE_EXTS: [&str; 12] = ["cache", "flushing", "meta", "wal", "wal.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp"];
+const LOCAL_FILE_EXTS: [&str; 13] = ["cache", "flushing", "meta", "wal", "wal.lock", "wal.handoff.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp"];
 
 /// Remove a file. A file that is not there is gone already (`Ok`); any other failure is returned, never logged and dropped.
 fn remove_file_if_exists(path: &std::path::Path) -> std::io::Result<()> {
@@ -1267,6 +1264,8 @@ impl ExportRouter {
             meta: None,
             #[cfg(any(test, feature = "test-utils"))]
             create_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            purge_gate: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             lookup_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
@@ -1817,19 +1816,11 @@ impl ExportRouter {
         }
     }
 
-    /// Delete `index/images/{name}.json` when it is the export's own (`purge_gate::image_entry_goes`: it resolves to `manifests/{name}` in
-    /// the export's `pool`, the manifest the purge deletes; a detach tags the volume so). Any other entry under the name (a base a promote
-    /// registered) is left. Idempotent: no entry, or one already gone, is `Ok`.
-    /// `decided`: the purge plan already read the entry (`ReadImage`) and named it ours, so it is not read again.
-    async fn delete_own_image_entry(&self, name: &str, pool: &str, decided: bool) -> Result<(), RouterError> {
-        if !decided {
-            let Some(entry) = self.load_image_entry(name).await? else {
-                return Ok(());
-            };
-            if !glidefs_kernels::purge_gate::image_entry_goes(entry.pool.as_bytes(), entry.manifest.as_bytes(), pool.as_bytes(), name.as_bytes()) {
-                return Ok(());
-            }
-        }
+    /// Delete `index/images/{name}.json`, which the purge plan read (`ReadImage`) and named the export's own (`purge_gate::image_entry_goes`: it
+    /// resolves to `manifests/{name}` in the export's pool, the manifest the purge deletes; a detach tags the volume so). The plan decides: there
+    /// is no second, undecided read here (a read followed by an unconditional DELETE is a window a promote's entry can fall into). Idempotent: an
+    /// entry already gone is `Ok`.
+    async fn delete_own_image_entry(&self, name: &str) -> Result<(), RouterError> {
         let path = self.index_image_path(name);
         let Some(target) = glidefs_kernels::purge_gate::purge_gate(&self.db_path, path.as_ref()) else {
             return Err(RouterError::ContentStore(crate::block::content_store::ContentStoreError::PurgeRefused(path.to_string(), glidefs_kernels::purge_gate::purge_refusal(&self.db_path, path.as_ref()))));
@@ -1850,6 +1841,14 @@ impl ExportRouter {
     /// retry handle: a purge that fails part-way leaves it in place, so the
     /// next purge finds the volume and runs every step again. `pool` is the export's pool (`cs` is rooted at it).
     async fn purge_s3_state(&self, name: &str, pool: &str, cs: &ContentStore) -> Result<(), RouterError> {
+        #[cfg(test)]
+        {
+            let gate = self.purge_gate.lock().take();
+            if let Some(g) = gate {
+                g.reached.notify_one();
+                g.release.notified().await;
+            }
+        }
         // `purge_plan::step` is the only decider (DESIGN-v5.2 T3.1): this loop performs the request `Next` names and feeds the reply back. A fast
         // purge (`cut_hw == 0`, not indexed) is one conditional DELETE of the head at the version read: no claim, no LIST, no image GET. A slow one
         // (the head names cuts or an image) goes claim -> incarnation tomb -> LIST+delete `ix/{vol}/{inc}/` -> LIST+delete `so/{h}/{vol}/{inc}/` ->
@@ -1956,7 +1955,7 @@ impl ExportRouter {
                     }
                 },
                 // The plan read the entry (`ReadImage`) and names it ours: delete it, no second GET.
-                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, pool, true).await {
+                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name).await {
                     Ok(()) => Obs::Ok,
                     Err(e) => {
                         last_err = Some(e);
@@ -5389,13 +5388,18 @@ impl ExportRouter {
         }
     }
 
+    fn closing_mark(&self, name: &str) -> ClosingMark {
+        ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string(), strand: None }
+    }
+
     /// Claim the export for a detach or a purge, atomically with the decision (`detach_handoff::entry`): the name is `Closing` from here until the
     /// teardown task records its outcome, so no other request sees it absent in between.
     fn claim_export(&self, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
         use glidefs_kernels::detach_handoff::{Act, Loc};
         let mut held = self.detaching.lock();
         let loc = self.loc_in(&held, name);
-        match glidefs_kernels::detach_handoff::entry(op, loc) {
+        let in_use = matches!(held.get(name), Some(Detaching::Stranded(s)) if Arc::strong_count(&s.cache) > 1);
+        match glidefs_kernels::detach_handoff::claim_action(op, loc, in_use) {
             Act::Done => Claim::Done,
             Act::Refuse => Claim::Refused,
             Act::Resume => match held.insert(name.to_string(), Detaching::Closing) {
@@ -5404,7 +5408,7 @@ impl ExportRouter {
             },
             Act::DropStrand => {
                 held.insert(name.to_string(), Detaching::Closing);
-                Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
+                Claim::Absent(Some(self.closing_mark(name)))
             }
             Act::Drain | Act::Proceed => match self.exports.remove(name) {
                 Some((_k, state)) => {
@@ -5415,7 +5419,7 @@ impl ExportRouter {
                 // (`detach_handoff::entry`, `Loc::Closing`), so the purge cannot report done while the create goes live.
                 None if glidefs_kernels::detach_handoff::claim_loc(op, Loc::Absent) == Loc::Closing => {
                     held.insert(name.to_string(), Detaching::Closing);
-                    Claim::Absent(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() }))
+                    Claim::Absent(Some(self.closing_mark(name)))
                 }
                 None => Claim::Absent(None),
             },
@@ -5436,7 +5440,7 @@ impl ExportRouter {
             Act::Proceed => match claim_loc(Op::Create, loc) {
                 Loc::Closing => {
                     held.insert(name.to_string(), Detaching::Closing);
-                    Ok(Creating::Held(Some(ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() })))
+                    Ok(Creating::Held(Some(self.closing_mark(name))))
                 }
                 // A served export: the create path answers its idempotent Ok and builds nothing.
                 Loc::Serving => Ok(Creating::Serving),
@@ -5942,7 +5946,7 @@ impl ExportRouter {
         let Some((_k, state)) = self.exports.remove(name) else {
             return;
         };
-        let ExportState { flush_handle, prefetch_handle, flush_shutdown_tx, .. } = state;
+        let ExportState { flush_handle, prefetch_handle, flush_shutdown_tx, handler, cache, .. } = state;
         let _ = flush_shutdown_tx.send(true);
         if let Some(h) = prefetch_handle {
             h.abort();
@@ -5950,6 +5954,8 @@ impl ExportRouter {
         }
         flush_handle.abort();
         let _ = flush_handle.await;
+        drop(handler);
+        drop(cache);
         if purged {
             self.remove_local_files_counted(name);
         }
@@ -5957,17 +5963,35 @@ impl ExportRouter {
     }
 
     /// Delete every local file an export owns: cache, flushing file, metadata,
-    /// WAL and the WAL's sibling lockfile (`wal.rs` creates `{name}.wal.lock`
-    /// and never removes it, so a purge that skipped it leaked one file per
-    /// export). Call after the export's WAL is dropped.
+    /// WAL and both WAL lockfiles. Only after the last owner drops
+    /// may either lock inode be removed.
     ///
     /// Tries every file, then reports done only when none failed (`export_lifecycle::local_files_done`): a file left behind is returned as
     /// an error naming it, so a purge is not reported while a deleted volume's cache or WAL remains for the next create of the name to replay.
     /// Idempotent: a retry removes what is left.
     fn remove_local_files(&self, name: &str) -> Result<(), RouterError> {
+        self.remove_local_data(name)?.finish()?;
+        Ok(())
+    }
+
+    /// An absent map entry does not imply the previous cache is gone.
+    /// Before unlinking anything exclude other processes, other routers,
+    /// and held references from a teardown that has timed out.
+    fn remove_local_data(&self, name: &str) -> Result<WalPurge, RouterError> {
+        let wal_path = self.cache_dir.join(format!("{name}.wal"));
+        let guard = WalPurge::acquire(wal_path.clone()).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                RouterError::Cache(CacheError::Locked(wal_path))
+            } else {
+                RouterError::Io(error)
+            }
+        })?;
         let mut failed = 0u64;
         let mut first: Option<std::io::Error> = None;
-        let mut paths: Vec<PathBuf> = LOCAL_FILE_EXTS.iter().map(|ext| self.cache_dir.join(format!("{name}.{ext}"))).collect();
+        let mut paths: Vec<PathBuf> = LOCAL_FILE_EXTS.iter()
+            .filter(|ext| !matches!(**ext, "wal.lock" | "wal.handoff.lock"))
+            .map(|ext| self.cache_dir.join(format!("{name}.{ext}")))
+            .collect();
         // `{name}.meta.tmp.{id}` (`write_metadata`, one per checkpoint, left by a failed or crashed one): the id is a counter, so a name that
         // merely begins with `{name}.meta.tmp.` (another export's `{x}.cache`) has a dot after it and is not matched.
         match std::fs::read_dir(&self.cache_dir) {
@@ -6002,7 +6026,7 @@ impl ExportRouter {
             }
         }
         if glidefs_kernels::export_lifecycle::local_files_done(failed) {
-            return Ok(());
+            return Ok(guard);
         }
         Err(RouterError::Io(first.unwrap_or_else(|| std::io::Error::other("a local file could not be removed"))))
     }
@@ -6183,45 +6207,30 @@ impl ExportRouter {
                 info!("Removing export '{}'...", name);
                 // Retain a handle to the content store for snapshot cleanup after teardown.
                 let snapshot_cs = if purge { Some((Arc::clone(&state.content_store), state.pool.clone())) } else { None };
-                let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
+                let mark = self.closing_mark(name);
                 let task_name = name.to_string();
-                let retain = !purge;
                 let handle = tokio::spawn(async move {
-                    let t = Self::teardown_export(&task_name, *state, purge, pre_drained, retain).await;
-                    let owed = t.owed;
-                    mark.finish(t.strand);
-                    owed
+                    // A purge skips draining, but it too must retain a cache
+                    // whose last external holder has not released it yet.
+                    let t = Self::teardown_export(&task_name, *state, purge, pre_drained, true).await;
+                    mark.finish(t)
                 });
                 (snapshot_cs, handle)
             }
             Claim::Strand(strand) => {
                 info!("Resuming the detach of export '{}'...", name);
-                let mark = ClosingMark { detaching: Arc::clone(&self.detaching), name: name.to_string() };
+                let mark = self.closing_mark(name);
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
                     let t = Self::close_export(&task_name, None, strand, false, false, true).await;
-                    let owed = t.owed;
-                    mark.finish(t.strand);
-                    owed
+                    mark.finish(t)
                 });
                 (None, handle)
             }
         };
-        let remaining = handle
+        let (remaining, _held) = handle
             .await
             .map_err(|e| RouterError::Io(std::io::Error::other(format!("teardown of '{name}' did not finish: {e}"))))?;
-
-        let mut purge_result = Ok(());
-        if purge {
-            // A file that cannot be removed fails the purge before the store state goes: the definition stays, the retry finds the name
-            // absent and `purge_absent_export` removes the files again, then the store state.
-            self.remove_local_files(name)?;
-            info!("Purged cache files for export '{}'", name);
-
-            if let Some((cs, pool)) = &snapshot_cs {
-                purge_result = self.purge_s3_state(name, pool, cs).await;
-            }
-        }
 
         if !crate::block::detach::detach_reported(remaining) {
             return Err(RouterError::DrainIncomplete {
@@ -6231,7 +6240,12 @@ impl ExportRouter {
             });
         }
 
-        purge_result?;
+        if let Some((cs, pool)) = snapshot_cs {
+            let guard = self.remove_local_data(name)?;
+            self.purge_s3_state(name, &pool, &cs).await?;
+            guard.finish()?;
+            info!("Purged cache files for export '{}'", name);
+        }
         info!("Export '{}' removed", name);
         Ok(())
     }
@@ -6240,10 +6254,12 @@ impl ExportRouter {
     /// state is swept, with no pool looked up by name (T4.12). A pool with no head is swept for the volume's snapshots, index entries and manifests
     /// a crashed purge or create left (every step is idempotent), and the index entries are keyed by name alone, so they go too.
     async fn purge_absent_export(&self, name: &str, pool: &str) -> Result<(), RouterError> {
-        self.remove_local_files(name)?;
+        let guard = self.remove_local_data(name)?;
         let s3_prefix = format!("{}/exports/{}", self.db_path, pool);
         let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-        self.purge_s3_state(name, pool, &cs).await
+        self.purge_s3_state(name, pool, &cs).await?;
+        guard.finish()?;
+        Ok(())
     }
 
     /// Shutdown all exports gracefully.
@@ -7484,7 +7500,7 @@ mod tests {
     async fn a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live() {
         let temp_dir = TempDir::new().unwrap();
         let router = Arc::new(create_test_router(&temp_dir).await);
-        let gate = Arc::new(CreateGate::default());
+        let gate = Arc::new(LifecycleGate::default());
         *router.create_gate.lock() = Some(Arc::clone(&gate));
 
         let creating = {
@@ -7567,6 +7583,67 @@ mod tests {
         assert!(err.to_string().contains("nbd"), "the error names the manager: {err}");
         router.device_fault.store(false, Ordering::Relaxed);
         router.shutdown_devices().await.expect("a shutdown with nothing failing is done");
+    }
+
+    #[tokio::test]
+    async fn live_purge_holds_name_during_store_cleanup_and_releases_it_on_cancellation() {
+        let dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&dir).await);
+        router.create_export(test_export_config("pending"), false, None, None).await.unwrap();
+        let gate = Arc::new(LifecycleGate::default());
+        *router.purge_gate.lock() = Some(Arc::clone(&gate));
+        let sweep = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.remove_export("pending", true, Some("pending")).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
+        assert!(!dir.path().join("pending.wal").exists());
+        assert!(matches!(router.claim_for_create("pending"), Err(RouterError::Detaching(_))));
+        assert!(matches!(router.detach_export("pending").await, Err(RouterError::Detaching(_))));
+        sweep.abort();
+        assert!(sweep.await.unwrap_err().is_cancelled());
+        assert!(router.read_definition("pending", "pending").await.unwrap().is_some());
+        router.purge_export("pending", 0, 0).await.unwrap();
+        assert!(!dir.path().join("pending.wal.lock").exists());
+        assert!(!dir.path().join("pending.wal.handoff.lock").exists());
+        router.create_export(test_export_config("pending"), false, None, None).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wal_ownership_absent_router_cannot_purge_live_volume() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TempDir::new().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let owner = create_test_router_on(&dir, store.clone()).await;
+        let other = create_test_router_on(&dir, store).await;
+        owner.create_export(test_export_config("busy"), false, None, None).await.unwrap();
+        let path = dir.path().join("busy.wal");
+        let ino = path.metadata().unwrap().ino();
+        assert!(other.purge_absent_export("busy", "busy").await.is_err());
+        assert_eq!(path.metadata().unwrap().ino(), ino);
+        assert!(other.read_definition("busy", "busy").await.unwrap().is_some());
+        owner.detach_export("busy").await.unwrap();
+        other.purge_absent_export("busy", "busy").await.unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wal_ownership_purge_keeps_a_retained_cache_until_retry() {
+        let dir = TempDir::new().unwrap();
+        let router = create_test_router(&dir).await;
+        router.create_export(test_export_config("busy"), false, None, None).await.unwrap();
+        let held = Arc::clone(&router.exports.get("busy").unwrap().cache);
+        let result = router.purge_export("busy", 0, 0).await;
+        assert!(dir.path().join("busy.wal").exists());
+        assert!(dir.path().join("busy.wal.lock").exists());
+        assert!(router.read_definition("busy", "busy").await.unwrap().is_some());
+        assert!(matches!(result, Err(RouterError::DrainIncomplete { .. })));
+        assert!(matches!(router.claim_for_create("busy"), Err(RouterError::Detaching(_))));
+        assert!(matches!(router.purge_export("busy", 0, 0).await, Err(RouterError::Detaching(_))));
+        assert!(dir.path().join("busy.wal").exists());
+        drop(held);
+        router.purge_export("busy", 0, 0).await.unwrap();
+        assert!(!dir.path().join("busy.wal").exists());
     }
 
     /// A purge reports done only with every local file gone (`export_lifecycle::local_files_done`, `mut_local_remove_forgiven`): a file that
@@ -8080,8 +8157,8 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner("high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
-            cs.put_snapshot("high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
+            cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
             router
@@ -8155,7 +8232,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner("crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&glidefs_kernels::cut_hold::CutHold::under(&()), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 
@@ -10506,16 +10583,19 @@ mod tests {
         drop(clone);
     }
 
-    /// A purge of a stranded export drops the record: the name is free, and a later detach has nothing to resume.
+    /// A purge can discard a stranded record only once the last external holder has released the cache.
     #[tokio::test(start_paused = true)]
     async fn test_a_purge_drops_a_stranded_detach() {
         let router = ExportRouter::new_for_test().await;
         router.create_export(test_export_config("gone"), false, None, None).await.unwrap();
         let clone = router.exports.get("gone").map(|e| Arc::clone(&e.value().cache)).unwrap();
         assert!(router.detach_export("gone").await.is_err());
-        router.purge_export("gone", 0, 0).await.expect("the purge drops the stranded record");
-        assert!(router.detaching.lock().get("gone").is_none(), "no record is left for a purged volume");
+        assert!(matches!(router.purge_export("gone", 0, 0).await, Err(RouterError::Detaching(_))));
+        assert!(matches!(router.detaching.lock().get("gone"), Some(Detaching::Stranded(_))));
+        assert!(matches!(router.claim_for_create("gone"), Err(RouterError::Detaching(_))));
         drop(clone);
+        router.purge_export("gone", 0, 0).await.expect("the purge drops the unheld stranded record");
+        assert!(router.detaching.lock().get("gone").is_none(), "no record is left for a purged volume");
         assert!(router.detach_export("gone").await.is_ok(), "nothing to resume");
     }
 

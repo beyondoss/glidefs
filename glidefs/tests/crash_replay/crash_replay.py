@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 import zlib
 
@@ -138,8 +139,10 @@ def decode_block(b):
 # ---------------------------------------------------------------- glidefs process
 
 class Glidefs:
-    def __init__(self, a, name, cache_dir, s3port, port, logfile, zc):
-        self.a, self.name, self.port, self.logfile = a, name, port, logfile
+    def __init__(self, a, name, cache_dir, s3port, port, logfile, zc, create=False):
+        # `create`: the recording daemon has no static export (a v5.2 create must name its holder, which only the API's PUT carries,
+        # `create_export` in the API); the replays recover the export the recording created, from the cache's pool record and the head.
+        self.a, self.name, self.port, self.logfile, self.create = a, name, port, logfile, create
         cfg = f"""
 [cache]
 dir = "{cache_dir}"
@@ -165,11 +168,11 @@ max_connections = 16
 api_max_connections = 16
 max_exports = 4
 
-[[servers.nbd.exports]]
+{"" if create else f"""[[servers.nbd.exports]]
 name = "{name}"
 size_gb = {a.nblocks * BS / 2**30}
 transport = "ublk"
-
+"""}
 [servers.ublk]
 nr_queues = 1
 """
@@ -186,7 +189,31 @@ nr_queues = 1
                                   stdin=subprocess.DEVNULL)
         self.dev = None
 
+    def create_export(self, timeout=90):
+        """PUT the export (intent=create, holder node 1 incarnation 1, class instance). A create is idempotent (a retry finds its own
+        head), so a refused or unanswered one is repeated until `timeout`, then fails the run."""
+        end, last = time.time() + timeout, None
+        body = json.dumps({"size_gb": self.a.nblocks * BS / 2**30, "transport": "ublk"}).encode()
+        while time.time() < end:
+            if self.p.poll() is not None:
+                raise RuntimeError(f"glidefs exited rc={self.p.returncode}")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/exports/{self.name}?intent=create&holder=1:1&class=instance",
+                data=body, method="PUT", headers={"Content-Type": "application/json"})
+            try:
+                urllib.request.urlopen(req, timeout=60).read()
+                return
+            except urllib.error.HTTPError as e:
+                last = f"{e.code} {e.read().decode(errors='replace')[:200]}"
+            except Exception as e:
+                last = repr(e)
+            time.sleep(0.5)
+        raise RuntimeError(f"export create failed: {last}")
+
     def wait_ready(self, timeout=90):
+        if self.create:
+            self.create_export(timeout)
+            self.create = False
         end = time.time() + timeout
         while time.time() < end:
             if self.p.poll() is not None:
@@ -340,7 +367,7 @@ def record(a, zc):
     st = s3stub.State(mark=dm.mark, journal_dir=journal, delay=a.s3_delay_ms / 1000,
                        fault_rate=a.s3_fault_rate, fault_seed=a.seed)
     srv = s3stub.serve(st, 19500)
-    g = Glidefs(a, "crash", cache, 19500, 19000, f"{out}/glidefs-record.log", zc)
+    g = Glidefs(a, "crash", cache, 19500, 19000, f"{out}/glidefs-record.log", zc, create=True)
     watchers = []
     try:
         dev = g.wait_ready()

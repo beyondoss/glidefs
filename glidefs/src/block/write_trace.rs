@@ -59,6 +59,8 @@ pub struct WriteTracer {
     start: Instant,
     block_size: u32,
     warned: AtomicBool,
+    /// An entry was dropped on an I/O error: the trace is incomplete, and `finish` says so.
+    failed: AtomicBool,
 }
 
 impl WriteTracer {
@@ -106,6 +108,7 @@ impl WriteTracer {
             start: Instant::now(),
             block_size,
             warned: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -127,24 +130,26 @@ impl WriteTracer {
         buf[6..8].copy_from_slice(&span.to_le_bytes());
         buf[8..16].copy_from_slice(&elapsed_us.to_le_bytes());
 
-        // Best-effort: drop writes on I/O error rather than failing the
-        // guest write path.
+        // The guest write path is not failed by a trace I/O error, but the trace is now incomplete: the failure is remembered and `finish`
+        // returns it, so a consumer (the boot-set capture) never reads a truncated trace as a whole one.
         let mut w = self.writer.lock();
-        if let Err(e) = w.write_all(&buf)
-            && !self.warned.swap(true, Ordering::Relaxed)
-        {
-            warn!(error = %e, "write trace I/O failed, further errors will be silent");
+        if let Err(e) = w.write_all(&buf) {
+            self.failed.store(true, Ordering::Release);
+            if !self.warned.swap(true, Ordering::Relaxed) {
+                warn!(error = %e, "write trace I/O failed: the trace is incomplete (finish reports it)");
+            }
         }
     }
 
-    /// Flush buffered data to disk. Called on export teardown.
-    pub fn finish(&self) {
+    /// Flush buffered data to disk. Called on export teardown. An error means the trace on disk is incomplete (an entry was dropped, or the
+    /// flush failed): the caller must not use it.
+    pub fn finish(&self) -> std::io::Result<()> {
         let mut w = self.writer.lock();
-        if let Err(e) = w.flush()
-            && !self.warned.swap(true, Ordering::Relaxed)
-        {
-            warn!(error = %e, "write trace flush failed");
+        let flushed = w.flush();
+        if self.failed.load(Ordering::Acquire) && !cfg!(feature = "mut_trace_drop_unreported") {
+            return Err(std::io::Error::other("write trace dropped an entry on an I/O error"));
         }
+        flushed
     }
 }
 
@@ -251,7 +256,7 @@ mod tests {
         tracer.record(0, 131072, TraceOp::Write); // block 0, 1 block
         tracer.record(131072 * 5, 131072 * 3, TraceOp::Write); // blocks 5-7, 3 blocks
         tracer.record(131072 * 2, 131072, TraceOp::Trim); // block 2, trim
-        tracer.finish();
+        tracer.finish().unwrap();
 
         // Read back
         let data = std::fs::read(&path).unwrap();
@@ -289,7 +294,7 @@ mod tests {
         let path = dir.path().join("empty.trace");
 
         let tracer = WriteTracer::new(&path, 131072, 512, "empty").unwrap();
-        tracer.finish();
+        tracer.finish().unwrap();
 
         let data = std::fs::read(&path).unwrap();
         assert_eq!(data.len(), 64); // header only
@@ -309,10 +314,30 @@ mod tests {
 
         let long_name = "a".repeat(64);
         let tracer = WriteTracer::new(&path, 131072, 100, &long_name).unwrap();
-        tracer.finish();
+        tracer.finish().unwrap();
 
         let data = std::fs::read(&path).unwrap();
         let header = read_header(&data).unwrap();
         assert_eq!(header.export_name.len(), 32);
+    }
+
+    /// A trace whose writes fail is reported by `finish`, never read as a whole trace (`mut_trace_drop_unreported`). `/dev/full` accepts the
+    /// header's open and fails every flush with ENOSPC.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trace_that_dropped_an_entry_fails_finish() {
+        let file = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let tracer = WriteTracer {
+            writer: parking_lot::Mutex::new(BufWriter::with_capacity(16, file)),
+            start: Instant::now(),
+            block_size: 131072,
+            warned: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        };
+        // A 16-byte buffer: the second entry forces a write, which fails.
+        tracer.record(0, 131072, TraceOp::Read);
+        tracer.record(131072, 131072, TraceOp::Read);
+        tracer.record(131072 * 2, 131072, TraceOp::Read);
+        assert!(tracer.finish().is_err(), "a trace that lost entries must not finish Ok");
     }
 }

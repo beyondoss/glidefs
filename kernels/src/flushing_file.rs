@@ -821,6 +821,61 @@ pub fn skipped_block(p: Phase, ff: Presence, c: Copy) -> (r: Skip)
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Rotation
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rotate {
+    /// Rename the active file to the flushing path: nothing is there to overwrite.
+    Rotate,
+    /// A flushing file exists: the rename would replace it, destroying the only copy of a claimed block's bytes.
+    Refuse,
+}
+
+#[cfg(not(feature = "mut_f20_today"))]
+pub open spec fn rotate_spec(ff: Presence) -> Rotate {
+    match ff {
+        Presence::Absent => Rotate::Rotate,
+        Presence::Present => Rotate::Refuse,
+    }
+}
+
+/// Origin's rotation: the guard lives only in the flush that calls it, so the rename itself overwrites a flushing file.
+#[cfg(feature = "mut_f20_today")]
+pub open spec fn rotate_spec(ff: Presence) -> Rotate {
+    Rotate::Rotate
+}
+
+/// `ff`: whether a flushing file is held (the handle) or on disk (the path), read under the data-file write lock. Rotation renames the active
+/// file over the flushing path, so it runs only with none there.
+pub fn rotate_verdict(ff: Presence) -> (r: Rotate)
+    ensures
+        r == rotate_spec(ff),
+{
+    match ff {
+        Presence::Absent => Rotate::Rotate,
+        Presence::Present => if cfg!(feature = "mut_f20_today") { Rotate::Rotate } else { Rotate::Refuse },
+    }
+}
+
+/// A rotation never replaces a flushing file.
+pub proof fn thm_f_a_rotation_never_overwrites_a_flushing_file(ff: Presence)
+    requires
+        rotate_spec(ff) == Rotate::Rotate,
+    ensures
+        ff == Presence::Absent,
+{
+}
+
+/// Liveness (the flush that retires the flushing file, `unlink_verdict`, makes the next rotation possible): with no flushing file the rotation
+/// goes, so a refusal lasts only while the file does.
+pub proof fn lemma_f_a_rotation_with_no_flushing_file_goes()
+    ensures
+        rotate_spec(Presence::Absent) == Rotate::Rotate,
+{
+}
+
 /// F-DUR11: a SYNCING block is re-dirtied only after its bytes were copied from the flushing file to the active file.
 pub proof fn thm_f_a_skipped_block_is_re_dirtied_only_with_its_bytes_in_the_active_file(p: Phase, ff: Presence, c: Copy)
     requires

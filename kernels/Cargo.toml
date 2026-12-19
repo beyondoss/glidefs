@@ -584,6 +584,9 @@ mut_attach_stamp_unconditional = []
 mut_boot_serves_unrecovered = []
 # A cache still held by other references counts as closed: Verus red on `export_lifecycle::owed_after_close`.
 mut_detach_forgives_held_cache = []
+# Reject a cold open even after acquiring both slots (reused live PID).
+mut_wal_live_pid = []
+
 # `detach_handoff` (area C, second pass): a detach that meets a handoff. Each is red in Verus and in `kernels/tests/detach_handoff.rs`.
 # origin/main: a teardown that owes leaves nothing behind (the export already left the map), so the retry reports `Ok`: Verus red on `detach_handoff::thm_a_detach_never_releases_a_volume_a_handoff_holds`.
 mut_c2_today = []
@@ -630,6 +633,10 @@ mut_f17_today = []
 mut_f18_today = []
 # Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
 mut_f19_today = []
+# A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
+mut_f20_today = []
+# `socket_path`: the server removes whatever file is at its Unix socket path, a regular file or a live peer's socket: Verus red on `socket_path::thm_a_path_is_removed_only_when_it_is_a_stale_socket`; `kernels/tests/socket_path.rs`.
+mut_socket_removes_anything = []
 
 # `oci_layer` (area O). Each is red in Verus on the named fn and in the named test calling the real kernel.
 # A whiteout's path is joined to the scratch root as the tar entry gave it (`..`, absolute, empty and `.` names pass): Verus red on `oci_layer::layer_entry`; `kernels/tests/oci_layer.rs`.

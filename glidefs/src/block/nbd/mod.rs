@@ -41,6 +41,22 @@ const DEFAULT_DEAD_CONN_TIMEOUT: u32 = 30;
 /// Kernel NBD disconnects that failed for a reason other than "the device is already gone" (`glidefs_nbd_disconnect_failures_total`).
 pub static DISCONNECT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Block-queue tuning writes (`wbt_lat_usec`, `scheduler`) the kernel refused (`glidefs_nbd_queue_param_failures_total`): the device works, slower.
+pub static QUEUE_PARAM_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tune the kernel block queue under `queue` (`/sys/block/<dev>/queue`); a refused write is counted and logged, never silent.
+fn tune_queue(queue: &Path, failures: &std::sync::atomic::AtomicU64, write: impl Fn(&Path, &str) -> std::io::Result<()>) {
+    for (param, value) in [("wbt_lat_usec", "0"), ("scheduler", "none")] {
+        let path = queue.join(param);
+        if let Err(e) = write(&path, value) {
+            if !cfg!(feature = "mut_nbd_queue_param_failure_silent") {
+                failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            warn!(path = %path.display(), error = %e, "failed to set block queue param");
+        }
+    }
+}
+
 /// A netlink disconnect error that means there is nothing left to disconnect: no such index (`ENOENT`, `ENODEV`) or no device at it
 /// (the kernel answers `EINVAL` for an index it does not hold).
 fn disconnect_means_gone(e: &std::io::Error) -> bool {
@@ -355,13 +371,7 @@ impl NbdDeviceManager {
         // target is too aggressive for a userspace block device, and mq-deadline
         // adds overhead we don't need since we handle I/O ordering ourselves.
         if let Some(dev_name) = dev_path.file_name().and_then(|n| n.to_str()) {
-            let queue = format!("/sys/block/{dev_name}/queue");
-            for (param, value) in [("wbt_lat_usec", "0"), ("scheduler", "none")] {
-                let path = format!("{queue}/{param}");
-                if let Err(e) = std::fs::write(&path, value) {
-                    warn!(path = %path, error = %e, "failed to set block queue param");
-                }
-            }
+            tune_queue(&Path::new("/sys/block").join(dev_name).join("queue"), &QUEUE_PARAM_FAILURES, |p, v| std::fs::write(p, v));
         }
 
         info!(
@@ -897,6 +907,17 @@ mod tests {
         mgr.take_down("a", ok).await.expect("the retry's disconnect worked");
         assert!(mgr.devices.is_empty(), "the device is gone after the second call that worked");
         mgr.take_down("a", eio).await.expect("nothing registered: idempotent");
+    }
+
+    /// `mut_nbd_queue_param_failure_silent`: a refused queue-tuning write is counted.
+    #[test]
+    fn a_refused_queue_param_write_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("wbt_lat_usec")).unwrap(); // a write to a directory fails
+        let failures = std::sync::atomic::AtomicU64::new(0); // this test's own counter: no parallel test can move it
+        tune_queue(dir.path(), &failures, |p, v| std::fs::write(p, v));
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read_to_string(dir.path().join("scheduler")).unwrap(), "none", "the other param is still set");
     }
 
     /// `mut_nbd_shutdown_forgives_map_removal`: a device map that cannot be removed fails the shutdown, named in the error.

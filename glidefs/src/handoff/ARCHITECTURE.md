@@ -12,22 +12,20 @@ SERVING                                   not started
    │
    ├── SIGHUP / handoff CLI
    │
-   ├── set_all_caches_freeze(true) ◄─── freeze starts here, not at CUTOVER
-   │   (prevents WAL truncate race during entire WARMING window)
-   │
    ├── bind /run/glidefs/handoff.sock
    ├── fork+exec glidefs --handoff-from <sock> --config <path>
    │                                          │
+   │                                          │     prepare router + shared caches
    │                              connect to handoff.sock
-   │   ◄── HELLO {version=1, caps, pid} ──────┤
+   │   ◄── HELLO {version=3, caps, pid} ──────┤
    │                                          │
+   ├── fence changes, drain flushes            │
+   ├── pause checkpoint truncation            │
    ├── HELLO_ACK {version, caps, strategy,    │
    │   exports[], listener_kinds[]}           │   WARMING:
-   │   + SCM_RIGHTS: dup'd listener fds ─────►│     open foyer
+   │   + SCM_RIGHTS: dup'd listener fds ─────►│     open listed exports passively
    │                                          │     replay WAL
-   │                                          │     build ExportRouter
    │                                          │     prefetch S3 metadata
-   │                                          │     pause schedulers
    │   ◄── READY ──────────────────────────────┤
    │
    ├── freeze_all()
@@ -75,7 +73,7 @@ Per export the predecessor's gate is `Serving`, `Frozen` (the freeze began: no w
 
 An ALIVE timeout no longer leaves a slow successor replaying beside the revived predecessor. A zero-copy write counts as in flight while it holds the data file's rotation gate (`BlockHandler::cut_for_handoff`); the zero-copy entries check the gate under that guard. A freeze that cannot cut within 30 s fails (Abort(FreezeFailed), gates reopen); it never proceeds past a flush in flight.
 
-The cache has a second gate of the same kernel type, the flush gate (`WriteCache::flush_gate`, `handoff_phase::flush_enter`): every path that PUTs to the store (`flush_dirty_inner`, which both the background `flush_packs` and the snapshot/drain `flush_until_no_skips` call; `flush_to_s3`; `snapshot_owned`; `sync_manifest`; the attach stamp) holds a guard from it. `set_all_caches_phase` freezes it for every phase but Idle, `freeze_all` cuts it with the write gate, and the successor's starts frozen. So the predecessor issues no PUT and runs no rotation once PREDS_DEAD is sent (`thm_no_put_after_preds_dead`).
+The cache has a second gate of the same kernel type, the flush gate (`WriteCache::flush_gate`, `handoff_phase::flush_enter`): every path that PUTs to the store (`flush_dirty_inner`, which both the background `flush_packs` and the snapshot/drain `flush_until_no_skips` call; `flush_to_s3`; `snapshot_owned`; `sync_manifest`; the attach stamp) holds a guard from it. `prepare_snapshot` cuts the flush gate before HELLO_ACK. `freeze_all` rechecks the cut with the write gate. The successor starts with its flush gate frozen. So the predecessor issues no PUT and runs no rotation once PREDS_DEAD is sent (`thm_no_put_after_preds_dead`).
 
 The successor adopts each export, ublk or NBD, only after `HandoffCoordinator::takeover_exports`: WAL tail replay, flush-file recovery, manifest reload, and `handoff_phase::takeover_verdict` (the replay reached the snapshot's `last_wal_seq`; the manifest is the store's, or absent while the warmed one is empty). A refusal fails the takeover; the predecessor revives. The snapshot's token is adopted only when it equals the store's (`fence_kernel::adopt_seed`). The fencing token travels in `ExportSnapshot` (`generation`, `lease_revision`; protocol version 2) so the successor syncs under the predecessor's token.
 
@@ -97,7 +95,7 @@ The successor adopts each export, ublk or NBD, only after `HandoffCoordinator::t
 
 ### After `NotServed`: how the node gets back to serving
 
-`NotServed` means the predecessor holds its gates cut because the successor may still be replaying (or the devices did not come back). The daemon logs at ERROR level (`handoff failed and this daemon is NOT serving its devices; exiting for operator action`), answers the `glidefs handoff` CLI with `F` and the reason (so a deploy gate fails), skips the drain (the flush gate is cut) and exits non-zero. The unit (`deploy/systemd/glidefs.service`: `Restart=on-failure`, `RestartSec=10`, `KillMode=mixed`, `StartLimitBurst=1` per 60 s) then restarts it: `KillMode=mixed` SIGKILLs the rest of the cgroup, which kills an unreaped successor, and the cold start scans the kernel for QUIESCED ublk devices and runs `recover_quiesced_devices` against the device map and each export's `export.json` (`cli/server.rs`, "Recovering this node's exports from local device map"), replaying each WAL. If the restart lands inside a 60 s start-limit window of an earlier start, systemd refuses it (`start-limit-hit`): the unit stays `failed`, the devices stay QUIESCED and I/O to them stalls until an operator runs `systemctl reset-failed glidefs && systemctl start glidefs`. The unit's restart policy is unchanged by this fix.
+`NotServed` keeps the export set fenced. The successor may still hold a WAL slot even before cutover, or device recovery may have failed after cutover. The daemon logs at ERROR level (`handoff failed and this daemon is NOT serving its devices; exiting for operator action`), answers the `glidefs handoff` CLI with `F` and the reason (so a deploy gate fails), skips the drain (the flush gate is cut) and exits non-zero. The unit (`deploy/systemd/glidefs.service`: `Restart=on-failure`, `RestartSec=10`, `KillMode=mixed`, `StartLimitBurst=1` per 60 s) then restarts it: `KillMode=mixed` SIGKILLs the rest of the cgroup, which kills an unreaped successor, and the cold start scans the kernel for QUIESCED ublk devices and runs `recover_quiesced_devices` against the device map and each export's `export.json` (`cli/server.rs`, "Recovering this node's exports from local device map"), replaying each WAL. If the restart lands inside a 60 s start-limit window of an earlier start, systemd refuses it (`start-limit-hit`): the unit stays `failed`, the devices stay QUIESCED and I/O to them stalls until an operator runs `systemctl reset-failed glidefs && systemctl start glidefs`. The unit's restart policy is unchanged by this fix.
 
 What fires: the ERROR log line, the non-zero exit (the unit goes `failed`, `systemctl status`), and the CLI's non-zero exit. `glidefs_handoff_outcome_total{result="failed"}` is also incremented, but `handoff::metrics::render_prometheus` is not wired to any endpoint yet and the process exits right after, so no Prometheus metric or alert fires from this repo; an alert on `glidefs.service` entering `failed` is the platform's to add.
 
@@ -107,7 +105,7 @@ What fires: the ERROR log line, the non-zero exit (the unit goes `failed`, `syst
 |---|---|---|
 | **WARMING** | The window where S does all slow startup: foyer open, WAL replay, S3 prefetch, ExportRouter build. P serves I/O normally throughout. | Not the stall window — guests see no I/O impact here. |
 | **freeze** | Per-export write gate (`gate.rs`, the proven `handoff_phase` kernel: `Serving` -> `Frozen` -> `Cut`). `freeze_all()` freezes every handler (no new write is admitted: `write`, `trim`, `write_zeroes` and the zero-copy entries wait at the gate, held not failed), cuts it once every write admitted before the freeze has completed, then fsyncs the WAL. PREDS_DEAD is sent only after every cut. Distinct from `freeze_in_progress`. | Not the same as the ublk QUIESCED state (a kernel concept). |
-| **freeze_in_progress** | A WriteCache flag set from SIGHUP through end-of-handoff (success or revival). Prevents flush_scheduler from calling `wal.truncate()`. | Not the write-blocking freeze — that's `freeze_all()` called after READY. |
+| **Warming phase** | P pauses checkpoints after taking the export-set fence and before sending HELLO_ACK. S opens caches in passive mode. | Device writes continue on P until `freeze_all()`. |
 | **QUIESCED** | Kernel ublk device state after the predecessor drops its UblkServer. In-flight bios queue in the kernel; no userspace daemon is processing them. | Not a glidefs application state — it's a kernel ublk state machine value. |
 | **CRH** (Cooperative Recovery Handoff) | The only implemented strategy. Uses `UBLK_F_USER_RECOVERY`: predecessor drops UblkServer, kernel QUIESCES devices, successor recovers via `START_USER_RECOVERY`+FETCH_REQ+`END_USER_RECOVERY`. | Not the same as crash recovery — CRH requires both processes to cooperate. |
 | **PIOD** (Per-IO Daemon) | Reserved future strategy for kernel 6.16+. Per-tag daemon tracking eliminates the QUIESCED transition entirely. | Not implemented in any current build. |
@@ -127,24 +125,42 @@ After `A` the daemon keeps the connection open until the handoff has an outcome,
 
 ### Export-set fence
 
-The successor builds its router from the node's device maps, then sends HELLO, and the predecessor snapshots its exports for HELLO_ACK. Warming takes seconds to tens of seconds; the predecessor keeps serving `PUT` and `DELETE /api/exports/{name}` throughout. Left alone, an export created in that time is missing from the successor (an abort at best; at worst a live ublk device no handler claims), and one removed in it is warmed on the successor and registered again by the serve loop.
+Before HELLO, S prepares the object store, the shared caches and an empty
+router. P continues serving creates, deletes and resizes. A resize must
+reopen the volume after detach, and purge must obtain both WAL slots.
+Opening even a passive volume during this interval would prevent both.
 
-So the export set is fenced, once, at the one moment that decides it:
+1. API changes and boot recovery retries hold `ExportRouter::lifecycle`
+   shared. At HELLO, P waits up to 30 seconds for the exclusive lock.
+   P aborts if an export is still withheld, because HELLO_ACK cannot
+   convey an outstanding boot retry or its error.
+2. P closes flush admission and waits up to 30 seconds across all
+   volumes for admitted flushes to finish. It then drains in-flight
+   checkpoints and pauses truncation before sending HELLO_ACK. S opens
+   exactly the listed volumes from the heads in the indicated pools.
+   Only cold starts recover from device maps and static
+   configuration. S checks the name, pool, actual device size, read-only
+   state and writer token, then prefetches metadata before READY.
+3. P retains the fence through cutover or abort. A returning predecessor
+   releases it only after reaping S and reopening its own flush gates.
+   An exiting predecessor keeps it until exit. Monitor `fence_held_ms`
+   for the wait imposed on queued export changes.
 
-- `ExportRouter::lifecycle` is a `RwLock`. `PUT` (create/attach/resize) and `DELETE` hold it shared for their whole run, so an export is created with its head (which holds its definition) written and its device registered, or not at all.
-- On HELLO the predecessor takes it exclusive (`fence_export_set`, 30 s; if a create or remove is stuck longer, the handoff aborts and the predecessor serves on). It then re-applies the Warming phase to every cache (exports created since the handoff began missed it, and a checkpoint there would truncate the WAL the successor is about to open), and takes the snapshot. The snapshot is now final.
-- The fence is held until the predecessor aborts or revives (released) or exits (never released, so a request queued behind it cannot run once the successor serves; its client sees a reset and retries against the successor).
-- The successor makes its router equal the snapshot (`HandoffCoordinator::adopt_snapshot`) before it sends READY: a listed export it did not warm is warmed from its head, read at the pool the predecessor lists (`ExportSnapshot.pool`); a warmed export that is not listed is forgotten without writing anything (its local files are deleted too if `export.json` is gone, which means a purge); an export listed at a different size (resized) is forgotten and warmed again. Only an export it cannot warm at all is an `ExportMismatch`.
+Cold startup and purge acquire exclusive locks on both current lockfile
+inodes. During handoff S holds the free slot while P owns the other.
+`WalLease` checks the kernel's contended lock against S's direct parent
+via `/proc/locks`. The PID recorded on disk is diagnostic only. Each
+cache retains its slot across WAL replacement. These rules require
+matching binaries and a shared view of the lock inodes and kernel locks.
 
-Why every crash point is safe. All the successor's work is in its own memory plus WAL/cache files it opens exactly as warming already does; nothing it does before PREDS_DEAD changes durable state, so a successor crash or abort leaves the predecessor serving (the fence is dropped with the abort). A predecessor crash drops the fence with the process and cold-start recovery runs as before. The window between the snapshot and the freeze needs nothing new: no export can appear or go, and writes to the listed exports are covered by the freeze and `replay_wal_tail` as before. Cost: a create or remove that arrives between HELLO and the end of the handoff waits for it (successor reconcile plus freeze plus cutover, normally a second or two), instead of running. No kernel models this transition, so there is nothing to add to a proof; the end-to-end tests below are the proof.
-
-Proofs: `handoff_export_churn_warm_window_crh`, `handoff_export_churn_frozen_crh`, `handoff_dry_run_outcome_crh` in `tests/handoff_durability.rs`, run on both ublk transports in CI's kernel-devices job.
-
-### Freeze-in-progress timing invariant
-
-`set_all_caches_freeze(true)` is called **before** forking the successor — not at `freeze_all()`. Without this, a checkpoint firing between `WriteCache::open` (during S's WARMING) and `PREDS_DEAD` would call `wal.truncate()` and drop WAL entries that S's `replay_wal_tail` needs to pick up after `PREDS_DEAD`. The flag is cleared (`false`) only after the handoff fully completes or is aborted, so `flush_scheduler` can safely truncate again.
-
-Two separate caches hold this flag simultaneously: P's (which still appends to the WAL during WARMING) and S's (which opens the same WAL file during WARMING, protected by the parent-process whitelist in `Wal::open`).
+The kernel-device integration cases `handoff_export_churn_warm_window_crh`,
+`handoff_export_churn_frozen_crh`, `handoff_export_churn_resize_crh` and
+`handoff_dry_run_outcome_crh` exercise both ublk transports. The resize
+case writes a marker using direct
+synchronous I/O immediately before HELLO and reads it from the successor.
+Unit tests keep a flush admitted until the protocol is waiting, then
+cover a withheld boot retry, an unreaped child and a mismatched size.
+The lock decision model assumes accurate inode and kernel ownership observations.
 
 ### WAL tail replay
 
@@ -171,7 +187,6 @@ SERVING
    │
    SIGHUP / handoff trigger
    │
-   ├── set_all_caches_freeze(true)
    ├── bind socket, fork+exec successor
    │
    WAITING_HELLO
@@ -181,6 +196,7 @@ SERVING
    │     version mismatch ──────────────► send Abort, Aborted; unfreeze; SERVING
    │     no common strategy ────────────► send Abort, Aborted; unfreeze; SERVING
    │
+   ├── fence changes, drain flushes, pause truncation
    ├── send HelloAck + SCM_RIGHTS fds
    │
    WAITING_READY
@@ -212,12 +228,13 @@ DEAD (exit 0)                        Succeeded
 
 | From | Event | To | Guard | What Actually Happens |
 |---|---|---|---|---|
-| SERVING | SIGHUP / CLI | WAITING_HELLO | — | `set_all_caches_freeze(true)`, socket bound, successor forked |
-| WAITING_HELLO | recv Hello | WAITING_READY | version match, common strategy, export-set fence taken | Warming phase re-applied; HelloAck (final snapshot) + SCM_RIGHTS listener fds sent |
+| SERVING | SIGHUP / CLI | WAITING_HELLO | — | socket bound, successor forked |
+| WAITING_HELLO | recv Hello | WAITING_READY | version match, common strategy, export-set fence taken | Warming phase applied to the final set, HelloAck (final snapshot) + SCM_RIGHTS listener fds sent |
 | WAITING_HELLO | fence not taken in 30 s | SERVING | — | Abort(Other) sent; a create or remove is stuck |
 | WAITING_HELLO | timeout / bad version | SERVING | — | Abort sent; freeze cleared |
 | WAITING_READY | recv Ready (dry_run=false) | FROZEN | — | `freeze_all()` called (blocks writes, fsyncs WALs) |
-| WAITING_READY | recv Abort / timeout | SERVING | — | freeze cleared; predecessor resumes normally |
+| WAITING_READY | recv Abort / timeout | SERVING | successor reaped | Flush gates reopened, export fence released |
+| WAITING_READY | failed abort or dry run | EXIT | successor cannot be reaped | NotServed, fence retained |
 | FROZEN | freeze_all OK | FROZEN | — | Cutover sent; `predecessor_cutover()` drops UblkServer → QUIESCED |
 | FROZEN | freeze fails | SERVING | — | Abort(FreezeFailed); `unfreeze_all()` |
 | FROZEN | cutover fails | SERVING | — | `revive_after_failed_handoff()` + unfreeze |
@@ -229,22 +246,16 @@ DEAD (exit 0)                        Succeeded
 ```
 STARTED (--handoff-from <socket>)
    │
+   ├── prepare empty router and shared caches
    ├── connect to handoff socket
-   ├── WARMING (slow startup — all of it before we talk to P):
-   │     open foyer cache
-   │     replay WAL
-   │     build ExportRouter (handlers for every export on this node's device maps)
-   │     prefetch S3 chunk metadata
-   │
    ├── send Hello{version, caps, pid, dry_run}
    ├── recv HelloAck + SCM_RIGHTS fds
    │     version mismatch ──────────────► exit with error
    │     recv Abort ────────────────────► exit with error
    │
    ├── adopt_snapshot(): router := exactly the listed exports
-   │     listed, not warmed ─────────────► warm from its head (at the listed pool)
-   │     warmed, not listed ─────────────► forget (write nothing)
-   │     resized ────────────────────────► forget, warm again
+   │     open each head at its listed pool
+   │     replay WAL and prefetch chunk metadata
    │     cannot warm one ────────────────► send Abort(ExportMismatch); exit
    │
    ├── send Ready
@@ -276,9 +287,15 @@ SERVING
 
 ## Why It Behaves This Way
 
-### `freeze_in_progress` set at SIGHUP, not at `freeze_all`
+### Checkpoint ordering
 
-The flag must cover the entire WARMING + READY-wait + freeze + cutover window. If the flush_scheduler fires a checkpoint between S's `WriteCache::open` and `freeze_all()`, it calls `wal.truncate()` — silently dropping entries S's `replay_wal_tail` is counting on. This manifests as `bad magic header 0` in fio verify. Setting the flag at SIGHUP is the only safe placement.
+S opens no volume until it receives HELLO_ACK. Closing admission alone
+leaves a race. A flush may have already rotated the data file when S
+reads a bitmap that still names blocks in the old file. If the flush
+then commits and retires that file, the bitmap can direct reads to
+unwritten offsets in the new file. P must finish the rotation and pause
+checkpoint truncation before sending HELLO_ACK. Truncating a WAL between S's first open
+and the final freeze could remove entries needed by `replay_wal_tail`.
 
 ### Why the predecessor's ExportRouter survives past `predecessor_cutover()`
 
@@ -304,21 +321,21 @@ Between S's WARMING-time `WriteCache::open` and P's `PredsDead`, P continues app
 
 **What the handoff protocol checks (aborts if invalid):**
 
-- Protocol version must be exactly `PROTOCOL_VERSION = 1` (both directions)
+- Protocol version must be exactly `PROTOCOL_VERSION = 3` (both directions)
 - Negotiated capabilities must include at least one common strategy
 - Successor's warmed router must contain every export named in `ExportSnapshot`
-- `WAL::open` parent-process whitelist: lockfile PID must equal `getppid()`
+- A contended WAL slot must belong to the passive successor’s direct parent
+- Tail replay must reach the snapshot’s `last_wal_seq` before takeover
 
 **What passes through unchecked:**
 
-- `ExportSnapshot.last_wal_seq`: carried in HelloAck but not yet verified by S (debug-aid field; S doesn't abort on mismatch)
 - Successor binary identity: P execs whatever path is configured; no signature check
 - Successor PID in HELLO: logged only; P doesn't verify it matches the forked child
 - Listener fd count vs `listener_kinds` length: mismatch triggers a warn+rebind, not an abort
 
 **Security posture:**
 
-The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned by the daemon user). Only a process running as the same user can connect. The predecessor verifies the WAL flock via `getppid()` — a stray third process holding a valid cookie can't hijack the WAL.
+The handoff socket is created at `/run/glidefs/handoff.sock` (mode 0600, owned by the daemon user). Only a process running as the same user can connect. The successor checks the kernel flock owner. That check protects WAL ownership and does not authenticate the control socket peer.
 
 ## Package Structure
 

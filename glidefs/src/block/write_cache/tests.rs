@@ -30,6 +30,41 @@ async fn test_open_fresh_cache() {
     assert_eq!(cache.dirty_block_count(), 0);
 }
 
+#[test]
+fn wal_ownership_second_cache_cannot_replace_a_live_wal() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let first = WriteCache::<Initializing>::open(config.clone()).unwrap();
+    let original = config.wal_path().metadata().unwrap().ino();
+    let second = WriteCache::<Initializing>::open(config.clone());
+    assert_eq!(config.wal_path().metadata().unwrap().ino(), original);
+    assert!(matches!(second, Err(CacheError::Locked(_))));
+    assert!(matches!(WriteCache::<Initializing>::open_fresh_active(config.clone()), Err(CacheError::Locked(_))));
+    drop(first);
+    WriteCache::<Initializing>::open(config).expect("cold reopen after final close");
+}
+
+#[test]
+fn test_wal_lockfile_conflict_preserves_cache_and_recovery_state() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let wal = config.wal_path();
+    let lock = std::fs::File::create(wal.with_extension("wal.lock")).unwrap();
+    lock.try_lock().unwrap();
+    std::fs::write(&wal, crate::block::wal::WAL_HEADER).unwrap();
+    let original = wal.metadata().unwrap().ino();
+    let token = config.token_path();
+    std::fs::write(&token, [1; 16]).unwrap();
+
+    assert!(matches!(WriteCache::<Initializing>::open(test_config(dir.path())), Err(CacheError::Locked(_))));
+    assert_eq!(wal.metadata().unwrap().ino(), original);
+    assert!(matches!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())), Err(CacheError::Locked(_))));
+    assert_eq!(std::fs::read(token).unwrap(), [1; 16]);
+    assert!(!config.data_path().exists());
+}
+
 #[tokio::test]
 async fn test_write_read() {
     let dir = TempDir::new().unwrap();
@@ -177,6 +212,44 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
         assert!(fenced(cache.pwrite_and_commit(0, b"x")));
     }
     assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
+}
+
+/// `mut_f20_today` (a rotation renames the active file over an existing flushing file): a rotation never replaces a flushing file, whoever calls
+/// it. The flushing file's bytes (the only copy of a claimed block) stay, and nothing is flagged or written.
+#[tokio::test]
+async fn test_a_rotation_refuses_to_overwrite_a_flushing_file() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    let flushing = dir.path().join("test.flushing");
+    std::fs::write(&flushing, b"the only copy of a claimed block").unwrap();
+    let before = std::fs::read(dir.path().join("test.cache")).unwrap();
+    assert!(matches!(cache.rotate_data_file(), Err(CacheError::FlushBlocked)));
+    assert!(matches!(cache.rotate_and_snapshot(), Err(CacheError::FlushBlocked)));
+    assert_eq!(std::fs::read(&flushing).unwrap(), b"the only copy of a claimed block");
+    assert_eq!(std::fs::read(dir.path().join("test.cache")).unwrap(), before, "the active file did not move");
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert_eq!(cache.dirty_block_count(), 1, "no block was claimed");
+    // With the file gone the rotation goes (the refusal lasts only while the file does).
+    std::fs::remove_file(&flushing).unwrap();
+    cache.rotate_data_file().unwrap();
+    assert!(cache.inner.flushing_active.load(Ordering::Acquire));
+}
+
+/// NEW-13 with the guard in the way of the directory trick: the rename itself fails (the active path is gone), and no rotation is left behind.
+#[tokio::test]
+async fn test_a_rotation_whose_active_file_is_gone_resets_the_rotation_flags() {
+    let dir = TempDir::new().unwrap();
+    let cache = WriteCache::<Initializing>::open(test_config(dir.path())).unwrap();
+    let cache = cache.finish_recovery().await.unwrap();
+    cache.write(0, b"dirty").unwrap();
+    std::fs::remove_file(dir.path().join("test.cache")).unwrap();
+    assert!(matches!(cache.rotate_data_file(), Err(CacheError::Io(_))));
+    assert!(!cache.inner.flushing_active.load(Ordering::Acquire));
+    assert_eq!(cache.inner.rotation_seq.load(Ordering::Acquire), 0);
+    assert!(cache.inner.flushing_file.lock().is_none());
 }
 
 /// NEW-13: a rotation whose rename fails leaves no rotation behind (`flushing_active` and `rotation_seq` reset), so the next flush is not
@@ -4983,15 +5056,15 @@ fn cut_hold_structure() {
 
     // The mints: exactly two, each on the line after the lock is taken; a third (the mutation's) lives behind its feature.
     let mints: Vec<usize> = prod.match_indices("CutHold::under(").map(|(i, _)| i).collect();
-    assert_eq!(mints.len(), 3, "CutHold::under must be called in snapshot_owned, flush_to_s3 and the mutation only");
-    for &i in &mints[..2] {
+    assert_eq!(mints.len(), 4, "CutHold::under must be called in snapshot_owned, flush_to_s3, close_owner and the mutation only");
+    for &i in &mints[..3] {
         let before = &prod[..i];
         let lock = before.rfind("flush_lock.lock().await").expect("a mint without a lock before it");
         assert!(before[lock..].lines().count() <= 4, "a CutHold must be minted right after the lock is taken");
         assert!(prod[i..].starts_with("CutHold::under(&_flush_guard)"), "a CutHold borrows the lock's guard");
     }
     assert!(
-        prod[..mints[2]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[2] - c < 600),
+        prod[..mints[3]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[3] - c < 600),
         "the third mint must be the mutation's"
     );
 
@@ -5006,6 +5079,8 @@ fn cut_hold_structure() {
     }
     assert_eq!(prod.matches(".put_snapshot_owner(").count(), 1, "only put_cut_marker writes a marker");
     assert_eq!(prod.matches(".put_snapshot(").count(), 1, "only put_cut_manifest writes a cut's manifest");
+    assert_eq!(prod.matches(".put_owner_closed(").count(), 1, "only close_owner writes a closed marker");
+    assert!(prod.contains("content_store.put_owner_closed(&hold,"), "close_owner writes the closed marker under its hold");
 
     // Order inside snapshot_owned: lock, hold, owner check, flush, marker, manifest.
     let start = prod.find("pub async fn snapshot_owned").expect("snapshot_owned");
@@ -5125,7 +5200,7 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     // The predecessor's later write to block 0, beyond this cache's sequence.
     let mut buf = Vec::new();
     crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
-    let wal = crate::block::wal::Wal::open(&config.wal_path()).unwrap();
+    let wal = &cache.inner.wal;
     wal.append_batch(&mut buf).unwrap();
     wal.sync().unwrap();
 

@@ -559,7 +559,7 @@ async fn a_snapshots_size_comes_from_its_own_manifest() {
     for e in legacy.chunks.values_mut() {
         e.live_blocks = None;
     }
-    cs.put_snapshot("sb-snap", super::head_inc(&cs, "sb-snap").await, 777, legacy.serialize().unwrap()).await.unwrap();
+    cs.put_snapshot(&glidefs_kernels::cut_hold::CutHold::under(&()), "sb-snap", super::head_inc(&cs, "sb-snap").await, 777, legacy.serialize().unwrap()).await.unwrap();
     let (cold2, _keep2) = fresh_index_cache().await;
     assert_eq!(snapshot_stored_bytes(&cs, &cold2, "sb-snap", super::head_inc(&cs, "sb-snap").await, 777).await.unwrap(), Some(5 * BS as u64));
 

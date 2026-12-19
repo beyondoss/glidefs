@@ -18,6 +18,22 @@ mut_tag_replaces_base_entry = ["glidefs-kernels/mut_tag_replaces_base_entry"]
 mut_promote_trailer_source_inc_zero = ["glidefs-kernels/mut_promote_trailer_source_inc_zero"]
 mut_head_fmt_unchecked = ["glidefs-kernels/mut_head_fmt_unchecked"]
 mut_seize_unconditioned = ["glidefs-kernels/mut_seize_unconditioned"]
+# The write path (tests/writepath.rs). mut_write_keeps_syncing and mut_f16..f19_today have a `models:` leg in mutants.tsv; the rest are `kernels` rows
+# (a `+` joins glidefs:/models: legs only), shown red by the same tests, unregistered.
+mut_d1_today = ["glidefs-kernels/mut_d1_today"]
+mut_d2_today = ["glidefs-kernels/mut_d2_today"]
+mut_d_gc_running_covers = ["glidefs-kernels/mut_d_gc_running_covers"]
+mut_d_gc_end_keeps_running = ["glidefs-kernels/mut_d_gc_end_keeps_running"]
+mut_d_ack_ignores_sync = ["glidefs-kernels/mut_d_ack_ignores_sync"]
+mut_d5b_today = ["glidefs-kernels/mut_d5b_today"]
+mut_h2_today = ["glidefs-kernels/mut_h2_today"]
+mut_d9_today = ["glidefs-kernels/mut_d9_today"]
+mut_d7b_today = ["glidefs-kernels/mut_d7b_today"]
+mut_write_keeps_syncing = ["glidefs-kernels/mut_write_keeps_syncing"]
+mut_f16_today = ["glidefs-kernels/mut_f16_today"]
+mut_f17_today = ["glidefs-kernels/mut_f17_today"]
+mut_f18_today = ["glidefs-kernels/mut_f18_today"]
+mut_f19_today = ["glidefs-kernels/mut_f19_today"]
 
 [lints]
 workspace = true
