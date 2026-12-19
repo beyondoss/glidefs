@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 use glidefs_kernels::attempts::{Next, Site, next_try};
-use glidefs_kernels::device_map_kernel::{Load, load_verdict, needs_write, written_after};
+use glidefs_kernels::device_map_kernel::{Load, SetAside, load_verdict, quarantine_of, needs_write, written_after};
 
 /// Devices that could not be taken down after their map write failed at registration (`glidefs_ublk_unregister_failures_total`): each is leaked.
 pub static UNREGISTER_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -41,23 +41,22 @@ pub(super) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, Err(e.to_string())),
         Err(e) => (false, Err(e.to_string())),
     };
-    match load_verdict(absent, parsed.is_ok()) {
-        Load::Fresh => Ok(HashMap::new()),
+    let verdict = load_verdict(absent, parsed.is_ok());
+    if let Some(aside) = quarantine_of(verdict) {
+        QUARANTINED.fetch_add(1, Ordering::Relaxed);
+        set_aside(path, aside, &parsed.err().unwrap_or_default())?;
+        return Ok(HashMap::new());
+    }
+    match verdict {
         Load::Use => Ok(parsed.unwrap_or_default()),
-        verdict @ Load::Quarantine => {
-            QUARANTINED.fetch_add(1, Ordering::Relaxed);
-            set_aside(path, verdict, &parsed.err().unwrap_or_default())?;
-            Ok(HashMap::new())
-        }
+        // `Fresh`: no file. (`Quarantine` returned above.)
+        _ => Ok(HashMap::new()),
     }
 }
 
-/// Performs the kernel's `Load::Quarantine` verdict: the unusable file is renamed to `<name>.corrupt`. Takes the verdict as a parameter
+/// Performs the kernel's `Load::Quarantine` verdict: the unusable file is renamed to `<name>.corrupt`. Takes the go-ahead (`SetAside`, built only by `quarantine_of`) as a parameter
 /// (a listed performer type), so only a caller the kernel sent here can rename; any other verdict leaves the file alone.
-fn set_aside(path: &Path, verdict: Load, why: &str) -> std::io::Result<()> {
-    if verdict != Load::Quarantine {
-        return Ok(());
-    }
+fn set_aside(path: &Path, _go: SetAside, why: &str) -> std::io::Result<()> {
     let aside = path.with_file_name(format!("{}.corrupt", file_name(path)));
     // The evidence must survive: when it cannot be set aside the startup fails (the next write would destroy it).
     std::fs::rename(path, &aside).inspect_err(|e| {
@@ -73,6 +72,11 @@ fn file_name(path: &Path) -> &str {
 
 /// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind; no writer of the previous run is alive.
 pub(crate) fn remove_stray_tmps(path: &Path) {
+    sweep_stray_tmps(path, &STRAY_TMP_FAILURES);
+}
+
+/// [`remove_stray_tmps`], counting a file that cannot be removed in `failures` (a test passes its own).
+fn sweep_stray_tmps(path: &Path, failures: &AtomicU64) {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -85,7 +89,7 @@ pub(crate) fn remove_stray_tmps(path: &Path) {
         if n.starts_with(&prefix) && n.ends_with(".tmp") {
             if let Err(err) = std::fs::remove_file(e.path()) {
                 if err.kind() != std::io::ErrorKind::NotFound && !cfg!(feature = "mut_stray_tmp_failure_silent") {
-                    STRAY_TMP_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    failures.fetch_add(1, Ordering::Relaxed);
                     tracing::error!(path = %e.path().display(), error = %err, "stray ublk device-map temporary file could not be removed: it stays on disk");
                 }
             }
@@ -486,9 +490,9 @@ mod tests {
         let stray = dir.path().join("ublk_devices.json.99.3.tmp");
         std::fs::create_dir(&stray).unwrap();
         std::fs::write(stray.join("x"), "y").unwrap(); // remove_file on a directory fails
-        let before = STRAY_TMP_FAILURES.load(Ordering::Relaxed);
-        remove_stray_tmps(&path);
-        assert!(STRAY_TMP_FAILURES.load(Ordering::Relaxed) > before, "the failure is counted");
+        let failures = AtomicU64::new(0); // this test's own counter: no parallel test can move it
+        sweep_stray_tmps(&path, &failures);
+        assert_eq!(failures.load(Ordering::Relaxed), 1, "the failure is counted");
         assert!(stray.exists());
     }
 

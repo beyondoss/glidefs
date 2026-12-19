@@ -45,12 +45,12 @@ pub static DISCONNECT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub static QUEUE_PARAM_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Tune the kernel block queue under `queue` (`/sys/block/<dev>/queue`); a refused write is counted and logged, never silent.
-fn tune_queue(queue: &Path, write: impl Fn(&Path, &str) -> std::io::Result<()>) {
+fn tune_queue(queue: &Path, failures: &std::sync::atomic::AtomicU64, write: impl Fn(&Path, &str) -> std::io::Result<()>) {
     for (param, value) in [("wbt_lat_usec", "0"), ("scheduler", "none")] {
         let path = queue.join(param);
         if let Err(e) = write(&path, value) {
             if !cfg!(feature = "mut_nbd_queue_param_failure_silent") {
-                QUEUE_PARAM_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             warn!(path = %path.display(), error = %e, "failed to set block queue param");
         }
@@ -371,7 +371,7 @@ impl NbdDeviceManager {
         // target is too aggressive for a userspace block device, and mq-deadline
         // adds overhead we don't need since we handle I/O ordering ourselves.
         if let Some(dev_name) = dev_path.file_name().and_then(|n| n.to_str()) {
-            tune_queue(&Path::new("/sys/block").join(dev_name).join("queue"), |p, v| std::fs::write(p, v));
+            tune_queue(&Path::new("/sys/block").join(dev_name).join("queue"), &QUEUE_PARAM_FAILURES, |p, v| std::fs::write(p, v));
         }
 
         info!(
@@ -914,9 +914,9 @@ mod tests {
     fn a_refused_queue_param_write_is_counted() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("wbt_lat_usec")).unwrap(); // a write to a directory fails
-        let before = QUEUE_PARAM_FAILURES.load(Ordering::Relaxed);
-        tune_queue(dir.path(), |p, v| std::fs::write(p, v));
-        assert_eq!(QUEUE_PARAM_FAILURES.load(Ordering::Relaxed), before + 1);
+        let failures = std::sync::atomic::AtomicU64::new(0); // this test's own counter: no parallel test can move it
+        tune_queue(dir.path(), &failures, |p, v| std::fs::write(p, v));
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
         assert_eq!(std::fs::read_to_string(dir.path().join("scheduler")).unwrap(), "none", "the other param is still set");
     }
 
