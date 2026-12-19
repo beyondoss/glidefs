@@ -4354,7 +4354,10 @@ impl ExportRouter {
     /// Delete a snapshot's index entry `D/ix/{vol}/{inc}/{seq}` (a missing entry is success): the second request of `snapshot_delete::step`, after
     /// the tomb landed. The key is `(name, inc, sequence)`, a sequence never reused, so it removes only the tombed snapshot's own entry; the
     /// `AfterTomb` the kernel minted for this request is the performer's licence.
-    async fn delete_snapshot_entry(&self, name: &str, inc: u128, sequence: u64, _go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+    async fn delete_snapshot_entry(&self, name: &str, inc: u128, sequence: u64, go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+        if !go.is_entry() {
+            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its entry")));
+        }
         let path = self.index_snapshot_path(&crate::block::registry::snapshot_id(name, inc, sequence))?;
         match self.object_store.delete(&path).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
@@ -4363,7 +4366,10 @@ impl ExportRouter {
     }
 
     /// Delete a snapshot's owner markers (none is success): the third request of `snapshot_delete::step`, after the entry went.
-    async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, _go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+    async fn delete_snapshot_markers(cs: &ContentStore, name: &str, inc: u128, sequence: u64, go: &glidefs_kernels::snapshot_delete::AfterTomb) -> Result<(), RouterError> {
+        if go.is_entry() {
+            return Err(RouterError::Manifest(format!("delete of snapshot {sequence} of '{name}': the go-ahead is not for its markers")));
+        }
         cs.delete_snapshot(name, inc, sequence).await.map_err(RouterError::ContentStore)
     }
 

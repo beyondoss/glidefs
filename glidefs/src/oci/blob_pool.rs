@@ -58,7 +58,12 @@ pub struct StoreMarkers<'a>(pub &'a Arc<dyn ObjectStore>);
 
 impl glidefs_kernels::gc_liveness::MarkerPut for StoreMarkers<'_> {
     type Error = object_store::Error;
-    async fn put_marker(&self, _mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
+    async fn put_marker(&self, mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
+        // The key names the mark's owner (`{tag}.{owner:016x}.mk`): a PUT at a key carrying another owner's token is refused, so the mark cannot
+        // write another writer's marker. Nothing is written on a mismatch; the caller sees the error.
+        if !cfg!(feature = "mut_marker_put_any_key") && !key.ends_with(&format!(".{:016x}.mk", mark.owner().token())) {
+            return Err(object_store::Error::Generic { store: "oci marker", source: format!("marker key {key:?} does not carry the mark's owner").into() });
+        }
         self.0.put(&ObjectPath::from(key), PutPayload::from_static(b"")).await.map(|_| ())
     }
 }
@@ -287,6 +292,20 @@ mod failloud_tests {
     fn test_fresh_owners_are_distinct() {
         let owners: HashSet<u64> = (0..64).map(|_| fresh_owner().token()).collect();
         assert_eq!(owners.len(), 64, "a fresh owner is never an earlier one");
+    }
+
+    /// The marker PUT writes only the mark's own owner's key: another owner's key is refused and nothing lands. Red under `mut_marker_put_any_key`.
+    #[tokio::test]
+    async fn a_marker_put_cannot_write_another_owners_key() {
+        use glidefs_kernels::gc_liveness::Marked;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (mine, theirs) = (fresh_owner(), fresh_owner());
+        let their_key = blob_marker_key("oci", "abc", "t", theirs);
+        assert!(Marked::put(&StoreMarkers(&store), mine, &their_key).await.is_err(), "another owner's key is refused");
+        assert!(store.head(&ObjectPath::from(their_key)).await.is_err(), "nothing was written");
+        let my_key = blob_marker_key("oci", "abc", "t", mine);
+        assert!(Marked::put(&StoreMarkers(&store), mine, &my_key).await.is_ok(), "its own key is written");
+        assert!(store.head(&ObjectPath::from(my_key)).await.is_ok());
     }
 
     /// Two publishes of one tag hold one blob; one fails and releases; the survivor's marker still stands, so the collector keeps the blob its

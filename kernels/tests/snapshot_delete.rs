@@ -55,3 +55,11 @@ fn the_go_ahead_is_minted_for_the_two_deletes_only() {
     let (_d, n) = step(d, Obs::Ok);
     assert!(go_of(n).is_some(), "the markers' delete follows the entry");
 }
+
+/// Red under `mut_snapshot_delete_go_markers_is_entry`: the go-ahead names its delete, so the entry's performer refuses the markers' go-ahead and the
+/// markers' performer the entry's. Liveness partner: each request is handed its own.
+#[test]
+fn the_go_ahead_names_its_delete() {
+    assert!(go_of(Next::DeleteEntry).unwrap().is_entry(), "the entry's request is handed the entry's go-ahead");
+    assert!(!go_of(Next::DeleteMarkers).unwrap().is_entry(), "the markers' request is not handed the entry's");
+}

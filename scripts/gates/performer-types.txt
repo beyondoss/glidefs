@@ -13,8 +13,6 @@ PutMark	Marked::put	the licence to PUT one writer's OCI marker, minted only insi
 MapRemoval	device_map_kernel::map_removal	opaque go-ahead built only by the kernel's map_removal (a full shutdown that disconnects devices); the performer removes the nbd map only with it
 QueueParam	nbd_queue::queue_tuning	opaque tuning parameter built only by the kernel's queue_tuning; the sysfs write takes one the kernel named
 RunFileRemoval	ublk_ctrl_kernel::run_file_of_stopped	opaque go-ahead built only by run_file_of_stopped / run_file_of_deleted; the run-dir JSON is removed only with it
-AfterTomb	snapshot_delete::go_of	opaque go-ahead built only from the request the delete kernel named (DeleteEntry or DeleteMarkers); the performers delete the entry or the markers only with it
-SweepHeld	detach_handoff::hold	opaque go-ahead built only from the claim decision that leaves the name Closing; the store sweep (purge_s3_state) runs only with it
+AfterTomb	snapshot_delete::go_of	opaque go-ahead built only from the request the delete kernel named (DeleteEntry or DeleteMarkers), and it records which: each performer refuses the other's go-ahead (AfterTomb::is_entry) before it deletes
+SweepHeld	detach_handoff::hold	opaque go-ahead built only from the claim decision that leaves the name Closing; the sweep of a claimed name (purge_swept: its local files, then purge_s3_state) runs only with it. The unsaved-create unwind (finish_unsaved) also calls purge_s3_state, under the attempt's own head purge claim (admit_mutation_in + attach_kernel::unwind_purge), not under this token
 OwnFile	local_files::own_file	opaque file token built only for a name the export owns (its extensions or a checkpoint temporary); the local remove takes it, never a caller's path
-RetiredDir	local_files::retired_dirs	opaque directory token built only for a layout a release retired, never the live tier; the one-time removal takes it
-ProbeFile	local_files::probe_file	opaque scratch-file token for the readiness probe, distinct per call and a dot file no export owns; the probe writes and removes only it
