@@ -245,7 +245,7 @@ pub fn info(s: Site) -> SiteInfo {
         GcAction => s!("collector: the first-scan decision for a listed pack (gc_liveness::gc_action)", GC, "let action = gc_liveness::gc_action("),
         GcMarkersList => s!("collector: LIST the markers on one pack key (markers_block)", GC, "content_store.list_markers(chunk_idx, pack_id).await?"),
         GcMarkerStampGet => s!("collector: GET the marker holder's volume manifest for its fence stamp", GC, "content_store.get_manifest(&volume).await?"),
-        GcMarkerReclaimable => s!("collector: may this marker be removed (gc_liveness::marker_reclaimable)", GC, "marker_reclaimable_at(stamp, holder, definition, (generation, lease), now_ms())"),
+        GcMarkerReclaimable => s!("collector: may this marker be removed (gc_liveness::marker_reclaimable_at, through Reclaim::marker)", GC, "Reclaim::marker(key.clone(), stamp, holder, definition, (generation, lease), now_ms())"),
         GcClaimPut => s!("collector: PUT its own claim, create-only", GC, "content_store.claim_pack(chunk_idx, pack_id, token).await"),
         GcClaimTakeBack => s!("collector: a claim PUT that errored may have landed: DELETE it", CS, "self.take_back(&path, \"pack claim\").await;"),
         GcReclaimMarkerDelete => s!("collector: DELETE a reclaimable marker", GC, "content_store.delete_reclaimable_markers("),

@@ -156,3 +156,39 @@ fn a_writer_whose_every_pack_id_is_claimed_tries_the_bound_and_gives_up() {
     assert_eq!(ids, max, "one upload per id the kernel allows");
     assert_eq!(upload_verdict(Slot::Free, 0, max), UploadVerdict::Proceed);
 }
+
+/// Every licence to delete is minted only on the kernel's verdict on its key: a pack decided `Release`, a claim whose DELETE may still land, a
+/// claim of a pass that can still act, a marker whose holder can still publish and a layer decided `Release` get none. Red under
+/// `mut_reclaim_unjudged` (each mint licenses whatever it is asked about).
+#[test]
+fn a_licence_to_delete_is_minted_only_on_the_kernels_verdict() {
+    use glidefs_kernels::gc_liveness::{DeleteOutcome, FinalAction, Reclaim};
+    let packs = Reclaim::packs(&[(0, 1, FinalAction::Delete), (0, 2, FinalAction::Release), (3, 4, FinalAction::Delete)]).unwrap();
+    assert_eq!(packs.iter().map(|r| *r.key()).collect::<Vec<_>>(), vec![(0, 1), (3, 4)], "only the packs decided Delete");
+    assert!(Reclaim::packs(&[(0, 2, FinalAction::Release)]).is_none(), "no pack decided Delete: no licence");
+    assert!(Reclaim::own_claim(0, 1, DeleteOutcome::Confirmed).is_some());
+    assert!(Reclaim::own_claim(0, 1, DeleteOutcome::NotSent).is_some(), "nothing was sent: the claim goes");
+    assert!(Reclaim::own_claim(0, 1, DeleteOutcome::Unconfirmed).is_none(), "a DELETE that may still land keeps the claim");
+    let (gone, now) = (true, 10_000_000_000_000u64);
+    let (old, fresh) = (1u64 << 16, now << 16); // a token is its issue time in ms, shifted
+    assert!(Reclaim::stale_claim(0, 1, old, !gone, now).is_none(), "the pack still stands");
+    assert!(Reclaim::stale_claim(0, 1, fresh, gone, now).is_none(), "its pass can still act");
+    assert!(Reclaim::stale_claim(0, 1, old, gone, now).is_some());
+    assert!(Reclaim::marker("m", None, Holder::Volume, Def::Found, (1, 0), 0).is_none(), "the volume exists: its holder may yet publish");
+    assert!(Reclaim::marker("m", None, Holder::Volume, Def::Absent, (1, 0), 0).is_some(), "the volume is gone");
+    assert!(Reclaim::layer("l", FinalAction::Release).is_none());
+    assert_eq!(Reclaim::layer("l", FinalAction::Delete).map(|r| *r.key()), Some("l"));
+}
+
+/// The operator's abandon is licensed only when no collector pass can still act: a lease that has not expired by the margin refuses it (and so does
+/// an implausible expiry); no lease at all, or only expired ones, license it. Red under `mut_abandon_ignores_lease`.
+#[test]
+fn an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on() {
+    use glidefs_kernels::gc_liveness::Quiet;
+    let now = 10_000_000_000_000u64;
+    assert!(Quiet::after_leases(&[], now).is_some(), "no lease: no collector holds one");
+    assert!(Quiet::after_leases(&[now - REAP_MARGIN_MS, 1], now).is_some(), "expired by the margin");
+    assert!(Quiet::after_leases(&[now - REAP_MARGIN_MS + 1], now).is_none(), "expired, but a step may have started before it");
+    assert!(Quiet::after_leases(&[1, now + 60_000], now).is_none(), "one live lease refuses");
+    assert!(Quiet::after_leases(&[u64::MAX], now).is_none(), "a lease that never expires");
+}

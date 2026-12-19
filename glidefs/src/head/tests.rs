@@ -461,6 +461,19 @@ async fn creating_goes_live_once() {
     assert_eq!(r.read("vol").await.unwrap().unwrap().head().life, Life::Live);
 }
 
+/// The create's safety does not rest on the reap margin (`gc_liveness::CREATING_REAP_MS`): a `Creating` head the collector reaped while its create ran
+/// fails the create's `Live` write loudly and the write does not bring the head back (`model v51::slow_fork_reaped`).
+#[tokio::test]
+async fn a_reaped_creating_head_fails_its_live_write_and_is_not_resurrected() {
+    let (r, _) = reg();
+    let Created::Created(h) = r.create_unheld("vol", 0, Life::Creating, b("d"), b("m")).await.unwrap() else { panic!() };
+    let (inc, ver) = { let (head, _) = h.current().await; (head.inc, head.ver) };
+    assert!(r.reap_creating("vol", inc, ver).await.unwrap(), "the collector reaped the head");
+    let live = h.live().await;
+    assert!(matches!(live, Err(Error::NotFound | Error::Gone)), "the create's Live write fails visibly: {live:?}");
+    assert!(r.read("vol").await.unwrap().is_none(), "a failed Live write leaves no head behind");
+}
+
 #[tokio::test]
 async fn a_purged_name_is_gone_to_its_old_holder() {
     let (r, _) = reg();

@@ -977,8 +977,14 @@ pub fn creating_age(first_seen_ms: u64, now_ms: u64) -> (r: u64)
     if now_ms >= first_seen_ms { now_ms - first_seen_ms } else { 0 }
 }
 
-/// Safety: a head the collector first saw at `t` is not stale before `t + CREATING_REAP_MS`: the age the reaper judges is never more than the
-/// time since a run that really saw it. Red under `mut_creating_reaped_early` (through [`creating_head_reapable_spec`]).
+/// What this ensures, and no more: measured on the collector's own clock, a head first seen at `t` is not judged stale before `t + CREATING_REAP_MS`
+/// (the age judged is the time since the recorded sight, never more). It says nothing about the create: whether a LIVE create is done by then is the
+/// environment axiom `create_within_margin` (a live create goes `Live` or is rolled back within `CREATING_REAP_MS` of the collector's first sight,
+/// and the clock of the collector that reaps reads no more than `REAP_MARGIN_MS` ahead of the one that first saw the head). **Safety does not rest
+/// on that axiom**: a create whose head is reaped fails at its `Live` write (`HeadHandle::live`, a PUT conditional on the head's etag: the head is gone,
+/// `NotFound`/`Gone`) and rolls back, so it never commits and no root names its packs (model `v51::slow_fork_reaped`, `models/tests/gc_reap_scratch.rs`).
+/// The axiom only keeps that visible failure from happening to a create that was merely slow. Red under `mut_creating_reaped_early` (through
+/// [`creating_head_reapable_spec`]).
 pub proof fn thm_a_recorded_head_is_not_reaped_before_its_margin(t: u64, now_ms: int)
     requires
         now_ms < t as int + CREATING_REAP_MS as int,
@@ -2266,5 +2272,99 @@ impl Marked {
     /// The claims could not be read: nothing is known, so the marker goes.
     pub fn claims_unreadable(self) -> Retract {
         Retract(self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The licence to delete what the collector decided is dead. The store's bulk delete takes these and nothing else, so no key reaches a
+// DELETE except through the kernel's verdict on it: pack (`delete_decision`, `batch_keys`), own claim (`claim_fate`), stale claim
+// (`stale_claim_reapable`), pending-publish marker (`marker_reclaimable_at`), layer subtree (`delete_decision`).
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The licence to delete the object `key` names: built only by the mint fns below, each from the kernel's verdict on that key (a private
+/// field, no `Clone`/`Copy`: a licence is spent by the delete it was minted for). `K` is whatever names the object to the performer: a
+/// `(chunk, pack)`, a `(chunk, pack, token)`, a marker's path.
+///
+/// Mutation `mut_reclaim_unjudged`: every mint licenses its key whatever the verdict (`kernels/tests/gc_claims.rs`).
+#[derive(Debug)]
+pub struct Reclaim<K> {
+    key: K,
+}
+
+impl<K> Reclaim<K> {
+    /// The object this licence names.
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// The licence to delete the pending-publish marker `key`: only when its holder cannot publish ([`marker_reclaimable_at`]).
+    pub fn marker(key: K, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: u64) -> Option<Reclaim<K>> {
+        if cfg!(feature = "mut_reclaim_unjudged") || marker_reclaimable_at(stamp, holder, def, token, now_ms) {
+            Some(Reclaim { key })
+        } else {
+            None
+        }
+    }
+
+    /// The licence to delete the layer subtree `key`: only when the pass decided `Delete` ([`delete_decision`]).
+    pub fn layer(key: K, decision: FinalAction) -> Option<Reclaim<K>> {
+        match decision {
+            FinalAction::Delete => Some(Reclaim { key }),
+            FinalAction::Release if cfg!(feature = "mut_reclaim_unjudged") => Some(Reclaim { key }),
+            FinalAction::Release => None,
+        }
+    }
+}
+
+impl Reclaim<(u32, u64)> {
+    /// The licences to delete the packs of a pass's final decisions: exactly the packs decided `Delete` ([`batch_keys`]); `None` when none is.
+    pub fn packs(decisions: &[(u32, u64, FinalAction)]) -> Option<Vec<Reclaim<(u32, u64)>>> {
+        let keys: Vec<(u32, u64)> = if cfg!(feature = "mut_reclaim_unjudged") { decisions.iter().map(|&(c, p, _)| (c, p)).collect() } else { batch_keys(decisions) };
+        if keys.is_empty() { None } else { Some(keys.into_iter().map(|key| Reclaim { key }).collect()) }
+    }
+
+    /// The licence to delete the collector's own claim on pack (`chunk`, `pack`): only when no DELETE of the pack can still apply ([`claim_fate`]).
+    pub fn own_claim(chunk: u32, pack: u64, outcome: DeleteOutcome) -> Option<Reclaim<(u32, u64)>> {
+        match claim_fate(outcome) {
+            ClaimFate::Clear => Some(Reclaim { key: (chunk, pack) }),
+            ClaimFate::Keep if cfg!(feature = "mut_reclaim_unjudged") => Some(Reclaim { key: (chunk, pack) }),
+            ClaimFate::Keep => None,
+        }
+    }
+}
+
+impl Reclaim<(u32, u64, u64)> {
+    /// The licence to delete the claim `token` left on pack (`chunk`, `pack`) by an earlier pass: only when the pack is gone and that pass can no
+    /// longer act ([`stale_claim_reapable`]).
+    pub fn stale_claim(chunk: u32, pack: u64, token: u64, pack_gone: bool, now_ms: u64) -> Option<Reclaim<(u32, u64, u64)>> {
+        if cfg!(feature = "mut_reclaim_unjudged") || stale_claim_reapable(pack_gone, token, now_ms) {
+            Some(Reclaim { key: (chunk, pack, token) })
+        } else {
+            None
+        }
+    }
+}
+
+/// The licence for the operator's `glidefs gc --abandon-bless`: no collector pass can still act on any prefix's lease. The abandon deletes the
+/// layer claims a crashed collector left and the markers a bless held (the operator asserts no bless runs: the base's claim goes first, by `If-Match`,
+/// so a late base PUT is refused); a collector pass running beside it could judge a pack against a marker that is no longer there. The
+/// operator's other assertion is checked rather than trusted: [`Quiet::after_leases`] is `Some` only when every lease the store holds is past
+/// its expiry by [`REAP_MARGIN_MS`] (`lone_lease_reapable`: no step starts after `expires - CLAIM_BUDGET_MS`). Built only there (a private field,
+/// no `Clone`/`Copy`).
+///
+/// Mutation `mut_abandon_ignores_lease`: the licence is minted whatever the leases say (what `main` did: nothing was read).
+#[derive(Debug)]
+pub struct Quiet {
+    _sealed: (),
+}
+
+impl Quiet {
+    /// `leases`: the expiry (ms) of every `gc.lease` found. A lease whose expiry is not a plausible clock reading (`>= 2^62`) never expires.
+    pub fn after_leases(leases: &[u64], now_ms: u64) -> Option<Quiet> {
+        if cfg!(feature = "mut_abandon_ignores_lease") || leases.iter().all(|&e| e < (1u64 << 62) && lone_lease_reapable(true, now_ms, e)) {
+            Some(Quiet { _sealed: () })
+        } else {
+            None
+        }
     }
 }

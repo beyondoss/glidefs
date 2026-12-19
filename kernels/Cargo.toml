@@ -922,6 +922,11 @@ mut_pass_decides_without_own_record = []
 # `mut_pass_ignores_snapshots`: the packs a snapshot names are not read as named (red in `kernels/tests/gc_pass.rs` and in the v5.1 model's hop chain; no Verus claim).
 mut_pass_ignores_snapshots = []
 
+# `Reclaim`'s mints license a key whatever the kernel's verdict on it (a Release pack, a kept claim, a held marker, a live claim): `kernels/tests/gc_claims.rs::a_licence_to_delete_is_minted_only_on_the_kernels_verdict`.
+mut_reclaim_unjudged = []
+# `Quiet::after_leases` is minted whatever the leases say: `kernels/tests/gc_claims.rs::an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on`, `glidefs::an_abandon_refuses_while_a_collector_lease_stands`.
+mut_abandon_ignores_lease = []
+
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.
 vstd = "=0.0.0-2026-11-01-0251"
@@ -936,3 +941,4 @@ verify = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
