@@ -17,7 +17,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1241` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1126` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1130` |
-| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:5080` |
+| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:5083` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
 | `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2019` |
 | `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2028` |
