@@ -7281,6 +7281,32 @@ mod tests {
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
     }
 
+    /// The re-PUT of an attached export (`enforce_attach_fence_on`, api.rs) seizes at a higher lease through the cache-loss verdict like every writer
+    /// attach: after a rollback and another node's attach, a writer whose directory does not own the head's mark is refused `CacheLost` and the foreign
+    /// mark stays, instead of seizing the head with no verdict and keeping the other node's mark. Red while the seize carries no verdict.
+    #[tokio::test]
+    async fn a_reput_at_a_higher_lease_over_a_foreign_mark_is_refused() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-reput"), false, None, None).await.unwrap();
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        assert_eq!(c.rollback_export("vol-reput", "vol-reput").await.unwrap(), (1, true), "the operator accepts a's undrained session");
+        let rolled = head_of(&c, "vol-reput").await;
+        // Node B attaches the rolled-back head at the token the rollback raised it to, and sets its own mark.
+        let mut token = [0u8; 16];
+        token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
+        std::fs::write(db.path().join("vol-reput.token"), token).unwrap();
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-reput"), false, None, None).await.unwrap();
+        let theirs = head_of(&b, "vol-reput").await;
+        assert_ne!(theirs.mark, 0);
+        // Node A, still attached with its old cache, is re-PUT at a higher lease.
+        let err = a.enforce_attach_fence("vol-reput", 1000, 0, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert_eq!(head_of(&b, "vol-reput").await, theirs, "a refusal writes nothing");
+    }
+
     /// The drain that publishes everything clears the mark: a clean detach leaves a head any later attach proceeds on, with no rollback (the liveness
     /// partner of the refusal above).
     #[tokio::test]
