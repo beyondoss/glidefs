@@ -138,6 +138,15 @@ impl Drop for PackIndexCache {
     }
 }
 
+/// Remove a directory an earlier layout left (`local_files::retired_dirs` named it: the token, not a caller's path, says what goes). A directory that is
+/// not there is gone already (`Ok`); any other failure is returned.
+fn remove_retired_dir(cache_dir: &Path, retired: &glidefs_kernels::local_files::RetiredDir) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(cache_dir.join(retired.dir_name())) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 impl PackIndexCache {
     /// Open the pack index cache with default tier sizes (64MB memory, 2GB SSD).
     /// Open with default tier sizes and buffered I/O (for ephemeral/CLI use).
@@ -160,13 +169,10 @@ impl PackIndexCache {
         // block: the 2 GiB default cost 128 fds per cache, so a handful of routers in one
         // process hit EMFILE. FileDevice keeps the whole SSD tier in one file: one fd,
         // whatever the capacity. The v2 directory layout is retired; its blocks are junk.
-        let legacy = cache_dir.join("foyer_pack_index_v2");
-        match std::fs::remove_dir_all(&legacy) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        for retired in glidefs_kernels::local_files::retired_dirs() {
+            remove_retired_dir(cache_dir, &retired)?;
         }
-        let dir = cache_dir.join("foyer_pack_index_v3");
+        let dir = cache_dir.join(glidefs_kernels::local_files::LIVE_PACK_INDEX_DIR);
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("pack_index.cache");
 
@@ -461,6 +467,22 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("foyer_pack_index_v3/pack_index.cache")).unwrap();
         let r = PackIndexCache::open_with_sizes(tmp.path(), 1 << 20, 8 << 20, false, false).await;
         assert!(r.is_err());
+    }
+
+    /// Opening removes the retired v2 layout and nothing else: the live tier's directory (and what sits in it) survives a reopen. Red under
+    /// `mut_retired_dirs_include_live` (the live tier is retired and removed with its contents).
+    #[tokio::test]
+    async fn test_open_removes_the_retired_layout_and_keeps_the_live_tier() {
+        let tmp = TempDir::new().unwrap();
+        let v2 = tmp.path().join("foyer_pack_index_v2");
+        std::fs::create_dir_all(v2.join("sub")).unwrap();
+        std::fs::write(v2.join("sub/block"), b"junk").unwrap();
+        let live = tmp.path().join("foyer_pack_index_v3");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("keep"), b"kept").unwrap();
+        let _cache = PackIndexCache::open_with_sizes(tmp.path(), 1 << 20, 8 << 20, false, false).await.unwrap();
+        assert!(!v2.exists(), "the retired layout is removed");
+        assert_eq!(std::fs::read(live.join("keep")).unwrap(), b"kept", "the live tier is not");
     }
 
     #[tokio::test]

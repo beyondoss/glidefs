@@ -34,6 +34,7 @@ mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeed
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
 mut_wal_live_pid	y	glidefs:test_wal_lockfile_reclaims_reused_live_pid	-
 mut_c2_claim_skipped	y	kernels	-
+mut_c2_hold_any	y	kernels	-
 mut_c2_close_owed	-	kernels	-
 mut_c2_closed_stays_stranded	-	kernels	-
 mut_c2_closing_done	-	kernels	-
@@ -511,6 +512,7 @@ mut_snapshot_delete_ix_before_tomb	y	kernels	snapshot_delete
 mut_snapshot_delete_markers_before_ix	y	kernels	snapshot_delete
 mut_snapshot_delete_error_is_done	y	kernels	snapshot_delete
 mut_snapshot_delete_stops_after_the_tomb	y	kernels	snapshot_delete
+mut_snapshot_delete_go_any	y	kernels	snapshot_delete
 mut_head_fmt_unchecked	y	glidefs:a_head_of_another_fmt_is_refused_loudly_and_counted+models:a_head_of_another_fmt_is_never_purged	head_kernel
 mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-
 mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot_it_was_read_from+models:a_promoted_base_names_the_snapshot_it_was_read_from	-
@@ -521,6 +523,9 @@ mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_nev
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
 mut_runspec_damaged_is_none	-	glidefs:a_damaged_runspec_fails_the_profile	-
 mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
+mut_image_entry_delete_unconditional	-	glidefs:an_image_entry_registered_after_the_purge_read_is_not_deleted	-
+mut_local_file_any	-	kernels	-
+mut_retired_dirs_include_live	-	kernels	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
 mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-

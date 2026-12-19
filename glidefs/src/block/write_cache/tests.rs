@@ -6078,3 +6078,25 @@ fn a_slot_lost_publish_error_never_retries_in_place() {
     assert!(!retries(&CacheError::SlotLostUnreadable("x".into())));
     assert!(retries(&CacheError::NoPackSlot));
 }
+
+/// `copy_back_plan` passes `wal_corrupt: false` because `open` refused any WAL that is not clean (`init.rs`): the plan a running cache gets for its copy-back
+/// is the one `recover_plan` gives `open` on a clean WAL, with the flushing file present, whatever the sequence. With `wal_corrupt: true` the decision
+/// is `Refuse`, so the literal is what lets a copy-back run at all (red under `mut_d5_today`, which makes a corrupt WAL a Go, for the second half).
+#[test]
+fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
+    use glidefs_kernels::durability::{Recover, RecoverFacts, recover_plan};
+    for sequence in [0u64, 1, 7, u64::MAX] {
+        let at_open = recover_plan(RecoverFacts {
+            flushing_exists: true,
+            passive: inner::successor_passive(),
+            wal_corrupt: false,
+            persisted_max_seq: sequence,
+            wal_max_seq: sequence,
+        });
+        let Recover::Go(open_plan) = at_open else { panic!("a clean WAL is always opened") };
+        let running = inner::copy_back_plan(sequence).expect("a running cache's copy-back runs");
+        assert_eq!(running, open_plan, "sequence {sequence}");
+    }
+    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, persisted_max_seq: 0, wal_max_seq: 0 });
+    assert_eq!(corrupt, Recover::Refuse, "a corrupt WAL is refused at open, so no cache that reaches a copy-back ever had one");
+}
