@@ -392,7 +392,7 @@ impl Io<'_> {
                     }
                 }
             }
-            Err(HeadError::Corrupt { .. }) => Obs::Got { key, dec: Dec::Undecodable },
+            Err(HeadError::Corrupt { .. } | HeadError::LegacyHead { .. }) => Obs::Got { key, dec: Dec::Undecodable },
             Err(e) => {
                 warn!(volume = %vol, error = %e, "a head could not be read");
                 Obs::GetErr { key }

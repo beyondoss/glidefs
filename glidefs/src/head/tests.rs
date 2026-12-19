@@ -180,7 +180,8 @@ fn a_head_of_another_fmt_is_refused_loudly_and_counted() {
         let crc = crc_fast::crc32_iscsi(&x[..WIRE_LEN - 4]) as u32;
         x[WIRE_LEN - 4..WIRE_LEN].copy_from_slice(&crc.to_be_bytes());
         let err = decode("k", &Bytes::from(x)).unwrap_err();
-        assert!(err.to_string().contains("legacy head"), "{err}");
+        assert!(matches!(&err, Error::LegacyHead { fmt, want, .. } if *fmt == legacy && *want == hk::FMT), "{err}");
+        assert!(err.to_string().contains("drain the volume on the older binary"), "the refusal names the operator action: {err}");
     }
     assert_eq!(head_fmt_refused_count(hk::FMT - 1), before + 1, "the refusal is counted by the fmt it carries");
     let mut out = String::new();

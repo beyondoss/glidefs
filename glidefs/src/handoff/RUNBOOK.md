@@ -127,3 +127,7 @@ Check `glidefs_handoff_stall_duration_seconds` histogram (when task 5.1 ships) f
 - WAL replay is enormous (millions of entries) — usually only an issue if the predecessor's flush_scheduler was deadlocked
 
 Mitigation: increase `HandoffTimeouts` budget or investigate the slow stage.
+
+## Upgrading a volume whose head is an older fmt (fmt 2 to 3)
+
+A head written before the writer mark (fmt 2) is refused at decode (`head::Error::LegacyHead`, `glidefs_head_fmt_refused_total{fmt="2"}`, alert `GlidefsLegacyHead`). Do not hand off to a binary that reads fmt 3 only while such a volume is attached. On the OLD binary detach the volume first (so every acknowledged write is published and nothing holds it), then rewrite its head on the new one. This tree has no command that rewrites a legacy head yet; this release cannot roll one back (it cannot decode it).

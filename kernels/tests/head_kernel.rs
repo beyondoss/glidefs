@@ -546,10 +546,22 @@ fn a_clear_leaves_no_mark_and_keeps_the_chain() {
 fn a_rollback_clears_the_mark_and_counts() {
     // `thm_a_rollback_clears_the_mark_and_is_counted` (red: mut_rollback_keeps_mark, mut_rollback_not_counted).
     let c = ok(step_fresh(&fresh(&marked(9)), &FreshEvent::Rollback { inc: INC }));
-    assert_eq!((c.head().mark, c.head().rollbacks, c.head().tok, c.head().published), (0, 1, 10, 3));
+    assert_eq!((c.head().mark, c.head().rollbacks, c.head().tok, c.head().published), (0, 1, 11, 3));
     assert_eq!(step_fresh(&fresh(&head()), &FreshEvent::Rollback { inc: INC }), Err(Refusal::NoMark));
     let full = Head { rollbacks: u64::MAX, ..marked(9) };
     assert_eq!(step_fresh(&fresh(&full), &FreshEvent::Rollback { inc: INC }), Err(Refusal::RollbacksFull));
+}
+
+#[test]
+fn a_rollback_fences_the_prior_writer() {
+    // `thm_a_rollback_fences_the_prior_writer` (red: mut_rollback_no_fence): the writer that held the token before the rollback is `Fenced` at its next
+    // commit or clear, wherever it runs.
+    let c = ok(step_fresh(&fresh(&marked(9)), &FreshEvent::Rollback { inc: INC }));
+    let after = fresh(c.head());
+    assert_eq!(step_fresh(&after, &FreshEvent::Clear { inc: INC, held: 10 }), Err(Refusal::Fenced));
+    assert_eq!(step_fresh(&after, &FreshEvent::Resize { inc: INC, held: 10, def: 1 }), Err(Refusal::Fenced));
+    let top = Head { tok: TOK_MAX - 1, ..marked(9) };
+    assert_eq!(step_fresh(&fresh(&top), &FreshEvent::Rollback { inc: INC }), Err(Refusal::BadToken));
 }
 
 #[test]

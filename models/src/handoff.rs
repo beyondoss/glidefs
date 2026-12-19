@@ -21,11 +21,21 @@
 //! predecessor sends after ALIVE; it revives only when COMMIT was not delivered. The model takes every interleaving: a write reaches the
 //! successor at any step after the device recovery, ALIVE and COMMIT are separate steps, and a timeout may fire at any wait.
 //!
+//! The writer mark (bug 22, `cache_loss`): the head holds `hmark`, the id of the attach whose acknowledged writes may be unpublished (`0` = none),
+//! and the local directory holds `disk`, the id it persisted (`0` = a lost or fresh directory). Every attach (a cold open, the successor's takeover)
+//! decides through `cache_loss::attach_verdict` and sets the mark `cache_loss::mark_to_set` says, in `head_kernel::step_fresh` (Seize); a drain
+//! that published everything clears it (`step_fresh` Clear). A lost directory (`DiskLoss`: the node or its SSD, with every process and every byte
+//! not published) leaves the acknowledged writes owed only by the head, so a cold open over it is refused (`refused`, `loud`), never served: H2a
+//! sees a daemon that serves with `app < acked` (`mut_cache_loss_today` is main: no mark, red). A handoff successor shares the predecessor's
+//! directory, so its verdict is `Replay` and the mark stays.
+//!
 //! Abstractions (each over-approximates production unless a bound says otherwise, see the PR body for what is NOT covered): one volume;
 //! the WAL is a prefix of numbered entries (`wal`), the store's head a number (`head`); a pipelined write is one in-flight counter; the
 //! socket is a set of latched messages and "closed" is the peer's life; a process's every `Err` return is `SExit`.
 use crate::correspondence::Site;
+use glidefs_kernels::cache_loss::{self, Local, Verdict};
 use glidefs_kernels::durability::{Freeze, freeze_verdict};
+use glidefs_kernels::head_kernel as hk;
 use glidefs_kernels::handoff_phase as hp;
 use glidefs_kernels::handoff_phase::{Abort, Ended, Failed, Fetch, Gate, Phase, Takeover};
 use glidefs_kernels::wal_lock::{self, Hold, Mode};
@@ -204,6 +214,14 @@ pub struct State {
     pub raised: bool,
     /// Sticky: an append made by a daemon whose view lacked an earlier append.
     pub stale: bool,
+    /// The head's writer mark (`0` = none) and the attach id the local directory holds (`0` = lost or fresh); the ids minted so far.
+    pub hmark: u8,
+    pub disk: u8,
+    pub ids: u8,
+    /// Ledgers: directories lost, volumes drained, attaches refused for a cache the head's mark does not name.
+    pub lost: u8,
+    pub drains: u8,
+    pub refused: u8,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -215,6 +233,10 @@ pub enum Act {
     PackEnd(u8),
     Kill(u8),
     PowerLoss,
+    /// The node or its SSD is lost: every process and every byte not published.
+    DiskLoss,
+    /// A clean detach: everything published, the head's mark cleared, the process gone.
+    Drain(u8),
     ColdStart(u8),
     PSpawn(u8),
     PRecvHello,
@@ -262,6 +284,8 @@ impl Act {
             Act::PackEnd(_) => Site::HoPackCommit,
             Act::Kill(_) => Site::HoProcessDies,
             Act::PowerLoss => Site::HoPowerLoss,
+            Act::DiskLoss => Site::HoDiskLoss,
+            Act::Drain(_) => Site::HoDrain,
             Act::ColdStart(_) => Site::HoColdOpen,
             Act::PSpawn(_) => Site::HoSpawn,
             Act::PRecvHello => Site::HoRecvHello,
@@ -319,10 +343,60 @@ pub struct Cfg {
     /// Production relies on SEQPACKET atomicity (`send` on a connected SOCK_SEQPACKET queues the whole datagram or fails with nothing queued,
     /// `predecessor.rs::send_one`), so the step cannot happen; the model takes it anyway to show what that reliance protects.
     pub commit_err_after_delivery: bool,
+    /// Directories that may be lost (bug 22), and clean drains of the serving daemon.
+    pub disk_loss: u8,
+    pub drains: u8,
 }
 
 pub struct Handoff {
     pub cfg: Cfg,
+}
+
+/// The head the register holds with writer mark `mark`, as the kernel decodes it (a live head at token 1, incarnation 1).
+fn head_with(mark: u8) -> hk::Fresh {
+    let w = hk::Wire {
+        fmt: hk::FMT,
+        vol: 1,
+        inc: 1,
+        ver: 1,
+        tok: 1,
+        life_tag: 1,
+        def: 0,
+        published: 1,
+        cut_hw: 0,
+        indexed_tag: 0,
+        man_tag: 0,
+        man: 0,
+        holder: 0,
+        class_tag: 0,
+        mark: u128::from(mark),
+        mark_since: u64::from(mark != 0),
+        rollbacks: 0,
+    };
+    hk::decode(&w, hk::WIRE_LEN, true).expect("a valid head decodes")
+}
+
+/// An attach over the head's mark `hmark` and the directory's `disk`, minting `id` for a `Proceed`: the head's mark and the directory's id after it, and
+/// whether `id` was used. `None`: the verdict is `CacheLost` (nothing opens). The directory persists the id before the seize's CAS sets it in the head.
+fn attach(hmark: u8, disk: u8, id: u8) -> Option<(u8, u8, bool)> {
+    let local = if disk == 0 { Local::Absent } else { Local::Attached(u128::from(disk)) };
+    let verdict = cache_loss::attach_verdict(u128::from(hmark), local);
+    if verdict == Verdict::CacheLost {
+        return None;
+    }
+    let mark = cache_loss::mark_to_set(verdict, u128::from(id));
+    if mark == 0 {
+        return Some((hmark, disk, false));
+    }
+    let seize = hk::FreshEvent::Seize { inc: 1, tok: 1, holder: 0, class: hk::Class::Instance, mark };
+    let c = hk::step_fresh(&head_with(hmark), &seize).expect("a seize over a head with no mark is admitted");
+    Some((c.head().mark as u8, mark as u8, true))
+}
+
+/// The drain that published everything clears the head's mark (`head_kernel::step_fresh` Clear, fenced by the token the writer holds).
+fn clear(hmark: u8) -> u8 {
+    let c = hk::step_fresh(&head_with(hmark), &hk::FreshEvent::Clear { inc: 1, held: 1 }).expect("a clear by the holder is admitted");
+    c.head().mark as u8
 }
 
 fn failed(code: u8) -> Failed {
@@ -416,6 +490,8 @@ impl Model for Handoff {
         let mut d = std::array::from_fn(|_| Dm { lf: Life::Unborn, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: 0, man: 0, lis: false });
         d[0].lf = Life::Alive;
         d[0].lis = true;
+        // The first daemon attached before the model starts: through the same verdict, so a kernel that sets no mark leaves none.
+        let (hmark, disk, _) = attach(0, 0, 1).expect("an attach over no mark proceeds");
         vec![State {
             d,
             slot: [0, NONE],
@@ -446,6 +522,12 @@ impl Model for Handoff {
             loud: false,
             raised: false,
             stale: false,
+            hmark,
+            disk,
+            ids: 1,
+            lost: 0,
+            drains: 0,
+            refused: 0,
         }]
     }
 
@@ -477,6 +559,22 @@ impl Model for Handoff {
             if s.kills < c.kills {
                 out.push(Act::Kill(u));
             }
+            // A clean detach of the serving daemon, between handoffs: everything published, the head and the guest agree.
+            if s.drains < c.drains
+                && s.pp == Pp::Idle
+                && matches!(d.ss, Ss::Cold | Ss::Serving)
+                && d.lis
+                && d.gp.serving()
+                && d.gf.serving()
+                && d.gp.1 == 0
+                && d.gf.1 == 0
+                && d.app == s.head
+                && d.man == s.head
+                && s.wal == s.head
+                && s.acked <= s.head
+            {
+                out.push(Act::Drain(u));
+            }
             // a successor's own failure at any step before it serves
             if !matches!(d.ss, Ss::Cold | Ss::Serving) {
                 out.push(Act::SExit(u));
@@ -484,6 +582,9 @@ impl Model for Handoff {
         }
         if s.power < c.power && (0..N).any(|i| s.alive(i)) {
             out.push(Act::PowerLoss);
+        }
+        if s.lost < c.disk_loss {
+            out.push(Act::DiskLoss);
         }
         if s.restarts < c.restarts {
             if s.first_unborn().is_some() {
@@ -687,6 +788,24 @@ impl Model for Handoff {
                 n.acked = s.durable;
                 n.pp = Pp::Idle;
             }
+            Act::DiskLoss => {
+                n.lost += 1;
+                for i in 0..N {
+                    if n.alive(i) {
+                        n.die(i);
+                    }
+                }
+                // The directory and its WAL are gone: only the published head survives. The guest's acknowledgements stand, owed by nobody now.
+                n.disk = 0;
+                n.wal = s.head;
+                n.synced = s.head;
+                n.pp = Pp::Idle;
+            }
+            Act::Drain(i) => {
+                n.drains += 1;
+                n.hmark = clear(s.hmark);
+                n.die(i as usize);
+            }
             Act::ColdStart(f) => {
                 let c = s.first_unborn()?;
                 n.restarts += 1;
@@ -694,6 +813,19 @@ impl Model for Handoff {
                 if wal_lock::claim(Mode::Cold, a, b) != Hold::Primary {
                     // refused: the open fails, the process exits, the supervisor will try again (a restart is spent)
                     return Some(n);
+                }
+                // The cold open decides through the verdict before it opens anything (`cache_loss_verdict`): a refusal opens no daemon and is loud.
+                match attach(s.hmark, s.disk, s.ids + 1) {
+                    Some((hmark, disk, minted)) => {
+                        n.hmark = hmark;
+                        n.disk = disk;
+                        n.ids += u8::from(minted);
+                    }
+                    None => {
+                        n.refused += 1;
+                        n.loud = true;
+                        return Some(n);
+                    }
                 }
                 n.slot[0] = c as u8;
                 n.d[c] = Dm { lf: Life::Alive, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: s.wal, man: s.head, lis: true };
@@ -912,7 +1044,20 @@ impl Model for Handoff {
             Act::SFetch(r) => {
                 let x = s.sx as usize;
                 let fetch = match r {
-                    0 => Fetch::Fetched,
+                    // The head fetch is the successor's attach, decided through the verdict like every writer's: the predecessor's directory is the
+                    // successor's, so the verdict is `Replay` and the mark stays; a mark this directory does not own fails the fetch.
+                    0 => match attach(s.hmark, s.disk, s.ids + 1) {
+                        Some((hmark, disk, minted)) => {
+                            n.hmark = hmark;
+                            n.disk = disk;
+                            n.ids += u8::from(minted);
+                            Fetch::Fetched
+                        }
+                        None => {
+                            n.refused += 1;
+                            Fetch::Failed
+                        }
+                    },
                     1 => Fetch::Absent,
                     _ => Fetch::Failed,
                 };
@@ -996,6 +1141,9 @@ impl Model for Handoff {
             Property::always("H2b a writer holds the store's head (the manifest it serves is current)", |_, s: &State| {
                 (0..N).filter(|&i| s.writer(i)).all(|i| s.d[i].man == s.head)
             }),
+            Property::always("H5 a writer's directory owns the head's mark: an attach set it, only a drain clears it", |_, s: &State| {
+                s.hmark == 0 || (0..N).filter(|&i| s.writer(i)).all(|_| s.hmark == s.disk)
+            }),
             Property::always("H3b a gate reopens after a cutover only with the device back", |_, s: &State| {
                 !(s.dropped && s.ap != NONE && s.alive(s.ap as usize) && s.d[s.ap as usize].gp.serving())
             }),
@@ -1031,6 +1179,8 @@ impl Model for Handoff {
                 s.msg & COMMIT != 0 && s.raised && s.d.iter().any(|d| d.ss == Ss::NoCommit)
             }),
             Property::sometimes("a COMMIT delivered and the send then failed", |_, s: &State| s.fail == 4 && s.msg & COMMIT != 0 && s.pp == Pp::Aborting),
+            Property::sometimes("a cold open over a lost cache is refused", |_, s: &State| s.lost >= 1 && s.refused >= 1 && s.loud),
+            Property::sometimes("a drained volume opens on an empty cache", |_, s: &State| s.lost >= 1 && s.drains >= 1 && s.restarts >= 1 && (0..N).any(|i| s.writer(i))),
             Property::sometimes("a handoff succeeds", |_, s: &State| s.done >= 1),
             Property::sometimes("two handoffs in a row succeed", |_, s: &State| s.done >= 2),
             Property::sometimes("an aborted handoff leaves the predecessor serving", |_, s: &State| s.aborted >= 1 && s.pp == Pp::Idle && (0..N).any(|i| s.writer(i))),

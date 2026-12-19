@@ -537,18 +537,28 @@ impl HandoffCoordinator {
                 crate::block::fence::compose_token(g, l)
             };
             let (fetch, fetched) = match cs.heads() {
-                Ok(_) => match cs.attach_head(&snap.name, held).await {
-                    Ok(handle) => {
-                        let (_, body) = handle.current().await;
-                        match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
-                            Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
-                            Err(e) => {
-                                tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
-                                (Fetch::Failed, None)
+                Ok(heads) => match heads.read(&snap.name).await {
+                    // No head: the verdict reads `Absent`, as a head fetch that finds nothing always has.
+                    Ok(None) => (Fetch::Absent, None),
+                    // The successor's attach decides through the cache-loss verdict like every writer's: the head's mark is the predecessor's id, which
+                    // this directory (the one the predecessor wrote) owns, so the verdict is `Replay` and the mark stays the directory's; a head that
+                    // carries a mark this directory does not own refuses the takeover (the successor sends Abort and the predecessor revives).
+                    Ok(Some(read)) => match cache.seize_marked(&heads, read, Some(held)).await {
+                        Ok(handle) => {
+                            let (_, body) = handle.current().await;
+                            match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
+                                Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
+                                Err(e) => {
+                                    tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                                    (Fetch::Failed, None)
+                                }
                             }
                         }
-                    }
-                    Err(crate::head::Error::NotFound) => (Fetch::Absent, None),
+                        Err(e) => {
+                            tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
+                            (Fetch::Failed, None)
+                        }
+                    },
                     Err(e) => {
                         tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
                         (Fetch::Failed, None)
@@ -747,5 +757,29 @@ mod tests {
         assert_eq!(names, ["born", "grown", "kept"]);
         let grown = router.get_handler("grown").await.unwrap();
         assert_eq!(grown.device_size(), listed("grown", 0.02).size_bytes);
+    }
+
+    /// The successor's head attach decides through the cache-loss verdict like every writer's (bug 22): a successor whose cache directory does not own the
+    /// head's writer mark (an empty cache over an undrained foreign mark) is refused, so the takeover fails and the predecessor revives, and the head's
+    /// mark is untouched. Red under `mut_cache_loss_today` (main attaches it with no verdict).
+    #[tokio::test]
+    async fn a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let origin = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
+        origin.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        origin.detach_export("vol").await.unwrap();
+        let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
+        let coord = HandoffCoordinator::new(Arc::clone(&router));
+        assert!(coord.adopt_snapshot(&[listed("vol", 0.01)]).await.is_empty(), "the successor warms the volume");
+        // The warm attach set the head's mark; the successor's directory is then lost (its id file goes), so it does not own the mark it must take over.
+        let heads = origin.content_store_for_prefix("vol").heads().unwrap();
+        let mark = heads.read("vol").await.unwrap().unwrap().head().mark;
+        assert_ne!(mark, 0, "the warm attach set the writer mark");
+        std::fs::remove_file(router.cache_dir_path().join("vol.attach")).unwrap();
+        let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
+        let err = coord.takeover_exports(&[listed("vol", 0.01)]).await.unwrap_err();
+        assert!(err.to_string().contains("head fetch failed") || matches!(err, RouterError::ShutdownIncomplete { .. }), "{err}");
+        assert_eq!(crate::failloud::count(crate::failloud::Leak::CacheLost), before + 1, "the refusal is counted (paged)");
+        assert_eq!(heads.read("vol").await.unwrap().unwrap().head().mark, mark, "the refused takeover left the head's mark");
     }
 }

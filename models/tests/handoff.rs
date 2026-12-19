@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, commit_err_after_delivery: false };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -41,6 +41,8 @@ const COMMIT_LOST: &str = "a COMMIT that was not delivered is revived over a suc
 const NO_COMMIT: &str = "a successor that got no COMMIT exits holding its gates";
 const LATE_COMMIT: &str = "a COMMIT delivered, then the successor's wait expired: it fails loudly";
 const COMMIT_ERR: &str = "a COMMIT delivered and the send then failed";
+const REFUSED: &str = "a cold open over a lost cache is refused";
+const DRAINED: &str = "a drained volume opens on an empty cache";
 const COLD: &str = "a cold restart takes the slot of a dead owner";
 
 /// One handoff, guest writes and FLUSH, a pack commit, no faults: the happy path and the aborts the protocol itself takes (timeouts, a
@@ -92,7 +94,7 @@ fn h3_an_aborted_freeze_never_leaves_a_gate_frozen() {
 /// Every fault at once, one handoff: a kill, a power loss, a restart, a failed manifest read, two writes and a pack commit.
 #[test]
 fn every_fault_in_one_handoff_keeps_the_three_properties() {
-    check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, lock_faults: true, recover_faults: true, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD]);
+    check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, lock_faults: true, recover_faults: true, disk_loss: 1, drains: 1, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD, REFUSED]);
 }
 
 /// FINDING-1 (fixed). The successor recovers the devices before it sends ALIVE; the guest's writes reach it in between. It used to
@@ -171,7 +173,7 @@ fn order_h3_a_wait_without_a_timeout_is_stuck() {
 fn every_step_is_a_correspondence_row_and_every_row_is_a_step() {
     use glidefs_models::correspondence::{Site, ALL};
     use std::collections::HashSet;
-    let cfg = Cfg { writes: 1, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 1, fetch_faults: true, recover_faults: true, ..NONE };
+    let cfg = Cfg { writes: 1, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 1, fetch_faults: true, recover_faults: true, disk_loss: 1, drains: 1, ..NONE };
     let m = Handoff { cfg };
     let rows: HashSet<Site> = ALL.iter().copied().filter(|s| s.id().starts_with("Ho")).collect();
     let mut seen: HashSet<Site> = HashSet::new();
@@ -198,4 +200,19 @@ fn every_step_is_a_correspondence_row_and_every_row_is_a_step() {
     let mut missing: Vec<_> = rows.difference(&seen).map(|s| s.id()).collect();
     missing.sort();
     panic!("rows no step stands for: {missing:?}");
+}
+
+/// Bug 22: the node or its SSD is lost with acknowledged writes unpublished. A cold open over the empty directory decides through
+/// `cache_loss::attach_verdict` over the head's mark: refused and loud, never served (H2a), and a volume that was drained first opens (the liveness
+/// partner). `mut_cache_loss_today` is main: no mark is set, the open proceeds over an empty cache and a daemon serves with `app < acked` (red).
+#[test]
+fn h2_a_lost_cache_is_refused_never_served_empty() {
+    check("lost cache, restart", Cfg { writes: 2, packs: 1, restarts: 1, disk_loss: 1, drains: 1, ..NONE }, &[REFUSED, DRAINED]);
+}
+
+/// The handoff successor shares the predecessor's directory: its takeover's attach is a `Replay`, the mark stays the predecessor's, and a handoff
+/// still succeeds with the mark protocol on (a lost cache and a drain in the same run).
+#[test]
+fn h1_a_successor_takes_over_the_mark_with_the_directory() {
+    check("handoff with the writer mark", Cfg { writes: 2, packs: 1, attempts: 1, restarts: 1, disk_loss: 1, drains: 1, ..NONE }, &[SUCCEEDS, REFUSED]);
 }
