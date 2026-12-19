@@ -3046,6 +3046,8 @@ async fn test_promote_does_not_zero_not_present_when_ff_stale() {
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
     h.cache.inner.flushing_active.store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
+    // The checkpoint unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
+    std::fs::remove_file(h.cache.inner.config.flushing_path()).unwrap();
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
 
     // A NEW flush begins on an unrelated block: block 1 is written and rotated.
@@ -4917,6 +4919,8 @@ async fn a_promote_reread_of_a_clean_block_bails() {
     assert!(h.cache.inner.transition_syncing_to_not_present(0));
     h.cache.inner.flushing_active.store(false, Ordering::Release);
     drop(h.cache.inner.flushing_file.lock().take());
+    // The checkpoint unlinked it: a rotation never renames over a flushing file that is still on disk (`rotate_verdict`).
+    std::fs::remove_file(h.cache.inner.config.flushing_path()).unwrap();
     h.cache.write(block_size as u64, &vec![0xBB_u8; block_size]).unwrap();
     assert_eq!(h.cache.rotate_and_snapshot().unwrap(), vec![1]);
     assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
