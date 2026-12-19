@@ -10,6 +10,8 @@
 //! A release build sets `GLIDEFS_REQUIRE_INITRAMFS=1`: there a missing toolchain
 //! (or a failed init build) fails the build instead of shipping the empty
 //! placeholder, which makes every boot-set profile fail at run time.
+// A build script runs in its own process before any lock exists: the spawn gate (`glidefs/src/spawn_gate.rs`) has nothing to order here.
+#![allow(clippy::disallowed_methods)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

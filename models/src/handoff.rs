@@ -855,7 +855,7 @@ impl Model for Handoff {
                     // refused: the open fails, the process exits, the supervisor will try again (a restart is spent)
                     return Some(n);
                 }
-                // The cold open decides through the verdict before it opens anything (`cache_loss_verdict`): a refusal opens no daemon and is loud.
+                // The cold open decides through the verdict before it opens anything (`WriteCache::attach_go_on`): a refusal opens no daemon and is loud.
                 match attach(s.hmark, s.disk, s.ids + 1) {
                     Some((hmark, disk, minted)) => {
                         n.hmark = hmark;

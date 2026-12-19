@@ -257,7 +257,7 @@ fn sandbox_init_inner(spec_path: &str) -> Result<WireOutcome> {
     // SAFETY: fork(2) is sound here because this process is single-threaded: `main` dispatches `__sandbox_init` before the
     // tokio runtime exists (main.rs `fn main`), and nothing in `setup_rootfs` spawns a thread, so no other thread can hold
     // a lock (malloc, stdio) the child inherits. The child ends in execvpe or `_exit(127)` (`exec_entrypoint`).
-    let entry_pid = unsafe { libc::fork() };
+    let entry_pid = unsafe { crate::spawn_gate::fork_gated() };
     if entry_pid < 0 {
         bail!("fork entrypoint: {}", std::io::Error::last_os_error());
     }

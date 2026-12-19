@@ -584,7 +584,7 @@ mut_any_id_failure_asks_again = ["glidefs-kernels/mut_any_id_failure_asks_again"
 mut_legacy_retries_any_error = ["glidefs-kernels/mut_legacy_retries_any_error"]
 tokio-console = ["dep:console-subscriber"]
 # Enable test utilities (skip_recovery_for_test, etc.) for integration tests
-test-utils = []
+test-utils = ["glidefs-kernels/test-utils"]
 # The shared S3 HTTP client is the metadata provider's (1 s connect timeout): `parse_object_store::tests::the_shared_client_keeps_the_stores_connect_timeout` must fail.
 mut_shared_http_unpinned = []
 # `ContentStore::delete_snapshot` does not ask its go-ahead (`AfterTomb::licenses_markers`) before it deletes: `a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead` must fail.

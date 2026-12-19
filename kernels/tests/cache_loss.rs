@@ -42,14 +42,15 @@ fn only_a_proceeding_attach_sets_a_mark() {
     assert_eq!(mark_to_set(Verdict::CacheLost, 9), 0);
 }
 
-/// Bug 26: the go-ahead to seize a head is minted by a verdict that lets the attach seize, and carries the mark that verdict decides. A `CacheLost` mints none,
-/// so no seize is written over a mark the directory does not own.
+/// Bug 26: the go-ahead to seize a head is decided over the head's mark and the cache's own id (never a verdict a caller hands in), and carries the mark
+/// that verdict decides. A mark the directory does not own mints none, so no seize is written over it.
 #[test]
-fn only_a_verdict_that_lets_the_attach_seize_mints_the_go_ahead() {
+fn only_a_head_the_cache_may_attach_mints_the_go_ahead() {
     use glidefs_kernels::cache_loss::attach_go;
-    assert!(attach_go(Verdict::CacheLost, 7).is_none());
-    assert_eq!(attach_go(Verdict::Proceed, 7).expect("Proceed mints one").mark(), mark_to_set(Verdict::Proceed, 7));
-    assert_eq!(attach_go(Verdict::Replay, 7).expect("Replay mints one").mark(), 0, "a replay leaves the head's mark");
+    assert!(attach_go(5, Local::Absent, 7).is_none(), "a lost cache: a mark and an absent directory");
+    assert!(attach_go(5, Local::Attached(6), 7).is_none(), "a mark the directory does not own");
+    assert_eq!(attach_go(0, Local::Absent, 7).expect("no mark mints one").mark(), mark_to_set(Verdict::Proceed, 7));
+    assert_eq!(attach_go(5, Local::Attached(5), 7).expect("the cache's own mark mints one").mark(), 0, "a replay leaves the head's mark");
 }
 
 #[test]
