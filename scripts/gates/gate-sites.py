@@ -247,6 +247,17 @@ if base:
             if r[5] == "ok" and k not in bok:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
+# SEALED-IMPL: `MarkerPut` (kernels/src/gc_liveness.rs) cannot be sealed across the crate boundary without sealing the store's own impl, so
+# the gate seals it: a no-op impl would mint a `Marked` with no PUT. The only impl is `StoreMarkers`; a mutant's no-op impl is allowed only
+# when the line above it is a `#[cfg(feature = "mut_...")]` attribute (compiled out of production).
+IMPL = re.compile(r"\bimpl\b[^{;]*\bMarkerPut\s+for\s+(\w+)")
+for f in lsfiles():
+    if f.startswith("kernels/"): continue
+    ls = rd(f).split("\n")
+    for i, l in enumerate(ls):
+        m = IMPL.search(l)
+        if m and m.group(1) != "StoreMarkers" and not (i > 0 and re.match(r'\s*#\[cfg\(feature\s*=\s*"mut_\w+"\)\]\s*$', ls[i - 1])):
+            bad.append(f"SEALED-IMPL {f}:{i + 1}: `impl MarkerPut for {m.group(1)}`; the only impl is StoreMarkers (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above")
 cnt = collections.Counter((k[0], v) for k, v in verdict.items())
 print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
 if tsv:
