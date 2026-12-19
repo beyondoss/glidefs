@@ -225,6 +225,7 @@ mut_h_never_revives	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_ack
 mut_h_opens_before_revive	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_h_partial_revival_ok	-	kernels+glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
 mut_h_serves_unreaped	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
+mut_h_held_pred_reopens	-	kernels+glidefs:a_predecessor_reopen_leaves_a_held_successor_gate_held	-
 mut_h_succeeded_reopens	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_halt_without_fence	y	kernels	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-

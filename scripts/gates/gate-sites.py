@@ -304,7 +304,7 @@ def gated_check(read):
     performer-gated.txt (`file<TAB>fn<TAB>Type<TAB>why >= 20`) names a fn that must exist in that file (outside tests) with a parameter whose type
     text names `Type`: a rename, a deleted fn or a signature that went back to `bool` is red."""
     try: txt = read(GATED)
-    except Exception: return []
+    except Exception: return [f"GATED-NO-FILE {GATED}: missing or unreadable, so no gate-opening fn is guarded (a silent no-op is not a pass)"]
     out = []
     for r in tab(txt):
         if len(r) < 4 or len(r[3].strip()) < 20: out.append(f"GATED-BAD-ROW {' '.join(r[:3])}: want file fn Type why(>= 20 chars)"); continue

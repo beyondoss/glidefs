@@ -1255,6 +1255,39 @@ pub proof fn thm_a_predecessor_reopens_no_gate_while_a_successor_owns_the_wal(e:
 {
 }
 
+/// Whether THIS process reopens its caches' flush gates at the end of a predecessor-side handoff (`HandoffCoordinator::reopen_caches`):
+/// [`end_reopens_spec`] AND no successor gate is held in this process (`successor_gates_held`: `hold_gates` ran and `reopen_caches_after_commit`,
+/// the one path with the `CommitGoAhead`, has not). The predecessor's `Ended` verdict says nothing of a successor's gates, so without this a
+/// predecessor-path call reopens a successor's held flush gates with no go-ahead.
+///
+/// Mutation `mut_h_held_pred_reopens`: the held flag is ignored (`reopen_caches` as before the split).
+#[cfg(not(feature = "mut_h_held_pred_reopens"))]
+pub open spec fn pred_reopens_spec(e: Ended, successor_gates_held: bool) -> bool {
+    !successor_gates_held && end_reopens_spec(e)
+}
+
+#[cfg(feature = "mut_h_held_pred_reopens")]
+pub open spec fn pred_reopens_spec(e: Ended, successor_gates_held: bool) -> bool {
+    end_reopens_spec(e)
+}
+
+pub fn pred_reopens(e: Ended, successor_gates_held: bool) -> (r: bool)
+    ensures
+        r == pred_reopens_spec(e, successor_gates_held),
+{
+    (!successor_gates_held || cfg!(feature = "mut_h_held_pred_reopens")) && end_reopens(e)
+}
+
+/// P.handoff.glidefs-a-successors-held-flush-gate-reopens-only-with-the-go-ahead: the predecessor-side reopen never reopens while a successor gate is
+/// held in the process, whatever `Ended` says (the successor's only path is `reopen_caches_after_commit`, which takes the `CommitGoAhead`).
+/// Liveness partner: with nothing held, an aborted or revived handoff reopens (so the split costs the predecessor's revival nothing).
+pub proof fn thm_a_held_successor_gate_is_not_reopened_by_the_predecessor_path(e: Ended, held: bool)
+    ensures
+        held ==> !pred_reopens_spec(e, held),
+        (!held && (e is Aborted || e is Revived)) ==> pred_reopens_spec(e, held),
+{
+}
+
 } // verus!
 
 #[cfg(test)]
@@ -1345,6 +1378,9 @@ mod tests {
         assert!(end_reopens(Ended::Revived));
         assert!(!end_reopens(Ended::Succeeded));
         assert!(!end_reopens(Ended::NotServed));
+        assert!(pred_reopens(Ended::Revived, false) && pred_reopens(Ended::Aborted, false));
+        assert!(!pred_reopens(Ended::Revived, true) && !pred_reopens(Ended::Aborted, true), "a held successor gate is not reopened by the predecessor path");
+        assert!(!pred_reopens(Ended::Succeeded, false) && !pred_reopens(Ended::NotServed, false));
         assert!(abort_quiet(Failed::FreezeFailed, false));
         assert!(!abort_quiet(Failed::PredsDeadSend, false));
     }

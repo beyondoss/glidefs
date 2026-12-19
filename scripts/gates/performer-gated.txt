@@ -1,0 +1,5 @@
+# file	fn	Type	why (>= 20 chars): fns that OPEN a held gate; each must exist outside tests and take a parameter naming Type (gate-sites.py gated_check)
+kernels/src/handoff_phase.rs	succ_open	CommitGoAhead	the successor's write gate opens only through the kernel's go-ahead (Option<&CommitGoAhead>), never a caller's bool
+glidefs/src/handoff/gate.rs	release	CommitGoAhead	WriteGate::release opens the held write gate only with the go-ahead the COMMIT wait minted
+glidefs/src/block/handler.rs	release_after_commit	CommitGoAhead	the handler's gates open after COMMIT only with the go-ahead; no bool opens a successor's held gate
+glidefs/src/handoff/coordinator.rs	reopen_caches_after_commit	CommitGoAhead	the successor's flush gates reopen only with the go-ahead minted from COMMIT, so no PUT precedes the predecessor's commit

@@ -502,6 +502,8 @@ mut_h_never_revives = ["glidefs-kernels/mut_h_never_revives"]
 mut_h_opens_before_revive = ["glidefs-kernels/mut_h_opens_before_revive"]
 mut_h_partial_revival_ok = ["glidefs-kernels/mut_h_partial_revival_ok"]
 mut_h_succeeded_reopens = ["glidefs-kernels/mut_h_succeeded_reopens"]
+# The predecessor-side reopen ignores a held successor gate: `handoff_phase::tests` (the unit test calling `pred_reopens`), `a_predecessor_reopen_leaves_a_held_successor_gate_held`.
+mut_h_held_pred_reopens = ["glidefs-kernels/mut_h_held_pred_reopens"]
 mut_h_succ_serves_today = ["glidefs-kernels/mut_h_succ_serves_today"]
 mut_h_succ_releases_uncommitted = ["glidefs-kernels/mut_h_succ_releases_uncommitted"]
 mut_h_succ_commit_never_opens = ["glidefs-kernels/mut_h_succ_commit_never_opens"]

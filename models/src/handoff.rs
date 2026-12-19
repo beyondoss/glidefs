@@ -1,6 +1,6 @@
 //! The live handoff, predecessor to successor (`glidefs/src/handoff/`), as a Stateright model whose every decision is a call into
 //! `glidefs-kernels`: `handoff_phase` (the gates `enter`/`exit`/`freeze`/`cut`/`unfreeze`/`flush_enter`, `takeover_verdict`,
-//! `abort_verdict`, `abort_quiet`, `gate_after`, `revival_complete`, `end_reopens`), `durability::freeze_verdict` and `wal_lock`
+//! `abort_verdict`, `abort_quiet`, `gate_after`, `revival_complete`, `end_reopens` via `pred_reopens`), `durability::freeze_verdict` and `wal_lock`
 //! (`observe`, `claim`). No decision is restated here: a mutant of a kernel (`--features mut_x`) is a mutant of this model.
 //!
 //! Actors: up to [`N`] daemons (a cold one, a predecessor, its successor, the successor's successor), the guest, the local disk, the
@@ -1031,8 +1031,8 @@ impl Model for Handoff {
             }
             Act::PEnd => {
                 let Pp::Ending(k) = s.pp else { return None };
-                // `reopen_caches(ended)` reopens only where `end_reopens(ended)` says and passes `true` as the flush gate's `successor_quiet`.
-                let reopen = hp::end_reopens(k.k());
+                // `reopen_caches(ended)` reopens only where `pred_reopens(ended, held)` says (which includes `end_reopens(ended)`) and passes `true` as the flush gate's `successor_quiet`. The predecessor never ran `hold_gates` (a successor-side step), so `held` is `false` here.
+                let reopen = hp::pred_reopens(k.k(), false);
                 if reopen {
                     n.d[p].gf = G::of(hp::unfreeze(s.d[p].gf.k(), reopen));
                 }
