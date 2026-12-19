@@ -11547,10 +11547,21 @@ mod tests {
         winner.create_export(fork_child_config(), false, Some("src"), cut).await.expect("the winner creates the child");
         let held = store.inner.get(&child).await.unwrap().bytes().await.unwrap();
 
-        let second = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
-        assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
+        // The winner's directory owns the head's writer mark and the loser's does not: the loser is refused (bug 26), and nothing it did deleted or changed
+        // the volume the winner holds.
+        let refused = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
+        assert!(matches!(&refused, Err(RouterError::Cache(CacheError::CacheLost { .. }))), "the loser's directory does not own the winner's mark: {refused:?}");
         let after = store.inner.get(&child).await.expect("the loser deleted the winner's head").bytes().await.unwrap();
         assert_eq!(after, held, "the winner's head changed");
+        // Once the winner leaves cleanly (its drain clears the mark) the same create again is the same volume: the loser adopts the winner's head, and the
+        // definition and manifest it holds are the winner's.
+        let heads = ContentStore::new_for_test(store.clone(), "test/exports/src").heads().unwrap();
+        let winners = heads.read("child").await.unwrap().expect("the winner's head");
+        winner.detach_export("child").await.unwrap();
+        let second = loser.create_export(fork_child_config(), false, Some("src"), cut).await;
+        assert!(second.is_ok(), "the same create again is the same volume: {second:?}");
+        let adopted = heads.read("child").await.unwrap().expect("the loser deleted the winner's head");
+        assert_eq!((&adopted.body.def, &adopted.body.manifest), (&winners.body.def, &winners.body.manifest), "the winner's head changed");
         assert_eq!(loser.fork_rollback_failures(), 0);
     }
 

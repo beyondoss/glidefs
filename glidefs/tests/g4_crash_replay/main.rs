@@ -349,8 +349,11 @@ async fn replay(op: Op) -> usize {
         // directory would be a lost cache, which the mark refuses (`CacheLost`, bug 22): another crash, covered by the router's cache-loss tests.
         let state: Arc<dyn ObjectStore> = state;
         let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
-        if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {
-            std::fs::write(dir_b.path().join(format!("{VOL}.attach")), r.head().mark.to_le_bytes()).unwrap();
+        // Every volume the operation made or touched: the source, and the fork's child (born with its writer's mark, bug 26).
+        for name in [VOL, "child"] {
+            if let Some(r) = heads_at_k.heads().unwrap().read(name).await.unwrap().filter(|r| r.head().mark != 0) {
+                std::fs::write(dir_b.path().join(format!("{name}.attach")), r.head().mark.to_le_bytes()).unwrap();
+            }
         }
         let b = node(&dir_b, Arc::clone(&state)).await;
         if let Err(e) = recover(op, &b, &state, &fx, k, n).await {

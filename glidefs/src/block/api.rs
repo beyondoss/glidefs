@@ -5075,6 +5075,11 @@ mod tests {
         // A fork PUT re-sent to a node that does not hold the volume (`from` still set, intent create) reads the source, finds its own head by
         // its definition and adopts it (T4.2): the same `{pool, inc}`, one source GET.
         let router3 = create_test_router_with_store(&TempDir::new().unwrap(), store.clone()).await;
+        // The other node's attach holds the head's writer mark, which router3's directory does not own: its re-sent create is refused (bug 26), and once
+        // that node leaves cleanly the same create is the same volume.
+        let refused = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "a re-sent fork over another node's mark is refused");
+        router2.detach_export("fork1").await.unwrap();
         store.reset();
         let resp = request(&router3, Method::PUT, "/api/exports/fork1", Some(&from)).await;
         assert!(resp.status().is_success(), "re-sent fork: {}", resp.status());
