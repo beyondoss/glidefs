@@ -752,12 +752,11 @@ mod tests {
         let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
         let coord = HandoffCoordinator::new(Arc::clone(&router));
         assert!(coord.adopt_snapshot(&[listed("vol", 0.01)]).await.is_empty(), "the successor warms the volume");
-        // Another writer attaches the volume and holds its mark undrained: the successor's directory does not own it.
-        let writer = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
-        writer.create_export(config("vol", 0.01), false, None, None).await.unwrap();
-        let heads = writer.content_store_for_prefix("vol").heads().unwrap();
+        // The warm attach set the head's mark; the successor's directory is then lost (its id file goes), so it does not own the mark it must take over.
+        let heads = origin.content_store_for_prefix("vol").heads().unwrap();
         let mark = heads.read("vol").await.unwrap().unwrap().head().mark;
-        assert_ne!(mark, 0);
+        assert_ne!(mark, 0, "the warm attach set the writer mark");
+        std::fs::remove_file(router.cache_dir_path().join("vol.attach")).unwrap();
         let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
         let err = coord.takeover_exports(&[listed("vol", 0.01)]).await.unwrap_err();
         assert!(err.to_string().contains("head fetch failed") || matches!(err, RouterError::ShutdownIncomplete { .. }), "{err}");

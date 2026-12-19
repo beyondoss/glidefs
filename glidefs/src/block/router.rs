@@ -7140,6 +7140,17 @@ mod tests {
         *heads.read(name).await.unwrap().expect("the head exists").head()
     }
 
+    /// A volume `name` attached by a router over `dir` with its writer mark set: created and detached cleanly by another node first, so the head exists
+    /// and the attach is the verdict's (a blank create births a head with no mark: see the bug-22 finding in the PR body).
+    async fn attached_marked(s3: &Arc<dyn ObjectStore>, dir: &TempDir, name: &str) -> ExportRouter {
+        let first = create_test_router_on(&TempDir::new().unwrap(), Arc::clone(s3)).await;
+        first.create_export(test_export_config(name), false, None, None).await.unwrap();
+        first.detach_export(name).await.unwrap();
+        let b = create_test_router_on(dir, Arc::clone(s3)).await;
+        b.create_export(test_export_config(name), false, None, None).await.unwrap();
+        b
+    }
+
     /// A volume attached on a node whose cache is then lost (a fresh directory attaches the same store) is refused `CacheLost`, with nothing opened and the
     /// refusal counted; the operator's rollback accepts the loss, counts it, and the next attach proceeds. Red under `mut_cache_loss_today` (main opens it).
     #[tokio::test]
@@ -7175,6 +7186,11 @@ mod tests {
         assert_eq!(c.rollback_export("vol-lost", "vol-lost").await.unwrap(), (1, false), "a second rollback finds nothing to accept");
         let after = head_of(&c, "vol-lost").await;
         assert_eq!((after.mark, after.mark_since, after.rollbacks), (0, 0, 1));
+        // The rollback raised the head's token by one (it fences the writer that held the old one): the next placement's attach holds a token at least
+        // that high, as a new lease revision does.
+        let mut token = [0u8; 16];
+        token[8..].copy_from_slice(&(after.tok as u64).to_le_bytes());
+        std::fs::write(dc.path().join("vol-lost.token"), token).unwrap();
         c.create_export(test_export_config("vol-lost"), false, None, None).await.unwrap();
         assert_ne!(head_of(&c, "vol-lost").await.mark, 0, "the attach after the rollback sets its own mark");
     }
@@ -7186,8 +7202,7 @@ mod tests {
     async fn an_in_place_fork_on_a_fresh_cache_over_a_foreign_mark_is_refused() {
         let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
-        b.create_export(test_export_config("vol-fork"), false, None, None).await.unwrap();
+        let b = attached_marked(&s3, &db, "vol-fork").await;
         let marked = head_of(&b, "vol-fork").await;
         assert_ne!(marked.mark, 0);
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
@@ -7203,8 +7218,7 @@ mod tests {
     async fn seize_marked_refuses_an_empty_cache_over_a_foreign_mark() {
         let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
-        b.create_export(test_export_config("vol-seize"), false, None, None).await.unwrap();
+        let b = attached_marked(&s3, &db, "vol-seize").await;
         let marked = head_of(&b, "vol-seize").await;
         let heads = b.content_store_for_prefix("vol-seize").heads().unwrap();
         let config = WriteCacheConfig { cache_dir: dc.path().to_path_buf(), device_name: "vol-seize".into(), device_size: 1 << 20, block_size: 4096 };
@@ -7231,8 +7245,7 @@ mod tests {
     async fn a_rollback_fences_a_writer_live_on_another_node() {
         let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
-        b.create_export(test_export_config("vol-race"), false, None, None).await.unwrap();
+        let b = attached_marked(&s3, &db, "vol-race").await;
         let live = head_of(&b, "vol-race").await;
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
         assert_eq!(c.rollback_export("vol-race", "vol-race").await.unwrap(), (1, true), "c cannot see b's attach");
