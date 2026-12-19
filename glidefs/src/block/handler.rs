@@ -483,10 +483,10 @@ impl BlockHandler {
         self.gate.hold();
     }
 
-    /// The successor's wait for COMMIT ended: open the gate when it arrived (`handoff_phase::succ_release`).
-    pub fn release_after_commit(&self, committed: bool) {
-        self.gate.release(committed);
-        if committed {
+    /// The successor's wait for COMMIT ended: open the gate with the go-ahead its verdict minted, if any (`handoff_phase::succ_open`).
+    pub fn release_after_commit(&self, go: Option<&glidefs_kernels::handoff_phase::CommitGoAhead>) {
+        self.gate.release(go);
+        if go.is_some() {
             tracing::info!("BlockHandler released (COMMIT received)");
         }
     }

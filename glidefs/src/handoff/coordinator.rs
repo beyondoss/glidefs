@@ -22,7 +22,7 @@ use crate::block::router::{ExportRouter, RouterError};
 use crate::block::state::Active;
 use crate::block::write_cache::{HandoffPhase, WriteCache};
 use crate::handoff::protocol::ExportSnapshot;
-use glidefs_kernels::handoff_phase::{commit_wait, serve_token, CommitGoAhead};
+use glidefs_kernels::handoff_phase::{commit_wait, end_reopens, serve_token, CommitGoAhead, Ended};
 
 /// How long `freeze_all` waits for the writes admitted before the freeze to complete before it fails the handoff.
 const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -308,11 +308,11 @@ impl HandoffCoordinator {
         }
     }
 
-    /// The handoff ended: every cache goes back to `Idle` and its flush gate reopens (a checkpoint may truncate the WAL, a PUT may go out) when
-    /// `reopen` says so. `reopen` is `handoff_phase::end_reopens` for the predecessor (never after a successor took over or may be
-    /// replaying), and `true` for the successor itself once it owns the WAL. With `reopen` false nothing changes.
-    pub async fn reopen_caches(&self, reopen: bool) {
-        if reopen {
+    /// The predecessor's handoff ended as `ended`: every cache goes back to `Idle` and its flush gate reopens (a checkpoint may truncate the WAL, a
+    /// PUT may go out) only where `handoff_phase::end_reopens` says (never after a successor took over or may be replaying). The successor's caches
+    /// reopen only through [`Self::reopen_caches_after_commit`]: no bool reaches a flush gate.
+    pub async fn reopen_caches(&self, ended: Ended) {
+        if end_reopens(ended) {
             self.reopen_all_caches().await;
         }
     }
@@ -472,17 +472,18 @@ impl HandoffCoordinator {
         GatesHeld(PhantomData)
     }
 
-    /// Successor-side, after ALIVE: the wait for COMMIT ended. `committed` opens every handler's gate; otherwise they stay held and the
-    /// successor exits (`handoff_phase::succ_release`).
+    /// Successor-side, after ALIVE: the wait for COMMIT ended. The verdict (`handoff_phase::commit_wait`) mints the go-ahead first
+    /// (`handoff_phase::serve_token`: `Some` only when COMMIT arrived); every handler's gate opens only with it (`handoff_phase::succ_open`, the
+    /// only fn that opens a held gate; no bool reaches it). Without it they stay held and the successor exits.
     ///
-    /// Returns the go-ahead to serve (`handoff_phase::serve_token` of the wait's verdict): `Some` only when COMMIT arrived. The successor's
-    /// serving path ([`Self::reopen_caches_after_commit`]) takes it, so nothing serves before COMMIT.
+    /// Returns the go-ahead. The successor's serving path ([`Self::reopen_caches_after_commit`]) takes it, so nothing serves before COMMIT.
     #[must_use = "the successor serves only with the go-ahead"]
     pub fn release_gates(&self, committed: bool) -> Option<CommitGoAhead> {
+        let go = serve_token(commit_wait(committed));
         for e in self.router.exports_map().iter() {
-            e.value().handler.release_after_commit(committed);
+            e.value().handler.release_after_commit(go.as_ref());
         }
-        serve_token(commit_wait(committed))
+        go
     }
 
     /// Take the UblkServer out of the router and drop it. This is the

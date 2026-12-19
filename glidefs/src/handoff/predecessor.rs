@@ -30,7 +30,7 @@ use crate::handoff::protocol::{
     AbortReason, Capabilities, HandoffMessage, HandoffTimeouts, PROTOCOL_VERSION,
 };
 use crate::handoff::strategy::{self, CutoverStrategy, PredecessorCutoverCtx};
-use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, end_reopens, finish_not_served, gate_after, revival_ended, Abort, Ended, Failed};
+use glidefs_kernels::handoff_phase::{abort_quiet, abort_verdict, finish_not_served, gate_after, revival_ended, Abort, Ended, Failed};
 
 /// Buffer size for reading bincode-serialized HandoffMessages. Empirically
 /// the largest message (HelloAck with N exports) is ~200 bytes per export
@@ -201,7 +201,7 @@ async fn end_handoff(coord: &crate::handoff::HandoffCoordinator, result: &Result
         Ok(HandoffOutcome::RevivedFromFailedHandoff { .. }) => Ended::Revived,
         Ok(HandoffOutcome::Aborted { .. } | HandoffOutcome::DryRunPassed { .. }) | Err(_) => Ended::Aborted,
     };
-    coord.reopen_caches(end_reopens(ended)).await;
+    coord.reopen_caches(ended).await;
 }
 
 async fn run_protocol(

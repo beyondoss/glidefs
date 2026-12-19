@@ -171,6 +171,16 @@ python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAI
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
 red "a performer type built outside its defining file" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
+# the fns that open a held gate take the go-ahead (performer-gated.txt): one that takes a parameter of the type is green; a bool (the bypass), a renamed or a deleted fn is red
+gatedfix() { printf 'glidefs/src/gate.rs\trelease\tCommitGoAhead\tthe write gate opens only with the go-ahead the wait verdict minted\n' > scripts/gates/performer-gated.txt; printf '%s\n' "$1" > glidefs/src/gate.rs; git add -A; }
+gatedfix 'pub fn release(&self, go: Option<&CommitGoAhead>) { self.apply(go); }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a gate opened with the go-ahead must be green"; exit 1; }; echo "green ok: a gate that takes the go-ahead"
+git checkout -q -- .; git reset -q; git clean -fdq
+gatedfix 'pub fn release(&self, committed: bool) { self.apply(committed); }'; red "a write gate opened by a caller's bool" 'GATED-NO-TOKEN glidefs/src/gate.rs: fn release'
+gatedfix 'pub fn open(&self, go: &CommitGoAhead) { self.apply(go); }'; red "the gated fn renamed away (a bool path may have replaced it)" 'GATED-MISSING glidefs/src/gate.rs: no fn release'
+gatedfix 'pub fn release(&self, go: &CommitGoAhead) { self.apply(go); } pub fn release(&self, committed: bool) { self.apply(committed); }'; red "a second overload that takes a bool" 'GATED-NO-TOKEN glidefs/src/gate.rs: fn release'
+printf 'glidefs/src/gate.rs\trelease\tCommitGoAhead\tshort\n' > scripts/gates/performer-gated.txt; git add -A; red "a gated row with no reason" 'GATED-BAD-ROW'
+git checkout -q -- .; git reset -q; git clean -fdq
 # an atomic file replace (temp file beside the target, synced, persisted, synced again) is no open fs_write; a plain fs::write, or a replace with a step missing, is
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs
 git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: an atomic replace must be guarded"; exit 1; }; echo "green ok: an atomic replace is guarded"
