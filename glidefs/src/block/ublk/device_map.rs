@@ -513,7 +513,7 @@ mod tests {
         std::fs::create_dir(&stray).unwrap();
         std::fs::write(stray.join("x"), "y").unwrap(); // remove_file on a directory fails
         let failures = AtomicU64::new(0); // this test's own counter: no parallel test can move it
-        sweep_stray_tmps(&path, &failures);
+        remove_stray_tmps(&path, &failures);
         assert_eq!(failures.load(Ordering::Relaxed), 1, "the failure is counted");
         assert!(stray.exists());
     }
