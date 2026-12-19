@@ -22,7 +22,7 @@ pub(crate) mod netlink;
 
 use crate::block::protocol::TRANSMISSION_FLAGS;
 use glidefs_kernels::attempts::{next_try, Next, Site};
-use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict, MapRemoval, Removal};
+use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict, MapRemoval};
 use glidefs_kernels::nbd_queue::{param_file, queue_tuning, QueueParam};
 use crate::block::router::ExportRouter;
 use crate::block::server::handle_client_stream;
@@ -534,24 +534,24 @@ impl NbdDeviceManager {
 
     /// Shutdown all NBD devices (full shutdown — disconnects kernel devices).
     ///
-    /// Removes the persisted device mapping. For hot reload, do NOT call this —
-    /// just drop the manager so devices stay alive for reconfigure.
+    /// Removes the persisted device mapping unless `hot_reload` (the next process reclaims the devices through it). A hot reload normally
+    /// drops the manager instead and never calls this.
     ///
     /// Every device is tried; a disconnect that fails for a reason other than "already gone" ([`disconnect_means_gone`]) is counted
     /// ([`DISCONNECT_FAILURES`]) and named in the error, after its session is stopped.
-    pub async fn shutdown(self) -> anyhow::Result<()> {
+    pub async fn shutdown(self, hot_reload: bool) -> anyhow::Result<()> {
         let disconnect = self.disconnect;
         let mut failed: Vec<String> = Vec::new();
 
         // Remove persisted mapping first — devices are being disconnected.
         // A map that cannot be removed is a failure of the shutdown (named in its error): a restart would read a map of devices this process
         // disconnected. `NotFound` is done.
-        // The kernel's go-ahead: this is the full shutdown, the devices are being disconnected (a hot reload drops the manager instead and leaves the map).
-        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(true)) {
+        // The kernel's go-ahead: the map goes unless `hot_reload` (the caller says the next process reclaims these devices through it).
+        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(self.cache_dir.is_some(), hot_reload)) {
             let map = cache_dir.join(DEVICE_MAP_FILE);
             let removed = remove_map(&map, go);
             let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-            if let (Removal::Failed, Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
+            if let (Some(_failed), Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
                 failed.push(format!("device map {}: {e}", map.display()));
             }
         }
@@ -974,10 +974,22 @@ mod tests {
     async fn an_nbd_shutdown_whose_device_map_cannot_be_removed_fails() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(DEVICE_MAP_FILE)).unwrap(); // remove_file on a directory fails
-        let err = manager().with_cache_dir(dir.path().to_path_buf()).shutdown().await.expect_err("the map could not be removed");
+        let err = manager().with_cache_dir(dir.path().to_path_buf()).shutdown(false).await.expect_err("the map could not be removed");
         assert!(err.to_string().contains("device map"), "{err}");
         let dir = tempfile::tempdir().unwrap();
-        manager().with_cache_dir(dir.path().to_path_buf()).shutdown().await.expect("no map is done");
+        manager().with_cache_dir(dir.path().to_path_buf()).shutdown(false).await.expect("no map is done");
+    }
+
+    /// `mut_map_removed_on_hot_reload`: a shutdown the caller says is a hot reload leaves the map for the next process; a full shutdown removes it.
+    #[tokio::test]
+    async fn an_nbd_shutdown_for_a_hot_reload_leaves_the_device_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join(DEVICE_MAP_FILE);
+        std::fs::write(&map, "{}").unwrap();
+        manager().with_cache_dir(dir.path().to_path_buf()).shutdown(true).await.expect("a hot reload shutdown is Ok");
+        assert!(map.exists(), "the next process reclaims the devices through the map");
+        manager().with_cache_dir(dir.path().to_path_buf()).shutdown(false).await.expect("a full shutdown is Ok");
+        assert!(!map.exists(), "a full shutdown removes it");
     }
 
     /// A shutdown whose disconnect fails for a reason other than "already gone" returns it, counted, and still stops every session.
@@ -987,14 +999,14 @@ mod tests {
         mgr.devices.insert("a".into(), fake(3));
         let failures = mgr.failures;
         let before = failures.load(Ordering::Relaxed);
-        let err = { mgr.disconnect = eio; mgr.shutdown().await }.expect_err("a failed disconnect fails the shutdown");
+        let err = { mgr.disconnect = eio; mgr.shutdown(false).await }.expect_err("a failed disconnect fails the shutdown");
         assert!(err.to_string().contains("disconnect of index 3"), "{err}");
         assert_eq!(failures.load(Ordering::Relaxed), before + 1);
         let mut mgr = manager();
         mgr.devices.insert("b".into(), fake(4));
-        { mgr.disconnect = gone; mgr.shutdown().await }.expect("an already-gone device is done");
+        { mgr.disconnect = gone; mgr.shutdown(false).await }.expect("an already-gone device is done");
         let mut mgr = manager();
         mgr.devices.insert("c".into(), fake(5));
-        { mgr.disconnect = ok; mgr.shutdown().await }.expect("a clean shutdown is Ok");
+        { mgr.disconnect = ok; mgr.shutdown(false).await }.expect("a clean shutdown is Ok");
     }
 }

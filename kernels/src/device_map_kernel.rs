@@ -21,13 +21,18 @@
 //!   stays true for every change not yet covered; liveness: a write that lands covers its snapshot and every change before it.
 //! * [`thm_only_an_absent_file_is_fresh_and_only_a_parsed_one_is_used`]: `load_verdict` is `Fresh` only when the file is absent, `Use` only when it parsed,
 //!   `Quarantine` for every other file; liveness: absent is `Fresh`, parsed is `Use`.
+//! * [`thm_a_sweep_never_removes_a_file_a_live_write_holds`]: `is_stray` is false whenever a write of this process holds the file or another live
+//!   process owns it, and true only for the map's own temporary name. It decides over three facts the shell reads (name shape, a pid probe, the
+//!   in-process registry); it does not prove the probe or the registry true (shell code, tested in `device_map::tests`), and a reused pid keeps a file.
+//! * [`thm_a_map_that_could_not_be_removed_fails_the_shutdown`]: `removal_verdict` is `Some` only when the map was neither removed nor absent.
+//!   `map_removal` is `Some` exactly when there is a map and the caller's `hot_reload` fact is false (`ensures` clause; the tests drive both facts).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail):
 //! `mut_flush_unwritten` (a change is covered before any write: `device_map::tests::a_flush_waits_for_the_file_write`),
 //! `mut_writer_stops_early` (the writer stops while the newest change is past the last write:
 //! `device_map::tests::a_change_that_arrives_during_a_write_is_written_too`),
 //! `mut_failed_write_marked_written` (a failed write advances `written`: `tests/device_kernels.rs::dm3_...`,
-//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
+//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_stray_ignores_in_flight` / `mut_stray_ignores_other_process` (a write of this process, a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_map_removed_on_hot_reload`, `mut_nbd_shutdown_forgives_map_removal`, `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
 //! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
 
 use vstd::prelude::*;
@@ -176,36 +181,48 @@ pub fn quarantine_of(v: Load) -> (r: Option<SetAside>)
     }
 }
 
-/// Whether a directory entry is a stray temporary file of the map, to remove at startup: it has the map's temporary name (`prefix`: starts with `<map>.`;
-/// `tmp_suffix`: ends with `.tmp`) and no write of this process holds it (`in_flight`: the writer registered it and has not finished).
-pub open spec fn is_stray_spec(prefix: bool, tmp_suffix: bool, in_flight: bool) -> bool {
-    prefix && tmp_suffix && !in_flight
+/// Whether a directory entry is a stray temporary file of the map, to remove at startup. `shaped`: it has the map's temporary name
+/// `<map>.<pid>.<n>.tmp` (anything else is not ours to remove). `owner_live`: its `<pid>` is ANOTHER process that is alive (a handoff predecessor
+/// still writing while the successor starts, both sharing the directory). `in_flight`: a write of THIS process holds it.
+pub open spec fn is_stray_spec(shaped: bool, owner_live: bool, in_flight: bool) -> bool {
+    shaped && !owner_live && !in_flight
 }
 
-#[cfg(not(feature = "mut_stray_ignores_in_flight"))]
-pub fn is_stray(prefix: bool, tmp_suffix: bool, in_flight: bool) -> (r: bool)
+#[cfg(not(any(feature = "mut_stray_ignores_in_flight", feature = "mut_stray_ignores_other_process")))]
+pub fn is_stray(shaped: bool, owner_live: bool, in_flight: bool) -> (r: bool)
     ensures
-        r == is_stray_spec(prefix, tmp_suffix, in_flight),
+        r == is_stray_spec(shaped, owner_live, in_flight),
 {
-    prefix && tmp_suffix && !in_flight
+    shaped && !owner_live && !in_flight
 }
 
-/// Mutation: a temporary file is stray whoever is writing it (today's sweep: any file of the name shape).
+/// Mutation: a temporary file is stray whoever of this process is writing it.
 #[cfg(feature = "mut_stray_ignores_in_flight")]
-pub fn is_stray(prefix: bool, tmp_suffix: bool, in_flight: bool) -> (r: bool)
+pub fn is_stray(shaped: bool, owner_live: bool, in_flight: bool) -> (r: bool)
     ensures
-        r == is_stray_spec(prefix, tmp_suffix, in_flight),
+        r == is_stray_spec(shaped, owner_live, in_flight),
 {
-    prefix && tmp_suffix
+    shaped && !owner_live
 }
 
-pub proof fn thm_a_sweep_never_removes_a_file_a_live_write_holds(prefix: bool, tmp_suffix: bool, in_flight: bool)
+/// Mutation: main's sweep (a per-process guard only): another live process's temporary file is stray.
+#[cfg(feature = "mut_stray_ignores_other_process")]
+pub fn is_stray(shaped: bool, owner_live: bool, in_flight: bool) -> (r: bool)
     ensures
-        in_flight ==> !is_stray_spec(prefix, tmp_suffix, in_flight),
-        // The map's own temporary names are only ever matched, never anything else.
-        is_stray_spec(prefix, tmp_suffix, in_flight) ==> prefix && tmp_suffix,
-        // Liveness partner: a temporary file of the name that no write holds is removed.
-        (prefix && tmp_suffix && !in_flight) ==> is_stray_spec(prefix, tmp_suffix, in_flight),
+        r == is_stray_spec(shaped, owner_live, in_flight),
+{
+    shaped && !in_flight
+}
+
+pub proof fn thm_a_sweep_never_removes_a_file_a_live_write_holds(shaped: bool, owner_live: bool, in_flight: bool)
+    ensures
+        // Neither a write of this process nor a live other process's write loses its file; liveness of the owner is the caller's fact (a pid
+        // probe), so a pid the OS reused keeps a file (a leak, never a loss).
+        (in_flight || owner_live) ==> !is_stray_spec(shaped, owner_live, in_flight),
+        // Only the map's own temporary names are ever matched.
+        is_stray_spec(shaped, owner_live, in_flight) ==> shaped,
+        // Liveness partner: a temporary file of the name that no live process holds is removed.
+        (shaped && !owner_live && !in_flight) ==> is_stray_spec(shaped, owner_live, in_flight),
 {
 }
 
@@ -215,65 +232,71 @@ pub struct MapRemoval {
     seal: (),
 }
 
-/// `Some` exactly when the devices are being disconnected (a full shutdown): a restart would read a map of devices this process took down. A hot
-/// reload (the manager is dropped, no shutdown) leaves the map for the next process to reclaim the live devices.
+/// `Some` exactly when the manager has a map (`has_map`) and this is not a hot reload (`hot_reload`): a restart would read a map of devices this
+/// process took down. A hot reload leaves the map for the next process to reclaim the live devices.
 #[cfg(not(feature = "mut_map_removed_on_hot_reload"))]
-pub fn map_removal(disconnecting: bool) -> (r: Option<MapRemoval>)
+pub fn map_removal(has_map: bool, hot_reload: bool) -> (r: Option<MapRemoval>)
     ensures
-        r.is_some() <==> disconnecting,
+        r.is_some() <==> (has_map && !hot_reload),
 {
-    if disconnecting {
+    if has_map && !hot_reload {
         Some(MapRemoval { seal: () })
     } else {
         None
     }
 }
 
-/// Mutation: the map is removed whether or not the devices are disconnected (a hot reload would lose the devices it should reclaim).
+/// Mutation: the map is removed on a hot reload too (the next process would lose the devices it should reclaim).
 #[cfg(feature = "mut_map_removed_on_hot_reload")]
-pub fn map_removal(disconnecting: bool) -> (r: Option<MapRemoval>)
+pub fn map_removal(has_map: bool, hot_reload: bool) -> (r: Option<MapRemoval>)
     ensures
-        r.is_some() <==> disconnecting,
+        r.is_some() <==> (has_map && !hot_reload),
 {
-    Some(MapRemoval { seal: () })
+    if has_map {
+        Some(MapRemoval { seal: () })
+    } else {
+        None
+    }
 }
 
-/// How the removal of the map went.
+/// A map that could not be removed: built only by [`removal_verdict`].
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
-pub enum Removal {
-    /// The map is gone (removed, or it was not there).
-    Done,
-    /// The map could not be removed: the shutdown fails, naming it.
-    Failed,
+pub struct RemovalFailed {
+    seal: (),
 }
 
-pub open spec fn removal_spec(removed: bool, not_found: bool) -> Removal {
-    if removed || not_found { Removal::Done } else { Removal::Failed }
+pub open spec fn removal_failed_spec(removed: bool, not_found: bool) -> bool {
+    !removed && !not_found
 }
 
+/// `Some` exactly when the map is still there: neither removed nor already absent. The shutdown then fails, naming it.
 #[cfg(not(feature = "mut_nbd_shutdown_forgives_map_removal"))]
-pub fn removal_verdict(removed: bool, not_found: bool) -> (r: Removal)
+pub fn removal_verdict(removed: bool, not_found: bool) -> (r: Option<RemovalFailed>)
     ensures
-        r == removal_spec(removed, not_found),
+        r.is_some() == removal_failed_spec(removed, not_found),
 {
-    if removed || not_found { Removal::Done } else { Removal::Failed }
+    if !removed && !not_found {
+        Some(RemovalFailed { seal: () })
+    } else {
+        None
+    }
 }
 
 /// Mutation: a map that could not be removed is forgiven (today's `main` before the shutdown named it).
 #[cfg(feature = "mut_nbd_shutdown_forgives_map_removal")]
-pub fn removal_verdict(removed: bool, not_found: bool) -> (r: Removal)
+pub fn removal_verdict(removed: bool, not_found: bool) -> (r: Option<RemovalFailed>)
     ensures
-        r == removal_spec(removed, not_found),
+        r.is_some() == removal_failed_spec(removed, not_found),
 {
-    Removal::Done
+    None
 }
 
 pub proof fn thm_a_map_that_could_not_be_removed_fails_the_shutdown(removed: bool, not_found: bool)
     ensures
-        (removal_spec(removed, not_found) == Removal::Failed) <==> (!removed && !not_found),
+        removal_failed_spec(removed, not_found) <==> (!removed && !not_found),
         // Liveness partner: a removed or already-absent map is done.
-        removed ==> removal_spec(removed, not_found) == Removal::Done,
-        not_found ==> removal_spec(removed, not_found) == Removal::Done,
+        removed ==> !removal_failed_spec(removed, not_found),
+        not_found ==> !removal_failed_spec(removed, not_found),
 {
 }
 
