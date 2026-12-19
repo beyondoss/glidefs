@@ -631,7 +631,7 @@ impl Model for Handoff {
         }
         // the predecessor. `pp == Idle` is production's `handoff_in_progress.try_lock_owned()` (`cli/server.rs:688`, SIGHUP; `:894`, the control
         // socket), held for the whole `dispatch_handoff` and dropped after it; `can_hand_off` is the serve loop itself (it runs only in a daemon
-        // that serves: `Cold`/`Serving`, listeners up; a `NotServed` or `Succeeded` outcome breaks the loop, `server.rs:690`/`:703`). `attempts` and
+        // that serves: `Cold`/`Serving`, listeners up; a `NotServed` or `Succeeded` outcome breaks the loop, `server.rs:694`/`:708`). `attempts` and
         // `first_unborn` are the model's resource bounds, not guards of production.
         if s.pp == Pp::Idle && s.attempts < c.attempts && s.first_unborn().is_some() {
             // The operator (SIGHUP, `glidefs handoff`) reaches any daemon that serves; which one is the environment's choice.

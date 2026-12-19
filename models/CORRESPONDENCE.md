@@ -6,30 +6,30 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | step | what it stands for | production site |
 |---|---|---|
 | `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:1163` |
-| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests) | `glidefs/src/cli/gc.rs:2019` |
-| `GcListHeads` | collector: LIST the heads (the head register), the first class of a scan | `glidefs/src/cli/gc.rs:2304` |
-| `GcGetHead` | collector: GET one listed head (a Creating child head is a root) | `glidefs/src/cli/gc.rs:2382` |
-| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:2417` |
-| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:2430` |
-| `GcListManifests` | collector: LIST manifests/ (bases and self-tags), pages | `glidefs/src/cli/gc.rs:2208` |
-| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:2041` |
-| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1627` |
-| `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1314` |
+| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests) | `glidefs/src/cli/gc.rs:2027` |
+| `GcListHeads` | collector: LIST the heads (the head register), the first class of a scan | `glidefs/src/cli/gc.rs:2312` |
+| `GcGetHead` | collector: GET one listed head (a Creating child head is a root) | `glidefs/src/cli/gc.rs:2390` |
+| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:2425` |
+| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:2438` |
+| `GcListManifests` | collector: LIST manifests/ (bases and self-tags), pages | `glidefs/src/cli/gc.rs:2216` |
+| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:2049` |
+| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1628` |
+| `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1315` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1129` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1133` |
 | `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:5154` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
-| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2095` |
-| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2104` |
-| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable_at, through Reclaim::marker) | `glidefs/src/cli/gc.rs:2142` |
-| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1690` |
+| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2103` |
+| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2112` |
+| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable_at, through Reclaim::marker) | `glidefs/src/cli/gc.rs:2150` |
+| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1691` |
 | `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2695` |
-| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1703` |
-| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1764` |
-| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1781` |
-| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1824` |
-| `GcRecordPut` | collector: PUT the pass record (create-only) before the second scan lists the heads (gc_scan::record_begins) | `glidefs/src/cli/gc.rs:1970` |
-| `GcRecordGet` | collector: read the own pass record: back after an ambiguous PUT, and before any delete (gc_scan::record_begins, record_stands) | `glidefs/src/cli/gc.rs:1999` |
+| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1704` |
+| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision) | `glidefs/src/cli/gc.rs:1765` |
+| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:1782` |
+| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:1825` |
+| `GcRecordPut` | collector: PUT the pass record (create-only) before the second scan lists the heads (gc_scan::record_begins) | `glidefs/src/cli/gc.rs:1978` |
+| `GcRecordGet` | collector: read the own pass record: back after an ambiguous PUT, and before any delete (gc_scan::record_begins, record_stands) | `glidefs/src/cli/gc.rs:2007` |
 | `GcRecordDelete` | collector: DELETE the pass record once the deletes are done | `glidefs/src/block/content_store.rs:2719` |
 | `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:2207` |
 | `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:2371` |
@@ -92,8 +92,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51PurgeClaim` | v5.1 purge: the claim, a head CAS to Purging (token MAX) | `kernels/src/head_kernel.rs:1166` |
 | `V51PurgeIncTomb` | v5.1 purge: the incarnation tomb, create-only, before the head goes | `kernels/src/gc_pass.rs:1431` |
 | `V51PurgeHead` | v5.1 purge: DELETE the head if it is still the claim | `kernels/src/head_kernel.rs:1232` |
-| `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2324` |
-| `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2329` |
+| `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2332` |
+| `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2337` |
 | `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:743` |
 | `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again | `glidefs/src/head.rs:764` |
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:96` |
@@ -110,10 +110,10 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:299` |
 | `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:398` |
 | `HoEarlyAbort` | P aborts before the freeze (timeout, dead successor, a refused HELLO or READY): it stays serving | `glidefs/src/handoff/predecessor.rs:362` |
-| `HoCut` | freeze_all's cut: both gates cut once nothing is in flight (handoff_phase::cut) | `glidefs/src/handoff/coordinator.rs:371` |
-| `HoCutTimeout` | the cut did not finish in CUT_WAIT: the freeze fails and the predecessor serves again | `glidefs/src/handoff/coordinator.rs:414` |
-| `HoFlushSync` | freeze_all's FLUSH after the cut: the WAL is synced | `glidefs/src/handoff/coordinator.rs:394` |
-| `HoFreezeVerdict` | the FLUSH failed: durability::freeze_verdict decides whether the predecessor may report frozen | `glidefs/src/handoff/coordinator.rs:410` |
+| `HoCut` | freeze_all's cut: both gates cut once nothing is in flight (handoff_phase::cut) | `glidefs/src/handoff/coordinator.rs:381` |
+| `HoCutTimeout` | the cut did not finish in CUT_WAIT: the freeze fails and the predecessor serves again | `glidefs/src/handoff/coordinator.rs:424` |
+| `HoFlushSync` | freeze_all's FLUSH after the cut: the WAL is synced | `glidefs/src/handoff/coordinator.rs:404` |
+| `HoFreezeVerdict` | the FLUSH failed: durability::freeze_verdict decides whether the predecessor may report frozen | `glidefs/src/handoff/coordinator.rs:420` |
 | `HoSendCutover` | P sends CUTOVER; a failed send is Failed::CutoverSend | `glidefs/src/handoff/predecessor.rs:420` |
 | `HoCutoverStep` | P's cutover step: it drops its ublk server (devices QUIESCED); a failure is Failed::CutoverStep | `glidefs/src/handoff/predecessor.rs:428` |
 | `HoSendPd` | P sends PREDS_DEAD; a failed send is Failed::PredsDeadSend | `glidefs/src/handoff/predecessor.rs:437` |
@@ -125,17 +125,17 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoFinishReap` | finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed (handoff_phase::finish_not_served) | `glidefs/src/handoff/predecessor.rs:175` |
 | `HoEnd` | end_handoff: the caches reopen only where handoff_phase::end_reopens says; a Succeeded or NotServed predecessor exits | `glidefs/src/handoff/predecessor.rs:204` |
 | `HoExit` | a Succeeded or NotServed predecessor leaves its serve loop to exit (the listener fds go to the successor; a NotServed daemon exits non-zero for the operator): `dispatch_handoff` reports the cutover and the serve loop breaks | `glidefs/src/cli/server.rs:693` |
-| `HoSendHello` | S sends HELLO | `glidefs/src/handoff/successor.rs:76` |
+| `HoSendHello` | S sends HELLO | `glidefs/src/handoff/successor.rs:77` |
 | `HoWalClaim` | S opens its WAL passively: the free slot while its parent holds the other (wal_lock::observe, claim) | `glidefs/src/block/wal.rs:82` |
-| `HoSendReady` | S sends READY | `glidefs/src/handoff/successor.rs:149` |
-| `HoRecvCutover` | S receives CUTOVER | `glidefs/src/handoff/successor.rs:161` |
-| `HoRecvPd` | S receives PREDS_DEAD | `glidefs/src/handoff/successor.rs:172` |
-| `HoReplayTail` | S replays the WAL tail P appended since warming | `glidefs/src/handoff/coordinator.rs:509` |
-| `HoTakeoverVerdict` | S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's) | `glidefs/src/handoff/coordinator.rs:573` |
+| `HoSendReady` | S sends READY | `glidefs/src/handoff/successor.rs:150` |
+| `HoRecvCutover` | S receives CUTOVER | `glidefs/src/handoff/successor.rs:162` |
+| `HoRecvPd` | S receives PREDS_DEAD | `glidefs/src/handoff/successor.rs:173` |
+| `HoReplayTail` | S replays the WAL tail P appended since warming | `glidefs/src/handoff/coordinator.rs:525` |
+| `HoTakeoverVerdict` | S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's) | `glidefs/src/handoff/coordinator.rs:589` |
 | `HoRecoverDevices` | S holds every gate (handoff_phase::succ_hold, hold_gates), recovers the QUIESCED devices (the guest reaches it, a write waits at the gate) and adopts the recovery only when none is missing (handoff_phase::recover_verdict); else it exits before ALIVE | `glidefs/src/handoff/strategy/crh.rs:120` |
-| `HoSendAlive` | S sends ALIVE; its recovered devices' write gates and its flush gates stay held | `glidefs/src/handoff/successor.rs:202` |
-| `HoRecvCommit` | S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches(true), server.rs) | `glidefs/src/handoff/successor.rs:209` |
-| `HoNoCommit` | no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits | `glidefs/src/handoff/successor.rs:212` |
+| `HoSendAlive` | S sends ALIVE; its recovered devices' write gates and its flush gates stay held | `glidefs/src/handoff/successor.rs:203` |
+| `HoRecvCommit` | S receives COMMIT: its gates open (handoff_phase::succ_release) and its caches reopen (reopen_caches_after_commit, server.rs) | `glidefs/src/handoff/successor.rs:238` |
+| `HoNoCommit` | no COMMIT (timeout, EOF, an abort): succ_release(false) keeps the gates held and S exits | `glidefs/src/handoff/successor.rs:240` |
 | `HoSuccessorErr` | S returns an error at any step before it serves (warming, a refused takeover, a timeout, EOF) and its process exits | `glidefs/src/cli/server.rs:1016` |
 | `WpDecodeIo` | write path: the descriptor's FUA bit, decoded on the queue's transport (durability::decode_io) | `glidefs/src/block/ublk/device.rs:1368` |
 | `WpAdmit` | write path: the admission of a write and whether it syncs after (durability::write_admit) | `glidefs/src/block/handler.rs:446` |
