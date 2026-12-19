@@ -108,10 +108,7 @@ pub async fn profile_base(
     }
 
     // --- Reconstruct the boot command: cmd > recorded runspec ---
-    let runspec = match content_store.get_runspec(&spec.name).await? {
-        Some(b) => RunSpec::from_json(&b).ok(),
-        None => None,
-    };
+    let runspec = parse_runspec(&spec.name, content_store.get_runspec(&spec.name).await?)?;
     let (argv, env, workdir, mut static_seed, config_digest) = if let Some(cmd) = &spec.cmd {
         (
             vec!["/bin/sh".into(), "-c".into(), cmd.clone()],
@@ -231,4 +228,22 @@ pub async fn profile_base(
         fs_type,
         fingerprint,
     })
+}
+
+/// The recorded runspec: none recorded is `None`; bytes that do not parse are an error (a damaged runspec would otherwise profile the boot with
+/// an empty env, workdir and seed and publish that boot set as if it were the image's).
+fn parse_runspec(name: &str, bytes: Option<Vec<u8>>) -> Result<Option<RunSpec>> {
+    let _ = name;
+    Ok(bytes.and_then(|b| RunSpec::from_json(&b).ok()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_runspec_is_an_error_and_an_absent_one_is_none() {
+        assert!(parse_runspec("b", None).unwrap().is_none());
+        assert!(parse_runspec("b", Some(b"{not json".to_vec())).is_err(), "a damaged runspec must not read as 'none recorded'");
+    }
 }
