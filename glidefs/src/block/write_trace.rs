@@ -55,7 +55,7 @@ pub enum TraceOp {
 /// already serialized by the cache's mmap write lock, so contention
 /// is minimal.
 pub struct WriteTracer {
-    writer: parking_lot::Mutex<BufWriter<File>>,
+    writer: parking_lot::Mutex<BufWriter<Box<dyn Write + Send>>>,
     start: Instant,
     block_size: u32,
     warned: AtomicBool,
@@ -75,7 +75,7 @@ impl WriteTracer {
         export_name: &str,
     ) -> std::io::Result<Self> {
         let file = File::create(path)?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        let mut writer: BufWriter<Box<dyn Write + Send>> = BufWriter::with_capacity(64 * 1024, Box::new(file));
 
         // Header
         writer.write_all(MAGIC)?;
@@ -146,7 +146,16 @@ impl WriteTracer {
     pub fn finish(&self) -> std::io::Result<()> {
         let mut w = self.writer.lock();
         let flushed = w.flush();
-        if self.failed.load(Ordering::Acquire) && !cfg!(feature = "mut_trace_drop_unreported") {
+        if let Err(e) = &flushed
+            && !self.warned.swap(true, Ordering::Relaxed)
+        {
+            warn!(error = %e, "write trace flush failed");
+        }
+        // `mut_trace_drop_unreported` is origin/main's finish exactly: the flush error warned above, nothing returned, a dropped entry unreported.
+        if cfg!(feature = "mut_trace_drop_unreported") {
+            return Ok(());
+        }
+        if self.failed.load(Ordering::Acquire) {
             return Err(std::io::Error::other("write trace dropped an entry on an I/O error"));
         }
         flushed
@@ -321,23 +330,34 @@ mod tests {
         assert_eq!(header.export_name.len(), 32);
     }
 
-    /// A trace whose writes fail is reported by `finish`, never read as a whole trace (`mut_trace_drop_unreported`). `/dev/full` accepts the
-    /// header's open and fails every flush with ENOSPC.
-    #[cfg(target_os = "linux")]
+    /// A write that fails once, then succeeds: the failed entry is dropped by `record`, and the later flush succeeds, so only the
+    /// remembered failure tells `finish` the trace is incomplete (`mut_trace_drop_unreported`, which is origin/main's finish).
+    struct FailsFirstWrite(bool);
+    impl Write for FailsFirstWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_trace_that_dropped_an_entry_fails_finish() {
-        let file = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
         let tracer = WriteTracer {
-            writer: parking_lot::Mutex::new(BufWriter::with_capacity(16, file)),
+            writer: parking_lot::Mutex::new(BufWriter::with_capacity(16, Box::new(FailsFirstWrite(false)))),
             start: Instant::now(),
             block_size: 131072,
             warned: AtomicBool::new(false),
             failed: AtomicBool::new(false),
         };
-        // A 16-byte buffer: the second entry forces a write, which fails.
+        // A 16-byte buffer holds one entry; the second forces a write, which fails and drops it.
         tracer.record(0, 131072, TraceOp::Read);
         tracer.record(131072, 131072, TraceOp::Read);
-        tracer.record(131072 * 2, 131072, TraceOp::Read);
-        assert!(tracer.finish().is_err(), "a trace that lost entries must not finish Ok");
+        assert!(tracer.finish().is_err(), "a trace that lost an entry must not finish Ok");
     }
 }
