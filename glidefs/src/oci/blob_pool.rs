@@ -58,7 +58,12 @@ pub struct StoreMarkers<'a>(pub &'a Arc<dyn ObjectStore>);
 
 impl glidefs_kernels::gc_liveness::MarkerPut for StoreMarkers<'_> {
     type Error = object_store::Error;
-    async fn put_marker(&self, _mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
+    async fn put_marker(&self, mark: glidefs_kernels::gc_liveness::PutMark, key: &str) -> Result<(), Self::Error> {
+        // The key names the mark's owner (`{tag}.{owner:016x}.mk`): a PUT at a key carrying another owner's token is refused, so the mark cannot
+        // write another writer's marker. Nothing is written on a mismatch; the caller sees the error.
+        if !key.ends_with(&format!(".{:016x}.mk", mark.owner().token())) {
+            return Err(object_store::Error::Generic { store: "oci marker", source: format!("marker key {key:?} does not carry the mark's owner").into() });
+        }
         self.0.put(&ObjectPath::from(key), PutPayload::from_static(b"")).await.map(|_| ())
     }
 }

@@ -157,10 +157,15 @@ pub struct AfterTomb {
 }
 
 impl AfterTomb {
+    /// The go-ahead is for the index entry's delete.
+    pub closed spec fn entry_spec(&self) -> bool {
+        self.entry
+    }
+
     /// Whether this go-ahead is for the index entry's delete (as against the owner markers').
     pub fn is_entry(&self) -> (b: bool)
         ensures
-            b == self.entry,
+            b == self.entry_spec(),
     {
         self.entry
     }
@@ -183,7 +188,7 @@ pub open spec fn go_entry_spec(n: Next) -> bool {
 pub fn go_of(n: Next) -> (r: Option<AfterTomb>)
     ensures
         r.is_some() == go_of_spec(n),
-        r.is_some() ==> r.unwrap().entry == go_entry_spec(n),
+        r.is_some() ==> r.unwrap().entry_spec() == go_entry_spec(n),
 {
     if cfg!(feature = "mut_snapshot_delete_go_any") {
         return Some(AfterTomb { entry: matches!(n, Next::DeleteEntry) });

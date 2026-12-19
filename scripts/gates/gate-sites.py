@@ -193,8 +193,15 @@ def scan(read, files, MODS, listread=None):
             out[(fam, f, fname, kind, len(ms))] = (v, sorted({l for l, _ in ms}))
     return out
 MINTS = "scripts/gates/performer-mints.txt"
+IMPLRE = re.compile(r"\bimpl\b(?:\s*<[^{;]*?>)?\s*(?:!?\s*((?:\w+\s*::\s*)*\w+)\s*(?:<[^{;]*?>)?\s+for\s+)?&?\s*(?:'\w+\s+)?(?:mut\s+)?(?:dyn\s+)?((?:\w+\s*::\s*)*\w+)[^{;]*\{")
+def impls_of(t):  # the ONE impl scanner (comment/string-free text, whitespace and newlines insensitive) -> [(start, end, trait or None, self type)] with last path segments
+    out = []
+    for m in IMPLRE.finditer(t):
+        last = lambda x: re.split(r"\s*::\s*", x)[-1] if x else None
+        out.append((m.start(), span(t, m.end()), last(m.group(1)), last(m.group(2))))
+    return out
 def kernel_fns(t):  # -> [(name, impl type or None, is_pub, sig text, body text)] of the fns of one kernels/src file (comments/strings stripped)
-    impls = [(m.start(), span(t, m.end()), m.group(1)) for m in re.finditer(r"\bimpl(?:<[^>{]*>)?\s+(?:[\w:<>]+\s+for\s+)?(\w+)[^{;]*\{", t)]
+    impls = [(a, b, ty) for a, b, _tr, ty in impls_of(t)]
     out = []
     for m in FNRE.finditer(t):
         e = span(t, m.end()); head = t[max(0, m.start() - 48):m.start()]
@@ -320,16 +327,19 @@ if base:
                 if k[0] == "effect": bad.append(f"ALLOW-GREW {ks}: not an ok row on {base} (a gap flipped to ok is the same); guard the site (kernel + lock/CAS)")
                 elif not VIS.match(r[7].strip()): bad.append(f"ALLOW-GREW {ks}: a new {k[0]} ok row (or a gap flipped to ok) must say `visible: metric <name>` or `visible: error <where>`: the outcome a reviewer can see")
 # SEALED-IMPL: `MarkerPut` (kernels/src/gc_liveness.rs) cannot be sealed across the crate boundary without sealing the store's own impl, so
-# the gate seals it: a no-op impl would mint a `Marked` with no PUT. The only impl is `StoreMarkers`; a mutant's no-op impl is allowed only
-# when the line above it is a `#[cfg(feature = "mut_...")]` attribute (compiled out of production).
-IMPL = re.compile(r"\bimpl\b[^{;]*\bMarkerPut\s+for\s+(\w+)")
+# the gate seals it: a no-op impl would mint a `Marked` with no PUT. The only impl is `StoreMarkers` in glidefs/src/oci/blob_pool.rs (any file, kernels/
+# included, is scanned; a same-named type elsewhere is another type); a mutant's no-op impl is allowed only when the line above it is a
+# `#[cfg(feature = "mut_...")]` attribute (compiled out of production). The scan is `impls_of`, the same one the mint check uses: it reads the impl
+# header across lines, with generics, `for &T`, `for &mut T` and a qualified trait path.
+SEALED_HOME = ("StoreMarkers", "glidefs/src/oci/blob_pool.rs")
 for f in lsfiles():
-    if f.startswith("kernels/"): continue
-    ls = rd(f).split("\n")
-    for i, l in enumerate(ls):
-        m = IMPL.search(l)
-        if m and m.group(1) != "StoreMarkers" and not (i > 0 and re.match(r'\s*#\[cfg\(feature\s*=\s*"mut_\w+"\)\]\s*$', ls[i - 1])):
-            bad.append(f"SEALED-IMPL {f}:{i + 1}: `impl MarkerPut for {m.group(1)}`; the only impl is StoreMarkers (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above")
+    t = code(rd(f)); raw = rd(f).split("\n")
+    for a_, _b, tr, ty in impls_of(t):
+        if tr != "MarkerPut": continue
+        ln = t.count("\n", 0, a_) + 1
+        above = raw[ln - 2] if ln >= 2 else ""
+        if (ty, f) != SEALED_HOME and not re.match(r'\s*#\[cfg\(feature\s*=\s*"mut_\w+"\)\]\s*$', above):
+            bad.append(f"SEALED-IMPL {f}:{ln}: `impl MarkerPut for {ty}`; the only impl is {SEALED_HOME[0]} in {SEALED_HOME[1]} (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above")
 cnt = collections.Counter((k[0], v) for k, v in verdict.items())
 print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
 if tsv:

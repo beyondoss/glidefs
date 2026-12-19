@@ -73,10 +73,16 @@ git checkout -q -- .
 printf 'struct A; struct B;\nimpl A { fn cleanup(s: &S) { s.object_store.delete(&p).await?; } }\nimpl B { fn cleanup(s: &S) { let g = s.lock(); let v = purge_gate::verdict(); s.object_store.delete(&p).await?; } }\n' > glidefs/src/b.rs
 git add glidefs/src/b.rs
 red "same-named fns: the unguarded one is not hidden by the guarded one" 'NEW-SITE glidefs/src/b.rs.*cleanup#1'
-printf 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }\n#[cfg(feature = "mut_x")]\nimpl MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/c.rs; git add glidefs/src/c.rs
-python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: StoreMarkers and a cfg(mut_) impl must be green"; exit 1; }; echo "green ok: StoreMarkers and a mutant's impl"
-printf 'impl glidefs_kernels::gc_liveness::MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/c.rs
+mkdir -p glidefs/src/oci; printf 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }\n#[cfg(feature = "mut_x")]\nimpl MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/oci/blob_pool.rs; git add glidefs/src/oci/blob_pool.rs
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: StoreMarkers (in blob_pool.rs) and a cfg(mut_) impl must be green"; exit 1; }; echo "green ok: StoreMarkers and a mutant's impl"
+printf 'impl glidefs_kernels::gc_liveness::MarkerPut for NoPut { fn put_marker(&self) {} }\n' > glidefs/src/c.rs; git add glidefs/src/c.rs
 red "a no-op MarkerPut impl in production" SEALED-IMPL
+# the bypasses a single-line regex missed: a header split across lines, `for &T`, `for &mut T`, generics, a same-named type elsewhere, and kernels/
+for body in 'impl<S> glidefs_kernels::gc_liveness::MarkerPut\n    for NoPut<S> { fn put_marker(&self) {} }' 'impl MarkerPut for &NoPut { fn put_marker(&self) {} }' 'impl MarkerPut for &mut NoPut { fn put_marker(&self) {} }' 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }'; do
+  printf "$body\n" > glidefs/src/c.rs; git add glidefs/src/c.rs; red "MarkerPut impl bypass: ${body:0:40}" SEALED-IMPL
+done
+printf 'impl MarkerPut for NoPut { fn put_marker(&self) {} }\n' > kernels/src/n.rs; git add kernels/src/n.rs; red "a MarkerPut impl in kernels/" 'SEALED-IMPL kernels/src/n.rs'
+mkdir -p glidefs/src/oci; printf 'impl MarkerPut for StoreMarkers { fn put_marker(&self) {} }\n' > glidefs/src/oci/blob_pool.rs; git add glidefs/src/oci/blob_pool.rs
 red_base() { if out=$(python3 "$here/gate-sites.py" "$d" "$1"); then echo "FAIL: base $1 stayed green"; exit 1; fi; echo "$out" | grep -q "$2" || { echo "FAIL: base $1 wrong reason"; echo "$out"; exit 1; }; echo "red ok: $1"; }
 red_base no-such-ref BAD-BASE
 if out=$(python3 "$here/gate-sites.py" "$d"); then echo "FAIL: no base stayed green"; exit 1; fi; echo "red ok: no base ref"
