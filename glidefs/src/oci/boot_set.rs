@@ -272,15 +272,21 @@ impl Index {
 
     /// Follow the symlink/hardlink chain to the real file path, or `None`.
     fn resolve_real(&self, path: &str) -> Option<String> {
+        use glidefs_kernels::attempts::{next_try, Next, Site};
         let mut cur = norm(path);
-        for _ in 0..glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::SymlinkChain) {
+        // Each hop is one try; `attempts::next_try` (not a literal) says when the chain is too long (Linux's MAXSYMLINKS): then, and on a loop, nothing.
+        let mut hops = 0u32;
+        loop {
             if self.is_file(&cur) {
                 return Some(cur);
             }
             let target = self.symlinks.get(&cur)?;
             cur = join_norm(parent_dir(&cur), target);
+            hops += 1;
+            if next_try(Site::SymlinkChain, hops, true) == Next::GiveUp {
+                return None;
+            }
         }
-        None
     }
 
     /// The full static derivation over the merged index.
@@ -681,6 +687,22 @@ fn under_std_dir(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A chain of `attempts::bound(SymlinkChain) - 1` links resolves; one more link is nothing (red under `mut_attempts_off_by_one`, `mut_attempts_unbounded`).
+    #[test]
+    fn a_symlink_chain_resolves_within_the_kernels_bound_and_not_past_it() {
+        let max = glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::SymlinkChain) as usize;
+        let chain = |links: usize| {
+            let mut idx = Index { regular: HashSet::new(), symlinks: HashMap::new(), elf: HashMap::new() };
+            for i in 0..links {
+                idx.symlinks.insert(format!("l{i}"), format!("/l{}", i + 1));
+            }
+            idx.regular.insert(format!("l{links}"));
+            idx.resolve_real("l0")
+        };
+        assert_eq!(chain(max - 1), Some(format!("l{}", max - 1)), "the longest chain the bound allows resolves");
+        assert_eq!(chain(max), None, "one link past the bound is nothing");
+    }
 
     /// Build a minimal but valid ELF64 LE object exposing a `PT_INTERP`, a
     /// `PT_LOAD`, and a `PT_DYNAMIC` with the given `DT_NEEDED` sonames. Layout:
