@@ -287,9 +287,81 @@ pub proof fn thm_a_sweep_never_removes_a_tmp_whose_owner_is_live(c: TmpClass, me
         // A name that is not the map's temporary shape is never removed.
         c is Foreign ==> !tmp_sweeps_spec(c, me, alive, in_flight),
         tmp_sweeps_spec(c, me, alive, in_flight) ==> c is Owned && !in_flight,
-        // Liveness partner: a temporary of this process that no write holds, or of a process that is gone, is removed.
+        // One-step completeness of the decision (the liveness proof is `lemma_a_fair_release_then_sweep_removes_the_tmp`, over a run of sweeps).
         (c is Owned && !in_flight && (c->pid == me || !alive)) ==> tmp_sweeps_spec(c, me, alive, in_flight),
 {
+}
+
+/// One startup sweep over the map's directory, as the environment presents it to a temporary file: the pid probe's answer for the file's owner and
+/// whether a write of this process holds it.
+pub struct SweepEv {
+    pub alive: bool,
+    pub in_flight: bool,
+}
+
+/// Whether the temporary file is still there after one sweep: a sweep removes it exactly when [`tmp_sweeps_spec`] says so.
+pub open spec fn tmp_step(there: bool, c: TmpClass, me: u32, e: SweepEv) -> bool {
+    there && !tmp_sweeps_spec(c, me, e.alive, e.in_flight)
+}
+
+/// Ranking: the file still to be removed (1), or gone (0). A sweep that removes it lowers the rank ([`lemma_a_a_removing_sweep_lowers_the_rank`]); none raises it.
+pub open spec fn tmp_rank(there: bool) -> nat {
+    if there { 1nat } else { 0nat }
+}
+
+/// Whether the file is there after the sweeps `evs`, from `there`.
+pub open spec fn tmp_run(there: bool, c: TmpClass, me: u32, evs: Seq<SweepEv>) -> bool
+    decreases evs.len(),
+{
+    if evs.len() == 0 { there } else { tmp_run(tmp_step(there, c, me, evs[0]), c, me, evs.skip(1)) }
+}
+
+/// The environment axiom **FA-tmp-released** (named; the same name in `glidefs/src/block/ublk/ARCHITECTURE.md` and `models/ARCHITECTURE.md`): some sweep
+/// finds the file with no write of this process holding it and with its owner this process or gone (a handoff predecessor's write ends, an owner exits, a
+/// restart sweeps). A file whose owner stays alive forever, or whose write never ends, is kept by design and is not covered.
+pub open spec fn fair_tmp_released(c: TmpClass, me: u32, evs: Seq<SweepEv>) -> bool {
+    exists|i: int| 0 <= i < evs.len() && c is Owned && !(#[trigger] evs[i]).in_flight && (c->pid == me || !evs[i].alive)
+}
+
+pub proof fn lemma_a_a_removing_sweep_lowers_the_rank(c: TmpClass, me: u32, e: SweepEv)
+    requires
+        c is Owned,
+        !e.in_flight,
+        c->pid == me || !e.alive,
+    ensures
+        tmp_rank(tmp_step(true, c, me, e)) < tmp_rank(true),
+        forall|t: bool| tmp_rank(tmp_step(t, c, me, e)) <= tmp_rank(t),
+{
+}
+
+proof fn lemma_a_gone_stays_gone(c: TmpClass, me: u32, evs: Seq<SweepEv>)
+    ensures
+        !tmp_run(false, c, me, evs),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_gone_stays_gone(c, me, evs.skip(1));
+    }
+}
+
+/// Liveness partner of the sweep's refusal to remove a file a live write or another live process holds: under FA-tmp-released (`requires`, never assumed of
+/// the result), the run of sweeps removes the temporary file. Proof by induction on the sequence, by [`tmp_rank`]. `mut_tmp_own_pid_is_live` (this process
+/// counts as another live process: its own leftover is kept forever) fails it in Verus.
+pub proof fn lemma_a_fair_release_then_sweep_removes_the_tmp(there: bool, c: TmpClass, me: u32, evs: Seq<SweepEv>)
+    requires
+        fair_tmp_released(c, me, evs),
+    ensures
+        !tmp_run(there, c, me, evs),
+    decreases evs.len(),
+{
+    let i = choose|i: int| 0 <= i < evs.len() && c is Owned && !(#[trigger] evs[i]).in_flight && (c->pid == me || !evs[i].alive);
+    if i == 0 {
+        lemma_a_a_removing_sweep_lowers_the_rank(c, me, evs[0]);
+        lemma_a_gone_stays_gone(c, me, evs.skip(1));
+    } else {
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        lemma_a_fair_release_then_sweep_removes_the_tmp(tmp_step(there, c, me, evs[0]), c, me, evs.skip(1));
+    }
 }
 
 /// The go-ahead to remove the persisted map at a full shutdown: built only by [`map_removal`].
@@ -313,6 +385,10 @@ pub fn map_removal(seen: Seen, unconfirmed: u64) -> (r: Option<MapRemoval>)
     ensures
         r.is_some() <==> map_removal_spec(seen, unconfirmed),
 {
+    // Mutation: the map is never licensed (a shutdown that confirmed every device down still leaves it).
+    if cfg!(feature = "mut_nbd_map_never_removed") {
+        return None;
+    }
     match seen {
         Seen::Absent => None,
         _ => {
@@ -360,9 +436,64 @@ pub proof fn thm_a_map_of_a_device_that_may_be_up_is_kept(seen: Seen, unconfirme
         unconfirmed > 0 ==> !map_removal_spec(seen, unconfirmed),
         // A map a stat found absent is not removed (there is nothing to remove).
         seen == Seen::Absent ==> !map_removal_spec(seen, unconfirmed),
-        // Liveness partner: a map that is there (or could not be examined) whose every device is confirmed down is removed.
+        // One-step completeness of the decision (the liveness proof is `lemma_a_fair_devices_down_then_shutdown_removes_the_map`, over a run of shutdowns).
         (seen != Seen::Absent && unconfirmed == 0) ==> map_removal_spec(seen, unconfirmed),
 {
+}
+
+/// Whether the persisted map is still there after one shutdown attempt that found `unconfirmed` devices not confirmed down: the attempt stats the map
+/// (there: `Present`) and removes it exactly when [`map_removal_spec`] says so.
+pub open spec fn map_step(there: bool, unconfirmed: u64) -> bool {
+    there && !map_removal_spec(Seen::Present, unconfirmed)
+}
+
+/// Ranking: the map still to be removed (1), or gone (0).
+pub open spec fn map_rank(there: bool) -> nat {
+    if there { 1nat } else { 0nat }
+}
+
+/// Whether the map is there after the shutdown attempts `evs` (each the count of devices it could not confirm down), from `there`.
+pub open spec fn map_run(there: bool, evs: Seq<u64>) -> bool
+    decreases evs.len(),
+{
+    if evs.len() == 0 { there } else { map_run(map_step(there, evs[0]), evs.skip(1)) }
+}
+
+/// The environment axiom **FA-devices-confirmed-down** (named; the same name in `glidefs/src/block/nbd/ARCHITECTURE.md` and `models/ARCHITECTURE.md`): some
+/// shutdown attempt confirms every device down (`unconfirmed == 0`: the netlink disconnects succeed or the devices are already gone). A device that never
+/// disconnects keeps its map and fails every shutdown loudly, by design, and is not covered.
+pub open spec fn fair_devices_down(evs: Seq<u64>) -> bool {
+    exists|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == 0
+}
+
+proof fn lemma_a_map_gone_stays_gone(evs: Seq<u64>)
+    ensures
+        !map_run(false, evs),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        lemma_a_map_gone_stays_gone(evs.skip(1));
+    }
+}
+
+/// Liveness partner of `map_removal`'s refusal while a device may be up: under FA-devices-confirmed-down (`requires`), the run of shutdown attempts removes
+/// the map ([`map_rank`] falls on the attempt with `unconfirmed == 0`, and no attempt raises it). Induction on the sequence. `mut_nbd_map_never_removed`
+/// (the map is never licensed) fails it in Verus.
+pub proof fn lemma_a_fair_devices_down_then_shutdown_removes_the_map(there: bool, evs: Seq<u64>)
+    requires
+        fair_devices_down(evs),
+    ensures
+        !map_run(there, evs),
+    decreases evs.len(),
+{
+    let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == 0;
+    if i == 0 {
+        assert(map_rank(map_step(there, evs[0])) == 0);
+        lemma_a_map_gone_stays_gone(evs.skip(1));
+    } else {
+        assert(evs.skip(1)[i - 1] == evs[i]);
+        lemma_a_fair_devices_down_then_shutdown_removes_the_map(map_step(there, evs[0]), evs.skip(1));
+    }
 }
 
 /// A map that could not be removed: built only by [`removal_verdict`].

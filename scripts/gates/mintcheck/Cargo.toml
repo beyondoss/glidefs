@@ -1,0 +1,13 @@
+[package]
+name = "mintcheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Not a member of the glidefs workspace: the gate tool builds on its own (scripts/gates/gate-sites.py runs it).
+[workspace]
+
+[dependencies]
+verus_syn = { version = "=0.0.0-2026-11-01-0251", default-features = false, features = ["full", "parsing", "printing", "visit", "extra-traits", "clone-impls"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
