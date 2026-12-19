@@ -29,6 +29,7 @@ mut_bless_publish_unbounded = []
 mut_bless_put_plain = ["glidefs-kernels/mut_bless_put_plain"]
 # The purge keeps the disk's own image-index entry: `purge_gate::tests::only_the_disks_own_image_entry_goes` (kernels) must fail.
 mut_purge_gate_skips_image_index = ["glidefs-kernels/mut_purge_gate_skips_image_index"]
+mut_purge_gate_unnormalized_key = ["glidefs-kernels/mut_purge_gate_unnormalized_key"]
 # Mutations of the snapshot-owner decisions: glidefs-kernels' (forwarded) and the retry check's place.
 # `mut_owner_check_outside_lock` must fail `test_concurrent_owned_cuts_answer_one_sequence`.
 mut_list_ignores_owner = ["glidefs-kernels/mut_list_ignores_owner"]

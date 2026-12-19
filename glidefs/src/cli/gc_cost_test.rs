@@ -267,7 +267,7 @@ async fn gc_cost_delete_path() {
             store.reset();
             // What production sends for one snapshot delete, less the index entry (the router's): the tomb PUT and the owner markers; the collector removes the object.
             cs.put_snapshot_tomb("vol", 0x7e57u128, 1).await.unwrap();
-            cs.delete_snapshot("vol", 0x7e57u128, 1, glidefs_kernels::snapshot_delete::go_of(glidefs_kernels::snapshot_delete::Next::DeleteMarkers, 0x7e57u128, 1).unwrap()).await.unwrap();
+            cs.delete_snapshot("vol", 0x7e57u128, 1, glidefs_kernels::snapshot_delete::step_go(glidefs_kernels::snapshot_delete::Del { phase: glidefs_kernels::snapshot_delete::Phase::Entry }, glidefs_kernels::snapshot_delete::Obs::Ok, 0x7e57u128, 1).1.unwrap()).await.unwrap();
             println!(
                 "GCCOST-DEL delete_snapshot_tomb_and_markers snaps={snaps} owners/snap={owners} | {} {} {} {} {} | {}",
                 store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.detail()

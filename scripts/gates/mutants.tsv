@@ -357,6 +357,7 @@ mut_purge_admits_stale	claimed	kernels	GATES-1
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_purge_gate_admits_packs	y	kernels	-
 mut_purge_gate_family_set_drifts	y	kernels	-
+mut_purge_gate_unnormalized_key	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_expect	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	P6b
 mut_purge_ignores_inc	y	kernels	head_kernel
