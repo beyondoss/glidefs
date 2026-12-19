@@ -1000,8 +1000,7 @@ impl SpillReader {
 // Deleter: a snapshot delete by tomb (`snapshot_delete`, `ExportRouter::delete_export_snapshot`)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// A delete of the snapshot a cut returned. `snapshot_delete::step_go` (the production's call: its `.0` is `step`'s result, the go-ahead is production's licence and the model has no use for it) decides every request: the tomb PUT is the one the store model holds (the index
-/// entry and the owner markers are keys outside it, so the model answers their deletes itself); no request deletes the snapshot object.
+/// A delete of the snapshot a cut returned. `snapshot_delete::step_go` (the production's call: its `.0` is `step`'s result, the go-ahead is production's licence and the model has no use for it) decides every request: the tomb PUT and the index entry's DELETE are the store model's (P16 reads their order; the owner markers are keys outside it, so the model answers their deletes itself); no request deletes the snapshot object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Deleter {
     after: Option<usize>,
@@ -1019,14 +1018,15 @@ impl Deleter {
     fn moves(&self) -> Vec<Move<Deleter>> {
         match self.next {
             sd::Next::PutTomb => vec![Move::call(Site::V51DeleteTomb, Op::Put { key: Key::tomb_at(self.snap, self.seq), body: Body::Tomb, cond: Cond::Create }, self.clone())],
+            sd::Next::DeleteEntry => vec![Move::call(Site::V51DeleteSnapIx, Op::Delete { key: Key::snap_ix(self.snap, self.seq) }, self.clone())],
             _ => vec![],
         }
     }
-    /// Any answer to the tomb PUT is `Ok`: a tomb already there (a refused cut's, or an earlier delete's) is success.
+    /// Any answer to the tomb PUT or the entry DELETE is `Ok`: a tomb already there (a refused cut's, or an earlier delete's) is success, a missing entry too.
     fn on_reply(&self, _reply: &Reply) -> Deleter {
         let (mut del, mut next) = sd::step_go(self.del, sd::Obs::Ok, 0, 0).0;
-        // The entry and the markers are not in the store model: their deletes answer `Ok`.
-        while matches!(next, sd::Next::DeleteEntry | sd::Next::DeleteMarkers) {
+        // The owner markers are not in the store model: their deletes answer `Ok`.
+        while matches!(next, sd::Next::DeleteMarkers) {
             (del, next) = sd::step_go(del, sd::Obs::Ok, 0, 0).0;
         }
         Deleter { del, next, ..self.clone() }
