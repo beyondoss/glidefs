@@ -463,8 +463,33 @@ impl WriteCache<Active> {
     /// fenced (reads still serve, every guest write is refused) and holds no head, so it commits nothing.
     pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
         let (g, l) = self.held_token();
+        self.attach_head_with(heads, read, 0, crate::block::fence::compose_token(g, l)).await
+    }
+
+    /// [`Self::attach_head`] that sets this attach's writer mark, as `cache_loss::mark_to_set` decides (`id` when the verdict is `Proceed`, `0`: leave the
+    /// head's). The id is persisted in this directory (durably: a temp file, synced, renamed over the old one, the directory synced, as the held token is)
+    /// BEFORE the seize's CAS sets it in the head, so a head that holds the mark always has a directory that can own it; a crash between the two leaves an
+    /// id the head never held, which no verdict reads. A failure persists nothing and the attach fails visibly.
+    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, verdict: glidefs_kernels::cache_loss::Verdict, id: u128) -> Result<(), CacheError> {
+        use std::io::Write;
+        let mark = glidefs_kernels::cache_loss::mark_to_set(verdict, id);
+        // The seize below is conditioned on the head version the verdict was decided on, under the token the cache holds (the fence).
+        let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
-        match heads.attach_on(&self.inner.export_name, held, read, None).await {
+        if mark != 0 {
+            let path = self.inner.config.attach_path();
+            let tmp = path.with_extension("attach.tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&mark.to_le_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
+        }
+        self.attach_head_with(heads, read, mark, held).await.map_err(|e| CacheError::ContentStore(e.into()))
+    }
+
+    async fn attach_head_with(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, mark: u128, held: u128) -> Result<(), crate::head::Error> {
+        match heads.attach_marked(&self.inner.export_name, held, read, None, mark).await {
             Ok(handle) => {
                 self.set_head(Arc::new(handle)).await;
                 Ok(())
@@ -475,6 +500,18 @@ impl WriteCache<Active> {
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// The drain published every dirty block and the export is quiesced: the head's writer mark goes (`HeadHandle::clear_mark`), so a later fresh attach
+    /// proceeds. A writer superseded in the meantime (a newer token owns the volume) has nothing to clear: the mark is the new owner's.
+    pub async fn clear_writer_mark(&self) -> Result<(), CacheError> {
+        let Some(handle) = self.head_handle() else { return Ok(()) };
+        let (g, l) = self.held_token();
+        let held = crate::block::fence::compose_token(g, l);
+        match handle.clear_mark(held).await {
+            Ok(()) | Err(crate::head::Error::Refused(crate::head::Refusal::Fenced)) => Ok(()),
+            Err(e) => Err(CacheError::ContentStore(e.into())),
         }
     }
 

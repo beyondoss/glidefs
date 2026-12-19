@@ -780,7 +780,7 @@ impl Purger {
             // A head an older release wrote decodes as production decodes it (`head::decode`): the kernel refuses its fmt and the purge ends there (T0.2 b: the
             // head is neither claimed nor deleted). A decoder that accepted it would purge it as any head.
             (pp::Next::ReadHead, Reply::Got { etag, body: Body::LegacyHead }) => {
-                let w = hk::Wire { fmt: hk::FMT - 1, vol: 1, inc: 1, ver: u64::from(*etag), tok: 1, life_tag: 1, def: 0, published: 1, cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0 };
+                let w = hk::Wire { fmt: hk::FMT - 1, vol: 1, inc: 1, ver: u64::from(*etag), tok: 1, life_tag: 1, def: 0, published: 1, cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0, mark: 0, mark_since: 0, rollbacks: 0 };
                 match hk::decode(&w, hk::WIRE_LEN, true) {
                     None => Purger { next: pp::Next::Failed, done: true, ..self.clone() },
                     Some(_) => self.read_head(*etag, 0, 1, 1, 1),
@@ -1211,13 +1211,13 @@ impl Attacher {
                 }
                 let wire = |t: u8| u128::from(t) << 64;
                 // The read as production decodes it (`head::decode`): the version is the store's etag.
-                let w = hk::Wire { fmt: hk::FMT, vol: 1, inc: u128::from(*inc), ver: u64::from(*etag), tok: wire(*tok), life_tag: 1, def: 0, published: u64::from(*published), cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0 };
+                let w = hk::Wire { fmt: hk::FMT, vol: 1, inc: u128::from(*inc), ver: u64::from(*etag), tok: wire(*tok), life_tag: 1, def: 0, published: u64::from(*published), cut_hw: 0, indexed_tag: 0, man_tag: 0, man: 0, holder: 0, class_tag: 0, mark: 0, mark_since: 0, rollbacks: 0 };
                 let Some(fresh) = hk::decode(&w, hk::WIRE_LEN, true) else { return at(Apc2::Done) };
                 let a = glidefs_kernels::fence_kernel::attach_seize(u64::from(*tok), 0, 0, u64::from(self.held), 0, 1, true);
                 if a.fence == glidefs_kernels::fence_kernel::Fence::Reject || !a.write {
                     return at(Apc2::Done);
                 }
-                match hk::step_fresh(&fresh, &hk::FreshEvent::Seize { inc: u128::from(*inc), tok: wire(self.held), holder: 1, class: hk::Class::Instance }) {
+                match hk::step_fresh(&fresh, &hk::FreshEvent::Seize { inc: u128::from(*inc), tok: wire(self.held), holder: 1, class: hk::Class::Instance, mark: 0 }) {
                     Err(_) => at(Apc2::Done),
                     Ok(c) => {
                         // A condition of 0 names no version: the write lands over whatever is there.
