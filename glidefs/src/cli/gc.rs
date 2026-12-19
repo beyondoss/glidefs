@@ -5045,12 +5045,20 @@ mod tests {
         for vm in ["vm1", "vm2"] {
             let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{vm}"));
             cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
+            // A head, so the total-wipe guard has a register to read: the pack is unnamed by it, hence dead.
+            let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
+            cs.heads().unwrap().create_unheld(vm, crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into()).await.unwrap();
         }
+        let meta: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
         let bad = ObjectPath::from("test/exports/vm2/gc.lease");
         s3.put(&bad, "garbage".to_string().into()).await.unwrap();
         let mut state = new_gc_state_for_test();
-        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, None, &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.expect("one prefix's failure is not the run's abort");
-        assert_eq!((stats.prefix_failures, stats.corrupt_leases), (1, 1));
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.expect("one prefix's failure is not the run's abort");
+        assert_eq!((stats.prefix_failures, stats.corrupt_leases, stats.total_wipe_refused), (1, 1, 0), "{stats:?}");
         assert_eq!(stats.packs_deleted, 1, "the healthy prefix collected");
         let keys = all_keys(&s3).await;
         assert!(!keys.iter().any(|k| k.starts_with("test/exports/vm1/chunks") && k.ends_with(".pack")), "vm1's pack went: {keys:?}");
