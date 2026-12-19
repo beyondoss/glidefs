@@ -51,6 +51,7 @@ pub mod pack_window;
 pub mod preimage;
 pub mod promote;
 pub mod promote_base;
+pub mod socket_path;
 pub mod promote_plan;
 pub mod purge_gate;
 pub mod purge_index;
