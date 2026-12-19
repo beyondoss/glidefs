@@ -88,13 +88,20 @@ prefix (`flushing_file` is modelled in Verus); a replay that returns a short vie
 stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
 FLUSHed, which the contract does not owe).
 
-The handoff tests run depth-first (`spawn_dfs`, 8 threads); H3 is checked on every terminal state, not as an `eventually` (the model is acyclic, so
-the two coincide; `order_h3_a_wait_without_a_timeout_is_stuck`, with `no_alive_timeout`, shows the property is not vacuous: the fairness axiom
-"every wait ends" is the timeout/EOF action, removed there). Observations are choices, not constants: the lockfile checks of `wal_lock::observe`
+The handoff tests run depth-first (`spawn_dfs`, 8 threads). H3 is a real `eventually` under the named fairness axiom **FA-wait-ends**: every wait
+ends (a timeout or an EOF is always enabled for a waiting actor, a failed reap is reported, a daemon's every `Err` return is `SExit`). Every
+maximal run reaches a state where nothing can move and every live gate is open with the device served, or the failure was raised; a run that
+stops anywhere else, or cycles without arriving, is the counterexample. Stateright's `eventually` is checked per run, and under DFS a reported
+path is rebuilt from action indices (the writepath section's note), so a counterexample here is a finding to re-run breadth-first for its trace.
+`order_h3_a_wait_without_a_timeout_is_stuck`, with `no_alive_timeout`, removes the axiom's timeout and shows the property is not vacuous. Observations are choices, not constants: the lockfile checks of `wal_lock::observe`
 (`lock_faults`), the device recovery (`recover_faults`: all, some or none; `recover_verdict`), a send to a live successor that fails, a
-cut loop that times out, which daemon the operator hands off from. Decisions kept as model glue, named: the head CAS (`PackEnd`: the compare
-is the store's If-Match, `head.rs` `put_if`; the model's `man == head` is that store, not a decision of ours); the device-drop of the cutover
-(an effect of dropping the UblkServer, not a verdict). Bounds: the two-handoff test combines one kill, one power loss, one restart, fetch and
+cut loop that times out, which daemon the operator hands off from. Decisions that stay model glue, and why production has none to call: the head CAS (`PackEnd`: the version it is conditioned on is the kernel's
+`Checked::cond` from `head_kernel::attach` and `step_owned` (`commit_cond`); that the store applies it only while that is the stored version
+is the store's If-Match, `head.rs` `put_if`, the environment); the device drop of the cutover (`PCutoverStep`: `dev == ap` is who holds the
+ublk device, an effect of `take_ublk_server`, and the drop is unconditional in production; there is no verdict); the operator's reach
+(`can_hand_off`: production's guard is the `handoff_in_progress` lock and the serve loop, `pp == Idle` and a daemon in `Cold | Serving`; open gates
+are not a guard, so they are no longer one here and H3 checks them). The end of a handoff passes `end_reopens` itself as the flush gate's
+`successor_quiet` (`reopen_caches(reopen)`), the value production passes: a choice there would be a step production cannot take. Bounds: the two-handoff test combines one kill, one power loss, one restart, fetch and
 recovery faults; foreign lockfiles are checked in their own test (`lock_faults` multiplies the branching of every open, 9x) and not combined with
 a second kill. `every_step_is_a_correspondence_row_and_every_row_is_a_step` ties each step to its `Ho*` row.
 FINDING-2 (a successor that recovered fewer devices than the snapshot lists sent ALIVE and was served; the rest stayed QUIESCED) is fixed by

@@ -17,7 +17,6 @@
 //! QUIESCED window drain into the successor's FETCH CQEs immediately.
 
 use super::{CutoverStrategy, PredecessorCutoverCtx, SuccessorTakeoverCtx};
-#[cfg(all(target_os = "linux", feature = "ublk"))]
 use glidefs_kernels::handoff_phase::{recover_verdict, Takeover};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -102,12 +101,7 @@ impl CutoverStrategy for CrhStrategy {
                 .await
                 .context("CRH successor takeover failed during recover_devices_by_id")?;
 
-            // Every device the snapshot listed, or the takeover fails before ALIVE (`handoff_phase::recover_verdict`): the predecessor then reaps
-            // this successor and revives its own devices. A device left QUIESCED behind a reported success would serve nothing for good.
-            let missing = ids.len().saturating_sub(recovered);
-            if recover_verdict(missing as u64) == Takeover::Refuse {
-                anyhow::bail!("CRH successor takeover recovered {recovered} of {} devices", ids.len());
-            }
+            let recovered = require_all_recovered(ids.len(), recovered)?;
             tracing::info!(recovered, total = ids.len(), "CRH: successor takeover complete");
             Ok(recovered)
         }
@@ -115,6 +109,32 @@ impl CutoverStrategy for CrhStrategy {
         {
             let _ = ctx;
             Ok(0)
+        }
+    }
+}
+
+/// Every device the snapshot listed, or the takeover fails before ALIVE (`handoff_phase::recover_verdict`): the predecessor then reaps this
+/// successor and revives its own devices. A device left QUIESCED behind a reported success would serve nothing for good.
+fn require_all_recovered(listed: usize, recovered: usize) -> Result<usize> {
+    let missing = listed.saturating_sub(recovered);
+    if recover_verdict(missing as u64) == Takeover::Refuse {
+        anyhow::bail!("CRH successor takeover recovered {recovered} of {listed} devices");
+    }
+    Ok(recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_all_recovered;
+
+    /// A successor that recovered fewer devices than the snapshot lists fails its takeover (no ALIVE), so the predecessor reaps it and revives;
+    /// one that recovered them all proceeds (`mut_h_partial_recovery_serves`: the check lets a short recovery through).
+    #[test]
+    fn a_takeover_that_recovered_fewer_devices_than_listed_fails() {
+        assert_eq!(require_all_recovered(3, 3).expect("every listed device recovered"), 3);
+        for recovered in 0..3 {
+            let err = require_all_recovered(3, recovered).expect_err("a short recovery is refused");
+            assert!(err.to_string().contains(&format!("recovered {recovered} of 3")), "the error names what was recovered: {err}");
         }
     }
 }

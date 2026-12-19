@@ -359,7 +359,7 @@ pub fn info(s: Site) -> SiteInfo {
         WpRequeue => s!("failed flush: the blocks still SYNCING are copied back to the active file and given back (flush_kernel::step Requeue)", "glidefs/src/block/write_cache/flush.rs", "let (recovered, stranded) = self.requeue_claimed(&give_back);"),
         WpCkSnapshot => s!("checkpoint: the sequence and the eviction count are read before the state map is", "glidefs/src/block/write_cache/inner.rs", "let covered_seq = self.sequence.current();"),
         WpCkData => s!("checkpoint: the data a snapshot names DIRTY is synced first (durability::checkpoint_data_plan)", "glidefs/src/block/write_cache/inner.rs", "let plan = glidefs_kernels::durability::checkpoint_data_plan("),
-        WpCkRename => s!("checkpoint: the `.meta` is renamed into place (a directory change)", "glidefs/src/block/write_cache/inner.rs", "std::fs::rename(&tmp_path, &path)?;"),
+        WpCkRename => s!("checkpoint: the `.meta` is renamed into place (a directory change)", "glidefs/src/block/write_cache/inner.rs", "crate::block::local_tmp::commit(&self.config.cache_dir, tmp, path)?;"),
         WpCkDir => s!("checkpoint: the directory fsync after the rename; a failure is logged and the checkpoint goes on", "glidefs/src/block/write_cache/inner.rs", "if let Err(e) = self.sync_cache_dir(rename_epoch) {"),
         WpCkEpoch => s!("checkpoint: the evictions the `.meta` now names", "glidefs/src/block/write_cache/inner.rs", "self.checkpointed_epoch.fetch_max(evicted_at_snapshot, Ordering::AcqRel);"),
         WpCkTruncate => s!("checkpoint: the WAL is emptied only when durability::checkpoint_verdict says Truncate", "glidefs/src/block/write_cache/flush.rs", ".truncate_if(|| verdict(rename_epoch, covered_seq) == Ckpt::Truncate)?;"),
