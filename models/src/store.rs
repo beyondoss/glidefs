@@ -54,6 +54,8 @@ pub enum Class {
     Base,
     /// `D/index/images/{name}`: an image-index entry, a base's or a tag's pointer.
     Ix,
+    /// `D/ix/{vol}/{inc}/{seq}`: a snapshot's index entry (the listing's; `snapshot_delete` deletes it after the tomb).
+    SnapIx,
 }
 
 /// A key: its class, then the fields its name carries, so byte order is `(class, a, b, c)`.
@@ -145,6 +147,10 @@ impl Key {
     /// The image-index entry of name `name`.
     pub const fn ix(name: u8) -> Key {
         Key { class: Class::Ix, a: name, b: 0, c: 0 }
+    }
+    /// The index entry of the snapshot `snapshot_at(vol, seq)`.
+    pub const fn snap_ix(vol: u8, seq: u8) -> Key {
+        Key { class: Class::SnapIx, a: vol, b: seq, c: 0 }
     }
 }
 
@@ -483,11 +489,13 @@ impl Key {
             Class::Clock => "clock",
             Class::Base => "base",
             Class::Ix => "ix",
+            Class::SnapIx => "snap-ix",
         };
         match self.class {
             Class::Clock => n.to_string(),
             Class::Chunk | Class::Manifest | Class::Snapshot | Class::Def | Class::Head | Class::Pack | Class::Tomb | Class::IncTomb | Class::Base | Class::Ix => format!("{n}/{}", self.a),
             Class::Spill => format!("{n}/v{}.#{}", self.a, self.b),
+            Class::SnapIx => format!("{n}/v{}.#{}", self.a, self.b),
             Class::Rec => format!("{n}/c{}.b{}.#{}", self.a, self.b, self.c),
             Class::Claim => format!("{n}/p{}@t{}", self.a, self.b),
             Class::Marker => format!("{n}/p{}.v{}@g{}", self.a, self.b, self.c),

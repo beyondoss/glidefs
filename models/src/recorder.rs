@@ -20,6 +20,8 @@
 //!   refuses it, T0.2 b), so it is never served, claimed or purged.
 //! * P15 a head's fence token never lowers: an attach decided on a read that is older than the head's current version lands only as a CAS on that
 //!   version, so it is refused when the head moved (`head_kernel::step_fresh` Seize names the read's version, `HeadRegister::attach_on`).
+//! * P16 a snapshot's index entry is deleted only after its tomb stands (`snapshot_delete`: a snapshot that is readable (no tomb) with no entry is a delete the listing
+//!   forgot and a fork still serves). The recorder remembers every tomb it saw stand: the collector may remove an orphan tomb later, and the entry's retry is not a breach.
 //! * L1 (liveness hook, `Bounds::liveness`): along every run that ends, no stored pack is left that nothing names, holds or marks.
 use crate::store::{Body, Class, Key, Op, PackSet, Reply, Store};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +37,7 @@ pub const P10: u16 = 128;
 pub const P13: u16 = 256;
 pub const P14: u16 = 512;
 pub const P15: u16 = 1024;
+pub const P16: u16 = 2048;
 
 /// What an actor tells the recorder after an acknowledged step.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -64,11 +67,20 @@ pub struct Recorder {
     ix_kinds: BTreeMap<Key, bool>,
     /// The keys that have held a head of another fmt.
     legacy: BTreeSet<Key>,
+    /// Every snapshot `(volume, seq)` whose tomb has stood in the store.
+    tombed: BTreeSet<(u8, u8)>,
 }
 
 impl Recorder {
     /// A request landed.
-    pub fn landed(&mut self, before: &Store, op: &Op, reply: &Reply, _after: &Store) {
+    pub fn landed(&mut self, before: &Store, op: &Op, reply: &Reply, after: &Store) {
+        match op {
+            Op::Put { key, .. } if key.class == Class::Tomb && after.get(key).is_some() => {
+                self.tombed.insert((key.a, key.b));
+            }
+            Op::Delete { key } if key.class == Class::SnapIx && !self.tombed.contains(&(key.a, key.b)) => self.violations |= P16,
+            _ => {}
+        }
         if let (Op::Put { key, .. }, Reply::PutOk { etag }) = (op, reply)
             && *etag <= before.last_etag(key)
         {
