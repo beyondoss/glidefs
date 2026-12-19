@@ -27,8 +27,8 @@ through any chain, and a helper that returns the type is part of the mint. A too
 * `MINT-NO-OBSERVATION`: a pub fn (no `self`) returns the type and takes no parameter: anyone can call it for a go-ahead.
 * `MINT-ECHO`: a pub fn (no `self`) that returns the type, directly or through helpers, with no `if`/`match`/`?`/loop/`.then` in it (a seeded
   `if cfg!(feature = ..)` mutant arm ignored; a kernel fn that feeds a field of the value counts as its decision), whether bare or wrapped in `Option`/`Result`;
-  or whose Option/Result answer is exactly a boolean combination of its own bool parameters (`if has && !hot {Some(T)} else {None}`, a `match` or `.then` on
-  them, a helper that is one); or whose every branch builds the same value (`if c {Tok} else {Tok}`, `if c {mk()} else {mk()}`): the "decision" is its arguments.
+  or whose Option/Result answer is a boolean combination of its own bool parameters (`if has && !hot {Some(T)} else {None}`, a `match` or `.then` on
+  them, a helper that is one), or whose first statement is an `if` that reads a bool parameter itself (`if has_map && unconfirmed == 0`, `if !has_map {return None}`; a bool handed to a decision fn is that fn's input and passes: a bool is a caller's fact, never an observation); or that branches on a verdict-enum parameter listed in the optional 4th column of `performer-types.txt` for the type (`match v`, `v == X`, `if let P = v`, `matches!(v, ..)`); or whose every branch builds the same value (`if c {Tok} else {Tok}`, `if c {mk()} else {mk()}`): the "decision" is its arguments.
   Make it return `Option`/`Result` on a check, or delist the type and list the effect rows.
 * `MINT-TRAIT`: a trait impl for a listed type (or any trait impl whose fn returns it) other than Debug/Display/Drop/PartialEq/Eq/Hash/Ord/Serialize/Error, or a derive (any `#[derive]` or `cfg_attr(.., derive(..))`) of Default/Deserialize/Clone/Copy: `Tok::from(x)` / `Tok::default()` builds it with no decision. Exempt as `Type::trait` / `Type::derive`.
 * `SEALED-IMPL`: an impl of `MarkerPut` anywhere but `StoreMarkers` in `glidefs/src/oci/blob_pool.rs`, unless a seeded mutant's (`#[cfg(feature = "mut_..")]`).

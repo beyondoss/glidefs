@@ -372,11 +372,23 @@ fn dm5_a_sweep_removes_only_the_files_no_live_process_holds() {
 #[test]
 fn dm6_the_map_is_removed_by_a_shutdown_and_a_failed_removal_fails_it() {
     use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict};
+    use glidefs_kernels::local_files::Seen;
     assert!(removal_verdict(false, false).is_some());
     assert!(removal_verdict(true, false).is_none());
     assert!(removal_verdict(false, true).is_none());
-    assert!(map_removal(true, 0).is_some());
-    assert!(map_removal(false, 0).is_none(), "no map, nothing to remove");
+    assert!(map_removal(Seen::Present, 0).is_some());
+}
+
+/// Red under `mut_nbd_map_removed_unseen`: a map a stat found absent is not removed (nothing to remove); one that is there, or that could not be
+/// examined (the removal then names its failure), is, with every device confirmed down.
+#[test]
+fn dm8_a_map_is_removed_only_when_a_stat_did_not_find_it_absent() {
+    use glidefs_kernels::device_map_kernel::map_removal;
+    use glidefs_kernels::local_files::Seen;
+    assert!(map_removal(Seen::Absent, 0).is_none(), "no map, nothing to remove");
+    assert!(map_removal(Seen::Present, 0).is_some());
+    assert!(map_removal(Seen::Unknown, 0).is_some(), "a map that could not be examined is attempted, and a failure is named");
+    assert!(map_removal(Seen::Absent, 3).is_none());
 }
 
 /// Red under `mut_nbd_tuning_set_drops_scheduler`: the tuning set is the throttle and the scheduler, once each.
@@ -403,20 +415,41 @@ fn dv14_the_run_file_is_removed_by_its_adder_and_a_deleted_device_only() {
 #[test]
 fn dm5_a_map_is_kept_while_a_device_may_be_up() {
     use glidefs_kernels::device_map_kernel::map_removal;
-    assert!(map_removal(true, 1).is_none());
-    assert!(map_removal(true, 7).is_none());
-    assert!(map_removal(true, 0).is_some());
+    use glidefs_kernels::local_files::Seen;
+    for seen in [Seen::Present, Seen::Unknown] {
+        assert!(map_removal(seen, 1).is_none());
+        assert!(map_removal(seen, 7).is_none());
+        assert!(map_removal(seen, 0).is_some());
+    }
 }
 
 /// Red under `mut_tmp_name_unswept`: the temporary file a write creates is named in the one shape the startup sweep reads, with the writer's pid, so a
 /// crash leaves a file the sweep recognizes (and a live other process's file is told apart by that pid). Distinct writes get distinct files.
 #[test]
 fn dm6_a_writes_tmp_is_one_the_sweep_reads() {
-    use glidefs_kernels::device_map_kernel::{tmp_name, tmp_owner};
+    use glidefs_kernels::device_map_kernel::{tmp_class, tmp_name, TmpClass};
     for (pid, n) in [(1u32, 0u64), (4242, 7), (u32::MAX, u64::MAX)] {
-        assert_eq!(tmp_owner(&tmp_name("ublk_devices.json.", pid, n), "ublk_devices.json."), Some(pid));
+        assert_eq!(tmp_class(&tmp_name("ublk_devices.json.", pid, n), "ublk_devices.json."), TmpClass::Owned { pid });
     }
     assert_ne!(tmp_name("m.", 1, 0), tmp_name("m.", 1, 1));
     assert_ne!(tmp_name("m.", 1, 0), tmp_name("m.", 2, 0));
-    assert_eq!(tmp_owner("other.7.3.tmp", "m."), None, "another file's temporary is not the map's");
+    assert_eq!(tmp_class("other.7.3.tmp", "m."), TmpClass::Foreign, "another file's temporary is not the map's");
+}
+
+/// Red under `mut_tmp_owner_probe_ignored` (a live other process's temporary is removed under its writer) and `mut_tmp_own_pid_is_live` (this process's
+/// own leftover is kept forever): the sweep's decision over a class, the sweeping pid, the owner's probe answer and the in-flight fact.
+#[test]
+fn dm7_a_sweep_keeps_a_live_owners_tmp_and_removes_every_other_stray() {
+    use glidefs_kernels::device_map_kernel::{tmp_sweeps, TmpClass};
+    let (me, other) = (100u32, 4242u32);
+    assert!(!tmp_sweeps(TmpClass::Owned { pid: other }, me, true, false), "another live process keeps its file");
+    assert!(tmp_sweeps(TmpClass::Owned { pid: other }, me, false, false), "a gone process's file is stray");
+    assert!(tmp_sweeps(TmpClass::Owned { pid: me }, me, true, false), "this process's earlier leftover is stray whatever the probe says of its own pid");
+    assert!(!tmp_sweeps(TmpClass::Owned { pid: me }, me, true, true), "a write of this process holds its file");
+    assert!(!tmp_sweeps(TmpClass::Owned { pid: other }, me, false, true));
+    for alive in [false, true] {
+        for in_flight in [false, true] {
+            assert!(!tmp_sweeps(TmpClass::Foreign, me, alive, in_flight), "a name that is not the map's temporary is never removed");
+        }
+    }
 }

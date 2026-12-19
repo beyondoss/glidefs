@@ -27,6 +27,7 @@ assert_not_impl_any!(glidefs_kernels::manifest_names::SidecarKey: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::purge_gate::PurgeTarget: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::gc_liveness::Quiet: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::gc_liveness::Reclaim<()>: Clone, Copy);
+assert_not_impl_any!(glidefs_kernels::cache_loss::AttachGo: Clone, Copy);
 
 #[test]
 fn the_performer_types_cannot_be_copied() {

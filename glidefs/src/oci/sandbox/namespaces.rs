@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use super::{RunOutcome, Sandbox, SandboxSpec, cgroup::CgroupGuard};
+use crate::spawn_gate::StdGated;
 
 /// Per-file cap on static-seed reads, so a stray huge file can't be slurped
 /// whole. The static closure is shared libraries (tens of MiB); this is slack.
@@ -117,7 +118,7 @@ impl Sandbox for NamespaceSandbox {
         let mut child = std::process::Command::new("sh")
             .arg("-c")
             .arg(&script)
-            .spawn()
+            .spawn_gated()
             .context("spawn unshare sandbox (need unshare + root)")?;
 
         // The helper enforces the precise inner timeout; this is a backstop for a

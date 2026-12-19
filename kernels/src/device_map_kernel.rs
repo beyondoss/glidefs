@@ -25,17 +25,19 @@
 //!   process owns it, and true only for the map's own temporary name. It decides over three facts the shell reads (name shape, a pid probe, the
 //!   in-process registry); it does not prove the probe or the registry true (shell code, tested in `device_map::tests`), and a reused pid keeps a file.
 //! * [`thm_a_map_that_could_not_be_removed_fails_the_shutdown`]: `removal_verdict` is `Some` only when the map was neither removed nor absent.
-//!   `map_removal` is `Some` exactly when the manager has a map and no device may still be connected (`thm_a_map_of_a_device_that_may_be_up_is_kept`).
+//!   `map_removal` is `Some` exactly when a stat of the map did not find it absent and no device may still be connected (`thm_a_map_of_a_device_that_may_be_up_is_kept`).
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail):
 //! `mut_flush_unwritten` (a change is covered before any write: `device_map::tests::a_flush_waits_for_the_file_write`),
 //! `mut_writer_stops_early` (the writer stops while the newest change is past the last write:
 //! `device_map::tests::a_change_that_arrives_during_a_write_is_written_too`),
 //! `mut_failed_write_marked_written` (a failed write advances `written`: `tests/device_kernels.rs::dm3_...`,
-//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_stray_ignores_in_flight` / `mut_stray_ignores_other_process` (a write of this process, a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_nbd_shutdown_forgives_map_removal`, `mut_nbd_map_removed_with_devices_up` (the map goes though a device may still be connected: `tests/device_kernels.rs`, `nbd::tests::an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up`), `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
+//! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_tmp_own_pid_is_live` / `mut_tmp_owner_probe_ignored` (the class-level sweep decision `tmp_sweeps`: an earlier write of this process leaves a file kept forever, or a live other process loses its file: `tests/device_kernels.rs::dm7_...`), a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_nbd_shutdown_forgives_map_removal`, `mut_nbd_map_removed_unseen` (the map is licensed though the stat found nothing there: `tests/device_kernels.rs`), `mut_nbd_map_removed_with_devices_up` (the map goes though a device may still be connected: `tests/device_kernels.rs`, `nbd::tests::an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up`), `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
 //! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
 
 use vstd::prelude::*;
+
+use crate::local_files::Seen;
 
 verus! {
 
@@ -217,52 +219,149 @@ pub proof fn thm_a_sweep_never_removes_a_file_a_live_write_holds(shaped: bool, o
 {
 }
 
+/// What a directory entry's name is to the startup sweep: a temporary file of the map (`<map>.<pid>.<n>.tmp`, with the `pid` of the process that was
+/// writing it) or not. Read from the name by [`tmp_class`] (plain parsing), decided over by [`tmp_sweeps`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmpClass {
+    /// Not the map's temporary name: never ours to remove.
+    Foreign,
+    /// The map's temporary name, written by process `pid`.
+    Owned { pid: u32 },
+}
+
+/// Whether the temporary's owner is ANOTHER live process (a handoff predecessor still writing while the successor starts): `alive` is the pid probe's
+/// answer for `pid`, and the sweep's own process (`me`) is never "another".
+pub open spec fn tmp_owner_live_spec(c: TmpClass, me: u32, alive: bool) -> bool {
+    match c {
+        TmpClass::Foreign => false,
+        TmpClass::Owned { pid } => pid != me && alive,
+    }
+}
+
+pub open spec fn tmp_sweeps_spec(c: TmpClass, me: u32, alive: bool, in_flight: bool) -> bool {
+    is_stray_spec(c is Owned, tmp_owner_live_spec(c, me, alive), in_flight)
+}
+
+/// Whether the startup sweep removes an entry of class `c`: `me` is the sweeping process's pid, `alive` the pid probe's answer for the entry's owner
+/// (the shell reads it), `in_flight` whether a write of this process holds the file. Production calls this; [`is_stray`] is the rule over the three facts.
+#[cfg(not(any(feature = "mut_tmp_own_pid_is_live", feature = "mut_tmp_owner_probe_ignored")))]
+pub fn tmp_sweeps(c: TmpClass, me: u32, alive: bool, in_flight: bool) -> (r: bool)
+    ensures
+        r == tmp_sweeps_spec(c, me, alive, in_flight),
+{
+    match c {
+        TmpClass::Foreign => false,
+        TmpClass::Owned { pid } => is_stray(true, pid != me && alive, in_flight),
+    }
+}
+
+/// Mutation: this process is "another live process" too (its own probe answers alive), so a temporary an earlier write of this process left is kept forever.
+#[cfg(feature = "mut_tmp_own_pid_is_live")]
+pub fn tmp_sweeps(c: TmpClass, me: u32, alive: bool, in_flight: bool) -> (r: bool)
+    ensures
+        r == tmp_sweeps_spec(c, me, alive, in_flight),
+{
+    match c {
+        TmpClass::Foreign => false,
+        TmpClass::Owned { pid } => is_stray(true, alive, in_flight),
+    }
+}
+
+/// Mutation: the owner's liveness is never read, so another live process's temporary file is removed under its writer.
+#[cfg(feature = "mut_tmp_owner_probe_ignored")]
+pub fn tmp_sweeps(c: TmpClass, me: u32, alive: bool, in_flight: bool) -> (r: bool)
+    ensures
+        r == tmp_sweeps_spec(c, me, alive, in_flight),
+{
+    match c {
+        TmpClass::Foreign => false,
+        TmpClass::Owned { pid } => is_stray(true, false, in_flight),
+    }
+}
+
+pub proof fn thm_a_sweep_never_removes_a_tmp_whose_owner_is_live(c: TmpClass, me: u32, alive: bool, in_flight: bool)
+    ensures
+        // A temporary whose owner is another live process, or that a write of this process holds, is never removed.
+        (c is Owned && c->pid != me && alive) ==> !tmp_sweeps_spec(c, me, alive, in_flight),
+        in_flight ==> !tmp_sweeps_spec(c, me, alive, in_flight),
+        // A name that is not the map's temporary shape is never removed.
+        c is Foreign ==> !tmp_sweeps_spec(c, me, alive, in_flight),
+        tmp_sweeps_spec(c, me, alive, in_flight) ==> c is Owned && !in_flight,
+        // Liveness partner: a temporary of this process that no write holds, or of a process that is gone, is removed.
+        (c is Owned && !in_flight && (c->pid == me || !alive)) ==> tmp_sweeps_spec(c, me, alive, in_flight),
+{
+}
+
 /// The go-ahead to remove the persisted map at a full shutdown: built only by [`map_removal`].
 #[derive(PartialEq, Eq, Debug)]
 pub struct MapRemoval {
     seal: (),
 }
 
-/// `Some` exactly when the manager has a map (`has_map`) and every device it took down is confirmed down (`unconfirmed == 0`: the number of devices
-/// whose netlink disconnect failed for a reason other than "already gone", or whose task did not finish). A restart reads the map to reclaim the
-/// devices of the last run (`nbd/mod.rs` "reclaiming dead nbd device index"), so a map of a device that may still be connected is the only record
-/// of it: it stays, and the shutdown fails naming that device. (A hot reload never reaches a full shutdown: the process exits and the next one
-/// reclaims the devices through the map.)
-#[cfg(not(feature = "mut_nbd_map_removed_with_devices_up"))]
-pub fn map_removal(has_map: bool, unconfirmed: u64) -> (r: Option<MapRemoval>)
+/// `Some` exactly when a `stat` of the persisted map, taken by the caller at the removal (`seen`), did not find it absent, and every device the manager
+/// took down is confirmed down (`unconfirmed == 0`: the number of devices whose netlink disconnect failed for a reason other than "already gone", or whose
+/// task did not finish). The first fact is an OBSERVATION of the file, never a config flag that says a map should exist: an absent map is done (nothing to
+/// remove), a present one is removed, and one that could not be examined (`Unknown`) is attempted, so a failure to remove it is named, never skipped.
+/// A restart reads the map to reclaim the devices of the last run (`nbd/mod.rs` "reclaiming dead nbd device index"), so a map of a device that may still
+/// be connected is the only record of it: it stays, and the shutdown fails naming that device. (A hot reload never reaches a full shutdown: the process
+/// exits and the next one reclaims the devices through the map.)
+///
+/// Mutations: `mut_nbd_map_removed_with_devices_up` (main's order: the map goes though a device may still be connected, whatever the disconnects say),
+/// `mut_nbd_map_removed_unseen` (the map is licensed though the stat found nothing there).
+#[cfg(not(any(feature = "mut_nbd_map_removed_with_devices_up", feature = "mut_nbd_map_removed_unseen")))]
+pub fn map_removal(seen: Seen, unconfirmed: u64) -> (r: Option<MapRemoval>)
     ensures
-        r.is_some() <==> map_removal_spec(has_map, unconfirmed),
+        r.is_some() <==> map_removal_spec(seen, unconfirmed),
 {
-    if has_map && unconfirmed == 0 {
-        Some(MapRemoval { seal: () })
-    } else {
-        None
+    match seen {
+        Seen::Absent => None,
+        _ => {
+            if unconfirmed == 0 {
+                Some(MapRemoval { seal: () })
+            } else {
+                None
+            }
+        },
     }
 }
 
 /// Mutation: main's order (the map is removed before the devices are disconnected, so whatever the disconnects say).
 #[cfg(feature = "mut_nbd_map_removed_with_devices_up")]
-pub fn map_removal(has_map: bool, unconfirmed: u64) -> (r: Option<MapRemoval>)
+pub fn map_removal(seen: Seen, unconfirmed: u64) -> (r: Option<MapRemoval>)
     ensures
-        r.is_some() <==> map_removal_spec(has_map, unconfirmed),
+        r.is_some() <==> map_removal_spec(seen, unconfirmed),
 {
-    if has_map {
+    match seen {
+        Seen::Absent => None,
+        _ => Some(MapRemoval { seal: () }),
+    }
+}
+
+/// Mutation: the map is licensed though the stat found nothing there.
+#[cfg(feature = "mut_nbd_map_removed_unseen")]
+pub fn map_removal(seen: Seen, unconfirmed: u64) -> (r: Option<MapRemoval>)
+    ensures
+        r.is_some() <==> map_removal_spec(seen, unconfirmed),
+{
+    if unconfirmed == 0 {
         Some(MapRemoval { seal: () })
     } else {
         None
     }
 }
 
-pub open spec fn map_removal_spec(has_map: bool, unconfirmed: u64) -> bool {
-    has_map && unconfirmed == 0
+pub open spec fn map_removal_spec(seen: Seen, unconfirmed: u64) -> bool {
+    seen != Seen::Absent && unconfirmed == 0
 }
 
-pub proof fn thm_a_map_of_a_device_that_may_be_up_is_kept(has_map: bool, unconfirmed: u64)
+pub proof fn thm_a_map_of_a_device_that_may_be_up_is_kept(seen: Seen, unconfirmed: u64)
     ensures
         // The map is never removed while a device may still be connected: it is the only record a restart can reclaim it by.
-        unconfirmed > 0 ==> !map_removal_spec(has_map, unconfirmed),
-        // Liveness partner: a map whose every device is confirmed down is removed.
-        (has_map && unconfirmed == 0) ==> map_removal_spec(has_map, unconfirmed),
+        unconfirmed > 0 ==> !map_removal_spec(seen, unconfirmed),
+        // A map a stat found absent is not removed (there is nothing to remove).
+        seen == Seen::Absent ==> !map_removal_spec(seen, unconfirmed),
+        // Liveness partner: a map that is there (or could not be examined) whose every device is confirmed down is removed.
+        (seen != Seen::Absent && unconfirmed == 0) ==> map_removal_spec(seen, unconfirmed),
 {
 }
 
@@ -328,7 +427,7 @@ pub proof fn thm_only_an_absent_file_is_fresh_and_only_a_parsed_one_is_used(abse
 } // verus!
 
 /// The name of the temporary file of write number `n` by process `pid`: `{prefix}{pid}.{n}.tmp`, `prefix` being `<map>.`. Unique per writer and per
-/// write, so two writers on one cache directory never share one. It is the one shape [`tmp_owner`] (the startup sweep's `shaped` and owner) reads, so
+/// write, so two writers on one cache directory never share one. It is the one shape [`tmp_class`] (the startup sweep's class) reads, so
 /// a crash between create and rename leaves a file the sweep names, never one it cannot see.
 ///
 /// Mutation: `mut_tmp_name_unswept` names it in a shape the sweep does not read (a crash leaves a file nothing ever removes).
@@ -339,11 +438,17 @@ pub fn tmp_name(prefix: &str, pid: u32, n: u64) -> String {
     format!("{prefix}{pid}.{n}.tmp")
 }
 
-/// The pid in a temporary file's name `{prefix}{pid}.{n}.tmp` (`prefix` is `<map>.`), or `None` when the name is not of that shape (not the map's
-/// temporary file: never ours to remove).
-pub fn tmp_owner(name: &str, prefix: &str) -> Option<u32> {
-    let rest = name.strip_prefix(prefix)?.strip_suffix(".tmp")?;
-    let (pid, n) = rest.split_once('.')?;
-    n.parse::<u64>().ok()?;
-    pid.parse().ok()
+/// Read an entry's name into its class: `Owned { pid }` for `{prefix}{pid}.{n}.tmp` (`prefix` is `<map>.`, `n` a number), `Foreign` for any other name
+/// (not the map's temporary file: never ours to remove). Plain parsing: whether the file goes is [`tmp_sweeps`]'s.
+pub fn tmp_class(name: &str, prefix: &str) -> TmpClass {
+    let owner = || -> Option<u32> {
+        let rest = name.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+        let (pid, n) = rest.split_once('.')?;
+        n.parse::<u64>().ok()?;
+        pid.parse().ok()
+    };
+    match owner() {
+        Some(pid) => TmpClass::Owned { pid },
+        None => TmpClass::Foreign,
+    }
 }
