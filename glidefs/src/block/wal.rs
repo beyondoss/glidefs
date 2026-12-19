@@ -1321,6 +1321,33 @@ mod tests {
         assert_eq!(buf.len(), WAL_RECORD_BYTES);
     }
 
+    /// The availability half of the spawn race: a daemon that releases an export's WAL (a detach, a handoff's end) while another thread is between a spawn's
+    /// `fork` and `exec` must find the lock free for the next open. Without the gate the child's copy of the lockfile descriptor holds it, and the open is refused
+    /// `WouldBlock`: a takeover or a re-attach that fails for no reason. Red under `mut_wal_release_ungated`.
+    #[test]
+    fn a_wal_reopened_right_after_its_release_does_not_lose_to_a_child_mid_exec() {
+        use std::os::unix::process::CommandExt;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("race.wal");
+        let wal = Wal::open(&path).unwrap();
+        let spawner = std::thread::spawn(|| {
+            let mut c = std::process::Command::new("true");
+            // SAFETY: the closure only sleeps in the post-fork child before the exec.
+            unsafe {
+                c.pre_exec(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    Ok(())
+                });
+            }
+            c.spawn_gated().unwrap().wait().unwrap();
+        });
+        // The spawner's child is mid-exec with a copy of the WAL's lockfile descriptors.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(wal);
+        Wal::open(&path).expect("the release returned with the lock free: a child mid-exec holds no copy of it");
+        spawner.join().unwrap();
+    }
+
     /// After a reboot a PID may already belong to an unrelated live task.
     #[test]
     fn test_wal_lockfile_reclaims_reused_live_pid() {

@@ -7167,6 +7167,12 @@ mod tests {
         *heads.read(name).await.unwrap().expect("the head exists").head()
     }
 
+    /// The head of `name` in pool `pool`.
+    async fn head_in(router: &ExportRouter, pool: &str, name: &str) -> crate::head::KernelHead {
+        let heads = router.content_store_for_prefix(pool).heads().unwrap();
+        *heads.read(name).await.unwrap().expect("the head exists").head()
+    }
+
     /// A volume `name` attached by a router over `dir` with its writer mark set: created and detached cleanly by another node first, so the head exists
     /// and the attach is the verdict's (a blank create births a head with no mark: see the bug-22 finding in the PR body).
     async fn attached_marked(s3: &Arc<dyn ObjectStore>, dir: &TempDir, name: &str) -> ExportRouter {
@@ -7356,14 +7362,14 @@ mod tests {
         assert!(a.promote_snapshot_to_base("vol-fsrc", snap.sequence, "fkbase", None).await.unwrap());
         let fork = || ExportConfig { s3_prefix: Some("fk".to_string()), ..test_export_config("vol-fchild") };
         a.create_export(fork(), false, Some("bases/fkbase"), None).await.unwrap();
-        let theirs = head_of(&a, "vol-fchild").await;
+        let theirs = head_in(&a, "fk", "vol-fchild").await;
         assert_ne!(theirs.mark, 0, "the fork child is born holding its writer's mark");
         store.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
         let err = c.create_export(fork(), false, Some("bases/fkbase"), None).await.unwrap_err();
         assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
         assert!(!store.hidden.load(std::sync::atomic::Ordering::SeqCst), "the create lost to the head that stands (the retry's branch ran)");
-        assert_eq!(head_of(&a, "vol-fchild").await, theirs, "the refusal left the head as it was");
+        assert_eq!(head_in(&a, "fk", "vol-fchild").await, theirs, "the refusal left the head as it was");
     }
 
     /// Bug 23: a head is BORN with its writer mark, so the volume's first session is covered like every later one. A blank create writes, flushes and

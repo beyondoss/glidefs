@@ -5799,8 +5799,10 @@ mod tests {
     /// glidefs does not make against this store. It stays a separately named line until the AWS measurement attributes it (`X_UNATTRIBUTED`).
     const X_UNATTRIBUTED: &str = "the 15th PUT of the AWS cycle (s3-attrib): not attributed, measured separately (T7.6); not folded into any budget below";
 
-    /// T7 (commit_needed + one drain) moved three numbers to 0 PUTs: a clean detach writes nothing (the drain, the tag and the delete's head writes are elided
-    /// commits; the tag's image-index entry went with P6a-1).
+    /// T7 (commit_needed + one drain) moved three numbers to 0 PUTs: a clean detach writes no manifest (the drain, the tag and the delete's head writes are elided
+    /// commits; the tag's image-index entry went with P6a-1). It is not write-free: every attach sets the head's writer mark (`cache_loss::mark_to_set`) and
+    /// every clean detach clears it (`FreshEvent::Clear`), so each attach/detach cycle costs one GET and one CAS more than the elided commits, in steady
+    /// state and not only at a volume's birth (the retaining delete's row below).
     /// P6a-1 moved two numbers: a detach's tag writes no `index/images/{tag}` entry (GET 1 -> 0, PUT 2 -> 1), and the held purge has no such entry
     /// to delete (DELETE 5 -> 4).
     /// The budgets, per op, with the base blessed and the node warm (the node that blessed the base) and cold (a node that has read nothing).
@@ -5847,7 +5849,7 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark, which every attach sets (steady state, every cycle; bug 22/23): one GET and one CAS
         ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
@@ -5862,7 +5864,7 @@ mod tests {
         ("snapshot delete: tomb", (0, 0, 1, 1, 1, 0)),
         ("detach clean: drain", (0, 0, 0, 0, 0, 0)),
         ("detach clean: tag", (1, 0, 0, 0, 0, 0)),
-        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark (born with the volume, bug 23): one GET and one CAS
+        ("detach clean: retaining delete", (1, 0, 1, 0, 0, 0)), // the drain clears the head's writer mark, which every attach sets (steady state, every cycle; bug 22/23): one GET and one CAS
         ("churn: reattach from the tag", (1, 0, 1, 0, 0, 0)),
         ("churn: boot prefetch", (0, 0, 0, 0, 0, 0)),
         ("purge, held on this node", (1, 1, 2, 2, 2, 0)),
