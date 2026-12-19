@@ -530,7 +530,7 @@ impl Model for Handoff {
         if s.power < c.power && (0..N).any(|i| s.alive(i)) {
             out.push(Act::PowerLoss);
         }
-        if s.lost < c.disk_loss && (0..N).any(|i| s.alive(i)) {
+        if s.lost < c.disk_loss {
             out.push(Act::DiskLoss);
         }
         if s.restarts < c.restarts {

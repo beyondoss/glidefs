@@ -7251,7 +7251,8 @@ mod tests {
         assert_eq!(c.rollback_export("vol-race", "vol-race").await.unwrap(), (1, true), "c cannot see b's attach");
         let after = head_of(&c, "vol-race").await;
         assert_eq!((after.mark, after.tok), (0, live.tok + 1), "the rollback cleared the mark and raised the token");
-        // b is still attached and its drain's clear passes through the fence kernel: refused, never a publish over the rollback.
+        // b is still attached and acknowledges a write; its drain's commit passes through the fence kernel: refused, never a publish over the rollback.
+        b.get_handler("vol-race").await.unwrap().write(0, &[0xAB; 4096], false).await.unwrap();
         assert!(b.detach_export("vol-race").await.is_err(), "the fenced writer cannot detach cleanly over the rollback");
         let end = head_of(&c, "vol-race").await;
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
