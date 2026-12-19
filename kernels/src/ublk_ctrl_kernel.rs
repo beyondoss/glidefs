@@ -488,7 +488,7 @@ pub proof fn thm_a_taken_id_is_replaced_by_any_id_once(res: i32, asked_id: i32)
 }
 
 /// The go-ahead to remove a device's run-dir JSON (`<run dir>/<id>.json`): built only by [`run_file_removal`].
-#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Debug)]
 pub struct RunFileRemoval {
     seal: (),
 }

@@ -22,6 +22,10 @@ pub struct CutLock(tokio::sync::Mutex<()>);
 pub struct CutGuard<'g>(#[allow(dead_code)] tokio::sync::MutexGuard<'g, ()>);
 
 impl CutLock {
+    /// A new lock. It stays `pub` because it is called across crates and no visibility reaches both: production builds exactly one per export
+    /// (`WriteCache::open`, `open_fresh_active`: `init.rs`, the `flush_lock` field), and the other callers are the mutants
+    /// (`mut_hop_cut_unlocked`, `mut_owner_check_outside_lock`) and tests/benches of `glidefs` (a separate crate: `cfg(test)` of
+    /// `kernels` does not reach them). A fresh lock cannot make a hold of an export's lock, only of its own, so a hold from `new()` guards nothing else.
     pub fn new() -> CutLock {
         CutLock(tokio::sync::Mutex::new(()))
     }
