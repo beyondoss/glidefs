@@ -487,4 +487,45 @@ pub proof fn thm_a_taken_id_is_replaced_by_any_id_once(res: i32, asked_id: i32)
 {
 }
 
+/// The go-ahead to remove a device's run-dir JSON (`<run dir>/<id>.json`): built only by [`run_file_of_stopped`] and [`run_file_of_deleted`].
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct RunFileRemoval {
+    seal: (),
+}
+
+/// A device the process added is stopping: its run file describes a daemon that is going away. A handle that did not add the device (`for_add_dev`
+/// false) never removes the adder's file.
+#[cfg(not(feature = "mut_run_file_always_removed"))]
+pub fn run_file_of_stopped(for_add_dev: bool) -> (r: Option<RunFileRemoval>)
+    ensures
+        r.is_some() <==> for_add_dev,
+{
+    if for_add_dev {
+        Some(RunFileRemoval { seal: () })
+    } else {
+        None
+    }
+}
+
+/// Mutation: every handle removes the run file, the adder's included.
+#[cfg(feature = "mut_run_file_always_removed")]
+pub fn run_file_of_stopped(for_add_dev: bool) -> (r: Option<RunFileRemoval>)
+    ensures
+        r.is_some() <==> for_add_dev,
+{
+    Some(RunFileRemoval { seal: () })
+}
+
+/// The kernel took the delete (`res`, a delete command's answer, is non-negative): the file describes a device that is gone. A failed delete keeps it.
+pub fn run_file_of_deleted(res: i32) -> (r: Option<RunFileRemoval>)
+    ensures
+        r.is_some() <==> res >= 0,
+{
+    if res >= 0 {
+        Some(RunFileRemoval { seal: () })
+    } else {
+        None
+    }
+}
+
 } // verus!

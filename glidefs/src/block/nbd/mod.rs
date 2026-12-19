@@ -22,6 +22,8 @@ pub(crate) mod netlink;
 
 use crate::block::protocol::TRANSMISSION_FLAGS;
 use glidefs_kernels::attempts::{next_try, Next, Site};
+use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict, MapRemoval, Removal};
+use glidefs_kernels::nbd_queue::{param_file, queue_tuning, QueueParam};
 use crate::block::router::ExportRouter;
 use crate::block::server::handle_client_stream;
 use crate::task;
@@ -44,17 +46,29 @@ pub static DISCONNECT_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// Block-queue tuning writes (`wbt_lat_usec`, `scheduler`) the kernel refused (`glidefs_nbd_queue_param_failures_total`): the device works, slower.
 pub static QUEUE_PARAM_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Tune the kernel block queue under `queue` (`/sys/block/<dev>/queue`); a refused write is counted and logged, never silent.
-fn tune_queue(queue: &Path, failures: &std::sync::atomic::AtomicU64, write: impl Fn(&Path, &str) -> std::io::Result<()>) {
-    for (param, value) in [("wbt_lat_usec", "0"), ("scheduler", "none")] {
-        let path = queue.join(param);
-        if let Err(e) = write(&path, value) {
+/// Writes one parameter of the kernel's tuning set (`glidefs_kernels::nbd_queue::queue_tuning`; the [`QueueParam`] is built only there, so only a
+/// parameter the kernel named is written) under `queue` (`/sys/block/<dev>/queue`).
+fn write_queue_param(param: &QueueParam, queue: &Path) -> std::io::Result<()> {
+    let (file, value) = param_file(param);
+    std::fs::write(queue.join(file), value)
+}
+
+/// Tune the kernel block queue under `queue`: every parameter of the kernel's tuning set, `write` performing each; a refused write is counted in
+/// `failures` and logged, never silent.
+fn tune_queue(queue: &Path, failures: &std::sync::atomic::AtomicU64, write: impl Fn(&QueueParam, &Path) -> std::io::Result<()>) {
+    for param in queue_tuning() {
+        if let Err(e) = write(&param, queue) {
             if !cfg!(feature = "mut_nbd_queue_param_failure_silent") {
                 failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            warn!(path = %path.display(), error = %e, "failed to set block queue param");
+            warn!(path = %queue.join(param_file(&param).0).display(), error = %e, "failed to set block queue param");
         }
     }
+}
+
+/// Removes the persisted device map: the kernel's `map_removal` go-ahead ([`MapRemoval`], a listed performer type) is the parameter.
+fn remove_map(path: &Path, _go: MapRemoval) -> std::io::Result<()> {
+    std::fs::remove_file(path)
 }
 
 /// A netlink disconnect error that means there is nothing left to disconnect: no such index (`ENOENT`, `ENODEV`) or no device at it
@@ -132,24 +146,33 @@ impl NbdDeviceManager {
     /// Returns `{export_name → dev_index}` regardless of whether devices are
     /// still alive in the kernel. Callers check liveness separately to decide
     /// between reconfigure (alive) and fresh connect with preferred index (dead).
-    fn load_persisted_indices(&self) -> HashMap<String, i32> {
+    fn load_persisted_indices(&self) -> std::io::Result<HashMap<String, i32>> {
         let Some(ref cache_dir) = self.cache_dir else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        // A crash between a write's temporary file and its rename leaves `<map>.<pid>.<n>.tmp` (the ublk map's sweep).
-        crate::block::device_map::remove_stray_tmps(&path);
-        let Ok(data) = std::fs::read_to_string(&path) else {
-            return HashMap::new();
-        };
-        let Ok(map): Result<HashMap<String, i32>, _> = serde_json::from_str(&data) else {
-            warn!("corrupt {DEVICE_MAP_FILE}, ignoring");
-            return HashMap::new();
-        };
-        for (name, index) in &map {
-            debug!(export = %name, index, "loaded persisted nbd device index");
+        // The ublk map's load (`device_map::load`): sweeps the stray temporary files of a crashed write, and sets a map that exists and cannot be read or
+        // parsed aside as `.corrupt`, counted (`glidefs_ublk_device_map_quarantined_total`) and logged at error; the ids are re-derived. When it cannot be set
+        // aside the error is returned: the next write would destroy the evidence.
+        #[cfg(feature = "mut_nbd_corrupt_map_ignored")]
+        {
+            // origin/main: `let Ok(map) = serde_json::from_str(..) else { warn!("corrupt {DEVICE_MAP_FILE}, ignoring"); return HashMap::new(); }`
+            crate::block::device_map::remove_stray_tmps(&path, &crate::block::device_map::STRAY_TMP_FAILURES);
+            let Ok(data) = std::fs::read_to_string(&path) else { return Ok(HashMap::new()) };
+            let Ok(map): Result<HashMap<String, i32>, _> = serde_json::from_str(&data) else {
+                warn!("corrupt {DEVICE_MAP_FILE}, ignoring");
+                return Ok(HashMap::new());
+            };
+            return Ok(map);
         }
-        map
+        #[cfg(not(feature = "mut_nbd_corrupt_map_ignored"))]
+        {
+            let map = crate::block::device_map::load(&path)?;
+            for (name, index) in &map {
+                debug!(export = %name, index, "loaded persisted nbd device index");
+            }
+            Ok(map)
+        }
     }
 
     /// Persist current device mapping to disk: the same atomic write as the ublk map (`device_map::write_file`: a temporary file, fsync,
@@ -189,7 +212,7 @@ impl NbdDeviceManager {
         }
 
         // Check for a persisted device index from a previous run.
-        let persisted = self.load_persisted_indices();
+        let persisted = self.load_persisted_indices()?;
         let preferred_index = persisted.get(export_name).copied();
 
         // Create a Unix socketpair. One end for the server (NBD session),
@@ -371,7 +394,7 @@ impl NbdDeviceManager {
         // target is too aggressive for a userspace block device, and mq-deadline
         // adds overhead we don't need since we handle I/O ordering ourselves.
         if let Some(dev_name) = dev_path.file_name().and_then(|n| n.to_str()) {
-            tune_queue(&Path::new("/sys/block").join(dev_name).join("queue"), &QUEUE_PARAM_FAILURES, |p, v| std::fs::write(p, v));
+            tune_queue(&Path::new("/sys/block").join(dev_name).join("queue"), &QUEUE_PARAM_FAILURES, write_queue_param);
         }
 
         info!(
@@ -523,16 +546,13 @@ impl NbdDeviceManager {
         // Remove persisted mapping first — devices are being disconnected.
         // A map that cannot be removed is a failure of the shutdown (named in its error): a restart would read a map of devices this process
         // disconnected. `NotFound` is done.
-        if let Some(ref cache_dir) = self.cache_dir {
+        // The kernel's go-ahead: this is the full shutdown, the devices are being disconnected (a hot reload drops the manager instead and leaves the map).
+        if let (Some(cache_dir), Some(go)) = (&self.cache_dir, map_removal(true)) {
             let map = cache_dir.join(DEVICE_MAP_FILE);
-            match std::fs::remove_file(&map) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    if !cfg!(feature = "mut_nbd_shutdown_forgives_map_removal") {
-                        failed.push(format!("device map {}: {e}", map.display()));
-                    }
-                }
+            let removed = remove_map(&map, go);
+            let not_found = matches!(&removed, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if let (Removal::Failed, Err(e)) = (removal_verdict(removed.is_ok(), not_found), &removed) {
+                failed.push(format!("device map {}: {e}", map.display()));
             }
         }
 
@@ -844,7 +864,7 @@ mod tests {
         mgr.devices.insert("b".into(), fake(7));
         mgr.persist_devices().await.unwrap();
         std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.1.0.tmp")), b"{\"torn").unwrap();
-        let loaded = mgr.load_persisted_indices();
+        let loaded = mgr.load_persisted_indices().unwrap();
         assert_eq!(loaded, HashMap::from([("a".to_string(), 3), ("b".to_string(), 7)]));
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names, vec![DEVICE_MAP_FILE.to_string()], "the rename left only the map and the stray temporary file was swept");
@@ -915,9 +935,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("wbt_lat_usec")).unwrap(); // a write to a directory fails
         let failures = std::sync::atomic::AtomicU64::new(0); // this test's own counter: no parallel test can move it
-        tune_queue(dir.path(), &failures, |p, v| std::fs::write(p, v));
+        tune_queue(dir.path(), &failures, write_queue_param);
         assert_eq!(failures.load(Ordering::Relaxed), 1);
         assert_eq!(std::fs::read_to_string(dir.path().join("scheduler")).unwrap(), "none", "the other param is still set");
+    }
+
+    /// `mut_nbd_tuning_set_drops_scheduler`: the device is tuned with the throttle off (`wbt_lat_usec` 0) and no scheduler (`none`).
+    #[test]
+    fn an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler() {
+        let dir = tempfile::tempdir().unwrap();
+        tune_queue(dir.path(), &std::sync::atomic::AtomicU64::new(0), write_queue_param);
+        assert_eq!(std::fs::read_to_string(dir.path().join("wbt_lat_usec")).unwrap(), "0");
+        assert_eq!(std::fs::read_to_string(dir.path().join("scheduler")).unwrap(), "none");
+    }
+
+    /// `mut_nbd_corrupt_map_ignored`: a map that exists and does not parse is set aside as `.corrupt` (the evidence survives the next write), not ignored
+    /// with a warning; the ids are re-derived (an empty map). One that cannot be set aside fails the load.
+    #[test]
+    fn a_corrupt_nbd_map_is_set_aside_not_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager().with_cache_dir(dir.path().to_path_buf());
+        std::fs::write(dir.path().join(DEVICE_MAP_FILE), "torn{").unwrap();
+        assert!(mgr.load_persisted_indices().unwrap().is_empty(), "the ids are re-derived");
+        assert!(!dir.path().join(DEVICE_MAP_FILE).exists(), "the unusable map is gone from its name");
+        assert_eq!(std::fs::read_to_string(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt"))).unwrap(), "torn{", "and kept as evidence");
+        // It cannot be set aside: the load fails and the map stays.
+        std::fs::write(dir.path().join(DEVICE_MAP_FILE), "torn2{").unwrap();
+        // A non-empty directory at the `.corrupt` name: the rename over it fails.
+        std::fs::remove_file(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt"))).unwrap();
+        std::fs::create_dir(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt"))).unwrap();
+        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt/x")), "y").unwrap();
+        assert!(mgr.load_persisted_indices().is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(DEVICE_MAP_FILE)).unwrap(), "torn2{");
     }
 
     /// `mut_nbd_shutdown_forgives_map_removal`: a device map that cannot be removed fails the shutdown, named in the error.
