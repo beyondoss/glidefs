@@ -710,25 +710,34 @@ impl HeadRegister {
         }
     }
 
-    /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
-    /// (`W-seize`); equal, nothing is written. A `Creating` head attaches as it is: completing it is the create kernel's (K4).
+    /// Attach/seize with no verdict: a test fixture's attach. It keeps the head's mark (`Verdict::Replay`, mark `0`). Production attaches only through
+    /// [`Self::attach_marked`], which needs the go-ahead the cache-loss verdict mints.
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn attach(&self, name: &str, held: u128) -> Result<HeadHandle> {
         self.attach_on(name, held, None, None).await
     }
 
-    /// [`Self::attach`] on a read the caller just made (`first`): the first decision uses it, saving the GET a recovering writer would repeat. A
-    /// lost race re-reads, as `attach` does. As `who` (an API attach): the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored
-    /// holder is not `who` (every holder change moves `ver`). With no `who` (a recovery or a collector attach) the stored holder and class are kept: it writes
-    /// only when the token rose.
+    /// [`Self::attach`] on a read the caller just made (`first`), as `who`: a test fixture's attach (see `attach`).
+    #[cfg(any(test, feature = "test-utils"))]
     pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
-        self.attach_marked(name, held, first, who, 0).await
+        let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+        self.attach_marked(name, held, first, who, go).await
     }
 
-    /// [`Self::attach_on`] that also sets the writer mark `mark` (the attach id, `0` = leave the head's) in the seize's own CAS (bug 22,
-    /// `cache_loss::mark_to_set`): the attach writes whenever it carries a mark the head does not hold, so a writer that sets its mark costs no CAS
-    /// beyond the seize it would have made, and one more when the token and holder were unchanged.
-    pub async fn attach_marked(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>, mark: u128) -> Result<HeadHandle> {
+    /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
+    /// (`W-seize`); equal, nothing is written. A `Creating` head attaches as it is: completing it is the create kernel's (K4).
+    ///
+    /// `first`: a read the caller just made and decided on, saving the GET a recovering writer would repeat; a lost race re-reads. `who` (an API attach):
+    /// the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored holder is not `who` (every holder change
+    /// moves `ver`); with no `who` (a recovery or a collector attach) the stored holder and class are kept.
+    ///
+    /// `go` is the cache-loss verdict's go-ahead (bug 26, `cache_loss::attach_go`: only a verdict that is not `CacheLost` mints one), the only way into a
+    /// seize, so no attach path can skip the verdict. It carries the writer mark (the attach id, `0` = leave the head's) the seize's own CAS sets
+    /// (bug 22, `cache_loss::mark_to_set`): the attach writes whenever it carries a mark the head does not hold, so a writer that sets its mark costs no
+    /// CAS beyond the seize it would have made, and one more when the token and holder were unchanged.
+    pub async fn attach_marked(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>, go: glidefs_kernels::cache_loss::AttachGo) -> Result<HeadHandle> {
         check_name(name)?;
+        let mark = go.mark();
         let key = key_of(name);
         let mut tries = 0u32;
         let mut first = first;

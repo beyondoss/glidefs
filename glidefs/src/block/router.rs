@@ -2776,7 +2776,8 @@ impl ExportRouter {
                         // The stored manifest is the create's (or what the volume has become since): never the fresh copy.
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
-                        content_store.attach_head_as(&name, tok, who, None).await.map_err(|e| RouterError::ContentStore(e.into()))?
+                        // The retry attaches through the verdict as every writer does (bug 26): a mark this directory does not own refuses it.
+                        cache.seize_marked(&heads, *read, Some(tok), who).await?
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -2842,7 +2843,7 @@ impl ExportRouter {
                 // unpublished: refused before the attach seizes anything, and the seize that proceeds sets this attach's mark
                 // (`WriteCache::seize_marked`, `cache_loss::attach_verdict`).
                 let read = heads.read(&name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ContentStore(crate::head::Error::NotFound.into()))?;
-                let handle = cache.seize_marked(&heads, read, None).await?;
+                let handle = cache.seize_marked(&heads, read, None, None).await?;
                 cache.set_head(Arc::new(handle)).await;
                 cache.publish_live(&content_store, &volume_manifest).await?;
                 // `W-resize`: the head's definition names the size the volume now has, after the commit that grew its manifest.
@@ -3006,7 +3007,7 @@ impl ExportRouter {
                             let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                             vm = stored;
                             // The retry attaches through the verdict as every writer does: a mark this directory does not own refuses it.
-                            let handle = cache.seize_marked(&heads, *read, Some(tok)).await?;
+                            let handle = cache.seize_marked(&heads, *read, Some(tok), None).await?;
                             cache.set_head(Arc::new(handle)).await;
                         }
                         Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
@@ -7253,7 +7254,7 @@ mod tests {
         let held = crate::block::fence::compose_token(g, l);
         let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
         let read = heads.read("vol-seize").await.unwrap().unwrap();
-        let err = empty.seize_marked(&heads, read, Some(held)).await.map(|_| ()).unwrap_err();
+        let err = empty.seize_marked(&heads, read, Some(held), None).await.map(|_| ()).unwrap_err();
         assert!(matches!(err, CacheError::CacheLost { attach_id, .. } if attach_id == marked.mark), "{err}");
         assert_eq!(crate::failloud::count(crate::failloud::Leak::CacheLost), before + 1);
         assert!(!config.attach_path().exists(), "a refusal persists no id");
@@ -7261,7 +7262,7 @@ mod tests {
         // The directory that owns the mark replays it: no new mark, no write.
         std::fs::write(config.attach_path(), marked.mark.to_le_bytes()).unwrap();
         let read = heads.read("vol-seize").await.unwrap().unwrap();
-        empty.seize_marked(&heads, read, Some(held.max(marked.tok))).await.expect("the owner's directory replays its mark");
+        empty.seize_marked(&heads, read, Some(held.max(marked.tok)), None).await.expect("the owner's directory replays its mark");
         assert_eq!(head_of(&b, "vol-seize").await.mark, marked.mark);
     }
 

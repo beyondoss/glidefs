@@ -91,6 +91,40 @@ pub fn mark_to_set(v: Verdict, id: u128) -> (m: u128)
     if matches!(v, Verdict::Proceed) && !cfg!(feature = "mut_cache_loss_today") { id } else { 0 }
 }
 
+/// The go-ahead to seize a head (bug 26): built only by [`attach_go`], from the cache-loss verdict, and carrying the writer mark the seize sets. Every
+/// path that writes a seize (`HeadRegister::attach_marked`) takes one, so a caller cannot attach without having decided the verdict first.
+#[derive(Debug)]
+pub struct AttachGo {
+    mark: u128,
+}
+
+impl AttachGo {
+    /// The mark the seize carries (`mark_to_set`).
+    pub closed spec fn mark_of(self) -> u128 {
+        self.mark
+    }
+
+    pub fn mark(&self) -> (m: u128)
+        ensures
+            m == self.mark_of(),
+    {
+        self.mark
+    }
+}
+
+/// `Some` exactly when the verdict lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an [`AttachGo`]. A `CacheLost`
+/// verdict mints none.
+pub fn attach_go(v: Verdict, id: u128) -> (r: Option<AttachGo>)
+    ensures
+        r is Some <==> v != Verdict::CacheLost,
+        r is Some ==> r->Some_0.mark_of() == mark_to_set_spec(v, id),
+{
+    match v {
+        Verdict::CacheLost => None,
+        _ => Some(AttachGo { mark: mark_to_set(v, id) }),
+    }
+}
+
 /// The rule: a cache never proceeds over an undrained mark, whatever it holds, and in particular an absent one (a lost or fresh directory) never does.
 pub proof fn thm_an_empty_cache_never_proceeds_over_a_mark(mark: u128, local: Local)
     ensures
