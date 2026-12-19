@@ -1204,7 +1204,7 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
     let mut leases = Vec::new();
     for prefix in &prefixes {
         match store.get(&ObjectPath::from(format!("{prefix}/gc.lease"))).await {
-            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).1),
+            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease of {prefix} is corrupt: nothing was abandoned (delete it once no collector runs)"))?.1),
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e).with_context(|| format!("cannot read the collector lease of {prefix}: the abandon needs to know no collector runs")),
         }
@@ -1902,7 +1902,14 @@ async fn settle_lease(
     } else {
         match content_store.object_store().get(&lease).await {
             Ok(r) => match r.bytes().await {
-                Ok(b) => parse_lease(&b).1,
+                Ok(b) => match parse_lease(&b) {
+                    Ok(l) => l.1,
+                    Err(e) => {
+                        stats.leases_unreaped += 1;
+                        tracing::error!(prefix = %base, error = %e, "a lone collector lease is corrupt: left in place");
+                        return;
+                    }
+                },
                 Err(e) => {
                     stats.leases_unreaped += 1;
                     tracing::error!(prefix = %base, error = %e, "could not read a lone collector lease");
@@ -4925,6 +4932,25 @@ mod tests {
         s3.put(&lease, format!("7 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1).into()).await.unwrap();
         assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "an expired lease licenses it");
         assert!(cs.get_bless_slot("bases/x").await.unwrap().is_none());
+    }
+
+    /// BUG 28: an empty or garbled `gc.lease` parsed as `(0, 0)` (expired), so the abandon deleted markers while a collector might be live.
+    /// An unparseable lease now fails the call before anything is deleted; the legacy `{token}` form still reads as expired.
+    #[tokio::test]
+    async fn bug_repro_abandon_refuses_a_corrupt_lease() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        let lease = ObjectPath::from("test/exports/vm1/gc.lease");
+        for bad in ["", "garbage", "7 soon", "7 1 2"] {
+            s3.put(&lease, bad.to_string().into()).await.unwrap();
+            let err = abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("a corrupt lease refuses");
+            assert!(format!("{err:#}").contains("lease"), "{bad:?}: {err:#}");
+            assert!(cs.get_bless_slot("bases/x").await.unwrap().is_some(), "{bad:?}: nothing was deleted");
+        }
+        s3.put(&lease, "7".to_string().into()).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "the legacy `{{token}}` lease is expired");
     }
 
     /// The operator's abandon deletes the claim `If-Match` on the version it read: a base that lands between the read and the delete is not the claim,
