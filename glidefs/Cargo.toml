@@ -285,6 +285,10 @@ mut_seize_unconditioned = ["glidefs-kernels/mut_seize_unconditioned"]
 # An attach decided on the caller's earlier read stamps with a CAS on the head's current version, so it lands over a head that moved since.
 mut_attach_first_cas_on_fresh = []
 mut_live_unconditional = []
+# A corrupt lease reads as expired and is taken over (the acquire overwrites it).
+mut_lease_corrupt_is_expired = []
+# The first prefix that fails ends the whole run with its error: the other prefixes collect nothing and persist no state.
+mut_gc_prefix_failure_aborts_run = []
 mut_resume_claim_ignores_inc = []
 mut_rollback_deletes_other = ["glidefs-kernels/mut_rollback_deletes_other"]
 mut_rollback_keeps_sent = ["glidefs-kernels/mut_rollback_keeps_sent"]

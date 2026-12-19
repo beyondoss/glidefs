@@ -540,6 +540,8 @@ mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot
 mut_promote_trailer_source_ignores_move	y	kernels	-
 mut_scan_heads_last	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
+mut_lease_corrupt_is_expired	-	glidefs:acquire_refuses_a_corrupt_lease_and_writes_nothing	#408 review (d)
+mut_gc_prefix_failure_aborts_run	-	glidefs:a_corrupt_lease_on_one_prefix_fails_that_prefix_and_the_others_collect	#408 review (c)
 mut_live_unconditional	-	glidefs:a_reaped_creating_head_fails_its_live_write_and_is_not_resurrected	#407 review: HeadHandle::live writes on the version it holds
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-

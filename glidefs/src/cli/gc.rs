@@ -234,6 +234,10 @@ struct GcStats {
     chunks_record_undeleted: usize,
     /// Lone leases that could not be listed or deleted: logged at error, retried next pass.
     leases_unreaped: usize,
+    /// Prefixes whose reconcile failed (the run's other prefixes still collected and their state deltas persisted); the run exits non-zero.
+    prefix_failures: usize,
+    /// Corrupt `gc.lease` objects met this run (a prefix's acquire or a lone-lease settle refused to act on one): an operator clears each.
+    corrupt_leases: usize,
     /// Own layer or blob claims whose delete failed on every try (`attempts::Site::ClaimRelease`): only the owner's token may remove a claim
     /// and the next pass has a new token, so the claim stays and stops a bless or publish of that digest until an operator's abandon.
     claims_undeleted: usize,
@@ -326,6 +330,8 @@ impl GcStats {
         self.chunks_record_lost += other.chunks_record_lost;
         self.chunks_record_undeleted += other.chunks_record_undeleted;
         self.leases_unreaped += other.leases_unreaped;
+        self.prefix_failures += other.prefix_failures;
+        self.corrupt_leases += other.corrupt_leases;
         self.claims_undeleted += other.claims_undeleted;
         self.pack_deletes_failed += other.pack_deletes_failed;
         self.claims_kept += other.claims_kept;
@@ -489,6 +495,7 @@ pub async fn run_gc(
     println!("Leases reaped:           {}", stats.leases_reaped);
     println!("Leases waiting:          {}", stats.leases_waiting);
     println!("Leases unreaped:         {}", stats.leases_unreaped);
+    println!("Prefix failures:         {} ({} corrupt lease(s))", stats.prefix_failures, stats.corrupt_leases);
     println!("Claims past lease expiry:{}", stats.claims_expired);
     println!("Chunks record not begun: {}", stats.chunks_record_not_begun);
     println!("Chunks record lost:      {}", stats.chunks_record_lost);
@@ -518,7 +525,10 @@ pub async fn run_gc(
     println!("Index deletes failed:    {}", stats.index_deletes_failed);
 
     if let Some(path) = &metrics_file {
-        write_metrics_file(path, gauge_of(&stats))?;
+        write_metrics_file(path, gauge_of(&stats), (stats.prefix_failures, stats.corrupt_leases))?;
+    }
+    if stats.prefix_failures > 0 {
+        anyhow::bail!("{} prefix(es) were not collected ({} with a corrupt `gc.lease`: delete the lease object once no collector runs; see ARCHITECTURE.md, \"A corrupt lease\"); the other prefixes were collected and their state saved", stats.prefix_failures, stats.corrupt_leases);
     }
     if stats.total_wipe_refused > 0 {
         anyhow::bail!("{} pool prefix(es) refused: no head is listed, yet the pool holds packs or snapshots (nothing was deleted in them)", stats.total_wipe_refused);
@@ -548,30 +558,53 @@ fn metrics_text(g: &glidefs_kernels::gc_pass::Gauge) -> String {
     )
 }
 
-/// Write the metrics textfile atomically: a temp file in the same directory, then a rename over `path` (a scraper reads the old file or the new one, never
-/// half of one). Without a gauge to report the file is removed. Any failure is the run's error: a metric that silently stops updating is worse than a failed run.
-fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge>) -> Result<()> {
-    let Some(gauge) = gauge else {
-        return match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("failed to remove the stale metrics file {}: {e}", path.display())),
+/// Write the metrics textfiles atomically: a temp file in the same directory, then a rename over the target (a scraper reads the old file or the new one,
+/// never half of one). `path` holds the pending-unnamed gauges; without a gauge to report it is removed. `failures` (`prefix_failures`, `corrupt_leases`) go in
+/// `{stem}.failures.prom` beside it (a textfile collector reads every `*.prom` of a directory) whenever there is one to report or an earlier run left the file: a zero clears
+/// the alert (`glidefs_gc_prefix_failures`, `glidefs_gc_corrupt_leases`). Any failure is the run's error: a metric that silently stops updating is worse than a
+/// failed run.
+fn write_metrics_file(path: &Path, gauge: Option<glidefs_kernels::gc_pass::Gauge>, failures: (usize, usize)) -> Result<()> {
+    let put = |target: &Path, text: String| -> Result<()> {
+        let name = target.file_name().ok_or_else(|| anyhow::anyhow!("--metrics-file {} names no file", target.display()))?;
+        let tmp = target.with_file_name(format!(".{}.tmp.{}", name.to_string_lossy(), std::process::id()));
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, target)
         };
+        write().map_err(|e| {
+            let cleanup = std::fs::remove_file(&tmp);
+            anyhow::anyhow!("failed to write the metrics file {}: {e} (removing {}: {cleanup:?})", target.display(), tmp.display())
+        })
     };
-    let text = metrics_text(&gauge);
-    let name = path.file_name().ok_or_else(|| anyhow::anyhow!("--metrics-file {} names no file", path.display()))?;
-    let tmp = path.with_file_name(format!(".{}.tmp.{}", name.to_string_lossy(), std::process::id()));
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, path)
-    };
-    write().map_err(|e| {
-        let cleanup = std::fs::remove_file(&tmp);
-        anyhow::anyhow!("failed to write the metrics file {}: {e} (removing {}: {cleanup:?})", path.display(), tmp.display())
-    })
+    match gauge {
+        Some(gauge) => put(path, metrics_text(&gauge))?,
+        None => match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow::anyhow!("failed to remove the stale metrics file {}: {e}", path.display())),
+        },
+    }
+    let stem = path.file_stem().ok_or_else(|| anyhow::anyhow!("--metrics-file {} names no file", path.display()))?;
+    let failures_path = path.with_file_name(format!("{}.failures.prom", stem.to_string_lossy()));
+    // Written when there is a failure to report, and when an earlier run left a file (the zero that clears its alert); a run that never failed leaves none.
+    if failures == (0, 0) && !failures_path.exists() {
+        return Ok(());
+    }
+    put(
+        &failures_path,
+        format!(
+            "# HELP glidefs_gc_prefix_failures Prefixes the last GC run did not collect (alert: > 0; the run exited non-zero)\n\
+             # TYPE glidefs_gc_prefix_failures gauge\n\
+             glidefs_gc_prefix_failures {}\n\
+             # HELP glidefs_gc_corrupt_leases Corrupt gc.lease objects the last GC run met (alert: > 0; an operator deletes each once no collector runs)\n\
+             # TYPE glidefs_gc_corrupt_leases gauge\n\
+             glidefs_gc_corrupt_leases {}\n",
+            failures.0, failures.1
+        ),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -631,7 +664,7 @@ async fn gc_orchestrate(
     let budget = Arc::new(AtomicUsize::new(max_deletes));
     let mut stats = GcStats::default();
 
-    let results: Vec<Result<(GcStateDelta, GcStats)>> = futures::stream::iter(prefixes.iter())
+    let results: Vec<(&String, Result<(GcStateDelta, GcStats)>)> = futures::stream::iter(prefixes.iter())
         .map(|prefix| {
             let store = Arc::clone(object_store);
             let budget = Arc::clone(&budget);
@@ -641,17 +674,31 @@ async fn gc_orchestrate(
             let cond_delete = Arc::clone(cond_delete);
             async move {
                 let content_store = ContentStore::new(store, prefix, cond_delete).with_metastore(meta);
-                reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained, collector).await
+                (prefix, reconcile_prefix(&content_store, state_ref, grace_period, &budget, dry_run, drained, collector).await)
             }
         })
         .buffer_unordered(16)
         .collect()
         .await;
 
-    for result in results {
-        let (delta, prefix_stats) = result?;
-        state.apply_delta(delta);
-        stats.merge(prefix_stats);
+    // One prefix's failure (a corrupt lease, a store error) fails THAT prefix: it is counted and logged at error, the run exits non-zero, and every
+    // other prefix's delta persists (a prefix's state is its own: `reconcile_prefix` reads and judges nothing of another).
+    for (prefix, result) in results {
+        match result {
+            Ok((delta, prefix_stats)) => {
+                state.apply_delta(delta);
+                stats.merge(prefix_stats);
+            }
+            Err(e) if cfg!(feature = "mut_gc_prefix_failure_aborts_run") => return Err(e),
+            Err(e) => {
+                stats.prefix_failures += 1;
+                let corrupt = e.downcast_ref::<crate::block::lease::CorruptLease>().is_some();
+                if corrupt {
+                    stats.corrupt_leases += 1;
+                }
+                error!(%prefix, corrupt_lease = corrupt, error = %format!("{e:#}"), "this prefix was not collected: its failure is the run's, the other prefixes are unaffected");
+            }
+        }
     }
 
     // A refused pool stops every phase of the run that could delete for it: the db-wide layer and snapshot-index sweeps wait for the operator.
@@ -1920,6 +1967,7 @@ async fn settle_lease(
                     Ok(l) => l.1,
                     Err(e) => {
                         stats.leases_unreaped += 1;
+                        stats.corrupt_leases += 1;
                         tracing::error!(prefix = %base, error = %e, "a lone collector lease is corrupt: left in place");
                         return;
                     }
@@ -2795,7 +2843,7 @@ mod tests {
     fn a_run_without_a_verdict_reports_no_pending_gauge() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("glidefs_gc.prom");
-        write_metrics_file(&path, gauge_of(&stats_with(2, 0, 3, 4096))).unwrap();
+        write_metrics_file(&path, gauge_of(&stats_with(2, 0, 3, 4096)), (0, 0)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# TYPE glidefs_gc_pending_unnamed_packs gauge\nglidefs_gc_pending_unnamed_packs 3\n"), "{text}");
         assert!(text.contains("# TYPE glidefs_gc_pending_unnamed_pack_bytes gauge\nglidefs_gc_pending_unnamed_pack_bytes 4096\n"), "{text}");
@@ -2803,9 +2851,9 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(left, ["glidefs_gc.prom"], "the temp file was renamed over the target, none is left");
         // A pool without a verdict: no number, so the old one is removed.
-        write_metrics_file(&path, gauge_of(&stats_with(1, 1, 9, 9))).unwrap();
+        write_metrics_file(&path, gauge_of(&stats_with(1, 1, 9, 9)), (0, 0)).unwrap();
         assert!(!path.exists(), "a stale number is never left standing");
-        write_metrics_file(&path, gauge_of(&stats_with(1, 1, 9, 9))).unwrap();
+        write_metrics_file(&path, gauge_of(&stats_with(1, 1, 9, 9)), (0, 0)).unwrap();
     }
 
     /// A metrics file that cannot be written fails the run (a metric that silently stops updating is worse).
@@ -2813,7 +2861,7 @@ mod tests {
     fn an_unwritable_metrics_file_fails_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing-dir").join("glidefs_gc.prom");
-        assert!(write_metrics_file(&path, gauge_of(&stats_with(1, 0, 0, 0))).is_err());
+        assert!(write_metrics_file(&path, gauge_of(&stats_with(1, 0, 0, 0)), (0, 0)).is_err());
     }
 
     #[test]
@@ -4984,6 +5032,64 @@ mod tests {
         let err = abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("a lease taken mid-abandon stops it");
         assert!(format!("{err:#}").contains("lease has not expired"), "{err:#}");
         assert!(s3.head(&marker).await.is_ok(), "the group after the lease appeared did not run: the marker stays");
+    }
+
+    /// A corrupt `gc.lease` on ONE prefix fails that prefix only: the run counts it (`prefix_failures`, `corrupt_leases`), logs it at error, and the
+    /// other prefix still collects (its pack is deleted and its delta applied). The corrupt lease is left as found. Red under
+    /// `mut_gc_prefix_failure_aborts_run` (the first failed prefix ends the run with its error, as `result?` did).
+    #[tokio::test]
+    async fn a_corrupt_lease_on_one_prefix_fails_that_prefix_and_the_others_collect() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        for vm in ["vm1", "vm2"] {
+            let cs = ContentStore::new_for_test(Arc::clone(&s3), &format!("test/exports/{vm}"));
+            cs.stream_chunk_pack(0, 7, one_block_pack(3), 4096, &owner(vm, 1)).await.unwrap();
+        }
+        let bad = ObjectPath::from("test/exports/vm2/gc.lease");
+        s3.put(&bad, "garbage".to_string().into()).await.unwrap();
+        let mut state = new_gc_state_for_test();
+        let stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, None, &[], &crate::block::content_store::test_cond_delete(&s3), &test_collector()).await.expect("one prefix's failure is not the run's abort");
+        assert_eq!((stats.prefix_failures, stats.corrupt_leases), (1, 1));
+        assert_eq!(stats.packs_deleted, 1, "the healthy prefix collected");
+        let keys = all_keys(&s3).await;
+        assert!(!keys.iter().any(|k| k.starts_with("test/exports/vm1/chunks") && k.ends_with(".pack")), "vm1's pack went: {keys:?}");
+        assert!(keys.iter().any(|k| k.starts_with("test/exports/vm2/chunks") && k.ends_with(".pack")), "vm2's pack stays: its lease could not be taken");
+        assert_eq!(s3.get(&bad).await.unwrap().bytes().await.unwrap().as_ref(), b"garbage", "the corrupt lease is left as found");
+    }
+
+    /// `settle_lease` leaves a lone corrupt lease in place and counts it twice over: as unreaped and as a corrupt lease (the run's metric and exit code).
+    #[tokio::test]
+    async fn settle_lease_counts_a_lone_corrupt_lease_and_leaves_it() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let key = ObjectPath::from("test/exports/vm1/gc.lease");
+        s3.put(&key, "garbage".to_string().into()).await.unwrap();
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+        let mut stats = GcStats::default();
+        settle_lease(&cs, now_ms() + gc_liveness::LEASE_TTL_MS * 10, false, &mut stats).await;
+        assert_eq!((stats.leases_unreaped, stats.corrupt_leases, stats.leases_reaped), (1, 1, 0));
+        assert!(s3.head(&key).await.is_ok(), "the corrupt lease is not deleted");
+    }
+
+    /// The layer sweep takes `gc.layers.lease` up front: a corrupt one fails it as a [`crate::block::lease::CorruptLease`] before anything is touched.
+    #[tokio::test]
+    async fn the_layer_sweep_refuses_a_corrupt_layers_lease() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        s3.put(&ObjectPath::from("test/gc.layers.lease"), "".to_string().into()).await.unwrap();
+        let state = new_gc_state_for_test();
+        let budget = AtomicUsize::new(10);
+        let err = reconcile_layers(&s3, "test", &state, Duration::ZERO, &budget, false).await.expect_err("a corrupt layers lease fails the sweep");
+        assert!(err.downcast_ref::<crate::block::lease::CorruptLease>().is_some(), "{err:#}");
+    }
+
+    /// The failure gauges are always written beside `--metrics-file` (a zero clears the alert).
+    #[test]
+    fn the_failure_gauges_are_written_every_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glidefs_gc.prom");
+        write_metrics_file(&path, None, (2, 1)).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("glidefs_gc.failures.prom")).unwrap();
+        assert!(text.contains("glidefs_gc_prefix_failures 2\n") && text.contains("glidefs_gc_corrupt_leases 1\n"), "{text}");
+        write_metrics_file(&path, None, (0, 0)).unwrap();
+        assert!(std::fs::read_to_string(dir.path().join("glidefs_gc.failures.prom")).unwrap().contains("glidefs_gc_prefix_failures 0\n"));
     }
 
     /// The operator's abandon deletes the claim `If-Match` on the version it read: a base that lands between the read and the delete is not the claim,
