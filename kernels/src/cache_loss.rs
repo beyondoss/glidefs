@@ -4,7 +4,7 @@
 //! An acknowledged FLUSH is durable on the local cache only; publication to the store is async. If the cache directory is lost (node or SSD
 //! loss) and the export is attached again with an empty one, the open path would serve the last published head: the acknowledged writes are gone
 //! and nothing says so. The head therefore carries a writer mark (`head_kernel::Head::mark`): the attach id of a writer that has not drained.
-//! The attach sets it by the seize's own CAS; the drain that publishes everything clears it (`FreshEvent::Clear`); the operator's rollback accepts
+//! The attach sets it by the seize's own CAS; the detach teardown, which quiesces the export and drains it clean, clears it (`FreshEvent::Clear`; a drain of an export that stays writable does not, bug 29); the operator's rollback accepts
 //! the loss and clears it (`FreshEvent::Rollback`).
 //!
 //! * [`attach_verdict`]: from the head's mark and the attach id the cache directory holds (`Local`), `Proceed` (no mark: a normal attach, which sets
@@ -93,6 +93,38 @@ pub fn mark_to_set(v: Verdict, id: u128) -> (m: u128)
         m == mark_to_set_spec(v, id),
 {
     if matches!(v, Verdict::Proceed) && !cfg!(feature = "mut_cache_loss_today") { id } else { 0 }
+}
+
+/// When the drain's clear of the writer mark may run (bug 29). The mark says "a writer has acknowledged writes that may be unpublished". A drain
+/// that leaves the export attached (`POST /drain`, a resize's drain, `drain_all`) leaves it writable, so a write acked after it is covered by no head
+/// write: the mark must stand. The clear is allowed only by the teardown that has quiesced the export (`quiesced`: the handler is closed, nothing can
+/// write) and then drained it clean: nothing dirty or syncing (`drained`), the manifest not ahead of the store (`manifest_ahead`), the drain not
+/// skipped (a purge discards), the writer not superseded (`fenced_out`: the mark is the new owner's), and nothing still owed (`remaining`).
+pub open spec fn may_clear_mark_spec(quiesced: bool, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> bool {
+    // `mut_drain_alone_clears_mark`: a drain alone clears, whether or not the export is quiesced.
+    (quiesced || cfg!(feature = "mut_drain_alone_clears_mark")) && remaining == 0 && !skip_drain && !fenced_out && drained && !manifest_ahead
+}
+
+pub fn may_clear_mark(quiesced: bool, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> (b: bool)
+    ensures
+        b == may_clear_mark_spec(quiesced, remaining, skip_drain, fenced_out, drained, manifest_ahead),
+{
+    (quiesced || cfg!(feature = "mut_drain_alone_clears_mark")) && remaining == 0 && !skip_drain && !fenced_out && drained && !manifest_ahead
+}
+
+/// Safety: no clear while the export can still write, however clean the drain was.
+pub proof fn thm_a_drain_of_a_writable_export_never_clears(remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool)
+    ensures
+        !may_clear_mark_spec(false, remaining, skip_drain, fenced_out, drained, manifest_ahead),
+{
+}
+
+/// Liveness (completeness of the validator): a quiesced export whose drain ended clean, not superseded and not purged, may clear, so the detach's clear
+/// is never withheld for a reason this function does not name; with `lemma_a_cleared_mark_lets_a_fresh_attach_proceed` the next fresh attach proceeds.
+pub proof fn lemma_a_quiesced_clean_drain_may_clear()
+    ensures
+        may_clear_mark_spec(true, 0, false, false, true, false),
+{
 }
 
 /// The go-ahead to seize a head (bug 26): built only by [`attach_go`], from the cache-loss verdict, and carrying the writer mark the seize sets. Every
