@@ -109,10 +109,9 @@ pub async fn hold_blob(store: &Arc<dyn ObjectStore>, oci_base: &str, hex: &str, 
 pub async fn release_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str, hexes: &[String], tag: &str) {
     for hex in hexes {
         let marker = ObjectPath::from(blob_marker_key(oci_base, hex, tag));
-        if let Err(e) = store.delete(&marker).await
-            && !matches!(e, object_store::Error::NotFound { .. })
-        {
-            tracing::warn!(error = %e, blob = %hex, "failed to remove a blob's pending-publish marker");
+        // A marker that stays pins its blob while the publisher lives: counted (`glidefs_failloud_total{kind="oci_marker"}`), as `release_layers` does.
+        if let Err(e) = crate::failloud::gone(store.delete(&marker).await) {
+            crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
     }
 }

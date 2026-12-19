@@ -4937,7 +4937,10 @@ impl ExportRouter {
         let exports_count = self.exports.len();
 
         let cache_writable = {
-            let probe = self.cache_dir.join(".health-probe");
+            // One probe file per call: two concurrent checks on one name made the second `remove_file` find it gone and report a writable cache
+            // as unwritable (the readiness endpoint answered 503 for a healthy node).
+            static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+            let probe = self.cache_dir.join(format!(".health-probe.{}.{}", std::process::id(), PROBE_SEQ.fetch_add(1, Ordering::Relaxed)));
             tokio::fs::write(&probe, b"ok").await.is_ok()
                 && tokio::fs::remove_file(&probe).await.is_ok()
         };
