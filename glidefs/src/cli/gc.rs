@@ -1196,28 +1196,43 @@ async fn list_all_packs(
 /// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
 ///
-/// What the operator asserts about collectors is checked once, up front: every prefix's `gc.lease` is read and the abandon runs only when none was
-/// live at that read ([`Quiet::after_leases`]: each expired by the reap margin; an unparseable lease refuses). It is NOT held: the lease is not taken, so a
-/// collector that takes a lease after the read can still run while the deletes proceed (open TOCTOU, tracked for the #405 follow-up). A live lease fails the call before anything is deleted; rerun
-/// once it has expired.
+/// What the operator asserts about collectors is CHECKED, not trusted, and checked again before every group of deletes: every prefix's `gc.lease`
+/// is read and a group runs only when none was live at that read ([`Quiet::after_leases`]: each expired by the reap margin; an unparseable
+/// lease refuses), so a collector that takes a lease after one read is seen by the next one and stops the abandon (the deletes already made stay
+/// made; rerun once its lease has expired). What is NOT closed: the lease is a fence, not a lock (`acquire_lease` takes it over whatever
+/// stands), so nothing here keeps a collector from taking its lease between a read and the group of deletes it licenses. That window is one
+/// group wide, and the deletes in it are of markers and claims no collector decision rests on once its lease is past (a collector that
+/// started inside the window reads the markers after its own claim, as for any crashed bless).
 pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<(usize, usize)> {
     let prefixes = discover_s3_prefixes(&**store, db_path).await?;
+    abandon_markers(store, db_path, base, cond_delete, &prefixes).await
+}
+
+/// Read every prefix's `gc.lease` and mint the [`Quiet`] licence for the group of deletes that follows: `Err` when a lease is unreadable, corrupt
+/// or not expired by the margin.
+async fn quiet_now(store: &Arc<dyn object_store::ObjectStore>, prefixes: &[String]) -> Result<Quiet> {
     let mut leases = Vec::new();
-    for prefix in &prefixes {
+    for prefix in prefixes {
         match store.get(&ObjectPath::from(format!("{prefix}/gc.lease"))).await {
-            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease of {prefix} is corrupt: nothing was abandoned (delete it once no collector runs)"))?.1),
+            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease of {prefix} is corrupt: nothing more was abandoned (delete it once no collector runs)"))?.1),
             Err(object_store::Error::NotFound { .. }) => {}
             Err(e) => return Err(e).with_context(|| format!("cannot read the collector lease of {prefix}: the abandon needs to know no collector runs")),
         }
     }
-    let Some(quiet) = Quiet::after_leases(&leases, now_ms()) else {
-        anyhow::bail!("a collector lease has not expired: a pass may still act on it, so nothing was abandoned; rerun after it has (its expiry plus {} s)", gc_liveness::REAP_MARGIN_MS / 1000);
-    };
-    abandon_markers(store, db_path, base, cond_delete, &prefixes, &quiet).await
+    Quiet::after_leases(&leases, now_ms()).ok_or_else(|| anyhow::anyhow!("a collector lease has not expired: a pass may still act on it, so nothing more was abandoned; rerun after it has (its expiry plus {} s)", gc_liveness::REAP_MARGIN_MS / 1000))
 }
 
-/// The deletes of [`abandon_bless_markers`], under the [`Quiet`] licence it minted from the leases.
-async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>, prefixes: &[String], _quiet: &Quiet) -> Result<(usize, usize)> {
+/// Delete `keys` under the [`Quiet`] licence just minted for them; each delete's error is the call's.
+async fn delete_quiet(store: &Arc<dyn object_store::ObjectStore>, keys: Vec<ObjectPath>, _quiet: &Quiet) -> Result<usize> {
+    let n = keys.len();
+    for key in keys {
+        store.delete(&key).await?;
+    }
+    Ok(n)
+}
+
+/// The deletes of [`abandon_bless_markers`]: each group is licensed by a [`Quiet`] minted from a fresh read of the leases just before it.
+async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>, prefixes: &[String]) -> Result<(usize, usize)> {
     // The base's own markers and those of its bless scratch caches (`bless-oci-{base}`, `bless-erofs-{base}`): a scratch cache has no
     // definition, so a crashed bless's scratch markers stand until this removes them (`marker_reclaimable`: no manifest is "not published yet").
     let owners = [format!("bases/{base}"), format!("bless-oci-{base}"), format!("bless-erofs-{base}")];
@@ -1236,10 +1251,9 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
                 keys.push(key);
             }
         }
-        for key in keys {
-            store.delete(&key).await?;
-            removed += 1;
-        }
+        drop(stream);
+        let quiet = quiet_now(store, prefixes).await?;
+        removed += delete_quiet(store, keys, &quiet).await?;
     }
     for prefix in prefixes {
         // A crashed `oci-distribution` publish's markers on its blobs (`oci/pending/{hex}/{tag}.{owner}.mk`, or the older `{tag}.mk`; the tag being the name given): the
@@ -1253,20 +1267,20 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
                 marks.push(key);
             }
         }
-        for key in marks {
-            store.delete(&key).await?;
-            removed += 1;
-        }
+        drop(stream);
+        let quiet = quiet_now(store, prefixes).await?;
+        removed += delete_quiet(store, marks, &quiet).await?;
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
         // The claim of the base's bless goes FIRST, before any marker: a late base PUT must be refused before the packs can go. It goes by the same
         // `If-Match` delete the bless's own end and the collector use (`drop_base_claim`), at the version read here: a base that landed since, or
         // another bless's claim, is not the claim read, and is left. An object there that is not a claim (a published base) stays.
         let mut keys = Vec::new();
-        let cs = ContentStore::new(Arc::clone(store), &prefix, Arc::clone(cond_delete));
+        let cs = ContentStore::new(Arc::clone(store), prefix, Arc::clone(cond_delete));
         if let Some((bytes, _)) = cs.get_bless_slot(&format!("bases/{base}")).await?
             && let Some(token) = crate::block::base_trailer::claim_token(&bytes)
         {
+            let _quiet = quiet_now(store, prefixes).await?;
             if cs.drop_base_claim(&format!("bases/{base}"), token).await? {
                 removed += 1;
             } else {
@@ -1283,10 +1297,9 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
                 keys.push(key);
             }
         }
-        for key in keys {
-            store.delete(&key).await?;
-            removed += 1;
-        }
+        drop(stream);
+        let quiet = quiet_now(store, prefixes).await?;
+        removed += delete_quiet(store, keys, &quiet).await?;
     }
     Ok((removed, left))
 }
@@ -4952,6 +4965,25 @@ mod tests {
         }
         s3.put(&lease, "7".to_string().into()).await.unwrap();
         assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "the legacy `{{token}}` lease is expired");
+    }
+
+    /// The abandon's check is repeated before every group of deletes: a collector that takes its lease AFTER the first read (here, while the base's
+    /// claim is being dropped) stops the abandon before the next group, and that group's markers stay. Red under `mut_abandon_ignores_lease`
+    /// (the licence is minted whatever the leases say).
+    #[tokio::test]
+    async fn an_abandon_stops_when_a_collector_takes_its_lease_between_groups() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let lease = ObjectPath::from("test/exports/vm1/gc.lease");
+        let live = format!("9 {}", now_ms() + 600_000);
+        let cd: Arc<dyn crate::metastore::CondDelete> = Arc::new(HandCd { store: Arc::clone(&s3), before: parking_lot::Mutex::new(Some((lease, live.into_bytes()))) });
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        let hex: String = "bases/x".bytes().map(|b| format!("{b:02x}")).collect();
+        let marker = ObjectPath::from(format!("test/exports/vm1/chunks/0000/0000000000000001.pack.{hex}@1.1.mk"));
+        s3.put(&marker, "".to_string().into()).await.unwrap();
+        let err = abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("a lease taken mid-abandon stops it");
+        assert!(format!("{err:#}").contains("lease has not expired"), "{err:#}");
+        assert!(s3.head(&marker).await.is_ok(), "the group after the lease appeared did not run: the marker stays");
     }
 
     /// The operator's abandon deletes the claim `If-Match` on the version it read: a base that lands between the read and the delete is not the claim,
