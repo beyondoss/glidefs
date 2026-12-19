@@ -370,16 +370,14 @@ fn dm5_a_sweep_removes_only_the_files_no_live_process_holds() {
 }
 
 /// Red under `mut_nbd_shutdown_forgives_map_removal`: a map that could not be removed (neither removed nor absent) is a failure.
-/// Red under `mut_map_removed_on_hot_reload`: only a shutdown that is not a hot reload, with a map, removes it.
 #[test]
 fn dm6_the_map_is_removed_by_a_shutdown_and_a_failed_removal_fails_it() {
     use glidefs_kernels::device_map_kernel::{map_removal, removal_verdict};
     assert!(removal_verdict(false, false).is_some());
     assert!(removal_verdict(true, false).is_none());
     assert!(removal_verdict(false, true).is_none());
-    assert!(map_removal(true, false).is_some());
-    assert!(map_removal(true, true).is_none(), "a hot reload leaves the map for the next process");
-    assert!(map_removal(false, false).is_none(), "no map, nothing to remove");
+    assert!(map_removal(true).is_some());
+    assert!(map_removal(false).is_none(), "no map, nothing to remove");
 }
 
 /// Red under `mut_nbd_tuning_set_drops_scheduler`: the tuning set is the throttle and the scheduler, once each.

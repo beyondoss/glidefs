@@ -22,11 +22,12 @@
 //! * [`thm_a_control_command_succeeds_only_on_a_non_negative_result`], with liveness [`thm_a_busy_command_under_budget_retries_and_the_wait_is_bounded`]
 //! * [`thm_only_an_unknown_opcode_is_retried_with_the_legacy_one`] (liveness: `-EOPNOTSUPP` is retried)
 //! * [`thm_a_taken_id_is_replaced_by_any_id_once`] (liveness: a taken id is replaced)
+//! * [`thm_a_run_file_goes_only_with_its_device`]: [`run_file_removal`] is `Some` only for the handle that added the device, or for a delete the kernel took (liveness: both remove it)
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_dv4_today` (the recorded export is never compared),
 //! `mut_reclaim_skips_recheck` (the sweep deletes the probed id without a fresh look), `mut_scan_unmarked_is_owned` (a device with no marker is taken for glidefs's), `mut_scan_skips_dead` (the scan skips a non-QUIESCED device: a DEAD one is never reclaimed), `mut_scan_ignores_ownership` (the scan judges a device on its recorded export alone: a foreign or serving device is killed or recovered),
 //! `mut_dv10_today` (`-EBUSY` is success), `mut_legacy_retries_any_error` (every failure is retried with the legacy opcode),
-//! `mut_a_taken_id_is_fatal` (a taken id fails the add), `mut_any_id_failure_asks_again` (every failure asks again, forever).
+//! `mut_a_taken_id_is_fatal` (a taken id fails the add), `mut_any_id_failure_asks_again` (every failure asks again, forever), `mut_run_file_always_removed` (every handle removes the run file when it stops).
 
 use vstd::prelude::*;
 
