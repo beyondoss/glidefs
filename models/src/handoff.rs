@@ -27,7 +27,8 @@
 //! that published everything clears it (`step_fresh` Clear). A lost directory (`DiskLoss`: the node or its SSD, with every process and every byte
 //! not published) leaves the acknowledged writes owed only by the head, so a cold open over it is refused (`refused`, `loud`), never served: H2a
 //! sees a daemon that serves with `app < acked` (`mut_cache_loss_today` is main: no mark, red). A handoff successor shares the predecessor's
-//! directory, so its verdict is `Replay` and the mark stays.
+//! directory, so its verdict is `Replay` and the mark stays. The volume's first daemon is not an attach: its head is BORN with the creator's mark
+//! (`birth`, `head_kernel::create`, bug 23), so the first session is covered like every later one (`mut_create_births_no_mark`: no mark, red).
 //!
 //! Abstractions (each over-approximates production unless a bound says otherwise, see the PR body for what is NOT covered): one volume;
 //! the WAL is a prefix of numbered entries (`wal`), the store's head a number (`head`); a pipelined write is one in-flight counter; the
@@ -393,6 +394,14 @@ fn attach(hmark: u8, disk: u8, id: u8) -> Option<(u8, u8, bool)> {
     Some((c.head().mark as u8, mark as u8, true))
 }
 
+/// The first session of a volume (bug 23): a head is BORN carrying the writer mark (`head_kernel::create`), the id the directory persisted before the
+/// create's CAS (`cache_loss::mark_to_set` of a `Proceed`, the verdict over a head that does not exist yet): the head's mark and the directory's id.
+fn birth(id: u8) -> (u8, u8) {
+    let mark = cache_loss::mark_to_set(cache_loss::attach_verdict(0, Local::Absent), u128::from(id));
+    let c = hk::create(1, 1, 0, 1, hk::Life::Live, 0, hk::Manifest::Inline(0), 0, hk::Class::Instance, mark).expect("a create at a token below MAX is admitted");
+    (c.head().mark as u8, mark as u8)
+}
+
 /// The drain that published everything clears the head's mark (`head_kernel::step_fresh` Clear, fenced by the token the writer holds).
 fn clear(hmark: u8) -> u8 {
     let c = hk::step_fresh(&head_with(hmark), &hk::FreshEvent::Clear { inc: 1, held: 1 }).expect("a clear by the holder is admitted");
@@ -515,8 +524,8 @@ impl Model for Handoff {
         let mut d = std::array::from_fn(|_| Dm { lf: Life::Unborn, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: 0, man: 0, lis: false });
         d[0].lf = Life::Alive;
         d[0].lis = true;
-        // The first daemon attached before the model starts: through the same verdict, so a kernel that sets no mark leaves none.
-        let (hmark, disk, _) = attach(0, 0, 1).expect("an attach over no mark proceeds");
+        // The first daemon created the volume before the model starts: the head is born with its mark, so a kernel that births none leaves none.
+        let (hmark, disk) = birth(1);
         vec![State {
             d,
             slot: [0, NONE],

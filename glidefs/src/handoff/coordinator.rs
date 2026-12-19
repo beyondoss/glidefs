@@ -715,6 +715,8 @@ mod tests {
         let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
         for name in ["kept", "removed", "wrong-size"] {
             pred.create_export(config(name, 0.01), false, None, None).await.unwrap();
+            // The predecessor's node is gone and its cache with it: a clean drain left no writer mark, so the successor's attach proceeds (bug 22).
+            pred.detach_export(name).await.unwrap();
         }
         let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
         let coord = HandoffCoordinator::new(Arc::clone(&router));
@@ -738,6 +740,7 @@ mod tests {
         // heads (T4.1), which the successor reads at the pool the predecessor lists.
         let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
         pred.create_export(config("born", 0.01), false, None, None).await.unwrap();
+        pred.detach_export("born").await.unwrap(); // drained: no writer mark, so another node's attach proceeds (bug 22)
         router.resize_export("grown", 0.02).await.unwrap();
         router.forget_export("grown", false).await;
         let coord = HandoffCoordinator::new(Arc::clone(&router));

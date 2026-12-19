@@ -1668,7 +1668,16 @@ impl ExportRouter {
                 return Ok(Fence::Grant);
             }
         }
-        match content_store.attach_head_as(name, held, who, first).await {
+        // The re-PUT's seize decides through the cache-loss verdict like every writer attach (bug 22): a head whose mark this directory does not own (a
+        // rollback and another node's attach since this writer's, then a higher lease here) refuses it `CacheLost`, and a head that holds none (a rollback
+        // cleared it) takes this writer's own mark, so the writes this cache still holds stay covered. It never keeps a foreign mark.
+        let heads = content_store.heads()?;
+        let read = match first {
+            Some(r) => r,
+            None => heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ManifestMissing(name.to_string()))?,
+        };
+        let (mark, _) = cache.decide_attach(read.head())?;
+        match heads.attach_marked(name, held, Some(read), who, mark).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
@@ -2743,10 +2752,12 @@ impl ExportRouter {
                 let (_, born) = create_kernel::step(req, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                 let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_base_fork_creating") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
                 let t_head = Instant::now();
+                // The head is born holding this writer's mark (bug 23), the id the cache's directory persists first.
+                let birth = cache.birth_mark()?;
                 let created = match intake.grant.take() {
-                    Some(Ok(granted)) => heads.create_granted(granted, &name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await,
+                    Some(Ok(granted)) => heads.create_granted(granted, &name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?, birth).await,
                     Some(Err(e)) => Err(e),
-                    None => heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await,
+                    None => heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?, birth).await,
                 };
                 let handle = match created {
                     Ok(crate::head::Created::Created(h)) => h,
@@ -2977,7 +2988,9 @@ impl ExportRouter {
                     // `create_kernel::step` decides how the head is born, as for a fork: a blank create needs no recheck, so it is born `Live`.
                     let (_, born) = create_kernel::step(create_kernel::Req::Blank, create_kernel::Ph::Start, create_kernel::Ev::Put(create_kernel::Put::Created));
                     let born_life = if born == create_kernel::Act::GoLive && !cfg!(feature = "mut_blank_bypasses_step") { crate::head::HeadLife::Live } else { crate::head::HeadLife::Creating };
-                    match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?).await {
+                    // Born holding this writer's mark (bug 23), the id the cache's directory persists first.
+                    let birth = cache.birth_mark()?;
+                    match heads.create(&name, tok, born_life, def.clone(), bytes.into(), holder_of(who)?, birth).await {
                         Ok(crate::head::Created::Created(handle)) => cache.set_head(Arc::new(handle)).await,
                         // A head stands: it is this create's own (a retry whose first put landed) only when it records this definition and is not
                         // being purged (`create_kernel::retry_of`); anything else is another writer's volume.
@@ -5650,6 +5663,13 @@ impl ExportRouter {
         // local files go only when the cache owes the store nothing (`export_lifecycle::unwind_removes_local_files`, theorem D). Read before
         // the teardown consumes the state, after the device is gone so no write can land in between.
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
+        let mut removes = glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing);
+        // The head stays (this is a retry's to find) and holds this writer's mark, whose id lives in the local files: a cache that owes nothing clears
+        // the mark before its files go, or the retry would meet a mark its empty directory does not own (`CacheLost`, bug 22). A clear that fails keeps the files.
+        if removes && let Err(e) = state.cache.clear_writer_mark().await {
+            self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
+            removes = false;
+        }
 
         let retain = false;
         let torn = Self::teardown_export(name, state, true, false, retain).await;
@@ -5657,7 +5677,7 @@ impl ExportRouter {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
 
-        if glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing) {
+        if removes {
             self.remove_local_files_counted(name);
             info!(export = %name, "cleanup_failed_create: in-memory state and local files cleared");
         } else {
@@ -7245,6 +7265,99 @@ mod tests {
         assert_eq!(head_of(&b, "vol-seize").await.mark, marked.mark);
     }
 
+    /// A store whose head GETs find nothing until the first create-only PUT of a head arrives (a stale read: the create then loses to the head that
+    /// stands), so the router's blank create takes its `Exists` branch, the create retry's.
+    struct HidesTheHeadUntilACreate {
+        inner: object_store::memory::InMemory,
+        hidden: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for HidesTheHeadUntilACreate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HidesTheHeadUntilACreate")
+        }
+    }
+
+    impl std::fmt::Debug for HidesTheHeadUntilACreate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HidesTheHeadUntilACreate")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HidesTheHeadUntilACreate {
+        async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            if location.as_ref().contains("/h/") && matches!(opts.mode, object_store::PutMode::Create) {
+                self.hidden.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            if location.as_ref().contains("/h/") && self.hidden.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::NotFound { path: location.to_string(), source: "hidden".into() });
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// The create retry's attach (`Created::Exists` of a blank create, router.rs) decides through the verdict like every writer attach: a retry whose
+    /// create loses to a head that stands, over a mark its directory does not own, is refused `CacheLost` and the head is untouched. Red under
+    /// `mut_cache_loss_today` (main seizes it).
+    #[tokio::test]
+    async fn a_create_retry_over_a_foreign_mark_is_refused() {
+        let store = Arc::new(HidesTheHeadUntilACreate { inner: object_store::memory::InMemory::new(), hidden: std::sync::atomic::AtomicBool::new(false) });
+        let s3: Arc<dyn ObjectStore> = store.clone();
+        let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-retry"), false, None, None).await.unwrap();
+        let theirs = head_of(&b, "vol-retry").await;
+        assert_ne!(theirs.mark, 0);
+        store.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(test_export_config("vol-retry"), false, None, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert!(!store.hidden.load(std::sync::atomic::Ordering::SeqCst), "the create lost to the head that stands (the retry's branch ran)");
+        assert_eq!(head_of(&b, "vol-retry").await, theirs, "the refusal left the head as it was");
+        assert!(c.list_exports().await.is_empty());
+    }
+
+    /// Bug 23: a head is BORN with its writer mark, so the volume's first session is covered like every later one. A blank create writes, flushes and
+    /// loses its cache before any drain: the next attach on an empty directory is refused `CacheLost`. Red while a create births a head with no mark.
+    #[tokio::test]
+    async fn a_blank_create_births_a_head_with_the_writer_mark() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-born"), false, None, None).await.unwrap();
+        let h = a.get_handler("vol-born").await.unwrap();
+        h.write(0, &[0xCD; 4096], false).await.unwrap();
+        h.flush().unwrap();
+        let born = head_of(&a, "vol-born").await;
+        assert_ne!(born.mark, 0, "the create's own CAS carried the mark");
+        assert_eq!(std::fs::read(da.path().join("vol-born.attach")).unwrap(), born.mark.to_le_bytes(), "the directory owns the id the head was born with");
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(test_export_config("vol-born"), false, None, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == born.mark), "{err}");
+    }
+
     /// The rollback fences: it raises the head's token, so the writer that was live on another node when the operator rolled back is `Fenced` at its next
     /// commit and can never publish over the rollback (the local `StillAttached` check cannot see another node's writer). Red under `mut_rollback_no_fence`.
     #[tokio::test]
@@ -7262,6 +7375,55 @@ mod tests {
         assert!(b.detach_export("vol-race").await.is_err(), "the fenced writer cannot detach cleanly over the rollback");
         let end = head_of(&c, "vol-race").await;
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
+    }
+
+    /// The re-PUT of an attached export (`enforce_attach_fence_on`, api.rs) seizes at a higher lease through the cache-loss verdict like every writer
+    /// attach: after a rollback and another node's attach, a writer whose directory does not own the head's mark is refused `CacheLost` and the foreign
+    /// mark stays, instead of seizing the head with no verdict and keeping the other node's mark. Red while the seize carries no verdict.
+    #[tokio::test]
+    async fn a_reput_at_a_higher_lease_over_a_foreign_mark_is_refused() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-reput"), false, None, None).await.unwrap();
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        assert_eq!(c.rollback_export("vol-reput", "vol-reput").await.unwrap(), (1, true), "the operator accepts a's undrained session");
+        let rolled = head_of(&c, "vol-reput").await;
+        // Node B attaches the rolled-back head at the token the rollback raised it to, and sets its own mark.
+        let mut token = [0u8; 16];
+        token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
+        std::fs::write(db.path().join("vol-reput.token"), token).unwrap();
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-reput"), false, None, None).await.unwrap();
+        let theirs = head_of(&b, "vol-reput").await;
+        assert_ne!(theirs.mark, 0);
+        // Node A, still attached with its old cache, is re-PUT at a higher lease.
+        let err = a.enforce_attach_fence("vol-reput", 1000, 0, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert_eq!(head_of(&b, "vol-reput").await, theirs, "a refusal writes nothing");
+    }
+
+    /// A writer a rollback fenced detaches with nothing owed (everything it acknowledged was published) and never clears, or touches, the mark of the
+    /// node that took the volume over: its clear is refused by the fence (`HeadHandle::clear_mark`, `Clear` passes only a token at least the head's), or
+    /// finds no mark to clear, and never reaches the head as an owner's write.
+    #[tokio::test]
+    async fn a_fenced_writers_clear_leaves_the_new_owners_mark() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-clr"), false, None, None).await.unwrap();
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        assert_eq!(c.rollback_export("vol-clr", "vol-clr").await.unwrap(), (1, true));
+        let rolled = head_of(&c, "vol-clr").await;
+        let mut token = [0u8; 16];
+        token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
+        std::fs::write(db.path().join("vol-clr.token"), token).unwrap();
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-clr"), false, None, None).await.unwrap();
+        let theirs = head_of(&b, "vol-clr").await;
+        assert_ne!(theirs.mark, 0);
+        let _ = a.detach_export("vol-clr").await;
+        assert_eq!(head_of(&b, "vol-clr").await, theirs, "the fenced writer's detach wrote nothing over the new owner's head");
     }
 
     /// The drain that publishes everything clears the mark: a clean detach leaves a head any later attach proceeds on, with no rollback (the liveness
@@ -10379,6 +10541,8 @@ mod tests {
         // Flush child to S3
         router.drain_export("child").await.unwrap();
         drop(child);
+        // The writer leaves cleanly (its drain cleared the head's writer mark), so the cold reader's empty directory is not a lost cache (bug 22).
+        router.detach_export("child").await.unwrap();
 
         // Cold reader from a fresh directory
         let reader_dir = TempDir::new().unwrap();
@@ -10941,7 +11105,7 @@ mod tests {
         let before = store.manifest_puts.load(Ordering::SeqCst);
         router.detach_export("probe").await.unwrap();
         let per_detach = store.manifest_puts.load(Ordering::SeqCst) - before;
-        assert_eq!(per_detach, 1, "a detach drains once; its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
+        assert_eq!(per_detach, 2, "a detach drains once (its commit) and clears the writer mark the head was born with (bug 23); its final sync and the teardown's pass commit nothing (T7.2): {per_detach} manifest PUTs");
 
         router.create_export(test_export_config("durable"), false, None, None).await.unwrap();
         router.get_handler("durable").await.unwrap().write(0, &[0xCD; 128 * 1024], false).await.unwrap();

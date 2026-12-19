@@ -14,9 +14,10 @@
 //! sequence: every probe is the same file, so one's remove fails the other's write).
 
 /// The extensions of the files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfiles, the WAL's
-/// two rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary and the pool record with its temporary.
-pub const LOCAL_FILE_EXTS: [&str; 13] =
-    ["cache", "flushing", "meta", "wal", "wal.lock", "wal.handoff.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp"];
+/// two rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary, the pool record with its temporary and the attach id (bug 22) with its temporary.
+pub const LOCAL_FILE_EXTS: [&str; 15] = [
+    "cache", "flushing", "meta", "wal", "wal.lock", "wal.handoff.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp", "attach", "attach.tmp",
+];
 
 /// The extensions of the two WAL lockfiles. A purge removes them last, under the WAL's purge lock (`WalPurge::finish`), never as a file of the sweep:
 /// [`OwnFile::is_wal_lock`].
