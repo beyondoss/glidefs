@@ -38,9 +38,7 @@ mut_cache_loss_today = ["glidefs-kernels/mut_cache_loss_today"]
 mut_h_succ_releases_uncommitted = ["glidefs-kernels/mut_h_succ_releases_uncommitted"]
 mut_h_succ_commit_never_opens = ["glidefs-kernels/mut_h_succ_commit_never_opens"]
 mut_h_late_commit_silent = ["glidefs-kernels/mut_h_late_commit_silent"]
-mut_h_incomplete_revival_revived = ["glidefs-kernels/mut_h_incomplete_revival_revived"]
 mut_h_partial_recovery_serves = ["glidefs-kernels/mut_h_partial_recovery_serves"]
-mut_h_unreaped_finish_ok = ["glidefs-kernels/mut_h_unreaped_finish_ok"]
 mut_h4_today = ["glidefs-kernels/mut_h4_today"]
 # The write path (tests/writepath.rs). mut_write_keeps_syncing and mut_f16..f19_today have a `models:` leg in mutants.tsv; the rest are `kernels` rows
 # (a `+` joins glidefs:/models: legs only), shown red by the same tests, unregistered.
