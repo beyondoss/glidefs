@@ -19,6 +19,7 @@
 //!
 //! Writes the ordered boot block list (one u64 per line) to `GLIDEFS_BOOT_SET_OUT`
 //! if set, for the cold-replay harness to consume as a real oracle trace.
+#![deny(clippy::disallowed_methods)] // a spawn outside `glidefs::spawn_gate` (clippy.toml)
 
 #[cfg(not(feature = "ublk"))]
 fn main() {

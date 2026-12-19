@@ -1,6 +1,7 @@
 # Every spawn goes through `glidefs/src/spawn_gate.rs` (`spawn_gated`, `status_gated`, `output_gated`, `fork_gated`): a child must not outlive a lock this
 # process just released (see that module). This turns "a new spawn must use the gated methods" from review into a compile-time lint
-# (`cargo clippy -p glidefs --all-targets`); spawn_gate.rs is the only file that allows it.
+# (`cargo clippy -p glidefs --all-targets`): the glidefs library and binaries `#![deny(clippy::disallowed_methods)]` it, spawn_gate.rs is the only file that
+# allows it. Integration tests, examples and ext4's tests are separate processes that hold no WAL lock; there it is only a warning.
 disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "use StdGated::spawn_gated (spawn_gate.rs): a forked child must not hold a released lock" },
     { path = "std::process::Command::status", reason = "use StdGated::status_gated (spawn_gate.rs)" },
