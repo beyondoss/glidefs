@@ -31,6 +31,10 @@ over observed state, never an echo of the caller's input, so `gate-sites.py` als
 When the ratchet scans the base ref it judges the base's sites by this tree's `performer-types.txt`: delisting a type turns its old sites back to open debt, so
 their restored `gap` rows are not `GAP-GREW`.
 
+## Test-only fns
+
+`gate-sites.py` drops a fn whose attribute is exactly `#[cfg(test)]`, `#[cfg(any(test, feature = "test-utils"))]` or `#[cfg(feature = "test-utils")]` before it looks for sites: that code is compiled out of the binary. Any other spelling (`not(test)`, `all(..)`, another feature) or a `cfg(test)` statement inside a fn exempts nothing. The exemption holds only while `test-utils` reaches no production build, so `TESTUTILS-PROD` fails when a `Cargo.toml` reaches it from `default` or a non-dev dependency asks for it.
+
 ## Rows
 
 `sites.tsv`: `family file fn kind calls status ref why`. `status gap` is tracked work: `ref` is a tracker row (`GAPS:D2` = the 12-11 audit,

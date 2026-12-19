@@ -59,6 +59,17 @@ BOUNDS = {
     "for_bound": r"\bfor\s+_\w*\s+in\s+0\.\.(?:=)?\s*(?:\d\w*|[A-Z][A-Z0-9_]+)\b",
     "limit_const": r"\b(?:MAX|HOLD)_[A-Z_]*(?:ATTEMPT|RETR|ITER|TRIES)S?[A-Z_]*\b(?=\s*[<>=!]|\s*\))",
 }
+# A fn compiled only into a test build is no production site: `#[cfg(test)] fn`, or `#[cfg(any(test, feature = "test-utils"))] fn` /
+# `#[cfg(feature = "test-utils")] fn` (the feature is never default and never on a non-dev dependency: TESTUTILS-PROD below checks that). Only an
+# attribute that is EXACTLY one of those spellings exempts: `cfg(not(test))`, `cfg(any(test, feature = "other"))` and `cfg(all(..))` do not.
+TESTONLY_ATTR = re.compile(r'#\[cfg\(\s*(?:any\(\s*test\s*,\s*feature\s*=\s*"test-utils"\s*\)|feature\s*=\s*"test-utils")\s*\)\]')
+TESTONLY_FN = re.compile(r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([a-z]+\))?\s+)?(?:(?:const|async|unsafe)\s+)*fn\s+\w+[^{;]*\{")
+def drop_testonly_fns(raw):  # raw source text -> comment/string-free text without the fns compiled only for tests (line numbers kept)
+    t = code(TESTONLY_ATTR.sub(lambda m: "#[cfg(test)]" + "\n" * m.group(0).count("\n"), raw))
+    while True:
+        m = TESTONLY_FN.search(t)
+        if not m: return t
+        e = span(t, m.end()); t = t[:m.start()] + "\n" * t[m.start():e].count("\n") + t[e:]
 def kernel_modules(names):  # kernels/src/*.rs file names -> module names
     return sorted(f[len("kernels/src/"):-3] for f in names if re.match(r"^kernels/src/[^/]+\.rs$", f) and f != "kernels/src/lib.rs")
 def kernel_re(mods): return re.compile(r"\bglidefs_kernels\b|\b(?:" + "|".join(mods or ["_no_kernels_"]) + r")::\w+")
@@ -147,7 +158,7 @@ def scan(read, files, MODS, listread=None):
     out = {}
     for f in files:
         if not SRC.match(f) or SKIP.search(f): continue
-        t = drop_tests(code(read(f)))
+        t = drop_tests(drop_testonly_fns(read(f)))
         fns = [(m.start(), span(t, m.end()), m.group(1)) for m in FNRE.finditer(t)]
         dup = collections.Counter(x[2] for x in fns); seen = collections.Counter(); uf = []
         for s0, e0, n0 in fns:   # same-named fns in one file (two impls) are keyed name#ordinal, so one cannot hide the other
@@ -371,6 +382,31 @@ for f in lsfiles():
         above = raw[ln - 2] if ln >= 2 else ""
         if (ty, f) != SEALED_HOME and not re.match(r'\s*#\[cfg\(feature\s*=\s*"mut_\w+"\)\]\s*$', above):
             bad.append(f"SEALED-IMPL {f}:{ln}: `impl MarkerPut for {ty}`; the only impl is {SEALED_HOME[0]} in {SEALED_HOME[1]} (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above")
+# TESTUTILS-PROD: a fn gated on feature `test-utils` is exempt above only because no production build turns the feature on. So it must not be
+# reachable from a crate's `default` features, and no non-dev dependency may ask for it (a `[dependencies]` / `[target.*.dependencies]` entry with
+# `features = [.., "test-utils"]`).
+import tomllib
+def feature_closure(feats, start):
+    seen, todo = set(), list(start)
+    while todo:
+        f = todo.pop()
+        if f in seen: continue
+        seen.add(f); todo += [x for x in feats.get(f, []) if isinstance(x, str) and "/" not in x and not x.startswith("dep:")]
+    return seen
+def dep_tables(doc):
+    yield "dependencies", doc.get("dependencies", {}); yield "build-dependencies", doc.get("build-dependencies", {})
+    for tn, tv in doc.get("target", {}).items():
+        yield f"target.{tn}.dependencies", tv.get("dependencies", {})
+for f in subprocess.check_output(["git", "-C", tree, "ls-files", "-z"]).decode().split("\0"):
+    if not (f == "Cargo.toml" or f.endswith("/Cargo.toml")): continue
+    try: doc = tomllib.loads(rd(f))
+    except Exception: continue
+    if "test-utils" in feature_closure(doc.get("features", {}), doc.get("features", {}).get("default", [])):
+        bad.append(f"TESTUTILS-PROD {f}: feature `test-utils` is reachable from the default features: the fns the sites gate exempts as test-only would be compiled into production")
+    for tn, tbl in dep_tables(doc):
+        for dn, dv in tbl.items():
+            if isinstance(dv, dict) and "test-utils" in dv.get("features", []):
+                bad.append(f"TESTUTILS-PROD {f}: [{tn}] {dn} enables feature `test-utils` outside dev-dependencies: the test-only fns would be compiled into production")
 cnt = collections.Counter((k[0], v) for k, v in verdict.items())
 print("gate-sites: " + "; ".join(f"{fam} {sum(n for (f, _), n in cnt.items() if f == fam)} sites ({cnt[(fam,'GUARDED')]} guarded, {cnt[(fam,'OK')]} ok, {cnt[(fam,'GAP')]} gap, {cnt[(fam,'NEW')]} new)" for fam in ("effect", "failloud", "bound")))
 if tsv:
