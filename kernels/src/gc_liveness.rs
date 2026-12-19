@@ -942,6 +942,70 @@ pub proof fn lemma_a_stale_creating_head_is_reaped(age_ms: int)
 {
 }
 
+/// When a collector first saw a `Creating` head at this `(inc, ver)`: the time an EARLIER run recorded in its state file (`seen_at`), else now.
+/// The metadata store keeps no write time (DynamoDB has none), and `glidefs gc` is one run per process, so the first sight must outlive the run:
+/// a memory that dies with the process reads every head as just seen and `CREATING_REAP_MS` never passes. The shell writes the value back at the
+/// same `(inc, ver)`, so the next run reads it. Never younger than the truth (a head was written before it was first seen), so a head is reaped
+/// late and never early. Red under `mut_creating_seen_forgotten` (the first sight is always now: the in-process memory the shipped one-shot
+/// collector had, which never ages a head).
+pub open spec fn creating_first_seen_spec(seen_at: Option<u64>, now_ms: int) -> int {
+    match seen_at {
+        Some(t) => if cfg!(feature = "mut_creating_seen_forgotten") { now_ms } else { t as int },
+        None => now_ms,
+    }
+}
+
+pub fn creating_first_seen(seen_at: Option<u64>, now_ms: u64) -> (r: u64)
+    ensures
+        r as int == creating_first_seen_spec(seen_at, now_ms as int),
+{
+    match seen_at {
+        Some(t) => if cfg!(feature = "mut_creating_seen_forgotten") { now_ms } else { t },
+        None => now_ms,
+    }
+}
+
+/// How long a head has been `Creating` as the collector measures it: the time since `first_seen_ms` (a clock that stepped back reads as just seen).
+pub open spec fn creating_age_spec(first_seen_ms: int, now_ms: int) -> int {
+    if now_ms >= first_seen_ms { now_ms - first_seen_ms } else { 0 }
+}
+
+pub fn creating_age(first_seen_ms: u64, now_ms: u64) -> (r: u64)
+    ensures
+        r as int == creating_age_spec(first_seen_ms as int, now_ms as int),
+{
+    if now_ms >= first_seen_ms { now_ms - first_seen_ms } else { 0 }
+}
+
+/// Safety: a head the collector first saw at `t` is not stale before `t + CREATING_REAP_MS`: the age the reaper judges is never more than the
+/// time since a run that really saw it. Red under `mut_creating_reaped_early` (through [`creating_head_reapable_spec`]).
+pub proof fn thm_a_recorded_head_is_not_reaped_before_its_margin(t: u64, now_ms: int)
+    requires
+        now_ms < t as int + CREATING_REAP_MS as int,
+    ensures
+        !creating_head_reapable_spec(true, creating_age_spec(creating_first_seen_spec(Some(t), now_ms), now_ms)),
+{
+}
+
+/// Safety: a head with no record is first seen now, so its age is 0 and it is not reaped on first sight.
+pub proof fn thm_a_head_never_seen_is_not_reaped(now_ms: int)
+    ensures
+        creating_first_seen_spec(None, now_ms) == now_ms,
+        !creating_head_reapable_spec(true, creating_age_spec(creating_first_seen_spec(None, now_ms), now_ms)),
+{
+}
+
+/// Liveness partner (axiom: the collector keeps running and keeps its state file, so what a run records the next run reads): a head a run
+/// recorded at `t` is reaped by a run at or after `t + CREATING_REAP_MS`. Red under `mut_creating_seen_forgotten`: with the record forgotten
+/// the age is always 0 and no head is ever reaped.
+pub proof fn lemma_a_recorded_head_is_reaped_by_a_later_run(t: u64, now_ms: int)
+    requires
+        now_ms >= t as int + CREATING_REAP_MS as int,
+    ensures
+        creating_head_reapable_spec(true, creating_age_spec(creating_first_seen_spec(Some(t), now_ms), now_ms)),
+{
+}
+
 /// Where a holder's fence stamp is read: a volume's is its head, a base's is its manifest object. A bless scratch cache holds neither (it is a base
 /// writer: no head, no scratch manifest) and an unknown shape has none. Red under `mut_holder_stamp_all_heads`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2026,6 +2090,19 @@ pub proof fn lemma_a_present_pack_commits_and_an_absent_one_is_bounded(failed: u
         head_verdict_spec(true, failed) == HeadVerdict::Commit,
         !cfg!(feature = "mut_skip_post_claim_head") && failed < bound_pack_reupload() ==> head_verdict_spec(false, failed) == HeadVerdict::Reupload,
         !cfg!(feature = "mut_skip_post_claim_head") && failed >= bound_pack_reupload() ==> head_verdict_spec(false, failed) == HeadVerdict::GiveUp,
+{
+}
+
+/// The pack-id retry and the attempts kernel agree: a writer that has tried `attempt + 1` ids and found the last one claimed goes on to a fresh id
+/// exactly when [`crate::attempts::next_try`] at `failed = attempt + 1` says `Again` (`attempts::Site::PackId`, the bound production passes to
+/// `upload_verdict`). So the loop ends after `bound(PackId)` ids, whatever the collectors do: a claim on every id fails the upload loudly
+/// (`PackClaimed`, marker removed) rather than looping. Red under `mut_attempts_off_by_one` and `mut_attempts_unbounded` (through `next_spec`).
+pub proof fn lemma_a_pack_id_tries_end_at_the_bound(attempt: u32)
+    requires
+        attempt < u32::MAX,
+    ensures
+        (upload_verdict_spec(Slot::Claimed, attempt as int, crate::attempts::bound_spec(Site::PackId) as int) == UploadVerdict::FreshId)
+            == (next_spec(Site::PackId, (attempt + 1) as u32, true) is Again),
 {
 }
 

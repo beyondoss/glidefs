@@ -82,6 +82,7 @@ mut_create_takes_caller_inc	y	kernels	head_kernel
 mut_create_unclaimed	-	glidefs:a_purge_of_a_name_being_created_is_refused_and_the_create_goes_live	-
 mut_create_ungated	-	glidefs:a_create_on_a_restored_table_is_refused_with_no_write	-
 mut_creating_reaped_early	y	glidefs:a_failed_forks_forgotten_creating_head_is_reaped_once_stale	-
+mut_creating_seen_forgotten	y	glidefs:a_creating_head_first_seen_by_one_run_is_reaped_by_a_later_one	-
 mut_cut_commit_elided	y	glidefs:a_cut_commit_is_never_elided	-
 mut_commit_elided_when_not_live	y	glidefs:a_commit_of_a_creating_head_is_never_elided	-
 mut_cut_ignores_blocked_flush	claimed	glidefs:publish_flush_fails_when_the_rotation_is_blocked	GATES-1
@@ -253,6 +254,9 @@ mut_m404_is_lineage_lost	y	kernels	-
 mut_m5_today	-	kernels	-
 mut_map_ignores_inc	-	glidefs:a_stale_record_is_409_on_every_route	P6b
 mut_marker_forgets_failed	-	kernels	-
+mut_marker_put_failed_forgotten	y	glidefs:a_marker_put_that_landed_and_errored_is_taken_back	-
+mut_marker_exists_taken_back	y	glidefs:a_marker_that_already_stands_under_the_owners_key_is_held_and_left	-
+mut_sidecar_key_any_name	y	kernels	-
 mut_marker_never_reclaimed	-	kernels	-
 mut_marker_released_unnamed	-	kernels	-
 mut_marker_retired_unconfirmed	-	kernels	-

@@ -42,6 +42,20 @@ pub struct GcState {
     /// state files (without this field) still load.
     #[serde(default)]
     pub(crate) dead_layers: HashMap<String, String>,
+    /// `{prefix}/{volume}` -> when a run first saw that head `Creating` at that `(inc, ver)` (`gc_liveness::creating_first_seen`). The metadata store
+    /// keeps no write time and `glidefs gc` is one run per process, so the first sight is kept here, where the next run reads it. `#[serde(default)]`
+    /// so old state files still load.
+    #[serde(default)]
+    pub(crate) creating_seen: HashMap<String, CreatingSeen>,
+}
+
+/// The head a collector run first saw `Creating`: its incarnation (hex) and version, and the clock (ms) of the first sight. A head written since
+/// (another version) or created anew (another incarnation) is a different head and starts its age again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CreatingSeen {
+    pub(crate) inc: String,
+    pub(crate) ver: u64,
+    pub(crate) at_ms: u64,
 }
 
 /// Format a composite key for a (chunk_idx, pack_id) pair.
@@ -122,7 +136,7 @@ impl GcState {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-struct GcStateDelta {
+pub(crate) struct GcStateDelta {
     /// Packs newly seen as dead: (key, timestamp)
     newly_dead_packs: Vec<(String, String)>,
     /// Packs that became live again (were in dead state, now referenced)
@@ -135,6 +149,10 @@ struct GcStateDelta {
     revived_layers: Vec<String>,
     /// Layers successfully deleted
     deleted_layers: Vec<String>,
+    /// `Creating` heads this run saw and has not reaped: the first sight to keep (`GcState::creating_seen`).
+    creating_seen: Vec<(String, CreatingSeen)>,
+    /// `Creating` heads of the state that this run found reaped, written since, `Live`, `Purging` or gone: their record goes.
+    creating_forgotten: Vec<String>,
 }
 
 impl GcStateDelta {
@@ -145,11 +163,13 @@ impl GcStateDelta {
         self.newly_dead_layers.extend(other.newly_dead_layers);
         self.revived_layers.extend(other.revived_layers);
         self.deleted_layers.extend(other.deleted_layers);
+        self.creating_seen.extend(other.creating_seen);
+        self.creating_forgotten.extend(other.creating_forgotten);
     }
 }
 
 impl GcState {
-    fn apply_delta(&mut self, delta: GcStateDelta) {
+    pub(crate) fn apply_delta(&mut self, delta: GcStateDelta) {
         // A revived pack's mark is void; a pack marked in the same pass (restarted) takes its new timestamp.
         for key in delta.revived_packs {
             self.dead_packs.remove(&key);
@@ -168,6 +188,12 @@ impl GcState {
         }
         for digest in delta.deleted_layers {
             self.dead_layers.remove(&digest);
+        }
+        for key in delta.creating_forgotten {
+            self.creating_seen.remove(&key);
+        }
+        for (key, seen) in delta.creating_seen {
+            self.creating_seen.insert(key, seen);
         }
     }
 }
@@ -1507,7 +1533,8 @@ async fn reconcile_chunk_packs(
 
     // A fork child head left `Creating` by a failed rollback pins the packs its manifest names as a root: stale ones go before the scan.
     if !dry_run {
-        let (reaped, failed) = reap_stale_creating_heads_at(content_store, Utc::now()).await;
+        let (reaped, failed, seen) = reap_stale_creating_heads_at(content_store, state, now_ms()).await;
+        delta.merge(seen);
         stats.creating_heads_reaped += reaped;
         stats.creating_heads_failed += failed;
         let (reaped, failed) = reap_stale_base_claims_at(content_store, now_ms()).await;
@@ -2215,26 +2242,38 @@ pub(crate) async fn reap_stale_base_claims_at(content_store: &ContentStore, now_
 /// Delete every head still `Creating` after `CREATING_REAP_MS` (`gc_liveness::creating_head_reapable`: its create died or its rollback delete failed
 /// and was forgotten with its process; a live create is `Live` or rolled back in seconds). The delete is conditional on the version judged
 /// (`HeadRegister::reap_creating`). A head that cannot be read or deleted is counted and left for the next pass; it stays a root meanwhile.
-pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, now: DateTime<Utc>) -> (usize, usize) {
+///
+/// A head's age is the time since a run first saw it at this `(inc, ver)` (`gc_liveness::creating_first_seen`): the store keeps no write time, so
+/// the first sight is kept in the state file (`GcState::creating_seen`), because `glidefs gc` is one run per process and a memory that dies with
+/// it would read every head as just seen. The returned delta carries the first sights to keep and the records to drop. **Axiom** for the liveness
+/// lemma (`lemma_a_recorded_head_is_reaped_by_a_later_run`): the collector keeps running with the same state file.
+pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, state: &GcState, now_ms: u64) -> (usize, usize, GcStateDelta) {
+    let mut delta = GcStateDelta::default();
     let (mut reaped, mut failed) = (0, 0);
-    let Ok(heads) = content_store.heads() else { return (0, 0) };
+    let Ok(heads) = content_store.heads() else { return (0, 0, delta) };
     let names = match heads.names().await {
         Ok(n) => n,
         Err(e) => {
             warn!(error = %e, "the heads could not be listed to find stale Creating ones: retried next pass");
-            return (reaped, failed + 1);
+            return (reaped, failed + 1, delta);
         }
     };
-    // The metadata store keeps no write time (DynamoDB has none), so a head's age is the time since this process first read it `Creating` at this
-    // (inc, ver): never younger than the truth, so a head is reaped late and never early.
-    static FIRST_SEEN: std::sync::LazyLock<parking_lot::Mutex<HashMap<(String, u128, u64), DateTime<Utc>>>> = std::sync::LazyLock::new(Default::default);
+    let prefix = format!("{}/", content_store.base_path());
+    // The keys whose record stays: a head judged `Creating` this run and not reaped, or one this run could not read.
+    let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in names {
+        let key = format!("{prefix}{name}");
         match heads.read(&name).await {
             Ok(Some(r)) if r.head().life == crate::head::HeadLife::Creating => {
                 let (inc, ver) = (r.head().inc, r.head().ver);
-                let first = *FIRST_SEEN.lock().entry((format!("{}/{name}", content_store.base_path()), inc, ver)).or_insert(now);
-                let age_ms = (now - first).num_milliseconds().max(0) as u64;
+                let inc_hex = format!("{inc:032x}");
+                // A record of another incarnation or version is another head's: this one is first seen now.
+                let recorded = state.creating_seen.get(&key).filter(|s| s.inc == inc_hex && s.ver == ver).map(|s| s.at_ms);
+                let first = gc_liveness::creating_first_seen(recorded, now_ms);
+                let age_ms = gc_liveness::creating_age(first, now_ms);
                 if !gc_liveness::creating_head_reapable(true, age_ms) {
+                    delta.creating_seen.push((key.clone(), CreatingSeen { inc: inc_hex, ver, at_ms: first }));
+                    kept.insert(key);
                     continue;
                 }
                 match heads.reap_creating(&name, inc, ver).await {
@@ -2245,6 +2284,8 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, n
                     Ok(false) => {}
                     Err(e) => {
                         warn!(volume = %name, error = %e, "a stale Creating head could not be deleted: retried next pass");
+                        delta.creating_seen.push((key.clone(), CreatingSeen { inc: inc_hex, ver, at_ms: first }));
+                        kept.insert(key);
                         failed += 1;
                     }
                 }
@@ -2252,11 +2293,14 @@ pub(crate) async fn reap_stale_creating_heads_at(content_store: &ContentStore, n
             Ok(_) => {}
             Err(e) => {
                 warn!(volume = %name, error = %e, "a head could not be read to judge it: retried next pass");
+                kept.insert(key);
                 failed += 1;
             }
         }
     }
-    (reaped, failed)
+    // A record of this prefix whose head is no longer `Creating` (reaped, gone, `Live`, `Purging`) is dropped: the file holds heads still to age.
+    delta.creating_forgotten.extend(state.creating_seen.keys().filter(|k| k.starts_with(&prefix) && !kept.contains(*k)).cloned());
+    (reaped, failed, delta)
 }
 
 /// Every volume's manifest is its head's (`h/{h}/{vol}`, DESIGN-v5.1 s2): each head is a root, and the `chunks/` packs its manifest names are live.
@@ -4008,6 +4052,69 @@ mod tests {
         assert!(cs.clear_own_claims(&[(0, pack)], 7).await.failed.is_empty());
         let (id3, _) = cs.stream_chunk_pack(0, pack, one_block_pack(1), 4096, &owner("vm3", 1)).await.unwrap();
         assert_eq!(id3, pack);
+    }
+
+    /// `glidefs gc` is one run per process: a `Creating` head (a failed fork's child whose rollback was lost) that run 1 sees must be reaped by a run
+    /// that starts a margin later, which has only the state file to go on. Red under `mut_creating_seen_forgotten` (the shipped in-process memory:
+    /// every run reads the head as just seen, so no run reaps it and the head pins its packs for ever).
+    #[tokio::test]
+    async fn a_creating_head_first_seen_by_one_run_is_reaped_by_a_later_one() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gc-state.json");
+        let margin = gc_liveness::CREATING_REAP_MS;
+        let t0 = 5_000_000u64;
+        // Run 1: a fresh process, no state file. The head is first seen now: not reaped, recorded.
+        let mut state = GcState::load(&file).unwrap();
+        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0).await;
+        assert_eq!((reaped, failed), (0, 0), "no head is reaped on first sight");
+        state.apply_delta(delta);
+        state.save(&file).unwrap();
+        // Run 2: a margin less one millisecond later, in a new process (the state is read from the file again): too young.
+        let mut state = GcState::load(&file).unwrap();
+        assert_eq!(state.creating_seen.len(), 1, "run 1 left a record");
+        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin - 1).await;
+        assert_eq!(reaped, 0, "inside the margin the create may still be running");
+        state.apply_delta(delta);
+        state.save(&file).unwrap();
+        // Run 3: the margin has passed since run 1 first saw it: reaped, and the record goes with the head.
+        let mut state = GcState::load(&file).unwrap();
+        let (reaped, failed, delta) = reap_stale_creating_heads_at(&cs, &state, t0 + margin).await;
+        assert_eq!((reaped, failed), (1, 0), "a head recorded by an earlier run is reaped once it is a margin old");
+        state.apply_delta(delta);
+        assert!(state.creating_seen.is_empty(), "a reaped head's record is dropped");
+        assert!(cs.heads().unwrap().read("child").await.unwrap().is_none(), "the head no longer pins its packs");
+    }
+
+    /// A head written since it was recorded (another version) or created anew is another head: its age starts again, and a head that went `Live` drops its record.
+    #[tokio::test]
+    async fn a_changed_creating_head_restarts_its_age_and_a_live_one_drops_its_record() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm1");
+        let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
+        let tok = crate::block::fence::compose_token(1, 0);
+        cs.heads().unwrap().create_unheld("child", tok, crate::head::HeadLife::Creating, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
+        let margin = gc_liveness::CREATING_REAP_MS;
+        let mut state = GcState::default();
+        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000).await;
+        state.apply_delta(delta);
+        // A record that names another version of the head is not this head's: it is first seen at the later run, not reaped by the old record.
+        let key = format!("{}/child", cs.base_path());
+        state.creating_seen.get_mut(&key).unwrap().ver += 1;
+        let (reaped, _, delta) = reap_stale_creating_heads_at(&cs, &state, 1_000 + margin).await;
+        assert_eq!(reaped, 0, "a record of another version does not age this head");
+        state.apply_delta(delta);
+        assert_eq!(state.creating_seen[&key].at_ms, 1_000 + margin, "the head's age starts at the run that saw this version");
+        // A record whose head is gone is dropped.
+        state.creating_seen.insert(format!("{}/ghost", cs.base_path()), CreatingSeen { inc: "0".repeat(32), ver: 1, at_ms: 1 });
+        let (_, _, delta) = reap_stale_creating_heads_at(&cs, &state, 2_000 + margin).await;
+        state.apply_delta(delta);
+        assert!(!state.creating_seen.contains_key(&format!("{}/ghost", cs.base_path())), "a record with no head is dropped");
+        assert!(state.creating_seen.contains_key(&key), "the child's record stays");
     }
 
     /// The marker blocks the delete at grace ZERO, and goes once the manifest naming the pack is published (`delete_decision`); red under
