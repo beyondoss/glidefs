@@ -14,6 +14,22 @@ Decisions live in pure kernels (`kernels/`, proven in Verus). These gates keep t
 | `gate-unsafe.py` | an `unsafe` block/fn/impl has no `// SAFETY:` comment (above it, on its line, or first inside) beyond the per-file backlog in `unsafe-baseline.tsv`; a baseline row is stale or grew | `unsafe-baseline.tsv` |
 | `sweep-mutants.sh` (AWS) | a registered mutant leaves its test green | `mutants.tsv` |
 
+## Performer types
+
+`performer-types.txt` lists the opaque go-ahead types (`type<TAB>kernel fn<TAB>why`): an effect fn that takes one is GUARDED. A guard is the output of a decision
+over observed state, never an echo of the caller's input, so `gate-sites.py` also checks every listed type defined under `kernels/src`:
+
+* `MINT-NO-OBSERVATION`: a pub fn (no `self`) returns the type and takes no parameter: anyone can call it for a go-ahead.
+* `MINT-ECHO`: a pub fn (no `self`) returns the type bare (not `Option`/`Result`/a tuple) from a body with no `if`/`match`/`?`/loop, ignoring a seeded
+  `if cfg!(feature = ..)` mutant arm: the "decision" is its arguments. Make it return `Option`/`Result` on a check, or delist the type and list the effect rows.
+* `MINT-OUTSIDE`: a struct literal or tuple-struct call of a listed struct in another file: only the defining module builds it (a name that is also an
+  enum variant anywhere in `kernels/src` or `models/src` is skipped: text cannot tell them apart).
+* A fn that is a real identity or a lock-backed capability, not a verdict, is exempt by name in `performer-mints.txt` (`Type::fn` or `module::fn`, a reason of
+  at least 20 chars). A method that takes `self` derives from its handle and is not checked for echo.
+
+When the ratchet scans the base ref it judges the base's sites by this tree's `performer-types.txt`: delisting a type turns its old sites back to open debt, so
+their restored `gap` rows are not `GAP-GREW`.
+
 ## Rows
 
 `sites.tsv`: `family file fn kind calls status ref why`. `status gap` is tracked work: `ref` is a tracker row (`GAPS:D2` = the 12-11 audit,

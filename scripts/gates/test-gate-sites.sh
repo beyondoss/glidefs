@@ -110,6 +110,18 @@ printf 'pub struct Elsewhere;\n' > glidefs/src/types.rs
 printf 'Elsewhere\tdec::decide\tdefined outside kernels so it must not count\n' > scripts/gates/performer-types.txt
 printf 'fn perform(s: &S, d: &Elsewhere) { s.object_store.delete(&d.p).await?; }\n' > glidefs/src/q.rs
 git add -A; red "listed type defined outside kernels/src" 'NEW-SITE glidefs/src/q.rs.*store_delete'
+# mint check: a performer type a caller can mint without a decision is not a guard (#384: retired_dirs() took nothing, probe_file(pid, seq) echoed its arguments)
+mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
+mintfix 'pub fn decide(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide'
+mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
+mintfix 'pub fn decide(pid: u32) -> Tok { Tok { s: () } }'; printf 'dec::decide\tidentity of the process, not a verdict: nothing is decided by it\n' > scripts/gates/performer-mints.txt; git add -A
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a listed mint exemption must be green"; exit 1; }; echo "green ok: an exempted mint"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub fn decide(ok: bool) -> Option<Tok> { if ok { Some(Tok { s: () }) } else { None } }'; printf 'fn forge() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; git add -A
+red "a performer type built outside its defining file" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"
 # a base whose sites cannot be scanned fails closed (BAD-BASE, never a pass): its tree lists a source file whose blob is gone
