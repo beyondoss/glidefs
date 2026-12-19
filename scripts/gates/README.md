@@ -19,10 +19,22 @@ Decisions live in pure kernels (`kernels/`, proven in Verus). These gates keep t
 `performer-types.txt` lists the opaque go-ahead types (`type<TAB>kernel fn<TAB>why`): an effect fn that takes one is GUARDED. A guard is the output of a decision
 over observed state, never an echo of the caller's input, so `gate-sites.py` also checks every listed type defined under `kernels/src`:
 
+The MINT-* and SEALED-IMPL checks read the Rust syntax tree, not text: `scripts/gates/mintcheck` (a small Rust bin on `verus_syn`, which parses `verus! { }`
+bodies, built offline by `gate-sites.py`; `MINTCHECK_TARGET_DIR` moves its target dir) parses every `.rs` file, so no formatting, attribute order or file layout
+hides a mint. A call inside a mint fn resolves to a fn of the same crate (`mk()`, `Self::mk()`, `Ty::mk()`, `module::mk()`, `self.mk()`, a helper in another file)
+through any chain, and a helper that returns the type is part of the mint. A tool that does not build or a file that does not parse is red (`MINTCHECK-FAILED`, `PARSE`), never skipped.
+
 * `MINT-NO-OBSERVATION`: a pub fn (no `self`) returns the type and takes no parameter: anyone can call it for a go-ahead.
-* `MINT-ECHO`: a pub fn (no `self`) returns the type bare (not `Option`/`Result`/a tuple) from a body with no `if`/`match`/`?`/loop, ignoring a seeded
-  `if cfg!(feature = ..)` mutant arm, or whose every branch builds the same value (`if c {Tok} else {Tok}`), or an `Option`/`Result` mint whose leading `if` reads a `bool` parameter itself (`if has_map && unconfirmed == 0`; a bool handed to a decision fn, `if reapable(pack_gone, ..)`, is that fn's input and passes): a bool is a fact the caller asserts, a config flag, never an observation, so take the stat's `Seen`, a verdict enum or a count and decide over it. The "decision" is otherwise its arguments. Make it return `Option`/`Result` on a check, or delist the type and list the effect rows.
-* `MINT-TRAIT`: a trait impl for a listed type (or any trait impl whose fn returns it) other than Debug/Display/Drop/PartialEq/Eq/Hash/Ord/Serialize/Error, or a derive of Default/Deserialize: `Tok::from(x)` / `Tok::default()` builds it with no decision. Exempt as `Type::trait` / `Type::derive`.
+* `MINT-ECHO`: a pub fn (no `self`) that returns the type, directly or through helpers, with no `if`/`match`/`?`/loop/`.then` in it (a seeded
+  `if cfg!(feature = ..)` mutant arm ignored; a kernel fn that feeds a field of the value counts as its decision), whether bare or wrapped in `Option`/`Result`;
+  or whose Option/Result answer is a boolean combination of its own bool parameters (`if has && !hot {Some(T)} else {None}`, a `match` or `.then` on
+  them, a helper that is one), or whose first statement is an `if` that reads a bool parameter itself (`if has_map && unconfirmed == 0`, `if !has_map {return None}`; a bool handed to a decision fn is that fn's input and passes: a bool is a caller's fact, never an observation); or that branches on a verdict-enum parameter listed in the optional 4th column of `performer-types.txt` for the type (`match v`, `v == X`, `if let P = v`, `matches!(v, ..)`); or whose every branch builds the same value (`if c {Tok} else {Tok}`, `if c {mk()} else {mk()}`): the "decision" is its arguments.
+  Make it return `Option`/`Result` on a check, or delist the type and list the effect rows.
+* `MINT-TRAIT`: a trait impl for a listed type (or any trait impl whose fn returns it) other than Debug/Display/Drop/PartialEq/Eq/Hash/Ord/Serialize/Error, or a derive (any `#[derive]` or `cfg_attr(.., derive(..))`) of Default/Deserialize/Clone/Copy: `Tok::from(x)` / `Tok::default()` builds it with no decision. Exempt as `Type::trait` / `Type::derive`.
+* `SEALED-IMPL`: an impl of `MarkerPut` anywhere but `StoreMarkers` in `glidefs/src/oci/blob_pool.rs`, unless a seeded mutant's (`#[cfg(feature = "mut_..")]`).
+* `PERFORMER-TYPES-TEST`: the compiler is the Clone/Copy authority. `glidefs/tests/performer_types_unforgeable.rs` has one
+  `assert_not_impl_any!(path::Type: Clone, Copy)` per listed type; a listed type missing there, a line for an unlisted type, or an assertion for a type that also has a
+  `Type::derive` exemption is red. A type that cannot satisfy it (one the Stateright model keeps in its state) needs a reviewed `Type::derive` row instead, saying who takes it.
 * `MINT-OUTSIDE`: a struct literal or tuple-struct call of a listed struct in another file: only the defining module builds it (a name that is also an
   enum variant anywhere in `kernels/src` or `models/src` is skipped: text cannot tell them apart).
 * A fn that is a real identity or a lock-backed capability, not a verdict, is exempt by name in `performer-mints.txt` (`Type::fn` or `module::fn`, a reason of

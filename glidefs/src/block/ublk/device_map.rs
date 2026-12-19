@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 use glidefs_kernels::attempts::{Next, Site, next_try};
-use glidefs_kernels::device_map_kernel::{Load, SetAside, load_verdict, quarantine_of, needs_write, written_after};
+use glidefs_kernels::device_map_kernel::{Load, SetAside, load_verdict, needs_write, written_after};
 
 /// Devices that could not be taken down after their map write failed at registration (`glidefs_ublk_unregister_failures_total`): each is leaked.
 pub static UNREGISTER_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -42,19 +42,19 @@ pub(crate) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
         Err(e) => (false, Err(e.to_string())),
     };
     let verdict = load_verdict(absent, parsed.is_ok());
-    if let Some(aside) = quarantine_of(verdict) {
-        QUARANTINED.fetch_add(1, Ordering::Relaxed);
-        set_aside(path, aside, &parsed.err().unwrap_or_default())?;
-        return Ok(HashMap::new());
-    }
     match verdict {
+        Load::Quarantine(aside) => {
+            QUARANTINED.fetch_add(1, Ordering::Relaxed);
+            set_aside(path, aside, &parsed.err().unwrap_or_default())?;
+            Ok(HashMap::new())
+        }
         Load::Use => Ok(parsed.unwrap_or_default()),
-        // `Fresh`: no file. (`Quarantine` returned above.)
-        _ => Ok(HashMap::new()),
+        // `Fresh`: no file.
+        Load::Fresh => Ok(HashMap::new()),
     }
 }
 
-/// Performs the kernel's `Load::Quarantine` verdict: the unusable file is renamed to `<name>.corrupt`. Takes the go-ahead (`SetAside`, built only by `quarantine_of`) as a parameter
+/// Performs the kernel's `Load::Quarantine` verdict: the unusable file is renamed to `<name>.corrupt`. Takes the go-ahead (`SetAside`, the payload of `Load::Quarantine`, built only inside `load_verdict`) as a parameter
 /// (a listed performer type), so only a caller the kernel sent here can rename; any other verdict leaves the file alone.
 fn set_aside(path: &Path, _go: SetAside, why: &str) -> std::io::Result<()> {
     let aside = path.with_file_name(format!("{}.corrupt", file_name(path)));
