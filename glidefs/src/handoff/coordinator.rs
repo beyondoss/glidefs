@@ -145,20 +145,9 @@ impl HandoffCoordinator {
     /// predecessor lists, no more and no fewer. Returns the names that could
     /// not be adopted (empty on success).
     ///
-    /// The router was built from the node's device maps some seconds before
-    /// HELLO_ACK, while the predecessor kept creating and removing exports.
-    /// The predecessor fences the export set from HELLO, so `snapshot` is
-    /// final and this is the only reconcile there is:
-    ///
-    /// - listed, not warmed (created in the window): warm it now, from the
-    ///   head (at the listed pool) the create wrote before releasing the fence.
-    /// - warmed, not listed (removed in the window): forget it, writing
-    ///   nothing. Left in, the serve loop would register a fresh device for it.
-    /// - listed with a different size (resized in the window): forget and
-    ///   warm again at the new size.
-    ///
-    /// Everything here is local to this process, so an abort at any point
-    /// leaves the predecessor serving and nothing durable changed.
+    /// The live successor starts with an empty router. Its first WAL
+    /// opens must come after the predecessor fences the set at HELLO.
+    /// Reconciliation also handles a router with previously loaded exports.
     pub async fn adopt_snapshot(&self, snapshot: &[ExportSnapshot]) -> Vec<String> {
         use futures::stream::{self, StreamExt};
         use std::collections::HashMap;
@@ -198,7 +187,7 @@ impl HandoffCoordinator {
             .collect();
         if !to_warm.is_empty() {
             info!(count = to_warm.len(), resized = stale.len(),
-                "handoff: warming exports the predecessor gained during warming");
+                "handoff: opening exports in the fenced snapshot");
         }
 
         let router = &self.router;
@@ -206,20 +195,24 @@ impl HandoffCoordinator {
             .map(|snap| async move {
                 let attach = async {
                     let config = match router.read_definition(&snap.name, &snap.pool).await {
-                        Ok(Some(config)) => config,
+                        Ok(Some(config)) if config.name == snap.name && config.s3_prefix() == snap.pool => config,
+                        Ok(Some(_)) => {
+                            warn!(export = %snap.name, "handoff: head definition points to another export or pool");
+                            return None;
+                        }
                         Ok(None) => {
-                            warn!(export = %snap.name, "handoff: the export the predecessor gained has no head");
+                            warn!(export = %snap.name, "handoff: a listed export has no head");
                             return None;
                         }
                         Err(e) => {
-                            warn!(export = %snap.name, error = %e, "handoff: could not read the definition of an export the predecessor gained");
+                            warn!(export = %snap.name, error = %e, "handoff: could not read the definition of a listed export");
                             return None;
                         }
                     };
                     match router.create_export(config, snap.readonly, None, None).await {
                         Ok(()) => Some(()),
                         Err(e) => {
-                            warn!(export = %snap.name, error = %e, "handoff: could not attach an export the predecessor gained");
+                            warn!(export = %snap.name, error = %e, "handoff: could not attach a listed export");
                             None
                         }
                     }
@@ -237,18 +230,29 @@ impl HandoffCoordinator {
         // token the store never saw refuses the export, so the handoff aborts and the predecessor keeps serving.
         let mut failed = failed;
         for snap in snapshot {
+            if failed.contains(&snap.name) {
+                continue;
+            }
             if let Some(state) = self.router.exports_map().get(&snap.name) {
+                // The persisted definition and the loaded manifest can differ.
+                // Check the device the successor would actually serve.
+                if state.pool != snap.pool || state.handler.device_size() != snap.size_bytes || state.readonly != snap.readonly {
+                    failed.push(snap.name.clone());
+                    continue;
+                }
                 let (stored_gen, stored_lease) = {
                     let m = state.volume_manifest.read();
                     (m.generation, m.lease_revision)
                 };
                 if crate::block::fence::adopt_seed(stored_gen, stored_lease, snap.generation, snap.lease_revision) {
-                    if state.cache.seed_held_token(snap.generation, snap.lease_revision).is_err() && !failed.contains(&snap.name) {
+                    if state.cache.seed_held_token(snap.generation, snap.lease_revision).is_err() {
                         failed.push(snap.name.clone());
                     }
-                } else if !failed.contains(&snap.name) {
+                } else {
                     failed.push(snap.name.clone());
                 }
+            } else {
+                failed.push(snap.name.clone());
             }
         }
         failed
@@ -634,6 +638,21 @@ mod tests {
             generation: 0,
             lease_revision: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn empty_successor_adopts_only_listed_exports_and_requires_their_actual_size() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
+        for name in ["kept", "removed", "wrong-size"] {
+            pred.create_export(config(name, 0.01), false, None, None).await.unwrap();
+        }
+        let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
+        let coord = HandoffCoordinator::new(Arc::clone(&router));
+        let failed = coord.adopt_snapshot(&[listed("kept", 0.01), listed("wrong-size", 0.02)]).await;
+        assert_eq!(failed, ["wrong-size"]);
+        assert!(router.get_handler("kept").await.is_some());
+        assert!(router.get_handler("removed").await.is_none());
     }
 
     /// The successor warmed {kept, gone, grown@0.01}; the predecessor now lists

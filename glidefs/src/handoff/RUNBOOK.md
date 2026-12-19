@@ -24,7 +24,8 @@ Possible reasons (`AbortReason` variants in `handoff::protocol`):
 - `VersionMismatch` — predecessor and successor binaries disagree on protocol version. Indicates mixed-version deploy. Roll back the unmatched binary.
 - `NoCommonStrategy` — neither side advertises a usable cutover strategy. Currently impossible (CRH always available); would indicate a build with PIOD-only and the other side unaware.
 - `WarmingFailed` — successor's WARMING (foyer open, S3 prefetch, router build) errored. Detail string says why. Common cause: bad config file or unreachable S3.
-- `ExportMismatch` — the successor could not warm an export the predecessor lists (its head, at the pool the predecessor lists, is missing or unreadable in S3). Exports created or removed during warming are not a mismatch; the successor reconciles them.
+- `ExportMismatch` — the successor could not warm an export the predecessor lists (its head, at the pool the predecessor lists, is missing or unreadable in S3). Check the pool, name, actual device size and writer token against the predecessor.
+- `export recovery still pending on predecessor` — the predecessor is retrying a withheld export. Resolve the boot error and retry once all exports have recovered.
 - `FreezeFailed` — predecessor failed to fsync a WAL during freeze. Usually disk-error territory — check `dmesg` and SSD health.
 
 ## Symptom: `handoff complete outcome=RevivedFromFailedHandoff`
@@ -62,12 +63,22 @@ the active owner. Wait for an in-progress handoff or shutdown to finish
 before retrying. Stop writers before changing between the older single
 lock implementation and this version. Mixed-version handoff is unverified.
 
-The predecessor allows up to 30 seconds for export mutations already in
-progress to finish before it starts a successor. New create, resize and
-delete requests can wait through warmup and cutover. Inspect
-`fence_held_ms` in the handoff logs. After an abort, the predecessor
-reopens the queue. On successful cutover, check the new daemon's export
-state before retrying any interrupted request.
+## Symptom: export changes wait during handoff
+
+The successor first prepares storage and shared caches with no volume
+open. Creates, deletes and resizes remain available until HELLO. At
+HELLO the predecessor waits up to 30 seconds for active export changes
+and boot retries to finish. It then pauses checkpoints and sends the
+final export list. The successor opens the listed volumes and prefetches
+their metadata while the predecessor continues serving device I/O.
+
+New changes wait through volume recovery and cutover. Check
+`fence_held_ms` in the handoff logs. On abort or dry run, changes resume
+only after the successor exits and flushes reopen. If the child still
+holds a WAL slot and cannot be reaped, the predecessor reports
+`NotServed` and exits for supervisor recovery. After a successful
+cutover check the new daemon's export state before retrying an
+interrupted request.
 
 ## Symptom: orphan ublk devices (`/dev/ublkbN` exists but no daemon)
 
