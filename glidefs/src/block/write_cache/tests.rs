@@ -4983,15 +4983,15 @@ fn cut_hold_structure() {
 
     // The mints: exactly two, each on the line after the lock is taken; a third (the mutation's) lives behind its feature.
     let mints: Vec<usize> = prod.match_indices("CutHold::under(").map(|(i, _)| i).collect();
-    assert_eq!(mints.len(), 3, "CutHold::under must be called in snapshot_owned, flush_to_s3 and the mutation only");
-    for &i in &mints[..2] {
+    assert_eq!(mints.len(), 4, "CutHold::under must be called in snapshot_owned, flush_to_s3, close_owner and the mutation only");
+    for &i in &mints[..3] {
         let before = &prod[..i];
         let lock = before.rfind("flush_lock.lock().await").expect("a mint without a lock before it");
         assert!(before[lock..].lines().count() <= 4, "a CutHold must be minted right after the lock is taken");
         assert!(prod[i..].starts_with("CutHold::under(&_flush_guard)"), "a CutHold borrows the lock's guard");
     }
     assert!(
-        prod[..mints[2]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[2] - c < 600),
+        prod[..mints[3]].rfind("mut_owner_check_outside_lock").is_some_and(|c| mints[3] - c < 600),
         "the third mint must be the mutation's"
     );
 
@@ -5006,6 +5006,8 @@ fn cut_hold_structure() {
     }
     assert_eq!(prod.matches(".put_snapshot_owner(").count(), 1, "only put_cut_marker writes a marker");
     assert_eq!(prod.matches(".put_snapshot(").count(), 1, "only put_cut_manifest writes a cut's manifest");
+    assert_eq!(prod.matches(".put_owner_closed(").count(), 1, "only close_owner writes a closed marker");
+    assert!(prod.contains("content_store.put_owner_closed(&hold,"), "close_owner writes the closed marker under its hold");
 
     // Order inside snapshot_owned: lock, hold, owner check, flush, marker, manifest.
     let start = prod.find("pub async fn snapshot_owned").expect("snapshot_owned");
