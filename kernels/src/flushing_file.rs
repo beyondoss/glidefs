@@ -827,44 +827,61 @@ pub fn skipped_block(p: Phase, ff: Presence, c: Copy) -> (r: Skip)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rotate {
-    /// Rename the active file to the flushing path: nothing is there to overwrite.
+    /// Rename the active file to the flushing path and rewrite the rotation marker: nothing is there to overwrite and no directory change is
+    /// unsynced.
     Rotate,
     /// A flushing file exists: the rename would replace it, destroying the only copy of a claimed block's bytes.
     Refuse,
+    /// A directory change (an unlink of the last flushing file, a rename) is not yet covered by a directory fsync. A crash can lose it, and the
+    /// rotation rewrites the marker the lost state is read against (finding F1: the old flushing file beside the new marker is recopied over
+    /// acknowledged writes). Sync the directory first; if that fails the rotation does not run.
+    SyncDirFirst,
 }
 
 #[cfg(not(feature = "mut_f20_today"))]
-pub open spec fn rotate_spec(ff: Presence) -> Rotate {
+pub open spec fn rotate_spec(ff: Presence, dir_epoch: int, dir_synced_epoch: int) -> Rotate {
     match ff {
-        Presence::Absent => Rotate::Rotate,
+        Presence::Absent => if dir_epoch > dir_synced_epoch && !cfg!(feature = "mut_f1_today") { Rotate::SyncDirFirst } else { Rotate::Rotate },
         Presence::Present => Rotate::Refuse,
     }
 }
 
 /// Origin's rotation: the guard lives only in the flush that calls it, so the rename itself overwrites a flushing file.
 #[cfg(feature = "mut_f20_today")]
-pub open spec fn rotate_spec(ff: Presence) -> Rotate {
+pub open spec fn rotate_spec(ff: Presence, dir_epoch: int, dir_synced_epoch: int) -> Rotate {
     Rotate::Rotate
 }
 
 /// `ff`: whether a flushing file is held (the handle) or on disk (the path), read under the data-file write lock. Rotation renames the active
-/// file over the flushing path, so it runs only with none there.
-pub fn rotate_verdict(ff: Presence) -> (r: Rotate)
+/// file over the flushing path, so it runs only with none there. `dir_epoch` counts the directory changes made and `dir_synced_epoch` is the
+/// highest count a directory fsync covered: the marker rewrite runs only when every change is covered (`mut_f1_today` is main's behaviour
+/// before the fix: the epochs are not read).
+pub fn rotate_verdict(ff: Presence, dir_epoch: u64, dir_synced_epoch: u64) -> (r: Rotate)
     ensures
-        r == rotate_spec(ff),
+        r == rotate_spec(ff, dir_epoch as int, dir_synced_epoch as int),
 {
     match ff {
-        Presence::Absent => Rotate::Rotate,
+        Presence::Absent => if dir_epoch > dir_synced_epoch && !cfg!(feature = "mut_f1_today") { Rotate::SyncDirFirst } else { Rotate::Rotate },
         Presence::Present => if cfg!(feature = "mut_f20_today") { Rotate::Rotate } else { Rotate::Refuse },
     }
 }
 
 /// A rotation never replaces a flushing file.
-pub proof fn thm_f_a_rotation_never_overwrites_a_flushing_file(ff: Presence)
+pub proof fn thm_f_a_rotation_never_overwrites_a_flushing_file(ff: Presence, dir_epoch: int, dir_synced_epoch: int)
     requires
-        rotate_spec(ff) == Rotate::Rotate,
+        rotate_spec(ff, dir_epoch, dir_synced_epoch) == Rotate::Rotate,
     ensures
         ff == Presence::Absent,
+{
+}
+
+/// F1: a rotation, which rewrites the marker, runs only when every directory change is covered by a directory fsync: a crash then cannot leave
+/// an old flushing file (its unlink lost) beside the new marker.
+pub proof fn thm_f1_a_rotation_runs_only_with_every_directory_change_synced(ff: Presence, dir_epoch: int, dir_synced_epoch: int)
+    requires
+        rotate_spec(ff, dir_epoch, dir_synced_epoch) == Rotate::Rotate,
+    ensures
+        dir_epoch <= dir_synced_epoch,
 {
 }
 
@@ -872,7 +889,17 @@ pub proof fn thm_f_a_rotation_never_overwrites_a_flushing_file(ff: Presence)
 /// goes, so a refusal lasts only while the file does.
 pub proof fn lemma_f_a_rotation_with_no_flushing_file_goes()
     ensures
-        rotate_spec(Presence::Absent) == Rotate::Rotate,
+        rotate_spec(Presence::Absent, 0, 0) == Rotate::Rotate,
+{
+}
+
+/// Liveness of F1 (the directory fsync that succeeds covers the epoch it was asked about, `sync_cache_dir`): with every change covered and no
+/// flushing file the rotation goes, so `SyncDirFirst` lasts only until a directory fsync succeeds.
+pub proof fn lemma_f1_a_synced_directory_lets_the_rotation_go(dir_epoch: int, dir_synced_epoch: int)
+    requires
+        dir_epoch <= dir_synced_epoch,
+    ensures
+        rotate_spec(Presence::Absent, dir_epoch, dir_synced_epoch) == Rotate::Rotate,
 {
 }
 
