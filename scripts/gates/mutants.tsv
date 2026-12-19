@@ -1,6 +1,6 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 mut_a_taken_id_is_fatal	y	kernels	-
-mut_abandon_ignores_lease	-	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
+mut_abandon_ignores_lease	y	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
 mut_absent_head_reads_pending	y	kernels	-
@@ -37,7 +37,7 @@ mut_cache_loss_today	y	kernels+glidefs:a_create_retry_over_a_foreign_mark_is_ref
 mut_clear_keeps_mark	y	kernels	-
 mut_closed_gc_outside_lock	-	glidefs:test_close_owner_sweeps_closed_markers_under_the_flush_lock	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
-mut_reclaim_unjudged	-	kernels	-
+mut_reclaim_unjudged	y	kernels	-
 mut_rollback_keeps_mark	y	kernels	-
 mut_rollback_not_counted	y	kernels	-
 mut_rollback_no_fence	y	kernels+glidefs:a_rollback_fences_a_writer_live_on_another_node	-
@@ -543,6 +543,9 @@ mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot
 mut_promote_trailer_source_ignores_move	y	kernels	-
 mut_scan_heads_last	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
+mut_lease_corrupt_is_expired	-	glidefs:acquire_refuses_a_corrupt_lease_and_writes_nothing	#408 review (d)
+mut_gc_prefix_failure_aborts_run	-	glidefs:a_corrupt_lease_on_one_prefix_fails_that_prefix_and_the_others_collect	#408 review (c)
+mut_live_unconditional	-	glidefs:a_reaped_creating_head_fails_its_live_write_and_is_not_resurrected	#407 review: HeadHandle::live writes on the version it holds
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
 mut_wal_cold_takes_busy	y	models:h1_a_cold_restart_never_runs_beside_a_live_successor	-

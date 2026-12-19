@@ -2774,7 +2774,7 @@ impl ContentStore {
     /// Delete the packs a pass decided `Delete`, in bulk (S3 `DeleteObjects`, at most 1000 keys per request). `batch_keys` picks exactly the
     /// `Delete` decisions: no pack decided `Release` is ever sent. A pack already gone is gone (404 is done). Per-key outcomes: `failed` holds
     /// every key the store did not confirm gone (logged at error); the pack stays and the next pass reclaims it.
-    pub async fn delete_decided_packs(&self, decisions: &[(u32, super::pack::PackId, glidefs_kernels::gc_liveness::FinalAction)]) -> BulkDelete {
+    pub async fn delete_decided_packs(&self, decisions: &[glidefs_kernels::gc_liveness::PackVerdict]) -> BulkDelete {
         let Some(go) = Reclaim::packs(decisions) else {
             return BulkDelete::default();
         };
@@ -3436,7 +3436,8 @@ mod tests {
         }
         // `PurgeTarget` has one mint.
         let gate = include_str!("../../../kernels/src/purge_gate.rs");
-        assert_eq!(gate.matches("PurgeTarget {").count(), 4, "the struct, its impl and the two mints: purge_gate and purge_gate_in");
+        assert_eq!(gate.matches("PurgeTarget {").count(), 5, "the struct, its two impls (the Verus mints, the key accessor) and the two mints: `admit` and `admit_in`");
+        assert_eq!(gate.matches("Some(PurgeTarget {").count(), 2, "exactly two mints, each behind the grammar's answer");
         assert!(!gate.contains("derive(") || !gate[gate.find("pub struct PurgeTarget").unwrap() - 40..gate.find("pub struct PurgeTarget").unwrap()].contains("derive"));
     }
 

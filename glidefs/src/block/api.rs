@@ -3774,6 +3774,26 @@ mod tests {
         assert!(left.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1")))), "B's live manifest was purged: {left:?}");
     }
 
+    /// The unwind of an attempt whose head is already absent (it ran before, or the attempt wrote nothing) is idempotent and loud on a real
+    /// fault only: it returns `Ok`, deletes nothing, and counts no failure (`decide_unsaved`: the claim finds no manifest carrying the nonce, so
+    /// `Fenced`, `Know::No`, `unwind_purge` = `Keep`). A second unwind after a first that deleted the head is the same.
+    #[tokio::test]
+    async fn an_unwind_of_an_already_absent_head_is_ok_and_counts_no_failure() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        // An attempt that never wrote a head.
+        let never = router.begin_unsaved("vol1", "vol1", 1, 1);
+        router.unwind_failed_create("vol1", "nbd", Some(&never)).await.expect("no head: nothing to delete, not an error");
+        // An attempt whose head the first unwind deletes; the second finds it absent.
+        let a = attempt_through_seize(&router).await;
+        router.unwind_failed_create("vol1", "nbd", Some(&a)).await.expect("the first unwind deletes the head");
+        let head = format!("/{}", crate::head::key_of("vol1"));
+        assert!(!keys(&store).await.iter().any(|k| k.ends_with(&head)), "the head is gone");
+        router.unwind_failed_create("vol1", "nbd", Some(&a)).await.expect("the second unwind finds it absent and is Ok");
+        assert_eq!(router.unsaved_unwind_failures(), 0, "an absent head is no failure to count");
+    }
+
     /// The mapping a full ublk server takes to the wire: 507 `ublk_capacity`, and any other
     /// registration failure a 500. Neither is ever a 201.
     #[cfg(target_os = "linux")]
