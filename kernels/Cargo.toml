@@ -553,6 +553,8 @@ mut_h_succeeded_reopens = []
 # FINDING-1 (handoff): the successor serves from the device recovery (today) / opens its held gate without the predecessor's COMMIT.
 mut_h_succ_serves_today = []
 mut_h_succ_releases_uncommitted = []
+mut_h_succ_commit_never_opens = []
+mut_h_late_commit_silent = []
 mut_h_incomplete_revival_revived = []
 mut_h_partial_recovery_serves = []
 mut_h_unreaped_finish_ok = []
