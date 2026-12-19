@@ -955,7 +955,8 @@ async fn reconcile_layers(
             }
             if cfg!(feature = "mut_g14_today") {
                 // Origin: delete on the first read of the descriptors, no claim, no markers, no second read.
-                if let Some(go) = Reclaim::layer(digest.clone(), FinalAction::Delete) {
+                // The origin never claimed, listed no marker and read no second time: it decided on the first read alone (own claim "standing", no marker, not live, complete).
+                if let Some(go) = Reclaim::layer(digest.clone(), true, false, false, false, true) {
                     let deleted = delete_layer_subtree(object_store, db_path, &go).await?;
                     stats.layers_deleted += deleted.min(1);
                 }
@@ -985,8 +986,7 @@ async fn reconcile_layers(
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
-            let decision = gc_liveness::delete_decision(own_claim, blocking, live_now, false, true);
-            if let Some(go) = Reclaim::layer(digest.clone(), decision) {
+            if let Some(go) = Reclaim::layer(digest.clone(), own_claim, blocking, live_now, false, true) {
                 let deleted = delete_layer_subtree(object_store, db_path, &go).await?;
                 info!(layer = %digest, objects = deleted, "deleted orphaned layer");
                 stats.layers_deleted += 1;
@@ -1819,10 +1819,10 @@ async fn reconcile_chunk_packs(
             }
         }
     };
-    let mut decisions: Vec<(u32, PackId, FinalAction)> = Vec::with_capacity(claimed.len());
+    let mut decisions: Vec<gc_liveness::PackVerdict> = Vec::with_capacity(claimed.len());
     for &((chunk_idx, pack_id), own_claim, blocking) in &claimed {
         let listed = &second[&(chunk_idx, pack_id)];
-        decisions.push((chunk_idx, pack_id, gc_liveness::delete_decision(own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2)));
+        decisions.push(gc_liveness::PackVerdict::decide(chunk_idx, pack_id, own_claim, blocking, listed.in_manifest, listed.in_snapshot, complete2));
     }
     // The Delete decisions go in batches of at most `DELETE_BATCH` keys (one request each), sent one after another. The lease window is read
     // before each batch is sent (`gc_liveness::may_act`): a batch that would end after the lease expires is not sent, and every pack in it
@@ -1830,12 +1830,14 @@ async fn reconcile_chunk_packs(
     let mut deleted_keys: HashSet<(u32, PackId)> = HashSet::new();
     let mut unsettled: HashSet<(u32, PackId)> = HashSet::new();
     for batch in decisions.chunks_mut(gc_liveness::DELETE_BATCH) {
-        if batch.iter().any(|d| d.2 == FinalAction::Delete) && !gc_liveness::may_act(now_ms(), expires_ms) {
-            for d in batch.iter_mut().filter(|d| d.2 == FinalAction::Delete) {
+        let window_open = !batch.iter().any(|d| d.is_delete()) || gc_liveness::may_act(now_ms(), expires_ms);
+        for d in batch.iter_mut() {
+            if !window_open && d.is_delete() {
                 stats.claims_expired += 1;
-                warn!(chunk_idx = d.0, pack_id = d.1, "delete skipped: the collector lease would expire first");
-                d.2 = FinalAction::Release;
+                let (chunk_idx, pack_id) = d.key();
+                warn!(chunk_idx, pack_id, "delete skipped: the collector lease would expire first");
             }
+            d.within_lease(window_open);
         }
         // Exactly the packs decided `Delete` (`gc_liveness::batch_keys`), per-key results. A pack the store did not confirm gone may still be
         // deleted by a request that lands late: it is counted, logged at error, never counted as deleted, and its claim stays (below).

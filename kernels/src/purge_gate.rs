@@ -65,19 +65,44 @@ pub fn image_entry_goes(entry_pool: &[u8], entry_manifest: &[u8], pool: &[u8], n
     slices_eq(entry_pool, pool) && slices_eq(entry_manifest, name)
 }
 
-} // verus!
-
-/// A store object a purge may delete: minted only by [`purge_gate`], which refuses a pack's key. The purge's deleters take it, so none can
-/// delete an object the gate did not pass (glidefs's `purge_gate_structure` pins every `delete` in them). A private field, no derive.
+/// A store object a purge may delete: minted only by [`PurgeTarget::admit`] and [`PurgeTarget::admit_in`], each of which asks the grammar and whose
+/// `ensures` ties the target to the grammar's spec (`Some` exactly when `key_grammar` allows the key): no mint takes a verdict. The purge's deleters take
+/// it, so none can delete an object the gate did not pass (glidefs's `purge_gate_structure` pins every `delete` in them). A private field, no derive.
 pub struct PurgeTarget {
     key: String,
 }
 
 impl PurgeTarget {
-    /// The object's key.
-    pub fn key(&self) -> &str {
-        &self.key
+    /// The key this target names, as the store names it.
+    pub closed spec fn key_spec(&self) -> String {
+        self.key
     }
+
+    /// The target for `key` when the grammar allows `gk` (the bytes the grammar reads `key` as: [`grammar_key`]) under the database prefix `db`.
+    pub fn admit(db: &[u8], gk: &[u8], key: String) -> (r: Option<PurgeTarget>)
+        ensures
+            r.is_some() == crate::key_grammar::purge_allowed_spec(db@, gk@),
+            r.is_some() ==> r.unwrap().key_spec() == key,
+    {
+        if crate::key_grammar::purge_allowed(db, gk) { Some(PurgeTarget { key }) } else { None }
+    }
+
+    /// The target for `key` when the grammar reads it as an owner marker or an index entry of one incarnation (`p`: the pool prefix, `d`: the database prefix).
+    pub fn admit_in(p: &[u8], d: &[u8], key_bytes: &[u8], key: String) -> (r: Option<PurgeTarget>)
+        ensures
+            r.is_some() == crate::key_grammar::purge_inc_scope(crate::key_grammar::key_of(p@, d@, key_bytes@).fam),
+            r.is_some() ==> r.unwrap().key_spec() == key,
+    {
+        if crate::key_grammar::purge_allowed_inc(p, d, key_bytes) { Some(PurgeTarget { key }) } else { None }
+    }
+}
+
+} // verus!
+
+/// The one normalization of a key to the bytes the grammar reads: a bucket-root store's (empty `db`) unslashed key gains the leading `/` the grammar's
+/// `{db}/exports/` carries. [`purge_gate`] and [`purge_refusal`] both go through it.
+fn grammar_key(db: &str, key: &str) -> Vec<u8> {
+    if db.is_empty() && !key.starts_with('/') { format!("/{key}").into_bytes() } else { key.as_bytes().to_vec() }
 }
 
 /// The one mint: `Some` only for the keys today's deleters name (a manifest, snapshots and owner markers, a definition, an image-index and a snapshot-index entry; `db` is the store's `db_path`); every other key, an unknown one included, is refused.
@@ -86,34 +111,30 @@ impl PurgeTarget {
 /// `{db}/exports/` carries. The grammar reads such a key as `/exports/...`, so a refused family's key is refused there too and a purge key
 /// is admitted; the target keeps the key as the store names it.
 pub fn purge_gate(db: &str, key: &str) -> Option<PurgeTarget> {
-    let allowed = with_grammar_key(db, key, |k| crate::key_grammar::purge_allowed(db.as_bytes(), k));
-    if allowed { Some(PurgeTarget { key: key.to_string() }) } else { None }
+    PurgeTarget::admit(db.as_bytes(), &grammar_key(db, key), key.to_string())
 }
 
 /// [`purge_gate`] for the objects of one incarnation a purge lists (`ExportRouter::purge_s3_state`, `purge_plan::Next::DeleteIx`/`DeleteSo`): the
 /// owner markers `{base}/so/{h}/{vol}/{inc}/...` (`base` is the store's `{db}/exports/{pool}`) and the index entries `{db}/ix/{vol}/{inc}/{seq}`,
 /// as `key_grammar::purge_allowed_inc` reads them. A snapshot object, a pack or a head is refused here as in [`purge_gate`].
 pub fn purge_gate_in(db: &str, base: &str, key: &str) -> Option<PurgeTarget> {
-    if crate::key_grammar::purge_allowed_inc(base.as_bytes(), db.as_bytes(), key.as_bytes()) {
-        Some(PurgeTarget { key: key.to_string() })
-    } else {
-        None
-    }
-}
-
-/// Runs `f` on `key` as the grammar reads it: a bucket-root store's (empty `db`) unslashed key gains the leading `/` the grammar's `{db}/exports/`
-/// carries. The one place that normalization lives; [`purge_gate`] and [`purge_refusal`] both go through it.
-fn with_grammar_key<R>(db: &str, key: &str, f: impl FnOnce(&[u8]) -> R) -> R {
-    if db.is_empty() && !key.starts_with('/') { f(format!("/{key}").as_bytes()) } else { f(key.as_bytes()) }
+    PurgeTarget::admit_in(base.as_bytes(), db.as_bytes(), key.as_bytes(), key.to_string())
 }
 
 /// Why [`purge_gate`] refused `key`: a refused family's key names its family first (a pack, spill, chunk or snapshot object), else the key is
 /// outside every shape a purge deletes.
 pub fn purge_refusal(db: &str, key: &str) -> &'static str {
-    if with_grammar_key(db, key, |k| crate::key_grammar::purge_family_refused(db.as_bytes(), k)) {
+    if crate::key_grammar::purge_family_refused(db.as_bytes(), &grammar_key(db, key)) {
         "it is a key of a refused family (a pack, spill, chunk or snapshot object)"
     } else {
         "not a shape a purge deletes"
+    }
+}
+
+impl PurgeTarget {
+    /// The object's key.
+    pub fn key(&self) -> &str {
+        &self.key
     }
 }
 

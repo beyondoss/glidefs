@@ -255,6 +255,10 @@ def bool_echo(sig, body):  # an Option/Result-wrapped mint whose Some/Ok is exac
     if not m or not bools: return False
     ids = re.findall(r"[A-Za-z_]\w*", m.group(1))
     return bool(ids) and all(i in bools for i in ids) and not re.search(r"[^\w\s&|!()]", m.group(1))
+def verdict_param(sig, body, verdict_enums):  # a param whose type is a verdict enum and that the body branches on (`match v`, `v == X`, `if let P = v`, `matches!(v, ..)`): the mint echoes the caller's verdict
+    for n, ty in sig_params(sig) or []:
+        if any(w in verdict_enums for w in re.findall(r"\w+", ty)) and re.search(r"\bmatch\s+\*?\s*" + re.escape(n) + r"\b|\b" + re.escape(n) + r"\s*[!=]=|=\s*\*?" + re.escape(n) + r"\s*\{|\bmatches!\(\s*\*?" + re.escape(n) + r"\b", body): return n
+    return None
 def mint_check(read, files, PERFT):
     """A performer type is a go-ahead a DECISION made. It is not one when a pub fn can hand it out without deciding, or when code outside its
     defining file can build it. -> [message]. MINT-NO-OBSERVATION: a pub fn returning the type takes no parameter and no self. MINT-ECHO: a fn with no self returns the
@@ -263,6 +267,8 @@ def mint_check(read, files, PERFT):
     try: ex = {r[0].strip() for r in tab(read(MINTS)) if len(r) >= 2 and len(r[1].strip()) >= 20}
     except Exception: ex = set()
     out, structs, home = [], set(), {}
+    try: verdicts = {r[0].strip(): set(re.split(r"[\s,]+", r[3].strip())) - {""} for r in tab(read(PERF)) if len(r) >= 4}   # the optional 4th column of performer-types.txt: the verdict enums a mint of this type must not take as input
+    except Exception: verdicts = {}
     for f in files:
         if (f.startswith("kernels/src/") or f == CUTHOLD) and f.endswith(".rs"):
             for m in re.finditer(r"\b(struct|enum|type|union)\s+(\w+)", code(read(f))):
@@ -285,6 +291,8 @@ def mint_check(read, files, PERFT):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} from its arguments with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it return Option/Result on a check, or delist {T})")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and re.search(r"Option\s*<|Result\s*<", rt) and bool_echo(sig, drop_mutant_arms(body)):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} wrapped in Option/Result on exactly the caller's own bool parameters: the go-ahead is an echo of a caller fact, not a decision over observed state (make it check something it observed, or delist {T})")
+                elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and (hv := verdict_param(sig, drop_mutant_arms(body), verdicts.get(T, set()))):
+                    out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} by branching on `{hv}`, a verdict enum performer-types.txt lists for {T} that the caller hands in: the licence is the caller's decision, not the kernel's (take the facts the deciding fn reads and call it here)")
                 elif not re.search(r"\(\s*(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?self\b", sig) and not re.search(r"Option\s*<|Result\s*<|^\s*\(", rt) and same_value(drop_mutant_arms(body), T, {n2 for n2, _i2, _p2, s2, _b2 in kernel_fns(t) if n2 != name and re.search(r"\b" + T + r"\b", ret_type(s2))}):
                     out.append(f"MINT-ECHO {f}: pub fn {key} returns the performer type {T} and builds the same value on every branch: a branch that cannot change the answer decides nothing (make the branches differ on a check, or delist {T})")
     # a trait impl (Default, From, TryFrom, FromStr, Clone, Deserialize, ..) for a performer type, or any trait impl whose fn returns one, builds it from

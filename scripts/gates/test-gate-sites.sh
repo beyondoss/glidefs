@@ -146,6 +146,11 @@ mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { Tok { s
 mintfix 'pub fn decide(has: bool, hot: bool) -> Option<Tok> { if has && !hot { Some(Tok { s: () }) } else { None } }'; red "an Option mint that is a bool echo" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
 mintfix 'fn mk() -> Tok { Tok { s: () } } pub fn decide(ok: bool) -> Tok { if ok { mk() } else { mk() } }'; red "a mint that echoes through a helper on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { match ok { true => Tok { s: () }, false => Tok { s: () } } }'; red "a mint that builds the same value in every arm" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
+vmint() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\tV\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
+vmint 'pub enum V { Go, No } pub fn judge(n: u32) -> V { if n > 3 { V::Go } else { V::No } } pub fn decide(v: V) -> Option<Tok> { match v { V::Go => Some(Tok { s: () }), V::No => None } }'; red "an Option mint that matches a verdict handed in" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*verdict'
+vmint 'pub enum V { Go, No } pub fn judge(n: u32) -> V { if n > 3 { V::Go } else { V::No } } pub fn decide(v: V) -> Option<Tok> { if v == V::Go { Some(Tok { s: () }) } else { None } }'; red "an Option mint that compares a verdict handed in" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*verdict'
+vmint 'pub enum V { Go, No } pub fn judge(n: u32) -> V { if n > 3 { V::Go } else { V::No } } pub fn decide(n: u32) -> Option<Tok> { match judge(n) { V::Go => Some(Tok { s: () }), V::No => None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint that calls the deciding fn itself must be green"; exit 1; }; echo "green ok: a mint that decides from the facts"
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { panic!("no") } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must be green"; exit 1; }; echo "green ok: a branch that refuses"
 git checkout -q -- .; git reset -q; git clean -fdq
