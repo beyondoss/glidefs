@@ -2190,6 +2190,33 @@ pub proof fn thm_a_mark_rises_only_at_a_seize(pred: Head, ev: FreshEvent)
 {
 }
 
+/// What an admitted write leaves of the head's identity and counters: the incarnation, `ver` up by exactly one, and (the fields a caller reasons about
+/// the writer's standing from) the token and the life each event sets.
+pub proof fn thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).inc == pred.inc,
+        made_f(pred, ev).ver == pred.ver + 1,
+        ev is Seize ==> made_f(pred, ev).tok == ev->Seize_tok && made_f(pred, ev).life == pred.life,
+        (ev is Clear || ev is Resize) ==> made_f(pred, ev).tok == pred.tok && made_f(pred, ev).life == pred.life,
+        ev is Rollback ==> made_f(pred, ev).tok == pred.tok + 1 && made_f(pred, ev).life == pred.life,
+        ev is Claim ==> made_f(pred, ev).life == Life::Purging,
+{
+}
+
+/// The owner's writes: the incarnation kept, `ver` up by exactly one, a commit's token is the held one, a live makes the head `Live`.
+pub proof fn thm_an_admitted_owner_write_keeps_the_incarnation_and_sets_its_token(pred: Head, ev: OwnedEvent)
+    requires
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).inc == pred.inc,
+        made_o(pred, ev).ver == pred.ver + 1,
+        ev is Commit ==> made_o(pred, ev).tok == ev->Commit_held && made_o(pred, ev).life == pred.life,
+        ev is Live ==> made_o(pred, ev).tok == pred.tok && made_o(pred, ev).life == Life::Live,
+{
+}
+
 pub proof fn thm_an_owner_write_keeps_the_mark(pred: Head, ev: OwnedEvent)
     requires
         step_owned_spec(pred, ev) is Ok,

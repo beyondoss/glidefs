@@ -7252,6 +7252,80 @@ mod tests {
         assert_eq!(head_of(&b, "vol-seize").await.mark, marked.mark);
     }
 
+    /// A store whose head GETs find nothing until the first create-only PUT of a head arrives (a stale read: the create then loses to the head that
+    /// stands), so the router's blank create takes its `Exists` branch, the create retry's.
+    struct HidesTheHeadUntilACreate {
+        inner: object_store::memory::InMemory,
+        hidden: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for HidesTheHeadUntilACreate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HidesTheHeadUntilACreate")
+        }
+    }
+
+    impl std::fmt::Debug for HidesTheHeadUntilACreate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HidesTheHeadUntilACreate")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HidesTheHeadUntilACreate {
+        async fn put_opts(&self, location: &Path, payload: object_store::PutPayload, opts: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            if location.as_ref().contains("/h/") && matches!(opts.mode, object_store::PutMode::Create) {
+                self.hidden.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(&self, location: &Path, opts: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            if location.as_ref().contains("/h/") && self.hidden.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::NotFound { path: location.to_string(), source: "hidden".into() });
+            }
+            self.inner.get_opts(location, options).await
+        }
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+        fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// The create retry's attach (`Created::Exists` of a blank create, router.rs) decides through the verdict like every writer attach: a retry whose
+    /// create loses to a head that stands, over a mark its directory does not own, is refused `CacheLost` and the head is untouched. Red under
+    /// `mut_cache_loss_today` (main seizes it).
+    #[tokio::test]
+    async fn a_create_retry_over_a_foreign_mark_is_refused() {
+        let store = Arc::new(HidesTheHeadUntilACreate { inner: object_store::memory::InMemory::new(), hidden: std::sync::atomic::AtomicBool::new(false) });
+        let s3: Arc<dyn ObjectStore> = store.clone();
+        let (db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-retry"), false, None, None).await.unwrap();
+        let theirs = head_of(&b, "vol-retry").await;
+        assert_ne!(theirs.mark, 0);
+        store.hidden.store(true, std::sync::atomic::Ordering::SeqCst);
+        let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
+        let err = c.create_export(test_export_config("vol-retry"), false, None, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert!(!store.hidden.load(std::sync::atomic::Ordering::SeqCst), "the create lost to the head that stands (the retry's branch ran)");
+        assert_eq!(head_of(&b, "vol-retry").await, theirs, "the refusal left the head as it was");
+        assert!(c.list_exports().await.is_empty());
+    }
+
     /// Bug 23: a head is BORN with its writer mark, so the volume's first session is covered like every later one. A blank create writes, flushes and
     /// loses its cache before any drain: the next attach on an empty directory is refused `CacheLost`. Red while a create births a head with no mark.
     #[tokio::test]
