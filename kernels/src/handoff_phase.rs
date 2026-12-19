@@ -24,7 +24,7 @@
 //! `abort_verdict`, red in `handoff::predecessor::tests` too: `mut_h_serves_unreaped` (a successor told PREDS_DEAD and not reaped is reported
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
 //! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served), `mut_h_succeeded_reopens` (the predecessor reopens its flush gate after a successful handoff).
-//! `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE).
+//! `mut_h_incomplete_revival_revived` (a failed or partial revival is reported revived), `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE), `mut_h_unreaped_finish_ok` (an unreaped successor under the export-set fence is not `NotServed`).
 //! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT), `mut_h_succ_commit_never_opens` (liveness: a COMMIT never opens it; red in `lemma_a_fair_commit_then_release_reaches_a_write`), `mut_h_late_commit_silent` (a wait without COMMIT returns Ok with the gates held: silently unserved). `mut_h_succ_serves_today` is exactly origin/main before the hold: no hold, no wait, no exit (`successor::await_commit` reads nothing under it).
 
 use vstd::prelude::*;
@@ -1018,11 +1018,18 @@ pub proof fn thm_a_revival_is_served_only_when_no_device_is_missing(expected: u6
 
 /// What a revival came to: `missing` is `None` when the revival call itself failed, `Some(n)` when it returned and `n` of the `expected` devices
 /// are not served. Only a call that returned with nothing missing is a revival; a failed call and a partial one leave the daemon `NotServed`.
+#[cfg(not(feature = "mut_h_incomplete_revival_revived"))]
 pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
     match missing {
         Some(m) => if revival_complete_spec(expected, m) { Ended::Revived } else { Ended::NotServed },
         None => Ended::NotServed,
     }
+}
+
+/// Mutation: a revival that failed or left devices missing counts as revived (the gates reopen over devices nobody serves).
+#[cfg(feature = "mut_h_incomplete_revival_revived")]
+pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
+    Ended::Revived
 }
 
 /// `abort_after_freeze`'s outcome for a revival: the one decision between `RevivedFromFailedHandoff` and `NotServed`, and (via `gate_after`) whether
@@ -1031,6 +1038,9 @@ pub fn revival_ended(expected: u64, missing: Option<u64>) -> (r: Ended)
     ensures
         r == revival_ended_spec(expected, missing),
 {
+    if cfg!(feature = "mut_h_incomplete_revival_revived") {
+        return Ended::Revived;
+    }
     match missing {
         Some(m) => if revival_complete(expected, m) { Ended::Revived } else { Ended::NotServed },
         None => Ended::NotServed,
@@ -1079,15 +1089,22 @@ pub proof fn thm_a_successor_serves_only_with_every_device_recovered(missing: u6
 
 /// `finish_attempt`: whether an attempt that did not succeed ends `NotServed` after its last reap. A successor that could not be reaped while the
 /// export-set fence is held may still own a WAL slot and be replaying under a resumed export set, so the daemon must not go on serving.
+#[cfg(not(feature = "mut_h_unreaped_finish_ok"))]
 pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
     !reaped && fence_held
+}
+
+/// Mutation: an unreaped successor never makes the attempt `NotServed` (the export set resumes beside a live successor).
+#[cfg(feature = "mut_h_unreaped_finish_ok")]
+pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
+    false
 }
 
 pub fn finish_not_served(reaped: bool, fence_held: bool) -> (r: bool)
     ensures
         r == finish_not_served_spec(reaped, fence_held),
 {
-    !reaped && fence_held
+    !cfg!(feature = "mut_h_unreaped_finish_ok") && !reaped && fence_held
 }
 
 /// P.handoff.glidefs-an-unreaped-successor-under-the-fence-is-not-served: a failed reap while the export-set fence is held is `NotServed`; a

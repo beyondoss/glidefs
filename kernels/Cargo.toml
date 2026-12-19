@@ -561,7 +561,9 @@ mut_h_succ_serves_today = []
 mut_h_succ_releases_uncommitted = []
 mut_h_succ_commit_never_opens = []
 mut_h_late_commit_silent = []
+mut_h_incomplete_revival_revived = []
 mut_h_partial_recovery_serves = []
+mut_h_unreaped_finish_ok = []
 
 # `fence_kernel` sync and latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
 # Every sync stamps the writer's token, a lower one included: Verus red on `fence_kernel::thm_the_stored_token_never_falls`.
