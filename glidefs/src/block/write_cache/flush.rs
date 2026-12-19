@@ -473,7 +473,12 @@ impl WriteCache<Active> {
     /// minted for every call (`| 1`: never `0`, which means "no mark") and used only by a `Proceed`.
     pub fn attach_verdict_on(name: &str, config: &super::WriteCacheConfig, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::Verdict, u128), CacheError> {
         use glidefs_kernels::cache_loss::{Verdict, attach_verdict};
-        let verdict = attach_verdict(head.mark, config.read_attach_id()?);
+        let local = config.read_attach_id()?;
+        let mut verdict = attach_verdict(head.mark, local);
+        // `mut_attach_dir_ahead_refused`: a directory holding an id the head's clear mark never held (the persist ran, the seize's CAS did not) is a lost cache.
+        if cfg!(feature = "mut_attach_dir_ahead_refused") && head.mark == 0 && matches!(local, glidefs_kernels::cache_loss::Local::Attached(_)) {
+            verdict = Verdict::CacheLost;
+        }
         if verdict == Verdict::CacheLost {
             let err = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
             crate::failloud::record(crate::failloud::Leak::CacheLost, name, &err);
@@ -495,7 +500,8 @@ impl WriteCache<Active> {
         // refused, not seized over.
         let go = glidefs_kernels::cache_loss::attach_go(verdict, id).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
         let mark = go.mark();
-        if mark != 0 {
+        // `mut_attach_mark_not_persisted`: the seize sets the mark but the directory keeps the id it held, so a later attach finds a mark it does not own.
+        if mark != 0 && !cfg!(feature = "mut_attach_mark_not_persisted") {
             let path = self.inner.config.attach_path();
             let tmp = path.with_extension("attach.tmp");
             let mut f = std::fs::File::create(&tmp)?;

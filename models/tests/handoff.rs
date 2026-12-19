@@ -123,7 +123,7 @@ fn h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly() {
 }
 
 /// Over-approximation of production (`Cfg::commit_err_after_delivery`): the COMMIT send returns an error after the datagram was delivered.
-/// Production cannot take this step (SEQPACKET `send` queues the whole datagram or nothing, `predecessor.rs::send_one`), so the successor
+/// Production cannot take this step (named axiom E-seqpacket-atomic: SEQPACKET `send` queues the whole datagram or nothing, `predecessor.rs::send_one`), so the successor
 /// that holds COMMIT is never reaped and revived over. The model takes it anyway: the predecessor reaps and revives, the reap kills the
 /// successor before the gates reopen, so H1 and H2 hold. NOT covered: a write the successor acknowledges in the window between the delivered
 /// COMMIT and the kill (the model, like the code's `reaping` abstraction, takes no successor step once the abort began); only the atomicity of

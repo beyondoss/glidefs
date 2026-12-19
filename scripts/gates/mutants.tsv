@@ -1,6 +1,6 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 mut_a_taken_id_is_fatal	y	kernels	-
-mut_abandon_ignores_lease	-	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
+mut_abandon_ignores_lease	y	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
 mut_absent_head_reads_pending	y	kernels	-
@@ -38,7 +38,7 @@ mut_clear_keeps_mark	y	kernels	-
 mut_closed_gc_outside_lock	-	glidefs:test_close_owner_sweeps_closed_markers_under_the_flush_lock	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
 mut_drain_rank_flat	y	verus-only	a spec-fn mutant: the ranking's bound, which no Rust test sees
-mut_reclaim_unjudged	-	kernels	-
+mut_reclaim_unjudged	y	kernels	-
 mut_rollback_keeps_mark	y	kernels	-
 mut_rollback_not_counted	y	kernels	-
 mut_rollback_no_fence	y	kernels+glidefs:a_rollback_fences_a_writer_live_on_another_node	-
@@ -205,6 +205,9 @@ mut_gate_skips_pool	-	glidefs:every_name_route_refuses_a_missing_pool	P6b
 mut_gauge_reported_without_a_verdict	y	kernels	-
 mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_claim	-
 mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
+mut_gc_state_not_saved	-	glidefs:a_creating_head_is_reaped_by_the_second_of_two_one_shot_gc_runs	-
+mut_gc_creating_delta_dropped	-	glidefs:a_creating_head_is_reaped_by_the_second_of_two_one_shot_gc_runs	-
+mut_pack_append_sends	-	glidefs:append_below_a_part_touches_no_store_and_a_full_part_is_the_first_request	-
 mut_gc_claim_plain_put	-	glidefs:test_gc_refuses_a_claim_that_already_stands_under_its_token	-
 mut_gc_ignores_manifests	y	kernels	-
 mut_gc_index_failure_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
@@ -217,7 +220,7 @@ mut_h4_today	-	kernels	-
 mut_h_cutover_send_revives	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_h_never_revives	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_h_opens_before_revive	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
-mut_h_partial_revival_ok	-	kernels	-
+mut_h_partial_revival_ok	-	kernels+glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
 mut_h_serves_unreaped	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_h_succeeded_reopens	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_halt_without_fence	y	kernels	-
@@ -294,6 +297,9 @@ mut_nbd_shutdown_forgives_map_removal	y	glidefs:an_nbd_shutdown_whose_device_map
 mut_tmp_name_unswept	-	kernels	-
 mut_sweep_ignores_lease	y	kernels	-
 mut_nbd_map_removed_with_devices_up	y	glidefs:an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up	-
+mut_nbd_map_removed_unseen	y	kernels	-
+mut_tmp_own_pid_is_live	y	glidefs:a_sweep_removes_the_tmp_file_an_earlier_write_of_this_process_left	-
+mut_tmp_owner_probe_ignored	y	glidefs:a_sweep_leaves_the_tmp_file_another_live_process_holds	-
 mut_never_claims	-	kernels	-
 mut_new4_today	-	kernels	-
 mut_new7_today	-	kernels	-
@@ -539,6 +545,9 @@ mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot
 mut_promote_trailer_source_ignores_move	y	kernels	-
 mut_scan_heads_last	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
+mut_lease_corrupt_is_expired	-	glidefs:acquire_refuses_a_corrupt_lease_and_writes_nothing	#408 review (d)
+mut_gc_prefix_failure_aborts_run	-	glidefs:a_corrupt_lease_on_one_prefix_fails_that_prefix_and_the_others_collect	#408 review (c)
+mut_live_unconditional	-	glidefs:a_reaped_creating_head_fails_its_live_write_and_is_not_resurrected	#407 review: HeadHandle::live writes on the version it holds
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
 mut_wal_cold_takes_busy	y	models:h1_a_cold_restart_never_runs_beside_a_live_successor	-
@@ -548,13 +557,15 @@ mut_runspec_damaged_is_none	-	glidefs:a_damaged_runspec_fails_the_profile	-
 mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
 mut_image_entry_delete_unconditional	-	glidefs:an_image_entry_registered_after_the_purge_read_is_not_deleted	-
 mut_local_file_any	-	kernels	-
-mut_retired_dirs_include_live	-	kernels	-
-mut_retired_dir_unseen	-	kernels	-
-mut_probe_overwrites	-	kernels	-
+mut_retired_dirs_include_live	y	kernels	-
+mut_retired_dir_unseen	y	kernels	-
+mut_probe_overwrites	y	kernels	-
 mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-
 mut_nbd_queue_param_failure_silent	-	glidefs:a_refused_queue_param_write_is_counted	-
 mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-
 mut_stray_tmp_failure_silent	-	glidefs:a_stray_tmp_that_cannot_be_removed_is_counted	-
+mut_attach_mark_not_persisted	-	glidefs:a_directory_ahead_of_the_head_recovers_and_agrees	-
+mut_attach_dir_ahead_refused	-	glidefs:a_directory_ahead_of_the_head_recovers_and_agrees	-
 mut_stray_ignores_in_flight	y	glidefs:a_sweep_leaves_the_tmp_file_a_write_holds	-
 mut_pid_alive_exists_today	-	glidefs:a_pid_whose_proc_entry_cannot_be_statted_reads_alive	-
 mut_stray_ignores_other_process	y	glidefs:a_sweep_leaves_the_tmp_file_another_live_process_holds	-
@@ -563,9 +574,11 @@ mut_run_file_always_removed	y	kernels	-
 mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
 mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+models:a_failed_flush_cycle_loses_no_write	-
 mut_f1_never_rotates	y	glidefs:test_a_rotation_with_every_directory_change_synced_needs_no_directory_fsync	-
-mut_h_succ_serves_today	y	kernels+models:h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged	-
-mut_h_succ_releases_uncommitted	y	kernels+models:h2_a_successor_without_a_commit_acknowledges_no_write	-
-mut_h_succ_commit_never_opens	y	kernels	-
-mut_h_late_commit_silent	y	kernels+models:h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly	-
+mut_h_succ_serves_today	y	kernels+models:h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged+glidefs:a_wait_without_commit_fails_loudly_with_the_gates_held	-
+mut_h_succ_releases_uncommitted	y	kernels+models:h2_a_successor_without_a_commit_acknowledges_no_write+glidefs:a_wait_without_commit_fails_loudly_with_the_gates_held	-
+mut_h_succ_commit_never_opens	y	kernels+glidefs:a_commit_opens_the_gate_and_yields_the_go_ahead	-
+mut_h_late_commit_silent	y	kernels+models:h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly+glidefs:a_wait_without_commit_fails_loudly_with_the_gates_held	-
 mut_marker_put_any_key	-	glidefs:a_marker_put_cannot_write_another_owners_key	-
 mut_h_partial_recovery_serves	y	glidefs:a_takeover_that_recovered_fewer_devices_than_listed_fails+models:h3_a_partial_device_recovery_is_never_served	-
+mut_h_incomplete_revival_revived	y	glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
+mut_h_unreaped_finish_ok	y	models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-

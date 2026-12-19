@@ -162,10 +162,11 @@ fn a_writer_whose_every_pack_id_is_claimed_tries_the_bound_and_gives_up() {
 /// `mut_reclaim_unjudged` (each mint licenses whatever it is asked about).
 #[test]
 fn a_licence_to_delete_is_minted_only_on_the_kernels_verdict() {
-    use glidefs_kernels::gc_liveness::{DeleteOutcome, FinalAction, Reclaim};
-    let packs = Reclaim::packs(&[(0, 1, FinalAction::Delete), (0, 2, FinalAction::Release), (3, 4, FinalAction::Delete)]).unwrap();
+    use glidefs_kernels::gc_liveness::{DeleteOutcome, PackVerdict, Reclaim};
+    let decide = |c, p, claimed, blocking| PackVerdict::decide(c, p, claimed, blocking, false, false, true);
+    let packs = Reclaim::packs(&[decide(0, 1, true, false), decide(0, 2, true, true), decide(3, 4, true, false)]).unwrap();
     assert_eq!(packs.iter().map(|r| *r.key()).collect::<Vec<_>>(), vec![(0, 1), (3, 4)], "only the packs decided Delete");
-    assert!(Reclaim::packs(&[(0, 2, FinalAction::Release)]).is_none(), "no pack decided Delete: no licence");
+    assert!(Reclaim::packs(&[decide(0, 2, false, false)]).is_none(), "no pack decided Delete: no licence");
     assert!(Reclaim::own_claim(0, 1, DeleteOutcome::Confirmed).is_some());
     assert!(Reclaim::own_claim(0, 1, DeleteOutcome::NotSent).is_some(), "nothing was sent: the claim goes");
     assert!(Reclaim::own_claim(0, 1, DeleteOutcome::Unconfirmed).is_none(), "a DELETE that may still land keeps the claim");
@@ -176,8 +177,11 @@ fn a_licence_to_delete_is_minted_only_on_the_kernels_verdict() {
     assert!(Reclaim::stale_claim(0, 1, old, gone, now).is_some());
     assert!(Reclaim::marker("m", None, Holder::Volume, Def::Found, (1, 0), 0).is_none(), "the volume exists: its holder may yet publish");
     assert!(Reclaim::marker("m", None, Holder::Volume, Def::Absent, (1, 0), 0).is_some(), "the volume is gone");
-    assert!(Reclaim::layer("l", FinalAction::Release).is_none());
-    assert_eq!(Reclaim::layer("l", FinalAction::Delete).map(|r| *r.key()), Some("l"));
+    assert!(Reclaim::layer("l", true, true, false, false, true).is_none(), "a marker blocks");
+    assert!(Reclaim::layer("l", false, false, false, false, true).is_none(), "no claim of its own");
+    assert!(Reclaim::layer("l", true, false, true, false, true).is_none(), "a manifest names it");
+    assert!(Reclaim::layer("l", true, false, false, false, false).is_none(), "a root was unreadable");
+    assert_eq!(Reclaim::layer("l", true, false, false, false, true).map(|r| *r.key()), Some("l"));
 }
 
 /// The operator's abandon is licensed only when no collector pass can still act: a lease that has not expired by the margin refuses it (and so does

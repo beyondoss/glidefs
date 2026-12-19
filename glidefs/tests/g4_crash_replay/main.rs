@@ -4,9 +4,19 @@
 //! the S3 state at each point rebuilt from a journal of every S3 mutation. This target applies the same discipline, exhaustively, to the
 //! v5.1 METADATA operations, through the production `ExportRouter`: the store journals every mutation an operation lands
 //! ([`journal::JournalStore`]); for EVERY prefix k of that journal (k = 0..=N, so a crash before, between and after every mutation, and a
-//! reply lost after any of them) a fresh node (new cache dir, no local state) starts on the state at k, checks what a reader may see, and
-//! RETRIES the operation as the caller would. The retry must complete (or be refused for the reason the first run was refused), leave
-//! nothing owed, and a second retry must change nothing.
+//! reply lost after any of them) a fresh node (a new process over the cache directory the crash left, see below) starts on the state at k,
+//! checks what a reader may see, and RETRIES the operation as the caller would. The retry must complete (or be refused for the reason the
+//! first run was refused), leave nothing owed, and a second retry must change nothing.
+//!
+//! The cache directory is part of every crash state (the process dies, the directory survives), so each prefix is replayed against both
+//! states the directory can be in against the head's writer mark ([`Dir`]):
+//! * `Owns`: the directory holds the id the head's mark names (the attach persisted it before the seize's CAS, and the CAS landed).
+//! * `Ahead` ("dir ahead of head"): a detach had cleared the head's mark and the next attach persisted a fresh id (`WriteCache::persist_attach_id`)
+//!   but died before the seize's CAS set it, so the directory holds an id the head never held. Recovery must proceed (no `CacheLost`: a clear
+//!   mark means no unpublished writes), and must leave the directory and the head agreeing, so a LATER attach does not trip on a stale id
+//!   ([`dir_and_head_agree`]). A directory with no id over a marked head is a lost cache, which the mark refuses (`CacheLost`, bug 22): the
+//!   router's cache-loss tests cover that refusal, not this harness. The create's own window (id persisted, the create's CAS not landed) is
+//!   not an operation here: the volume's create is the setup, before the journal begins.
 //!
 //! A crash between two await points that issue no mutation is the state of the last mutation before it, so replaying every prefix covers
 //! every await point that can change what S3 holds. What this does not cover: a crash that tears a single PUT (S3 PUTs are atomic), the
@@ -326,6 +336,52 @@ async fn recover(op: Op, b: &ExportRouter, store: &Arc<dyn ObjectStore>, fx: &Fi
     }
 }
 
+/// How the cache directory stands against the head's writer mark when the process died (see the module doc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dir {
+    Owns,
+    Ahead,
+}
+
+/// The attach id the dead process persisted without its seize landing: never the id the head held.
+fn ahead_id(k: usize) -> u128 {
+    0xA11E_AD00_0000_0000_0000_0000_0000_0000u128 | ((k as u128) << 1) | 1
+}
+
+/// The store at prefix `k` with the head's writer mark cleared, as a detach (`HeadHandle::clear_mark`) leaves it. `None` when the head cannot be in
+/// that state at this prefix (no head, or a purge's claim holds it): no such crash state exists, so none is replayed.
+async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Option<()> {
+    let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(state), &format!("test/exports/{VOL}"));
+    let heads = cs.heads().ok()?;
+    let r = heads.read(VOL).await.ok()??;
+    if r.head().mark == 0 {
+        return None;
+    }
+    let tok = r.head().tok;
+    // A seize that sets no mark: `Replay`'s go-ahead carries mark 0 (`cache_loss::mark_to_set`), the shape a detach's re-attach takes.
+    let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+    let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.ok()?;
+    handle.clear_mark(tok).await.ok()?;
+    Some(())
+}
+
+/// After recovery the directory's attach id and the head's mark agree: the verdict a LATER attach reaches (`cache_loss::attach_verdict`) is never
+/// `CacheLost`. A stale id left in the directory over a mark that is not it would refuse the volume's next attach.
+async fn dir_and_head_agree(dir: &TempDir, state: &Arc<dyn ObjectStore>) -> Check {
+    use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict};
+    let cs = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(state), &format!("test/exports/{VOL}"));
+    let mark = match cs.heads().map_err(|e| e.to_string())?.read(VOL).await.map_err(|e| e.to_string())? {
+        Some(r) => r.head().mark,
+        None => return Ok(()),
+    };
+    let local = match std::fs::read(dir.path().join(format!("{VOL}.attach"))) {
+        Ok(b) => Local::Attached(u128::from_le_bytes(b.as_slice().try_into().map_err(|_| "the attach file is not 16 bytes".to_string())?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Local::Absent,
+        Err(e) => return Err(e.to_string()),
+    };
+    ensure(attach_verdict(mark, local) != Verdict::CacheLost, || format!("a later attach is refused: the head's mark is {mark:#x}, the directory holds {local:?}"))
+}
+
 /// Replay `op` at every prefix of its journal. Returns the number of crash states checked.
 async fn replay(op: Op) -> usize {
     let store = JournalStore::new();
@@ -340,29 +396,49 @@ async fn replay(op: Op) -> usize {
     assert!(n > 0, "{op:?}: the operation landed no mutation: nothing to replay");
     let trail = store.trail().await;
     let mut bad = Vec::new();
+    let (mut checked, mut ahead) = (0, 0);
     for k in 0..=n {
-        let state = store.state_at(k).await;
-        let dir_b = TempDir::new().unwrap();
-        // The crash is the process's, not the node's: the cache directory survives it, and the attach id it holds is the head's writer mark whenever the
-        // head has one, because the process persisted the id (fsync'd, renamed, directory synced) BEFORE the CAS that set it (`WriteCache::persist_attach_id`,
-        // pinned by the router's `a_blank_create_births_a_head_with_the_writer_mark` and `a_fresh_cache_over_an_undrained_head...`). A recovery on an EMPTY
-        // directory would be a lost cache, which the mark refuses (`CacheLost`, bug 22): another crash, covered by the router's cache-loss tests.
-        let state: Arc<dyn ObjectStore> = state;
-        let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
-        // Every volume the operation made or touched: the source, and the fork's child (born with its writer's mark, bug 26).
-        for name in [VOL, "child"] {
-            if let Some(r) = heads_at_k.heads().unwrap().read(name).await.unwrap().filter(|r| r.head().mark != 0) {
-                std::fs::write(dir_b.path().join(format!("{name}.attach")), r.head().mark.to_le_bytes()).unwrap();
+        for dir_state in [Dir::Owns, Dir::Ahead] {
+            let state = store.state_at(k).await;
+            let dir_b = TempDir::new().unwrap();
+            // The crash is the process's, not the node's: the cache directory survives it. The attach id it holds is the head's writer mark whenever
+            // the head has one, because the process persisted the id (fsync'd, renamed, directory synced) BEFORE the CAS that set it
+            // (`WriteCache::persist_attach_id`, pinned by the router's `a_blank_create_births_a_head_with_the_writer_mark` and
+            // `a_fresh_cache_over_an_undrained_head...`). A recovery on an EMPTY directory would be a lost cache, which the mark refuses
+            // (`CacheLost`, bug 22): another crash, covered by the router's cache-loss tests. `Dir::Ahead` is the other window: see the module doc.
+            let state: Arc<dyn ObjectStore> = state;
+            if dir_state == Dir::Ahead {
+                if with_mark_cleared(&state).await.is_none() {
+                    continue;
+                }
+                std::fs::write(dir_b.path().join(format!("{VOL}.attach")), ahead_id(k).to_le_bytes()).unwrap();
+                ahead += 1;
+            } else {
+                let heads_at_k = glidefs::block::content_store::ContentStore::new_for_test(Arc::clone(&state), &format!("test/exports/{VOL}"));
+                // Every volume the operation made or touched: the source, and the fork's child (born with its writer's mark, bug 26).
+                for name in [VOL, "child"] {
+                    if let Some(r) = heads_at_k.heads().unwrap().read(name).await.unwrap().filter(|r| r.head().mark != 0) {
+                        std::fs::write(dir_b.path().join(format!("{name}.attach")), r.head().mark.to_le_bytes()).unwrap();
+                    }
+                }
+            }
+            checked += 1;
+            let b = node(&dir_b, Arc::clone(&state)).await;
+            let result = match recover(op, &b, &state, &fx, k, n).await {
+                Ok(()) => dir_and_head_agree(&dir_b, &state).await,
+                e => e,
+            };
+            if let Err(e) = result {
+                let after = if k == 0 { "before any mutation".to_string() } else { format!("after {}", trail[k - 1]) };
+                bad.push(format!("  prefix {k}/{n} ({after}), directory {dir_state:?}: {e}"));
             }
         }
-        let b = node(&dir_b, Arc::clone(&state)).await;
-        if let Err(e) = recover(op, &b, &state, &fx, k, n).await {
-            let after = if k == 0 { "before any mutation".to_string() } else { format!("after {}", trail[k - 1]) };
-            bad.push(format!("  prefix {k}/{n} ({after}): {e}"));
-        }
     }
-    assert!(bad.is_empty(), "{op:?}: {} of {} crash states failed:\n{}", bad.len(), n + 1, bad.join("\n"));
-    n + 1
+    // The ahead state exists at every prefix whose head is live and marked: an op that never has one would be replaying nothing of it.
+    assert!(ahead > 0 || matches!(op, Op::Purge), "{op:?}: no prefix had a head whose mark could be cleared: the dir-ahead state was never replayed");
+    assert!(bad.is_empty(), "{op:?}: {} of {} crash states failed:\n{}", bad.len(), checked, bad.join("\n"));
+    eprintln!("{op:?}: {checked} states ({} prefixes; {ahead} with the directory ahead of the head)", n + 1);
+    checked
 }
 
 macro_rules! replays {
@@ -383,6 +459,16 @@ replays! {
     flush_commit_replays_at_every_prefix: Op::FlushCommit,
     resize_replays_at_every_prefix: Op::Resize,
     purge_replays_at_every_prefix: Op::Purge,
+}
+
+/// The directory-ahead-of-head state ([`Dir::Ahead`]) on its own, over the attach op's whole journal: recovery proceeds with no `CacheLost` and leaves the
+/// directory and the head in agreement. Red under `mut_attach_dir_ahead_refused` (a directory ahead of a clear mark is refused as a lost cache) and
+/// `mut_attach_mark_not_persisted` (the seize sets a mark the directory never gets, so the next attach trips on the stale id). Every `replays!` test
+/// above runs the same state; this one names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_directory_ahead_of_the_head_recovers_and_agrees() {
+    let n = replay(Op::Attach).await;
+    eprintln!("a_directory_ahead_of_the_head_recovers_and_agrees: {n} crash states replayed");
 }
 
 /// The table covers every op: adding an `Op` without a replay is a compile error in `drive`/`recover`; this keeps the count honest.

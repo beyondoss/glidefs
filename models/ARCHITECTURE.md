@@ -23,7 +23,7 @@ production runs, not a copy of it.
 | P3 | at most one live writer per fence token |
 | P4 | a pack nothing names, holds, or marks is never named again |
 | P5 | etags per key and the store's version count only grow |
-| P6 | a `Creating` head inside the reap margin is never reaped |
+| P6 | a `Creating` head inside the reap margin is never reaped (the margin is the axiom `create_within_margin`: a live create finishes or abandons within `CREATING_REAP_MS` of the collector's first sight, collector clocks within `REAP_MARGIN_MS`; safety does not rest on it: a reaped create fails at its conditional `Live` write, `v51::slow_fork_reaped`) |
 | P7 | (v5.1) no two cuts of one volume name the same snapshot seq; the seq is `head_kernel::cut_slot` of the W-cut's published and the node's WAL counter |
 | P8 | (v5.1) a cut's seq is above every earlier cut's of its volume, across a relocation (a fresh WAL counter) and a crashed cut that is cut again |
 | P9 | (v5.1, DynamoDB) a wake read answers LineageLost for a spilled manifest only when the head read after the `m/` answered 404 still names that `m/` (`ddb_meta::after_404`; a lost re-read is unavailable, never lost) |
@@ -87,6 +87,8 @@ prefix (`flushing_file` is modelled in Verus); a replay that returns a short vie
 `takeover_verdict` is unreachable here: the successor warms after the snapshot, so its replay is never behind it; `mut_n10_ignores_replay_seq`
 stays green); `freeze_verdict`'s FLUSH (`mut_h4_today`: its promise is durability across a power loss for writes the guest never
 FLUSHed, which the contract does not owe).
+
+Two named environment axioms back the successor's hold. **E-seqpacket-atomic**: a `send` on a connected `SOCK_SEQPACKET` queues the whole datagram or nothing (`Ok` or `Err` with nothing queued), so no acknowledgement by the successor lands in the window between a delivered COMMIT and the predecessor's kill; the model's `commit_err_after_delivery` takes the impossible send-error-after-delivery step and shows H1 and H2 hold, and does NOT cover that window. **FA-commit-delivered**: while the successor waits, it lives and the predecessor does not revive (`steady`), and the COMMIT, once ALIVE arrived, is sent, delivered and received (`fair_commit`); it is a `requires` of the Verus liveness partner `handoff_phase::lemma_a_fair_commit_then_release_reaches_a_write` (a run over the environment's events, ranking `succ_rank`), and the model's `Commit`/`SRelease`/`SWrite` steps are those events (H3 states the other branch: a wait that ends without COMMIT fails loudly).
 
 The handoff tests run depth-first (`spawn_dfs`, 8 threads). H3 is a real `eventually` under the named fairness axiom **FA-wait-ends**: every wait
 ends (a timeout or an EOF is always enabled for a waiting actor, a failed reap is reported, a daemon's every `Err` return is `SExit`). Every

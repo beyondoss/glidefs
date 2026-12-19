@@ -478,6 +478,9 @@ mut_stray_ignores_in_flight = []
 mut_stray_ignores_other_process = []
 mut_nbd_shutdown_forgives_map_removal = []
 mut_nbd_map_removed_with_devices_up = []
+mut_nbd_map_removed_unseen = []
+mut_tmp_own_pid_is_live = []
+mut_tmp_owner_probe_ignored = []
 mut_tmp_name_unswept = []
 mut_sweep_ignores_lease = []
 # nbd_queue: the scheduler is not in the tuning set: glidefs `nbd::tests::an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler`.
@@ -561,7 +564,9 @@ mut_h_succ_serves_today = []
 mut_h_succ_releases_uncommitted = []
 mut_h_succ_commit_never_opens = []
 mut_h_late_commit_silent = []
+mut_h_incomplete_revival_revived = []
 mut_h_partial_recovery_serves = []
+mut_h_unreaped_finish_ok = []
 
 # `fence_kernel` sync and latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
 # Every sync stamps the writer's token, a lower one included: Verus red on `fence_kernel::thm_the_stored_token_never_falls`.

@@ -977,8 +977,14 @@ pub fn creating_age(first_seen_ms: u64, now_ms: u64) -> (r: u64)
     if now_ms >= first_seen_ms { now_ms - first_seen_ms } else { 0 }
 }
 
-/// Safety: a head the collector first saw at `t` is not stale before `t + CREATING_REAP_MS`: the age the reaper judges is never more than the
-/// time since a run that really saw it. Red under `mut_creating_reaped_early` (through [`creating_head_reapable_spec`]).
+/// What this ensures, and no more: measured on the collector's own clock, a head first seen at `t` is not judged stale before `t + CREATING_REAP_MS`
+/// (the age judged is the time since the recorded sight, never more). It says nothing about the create: whether a LIVE create is done by then is the
+/// environment axiom `create_within_margin` (a live create goes `Live` or is rolled back within `CREATING_REAP_MS` of the collector's first sight,
+/// and the clock of the collector that reaps reads no more than `REAP_MARGIN_MS` ahead of the one that first saw the head). **Safety does not rest
+/// on that axiom**: a create whose head is reaped fails at its `Live` write (`HeadHandle::live`, a PUT conditional on the head's etag: the head is gone,
+/// `NotFound`/`Gone`) and rolls back, so it never commits and no root names its packs (model `v51::slow_fork_reaped`, `models/tests/gc_reap_scratch.rs`).
+/// The axiom only keeps that visible failure from happening to a create that was merely slow. Red under `mut_creating_reaped_early` (through
+/// [`creating_head_reapable_spec`]).
 pub proof fn thm_a_recorded_head_is_not_reaped_before_its_margin(t: u64, now_ms: int)
     requires
         now_ms < t as int + CREATING_REAP_MS as int,
@@ -2275,24 +2281,41 @@ impl Marked {
 // (`stale_claim_reapable`), pending-publish marker (`marker_reclaimable_at`), layer subtree (`delete_decision`).
 // ---------------------------------------------------------------------------------------------------------------------------------
 
+verus! {
+
 /// The licence to delete the object `key` names: built only by the mint fns below, each from the kernel's verdict on that key (a private
 /// field, no `Clone`/`Copy`: a licence is spent by the delete it was minted for). `K` is whatever names the object to the performer: a
 /// `(chunk, pack)`, a `(chunk, pack, token)`, a marker's path.
 ///
+/// No mint takes a verdict: each takes the FACTS its deciding fn reads (or, for a pack, the [`PackVerdict`] only [`PackVerdict::decide`] makes),
+/// calls the deciding fn itself, and its `ensures` ties the licence to that fn's spec (`Some` exactly when the spec says delete). So a licence
+/// comes only from the decision, and `mut_reclaim_unjudged` (every mint licenses its key whatever the decision) fails Verus.
+///
 /// Mutation `mut_reclaim_unjudged`: every mint licenses its key whatever the verdict (`kernels/tests/gc_claims.rs`).
-#[derive(Debug)]
 pub struct Reclaim<K> {
     key: K,
 }
 
 impl<K> Reclaim<K> {
     /// The object this licence names.
-    pub fn key(&self) -> &K {
+    pub closed spec fn key_spec(&self) -> K {
+        self.key
+    }
+
+    /// The object this licence names.
+    pub fn key(&self) -> (k: &K)
+        ensures
+            *k == self.key_spec(),
+    {
         &self.key
     }
 
     /// The licence to delete the pending-publish marker `key`: only when its holder cannot publish ([`marker_reclaimable_at`]).
-    pub fn marker(key: K, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: u64) -> Option<Reclaim<K>> {
+    pub fn marker(key: K, stamp: Option<(u64, u64)>, holder: Holder, def: Def, token: (u64, u64), now_ms: u64) -> (r: Option<Reclaim<K>>)
+        ensures
+            r.is_some() == marker_reclaimable_at_spec(stamp, holder, def, token, now_ms as int),
+            r.is_some() ==> r.unwrap().key_spec() == key,
+    {
         if cfg!(feature = "mut_reclaim_unjudged") || marker_reclaimable_at(stamp, holder, def, token, now_ms) {
             Some(Reclaim { key })
         } else {
@@ -2300,29 +2323,140 @@ impl<K> Reclaim<K> {
         }
     }
 
-    /// The licence to delete the layer subtree `key`: only when the pass decided `Delete` ([`delete_decision`]).
-    pub fn layer(key: K, decision: FinalAction) -> Option<Reclaim<K>> {
-        match decision {
-            FinalAction::Delete => Some(Reclaim { key }),
-            FinalAction::Release if cfg!(feature = "mut_reclaim_unjudged") => Some(Reclaim { key }),
-            FinalAction::Release => None,
+    /// The licence to delete the layer subtree `key`: only when the pass's second look decides `Delete` ([`delete_decision`] over the facts it read:
+    /// its own claim stands, no marker blocks, no root names the layer, every root was read). The decision is made here, from the facts.
+    pub fn layer(key: K, claimed: bool, blocking: bool, in_manifest: bool, in_snapshot: bool, complete: bool) -> (r: Option<Reclaim<K>>)
+        ensures
+            r.is_some() == (delete_decision_spec(claimed, blocking, in_manifest, in_snapshot, complete) == FinalAction::Delete),
+            r.is_some() ==> r.unwrap().key_spec() == key,
+    {
+        let d = delete_decision(claimed, blocking, in_manifest, in_snapshot, complete);
+        if cfg!(feature = "mut_reclaim_unjudged") || match d { FinalAction::Delete => true, FinalAction::Release => false } {
+            Some(Reclaim { key })
+        } else {
+            None
         }
     }
 }
 
+/// One pack's final decision of a pass, made only by [`PackVerdict::decide`] (the facts of its second look go to [`delete_decision`]) and narrowed
+/// only by [`PackVerdict::within_lease`] (a Delete the lease window does not cover is released). Private fields, no `Clone`/`Copy`: a caller cannot
+/// write a `Delete` in. [`Reclaim::packs`] turns a pass's verdicts into licences.
+pub struct PackVerdict {
+    chunk: u32,
+    pack: u64,
+    action: FinalAction,
+}
+
+impl PackVerdict {
+    pub closed spec fn tuple_spec(&self) -> (u32, u64, FinalAction) {
+        (self.chunk, self.pack, self.action)
+    }
+
+    /// The pack `(chunk, pack)`'s decision from the facts of the second look ([`delete_decision`]).
+    pub fn decide(chunk: u32, pack: u64, claimed: bool, blocking: bool, in_manifest: bool, in_snapshot: bool, complete: bool) -> (v: PackVerdict)
+        ensures
+            v.tuple_spec() == (chunk, pack, delete_decision_spec(claimed, blocking, in_manifest, in_snapshot, complete)),
+    {
+        PackVerdict { chunk, pack, action: delete_decision(claimed, blocking, in_manifest, in_snapshot, complete) }
+    }
+
+    /// The lease window (`may_act`): a Delete the window does not cover is released (nothing is sent); a Release stays one. Only ever narrows.
+    pub fn within_lease(&mut self, may_act: bool)
+        ensures
+            final(self).tuple_spec().0 == old(self).tuple_spec().0,
+            final(self).tuple_spec().1 == old(self).tuple_spec().1,
+            final(self).tuple_spec().2 == (if may_act { old(self).tuple_spec().2 } else { FinalAction::Release }),
+    {
+        if !may_act {
+            self.action = FinalAction::Release;
+        }
+    }
+
+    /// Whether this pack is decided `Delete`.
+    pub fn is_delete(&self) -> (b: bool)
+        ensures
+            b == (self.tuple_spec().2 == FinalAction::Delete),
+    {
+        match self.action { FinalAction::Delete => true, FinalAction::Release => false }
+    }
+
+    /// The pack's `(chunk, pack)`.
+    pub fn key(&self) -> (k: (u32, u64))
+        ensures
+            k == (self.tuple_spec().0, self.tuple_spec().1),
+    {
+        (self.chunk, self.pack)
+    }
+
+    fn tuple(&self) -> (t: (u32, u64, FinalAction))
+        ensures
+            t == self.tuple_spec(),
+    {
+        (self.chunk, self.pack, if cfg!(feature = "mut_reclaim_unjudged") { FinalAction::Delete } else { self.action })
+    }
+}
+
+/// The verdicts as the `(chunk, pack, decision)` triples [`batch_keys`] reads.
+pub open spec fn tuples_spec(vs: Seq<PackVerdict>) -> Seq<(u32, u64, FinalAction)> {
+    vs.map_values(|v: PackVerdict| v.tuple_spec())
+}
+
 impl Reclaim<(u32, u64)> {
-    /// The licences to delete the packs of a pass's final decisions: exactly the packs decided `Delete` ([`batch_keys`]); `None` when none is.
-    pub fn packs(decisions: &[(u32, u64, FinalAction)]) -> Option<Vec<Reclaim<(u32, u64)>>> {
-        let keys: Vec<(u32, u64)> = if cfg!(feature = "mut_reclaim_unjudged") { decisions.iter().map(|&(c, p, _)| (c, p)).collect() } else { batch_keys(decisions) };
-        if keys.is_empty() { None } else { Some(keys.into_iter().map(|key| Reclaim { key }).collect()) }
+    /// The licences to delete the packs of a pass's final decisions: exactly the packs decided `Delete` ([`batch_keys`]), in order; `None` when none is.
+    pub fn packs(verdicts: &[PackVerdict]) -> (r: Option<Vec<Reclaim<(u32, u64)>>>)
+        ensures
+            r.is_some() == (delete_keys_spec(tuples_spec(verdicts@)).len() > 0),
+            r.is_some() ==> r.unwrap()@.len() == delete_keys_spec(tuples_spec(verdicts@)).len(),
+            r.is_some() ==> forall|k: int| 0 <= k < r.unwrap()@.len() ==> #[trigger] r.unwrap()@[k].key_spec() == delete_keys_spec(tuples_spec(verdicts@))[k],
+    {
+        let mut ds: Vec<(u32, u64, FinalAction)> = Vec::new();
+        let mut i: usize = 0;
+        while i < verdicts.len()
+            invariant
+                0 <= i <= verdicts.len(),
+                ds@ == tuples_spec(verdicts@.take(i as int)),
+            decreases verdicts.len() - i,
+        {
+            proof {
+                assert(verdicts@.take(i as int + 1).drop_last() =~= verdicts@.take(i as int));
+                assert(tuples_spec(verdicts@.take(i as int + 1)) =~= tuples_spec(verdicts@.take(i as int)).push(verdicts@[i as int].tuple_spec()));
+            }
+            ds.push(verdicts[i].tuple());
+            i += 1;
+        }
+        assert(verdicts@.take(verdicts.len() as int) =~= verdicts@);
+        let keys = batch_keys(&ds);
+        let mut out: Vec<Reclaim<(u32, u64)>> = Vec::new();
+        let mut j: usize = 0;
+        while j < keys.len()
+            invariant
+                0 <= j <= keys.len(),
+                out@.len() == j,
+                forall|k: int| 0 <= k < j ==> #[trigger] out@[k].key_spec() == keys@[k],
+            decreases keys.len() - j,
+        {
+            out.push(Reclaim { key: keys[j] });
+            j += 1;
+        }
+        if out.len() == 0 {
+            None
+        } else {
+            Some(out)
+        }
     }
 
     /// The licence to delete the collector's own claim on pack (`chunk`, `pack`): only when no DELETE of the pack can still apply ([`claim_fate`]).
-    pub fn own_claim(chunk: u32, pack: u64, outcome: DeleteOutcome) -> Option<Reclaim<(u32, u64)>> {
-        match claim_fate(outcome) {
-            ClaimFate::Clear => Some(Reclaim { key: (chunk, pack) }),
-            ClaimFate::Keep if cfg!(feature = "mut_reclaim_unjudged") => Some(Reclaim { key: (chunk, pack) }),
-            ClaimFate::Keep => None,
+    pub fn own_claim(chunk: u32, pack: u64, outcome: DeleteOutcome) -> (r: Option<Reclaim<(u32, u64)>>)
+        ensures
+            r.is_some() == (claim_fate_spec(outcome) == ClaimFate::Clear),
+            r.is_some() ==> r.unwrap().key_spec() == (chunk, pack),
+    {
+        let fate = claim_fate(outcome);
+        if cfg!(feature = "mut_reclaim_unjudged") || match fate { ClaimFate::Clear => true, ClaimFate::Keep => false } {
+            Some(Reclaim { key: (chunk, pack) })
+        } else {
+            None
         }
     }
 }
@@ -2330,7 +2464,11 @@ impl Reclaim<(u32, u64)> {
 impl Reclaim<(u32, u64, u64)> {
     /// The licence to delete the claim `token` left on pack (`chunk`, `pack`) by an earlier pass: only when the pack is gone and that pass can no
     /// longer act ([`stale_claim_reapable`]).
-    pub fn stale_claim(chunk: u32, pack: u64, token: u64, pack_gone: bool, now_ms: u64) -> Option<Reclaim<(u32, u64, u64)>> {
+    pub fn stale_claim(chunk: u32, pack: u64, token: u64, pack_gone: bool, now_ms: u64) -> (r: Option<Reclaim<(u32, u64, u64)>>)
+        ensures
+            r.is_some() == stale_claim_reapable_spec(pack_gone, token as int, now_ms as int),
+            r.is_some() ==> r.unwrap().key_spec() == (chunk, pack, token),
+    {
         if cfg!(feature = "mut_reclaim_unjudged") || stale_claim_reapable(pack_gone, token, now_ms) {
             Some(Reclaim { key: (chunk, pack, token) })
         } else {
@@ -2343,22 +2481,70 @@ impl Reclaim<(u32, u64, u64)> {
 /// layer claims a crashed collector left and the markers a bless held (the operator asserts no bless runs: the base's claim goes first, by `If-Match`,
 /// so a late base PUT is refused); a collector pass running beside it could judge a pack against a marker that is no longer there. The
 /// operator's other assertion is checked rather than trusted: [`Quiet::after_leases`] is `Some` only when every lease the store holds is past
-/// its expiry by [`REAP_MARGIN_MS`] (`lone_lease_reapable`: no step starts after `expires - CLAIM_BUDGET_MS`). Built only there (a private field,
-/// no `Clone`/`Copy`).
+/// its expiry by [`REAP_MARGIN_MS`] (`lone_lease_reapable`: no step starts after `expires - CLAIM_BUDGET_MS`), as of the clock it is given: the abandon
+/// mints a fresh one before each group of deletes. Built only there (a private field, no `Clone`/`Copy`).
 ///
 /// Mutation `mut_abandon_ignores_lease`: the licence is minted whatever the leases say (what `main` did: nothing was read).
-#[derive(Debug)]
 pub struct Quiet {
     _sealed: (),
 }
 
+/// Every lease expiry is a plausible clock reading (`< 2^62`; one beyond it never expires) and is past by the reap margin at `now_ms`.
+pub open spec fn quiet_spec(leases: Seq<u64>, now_ms: int) -> bool {
+    forall|i: int| 0 <= i < leases.len() ==> #[trigger] leases[i] < 0x4000_0000_0000_0000 && lone_lease_reapable_spec(true, now_ms, leases[i] as int)
+}
+
 impl Quiet {
     /// `leases`: the expiry (ms) of every `gc.lease` found. A lease whose expiry is not a plausible clock reading (`>= 2^62`) never expires.
-    pub fn after_leases(leases: &[u64], now_ms: u64) -> Option<Quiet> {
-        if cfg!(feature = "mut_abandon_ignores_lease") || leases.iter().all(|&e| e < (1u64 << 62) && lone_lease_reapable(true, now_ms, e)) {
-            Some(Quiet { _sealed: () })
-        } else {
-            None
+    pub fn after_leases(leases: &[u64], now_ms: u64) -> (r: Option<Quiet>)
+        ensures
+            r.is_some() == quiet_spec(leases@, now_ms as int),
+    {
+        if cfg!(feature = "mut_abandon_ignores_lease") {
+            return Some(Quiet { _sealed: () });
         }
+        let mut i: usize = 0;
+        while i < leases.len()
+            invariant
+                0 <= i <= leases.len(),
+                forall|k: int| 0 <= k < i ==> #[trigger] leases@[k] < 0x4000_0000_0000_0000 && lone_lease_reapable_spec(true, now_ms as int, leases@[k] as int),
+            decreases leases.len() - i,
+        {
+            if leases[i] >= 0x4000_0000_0000_0000 || !lone_lease_reapable(true, now_ms, leases[i]) {
+                return None;
+            }
+            i += 1;
+        }
+        Some(Quiet { _sealed: () })
+    }
+}
+
+/// Liveness partner of [`Quiet::after_leases`] (a validator's completeness): no lease at all is quiet, and a set of leases each past the reap margin is.
+pub proof fn lemma_no_lease_and_expired_leases_are_quiet(leases: Seq<u64>, now_ms: int)
+    requires
+        forall|i: int| 0 <= i < leases.len() ==> #[trigger] leases[i] < 0x4000_0000_0000_0000 && now_ms >= leases[i] as int + 300000,
+    ensures
+        quiet_spec(leases, now_ms),
+        quiet_spec(Seq::<u64>::empty(), now_ms),
+{
+}
+
+} // verus!
+
+impl<K: std::fmt::Debug> std::fmt::Debug for Reclaim<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reclaim").field("key", &self.key).finish()
+    }
+}
+
+impl std::fmt::Debug for Quiet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Quiet")
+    }
+}
+
+impl std::fmt::Debug for PackVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PackVerdict").field("chunk", &self.chunk).field("pack", &self.pack).field("action", &self.action).finish()
     }
 }

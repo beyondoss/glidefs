@@ -16,7 +16,6 @@
 //!    here on, just without the kernel device cold scan.
 
 use anyhow::{anyhow, Context, Result};
-use glidefs_kernels::handoff_phase::{commit_wait, CommitWait};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::net::UnixDatagram;
@@ -41,6 +40,8 @@ pub struct TakeoverResult {
     /// of binding fresh sockets — preserving in-flight client TCP
     /// connections across the cutover.
     pub inherited_fds: crate::handoff::listener_registry::InheritedFds,
+    /// The go-ahead to serve, minted only when COMMIT arrived (`HandoffCoordinator::release_gates`): the caller's serving path takes it.
+    pub go_ahead: glidefs_kernels::handoff_phase::CommitGoAhead,
 }
 
 /// Run the successor state machine.
@@ -203,19 +204,7 @@ pub async fn run_successor(
         .await
         .context("send ALIVE")?;
 
-    // The predecessor revives unless it received ALIVE and sent COMMIT: serve nothing before it arrives. A successor that fails here
-    // exits with every gate held, so the guest's writes were never acknowledged by it.
-    let commit = tokio::time::timeout(timeouts.commit_wait, recv_one(&sock)).await;
-    let committed = matches!(commit, Ok(Ok(HandoffMessage::Commit)));
-    coord.release_gates(committed);
-    if matches!(commit_wait(committed), CommitWait::FailLoud) {
-        return Err(match commit {
-            Err(_) => anyhow!("timeout waiting for COMMIT"),
-            Ok(Err(e)) => anyhow!("recv COMMIT: {e}"),
-            Ok(Ok(HandoffMessage::Abort(r))) => anyhow!("predecessor aborted after ALIVE: {r:?}"),
-            Ok(Ok(other)) => anyhow!("expected COMMIT, got {other:?}"),
-        });
-    }
+    let go_ahead = await_commit(&sock, &coord, timeouts.commit_wait).await?;
 
     tracing::info!(
         recovered_count,
@@ -226,7 +215,36 @@ pub async fn run_successor(
         coord,
         recovered_count,
         inherited_fds,
+        go_ahead,
     })
+}
+
+/// The wait for COMMIT after ALIVE. The predecessor revives unless it received ALIVE and sent COMMIT, so nothing is served before it
+/// arrives. COMMIT opens every handler's gate and yields the go-ahead to serve; anything else (timeout, EOF, Abort, a wrong message) is an
+/// error with every gate still held, so the guest's writes were never acknowledged. The caller returns it out of `main`, the process exits and
+/// the kernel quiesces the ublk devices it held (user-recovery mode: they wait for the predecessor's revival or a restart's recovery); that
+/// exit is the cleanup, not an explicit release.
+async fn await_commit(
+    sock: &UnixDatagram,
+    coord: &HandoffCoordinator,
+    wait: std::time::Duration,
+) -> Result<glidefs_kernels::handoff_phase::CommitGoAhead> {
+    // `mut_h_succ_serves_today` is origin/main before #392 exactly: after ALIVE the successor reads nothing and serves.
+    if cfg!(feature = "mut_h_succ_serves_today") {
+        let _ = wait;
+        return coord.release_gates(true).ok_or_else(|| anyhow!("mut_h_succ_serves_today: no go-ahead"));
+    }
+    let commit = tokio::time::timeout(wait, recv_one(sock)).await;
+    let committed = matches!(commit, Ok(Ok(HandoffMessage::Commit)));
+    let Some(go_ahead) = coord.release_gates(committed) else {
+        return Err(match commit {
+            Err(_) => anyhow!("timeout waiting for COMMIT"),
+            Ok(Err(e)) => anyhow!("recv COMMIT: {e}"),
+            Ok(Ok(HandoffMessage::Abort(r))) => anyhow!("predecessor aborted after ALIVE: {r:?}"),
+            Ok(Ok(other)) => anyhow!("expected COMMIT, got {other:?}"),
+        });
+    };
+    Ok(go_ahead)
 }
 
 fn connect_seqpacket(path: &Path) -> std::io::Result<UnixDatagram> {
@@ -349,4 +367,66 @@ pub fn config_arg() -> Option<PathBuf> {
 #[allow(dead_code)]
 pub fn dry_run_arg() -> bool {
     std::env::args().any(|a| a == "--dry-run")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::router::ExportRouter;
+    use crate::config::ExportConfig;
+    use std::time::Duration;
+
+    async fn held_coord() -> (Arc<HandoffCoordinator>, Arc<crate::block::handler::BlockHandler>) {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
+        let cfg = ExportConfig {
+            name: "v".into(),
+            size_gb: 0.01,
+            s3_prefix: None,
+            block_size: None,
+            flush_threshold: None,
+            flush_mode: None,
+            transport: None,
+            compaction_cooldown: None,
+            source: None,
+            kind: None,
+            ublk_queues: None,
+        };
+        router.create_export(cfg, false, None, None).await.unwrap();
+        let coord = Arc::new(HandoffCoordinator::new(Arc::clone(&router)));
+        let _held = coord.hold_gates();
+        let h = router.get_handler("v").await.unwrap();
+        assert!(h.is_frozen(), "recovered: the gate is held");
+        (coord, h)
+    }
+
+    /// A COMMIT that arrives opens the gate and yields the go-ahead to serve.
+    #[tokio::test]
+    async fn a_commit_opens_the_gate_and_yields_the_go_ahead() {
+        let (coord, h) = held_coord().await;
+        let (ours, theirs) = UnixDatagram::pair().unwrap();
+        send_one(&theirs, &HandoffMessage::Commit).await.unwrap();
+        let go = await_commit(&ours, &coord, Duration::from_secs(5)).await.expect("COMMIT arrived");
+        coord.reopen_caches_after_commit(&go).await;
+        assert!(!h.is_frozen(), "COMMIT: the gate serves");
+    }
+
+    /// No COMMIT (timeout, EOF, Abort, a wrong message) is an error that returns out of `run_successor` and `main`, so the process exits;
+    /// every gate stays held, so nothing was served or acknowledged (`handoff_phase::commit_wait` is `FailLoud`).
+    #[tokio::test]
+    async fn a_wait_without_commit_fails_loudly_with_the_gates_held() {
+        for case in ["timeout", "eof", "abort", "wrong"] {
+            let (coord, h) = held_coord().await;
+            let (ours, theirs) = UnixDatagram::pair().unwrap();
+            let wait = Duration::from_millis(if case == "timeout" { 50 } else { 5000 });
+            match case {
+                "eof" => drop(theirs),
+                "abort" => send_one(&theirs, &HandoffMessage::Abort(AbortReason::NoCommonStrategy)).await.unwrap(),
+                "wrong" => send_one(&theirs, &HandoffMessage::PredsDead).await.unwrap(),
+                _ => std::mem::forget(theirs),
+            }
+            let err = await_commit(&ours, &coord, wait).await.err().unwrap_or_else(|| panic!("{case}: no COMMIT must fail"));
+            assert!(h.is_frozen(), "{case}: the gate stays held ({err})");
+        }
+    }
 }

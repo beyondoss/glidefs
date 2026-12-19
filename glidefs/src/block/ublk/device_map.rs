@@ -122,8 +122,8 @@ fn pid_alive_with(pid: u32, stat: impl Fn(&Path) -> std::io::Result<()>) -> bool
     }
 }
 
-/// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind. The kernel's `is_stray` names the files to remove:
-/// ones of that shape that no write of this process holds ([`IN_FLIGHT`], read under the lock the sweep keeps for its whole run) and whose `<pid>` is
+/// A crash between creating a temporary file and renaming it leaves `<name>.<pid>.<n>.tmp` behind. The name is read into a class (`tmp_class`) and the
+/// kernel's `tmp_sweeps` decides: it removes the files of that shape that no write of this process holds ([`IN_FLIGHT`], read under the lock the sweep keeps for its whole run) and whose `<pid>` is
 /// not another live process. During a handoff the predecessor and the successor share the directory, so a predecessor's write in flight is kept
 /// by the pid probe ([`pid_alive`]). What the proof covers is the decision over those three facts; that the facts are true (the name parse, the
 /// registry, the probe) is shell code, tested here. A file that cannot be removed is counted in `failures` (production: [`STRAY_TMP_FAILURES`]).
@@ -133,6 +133,7 @@ pub(crate) fn remove_stray_tmps(path: &Path, failures: &AtomicU64) {
 
 /// [`remove_stray_tmps`] with the process-liveness probe given (tests stand in a second process).
 fn remove_stray_tmps_with(path: &Path, failures: &AtomicU64, alive: impl Fn(u32) -> bool) {
+    use glidefs_kernels::device_map_kernel::{TmpClass, tmp_class, tmp_sweeps};
     let dir = dir_of(path);
     let prefix = format!("{}.", file_name(path));
     let me = std::process::id();
@@ -141,10 +142,14 @@ fn remove_stray_tmps_with(path: &Path, failures: &AtomicU64, alive: impl Fn(u32)
     for e in rd.flatten() {
         let n = e.file_name();
         let n = n.to_string_lossy();
-        let owner = glidefs_kernels::device_map_kernel::tmp_owner(&n, &prefix);
+        let class = tmp_class(&n, &prefix);
         let in_flight = held.iter().any(|h| h.file_name() == Some(e.file_name().as_os_str()) && dir_of(h) == dir);
-        let owner_live = owner.is_some_and(|p| p != me && alive(p));
-        if glidefs_kernels::device_map_kernel::is_stray(owner.is_some(), owner_live, in_flight) {
+        // The probe is read for an owned name only; the decision (`tmp_sweeps`, proven) never lets it keep or remove a file that is not the map's own.
+        let owner_alive = match class {
+            TmpClass::Owned { pid } => alive(pid),
+            TmpClass::Foreign => false,
+        };
+        if tmp_sweeps(class, me, owner_alive, in_flight) {
             if let Err(err) = std::fs::remove_file(e.path()) {
                 if err.kind() != std::io::ErrorKind::NotFound && !cfg!(feature = "mut_stray_tmp_failure_silent") {
                     failures.fetch_add(1, Ordering::Relaxed);
@@ -292,7 +297,7 @@ pub(crate) fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<
     let json = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
     static NONCE: AtomicU64 = AtomicU64::new(0);
     // Unique per writer and per write, so two writers on one cache dir never share a temporary file.
-    // The kernel names it in the one shape the startup sweep reads (`tmp_owner`), so a crash leaves a file the sweep removes.
+    // The kernel names it in the one shape the startup sweep reads (`tmp_class`), so a crash leaves a file the sweep removes.
     let tmp = path.with_file_name(glidefs_kernels::device_map_kernel::tmp_name(&format!("{}.", file_name(path)), std::process::id(), NONCE.fetch_add(1, Ordering::Relaxed)));
     // Registered under the lock the sweep holds for its whole run, before the file exists: until the write is over the sweep leaves this file alone.
     IN_FLIGHT.lock().push(tmp.clone());
@@ -601,6 +606,18 @@ mod tests {
         assert!(!theirs.exists(), "its file is stray once it is gone");
     }
 
+    /// A temporary an earlier write of THIS process left (its failed cleanup) is stray though the pid probe answers alive for it: this process is not
+    /// "another live process". Red under `mut_tmp_own_pid_is_live`.
+    #[test]
+    fn a_sweep_removes_the_tmp_file_an_earlier_write_of_this_process_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ublk_devices.json");
+        let mine = dir.path().join(format!("ublk_devices.json.{}.9.tmp", std::process::id()));
+        std::fs::write(&mine, "half").unwrap();
+        remove_stray_tmps_with(&path, &AtomicU64::new(0), |_| true);
+        assert!(!mine.exists(), "this process's own leftover is stray");
+    }
+
     /// The real probe: a child process that is running keeps its tmp file; once it has exited and been reaped the file is stray.
     #[test]
     fn the_pid_probe_tells_a_running_process_from_a_gone_one() {
@@ -620,10 +637,10 @@ mod tests {
     /// Names that are not `<map>.<pid>.<n>.tmp` are never the sweep's to remove.
     #[test]
     fn a_sweep_removes_only_names_of_the_tmp_shape() {
-        use glidefs_kernels::device_map_kernel::tmp_owner;
-        assert_eq!(tmp_owner("m.json.7.3.tmp", "m.json."), Some(7));
+        use glidefs_kernels::device_map_kernel::{TmpClass, tmp_class};
+        assert_eq!(tmp_class("m.json.7.3.tmp", "m.json."), TmpClass::Owned { pid: 7 });
         for bad in ["m.json", "m.json.corrupt", "m.json.7.tmp", "m.json.x.3.tmp", "m.json.7.y.tmp", "other.7.3.tmp"] {
-            assert_eq!(tmp_owner(bad, "m.json."), None, "{bad}");
+            assert_eq!(tmp_class(bad, "m.json."), TmpClass::Foreign, "{bad}");
         }
     }
 

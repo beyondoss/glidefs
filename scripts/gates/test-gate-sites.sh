@@ -140,6 +140,8 @@ git checkout -q -- .; git reset -q; git clean -fdq
 # the exemption holds only while test-utils reaches no production build
 printf '[features]\ndefault = ["a"]\na = ["test-utils"]\ntest-utils = []\n' > glidefs/Cargo.toml; git add -A; red "test-utils reachable from the default features" TESTUTILS-PROD
 printf '[features]\ndefault = []\ntest-utils = []\n[dependencies]\nglidefs = { path = "../glidefs", features = ["test-utils"] }\n' > glidefs/Cargo.toml; git add -A; red "a non-dev dependency enables test-utils" TESTUTILS-PROD
+printf '[features]\ndefault = ["a"]\na = ["glidefs/test-utils"]\n' > glidefs/Cargo.toml; git add -A; red "default reaches a dependency's test-utils through dep/feature" TESTUTILS-PROD
+printf '[features]\ndefault = ["a"]\na = ["glidefs?/test-utils"]\n' > glidefs/Cargo.toml; git add -A; red "default reaches a dependency's test-utils through dep?/feature" TESTUTILS-PROD
 printf '[features]\ndefault = []\ntest-utils = []\n[dev-dependencies]\nglidefs = { path = "../glidefs", features = ["test-utils"] }\n' > glidefs/Cargo.toml; git add -A
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a dev-dependency may enable test-utils"; exit 1; }; echo "green ok: dev-dependency test-utils"
 git checkout -q -- .; git reset -q; git clean -fdq
@@ -148,12 +150,36 @@ mintfix() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its o
 mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a performer minted by a deciding fn must be green"; exit 1; }; echo "green ok: a deciding mint"
 git checkout -q -- .; git reset -q; git clean -fdq
+# the successor's go-ahead to serve (CommitGoAhead): minted from the wait's verdict enum is green; from the caller's own bool (a flag that says COMMIT came) is a bypass
+mintfix 'pub enum Wait { Serve, FailLoud } pub fn decide(w: Wait) -> Option<Tok> { match w { Wait::Serve => Some(Tok { s: () }), Wait::FailLoud => None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a go-ahead minted from the wait verdict must be green"; exit 1; }; echo "green ok: a go-ahead from the verdict"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'pub fn decide(committed: bool) -> Option<Tok> { if committed { Some(Tok { s: () }) } else { None } }'; red "a go-ahead minted from the caller's own COMMIT flag" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+git checkout -q -- .; git reset -q; git clean -fdq
+printf 'fn serve_without_commit() -> Tok { Tok { s: () } }\n' > glidefs/src/forge.rs; mintfix 'pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'; git add -A; red "a serving path that builds the go-ahead itself, past the wait" 'MINT-OUTSIDE glidefs/src/forge.rs:1: the performer type Tok'
+git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide() -> Tok { Tok { s: () } }'; red "a mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint that echoes its argument" 'MINT-ECHO kernels/src/dec.rs: pub fn decide'
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { Tok { s: () } } }'; red "a mint that builds the same value on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(has: bool, hot: bool) -> Option<Tok> { if has && !hot { Some(Tok { s: () }) } else { None } }'; red "an Option mint that is a bool echo" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+# a removal go-ahead (MapRemoval) minted from a CONFIG bool beside an observed count (`has_map && unconfirmed == 0`, #390): the bool says a map should exist, the kernel never looked
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { if has_map && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint whose condition reads a config bool beside a count" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(unconfirmed: u64, has_map: bool) -> Option<Tok> { if !has_map { return None; } if unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint that reads a config bool first" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+git checkout -q -- .; git reset -q; git clean -fdq
+# the same decision over an OBSERVATION (a stat's Seen) is green, and so is a bool handed to a decision fn the kernel proves
+mintfix 'pub enum Seen { Absent, Present } pub fn decide(seen: Seen, unconfirmed: u64) -> Option<Tok> { if seen == Seen::Present && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a removal minted from an observed Seen must be green"; exit 1; }; echo "green ok: a mint over an observation"
+git checkout -q -- .; git reset -q; git clean -fdq
+mintfix 'fn ok(b: bool, n: u64) -> bool { b && n == 0 } pub fn decide(b: bool, n: u64) -> Option<Tok> { if ok(b, n) { Some(Tok { s: () }) } else { None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a bool handed to a decision fn must be green"; exit 1; }; echo "green ok: a bool handed to a decision fn"
+git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'fn mk() -> Tok { Tok { s: () } } pub fn decide(ok: bool) -> Tok { if ok { mk() } else { mk() } }'; red "a mint that echoes through a helper on both branches" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
 mintfix 'pub fn decide(ok: bool) -> Tok { match ok { true => Tok { s: () }, false => Tok { s: () } } }'; red "a mint that builds the same value in every arm" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
+vmint() { printf 'Tok\tdec::decide\tthe kernel decided this delete under its own facts\tV\n' > scripts/gates/performer-types.txt; printf 'pub struct Tok { s: () }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; git add -A; }
+vmint 'pub enum V { Go, No } pub fn judge(n: u32) -> V { if n > 3 { V::Go } else { V::No } } pub fn decide(v: V) -> Option<Tok> { match v { V::Go => Some(Tok { s: () }), V::No => None } }'; red "an Option mint that matches a verdict handed in" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*verdict'
+vmint 'pub enum V { Go, No } pub fn judge(n: u32) -> V { if n > 3 { V::Go } else { V::No } } pub fn decide(v: V) -> Option<Tok> { if v == V::Go { Some(Tok { s: () }) } else { None } }'; red "an Option mint that compares a verdict handed in" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*verdict'
+vmint 'pub enum V { Go, No } pub fn judge(n: u32) -> V { if n > 3 { V::Go } else { V::No } } pub fn decide(n: u32) -> Option<Tok> { match judge(n) { V::Go => Some(Tok { s: () }), V::No => None } }'
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint that calls the deciding fn itself must be green"; exit 1; }; echo "green ok: a mint that decides from the facts"
 mintfix 'pub fn decide(ok: bool) -> Tok { if ok { Tok { s: () } } else { panic!("no") } }'
 python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose other branch refuses must be green"; exit 1; }; echo "green ok: a branch that refuses"
 git checkout -q -- .; git reset -q; git clean -fdq
@@ -179,6 +205,9 @@ git add -A; python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' ||
 printf 'fn save(p: &P) { std::fs::write(p, &j)?; }\n' > glidefs/src/t.rs; git add -A; red "a plain fs::write is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a replace whose bytes are not synced before the rename is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; }\n' > glidefs/src/t.rs; git add -A; red "a replace whose rename is not synced after is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; std::fs::write(other, &k)?; }\n' > glidefs/src/t.rs; git add -A; red "a plain write beside an atomic replace in one fn is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(p, &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a write to the final path, not the temp, is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.persist(p)?; tmp.as_file().sync_all()?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a sync only before the write is no sync before the rename" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 git checkout -q -- .; git reset -q; git clean -fdq
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"

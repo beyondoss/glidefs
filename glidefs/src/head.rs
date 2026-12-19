@@ -1234,6 +1234,16 @@ impl HeadHandle {
         let mut st = self.st.lock().await;
         let inc = st.v_own.head().inc;
         let c = hk::step_owned(&st.v_own, &OwnedEvent::Live { inc }).map_err(Error::Refused)?;
+        if cfg!(feature = "mut_live_unconditional") {
+            // Seeded bug: the write is conditioned on whatever the store holds now (or creates the head when none does), not on the version
+            // this writer holds: a head the collector reaped is brought back.
+            let bytes = encode(c.head(), &st.body);
+            match self.store.get(&self.key).await.map_err(Error::Store)? {
+                Some(v) => drop(self.store.put_if(&self.key, &v.etag, bytes).await.map_err(Error::Store)?),
+                None => drop(self.store.create(&self.key, bytes).await.map_err(Error::Store)?),
+            }
+            return Ok(());
+        }
         let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], st.body.clone());
         match hk::write(&io, &c).await? {
             Written::Landed(o) => {
