@@ -511,3 +511,4 @@ mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_nev
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
 mut_runspec_damaged_is_none	-	glidefs:a_damaged_runspec_fails_the_profile	-
 mut_readiness_shared_probe	-	glidefs:readiness_probes_are_distinct_files	-
+mut_trace_drop_unreported	-	glidefs:a_trace_that_dropped_an_entry_fails_finish	-

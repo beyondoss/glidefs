@@ -308,7 +308,11 @@ async fn capture_once(
 
     // ALWAYS tear the device down (before processing the trace).
     server.remove_device(&dev_name).await.ok();
-    tracer.finish();
+    // A trace that lost an entry is not a boot set: no profile, visibly (the run is retried by the caller).
+    if let Err(e) = tracer.finish() {
+        tracing::warn!(error = %e, run, "boot profiling: the read trace is incomplete; discarding the run");
+        return None;
+    }
 
     match ran {
         Ok(Ok(outcome)) => tracing::info!(?outcome, run, "boot profiling: run finished"),
