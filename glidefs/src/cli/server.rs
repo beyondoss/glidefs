@@ -8,6 +8,8 @@ use crate::parse_object_store::parse_url_opts;
 use crate::task::spawn_named;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+use crate::spawn_gate::StdGated;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -368,7 +370,7 @@ fn install_ublk_udev_rule() {
     // failure here is non-fatal.
     match std::process::Command::new("udevadm")
         .args(["control", "--reload-rules"])
-        .output()
+        .output_gated()
     {
         Ok(out) if out.status.success() => {}
         Ok(out) => warn!(

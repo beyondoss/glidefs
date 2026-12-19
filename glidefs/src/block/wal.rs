@@ -19,6 +19,7 @@
 //! between appends (read guard) and truncation (write guard) — truncation is
 //! rare (~5s).
 
+use crate::spawn_gate::LockFd;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::MetadataExt;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -44,7 +45,7 @@ fn recheck_lock(file: &File, path: &Path, mode: Mode, acquired: bool) -> io::Res
     ))
 }
 
-fn lock_slot(path: &Path) -> io::Result<(File, bool)> {
+fn lock_slot(path: &Path) -> io::Result<(LockFd, bool)> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = OpenOptions::new()
         .create(true)
@@ -53,6 +54,8 @@ fn lock_slot(path: &Path) -> io::Result<(File, bool)> {
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    // The descriptor is a `LockFd` from here: its close waits for any spawn in flight, so a released lock is free (`spawn_gate`).
+    let file = LockFd::new(file);
     let locked = match file.try_lock() {
         Ok(()) => true,
         Err(std::fs::TryLockError::WouldBlock) => false,
@@ -65,8 +68,8 @@ fn lock_slot(path: &Path) -> io::Result<(File, bool)> {
 /// successor takes the free slot while the predecessor still owns the
 /// other, retaining exclusion through activation or an aborted warm.
 struct Slots {
-    primary: File,
-    alternate: File,
+    primary: LockFd,
+    alternate: LockFd,
 }
 
 impl Slots {
@@ -96,7 +99,7 @@ impl Slots {
 /// from this process must wait until the previous cache has closed.
 pub(crate) struct WalLease {
     path: PathBuf,
-    slot: File,
+    slot: LockFd,
     held: glidefs_kernels::boot_sweep::Held,
 }
 
@@ -289,7 +292,7 @@ pub struct Wal {
     /// succeeded. `durability::wal_append_gate` holds every append until it has.
     rewrote: std::sync::atomic::AtomicBool,
     swap_dir_synced: std::sync::atomic::AtomicBool,
-    _owner: File,
+    _owner: LockFd,
     /// RwLock: read = append (concurrent), write = truncate (exclusive).
     guard: RwLock<()>,
     /// The highest `trusted_below` this open appended since the WAL was last emptied (reset under the write guard, with the markers it empties).
@@ -322,7 +325,7 @@ impl Wal {
         WalLease::acquire(path, false)?.open()
     }
 
-    fn open_locked(path: &Path, owner: File) -> io::Result<Self> {
+    fn open_locked(path: &Path, owner: LockFd) -> io::Result<Self> {
         // Open the data file (O_APPEND for atomic appends).
         let file = OpenOptions::new()
             .create(true)
@@ -955,13 +958,11 @@ mod v1 {
 
 #[cfg(test)]
 mod tests {
+    use crate::spawn_gate::StdGated;
     /// `mut_wal_header_read_error_is_v1`: a WAL whose header cannot be read is an error, not a previous release's WAL (whose rewrite would drop
     /// every record of a V2 file).
     #[test]
     fn a_wal_header_that_cannot_be_read_is_an_error_not_v1() {
-        if !runs_alone("a_wal_header_that_cannot_be_read_is_an_error_not_v1") {
-            return;
-        }
         let eio = |_: &mut [u8]| Err(io::Error::from_raw_os_error(libc::EIO));
         let err = Wal::probe_header_with(4096, eio).expect_err("an unreadable header fails the open");
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
@@ -995,9 +996,6 @@ mod tests {
     /// runs after the header probe) reads one intact record, then EIO: the replay fails with that error and does not keep the prefix.
     #[test]
     fn test_replay_fails_on_an_io_error_instead_of_dropping_the_rest() {
-        if !runs_alone("test_replay_fails_on_an_io_error_instead_of_dropping_the_rest") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("eio.wal");
         {
@@ -1013,9 +1011,6 @@ mod tests {
     /// A torn last record still replays the prefix.
     #[test]
     fn test_replay_keeps_the_prefix_before_a_torn_record() {
-        if !runs_alone("test_replay_keeps_the_prefix_before_a_torn_record") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("torn.wal");
         {
@@ -1032,9 +1027,6 @@ mod tests {
 
     #[test]
     fn test_wal_append_and_replay() {
-        if !runs_alone("test_wal_append_and_replay") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1057,9 +1049,6 @@ mod tests {
 
     #[test]
     fn test_wal_replay_skip_old() {
-        if !runs_alone("test_wal_replay_skip_old") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1079,9 +1068,6 @@ mod tests {
 
     #[test]
     fn test_wal_truncated_entry() {
-        if !runs_alone("test_wal_truncated_entry") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1107,9 +1093,6 @@ mod tests {
 
     #[test]
     fn test_wal_crc_corruption_keeps_suffix() {
-        if !runs_alone("test_wal_crc_corruption_keeps_suffix") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1154,9 +1137,6 @@ mod tests {
 
     #[test]
     fn test_wal_truncate() {
-        if !runs_alone("test_wal_truncate") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1183,9 +1163,6 @@ mod tests {
 
     #[test]
     fn test_wal_single_entry() {
-        if !runs_alone("test_wal_single_entry") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1204,9 +1181,6 @@ mod tests {
 
     #[test]
     fn test_wal_first_entry_corrupted() {
-        if !runs_alone("test_wal_first_entry_corrupted") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1251,9 +1225,6 @@ mod tests {
 
     #[test]
     fn test_wal_all_entries_corrupted() {
-        if !runs_alone("test_wal_all_entries_corrupted") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
 
@@ -1280,9 +1251,6 @@ mod tests {
 
     #[test]
     fn test_wal_empty_replay() {
-        if !runs_alone("test_wal_empty_replay") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("empty.wal");
 
@@ -1295,9 +1263,6 @@ mod tests {
 
     #[test]
     fn test_wal_missing_file_replay() {
-        if !runs_alone("test_wal_missing_file_replay") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("nonexistent.wal");
 
@@ -1307,9 +1272,6 @@ mod tests {
 
     #[test]
     fn test_wal_concurrent_appends() {
-        if !runs_alone("test_wal_concurrent_appends") {
-            return;
-        }
         use std::sync::Arc;
 
         let dir = TempDir::new().unwrap();
@@ -1359,38 +1321,15 @@ mod tests {
         assert_eq!(buf.len(), WAL_RECORD_BYTES);
     }
 
-    /// `true`: run the test's body here. Called from the multi-threaded harness it instead runs the test alone in a process of its own (`--exact`, one
-    /// thread), checks it passed, and returns `false` (the body already ran there). A WAL lock is a flock, and a flock lives as long as ANY descriptor of its
-    /// open file description does: a test in this process that spawns a child (`Command::spawn` forks, and the child holds a copy of every descriptor the
-    /// process has until its exec) keeps another test's just-released lock held for that window. The tests that assert a lock is free after a release (or
-    /// reclaimable) failed with `WouldBlock` at `--test-threads=8`, whichever test forked at that moment (`two_opens_in_one_process_are_exclusive`,
-    /// `delayed_descriptor_cannot_adopt_unlinked_lock`). Alone in a fresh process they have no sibling that forks; the parent holds no lock while it waits.
-    fn runs_alone(name: &str) -> bool {
-        const ISOLATED: &str = "GLIDEFS_TEST_WAL_ISOLATED";
-        if std::env::var_os(ISOLATED).is_some() {
-            return true;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("block::wal::tests::{name}"), "--test-threads=1", "--nocapture"])
-            .env(ISOLATED, "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{name} failed alone:\n{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        false
-    }
-
     /// After a reboot a PID may already belong to an unrelated live task.
     #[test]
     fn test_wal_lockfile_reclaims_reused_live_pid() {
-        if !runs_alone("test_wal_lockfile_reclaims_reused_live_pid") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("reused.wal");
         let sibling = path.with_extension("wal.lock");
         let mut unrelated = std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
-            .spawn()
+            .spawn_gated()
             .unwrap();
         std::fs::write(&sibling, format!("{}\n", unrelated.id())).unwrap();
         let result = Wal::open(&path);
@@ -1403,9 +1342,6 @@ mod tests {
     /// A separately opened descriptor holds an independent flock even in this process.
     #[test]
     fn test_wal_lockfile_blocks_foreign_process() {
-        if !runs_alone("test_wal_lockfile_blocks_foreign_process") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("locked.wal");
         let lockfile_path = wal_path.with_extension("wal.lock");
@@ -1431,9 +1367,6 @@ mod tests {
     /// — otherwise daemons wedge after a crash.
     #[test]
     fn test_wal_lockfile_reclaims_stale_pid() {
-        if !runs_alone("test_wal_lockfile_reclaims_stale_pid") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("stale.wal");
         let lockfile_path = wal_path.with_extension("wal.lock");
@@ -1455,9 +1388,6 @@ mod tests {
 
     #[test]
     fn test_wal_lockfile_warming_requires_kernel_parent_owner() {
-        if !runs_alone("test_wal_lockfile_warming_requires_kernel_parent_owner") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("other.wal");
         let file = File::create(path.with_extension("wal.lock")).unwrap();
@@ -1471,9 +1401,6 @@ mod tests {
     // the parent probes for accidental release.
     #[test]
     fn test_wal_lockfile_successive_handoffs() {
-        if !runs_alone("test_wal_lockfile_successive_handoffs") {
-            return;
-        }
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
         const LEVEL: &str = "GLIDEFS_TEST_WAL_GENERATION";
@@ -1508,7 +1435,7 @@ mod tests {
             .env("GLIDEFS_TEST_WAL_PATH", &path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn().unwrap();
+            .spawn_gated().unwrap();
         let mut stdout = BufReader::new(next.stdout.take().unwrap());
         assert!(stdout.by_ref().lines().any(|line| line.unwrap().ends_with("WARM")));
         drop(owner);
@@ -1520,9 +1447,6 @@ mod tests {
 
     #[test]
     fn test_wal_lockfile_two_opens_in_one_process_are_exclusive() {
-        if !runs_alone("test_wal_lockfile_two_opens_in_one_process_are_exclusive") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("reopen.wal");
         let owner = Wal::open(&path).unwrap();
@@ -1533,9 +1457,6 @@ mod tests {
 
     #[test]
     fn test_wal_lockfile_delayed_descriptor_cannot_adopt_unlinked_lock() {
-        if !runs_alone("test_wal_lockfile_delayed_descriptor_cannot_adopt_unlinked_lock") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("purged.wal");
         let cleanup = WalPurge::acquire(path.clone()).unwrap();
@@ -1566,9 +1487,6 @@ mod tests {
     /// refused.
     #[test]
     fn a_bad_record_a_completed_sync_covered_is_counted_and_refused() {
-        if !runs_alone("a_bad_record_a_completed_sync_covered_is_counted_and_refused") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
         {
@@ -1592,9 +1510,6 @@ mod tests {
     /// unsynced tail, so a bad record no completed sync covered is dropped and counted and the later records that landed are kept.
     #[test]
     fn a_bad_record_no_completed_sync_covered_is_dropped_and_counted_and_later_records_are_kept() {
-        if !runs_alone("a_bad_record_no_completed_sync_covered_is_dropped_and_counted_and_later_records_are_kept") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
         {
@@ -1617,9 +1532,6 @@ mod tests {
     /// A short last record is the torn tail: dropped and counted, never refused.
     #[test]
     fn a_short_last_record_is_dropped_and_counted_not_refused() {
-        if !runs_alone("a_short_last_record_is_dropped_and_counted_not_refused") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
         {
@@ -1645,9 +1557,6 @@ mod tests {
     /// Red under `mut_d5c_today`: a previous release's WAL (no header, 20-byte records) is read with that release's decoder, not withheld.
     #[test]
     fn a_previous_release_wal_is_read_as_v1() {
-        if !runs_alone("a_previous_release_wal_is_read_as_v1") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
         write_v1_wal(&wal_path, &[1, 2, 3]);
@@ -1662,9 +1571,6 @@ mod tests {
     /// A previous release's WAL is rewritten as V2 by the first append, entries kept, and its header is there from then on.
     #[test]
     fn the_first_append_rewrites_a_previous_release_wal_as_v2() {
-        if !runs_alone("the_first_append_rewrites_a_previous_release_wal_as_v2") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
         write_v1_wal(&wal_path, &[1, 2]);
@@ -1686,9 +1592,6 @@ mod tests {
     /// a WAL sync made the entry durable while the data was not, and recovery marked the block DIRTY over zeros where the store held a value).
     #[test]
     fn after_a_power_loss_only_records_below_a_durable_marker_mark_their_blocks() {
-        if !runs_alone("after_a_power_loss_only_records_below_a_durable_marker_mark_their_blocks") {
-            return;
-        }
         let dir = TempDir::new().unwrap();
         let wal_path = dir.path().join("test.wal");
         {

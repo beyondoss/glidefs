@@ -364,6 +364,7 @@ async fn write_loop(map: std::sync::Weak<DeviceMap>, dirty: Arc<Notify>, path: P
 
 #[cfg(test)]
 mod tests {
+    use crate::spawn_gate::StdGated;
     use super::*;
 
     fn ids(n: i32) -> Vec<(String, i32)> {
@@ -605,7 +606,7 @@ mod tests {
     fn the_pid_probe_tells_a_running_process_from_a_gone_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
-        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep").arg("60").spawn_gated().unwrap();
         let theirs = dir.path().join(format!("ublk_devices.json.{}.1.tmp", child.id()));
         std::fs::write(&theirs, "half").unwrap();
         remove_stray_tmps(&path, &AtomicU64::new(0));

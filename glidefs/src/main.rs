@@ -2,6 +2,7 @@ use anyhow::Result;
 
 mod circuit_breaker;
 mod failloud;
+mod spawn_gate;
 mod cli;
 mod config;
 mod block;

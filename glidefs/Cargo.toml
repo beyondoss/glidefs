@@ -23,6 +23,8 @@ mut_pack_trailer_diverges = ["glidefs-kernels/mut_pack_trailer_diverges"]
 mut_heads_in_object_store = ["test-utils"]
 # The bless scratch's publish does not ask `scratch_marker_expired` again before its PUT: `block::content_store::tests::a_bless_scratch_past_its_ttl_does_not_publish` must fail.
 mut_bless_publish_ungated = []
+# A WAL lock file closes without waiting for a spawn in flight, so a child between fork and exec keeps the released lock held: `spawn_gate::tests::a_lock_released_during_a_spawn_is_free_when_the_release_returns` must fail.
+mut_wal_release_ungated = []
 # The bless scratch's publish PUT runs with no budget: `block::content_store::tests::a_bless_scratch_publish_that_outlasts_its_budget_is_abandoned_loudly` must fail.
 mut_bless_publish_unbounded = []
 # The bless scratch publishes its base with a plain PUT, not `If-Match` on its claim: `block::content_store::tests::a_base_put_that_lands_after_the_claim_was_reaped_is_refused` must fail.
