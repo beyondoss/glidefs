@@ -861,7 +861,8 @@ mod tests {
         mgr.devices.insert("a".into(), fake(3));
         mgr.devices.insert("b".into(), fake(7));
         mgr.persist_devices().await.unwrap();
-        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.1.0.tmp")), b"{\"torn").unwrap();
+        // A pid above the kernel's maximum (4194304): no process has it, so its file is a crash's leftover (pid 1 is alive, its file is kept).
+        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.4194305.0.tmp")), b"{\"torn").unwrap();
         let loaded = mgr.load_persisted_indices().unwrap();
         assert_eq!(loaded, HashMap::from([("a".to_string(), 3), ("b".to_string(), 7)]));
         let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
