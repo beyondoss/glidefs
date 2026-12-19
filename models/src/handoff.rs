@@ -1,0 +1,875 @@
+//! The live handoff, predecessor to successor (`glidefs/src/handoff/`), as a Stateright model whose every decision is a call into
+//! `glidefs-kernels`: `handoff_phase` (the gates `enter`/`exit`/`freeze`/`cut`/`unfreeze`/`flush_enter`, `takeover_verdict`,
+//! `abort_verdict`, `abort_quiet`, `gate_after`, `revival_complete`, `end_reopens`), `durability::freeze_verdict` and `wal_lock`
+//! (`observe`, `claim`). No decision is restated here: a mutant of a kernel (`--features mut_x`) is a mutant of this model.
+//!
+//! Actors: up to [`N`] daemons (a cold one, a predecessor, its successor, the successor's successor), the guest, the local disk, the
+//! store's head, the kernel's two flock slots, the ublk device, and the faults (a process killed at any step, a power loss, a supervisor
+//! restart). A daemon's steps are the production lines `correspondence::Site` names; `Act::site` is that table.
+//!
+//! Properties (the tests in `tests/handoff.rs` run them):
+//! * H1 one writer: at most one live daemon is reachable by the guest (device or listener) and admits a write or a store PUT.
+//! * H2 no acknowledged write is lost: a daemon that admits writes has applied every acknowledged write and holds the store's head; no
+//!   append is made from a view that lacks an earlier append. After a power loss only writes a FLUSH covered are owed.
+//! * H3 never stuck: a state in which nothing can move has every live daemon's gates open and the device served, or the failure was
+//!   raised (`loud`: a `NotServed`), or no daemon is left and a restart was not possible only because the budget is spent.
+//!   Fairness axiom (environment, named): every wait ends: a timeout may fire at any step of a waiting actor and a failed reap is
+//!   reported, so the only states without a move are the ends. The model is acyclic (every cycle of production is bounded by a budget).
+//!
+//! Abstractions (each over-approximates production unless a bound says otherwise, see the PR body for what is NOT covered): one volume;
+//! the WAL is a prefix of numbered entries (`wal`), the store's head a number (`head`); a pipelined write is one in-flight counter; the
+//! socket is a set of latched messages and "closed" is the peer's life; a process's every `Err` return is `SExit`.
+use crate::correspondence::Site;
+use glidefs_kernels::durability::{Freeze, freeze_verdict};
+use glidefs_kernels::handoff_phase as hp;
+use glidefs_kernels::handoff_phase::{Abort, Ended, Failed, Fetch, Gate, Phase, Takeover};
+use glidefs_kernels::wal_lock::{self, Hold, Mode};
+use stateright::{Model, Property};
+
+/// Daemons that can ever exist in one run.
+pub const N: usize = 4;
+const NONE: u8 = 255;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Life {
+    Unborn,
+    Alive,
+    Dead,
+}
+
+/// A daemon's place in its life: a cold start, or a handoff successor's progress through `run_successor`.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Ss {
+    Cold,
+    Preparing,
+    HelloSent,
+    Warm,
+    ReadySent,
+    GotCutover,
+    GotPd,
+    Replayed,
+    Adopted,
+    Recovered,
+    Serving,
+}
+
+/// A gate as the kernel holds it (the kernel's `Gate` does not derive `Hash`).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct G(u8, u8);
+impl G {
+    const OPEN: G = G(0, 0);
+    fn k(self) -> Gate {
+        let phase = match self.0 {
+            0 => Phase::Serving,
+            1 => Phase::Frozen,
+            _ => Phase::Cut,
+        };
+        Gate { phase, inflight: u64::from(self.1) }
+    }
+    fn of(g: Gate) -> G {
+        let p = match g.phase {
+            Phase::Serving => 0,
+            Phase::Frozen => 1,
+            Phase::Cut => 2,
+        };
+        G(p, g.inflight as u8)
+    }
+    fn admits(self) -> bool {
+        hp::enter(self.k()).is_some()
+    }
+    fn serving(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Dm {
+    pub lf: Life,
+    pub ss: Ss,
+    /// The process that spawned it (its handoff parent), `NONE` for a cold start.
+    pub par: u8,
+    /// The write gate (`BlockHandler`) and the flush gate (`WriteCache::flush_gate`).
+    pub gp: G,
+    pub gf: G,
+    /// Highest WAL entry its memory holds; the store head its manifest names.
+    pub app: u8,
+    pub man: u8,
+    /// The guest (ublk device or an NBD listener) can reach it.
+    pub lis: bool,
+}
+
+/// The predecessor's side of the attempt in flight.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Pp {
+    Idle,
+    Spawned,
+    Acked,
+    Freezing,
+    Flushing,
+    Frozen,
+    CutoverSent,
+    CutDone,
+    PdSent,
+    /// A failure past the freeze (`abort_after_freeze`): the `Failed` kind is in `State::fail`.
+    Aborting,
+    Reviving,
+    /// `finish_attempt` with the outcome (an `Ended`).
+    Ending(En),
+    /// `Succeeded` or `NotServed`: the caches reopened where `end_reopens` says, the process is about to exit.
+    Exiting(En),
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum En {
+    Aborted,
+    Revived,
+    Succeeded,
+    NotServed,
+}
+impl En {
+    fn k(self) -> Ended {
+        match self {
+            En::Aborted => Ended::Aborted,
+            En::Revived => Ended::Revived,
+            En::Succeeded => Ended::Succeeded,
+            En::NotServed => Ended::NotServed,
+        }
+    }
+}
+
+const HELLO: u8 = 1;
+const ACK: u8 = 2;
+const READY: u8 = 4;
+const CUT: u8 = 8;
+const PD: u8 = 16;
+const ALIVE: u8 = 32;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct State {
+    pub d: [Dm; N],
+    /// The flock holder of each lockfile inode (`wal.lock`, `wal.handoff.lock`); released on the holder's death.
+    pub slot: [u8; 2],
+    /// The ublk device's owner; `NONE` = quiesced.
+    pub dev: u8,
+    /// WAL entries appended (page cache), the prefix fsynced, the store's head, the guest's acknowledged and durably acknowledged prefixes.
+    pub wal: u8,
+    pub synced: u8,
+    pub head: u8,
+    pub acked: u8,
+    pub durable: u8,
+    // the attempt
+    pub pp: Pp,
+    pub ap: u8,
+    pub sx: u8,
+    pub snap: u8,
+    pub fail: u8,
+    pub reaped: bool,
+    /// The predecessor's cutover dropped its devices and they are not back.
+    pub dropped: bool,
+    pub msg: u8,
+    // budgets and ledgers
+    pub w: u8,
+    pub fl: u8,
+    pub kills: u8,
+    pub power: u8,
+    pub restarts: u8,
+    pub attempts: u8,
+    pub done: u8,
+    pub aborted: u8,
+    pub revived: u8,
+    pub loud: bool,
+    /// Sticky: an append made by a daemon whose view lacked an earlier append.
+    pub stale: bool,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Act {
+    WriteBegin(u8),
+    WriteEnd(u8),
+    Flush(u8),
+    PackBegin(u8),
+    PackEnd(u8),
+    Kill(u8),
+    PowerLoss,
+    ColdStart,
+    PSpawn,
+    PRecvHello,
+    PRecvReady,
+    PEarlyAbort,
+    PCut,
+    PCutTimeout,
+    PFlushSync,
+    PFlushFail,
+    PSendCutover(bool),
+    PCutoverStep(u8),
+    PSendPd(bool),
+    PRecvAlive,
+    PAliveFail,
+    PReap(bool),
+    PRevive(u8),
+    PFinishReap(bool),
+    PEnd,
+    PExit,
+    SHello,
+    SRecvAck,
+    SReady,
+    SRecvCutover,
+    SRecvPd,
+    SReplay,
+    SFetch(u8),
+    SRecover,
+    SAlive,
+    SExit(u8),
+}
+
+impl Act {
+    /// The production line this step stands for (`models/CORRESPONDENCE.md`).
+    pub fn site(&self) -> Site {
+        match self {
+            Act::WriteBegin(_) => Site::HoWriteEnter,
+            Act::WriteEnd(_) => Site::HoWalAppend,
+            Act::Flush(_) => Site::HoGuestFlush,
+            Act::PackBegin(_) => Site::HoPackEnter,
+            Act::PackEnd(_) => Site::HoPackCommit,
+            Act::Kill(_) => Site::HoProcessDies,
+            Act::PowerLoss => Site::HoPowerLoss,
+            Act::ColdStart => Site::HoColdOpen,
+            Act::PSpawn => Site::HoSpawn,
+            Act::PRecvHello => Site::HoRecvHello,
+            Act::PRecvReady => Site::HoRecvReady,
+            Act::PEarlyAbort => Site::HoEarlyAbort,
+            Act::PCut => Site::HoCut,
+            Act::PCutTimeout => Site::HoCutTimeout,
+            Act::PFlushSync => Site::HoFlushSync,
+            Act::PFlushFail => Site::HoFreezeVerdict,
+            Act::PSendCutover(_) => Site::HoSendCutover,
+            Act::PCutoverStep(_) => Site::HoCutoverStep,
+            Act::PSendPd(_) => Site::HoSendPd,
+            Act::PRecvAlive => Site::HoRecvAlive,
+            Act::PAliveFail => Site::HoAliveFail,
+            Act::PReap(_) => Site::HoReap,
+            Act::PRevive(_) => Site::HoRevive,
+            Act::PFinishReap(_) => Site::HoFinishReap,
+            Act::PEnd => Site::HoEnd,
+            Act::PExit => Site::HoExit,
+            Act::SHello => Site::HoSendHello,
+            Act::SRecvAck => Site::HoWalClaim,
+            Act::SReady => Site::HoSendReady,
+            Act::SRecvCutover => Site::HoRecvCutover,
+            Act::SRecvPd => Site::HoRecvPd,
+            Act::SReplay => Site::HoReplayTail,
+            Act::SFetch(_) => Site::HoTakeoverVerdict,
+            Act::SRecover => Site::HoRecoverDevices,
+            Act::SAlive => Site::HoSendAlive,
+            Act::SExit(_) => Site::HoSuccessorErr,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Cfg {
+    pub writes: u8,
+    pub packs: u8,
+    pub kills: u8,
+    pub power: u8,
+    pub restarts: u8,
+    pub attempts: u8,
+    /// A successor's takeover may fail its manifest read (a lost reply).
+    pub fetch_faults: bool,
+    /// Assumption production does not enforce: the guest's first write reaches the successor only after its ALIVE is sent. Without it the
+    /// successor can acknowledge a write between recovering the devices and ALIVE, then fail, and the predecessor revives from a state
+    /// that lacks it (FINDING-1, `bug_repro_*` in `tests/handoff.rs`).
+    pub writes_after_alive: bool,
+}
+
+pub struct Handoff {
+    pub cfg: Cfg,
+}
+
+fn failed(code: u8) -> Failed {
+    match code {
+        0 => Failed::CutoverSend,
+        1 => Failed::CutoverStep,
+        2 => Failed::PredsDeadSend,
+        _ => Failed::AfterPredsDead,
+    }
+}
+
+impl State {
+    fn alive(&self, i: usize) -> bool {
+        self.d[i].lf == Life::Alive
+    }
+    /// Reachable by the guest and admitting a write or a store PUT: the writers of H1.
+    fn writer(&self, i: usize) -> bool {
+        self.alive(i) && self.d[i].lis && (self.d[i].gp.admits() || hp::flush_enter(self.d[i].gf.k()).is_some())
+    }
+    fn s_alive(&self) -> bool {
+        self.sx != NONE && self.alive(self.sx as usize)
+    }
+    fn first_unborn(&self) -> Option<usize> {
+        (0..N).find(|&i| self.d[i].lf == Life::Unborn)
+    }
+    /// The process dies (killed, crashed, exited): its flocks release, the device it held quiesces, its attempt ends.
+    fn die(&mut self, i: usize) {
+        self.d[i].lf = Life::Dead;
+        self.d[i].lis = false;
+        for k in 0..2 {
+            if self.slot[k] == i as u8 {
+                self.slot[k] = NONE;
+            }
+        }
+        if self.dev == i as u8 {
+            self.dev = NONE;
+        }
+        if self.ap == i as u8 && self.pp != Pp::Idle {
+            self.pp = Pp::Idle;
+        }
+    }
+    fn unfreeze_all(&mut self, quiet: bool) {
+        let p = self.ap as usize;
+        self.d[p].gp = G::of(hp::unfreeze(self.d[p].gp.k(), quiet));
+        self.d[p].gf = G::of(hp::unfreeze(self.d[p].gf.k(), quiet));
+    }
+    fn slot_view(&self, i: usize, mode: Mode) -> (wal_lock::Slot, wal_lock::Slot) {
+        let mut v = [wal_lock::Slot::Busy; 2];
+        for k in 0..2 {
+            let free = self.slot[k] == NONE;
+            // The direct parent holds the kernel's exclusive lock on this inode (`parent_holds`, /proc/locks).
+            let parent = !free && mode == Mode::Passive && self.d[i].par != NONE && self.slot[k] == self.d[i].par && self.alive(self.d[i].par as usize);
+            v[k] = wal_lock::observe(true, true, true, true, free, parent);
+        }
+        (v[0], v[1])
+    }
+}
+
+impl Model for Handoff {
+    type State = State;
+    type Action = Act;
+
+    fn init_states(&self) -> Vec<State> {
+        let mut d = std::array::from_fn(|_| Dm { lf: Life::Unborn, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: 0, man: 0, lis: false });
+        d[0].lf = Life::Alive;
+        d[0].lis = true;
+        vec![State {
+            d,
+            slot: [0, NONE],
+            dev: 0,
+            wal: 0,
+            synced: 0,
+            head: 0,
+            acked: 0,
+            durable: 0,
+            pp: Pp::Idle,
+            ap: NONE,
+            sx: NONE,
+            snap: 0,
+            fail: 0,
+            reaped: false,
+            dropped: false,
+            msg: 0,
+            w: 0,
+            fl: 0,
+            kills: 0,
+            power: 0,
+            restarts: 0,
+            attempts: 0,
+            done: 0,
+            aborted: 0,
+            revived: 0,
+            loud: false,
+            stale: false,
+        }]
+    }
+
+    fn actions(&self, s: &State, out: &mut Vec<Act>) {
+        let c = &self.cfg;
+        let sa = s.s_alive();
+        for i in 0..N {
+            let d = &s.d[i];
+            let u = i as u8;
+            if d.lf != Life::Alive {
+                continue;
+            }
+            // the guest
+            if d.lis && s.w < c.writes && d.gp.admits() && !(c.writes_after_alive && d.ss == Ss::Recovered) {
+                out.push(Act::WriteBegin(u));
+            }
+            if d.gp.1 > 0 {
+                out.push(Act::WriteEnd(u));
+            }
+            if d.lis && s.acked > s.durable {
+                out.push(Act::Flush(u));
+            }
+            if d.lis && s.fl < c.packs && hp::flush_enter(d.gf.k()).is_some() {
+                out.push(Act::PackBegin(u));
+            }
+            if d.gf.1 > 0 {
+                out.push(Act::PackEnd(u));
+            }
+            if s.kills < c.kills {
+                out.push(Act::Kill(u));
+            }
+            // a successor's own failure at any step before it serves
+            if !matches!(d.ss, Ss::Cold | Ss::Serving) {
+                out.push(Act::SExit(u));
+            }
+        }
+        if s.power < c.power && (0..N).any(|i| s.alive(i)) {
+            out.push(Act::PowerLoss);
+        }
+        if s.restarts < c.restarts {
+            if let Some(_c) = s.first_unborn() {
+                let (a, b) = s.slot_view(0, Mode::Cold);
+                if wal_lock::claim(Mode::Cold, a, b) == Hold::Primary && s.slot[0] == NONE {
+                    out.push(Act::ColdStart);
+                }
+            }
+        }
+        // the predecessor
+        if s.pp == Pp::Idle && s.attempts < c.attempts && s.first_unborn().is_some() {
+            let any = (0..N).any(|i| s.alive(i) && matches!(s.d[i].ss, Ss::Cold | Ss::Serving) && s.d[i].lis && s.d[i].gp.serving() && s.d[i].gf.serving());
+            if any {
+                out.push(Act::PSpawn);
+            }
+        }
+        let p = s.ap as usize;
+        match s.pp {
+            Pp::Idle => {}
+            Pp::Spawned => {
+                if sa && s.msg & HELLO != 0 {
+                    out.push(Act::PRecvHello);
+                }
+                out.push(Act::PEarlyAbort);
+            }
+            Pp::Acked => {
+                if sa && s.msg & READY != 0 {
+                    out.push(Act::PRecvReady);
+                }
+                out.push(Act::PEarlyAbort);
+            }
+            Pp::Freezing => {
+                if hp::cut(s.d[p].gp.k()).is_some() && hp::cut(s.d[p].gf.k()).is_some() {
+                    out.push(Act::PCut);
+                }
+                out.push(Act::PCutTimeout);
+            }
+            Pp::Flushing => {
+                out.push(Act::PFlushSync);
+                out.push(Act::PFlushFail);
+            }
+            Pp::Frozen => {
+                out.push(Act::PSendCutover(sa));
+            }
+            Pp::CutoverSent => {
+                for r in 0..3 {
+                    out.push(Act::PCutoverStep(r));
+                }
+            }
+            Pp::CutDone => out.push(Act::PSendPd(sa)),
+            Pp::PdSent => {
+                if s.msg & ALIVE != 0 {
+                    out.push(Act::PRecvAlive);
+                } else {
+                    out.push(Act::PAliveFail);
+                }
+            }
+            Pp::Aborting => {
+                out.push(Act::PReap(true));
+                if sa {
+                    out.push(Act::PReap(false));
+                }
+            }
+            Pp::Reviving => {
+                for r in 0..3 {
+                    out.push(Act::PRevive(r));
+                }
+            }
+            Pp::Exiting(_) => out.push(Act::PExit),
+            Pp::Ending(k) => {
+                if sa && !matches!(k, En::Succeeded | En::NotServed) {
+                    out.push(Act::PFinishReap(true));
+                    out.push(Act::PFinishReap(false));
+                } else {
+                    out.push(Act::PEnd);
+                }
+            }
+        }
+        // the successor. While the predecessor decides to reap it (`Aborting`, `Ending`) the kill is already on its way: the successor takes
+        // no protocol step (only its own failure, above); a reap that fails (`PReap(false)`) lets it run on.
+        let reaping = matches!(s.pp, Pp::Aborting | Pp::Ending(_));
+        if s.sx != NONE && sa && !reaping {
+            let x = s.sx as usize;
+            let pa = s.ap != NONE && s.alive(s.ap as usize);
+            match s.d[x].ss {
+                Ss::Preparing if pa => out.push(Act::SHello),
+                Ss::HelloSent if s.msg & ACK != 0 && pa => out.push(Act::SRecvAck),
+                Ss::Warm if pa => out.push(Act::SReady),
+                Ss::ReadySent if s.msg & CUT != 0 => out.push(Act::SRecvCutover),
+                Ss::GotCutover if s.msg & PD != 0 => out.push(Act::SRecvPd),
+                Ss::GotPd => out.push(Act::SReplay),
+                Ss::Replayed => {
+                    out.push(Act::SFetch(0));
+                    if s.head == 0 {
+                        out.push(Act::SFetch(1));
+                    }
+                    if c.fetch_faults {
+                        out.push(Act::SFetch(2));
+                    }
+                }
+                Ss::Adopted if s.dev == NONE => out.push(Act::SRecover),
+                Ss::Recovered if pa => out.push(Act::SAlive),
+                _ => {}
+            }
+        }
+    }
+
+    fn next_state(&self, s: &State, a: Act) -> Option<State> {
+        let mut n = s.clone();
+        let _site = a.site();
+        let p = s.ap as usize;
+        match a {
+            Act::WriteBegin(i) => {
+                let i = i as usize;
+                n.d[i].gp = G::of(hp::enter(s.d[i].gp.k())?);
+                n.w += 1;
+            }
+            Act::WriteEnd(i) => {
+                let i = i as usize;
+                if s.d[i].app != s.wal {
+                    n.stale = true;
+                }
+                n.wal = s.wal + 1;
+                n.d[i].app = n.wal;
+                n.acked = n.wal;
+                n.d[i].gp = G::of(hp::exit(s.d[i].gp.k()));
+            }
+            Act::Flush(_) => {
+                n.synced = s.wal;
+                n.durable = s.acked;
+            }
+            Act::PackBegin(i) => {
+                let i = i as usize;
+                n.d[i].gf = G::of(hp::flush_enter(s.d[i].gf.k())?);
+                n.fl += 1;
+            }
+            Act::PackEnd(i) => {
+                let i = i as usize;
+                // The head CAS is conditioned on the manifest the daemon holds: a stale holder commits nothing.
+                if s.d[i].man == s.head {
+                    n.head = s.d[i].app;
+                    n.d[i].man = s.d[i].app;
+                }
+                n.d[i].gf = G::of(hp::exit(s.d[i].gf.k()));
+            }
+            Act::Kill(i) => {
+                n.kills += 1;
+                n.die(i as usize);
+            }
+            Act::PowerLoss => {
+                n.power += 1;
+                for i in 0..N {
+                    if n.alive(i) {
+                        n.die(i);
+                    }
+                }
+                n.wal = s.synced;
+                n.acked = s.durable;
+                n.pp = Pp::Idle;
+            }
+            Act::ColdStart => {
+                let c = s.first_unborn()?;
+                n.restarts += 1;
+                n.slot[0] = c as u8;
+                n.d[c] = Dm { lf: Life::Alive, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: s.wal, man: s.head, lis: true };
+                if s.dev == NONE {
+                    n.dev = c as u8;
+                }
+            }
+            Act::PSpawn => {
+                let pr = (0..N).find(|&i| s.alive(i) && matches!(s.d[i].ss, Ss::Cold | Ss::Serving) && s.d[i].lis && s.d[i].gp.serving() && s.d[i].gf.serving())?;
+                let x = s.first_unborn()?;
+                n.attempts += 1;
+                n.dropped = false;
+                n.ap = pr as u8;
+                n.sx = x as u8;
+                n.msg = 0;
+                n.pp = Pp::Spawned;
+                n.d[x] = Dm { lf: Life::Alive, ss: Ss::Preparing, par: pr as u8, gp: G::OPEN, gf: G::OPEN, app: 0, man: 0, lis: false };
+            }
+            Act::PRecvHello => {
+                n.snap = s.d[p].app;
+                n.msg |= ACK;
+                n.pp = Pp::Acked;
+            }
+            Act::PRecvReady => {
+                n.d[p].gp = G::of(hp::freeze(s.d[p].gp.k()));
+                n.d[p].gf = G::of(hp::freeze(s.d[p].gf.k()));
+                n.pp = Pp::Freezing;
+            }
+            Act::PEarlyAbort => n.pp = Pp::Ending(En::Aborted),
+            Act::PCut => {
+                n.d[p].gp = G::of(hp::cut(s.d[p].gp.k())?);
+                n.d[p].gf = G::of(hp::cut(s.d[p].gf.k())?);
+                n.pp = Pp::Flushing;
+            }
+            Act::PCutTimeout => {
+                // the cut did not complete in `CUT_WAIT`: freeze_verdict(false, _) aborts, Failed::FreezeFailed serves
+                if freeze_verdict(false, false) != Freeze::Abort {
+                    return None;
+                }
+                let v = hp::abort_verdict(Failed::FreezeFailed, false);
+                if hp::gate_after(v, false) {
+                    n.unfreeze_all(hp::abort_quiet(Failed::FreezeFailed, false));
+                }
+                n.pp = Pp::Ending(En::Aborted);
+            }
+            Act::PFlushSync => {
+                n.synced = s.wal;
+                if freeze_verdict(true, true) != Freeze::Frozen {
+                    return None;
+                }
+                n.pp = Pp::Frozen;
+            }
+            Act::PFlushFail => {
+                // The FLUSH after the cut failed: only `freeze_verdict` may let the handoff go on.
+                if freeze_verdict(true, false) == Freeze::Frozen {
+                    n.pp = Pp::Frozen;
+                } else {
+                    let v = hp::abort_verdict(Failed::FreezeFailed, false);
+                    if hp::gate_after(v, false) {
+                        n.unfreeze_all(hp::abort_quiet(Failed::FreezeFailed, false));
+                    }
+                    n.pp = Pp::Ending(En::Aborted);
+                }
+            }
+            Act::PSendCutover(ok) => {
+                if ok {
+                    n.msg |= CUT;
+                    n.pp = Pp::CutoverSent;
+                } else {
+                    n.fail = 0;
+                    n.pp = Pp::Aborting;
+                }
+            }
+            Act::PCutoverStep(r) => match r {
+                0 => {
+                    if s.dev == s.ap {
+                        n.dev = NONE;
+                        n.dropped = true;
+                    }
+                    n.pp = Pp::CutDone;
+                }
+                // the cutover failed having dropped the server (devices QUIESCED), or before
+                1 => {
+                    if s.dev == s.ap {
+                        n.dev = NONE;
+                        n.dropped = true;
+                    }
+                    n.fail = 1;
+                    n.pp = Pp::Aborting;
+                }
+                _ => {
+                    n.fail = 1;
+                    n.pp = Pp::Aborting;
+                }
+            },
+            Act::PSendPd(ok) => {
+                if ok {
+                    n.msg |= PD;
+                    n.pp = Pp::PdSent;
+                } else {
+                    n.fail = 2;
+                    n.pp = Pp::Aborting;
+                }
+            }
+            Act::PRecvAlive => {
+                n.done += 1;
+                n.pp = Pp::Ending(En::Succeeded);
+            }
+            Act::PAliveFail => {
+                n.fail = 3;
+                n.pp = Pp::Aborting;
+            }
+            Act::PReap(ok) => {
+                if ok && s.s_alive() {
+                    n.die(s.sx as usize);
+                    // `die` ends the attempt only when the predecessor died
+                }
+                let reaped = ok;
+                n.reaped = reaped;
+                let f = failed(s.fail);
+                let v = hp::abort_verdict(f, reaped);
+                let q = hp::abort_quiet(f, reaped);
+                match v {
+                    Abort::Serve => {
+                        if hp::gate_after(v, false) {
+                            n.unfreeze_all(q);
+                        }
+                        n.pp = Pp::Ending(En::Aborted);
+                    }
+                    Abort::Revive => n.pp = Pp::Reviving,
+                    Abort::NotServed => n.pp = Pp::Ending(En::NotServed),
+                }
+            }
+            Act::PRevive(r) => {
+                let f = failed(s.fail);
+                let v = hp::abort_verdict(f, s.reaped);
+                let q = hp::abort_quiet(f, s.reaped);
+                // 0: every device back; 1: one of two missing; 2: the revival failed
+                let (complete, back) = match r {
+                    0 => (hp::revival_complete(2, 0), true),
+                    1 => (hp::revival_complete(2, 1), false),
+                    _ => (false, false),
+                };
+                if back {
+                    n.dev = s.ap;
+                    n.dropped = false;
+                }
+                if r == 2 {
+                    if hp::gate_after(v, false) {
+                        n.unfreeze_all(q);
+                    }
+                    n.pp = Pp::Ending(En::NotServed);
+                } else {
+                    if hp::gate_after(v, complete) {
+                        n.unfreeze_all(q);
+                    }
+                    n.pp = Pp::Ending(if complete { En::Revived } else { En::NotServed });
+                }
+            }
+            Act::PFinishReap(ok) => {
+                if ok {
+                    n.die(s.sx as usize);
+                    n.pp = s.pp;
+                } else {
+                    // `finish_attempt`: a successor that cannot be reaped while the export-set fence is held is `NotServed`
+                    n.pp = Pp::Ending(En::NotServed);
+                }
+            }
+            Act::PEnd => {
+                let Pp::Ending(k) = s.pp else { return None };
+                if hp::end_reopens(k.k()) {
+                    n.d[p].gf = G::of(hp::unfreeze(s.d[p].gf.k(), true));
+                }
+                match k {
+                    En::Aborted => {
+                        n.aborted += 1;
+                        n.pp = Pp::Idle;
+                    }
+                    En::Revived => {
+                        n.revived += 1;
+                        n.pp = Pp::Idle;
+                    }
+                    En::Succeeded => n.pp = Pp::Exiting(k),
+                    En::NotServed => {
+                        n.loud = true;
+                        n.pp = Pp::Exiting(k);
+                    }
+                }
+            }
+            Act::PExit => n.die(p),
+            Act::SHello => {
+                n.msg |= HELLO;
+                n.d[s.sx as usize].ss = Ss::HelloSent;
+            }
+            Act::SRecvAck => {
+                let x = s.sx as usize;
+                let (a, b) = s.slot_view(x, Mode::Passive);
+                match wal_lock::claim(Mode::Passive, a, b) {
+                    Hold::Primary => n.slot[0] = s.sx,
+                    Hold::Alternate => n.slot[1] = s.sx,
+                    _ => {
+                        // refused: the successor returns the error and exits
+                        n.die(x);
+                        return Some(n);
+                    }
+                }
+                n.d[x].app = s.wal;
+                n.d[x].man = s.head;
+                n.d[x].gf = G::of(hp::freeze(Gate { phase: Phase::Serving, inflight: 0 }));
+                n.d[x].ss = Ss::Warm;
+            }
+            Act::SReady => {
+                n.msg |= READY;
+                n.d[s.sx as usize].ss = Ss::ReadySent;
+            }
+            Act::SRecvCutover => n.d[s.sx as usize].ss = Ss::GotCutover,
+            Act::SRecvPd => n.d[s.sx as usize].ss = Ss::GotPd,
+            Act::SReplay => {
+                let x = s.sx as usize;
+                n.d[x].app = s.wal;
+                n.d[x].ss = Ss::Replayed;
+            }
+            Act::SFetch(r) => {
+                let x = s.sx as usize;
+                let fetch = match r {
+                    0 => Fetch::Fetched,
+                    1 => Fetch::Absent,
+                    _ => Fetch::Failed,
+                };
+                match hp::takeover_verdict(u64::from(s.d[x].app), u64::from(s.snap), fetch, s.d[x].man == 0) {
+                    Takeover::Adopt => {
+                        if r == 0 {
+                            n.d[x].man = s.head;
+                        }
+                        n.d[x].ss = Ss::Adopted;
+                    }
+                    Takeover::Refuse => n.die(x),
+                }
+            }
+            Act::SRecover => {
+                let x = s.sx as usize;
+                n.dev = s.sx;
+                n.d[x].lis = true;
+                n.d[x].ss = Ss::Recovered;
+            }
+            Act::SAlive => {
+                let x = s.sx as usize;
+                n.msg |= ALIVE;
+                n.d[x].gf = G::of(hp::unfreeze(s.d[x].gf.k(), true));
+                n.d[x].ss = Ss::Serving;
+            }
+            Act::SExit(i) => n.die(i as usize),
+        }
+        Some(n)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("H1 one writer: at most one live daemon admits a write or a PUT and is reachable", |_, s: &State| {
+                (0..N).filter(|&i| s.writer(i)).count() <= 1
+            }),
+            Property::always("H2a no acknowledged write is lost: no append from a stale view, every writer has applied every ack", |_, s: &State| {
+                !s.stale && (0..N).filter(|&i| s.writer(i)).all(|i| s.d[i].app >= s.acked)
+            }),
+            Property::always("H2b a writer holds the store's head (the manifest it serves is current)", |_, s: &State| {
+                (0..N).filter(|&i| s.writer(i)).all(|i| s.d[i].man == s.head)
+            }),
+            Property::always("H3b a gate reopens after a cutover only with the device back", |_, s: &State| {
+                !(s.dropped && s.ap != NONE && s.alive(s.ap as usize) && s.d[s.ap as usize].gp.serving())
+            }),
+            Property::always("H3 never stuck: where nothing can move, the gates are open and the device served, or the failure was raised", |m, s: &State| {
+                let mut v = vec![];
+                m.actions(s, &mut v);
+                if !v.is_empty() {
+                    return true;
+                }
+                let live: Vec<usize> = (0..N).filter(|&i| s.alive(i)).collect();
+                if live.is_empty() {
+                    // nothing alive and no restart possible: only the spent budget or the end of the daemons explains it
+                    return s.loud || s.restarts >= m.cfg.restarts || s.first_unborn().is_none() || s.power > 0;
+                }
+                if s.loud {
+                    return true;
+                }
+                live.iter().all(|&i| s.d[i].gp.serving() && s.d[i].gf.serving()) && live.iter().any(|&i| s.dev == i as u8)
+            }),
+            Property::sometimes("a handoff succeeds", |_, s: &State| s.done >= 1),
+            Property::sometimes("two handoffs in a row succeed", |_, s: &State| s.done >= 2),
+            Property::sometimes("an aborted handoff leaves the predecessor serving", |_, s: &State| s.aborted >= 1 && s.pp == Pp::Idle && (0..N).any(|i| s.writer(i))),
+            Property::sometimes("a failed handoff after the cutover is revived", |_, s: &State| s.revived >= 1),
+            Property::sometimes("a handoff fails loudly", |_, s: &State| s.loud),
+            Property::sometimes("a cold restart takes the slot of a dead owner", |_, s: &State| s.restarts >= 1 && s.d[1..].iter().any(|d| d.ss == Ss::Cold && d.lf == Life::Alive)),
+        ]
+    }
+}

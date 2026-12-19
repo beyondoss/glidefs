@@ -1,0 +1,59 @@
+//! The production line of each step of `handoff.rs` (the `Ho*` sites of `correspondence::Site`). One row per production line.
+use crate::correspondence::{Site, SiteInfo};
+
+const PR: &str = "glidefs/src/handoff/predecessor.rs";
+const CO: &str = "glidefs/src/handoff/coordinator.rs";
+const SU: &str = "glidefs/src/handoff/successor.rs";
+const GT: &str = "glidefs/src/handoff/gate.rs";
+const WL: &str = "glidefs/src/block/wal.rs";
+const FL: &str = "glidefs/src/block/write_cache/flush.rs";
+const SV: &str = "glidefs/src/cli/server.rs";
+
+macro_rules! s {
+    ($what:expr, $file:expr, $anchor:expr) => {
+        Some(SiteInfo { what: $what, file: $file, anchor: $anchor })
+    };
+}
+
+pub fn info(s: Site) -> Option<SiteInfo> {
+    use Site::*;
+    match s {
+        HoWriteEnter => s!("guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight", GT, "pub fn enter(&self) -> Result<WriteGuard"),
+        HoWalAppend => s!("the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit)", WL, "pub fn append_batch(&self, buf: &mut [u8]) -> io::Result<()> {"),
+        HoGuestFlush => s!("guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable", WL, "pub fn sync(&self) -> io::Result<()> {"),
+        HoPackEnter => s!("a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter)", FL, "let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;"),
+        HoPackCommit => s!("the flush cycle commits the head, conditioned on the manifest the cache holds (HeadRegister CAS)", FL, "async fn commit_head("),
+        HoProcessDies => s!("environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry)", SV, "pub async fn run_server_as_successor(socket_path: PathBuf)"),
+        HoPowerLoss => s!("environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs)", WL, "pub(crate) fn open(self) -> io::Result<Wal> {"),
+        HoColdOpen => s!("a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold)", WL, "let mode = if passive { Mode::Passive } else { Mode::Cold };"),
+        HoSpawn => s!("the predecessor spawns the successor", PR, "let mut successor = spawn_successor(successor_binary, socket_path, config_path, dry_run)?;"),
+        HoRecvHello => s!("P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK", PR, "let exports = coord.snapshot().await;"),
+        HoRecvReady => s!("P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze)", PR, "tracing::info!(\"handoff: successor READY; freezing handlers\");"),
+        HoEarlyAbort => s!("P aborts before the freeze (timeout, dead successor, a refused HELLO or READY): it stays serving", PR, "reason: \"timeout waiting for READY\".into(),"),
+        HoCut => s!("freeze_all's cut: both gates cut once nothing is in flight (handoff_phase::cut)", CO, "let writes_cut = handler.cut_for_handoff();"),
+        HoCutTimeout => s!("the cut did not finish in CUT_WAIT: the freeze fails and the predecessor serves again", CO, "details: format!(\"writes or flushes still in flight on '{name}' after {}s; handoff not cut"),
+        HoFlushSync => s!("freeze_all's FLUSH after the cut: the WAL is synced", CO, "tokio::task::spawn_blocking(move || cache.flush())"),
+        HoFreezeVerdict => s!("the FLUSH failed: durability::freeze_verdict decides whether the predecessor may report frozen", CO, "if glidefs_kernels::durability::freeze_verdict(cut_done, flush_done)"),
+        HoSendCutover => s!("P sends CUTOVER; a failed send is Failed::CutoverSend", PR, "if let Err(e) = send_one(sock, &HandoffMessage::Cutover).await {"),
+        HoCutoverStep => s!("P's cutover step: it drops its ublk server (devices QUIESCED); a failure is Failed::CutoverStep", PR, "if let Err(e) = strategy.predecessor_cutover(&mut cutover_ctx).await {"),
+        HoSendPd => s!("P sends PREDS_DEAD; a failed send is Failed::PredsDeadSend", PR, "if let Err(e) = send_one(sock, &HandoffMessage::PredsDead).await {"),
+        HoRecvAlive => s!("P receives ALIVE: the handoff succeeded", PR, "let recovered_count = match msg {"),
+        HoAliveFail => s!("no ALIVE (timeout, EOF, an abort): Failed::AfterPredsDead", PR, "tracing::error!(\"handoff: timeout waiting for ALIVE\");"),
+        HoReap => s!("abort_after_freeze reaps the successor", PR, "let reaped = successor.reap().await;"),
+        HoRevive => s!("abort_after_freeze: the verdict (handoff_phase::abort_verdict), the device revival and the gates (gate_after, revival_complete)", PR, "match coord.revive_after_failed_handoff().await {"),
+        HoFinishReap => s!("finish_attempt: a successor that cannot be reaped under the export-set fence is NotServed", PR, "if !successor.reap().await && fence.is_some() {"),
+        HoEnd => s!("end_handoff: the caches reopen only where handoff_phase::end_reopens says; a Succeeded or NotServed predecessor exits", PR, "coord.reopen_caches(end_reopens(ended)).await;"),
+        HoExit => s!("a Succeeded or NotServed predecessor exits (the listener fds go to the successor; a NotServed daemon exits for the operator)", SV, "*not_served = Some(reason.clone());"),
+        HoSendHello => s!("S sends HELLO", SU, "send_one(&sock, &hello).await.context(\"send HELLO\")?;"),
+        HoWalClaim => s!("S opens its WAL passively: the free slot while its parent holds the other (wal_lock::observe, claim)", WL, "let hold = wal_lock::claim(mode, first, second);"),
+        HoSendReady => s!("S sends READY", SU, "send_one(&sock, &HandoffMessage::Ready).await.context(\"send READY\")?;"),
+        HoRecvCutover => s!("S receives CUTOVER", SU, "HandoffMessage::Cutover => {}"),
+        HoRecvPd => s!("S receives PREDS_DEAD", SU, "HandoffMessage::PredsDead => {}"),
+        HoReplayTail => s!("S replays the WAL tail P appended since warming", CO, "match tokio::task::spawn_blocking(move || replay_cache.replay_wal_tail()).await {"),
+        HoTakeoverVerdict => s!("S reloads the manifest and adopts only on handoff_phase::takeover_verdict (the replay reached last_wal_seq, the manifest is the store's)", CO, "match takeover_verdict(cache.last_persisted_seq(), snap.last_wal_seq, fetch, local_manifest_empty) {"),
+        HoRecoverDevices => s!("S recovers the QUIESCED devices and the guest reaches it", CO, "let recovered = server.recover_devices_by_id(ids, get_handler).await;"),
+        HoSendAlive => s!("S sends ALIVE and reopens its caches (reopen_caches(true))", SU, "send_one(&sock, &HandoffMessage::Alive { recovered_count })"),
+        HoSuccessorErr => s!("S returns an error at any step before it serves (warming, a refused takeover, a timeout, EOF) and its process exits", SV, ".context(\"handoff successor takeover failed\")?;"),
+        _ => None,
+    }
+}

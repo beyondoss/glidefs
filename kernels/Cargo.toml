@@ -586,6 +586,12 @@ mut_boot_serves_unrecovered = []
 mut_detach_forgives_held_cache = []
 # Reject a cold open even after acquiring both slots (reused live PID).
 mut_wal_live_pid = []
+# A cold opener takes the primary slot beside a live holder of the alternate: Verus red on `wal_lock::claim`, red in the handoff model (`models/tests/handoff.rs`).
+mut_wal_cold_takes_busy = []
+# An aborted freeze leaves the gate frozen: Verus red on `handoff_phase::unfreeze`, red in the handoff model.
+mut_h_frozen_unfreeze_stuck = []
+# A failed manifest read counts as the store having none: Verus red on `handoff_phase::takeover_verdict`, red in the handoff model.
+mut_h_failed_fetch_is_absent = []
 
 # `detach_handoff` (area C, second pass): a detach that meets a handoff. Each is red in Verus and in `kernels/tests/detach_handoff.rs`.
 # origin/main: a teardown that owes leaves nothing behind (the export already left the map), so the retry reports `Ok`: Verus red on `detach_handoff::thm_a_detach_never_releases_a_volume_a_handoff_holds`.

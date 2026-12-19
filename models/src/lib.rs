@@ -8,6 +8,8 @@
 
 pub mod correspondence;
 pub mod gc;
+pub mod handoff;
+pub mod handoff_sites;
 pub mod harness;
 pub mod recorder;
 pub mod store;

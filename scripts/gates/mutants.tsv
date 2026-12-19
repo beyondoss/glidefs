@@ -510,3 +510,6 @@ mut_scan_heads_last	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_shared_http_unpinned	-	glidefs:the_shared_client_keeps_the_stores_connect_timeout	-
+mut_wal_cold_takes_busy	y	models:h1_a_cold_restart_never_runs_beside_a_live_successor	-
+mut_h_frozen_unfreeze_stuck	y	models:h3_an_aborted_freeze_never_leaves_a_gate_frozen	-
+mut_h_failed_fetch_is_absent	y	models:h2_a_failed_manifest_read_is_never_adopted	-

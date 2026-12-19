@@ -103,6 +103,43 @@ pub enum Site {
     V51ReapDelete,
     V51AttachGet,
     V51AttachSeize,
+    // live handoff (`handoff.rs`, rows in `handoff_sites.rs`)
+    HoWriteEnter,
+    HoWalAppend,
+    HoGuestFlush,
+    HoPackEnter,
+    HoPackCommit,
+    HoProcessDies,
+    HoPowerLoss,
+    HoColdOpen,
+    HoSpawn,
+    HoRecvHello,
+    HoRecvReady,
+    HoEarlyAbort,
+    HoCut,
+    HoCutTimeout,
+    HoFlushSync,
+    HoFreezeVerdict,
+    HoSendCutover,
+    HoCutoverStep,
+    HoSendPd,
+    HoRecvAlive,
+    HoAliveFail,
+    HoReap,
+    HoRevive,
+    HoFinishReap,
+    HoEnd,
+    HoExit,
+    HoSendHello,
+    HoWalClaim,
+    HoSendReady,
+    HoRecvCutover,
+    HoRecvPd,
+    HoReplayTail,
+    HoTakeoverVerdict,
+    HoRecoverDevices,
+    HoSendAlive,
+    HoSuccessorErr,
 }
 
 pub struct SiteInfo {
@@ -134,6 +171,9 @@ macro_rules! s {
 
 pub fn info(s: Site) -> SiteInfo {
     use Site::*;
+    if let Some(i) = crate::handoff_sites::info(s) {
+        return i;
+    }
     match s {
         GcListChunks => s!("collector: LIST chunks/ (packs and markers, one listing), pages", GC, "let mut stream = content_store.object_store().list(Some(&chunks_prefix));"),
         GcScanAfter => s!("collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests)", GC, "while let Some(class) = scan_after(prev) {"),
@@ -226,6 +266,8 @@ pub fn info(s: Site) -> SiteInfo {
         V51ReapDelete => s!("v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating)", GC, "match heads.reap_creating(&name, inc, ver).await {"),
         V51AttachGet => s!("attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older", HD, "// attach_on: the read the fence decides on"),
         V51AttachSeize => s!("attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again", HD, "// attach_on: the seize is one CAS on the read's version"),
+        // the handoff sites are described by `handoff_sites::info`, answered above
+        _ => unreachable!("a site without a row"),
     }
 }
 
@@ -247,6 +289,7 @@ pub const ALL: &[Site] = &{
         V51CutSnapshotPut, V51CutTomb, V51RetrySnapshotHead, V51RetryTombHead, V51DeleteTomb, V51TagGet, V51TagPut, V51PromoteRead, V51PromoteBasePut, V51PromoteBaseGet, V51PromoteIxGet, V51PromoteIxPut,
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
+        HoWriteEnter, HoWalAppend, HoGuestFlush, HoPackEnter, HoPackCommit, HoProcessDies, HoPowerLoss, HoColdOpen, HoSpawn, HoRecvHello, HoRecvReady, HoEarlyAbort, HoCut, HoCutTimeout, HoFlushSync, HoFreezeVerdict, HoSendCutover, HoCutoverStep, HoSendPd, HoRecvAlive, HoAliveFail, HoReap, HoRevive, HoFinishReap, HoEnd, HoExit, HoSendHello, HoWalClaim, HoSendReady, HoRecvCutover, HoRecvPd, HoReplayTail, HoTakeoverVerdict, HoRecoverDevices, HoSendAlive, HoSuccessorErr,
     ]
 };
 
