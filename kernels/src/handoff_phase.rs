@@ -24,6 +24,7 @@
 //! `abort_verdict`, red in `handoff::predecessor::tests` too: `mut_h_serves_unreaped` (a successor told PREDS_DEAD and not reaped is reported
 //! serving), `mut_h_cutover_send_revives` (a CUTOVER that never left revives devices that were never cut over), `mut_h_never_revives`
 //! (devices already cut over are reported serving without a revival), `mut_h_opens_before_revive` (the gates reopen although the revival failed), `mut_h_partial_revival_ok` (a revival that left a device missing counts as served), `mut_h_succeeded_reopens` (the predecessor reopens its flush gate after a successful handoff).
+//! `mut_h_incomplete_revival_revived` (a failed or partial revival is reported revived), `mut_h_partial_recovery_serves` (FINDING-2: a successor that recovered fewer devices than the snapshot lists sends ALIVE), `mut_h_unreaped_finish_ok` (an unreaped successor under the export-set fence is not `NotServed`).
 //! The successor's gate (`succ_hold`, `succ_release`; FINDING-1), red in `tests/handoff_succ_gate.rs` and the handoff model: `mut_h_succ_serves_today` (the successor serves from the device recovery, before the predecessor's COMMIT), `mut_h_succ_releases_uncommitted` (its gate opens without a COMMIT).
 
 use vstd::prelude::*;
@@ -765,6 +766,107 @@ pub proof fn thm_a_revival_is_served_only_when_no_device_is_missing(expected: u6
 {
 }
 
+/// What a revival came to: `missing` is `None` when the revival call itself failed, `Some(n)` when it returned and `n` of the `expected` devices
+/// are not served. Only a call that returned with nothing missing is a revival; a failed call and a partial one leave the daemon `NotServed`.
+#[cfg(not(feature = "mut_h_incomplete_revival_revived"))]
+pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
+    match missing {
+        Some(m) => if revival_complete_spec(expected, m) { Ended::Revived } else { Ended::NotServed },
+        None => Ended::NotServed,
+    }
+}
+
+/// Mutation: a revival that failed or left devices missing counts as revived (the gates reopen over devices nobody serves).
+#[cfg(feature = "mut_h_incomplete_revival_revived")]
+pub open spec fn revival_ended_spec(expected: u64, missing: Option<u64>) -> Ended {
+    Ended::Revived
+}
+
+/// `abort_after_freeze`'s outcome for a revival: the one decision between `RevivedFromFailedHandoff` and `NotServed`, and (via `gate_after`) whether
+/// the gates reopen. The production code and the handoff model both call it.
+pub fn revival_ended(expected: u64, missing: Option<u64>) -> (r: Ended)
+    ensures
+        r == revival_ended_spec(expected, missing),
+{
+    if cfg!(feature = "mut_h_incomplete_revival_revived") {
+        return Ended::Revived;
+    }
+    match missing {
+        Some(m) => if revival_complete(expected, m) { Ended::Revived } else { Ended::NotServed },
+        None => Ended::NotServed,
+    }
+}
+
+/// P.handoff.glidefs-a-failed-or-partial-revival-is-never-revived: the predecessor reports `Revived` (and `gate_after` reopens its gates)
+/// only when the revival call returned and no expected device is missing. Liveness partner: a revival with nothing missing is always `Revived`.
+pub proof fn thm_a_failed_or_partial_revival_is_never_revived(expected: u64, missing: Option<u64>)
+    ensures
+        revival_ended_spec(expected, missing) is Revived ==> missing == Some(0u64),
+        missing == Some(0u64) ==> revival_ended_spec(expected, missing) is Revived,
+        missing is None ==> revival_ended_spec(expected, missing) is NotServed,
+{
+}
+
+/// The successor's verdict on its own device recovery (`CrhStrategy::successor_takeover`): it sends ALIVE, and so serves, only when every device
+/// the predecessor's snapshot listed was recovered (`missing == 0`). A successor that recovered fewer fails before ALIVE: the predecessor
+/// reaps it and revives, so no device is left QUIESCED behind a reported success.
+#[cfg(not(feature = "mut_h_partial_recovery_serves"))]
+pub open spec fn recover_spec(missing: u64) -> Takeover {
+    if missing == 0 { Takeover::Adopt } else { Takeover::Refuse }
+}
+
+/// Mutation (today, FINDING-2): a partial recovery is reported ALIVE and served; the missing devices stay QUIESCED.
+#[cfg(feature = "mut_h_partial_recovery_serves")]
+pub open spec fn recover_spec(missing: u64) -> Takeover {
+    Takeover::Adopt
+}
+
+pub fn recover_verdict(missing: u64) -> (r: Takeover)
+    ensures
+        r == recover_spec(missing),
+{
+    if cfg!(feature = "mut_h_partial_recovery_serves") || missing == 0 { Takeover::Adopt } else { Takeover::Refuse }
+}
+
+/// P.handoff.glidefs-a-successor-serves-only-with-every-device-recovered: a successor adopts its recovery (sends ALIVE) only when no device the
+/// snapshot listed is missing. Liveness partner: a recovery with nothing missing is always adopted.
+pub proof fn thm_a_successor_serves_only_with_every_device_recovered(missing: u64)
+    ensures
+        recover_spec(missing) is Adopt ==> missing == 0,
+        missing == 0 ==> recover_spec(missing) is Adopt,
+{
+}
+
+/// `finish_attempt`: whether an attempt that did not succeed ends `NotServed` after its last reap. A successor that could not be reaped while the
+/// export-set fence is held may still own a WAL slot and be replaying under a resumed export set, so the daemon must not go on serving.
+#[cfg(not(feature = "mut_h_unreaped_finish_ok"))]
+pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
+    !reaped && fence_held
+}
+
+/// Mutation: an unreaped successor never makes the attempt `NotServed` (the export set resumes beside a live successor).
+#[cfg(feature = "mut_h_unreaped_finish_ok")]
+pub open spec fn finish_not_served_spec(reaped: bool, fence_held: bool) -> bool {
+    false
+}
+
+pub fn finish_not_served(reaped: bool, fence_held: bool) -> (r: bool)
+    ensures
+        r == finish_not_served_spec(reaped, fence_held),
+{
+    !cfg!(feature = "mut_h_unreaped_finish_ok") && !reaped && fence_held
+}
+
+/// P.handoff.glidefs-an-unreaped-successor-under-the-fence-is-not-served: a failed reap while the export-set fence is held is `NotServed`; a
+/// reaped successor, or none to guard (no fence), never is. Liveness partner: a reaped successor never makes an attempt `NotServed`.
+pub proof fn thm_an_unreaped_successor_under_the_fence_is_not_served(reaped: bool, fence_held: bool)
+    ensures
+        finish_not_served_spec(reaped, fence_held) ==> !reaped && fence_held,
+        (!reaped && fence_held) ==> finish_not_served_spec(reaped, fence_held),
+        reaped ==> !finish_not_served_spec(reaped, fence_held),
+{
+}
+
 /// The `successor_quiet` to pass to `unfreeze` for a failure: the exec form of `quiet_spec`, so the coordinator reopens a gate with the
 /// proven answer and never with a literal.
 pub fn abort_quiet(f: Failed, reaped: bool) -> (r: bool)
@@ -921,6 +1023,33 @@ mod tests {
         assert!(revival_complete(0, 0));
         assert!(!revival_complete(2, 1), "one of two missing");
         assert!(!revival_complete(2, 2));
+    }
+
+    /// `thm_a_failed_or_partial_revival_is_never_revived`.
+    #[test]
+    fn only_a_complete_revival_is_revived() {
+        assert_eq!(revival_ended(2, Some(0)), Ended::Revived);
+        assert_eq!(revival_ended(2, Some(1)), Ended::NotServed, "one of two missing");
+        assert_eq!(revival_ended(2, Some(2)), Ended::NotServed);
+        assert_eq!(revival_ended(2, None), Ended::NotServed, "the revival call failed");
+    }
+
+    /// `thm_a_successor_serves_only_with_every_device_recovered`.
+    #[test]
+    fn a_successor_with_a_device_missing_is_not_adopted() {
+        assert_eq!(recover_verdict(0), Takeover::Adopt);
+        assert_eq!(recover_verdict(1), Takeover::Refuse);
+        assert_eq!(recover_verdict(2), Takeover::Refuse);
+        assert_eq!(recover_verdict(0), Takeover::Adopt);
+    }
+
+    /// `thm_an_unreaped_successor_under_the_fence_is_not_served`.
+    #[test]
+    fn an_unreaped_successor_under_the_fence_is_not_served() {
+        assert!(finish_not_served(false, true));
+        assert!(!finish_not_served(false, false), "no fence, nothing to resume");
+        assert!(!finish_not_served(true, true));
+        assert!(!finish_not_served(true, false));
     }
 
     /// The gates reopen after a revival only if it succeeded; `Serve` at once; `NotServed` never.

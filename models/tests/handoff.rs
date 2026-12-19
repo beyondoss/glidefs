@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -90,7 +90,7 @@ fn h3_an_aborted_freeze_never_leaves_a_gate_frozen() {
 /// Every fault at once, one handoff: a kill, a power loss, a restart, a failed manifest read, two writes and a pack commit.
 #[test]
 fn every_fault_in_one_handoff_keeps_the_three_properties() {
-    check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD]);
+    check("one handoff, every fault", Cfg { writes: 3, packs: 2, kills: 2, power: 1, restarts: 1, attempts: 1, fetch_faults: true, lock_faults: true, recover_faults: true, ..NONE }, &[SUCCEEDS, ABORTED, LOUD, COLD]);
 }
 
 /// FINDING-1 (fixed). The successor recovers the devices before it sends ALIVE; the guest's writes reach it in between. It used to
@@ -110,8 +110,71 @@ fn h2_a_successor_without_a_commit_acknowledges_no_write() {
     check("no commit, writes and kills", Cfg { writes: 2, packs: 1, kills: 1, restarts: 1, attempts: 1, ..NONE }, &[SUCCEEDS, NO_COMMIT]);
 }
 
-/// Two handoffs in a row with a kill, a restart, a lost manifest read, writes and a pack commit: the widest space the model runs.
+/// Two handoffs in a row with a kill, a power loss, a restart, a lost manifest read, a partial device recovery, writes and a pack commit: the widest
+/// space the model runs. Not combined here (the bound, see `models/ARCHITECTURE.md`): foreign lockfiles (`lock_faults`, covered by
+/// `h1_a_foreign_lockfile_never_admits_a_second_daemon`) and a second kill.
 #[test]
 fn every_fault_in_two_handoffs_keeps_the_three_properties() {
-    check("two handoffs, every fault", Cfg { writes: 2, packs: 1, kills: 1, power: 0, restarts: 1, attempts: 2, fetch_faults: true, ..NONE }, &[SUCCEEDS, TWICE, ABORTED, LOUD]);
+    check("two handoffs, every fault", Cfg { writes: 2, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 2, fetch_faults: true, recover_faults: true, ..NONE }, &[SUCCEEDS, TWICE, ABORTED, LOUD]);
+}
+
+/// FINDING-2. The successor recovers the predecessor's ublk devices and sends ALIVE with the number it recovered; the predecessor never compared it
+/// with the number the snapshot listed, so a successor that recovered fewer devices (or none) was served and the rest stayed QUIESCED behind a
+/// handoff reported as a success. `recover_verdict` refuses it before ALIVE: the successor exits, the predecessor reaps it and revives
+/// (`mut_h_partial_recovery_serves` is the code before the fix: red on H3, a successor that serves with a device nobody serves).
+#[test]
+fn h3_a_partial_device_recovery_is_never_served() {
+    check("partial device recovery", Cfg { writes: 1, packs: 1, attempts: 1, recover_faults: true, ..NONE }, &[SUCCEEDS, REVIVED]);
+}
+
+/// A lockfile that is not the one the daemon opened (replaced, linked, on another device) is `Busy` (`wal_lock::observe`): a cold start and a
+/// passive open are refused, never admitted beside another daemon.
+#[test]
+fn h1_a_foreign_lockfile_never_admits_a_second_daemon() {
+    check("foreign lockfiles", Cfg { writes: 1, kills: 1, restarts: 1, attempts: 1, lock_faults: true, ..NONE }, &[SUCCEEDS, COLD]);
+}
+
+/// H3 is not vacuous: with no timeout and no EOF on the predecessor's wait for ALIVE, a successor that dies leaves the predecessor waiting with
+/// its gates cut, and the checker reports it. (Passes when it finds the stuck state; the protocol tests above keep the timeout.)
+#[test]
+fn order_h3_a_wait_without_a_timeout_is_stuck() {
+    let cfg = Cfg { attempts: 1, no_alive_timeout: true, ..NONE };
+    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
+    println!("no alive timeout: {} unique states", c.unique_state_count());
+    assert!(c.discovery("H3 never stuck: where nothing can move, the gates are open and the device served, or the failure was raised").is_some(), "the control found no stuck wait: H3 is vacuous");
+}
+
+/// Every step of the model is a row of `CORRESPONDENCE.md` and every `Ho*` row is a step: a depth-first walk of a small space takes every action
+/// at least once and the set of production lines it stands for is exactly the table's.
+#[test]
+fn every_step_is_a_correspondence_row_and_every_row_is_a_step() {
+    use glidefs_models::correspondence::{Site, ALL};
+    use std::collections::HashSet;
+    let cfg = Cfg { writes: 1, packs: 1, kills: 1, power: 1, restarts: 1, attempts: 1, fetch_faults: true, recover_faults: true, ..NONE };
+    let m = Handoff { cfg };
+    let rows: HashSet<Site> = ALL.iter().copied().filter(|s| s.id().starts_with("Ho")).collect();
+    let mut seen: HashSet<Site> = HashSet::new();
+    let mut visited: HashSet<glidefs_models::handoff::State> = HashSet::new();
+    let mut stack = m.init_states();
+    while let Some(s) = stack.pop() {
+        if !visited.insert(s.clone()) {
+            continue;
+        }
+        let mut acts = vec![];
+        m.actions(&s, &mut acts);
+        for a in acts {
+            let site = a.site();
+            assert!(rows.contains(&site), "{a:?} stands for {site:?}, which is no Ho row of CORRESPONDENCE.md");
+            seen.insert(site);
+            if let Some(n) = m.next_state(&s, a) {
+                stack.push(n);
+            }
+        }
+        if seen == rows {
+            return;
+        }
+    }
+    let mut missing: Vec<_> = rows.difference(&seen).map(|s| s.id()).collect();
+    missing.sort();
+    panic!("rows no step stands for: {missing:?}");
 }

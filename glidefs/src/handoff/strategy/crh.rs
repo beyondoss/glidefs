@@ -17,6 +17,8 @@
 //! QUIESCED window drain into the successor's FETCH CQEs immediately.
 
 use super::{CutoverStrategy, PredecessorCutoverCtx, SuccessorTakeoverCtx};
+#[cfg(all(target_os = "linux", feature = "ublk"))]
+use glidefs_kernels::handoff_phase::{recover_verdict, Takeover};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
@@ -100,6 +102,12 @@ impl CutoverStrategy for CrhStrategy {
                 .await
                 .context("CRH successor takeover failed during recover_devices_by_id")?;
 
+            // Every device the snapshot listed, or the takeover fails before ALIVE (`handoff_phase::recover_verdict`): the predecessor then reaps
+            // this successor and revives its own devices. A device left QUIESCED behind a reported success would serve nothing for good.
+            let missing = ids.len().saturating_sub(recovered);
+            if recover_verdict(missing as u64) == Takeover::Refuse {
+                anyhow::bail!("CRH successor takeover recovered {recovered} of {} devices", ids.len());
+            }
             tracing::info!(recovered, total = ids.len(), "CRH: successor takeover complete");
             Ok(recovered)
         }
