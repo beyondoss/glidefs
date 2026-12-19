@@ -16,8 +16,8 @@
 //!   succeeds makes a later fresh attach proceed, `head_kernel::step_fresh_spec`'s `Clear` is `Ok` for a writer that passes the fence),
 //!   [`lemma_a_rollback_lets_a_fresh_attach_proceed`] and [`lemma_an_attach_that_set_its_mark_replays_after_a_restart`].
 //!
-//! Mutation (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cache_loss_today` (the open path reads no mark: a fresh cache over
-//! an undrained head proceeds, as on main).
+//! Mutation (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cache_loss_today` is main before this module: the open path reads no
+//! mark (every verdict is `Proceed`) and sets none (`mark_to_set` is `0`, so no `.attach` is written and no head gains a mark).
 
 use crate::head_kernel::{self as hk, Head, FreshEvent};
 use vstd::prelude::*;
@@ -78,14 +78,15 @@ pub fn attach_verdict(mark: u128, local: Local) -> (v: Verdict)
 /// The mark the attach's seize carries: its own id when the verdict is `Proceed` (the head holds none), nothing (`0`: leave it) otherwise. A `Replay`
 /// finds its own id already in the head; a `CacheLost` attach never seizes.
 pub open spec fn mark_to_set_spec(v: Verdict, id: u128) -> u128 {
-    if v == Verdict::Proceed { id } else { 0 }
+    // `mut_cache_loss_today`: main sets no mark and persists no `.attach` (the seize carries `0`).
+    if v == Verdict::Proceed && !cfg!(feature = "mut_cache_loss_today") { id } else { 0 }
 }
 
 pub fn mark_to_set(v: Verdict, id: u128) -> (m: u128)
     ensures
         m == mark_to_set_spec(v, id),
 {
-    if matches!(v, Verdict::Proceed) { id } else { 0 }
+    if matches!(v, Verdict::Proceed) && !cfg!(feature = "mut_cache_loss_today") { id } else { 0 }
 }
 
 /// The rule: a cache never proceeds over an undrained mark, whatever it holds, and in particular an absent one (a lost or fresh directory) never does.
@@ -118,6 +119,55 @@ pub proof fn lemma_a_cleared_mark_lets_a_fresh_attach_proceed(pred: Head, held: 
     hk::thm_a_clear_leaves_no_mark(pred, FreshEvent::Clear { inc: pred.inc, held });
 }
 
+/// The mark's rank: `1` while a writer's acknowledged writes may be unpublished, `0` once none are.
+pub open spec fn mark_rank(h: Head) -> int {
+    if h.mark == 0 { 0 } else { 1 }
+}
+
+/// A ranking, with no step but an attach able to raise it: any write that is admitted leaves the rank where it was or lowers it, except a `Seize`
+/// over a head with no mark (an attach that `Proceed`ed, which sets its own). So the rank only rises at an attach whose verdict was `Proceed`.
+pub proof fn lemma_only_a_proceeding_attach_raises_the_mark_rank(pred: Head, ev: FreshEvent)
+    requires
+        hk::step_fresh_spec(pred, ev) is Ok,
+        mark_rank(hk::made_f(pred, ev)) > mark_rank(pred),
+    ensures
+        ev is Seize,
+        pred.mark == 0,
+        verdict_spec(pred.mark, Local::Absent) == Verdict::Proceed,
+{
+    hk::thm_a_mark_rises_only_at_a_seize(pred, ev);
+}
+
+/// An owner's write (a flush, a compaction, a cut) never moves the rank: only the drain lowers it and only a proceeding attach raises it.
+pub proof fn lemma_an_owner_write_keeps_the_mark_rank(pred: Head, ev: hk::OwnedEvent)
+    requires
+        hk::step_owned_spec(pred, ev) is Ok,
+    ensures
+        mark_rank(hk::made_o(pred, ev)) == mark_rank(pred),
+{
+    hk::thm_an_owner_write_keeps_the_mark(pred, ev);
+}
+
+/// Liveness under a NAMED fairness axiom, as a ranking. Axiom DRAIN-DELIVERED: a writer that holds the head's token and has published every dirty block
+/// has its clearing CAS admitted (`HeadHandle::clear_mark` re-reads and retries a lost race, `Site::ManifestRebase`; the writer is not starved by
+/// the other writers of the head, and nothing fences it while it drains). It is the `requires` below: the fence passes. Under it, the drain strictly
+/// lowers the head's rank (`1` to `0`), and at rank `0` every attach proceeds, whatever its cache holds: a drain that succeeds makes a later fresh
+/// attach `Proceed`. [`lemma_only_a_proceeding_attach_raises_the_mark_rank`] says nothing else raises the rank in between.
+pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(pred: Head, held: u128, local: Local)
+    requires
+        pred.life == hk::Life::Live,
+        pred.ver < u64::MAX,
+        pred.mark != 0,
+        held != hk::TOK_MAX,
+        held >= pred.tok,
+    ensures
+        hk::step_fresh_spec(pred, FreshEvent::Clear { inc: pred.inc, held }) is Ok,
+        mark_rank(hk::made_f(pred, FreshEvent::Clear { inc: pred.inc, held })) < mark_rank(pred),
+        verdict_spec(hk::made_f(pred, FreshEvent::Clear { inc: pred.inc, held }).mark, local) == Verdict::Proceed,
+{
+    hk::thm_a_clear_leaves_no_mark(pred, FreshEvent::Clear { inc: pred.inc, held });
+}
+
 /// Liveness: the operator's rollback of a marked head lets a later attach proceed.
 pub proof fn lemma_a_rollback_lets_a_fresh_attach_proceed(pred: Head, local: Local)
     requires
@@ -125,6 +175,7 @@ pub proof fn lemma_a_rollback_lets_a_fresh_attach_proceed(pred: Head, local: Loc
         pred.ver < u64::MAX,
         pred.mark != 0,
         pred.rollbacks < u64::MAX,
+        pred.tok + 1 < hk::TOK_MAX,
     ensures
         hk::step_fresh_spec(pred, FreshEvent::Rollback { inc: pred.inc }) is Ok,
         verdict_spec(hk::made_f(pred, FreshEvent::Rollback { inc: pred.inc }).mark, local) == Verdict::Proceed,

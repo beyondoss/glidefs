@@ -36,6 +36,7 @@ mut_cache_loss_today	y	glidefs:a_fresh_cache_over_an_undrained_head_is_refused_u
 mut_clear_keeps_mark	y	kernels	-
 mut_rollback_keeps_mark	y	kernels	-
 mut_rollback_not_counted	y	kernels	-
+mut_rollback_no_fence	y	kernels	-
 mut_seize_overwrites_foreign_mark	y	kernels	-
 mut_wal_live_pid	y	glidefs:test_wal_lockfile_reclaims_reused_live_pid+models:h1_a_kill_at_any_step_leaves_one_writer	-
 mut_c2_claim_skipped	y	kernels	-

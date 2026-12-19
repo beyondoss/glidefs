@@ -637,6 +637,7 @@ mut_seize_overwrites_foreign_mark = ["glidefs-kernels/mut_seize_overwrites_forei
 mut_clear_keeps_mark = ["glidefs-kernels/mut_clear_keeps_mark"]
 mut_rollback_keeps_mark = ["glidefs-kernels/mut_rollback_keeps_mark"]
 mut_rollback_not_counted = ["glidefs-kernels/mut_rollback_not_counted"]
+mut_rollback_no_fence = ["glidefs-kernels/mut_rollback_no_fence"]
 mut_slot_lost_abandons = ["glidefs-kernels/mut_slot_lost_abandons"]
 mut_slot_lost_ignores_v_own = ["glidefs-kernels/mut_slot_lost_ignores_v_own"]
 mut_step_changes_inc = ["glidefs-kernels/mut_step_changes_inc"]

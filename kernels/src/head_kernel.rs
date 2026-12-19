@@ -187,7 +187,8 @@ pub enum FreshEvent {
     Seize { inc: u128, tok: u128, holder: u128, class: Class, mark: u128 },
     /// The drain that published every dirty block clears the writer mark; the held token only has to pass the fence.
     Clear { inc: u128, held: u128 },
-    /// The operator accepts a cache loss: clear the mark and count it (`rollbacks`). No fence: the operator holds no token.
+    /// The operator accepts a cache loss: clear the mark, count it (`rollbacks`) and raise the token by one, which fences the writer that held the old
+    /// one (live on any node): its next commit is `Fenced`. The operator holds no token of its own.
     Rollback { inc: u128 },
     /// The purge claim: `Purging`, token `MAX`.
     Claim { inc: u128 },
@@ -446,9 +447,13 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                 Err(Refusal::NoMark)
             } else if pred.rollbacks == u64::MAX {
                 Err(Refusal::RollbacksFull)
+            } else if pred.tok + 1 >= TOK_MAX && !cfg!(feature = "mut_rollback_no_fence") {
+                Err(Refusal::BadToken)
             } else {
                 Ok(mk_checked(Head {
                         ver: (pred.ver + 1) as u64,
+                        // The fence: the token rises, so the writer that held `pred.tok` (live on any node) is `Fenced` at its next commit.
+                        tok: if cfg!(feature = "mut_rollback_no_fence") { pred.tok } else { (pred.tok + 1) as u128 },
                         mark: if cfg!(feature = "mut_rollback_keeps_mark") { pred.mark } else { 0 },
                         mark_since: if cfg!(feature = "mut_rollback_keeps_mark") { pred.mark_since } else { 0 },
                         rollbacks: if cfg!(feature = "mut_rollback_not_counted") { pred.rollbacks } else { (pred.rollbacks + 1) as u64 },
@@ -1128,6 +1133,8 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 Err(Refusal::NoMark)
             } else if pred.rollbacks == u64::MAX {
                 Err(Refusal::RollbacksFull)
+            } else if pred.tok >= TOK_MAX - 1 && !cfg!(feature = "mut_rollback_no_fence") {
+                Err(Refusal::BadToken)
             } else {
                 Ok(Checked {
                     head: Head {
@@ -1137,7 +1144,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         vol: pred.vol,
                         inc: pred.inc,
                         ver: pred.ver + 1,
-                        tok: pred.tok,
+                        tok: if cfg!(feature = "mut_rollback_no_fence") { pred.tok } else { pred.tok + 1 },
                         life: pred.life,
                         def: pred.def,
                         published: pred.published,
@@ -1443,7 +1450,8 @@ pub proof fn thm_step_keeps_unowned_fields_fresh(pred: Head, ev: FreshEvent)
         made_f(pred, ev).fmt == pred.fmt,
         made_f(pred, ev).vol == pred.vol,
         !(ev is Claim) ==> made_f(pred, ev).life == pred.life,
-        !(ev is Seize || ev is Claim) ==> made_f(pred, ev).tok == pred.tok,
+        !(ev is Seize || ev is Claim || ev is Rollback) ==> made_f(pred, ev).tok == pred.tok,
+        ev is Rollback ==> made_f(pred, ev).tok == pred.tok + 1,
         !(ev is Resize) ==> made_f(pred, ev).def == pred.def,
         made_f(pred, ev).indexed == pred.indexed,
         ev is Seize ==> made_f(pred, ev).tok == ev_held_f(ev),
@@ -2155,6 +2163,26 @@ pub proof fn thm_a_clear_leaves_no_mark(pred: Head, ev: FreshEvent)
 {
 }
 
+/// The mark moves only by a seize that carries one (to its own id, over a head with none or its own) or by a drain or rollback that clears it: a write on a
+/// head with no mark leaves it with none unless it is a `Seize` of a mark, and no write turns one mark into another. An owner's write (commit, live)
+/// never touches it.
+pub proof fn thm_a_mark_rises_only_at_a_seize(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        (pred.mark == 0 && made_f(pred, ev).mark != 0) ==> (ev is Seize && ev->Seize_mark != 0),
+        (pred.mark != 0) ==> (made_f(pred, ev).mark == pred.mark || made_f(pred, ev).mark == 0),
+{
+}
+
+pub proof fn thm_an_owner_write_keeps_the_mark(pred: Head, ev: OwnedEvent)
+    requires
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).mark == pred.mark,
+{
+}
+
 /// The operator's rollback clears the mark and counts the acceptance, so a consumer that must not trust older state sees a new identity; it admits
 /// no head without a mark (nothing to accept).
 pub proof fn thm_a_rollback_clears_the_mark_and_is_counted(pred: Head, ev: FreshEvent)
@@ -2165,6 +2193,18 @@ pub proof fn thm_a_rollback_clears_the_mark_and_is_counted(pred: Head, ev: Fresh
         pred.mark != 0,
         made_f(pred, ev).mark == 0,
         made_f(pred, ev).rollbacks == pred.rollbacks + 1,
+{
+}
+
+/// The rollback fences: the token rises, so the writer that held the head's token before (live on any node) fails its fence at its next commit, and
+/// can never publish over the rollback.
+pub proof fn thm_a_rollback_fences_the_prior_writer(pred: Head, ev: FreshEvent)
+    requires
+        ev is Rollback,
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).tok == pred.tok + 1,
+        fence_spec(made_f(pred, ev), pred.tok) == Some(Refusal::Fenced),
 {
 }
 
