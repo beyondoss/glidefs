@@ -17,6 +17,7 @@ assert_not_impl_any!(glidefs_kernels::gc_liveness::PutMark: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::nbd_queue::QueueParam: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::ublk_ctrl_kernel::RunFileRemoval: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::snapshot_delete::AfterTomb: Clone, Copy);
+assert_not_impl_any!(glidefs_kernels::detach_handoff::SweepHeld: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::local_files::RetiredDir: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::local_files::ProbeFile: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::device_map_kernel::MapRemoval: Clone, Copy);
