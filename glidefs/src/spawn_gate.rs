@@ -13,6 +13,9 @@
 //!
 //! The read side is held for the `spawn` call only, never for the child's life (`status_gated` waits for the child after the guard is gone).
 
+// This module is the one place a process is spawned or forked: `clippy.toml` bans `Command::{spawn,status,output}` and `libc::fork` everywhere else.
+#![allow(clippy::disallowed_methods)]
+
 use parking_lot::RwLock;
 use std::fs::File;
 use std::io;
@@ -72,6 +75,20 @@ impl StdGated for std::process::Command {
         self.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         self.spawn_gated()?.wait_with_output()
     }
+}
+
+/// `libc::fork` under the gate's read side, for the one process that forks without exec'ing first: the sandbox's PID 1 (`oci/sandbox/namespaces.rs`
+/// `sandbox_init_inner`). That process is a fresh exec of this binary, dispatched before any runtime or thread exists and before any `LockFd` is opened,
+/// so no lock can be released across the fork; the read side is held anyway, so the same rule (no fork in flight while a lock closes) holds by
+/// construction and a lint (`clippy.toml`) refuses every other fork.
+///
+/// # Safety
+/// As `fork(2)`: the caller is single-threaded (no other thread holds a lock the child inherits) and the child only execs or `_exit`s.
+#[allow(unsafe_code)] // fork(2)
+pub unsafe fn fork_gated() -> libc::pid_t {
+    let _gate = GATE.read();
+    // SAFETY: the caller's contract (single-threaded, the child execs or `_exit`s).
+    unsafe { libc::fork() }
 }
 
 /// `tokio::process::Command::spawn` under the gate (it spawns synchronously, so the guard covers the fork and exec).
