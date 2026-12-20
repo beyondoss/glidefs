@@ -553,6 +553,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # gate-sites.py builds scripts/gates/mintcheck with `cargo build --offline`: its crates must be in the registry first.
+      - name: Fetch the gate tool's crates
+        run: cargo fetch --locked --manifest-path scripts/gates/mintcheck/Cargo.toml
       - name: Ratchet base (a tag diffs against the previous v* tag; a branch against origin/main; main itself against the last tag)
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then base=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)

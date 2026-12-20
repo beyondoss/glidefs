@@ -970,6 +970,7 @@ pub open spec fn creating_age_spec(first_seen_ms: int, now_ms: int) -> int {
     if now_ms >= first_seen_ms { now_ms - first_seen_ms } else { 0 }
 }
 
+#[allow(clippy::implicit_saturating_sub)] // verus! exec code: the form Verus verifies
 pub fn creating_age(first_seen_ms: u64, now_ms: u64) -> (r: u64)
     ensures
         r as int == creating_age_spec(first_seen_ms as int, now_ms as int),
@@ -2404,6 +2405,7 @@ pub open spec fn tuples_spec(vs: Seq<PackVerdict>) -> Seq<(u32, u64, FinalAction
 
 impl Reclaim<(u32, u64)> {
     /// The licences to delete the packs of a pass's final decisions: exactly the packs decided `Delete` ([`batch_keys`]), in order; `None` when none is.
+    #[allow(clippy::len_zero)] // verus! exec code: the form Verus verifies
     pub fn packs(verdicts: &[PackVerdict]) -> (r: Option<Vec<Reclaim<(u32, u64)>>>)
         ensures
             r.is_some() == (delete_keys_spec(tuples_spec(verdicts@)).len() > 0),

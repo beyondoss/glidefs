@@ -22,6 +22,7 @@ const ALLOWED: &[&str] = &[
 ];
 
 #[test]
+#[allow(clippy::disallowed_methods)] // a test process holds no WAL lock: the spawn gate has nothing to order (clippy.toml)
 fn only_kernel_crates_and_vstd() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)

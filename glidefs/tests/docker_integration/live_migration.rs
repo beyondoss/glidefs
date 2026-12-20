@@ -22,6 +22,11 @@ transport_test! {
 
         server_a.snapshot_export("vm1").await;
 
+        // Server A hands "vm1" over: it disconnects and shuts down (drain + clear the head's writer mark). Only the holder can cut a fork of a live
+        // volume (`SourceNotHeld`), and a fresh cache over a live holder's mark is `CacheLost` (bug 22), so a second node takes the head only after.
+        client_a.disconnect().await.unwrap();
+        server_a.shutdown().await;
+
         // --- Server B: fork "vm1" as readonly from source manifest ---
         // Same db_path so server B can see server A's manifests and packs in S3.
         let server_b = TestServer::start(Arc::clone(&ctx.object_store), "mig-a", transport).await;
@@ -69,20 +74,8 @@ transport_test! {
             );
         }
 
-        // Read blocks 0-3 on Server A -- source data must be unaffected
-        for (i, &expected) in patterns.iter().enumerate() {
-            let data = client_a.read(i as u64 * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
-            assert!(
-                data.iter().all(|&b| b == expected),
-                "block {} on source should still be {:#x}, got {:#x}",
-                i, expected, data[0],
-            );
-        }
-
         // Cleanup
-        client_a.disconnect().await.unwrap();
         client_b.disconnect().await.unwrap();
-        server_a.shutdown().await;
         server_b.shutdown().await;
     }
 }

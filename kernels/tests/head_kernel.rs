@@ -276,7 +276,6 @@ fn the_create_mints_its_own_incarnation_and_is_create_only() {
     assert_eq!(create(VOL, 9, 4, 1, Life::Purging, 1, Manifest::Inline(1), 0, Class::Instance, 0), Err(Refusal::BadLife));
 }
 
-#[test]
 /// Bug 23: the create's CAS carries the writer mark. Red under `mut_create_births_no_mark`.
 #[test]
 fn a_create_births_the_head_with_the_writer_mark() {
