@@ -567,7 +567,9 @@ impl WriteCache<Active> {
 
     /// The drain published every dirty block and the export is quiesced: the head's writer mark goes (`HeadHandle::clear_mark`), so a later fresh attach
     /// proceeds. A writer superseded in the meantime (a newer token owns the volume) has nothing to clear: the mark is the new owner's.
-    pub async fn clear_writer_mark(&self) -> Result<(), CacheError> {
+    /// The [`ClearGo`](glidefs_kernels::cache_loss::ClearGo) is the kernel's decision to clear (`cache_loss::clear_go`, or `clear_go_failed_create` for a failed
+    /// create's unwind): no caller clears without one.
+    pub async fn clear_writer_mark(&self, _go: glidefs_kernels::cache_loss::ClearGo) -> Result<(), CacheError> {
         let Some(handle) = self.head_handle() else { return Ok(()) };
         let (g, l) = self.held_token();
         let held = crate::block::fence::compose_token(g, l);
