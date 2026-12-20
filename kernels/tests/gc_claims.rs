@@ -190,7 +190,9 @@ fn a_licence_to_delete_is_minted_only_on_the_kernels_verdict() {
 fn an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on() {
     use glidefs_kernels::gc_liveness::{LeaseSet, Quiet};
     let now = 10_000_000_000_000u64;
-    let packs = |l: &'static [u64]| LeaseSet { pack: l, blob: &[], layer: &[], bless: &[] };
+    fn packs(l: &[u64]) -> LeaseSet<'_> {
+        LeaseSet { pack: l, blob: &[], layer: &[], bless: &[] }
+    }
     assert!(Quiet::after_leases(packs(&[]), now).is_some(), "no lease: no collector holds one");
     assert!(Quiet::after_leases(packs(&[now - REAP_MARGIN_MS, 1]), now).is_some(), "expired by the margin");
     assert!(Quiet::after_leases(packs(&[now - REAP_MARGIN_MS + 1]), now).is_none(), "expired, but a step may have started before it");
