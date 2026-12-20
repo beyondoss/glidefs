@@ -158,7 +158,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WpMarker` | FLUSH: append the marker over every record whose data the syncs made durable (durability::flush_marker) | `glidefs/src/block/write_cache/flush.rs:360` |
 | `WpWalSync` | FLUSH: fsync the WAL (counted as begun before the fdatasync, as done after) | `glidefs/src/block/write_cache/flush.rs:361` |
 | `WpDirSync` | FLUSH: fsync the directory when a change of it is unsynced | `glidefs/src/block/write_cache/flush.rs:364` |
-| `WpOwedAck` | write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack) | `glidefs/ublk-core/src/zc.rs:966` |
+| `WpOwedAck` | write path: a write that owes a sync is acknowledged only if the sync was (durability::owed_ack) | `glidefs/ublk-core/src/zc.rs:1027` |
 | `WpGetHead` | flush cycle: the head is read and any commit that may have landed unanswered is settled before a pack is named | `glidefs/src/block/write_cache/flush.rs:1618` |
 | `WpRotVerdict` | rotation: under the write lock, the kernel's verdict over the flushing file and the directory epochs (flushing_file::rotate_verdict): refuse, sync the directory first, or rotate | `glidefs/src/block/write_cache/flush.rs:1478` |
 | `WpRotSync` | rotation: the directory fsync before the marker is rewritten, when a directory change is unsynced; a failure ends the flush (counted, returned) | `glidefs/src/block/write_cache/flush.rs:1485` |
