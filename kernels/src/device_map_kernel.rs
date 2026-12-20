@@ -231,10 +231,21 @@ pub enum TmpClass {
 
 /// Whether the temporary's owner is ANOTHER live process (a handoff predecessor still writing while the successor starts): `alive` is the pid probe's
 /// answer for `pid`, and the sweep's own process (`me`) is never "another".
+#[cfg(not(feature = "mut_tmp_own_pid_is_live"))]
 pub open spec fn tmp_owner_live_spec(c: TmpClass, me: u32, alive: bool) -> bool {
     match c {
         TmpClass::Foreign => false,
         TmpClass::Owned { pid } => pid != me && alive,
+    }
+}
+
+/// Mutation (the spec the exec mutant below implements): this process is "another live process" too, so the sweep keeps its own earlier leftover. The
+/// liveness lemma reads this spec, so it goes red in Verus, not only the exec fn's `ensures`.
+#[cfg(feature = "mut_tmp_own_pid_is_live")]
+pub open spec fn tmp_owner_live_spec(c: TmpClass, me: u32, alive: bool) -> bool {
+    match c {
+        TmpClass::Foreign => false,
+        TmpClass::Owned { pid } => alive,
     }
 }
 
@@ -304,9 +315,24 @@ pub open spec fn tmp_step(there: bool, c: TmpClass, me: u32, e: SweepEv) -> bool
     there && !tmp_sweeps_spec(c, me, e.alive, e.in_flight)
 }
 
-/// Ranking: the file still to be removed (1), or gone (0). A sweep that removes it lowers the rank ([`lemma_a_a_removing_sweep_lowers_the_rank`]); none raises it.
-pub open spec fn tmp_rank(there: bool) -> nat {
-    if there { 1nat } else { 0nat }
+/// Sweeps from the first of `evs` to the first that removes the file (a removal is [`tmp_sweeps_spec`], read here so a mutant of the decision moves the
+/// distance); `evs.len()` when none does.
+pub open spec fn tmp_dist(c: TmpClass, me: u32, evs: Seq<SweepEv>) -> nat
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        0nat
+    } else if tmp_sweeps_spec(c, me, evs[0].alive, evs[0].in_flight) {
+        0nat
+    } else {
+        (1 + tmp_dist(c, me, evs.skip(1))) as nat
+    }
+}
+
+/// Ranking over the sweeps still to come: the sweeps until the one that removes the file, plus the file itself (1), or 0 once it is gone. EVERY sweep from
+/// a state with the file there lowers it (the removing one to 0, each earlier one by one: [`lemma_a_every_sweep_lowers_the_rank`]); none raises it.
+pub open spec fn tmp_rank(there: bool, c: TmpClass, me: u32, evs: Seq<SweepEv>) -> nat {
+    if there { (1 + tmp_dist(c, me, evs)) as nat } else { 0nat }
 }
 
 /// Whether the file is there after the sweeps `evs`, from `there`.
@@ -323,14 +349,25 @@ pub open spec fn fair_tmp_released(c: TmpClass, me: u32, evs: Seq<SweepEv>) -> b
     exists|i: int| 0 <= i < evs.len() && c is Owned && !(#[trigger] evs[i]).in_flight && (c->pid == me || !evs[i].alive)
 }
 
-pub proof fn lemma_a_a_removing_sweep_lowers_the_rank(c: TmpClass, me: u32, e: SweepEv)
+/// A sweep that finds the file with no write of this process holding it and its owner this process or gone removes it.
+pub proof fn lemma_a_a_releasing_sweep_removes_the_file(c: TmpClass, me: u32, e: SweepEv)
     requires
         c is Owned,
         !e.in_flight,
         c->pid == me || !e.alive,
     ensures
-        tmp_rank(tmp_step(true, c, me, e)) < tmp_rank(true),
-        forall|t: bool| tmp_rank(tmp_step(t, c, me, e)) <= tmp_rank(t),
+        tmp_sweeps_spec(c, me, e.alive, e.in_flight),
+        !tmp_step(true, c, me, e),
+{
+}
+
+/// Every sweep (the removing one and each before it) strictly lowers the rank while the file is there.
+pub proof fn lemma_a_every_sweep_lowers_the_rank(there: bool, c: TmpClass, me: u32, evs: Seq<SweepEv>)
+    requires
+        there,
+        evs.len() > 0,
+    ensures
+        tmp_rank(tmp_step(there, c, me, evs[0]), c, me, evs.skip(1)) < tmp_rank(there, c, me, evs),
 {
 }
 
@@ -345,8 +382,9 @@ proof fn lemma_a_gone_stays_gone(c: TmpClass, me: u32, evs: Seq<SweepEv>)
 }
 
 /// Liveness partner of the sweep's refusal to remove a file a live write or another live process holds: under FA-tmp-released (`requires`, never assumed of
-/// the result), the run of sweeps removes the temporary file. Proof by induction on the sequence, by [`tmp_rank`]. `mut_tmp_own_pid_is_live` (this process
-/// counts as another live process: its own leftover is kept forever) fails it in Verus.
+/// the result), the run of sweeps removes the temporary file. Proof by induction on the sequence, by [`tmp_rank`] (every sweep lowers it). `mut_tmp_own_pid_is_live`
+/// (this process counts as another live process: its own leftover is kept forever) cfgs [`tmp_owner_live_spec`], which this lemma and every one it calls read,
+/// so it fails in Verus.
 pub proof fn lemma_a_fair_release_then_sweep_removes_the_tmp(there: bool, c: TmpClass, me: u32, evs: Seq<SweepEv>)
     requires
         fair_tmp_released(c, me, evs),
@@ -355,8 +393,11 @@ pub proof fn lemma_a_fair_release_then_sweep_removes_the_tmp(there: bool, c: Tmp
     decreases evs.len(),
 {
     let i = choose|i: int| 0 <= i < evs.len() && c is Owned && !(#[trigger] evs[i]).in_flight && (c->pid == me || !evs[i].alive);
+    if there {
+        lemma_a_every_sweep_lowers_the_rank(there, c, me, evs);
+    }
     if i == 0 {
-        lemma_a_a_removing_sweep_lowers_the_rank(c, me, evs[0]);
+        lemma_a_a_releasing_sweep_removes_the_file(c, me, evs[0]);
         lemma_a_gone_stays_gone(c, me, evs.skip(1));
     } else {
         assert(evs.skip(1)[i - 1] == evs[i]);
@@ -426,8 +467,15 @@ pub fn map_removal(seen: Seen, unconfirmed: u64) -> (r: Option<MapRemoval>)
     }
 }
 
+#[cfg(not(feature = "mut_nbd_map_never_removed"))]
 pub open spec fn map_removal_spec(seen: Seen, unconfirmed: u64) -> bool {
     seen != Seen::Absent && unconfirmed == 0
+}
+
+/// Mutation (the spec the exec early return implements): the map is never licensed. The liveness lemma reads this spec, so it goes red in Verus.
+#[cfg(feature = "mut_nbd_map_never_removed")]
+pub open spec fn map_removal_spec(seen: Seen, unconfirmed: u64) -> bool {
+    false
 }
 
 pub proof fn thm_a_map_of_a_device_that_may_be_up_is_kept(seen: Seen, unconfirmed: u64)
@@ -447,9 +495,34 @@ pub open spec fn map_step(there: bool, unconfirmed: u64) -> bool {
     there && !map_removal_spec(Seen::Present, unconfirmed)
 }
 
-/// Ranking: the map still to be removed (1), or gone (0).
-pub open spec fn map_rank(there: bool) -> nat {
-    if there { 1nat } else { 0nat }
+/// Attempts from the first of `evs` to the first that removes the map ([`map_removal_spec`], so a mutant of the decision moves the distance); `evs.len()`
+/// when none does.
+pub open spec fn map_dist(evs: Seq<u64>) -> nat
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        0nat
+    } else if map_removal_spec(Seen::Present, evs[0]) {
+        0nat
+    } else {
+        (1 + map_dist(evs.skip(1))) as nat
+    }
+}
+
+/// Ranking over the attempts still to come: the attempts until the one that removes the map, plus the map itself (1), or 0 once it is gone. EVERY attempt
+/// from a state with the map there lowers it ([`lemma_a_every_attempt_lowers_the_rank`]); none raises it.
+pub open spec fn map_rank(there: bool, evs: Seq<u64>) -> nat {
+    if there { (1 + map_dist(evs)) as nat } else { 0nat }
+}
+
+/// Every shutdown attempt (the removing one and each before it) strictly lowers the rank while the map is there.
+pub proof fn lemma_a_every_attempt_lowers_the_rank(there: bool, evs: Seq<u64>)
+    requires
+        there,
+        evs.len() > 0,
+    ensures
+        map_rank(map_step(there, evs[0]), evs.skip(1)) < map_rank(there, evs),
+{
 }
 
 /// Whether the map is there after the shutdown attempts `evs` (each the count of devices it could not confirm down), from `there`.
@@ -477,8 +550,8 @@ proof fn lemma_a_map_gone_stays_gone(evs: Seq<u64>)
 }
 
 /// Liveness partner of `map_removal`'s refusal while a device may be up: under FA-devices-confirmed-down (`requires`), the run of shutdown attempts removes
-/// the map ([`map_rank`] falls on the attempt with `unconfirmed == 0`, and no attempt raises it). Induction on the sequence. `mut_nbd_map_never_removed`
-/// (the map is never licensed) fails it in Verus.
+/// the map ([`map_rank`] falls on every attempt, to 0 on the one with `unconfirmed == 0`; none raises it). Induction on the sequence.
+/// `mut_nbd_map_never_removed` (the map is never licensed) cfgs [`map_removal_spec`], which this lemma reads, so it fails in Verus.
 pub proof fn lemma_a_fair_devices_down_then_shutdown_removes_the_map(there: bool, evs: Seq<u64>)
     requires
         fair_devices_down(evs),
@@ -487,8 +560,11 @@ pub proof fn lemma_a_fair_devices_down_then_shutdown_removes_the_map(there: bool
     decreases evs.len(),
 {
     let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == 0;
+    if there {
+        lemma_a_every_attempt_lowers_the_rank(there, evs);
+    }
     if i == 0 {
-        assert(map_rank(map_step(there, evs[0])) == 0);
+        assert(map_rank(map_step(there, evs[0]), evs.skip(1)) == 0);
         lemma_a_map_gone_stays_gone(evs.skip(1));
     } else {
         assert(evs.skip(1)[i - 1] == evs[i]);
