@@ -210,7 +210,7 @@ fn manifest_naming(names: &[PackRef]) -> Vec<u8> {
 }
 
 /// DESIGN-v5.1 s5.2 and s9.2 through production: a pack no root names, whose volume has no head, is deleted by the pass of a run that finds it dead
-/// twice (the margin), and a pack a head names stays. unswept (no registered leg yet) `mut_pass_margin_ignored`; the dry run is `a_dry_run_deletes_no_pack`'s.
+/// twice (the margin), and a pack a head names stays. The final state is the same with or without the margin, so `mut_pass_margin_ignored` is `the_first_pass_of_a_run_deletes_nothing`'s (it reads the pass-1 LIST), not this test's; the dry run is `a_dry_run_deletes_no_pack`'s.
 #[tokio::test]
 async fn a_pack_no_root_names_is_deleted_and_a_named_one_stays() {
     let w = World::new();
@@ -225,7 +225,7 @@ async fn a_pack_no_root_names_is_deleted_and_a_named_one_stays() {
     assert!(w.records().await.is_empty(), "every pass deleted its own record");
 }
 
-/// The margin (s5.2): the first pass of a run only finds the pack dead; the second deletes it. The pack is listed by both passes. unswept (no registered leg yet)
+/// The margin (s5.2): the first pass of a run only finds the pack dead; the second deletes it. The pack is listed by both passes. red under
 /// `mut_gc_pass_margin_off` (the collector does not turn the margin on: the first pass deletes) and `mut_pass_margin_ignored`.
 #[tokio::test]
 async fn the_first_pass_of_a_run_deletes_nothing() {
@@ -529,7 +529,7 @@ fn spill_key_of(vol: &str, inc: u128, seq: u64) -> String {
 }
 
 /// Row 1.22 through the collector: the packs a DynamoDB head names only through its spilled manifest stay, the `m/` the head names stays (a root, named at
-/// once), and what nothing names (an orphan pack, an orphan `m/` of a lost CAS) is deleted by the same rule. unswept (no registered leg yet) `mut_dead_ignores_named`.
+/// once), and what nothing names (an orphan pack, an orphan `m/` of a lost CAS) is deleted by the same rule. red under `mut_dead_ignores_named`.
 #[tokio::test]
 async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
     let w = ddb_world().await;
@@ -555,7 +555,7 @@ async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
 }
 
 /// Row 5.9 through the collector: an `m/` the head still names that answers 404 is `after_404`'s Lost: the pass has no verdict and deletes nothing
-/// (s5.4). unswept (no registered leg yet) `mut_m404_is_lineage_lost` in the kernel and `mut_dead_ignores_named`.
+/// (s5.4). The head still names the `m/` (`HeadNow::NamesSame`), a verdict every mutant of `after_404` leaves Lost and a verdict-less pass reaches without the `dead`/`named` test, so no `mut_` feature fails this test; the `after_404` re-read arms (`mut_m404_is_lineage_lost`) are the kernel's and the model's (`models/tests/gc_pass_v51.rs`), and `mut_dead_ignores_named` belongs to the spilled-manifest test above.
 #[tokio::test]
 async fn an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing() {
     let w = ddb_world().await;
@@ -593,7 +593,7 @@ async fn the_pass_counts_what_is_unnamed_and_pending() {
 }
 
 /// O1 of `gc_scan` (DESIGN-RULES 5.5): the `chunks/` collector's pass record is one the `p/` pass reads as open. A tombed snapshot first seen
-/// while it stands is not removed while it stands (counted waiting), and is removed by the next run once it ended. unswept (no registered leg yet)
+/// while it stands is not removed while it stands (counted waiting), and is removed by the next run once it ended. red under
 /// `mut_snapshot_removed_while_record_open` (the kernel's `A(S)`); the record's key and body are `PassRecord`'s, not a copy of them.
 #[tokio::test]
 async fn a_snapshot_waits_for_a_chunks_pass_record() {
