@@ -5006,6 +5006,12 @@ async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
         assert!(claims.mark_present(0));
         cache.inner.data_file.read().write_all_at(&vec![0xDD_u8; block_size], 0).unwrap();
         proceed.send(()).unwrap();
+        // Bounded: a promoter that goes on to its next gate (the copy landed) parks there for a `proceed` nobody sends; fail, not hang.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !promoter.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the promoter did not finish: it went past the invalidated claim");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let r = promoter.join().expect("promoter thread panicked");
         std::mem::forget(claims);
         r
