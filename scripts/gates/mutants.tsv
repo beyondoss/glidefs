@@ -392,7 +392,7 @@ mut_reclaim_skips_recheck	y	kernels	-
 mut_reclaim_without_id_claim	-	glidefs:test_a_sweep_never_stops_a_device_a_register_holds	-
 mut_recover_ignores_reservation	y	kernels	-
 mut_register_under_no_reservation	y	kernels	-
-=======
+mut_reissue_delete_on_retry	y	kernels+glidefs:a_retry_after_an_unreleased_delete_only_polls_and_never_deletes_a_reused_id	-
 mut_release_before_late_register_returns	y	kernels+glidefs:ublk_reserve_a_late_register_holds_its_name_until_it_returns	-
 mut_release_ignores_token	claimed	kernels	GATES-1
 mut_repair_over_s3_heads	y	kernels	-
