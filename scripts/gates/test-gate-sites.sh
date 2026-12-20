@@ -17,6 +17,7 @@ rows=scripts/gates/sites.tsv
 printf 'failloud\tglidefs/src/a.rs\tquiet\tlet_discard\t1\tok\t-\tchannel closed means the peer is gone, nobody to tell\n' > $rows
 printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tgap\tGAPS:D3\tknown audit row\n' >> $rows
 printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tGAPS:A1\tknown audit row\n' >> $rows
+printf '# fixture: no gate-opening fn\n' > scripts/gates/performer-gated.txt   # a missing file is red (GATED-NO-FILE), so the fixture carries one
 touch scripts/gates/gate-sites.py   # the base has the gate (else the run is a bootstrap)
 git add -A; git commit -qm base
 # the compiler test of the performer types (glidefs/tests/performer_types_unforgeable.rs) names every listed type; the fixtures regenerate it from the list
@@ -247,6 +248,7 @@ gatedfix 'pub fn release(&self, committed: bool) { self.apply(committed); }'; re
 gatedfix 'pub fn open(&self, go: &CommitGoAhead) { self.apply(go); }'; red "the gated fn renamed away (a bool path may have replaced it)" 'GATED-MISSING glidefs/src/gate.rs: no fn release'
 gatedfix 'pub fn release(&self, go: &CommitGoAhead) { self.apply(go); } pub fn release(&self, committed: bool) { self.apply(committed); }'; red "a second overload that takes a bool" 'GATED-NO-TOKEN glidefs/src/gate.rs: fn release'
 printf 'glidefs/src/gate.rs\trelease\tCommitGoAhead\tshort\n' > scripts/gates/performer-gated.txt; git add -A; red "a gated row with no reason" 'GATED-BAD-ROW'
+rm scripts/gates/performer-gated.txt; git add -A; red "a missing performer-gated.txt (it was a silent no-op)" 'GATED-NO-FILE'
 git checkout -q -- .; git reset -q; git clean -fdq
 # an atomic file replace (temp file beside the target, synced, persisted, synced again) is no open fs_write; a plain fs::write, or a replace with a step missing, is
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs
