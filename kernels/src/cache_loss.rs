@@ -361,12 +361,17 @@ proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
     }
 }
 
-/// LIVENESS, no bound on the other writers: under [`drain_delivered_and_quiet`] (DRAIN-DELIVERED and no mark set after the clear), induction over the sequence (`decreases evs.len()`: the rank is not the first
-/// measure here, because a write before the clear may raise it, an attach that sets its own mark; the axiom allows those, and the clear is what lowers it). Every write before the clear
-/// leaves the writer standing (`lemma_a_standing_writer_survives_a_write`), so at the clear the kernel admits it (`lemma_a_standing_writers_clear_lowers_the_rank`:
-/// the rank falls from `1` to `0` if the head held a mark, derived from the kernel's own `Clear`, not assumed), and from then on no write raises the rank
-/// (`lemma_no_marking_write_keeps_the_rank_at_zero`). So the head the sequence ends on has rank `0`, and a fresh attach `Proceed`s whatever its cache
-/// holds: a drain that succeeds makes a later fresh attach proceed. `ver + len < 2^64` bounds the sequence (a head's writes are counted).
+/// END-STATE COROLLARY, not the liveness lemma (that is [`lemma_a_delivered_drain_clears_the_mark_in_rank_steps`], rank [`drain_rank`], bound `k`): under
+/// [`drain_delivered_and_quiet`] (DRAIN-DELIVERED, and no write after the clear sets a mark) the head the WHOLE sequence ends on holds no mark.
+/// WHY NO STRICTLY FALLING STATE RANK: `mark_rank(head)` is `1` while a mark stands and `0` otherwise, and a write BEFORE the clear can RAISE it (a
+/// foreign attach `Seize`s with `mark != 0`, [`sets_a_mark`]; DRAIN-DELIVERED allows it, it asks only that the clear arrive and no write supersede the
+/// writer). So `mark_rank` is not monotone per step before the clear, and the induction here is not on it. The measure that carries it is the remaining
+/// sequence, `decreases evs.len()`, well-founded because the axiom makes the pre-clear prefix finite: each pre-clear step consumes one event (and
+/// leaves the writer standing, `lemma_a_standing_writer_survives_a_write`), the clear lowers `mark_rank` to `0`
+/// (`lemma_a_standing_writers_clear_lowers_the_rank`, derived from the kernel's own `Clear`), and past it the rank is held at `0` by
+/// `lemma_no_marking_write_keeps_the_rank_at_zero` (`decreases evs.len()` again). Read as a lexicographic pair (phase: before / at-or-after the clear,
+/// then `mark_rank`), the first component falls only AT the clear: no per-step state rank is claimed. `ver + len < 2^64` bounds the sequence (a head's
+/// writes are counted).
 pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(h: Head, evs: Seq<TEv>, held: u128, local: Local)
     requires
         standing(h, h.inc, held),

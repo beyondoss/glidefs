@@ -246,6 +246,8 @@ mut_oci_marker_by_name_today = []
 mut_oci_descriptor_overwrite_today = []
 mut_whiteout_remove_error_ignored_today = []
 mut_gc_claim_delete_uncounted = []
+# The abandon reads only the pack collectors' `gc.lease`, not `gc.oci.lease` / `gc.layers.lease` (BUG 30): `bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands`.
+mut_abandon_skips_blob_and_layer_leases = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
 # `gc_one_shot` does not write the state file back / `reconcile_chunk_packs` does not keep the Creating first sights: two one-shot runs share no memory.
@@ -500,6 +502,8 @@ mut_h_never_revives = ["glidefs-kernels/mut_h_never_revives"]
 mut_h_opens_before_revive = ["glidefs-kernels/mut_h_opens_before_revive"]
 mut_h_partial_revival_ok = ["glidefs-kernels/mut_h_partial_revival_ok"]
 mut_h_succeeded_reopens = ["glidefs-kernels/mut_h_succeeded_reopens"]
+# The predecessor-side reopen ignores a held successor gate: `handoff_phase::tests` (the unit test calling `pred_reopens`), `a_predecessor_reopen_leaves_a_held_successor_gate_held`.
+mut_h_held_pred_reopens = ["glidefs-kernels/mut_h_held_pred_reopens"]
 mut_h_succ_serves_today = ["glidefs-kernels/mut_h_succ_serves_today"]
 mut_h_succ_releases_uncommitted = ["glidefs-kernels/mut_h_succ_releases_uncommitted"]
 mut_h_succ_commit_never_opens = ["glidefs-kernels/mut_h_succ_commit_never_opens"]
