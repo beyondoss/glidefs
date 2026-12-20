@@ -223,7 +223,7 @@ SEALED = [("MarkerPut", "StoreMarkers", "glidefs/src/oci/blob_pool.rs")]   # `Ma
 _mc_bin = []
 def mintcheck_bin():  # build the AST tool once per run (offline: its one dependency, verus_syn, is in the cargo registry the kernels already use); a failed build is a finding, never a skip
     if _mc_bin: return _mc_bin[0]
-    env = dict(os.environ, CARGO_TARGET_DIR=MINTCHECK_TARGET)
+    env = dict(os.environ, CARGO_TARGET_DIR=MINTCHECK_TARGET, PATH=os.environ.get("PATH", "") + os.pathsep + os.path.expanduser("~/.cargo/bin"))   # a non-login shell may not have cargo on PATH
     r = subprocess.run(["cargo", "build", "--release", "--offline", "--quiet", "--manifest-path", os.path.join(HERE, "mintcheck", "Cargo.toml")], env=env, capture_output=True, text=True)
     if r.returncode: raise RuntimeError("mintcheck did not build: " + (r.stdout + r.stderr)[-800:])
     _mc_bin.append(os.path.join(MINTCHECK_TARGET, "release", "mintcheck")); return _mc_bin[0]
@@ -276,6 +276,7 @@ def mint_check(read, files, PERFT):
                     if m.group(1) == "struct": structs.add(m.group(2))
     ast = mintcheck_ast(files, PERFT, ex, verdicts)
     out += [l for l in ast if not l.startswith("ASSERTED ")]
+    if any(l.startswith("MINTCHECK-FAILED") for l in ast): return sorted(set(out))   # the AST tool did not run: its failure is the finding, not 26 "not asserted" rows it caused
     out += performer_test_check(read, PERFT, ex, ast)
     variants = {m.group(1) for f in files if f.endswith(".rs") and (f.startswith(("kernels/src/", "models/src/"))) for e in re.finditer(r"\benum\s+\w+[^{;]*\{", code(read(f)))
                 for m in re.finditer(r"(?:^|[,{])\s*(?:#\[[^\]]*\]\s*)*(\w+)\s*(?=[,({}=]|$)", code(read(f))[e.end():span(code(read(f)), e.end())])}

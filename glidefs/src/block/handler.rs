@@ -2361,6 +2361,7 @@ pub(crate) mod tests {
     /// A handler over `FailingObjectStore` whose block 0 lives only in the store, with its GETs hung and a sibling write parked inside its fetch
     /// holding block 0 `CLEAN`. The handler's wait deadline is `deadline_ms`. With `Claimant::Leaked` the claimant is instead a claim that is never settled,
     /// taken without the sibling's per-block write lock (a plain write queues on that lock before it reaches the CLEAN wait).
+    #[cfg(feature = "test-utils")]
     #[derive(Clone, Copy, PartialEq)]
     enum Claimant {
         /// A write parked in its hung fetch.
@@ -2371,6 +2372,7 @@ pub(crate) mod tests {
         Nobody,
     }
 
+    #[cfg(feature = "test-utils")]
     async fn hung_clean_claim(deadline_ms: u64, claimant: Claimant) -> (Arc<BlockHandler>, Arc<WriteCache<crate::block::state::Active>>, tokio::task::JoinHandle<()>, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let s3 = Arc::new(FailingObjectStore::new());
@@ -2424,7 +2426,7 @@ pub(crate) mod tests {
     /// A zero-copy write on a block whose claimant is hung in a store fetch fails with EIO within the write's one deadline (well before the store's
     /// 300 s request timeout), never completing over the half-filled block; the hung fetch is abandoned at the same deadline, counted, and its
     /// claim released, so the block is not left CLEAN. Red under `mut_zc5_clean_wait_ignores_deadline` or a missing fetch bound (the write hangs).
-    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_behind_a_hung_clean_claim_fails_eio() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, Claimant::Sibling).await;
@@ -2440,6 +2442,7 @@ pub(crate) mod tests {
 
     /// The same for a plain write (`backfill_and_write`'s CLEAN wait) behind a claim that is never settled.
     /// Red under `mut_zc5_clean_wait_ignores_deadline`.
+    #[cfg(feature = "test-utils")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_behind_a_hung_clean_claim_fails_eio() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, Claimant::Leaked).await;
@@ -2455,6 +2458,7 @@ pub(crate) mod tests {
 
     /// A plain sub-block write whose own backfill fetch hangs fails EIO at the deadline, counted, and gives its claim back (the block is not left
     /// CLEAN for the next writer to wait on).
+    #[cfg(feature = "test-utils")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hung_backfill_fetch_is_abandoned_at_the_deadline_and_its_claim_released() {
         let (handler, cache, sibling, _t) = hung_clean_claim(300, Claimant::Nobody).await;
