@@ -333,7 +333,7 @@ mod tests {
     }
 
     /// T1.9: a Base entry without its inline manifest is refused (an entry from before the manifest moved in), and a Tag entry that carries one is too.
-    /// unswept (no registered leg yet) `mut_image_kind_unchecked`.
+    /// Red under `mut_image_kind_unchecked`.
     #[test]
     fn a_base_entry_without_its_manifest_is_refused() {
         assert!(ImageEntry::new("ubuntu", "pool", "bases/ubuntu").check().is_err(), "a Base entry with no inline manifest is refused");

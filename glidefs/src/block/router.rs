@@ -8905,7 +8905,7 @@ mod tests {
 
     /// P.snapshot.a-snapshot-taken-on-one-node-is-obtainable-on-a-second-node, on one store with two routers (two nodes, two cache dirs): a cut
     /// whose index entry could not be saved is not reported persisted (`snapshot_objects::snapshot_reported`; its
-    /// `mut_report_without_index` unswept (no registered leg yet) in `kernels/tests/snapshot_objects.rs`: the cut now fails loud on an unsaved entry, so this call's `indexed` is always true) and the second node cannot resolve it; the owner's retry answers the same sequence, saves the entry, and the
+    /// `mut_report_without_index` is red in the kernels group (`kernels/tests/snapshot_objects.rs`): the cut now fails loud on an unsaved entry, so this call's `indexed` is always true) and the second node cannot resolve it; the owner's retry answers the same sequence, saves the entry, and the
     /// second node resolves the snapshot.
     #[tokio::test]
     async fn test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source() {
@@ -9320,7 +9320,7 @@ mod tests {
 
     /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
     /// `snap/{vol}@{inc}@{seq}` of kind Tag, and no `manifests/{tag}` is written. A retag moves the entry; a tag never replaces a base; a tag is still no create
-    /// source. unswept (no registered leg yet) `mut_tag_source_accepted`, and `mut_image_kind_unchecked` for the entry's kind.
+    /// source. Red under `mut_tag_source_accepted`, and `mut_image_kind_unchecked` for the entry's kind.
     #[tokio::test]
     async fn a_tag_is_a_pointer_to_a_snapshot_not_a_manifest_copy() {
         let temp = TempDir::new().unwrap();
@@ -9410,7 +9410,7 @@ mod tests {
     }
 
     /// The cut's recheck (`copy_verdict::cut_recheck`, T2.2 (5)): the head is read fresh after the snapshot lands, and a head that is gone refuses the cut. The
-    /// snapshot is tombed (`PUT s/.../{seq}.tomb`), never indexed, nothing is tagged, and the call is an error: no unindexed snapshot is acknowledged. unswept (no registered leg yet)
+    /// snapshot is tombed (`PUT s/.../{seq}.tomb`), never indexed, nothing is tagged, and the call is an error: no unindexed snapshot is acknowledged. Red under
     /// `mut_cut_reports_without_recheck`, `mut_cut_plan_refused_cut_indexed`, `mut_cut_plan_index_without_recheck`.
     #[tokio::test]
     async fn a_cut_whose_head_vanished_before_the_recheck_is_tombed_and_not_indexed() {
@@ -11887,7 +11887,7 @@ mod tests {
 
         /// A register that does not return (a hung kernel call) fails the add loudly at its deadline and is counted, but its name stays reserved: nothing
         /// can add or take the name under the running register. When the register returns late, its name is released and counted
-        /// (`glidefs_ublk_late_register_cleanups_total`). unswept (no registered leg yet) `mut_wait_ignores_deadline` (no deadline) and `mut_release_before_late_register_returns`.
+        /// (`glidefs_ublk_late_register_cleanups_total`). Red under `mut_wait_ignores_deadline` (no deadline) and `mut_release_before_late_register_returns`.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn ublk_reserve_a_late_register_holds_its_name_until_it_returns() {
             let temp = TempDir::new().unwrap();

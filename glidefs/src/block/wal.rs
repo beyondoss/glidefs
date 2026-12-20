@@ -1323,7 +1323,7 @@ mod tests {
 
     /// The availability half of the spawn race: a daemon that releases an export's WAL (a detach, a handoff's end) while another thread is between a spawn's
     /// `fork` and `exec` must find the lock free for the next open. Without the gate the child's copy of the lockfile descriptor holds it, and the open is refused
-    /// `WouldBlock`: a takeover or a re-attach that fails for no reason. unswept (no registered leg yet) `mut_wal_release_ungated`.
+    /// `WouldBlock`: a takeover or a re-attach that fails for no reason. Red under `mut_wal_release_ungated`.
     // `pre_exec` is banned (clippy.toml): here it only holds the child mid-fork on purpose, and the spawn itself still goes through `spawn_gated`.
     #[allow(clippy::disallowed_methods)]
     #[test]
@@ -1583,7 +1583,7 @@ mod tests {
         std::fs::write(path, &old).unwrap();
     }
 
-    /// unswept (no registered leg yet) `mut_d5c_today`: a previous release's WAL (no header, 20-byte records) is read with that release's decoder, not withheld.
+    /// Red under `mut_d5c_today`: a previous release's WAL (no header, 20-byte records) is read with that release's decoder, not withheld.
     #[test]
     fn a_previous_release_wal_is_read_as_v1() {
         let dir = TempDir::new().unwrap();
@@ -1617,7 +1617,7 @@ mod tests {
         assert_eq!(Wal::replay(&wal_path, 0).unwrap().len(), 1);
     }
 
-    /// unswept (no registered leg yet) `mut_h2_today` (origin/main): after a power loss a record whose data no durable marker covers must not mark its block (H-2:
+    /// Red under `mut_h2_today`: after a power loss a record whose data no durable marker covers must not mark its block (H-2:
     /// a WAL sync made the entry durable while the data was not, and recovery marked the block DIRTY over zeros where the store held a value).
     #[test]
     fn after_a_power_loss_only_records_below_a_durable_marker_mark_their_blocks() {
