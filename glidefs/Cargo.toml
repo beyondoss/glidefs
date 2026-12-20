@@ -772,6 +772,7 @@ io-uring = { version = "0.7", optional = true }
 seccompiler = "0.5"
 
 [dev-dependencies]
+glidefs-kernels = { path = "../kernels", features = ["test-utils"] } # a plain `cargo test -p glidefs` builds the fixtures' `attach_go_keeping_the_mark` (dev-only: TESTUTILS-PROD)
 trybuild = "1"
 oci-registry = { path = "../oci-registry", features = ["fixture"] }
 tokio = { version = "1.49", features = ["test-util"] }
