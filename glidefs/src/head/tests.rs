@@ -328,7 +328,7 @@ async fn a_create_on_a_restored_table_is_refused_with_no_write() {
 }
 
 /// CE-D1: a grant asked for early is the gate itself: against a restored table it is refused, so no `Granted` exists to spend and nothing is
-/// written. unswept (no registered leg yet) `mut_create_ungated`.
+/// written. Red under `mut_create_ungated`.
 #[tokio::test]
 async fn a_grant_on_a_restored_table_is_refused_before_any_head_is_made() {
     let (r, m) = reg();
@@ -651,7 +651,7 @@ async fn a_resume_never_adopts_a_live_head() {
 }
 
 /// T4.14 r17: an attach writes iff `attach_seize` says so. An equal token from the same holder writes nothing; from another holder it writes
-/// (the holder and class move, `ver` moves); a lower token is refused. `mut_attach_skips_holder_change` unswept (no registered leg yet).
+/// (the holder and class move, `ver` moves); a lower token is refused. `mut_attach_skips_holder_change` is red.
 #[tokio::test]
 async fn an_attach_from_another_holder_writes_and_from_the_same_holder_does_not() {
     let (r, _) = reg();
@@ -790,7 +790,7 @@ mod spill {
     }
 
     /// A DynamoDB head holds a manifest up to 8 KB inline and spills a larger one to `m/{h}/{vol}/{inc}/{tok}/{seq}.{cid}`, PUT before the head that names it
-    /// (the head object holds the key, not the manifest). A read returns the manifest either way; a raw read leaves the spill unread. unswept (no registered leg yet)
+    /// (the head object holds the key, not the manifest). A read returns the manifest either way; a raw read leaves the spill unread. Red under
     /// `mut_ddb_inline_unbounded` (a 20 KB manifest stays inline: no `m/` PUT).
     #[tokio::test]
     async fn a_large_manifest_on_ddb_spills_before_the_head_names_it() {

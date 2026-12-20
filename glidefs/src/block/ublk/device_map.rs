@@ -401,7 +401,7 @@ mod tests {
         (w, go_tx, started)
     }
 
-    /// `device_map_kernel::covered`: a flush is not resolved before the write of its change lands (unswept (no registered leg yet) `mut_flush_unwritten`).
+    /// `device_map_kernel::covered`: a flush is not resolved before the write of its change lands (red under `mut_flush_unwritten`).
     /// The write is held open until the test releases it.
     #[tokio::test]
     async fn a_flush_waits_for_the_file_write() {
@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(written.len(), 3);
     }
 
-    /// `device_map_kernel::needs_write`: a change recorded while a write runs is written too, and its flush resolves (unswept (no registered leg yet)
+    /// `device_map_kernel::needs_write`: a change recorded while a write runs is written too, and its flush resolves (red under
     /// `mut_writer_stops_early`). The first write is held open while two more changes arrive.
     #[tokio::test]
     async fn a_change_that_arrives_during_a_write_is_written_too() {
@@ -447,7 +447,7 @@ mod tests {
     }
 
     /// `device_map_kernel::written_after`: a write that fails marks nothing written; the writer retries and the map lands once the
-    /// failure clears, and the flush resolves only then (unswept (no registered leg yet) `mut_failed_write_marked_written`: the flush resolves with no file).
+    /// failure clears, and the flush resolves only then (red under `mut_failed_write_marked_written`: the flush resolves with no file).
     #[tokio::test]
     async fn a_failed_write_is_retried_and_the_map_lands() {
         let dir = tempfile::tempdir().unwrap();
@@ -518,7 +518,7 @@ mod tests {
     }
 
     /// `device_map_kernel::load_verdict`: an absent file is a first start; a map is used; a file that does not parse is set aside and
-    /// counted, never silently taken for an empty map (unswept (no registered leg yet) `mut_corrupt_is_fresh`: nothing is set aside or counted).
+    /// counted, never silently taken for an empty map (red under `mut_corrupt_is_fresh`: nothing is set aside or counted).
     #[test]
     fn a_corrupt_device_map_is_quarantined_not_taken_for_empty() {
         let dir = tempfile::tempdir().unwrap();
