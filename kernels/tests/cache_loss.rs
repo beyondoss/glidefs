@@ -1,7 +1,7 @@
 //! `glidefs_kernels::cache_loss` (bug 22): the attach's verdict over the head's writer mark and the cache directory's own attach id, called as the
 //! router calls it. Each test states a theorem of the module; `mut_cache_loss_today` turns the first three red.
 
-use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, mark_to_set, may_clear_mark};
+use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark};
 
 #[test]
 fn a_fresh_cache_over_an_undrained_head_is_refused_not_opened() {
@@ -71,4 +71,27 @@ fn a_quiesced_clean_drain_clears_the_mark_and_every_other_state_keeps_it() {
     assert!(!may_clear_mark(true, 0, false, true, true, false), "a superseded writer's mark is the new owner's");
     assert!(!may_clear_mark(true, 0, false, false, false, false), "dirty or syncing");
     assert!(!may_clear_mark(true, 0, false, false, true, true), "manifest ahead of the store");
+}
+
+#[test]
+fn a_failed_create_clears_only_when_quiesced_drained_unsuperseded_and_published() {
+    // `mut_failed_create_clears_ahead` clears with the manifest ahead of the store: the mark is the only record of the unpublished pack.
+    for q in [false, true] {
+        for drained in [false, true] {
+            for fenced in [false, true] {
+                for ahead in [false, true] {
+                    let want = q && drained && !fenced && !ahead;
+                    assert_eq!(may_clear_failed_create(q, drained, fenced, ahead), want, "{q} {drained} {fenced} {ahead}");
+                    assert_eq!(clear_go_failed_create(q, drained, fenced, ahead).is_some(), want);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_go_ahead_to_clear_follows_the_teardown_decision() {
+    assert!(clear_go(true, 0, false, false, true, false).is_some());
+    assert!(clear_go(false, 0, false, false, true, false).is_none(), "not quiesced");
+    assert!(clear_go(true, 0, false, false, true, true).is_none(), "manifest ahead");
 }

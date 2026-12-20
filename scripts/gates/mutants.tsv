@@ -1,6 +1,7 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 mut_a_taken_id_is_fatal	y	kernels	-
 mut_abandon_ignores_lease	y	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
+mut_abandon_skips_bless_lease	-	glidefs:bug_repro_abandon_refuses_while_the_bless_lease_stands	-
 mut_abandon_skips_blob_and_layer_leases	-	glidefs:bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
@@ -40,6 +41,7 @@ mut_clear_keeps_mark	y	kernels	-
 mut_closed_gc_outside_lock	-	glidefs:test_close_owner_sweeps_closed_markers_under_the_flush_lock	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
 mut_drain_alone_clears_mark	y	kernels	-
+mut_failed_create_clears_ahead	y	kernels	-
 mut_drain_rank_flat	y	verus-only	a spec-fn mutant: the ranking's bound, which no Rust test sees
 mut_reclaim_unjudged	y	kernels	-
 mut_rollback_keeps_mark	y	kernels	-
@@ -590,3 +592,6 @@ mut_marker_put_any_key	-	glidefs:a_marker_put_cannot_write_another_owners_key	-
 mut_h_partial_recovery_serves	y	glidefs:a_takeover_that_recovered_fewer_devices_than_listed_fails+models:h3_a_partial_device_recovery_is_never_served	-
 mut_h_incomplete_revival_revived	y	glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
 mut_h_unreaped_finish_ok	y	models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
+mut_layer_blob_unfenced	-	glidefs:bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry	-
+mut_quiet_skips_bless	-	kernels	-
+mut_unfreeze_all_ignores_held	-	glidefs:unfreeze_all_leaves_a_held_successor_gate_held	-

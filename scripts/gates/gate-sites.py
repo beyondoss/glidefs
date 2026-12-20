@@ -223,7 +223,7 @@ SEALED = [("MarkerPut", "StoreMarkers", "glidefs/src/oci/blob_pool.rs")]   # `Ma
 _mc_bin = []
 def mintcheck_bin():  # build the AST tool once per run (offline: its one dependency, verus_syn, is in the cargo registry the kernels already use); a failed build is a finding, never a skip
     if _mc_bin: return _mc_bin[0]
-    env = dict(os.environ, CARGO_TARGET_DIR=MINTCHECK_TARGET)
+    env = dict(os.environ, CARGO_TARGET_DIR=MINTCHECK_TARGET, PATH=os.environ.get("PATH", "") + os.pathsep + os.path.expanduser("~/.cargo/bin"))   # a non-login shell may not have cargo on PATH
     r = subprocess.run(["cargo", "build", "--release", "--offline", "--quiet", "--manifest-path", os.path.join(HERE, "mintcheck", "Cargo.toml")], env=env, capture_output=True, text=True)
     if r.returncode: raise RuntimeError("mintcheck did not build: " + (r.stdout + r.stderr)[-800:])
     _mc_bin.append(os.path.join(MINTCHECK_TARGET, "release", "mintcheck")); return _mc_bin[0]
@@ -232,9 +232,10 @@ def mintcheck_ast(files, PERFT, ex, verdicts=None):
     shape and file layout cannot hide a mint. Files: M = defines performer types (its pub fns that return one are checked), T = trait impls and derives
     (test code skipped), S = sealed-trait impls (tests included)."""
     args = [f"--perf={','.join(sorted(PERFT))}", f"--exempt={','.join(sorted(ex))}"] + [f"--sealed={tr}:{ty}:{hf}" for tr, ty, hf in SEALED] + [f"--verdict={t}:{','.join(sorted(v))}" for t, v in (verdicts or {}).items() if v]
-    for f in files:
+    for f in list(files) + ([PTEST] if PTEST not in files and os.path.exists(os.path.join(tree, PTEST)) else []):   # the compile test is read from the tree whether or not it is staged
         if not f.endswith(".rs"): continue
         fl = "S"
+        if f == PTEST: fl += "P"
         if f.startswith("kernels/src/") or f == CUTHOLD: fl += "M"
         if not ((SKIP.search(f) and not f.startswith("kernels/")) or re.search(r"(^|/)(tests|benches|examples)/", f)): fl += "T"
         args.append(f"{fl}:{f}")
@@ -242,17 +243,14 @@ def mintcheck_ast(files, PERFT, ex, verdicts=None):
     except (RuntimeError, subprocess.CalledProcessError, OSError) as e: return [f"MINTCHECK-FAILED: {str(e)[-600:]} (fail closed: the performer-type checks did not run)"]
     return [l for l in r.stdout.split("\n") if l.strip()]
 PTEST = "glidefs/tests/performer_types_unforgeable.rs"
-def performer_test_check(read, PERFT, ex):
+def performer_test_check(read, PERFT, ex, ast_lines=()):
     """The compiler, not a regex, says a performer type is not Clone or Copy: PTEST asserts `assert_not_impl_any!(path::Type: Clone, Copy)` for every performer
     type. Every type of the list is named there once, or carries a reviewed `<Type>::derive` row in performer-mints.txt (it is data, not a licence); a type
     named there that is not listed, or that is both asserted and exempt, is stale."""
     if not PERFT: return []
-    try: t = re.sub(r"//[^\n]*", "", read(PTEST))
+    try: read(PTEST)
     except Exception: return [f"PERFORMER-TYPES-TEST {PTEST}: missing; it must assert_not_impl_any!(.. : Clone, Copy) for every type of {PERF} ({', '.join(sorted(PERFT))})"]
-    asserted = {}
-    for m in re.finditer(r"assert_not_impl_any!\s*\(\s*(?:\w+\s*::\s*)*(\w+)\s*(?:<[^;]*?>)?\s*:\s*([^;]*?)\)\s*;", t):
-        tr = {x.strip() for x in m.group(2).split(",")}
-        if {"Clone", "Copy"} <= tr: asserted[m.group(1)] = True
+    asserted = {l.split()[1]: True for l in ast_lines if l.startswith("ASSERTED ")}   # read from the Rust AST by mintcheck (flag P): comments, strings and cfg'd assertions are not assertions
     exempt = {T for T in PERFT if f"{T}::derive" in ex}
     out = []
     for T in sorted(PERFT - set(asserted) - exempt): out.append(f"PERFORMER-TYPES-TEST {PTEST}: the performer type {T} is not asserted `assert_not_impl_any!(.. {T}: Clone, Copy)`; add the line, or list {T}::derive in {MINTS} with a reason it is data")
@@ -276,8 +274,10 @@ def mint_check(read, files, PERFT):
                 if m.group(2) in PERFT:
                     home[m.group(2)] = f
                     if m.group(1) == "struct": structs.add(m.group(2))
-    out += mintcheck_ast(files, PERFT, ex, verdicts)
-    out += performer_test_check(read, PERFT, ex)
+    ast = mintcheck_ast(files, PERFT, ex, verdicts)
+    out += [l for l in ast if not l.startswith("ASSERTED ")]
+    if any(l.startswith("MINTCHECK-FAILED") for l in ast): return sorted(set(out))   # the AST tool did not run: its failure is the finding, not 26 "not asserted" rows it caused
+    out += performer_test_check(read, PERFT, ex, ast)
     variants = {m.group(1) for f in files if f.endswith(".rs") and (f.startswith(("kernels/src/", "models/src/"))) for e in re.finditer(r"\benum\s+\w+[^{;]*\{", code(read(f)))
                 for m in re.finditer(r"(?:^|[,{])\s*(?:#\[[^\]]*\]\s*)*(\w+)\s*(?=[,({}=]|$)", code(read(f))[e.end():span(code(read(f)), e.end())])}
     structs -= variants   # a name that is also an enum variant somewhere cannot be told from it by text

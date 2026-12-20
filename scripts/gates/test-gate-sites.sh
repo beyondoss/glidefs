@@ -223,6 +223,41 @@ git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'fn pick(n: u32) -> u8 { if n > 3 { 1 } else { 0 } } pub fn decide(n: u32) -> Tok { Tok { s: pick(n) } }'; sed -i 's/pub struct Tok { s: () }/pub struct Tok { s: u8 }/' kernels/src/dec.rs; git add -A
 g | grep -q 'gate-sites OK' || { echo "FAIL: a mint whose field is a kernel decision must be green"; exit 1; }; echo "green ok: a field that is a decision"
 git checkout -q -- .; git reset -q; git clean -fdq
+ok_mint='pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
+# #416/#415 review: a config bool that reaches the decision through an `if` expression or a tuple pattern is still the caller's fact
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { let ok = if has_map { true } else { false }; if ok && unconfirmed == 0 { Some(Tok { s: () }) } else { None } }'; red "an Option mint that reads a config bool through let ok = if has_map {true} else {false}" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { let (ok, _) = (has_map, unconfirmed); if ok { Some(Tok { s: () }) } else { None } }'; red "an Option mint that reads a config bool through let (ok, _) = (has_map, ..)" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { let (n, ok) = (unconfirmed, has_map); let _ = n; match ok { true => Some(Tok { s: () }), false => None } }'; red "an Option mint that reads a config bool through the second tuple slot" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*own bool'
+mintfix 'pub fn decide(has_map: bool, unconfirmed: u64) -> Option<Tok> { let (ok, n) = (unconfirmed == 0, unconfirmed); let _ = has_map; if ok && n == 0 { Some(Tok { s: () }) } else { None } }'
+g | grep -q 'gate-sites OK' || { echo "FAIL: a tuple let whose bool slot reads only observed facts must be green"; exit 1; }; echo "green ok: a tuple let over observed facts"
+git checkout -q -- .; git reset -q; git clean -fdq
+# #415 review: items at any depth. An impl inside a fn body is an impl like any other.
+mintfix 'pub fn helper() { impl Default for Tok { fn default() -> Self { Tok { s: () } } } }'; red "impl Default for a performer type inside a fn body" 'MINT-TRAIT kernels/src/dec.rs:.*impl Default'
+mintfix 'pub fn helper() { { struct W; impl From<W> for Tok { fn from(_: W) -> Tok { Tok { s: () } } } } }'; red "impl From for a performer type in a nested block" 'MINT-TRAIT kernels/src/dec.rs:.*impl From'
+printf 'fn forge() { struct X; impl MarkerPut for X { fn put_marker(&self) {} } }\n' > glidefs/src/forge.rs; mintfix "$ok_mint"; git add -A; red "a MarkerPut impl inside a fn body" 'SEALED-IMPL glidefs/src/forge.rs:.*impl MarkerPut for X'
+printf '#[cfg(not(feature = "mut_x"))]\nimpl MarkerPut for X { fn put_marker(&self) {} }\n' > glidefs/src/forge.rs; mintfix "$ok_mint"; git add -A; red "a MarkerPut impl under cfg(not(mut_))" 'SEALED-IMPL glidefs/src/forge.rs:.*impl MarkerPut for X'
+printf '#[cfg(any(unix, feature = "mut_x"))]\nimpl MarkerPut for X { fn put_marker(&self) {} }\n' > glidefs/src/forge.rs; mintfix "$ok_mint"; git add -A; red "a MarkerPut impl under cfg(any(unix, mut_))" 'SEALED-IMPL glidefs/src/forge.rs:.*impl MarkerPut for X'
+printf '#[cfg(feature = "mut_x")]\nimpl MarkerPut for X { fn put_marker(&self) {} }\n' > glidefs/src/forge.rs; mintfix "$ok_mint"; git add -A
+g | grep -q 'gate-sites OK' || { echo "FAIL: a seeded mutant's MarkerPut impl must be green"; exit 1; }; echo "green ok: a mutant's MarkerPut impl"
+git checkout -q -- .; git reset -q; git clean -fdq
+# #415 review: only exactly cfg(feature = "mut_..") marks a mutant; any other cfg containing mut_ is production code
+mintfix '#[cfg(any(unix, feature = "mut_x"))] pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint under cfg(any(unix, mut_)) is checked" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix '#[cfg(not(feature = "mut_x"))] pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'; red "a mint under cfg(not(mut_)) is checked" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*no branch'
+mintfix '#[cfg(feature = "mut_x")] pub fn decide(pid: u32) -> Tok { let _ = pid; Tok { s: () } }'
+g | grep -q 'gate-sites OK' || { echo "FAIL: a seeded mutant's mint must be skipped"; exit 1; }; echo "green ok: a seeded mutant's fn"
+git checkout -q -- .; git reset -q; git clean -fdq
+# a cfg!() that is not a seeded mutant's switch is a real branch of the fn: its then-arm is production
+mintfix 'pub fn decide(n: u32) -> Tok { let _ = n; if cfg!(unix) { Tok { s: () } } else { Tok { s: () } } }'; red "cfg!(unix) with the same value on both arms" 'MINT-ECHO kernels/src/dec.rs: pub fn decide .*same value'
+mintfix 'pub fn decide(n: u32) -> Tok { if cfg!(feature = "mut_x") { Tok { s: () } } else if n > 3 { Tok { s: () } } else { panic!("no") } }'
+g | grep -q 'gate-sites OK' || { echo "FAIL: a cfg!(feature = mut_) arm beside a deciding branch must be green"; exit 1; }; echo "green ok: a mutant's cfg! arm"
+git checkout -q -- .; git reset -q; git clean -fdq
+# #415 review: a performer type built INSIDE another type's answer (`Load::Quarantine(SetAside { .. })`) is a mint of the fn that builds it, whatever the fn returns
+mintfix 'pub enum L { A, B(Tok) } pub fn decide() -> L { L::B(Tok { s: () }) }'; red "a nested mint that takes no observation" 'MINT-NO-OBSERVATION kernels/src/dec.rs: pub fn decide builds the performer type Tok inside'
+mintfix 'pub enum L { A, B(Tok) } pub fn decide(n: u32) -> L { let _ = n; L::B(Tok { s: () }) }'; red "a nested mint with no branch" 'MINT-ECHO kernels/src/dec.rs: pub fn decide builds the performer type Tok inside its answer with no branch'
+mintfix 'pub enum L { A, B(Tok) } pub fn decide(n: u32) -> L { if n > 3 { L::B(Tok { s: () }) } else { L::B(Tok { s: () }) } }'; red "a nested mint that builds the same value on every branch" 'MINT-ECHO kernels/src/dec.rs: pub fn decide builds the performer type Tok inside its answer and builds the same value'
+mintfix 'pub enum L { A, B(Tok) } pub fn decide(n: u32) -> L { if n > 3 { L::B(Tok { s: () }) } else { L::A } }'
+g | grep -q 'gate-sites OK' || { echo "FAIL: a nested mint behind a branch must be green"; exit 1; }; echo "green ok: a nested mint behind a decision"
+git checkout -q -- .; git reset -q; git clean -fdq
 # the compiler test: every performer type is asserted not Clone and not Copy, or carries a reviewed `Type::derive` row
 ok_mint='pub fn decide(n: u32) -> Option<Tok> { if n > 3 { Some(Tok { s: () }) } else { None } }'
 mkdir -p glidefs/tests; mintfix "$ok_mint"; export NOSYNC=1
@@ -232,6 +267,15 @@ mintfix "$ok_mint"; mkdir -p glidefs/tests; printf 'assert_not_impl_any!(glidefs
 mintfix "$ok_mint"; printf 'Tok::derive\tdata, not a licence: reviewed reason of at least twenty chars\n' > scripts/gates/performer-mints.txt; mkdir -p glidefs/tests; : > glidefs/tests/performer_types_unforgeable.rs; git add -A
 g | grep -q 'gate-sites OK' || { echo "FAIL: an exempt performer type needs no assertion"; exit 1; }; echo "green ok: an exempt type is not asserted"
 mkdir -p glidefs/tests; printf 'assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "a type both asserted and exempt" 'PERFORMER-TYPES-TEST .*asserted and also exempt'
+# the assertion is read from the AST: a comment, a string or a never-compiled cfg'd line asserts nothing
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf '// assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "a commented-out assertion" 'PERFORMER-TYPES-TEST .*the performer type Tok is not asserted'
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf '#[cfg(any())]\nassert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "a #[cfg(any())] assertion" 'PERFORMER-TYPES-TEST .*the performer type Tok is not asserted'
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf '#[cfg(any())]\nmod m {\n    assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\n}\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "an assertion inside a #[cfg(any())] module" 'PERFORMER-TYPES-TEST .*the performer type Tok is not asserted'
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf 'mod m {\n    assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);\n}\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A
+g | grep -q 'gate-sites OK' || { echo "FAIL: an assertion in a plain module must be green"; exit 1; }; echo "green ok: an assertion in a plain module"
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf 'const S: &str = "assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy);";\n/* assert_not_impl_any!(glidefs_kernels::dec::Tok: Clone, Copy); */\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A; red "an assertion inside a string and a block comment" 'PERFORMER-TYPES-TEST .*the performer type Tok is not asserted'
+mintfix "$ok_mint"; mkdir -p glidefs/tests; printf 'assert_not_impl_any!(\n    glidefs_kernels::dec::Tok:\n    Clone,\n    Copy\n);\n' > glidefs/tests/performer_types_unforgeable.rs; git add -A
+g | grep -q 'gate-sites OK' || { echo "FAIL: a real assertion in any layout must be green"; exit 1; }; echo "green ok: an assertion spread over lines"
 unset NOSYNC
 git checkout -q -- .; git reset -q; git clean -fdq
 mintfix 'pub fn decide(pid: u32) -> Tok { Tok { s: () } }'; printf 'dec::decide\tidentity of the process, not a verdict: nothing is decided by it\n' > scripts/gates/performer-mints.txt; git add -A

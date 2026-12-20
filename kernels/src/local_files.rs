@@ -43,8 +43,15 @@ pub enum DirClass {
     Live,
 }
 
+#[cfg(not(feature = "mut_retired_dir_never_removed"))]
 pub open spec fn retired_licensed_spec(class: DirClass, seen: Seen) -> bool {
     class == DirClass::Retired && seen == Seen::Present
+}
+
+/// Mutation (the spec the exec early return implements): a retired directory is never licensed. The liveness lemma reads this spec, so it goes red in Verus.
+#[cfg(feature = "mut_retired_dir_never_removed")]
+pub open spec fn retired_licensed_spec(class: DirClass, seen: Seen) -> bool {
+    false
 }
 
 /// Whether a directory of `class`, that a `stat` found as `seen`, is removed: only a retired one that is there. An absent directory is done (nothing to
@@ -106,9 +113,34 @@ pub open spec fn retired_step(there: bool, class: DirClass, seen: Seen) -> bool 
     there && !retired_licensed_spec(class, seen)
 }
 
-/// Ranking: the directory still to be removed (1), or gone (0).
-pub open spec fn retired_rank(there: bool) -> nat {
-    if there { 1nat } else { 0nat }
+/// Opens from the first of `evs` to the first that removes the directory ([`retired_licensed_spec`], so a mutant of the decision moves the distance);
+/// `evs.len()` when none does.
+pub open spec fn retired_dist(class: DirClass, evs: Seq<Seen>) -> nat
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        0nat
+    } else if retired_licensed_spec(class, evs[0]) {
+        0nat
+    } else {
+        (1 + retired_dist(class, evs.skip(1))) as nat
+    }
+}
+
+/// Ranking over the opens still to come: the opens until the one that removes the directory, plus the directory itself (1), or 0 once it is gone. EVERY
+/// open from a state with the directory there lowers it ([`lemma_a_every_open_lowers_the_rank`]); none raises it.
+pub open spec fn retired_rank(there: bool, class: DirClass, evs: Seq<Seen>) -> nat {
+    if there { (1 + retired_dist(class, evs)) as nat } else { 0nat }
+}
+
+/// Every open (the removing one and each before it) strictly lowers the rank while the directory is there.
+pub proof fn lemma_a_every_open_lowers_the_rank(there: bool, class: DirClass, evs: Seq<Seen>)
+    requires
+        there,
+        evs.len() > 0,
+    ensures
+        retired_rank(retired_step(there, class, evs[0]), class, evs.skip(1)) < retired_rank(there, class, evs),
+{
 }
 
 /// Whether the directory is there after the opens whose stats found `evs`, from `there`.
@@ -135,7 +167,8 @@ proof fn lemma_a_retired_gone_stays_gone(class: DirClass, evs: Seq<Seen>)
 }
 
 /// Liveness partner of `retired_licensed`'s refusals: under FA-stat-answers (`requires`), the run of opens removes the retired directory ([`retired_rank`]
-/// falls on the open whose stat found it, and no open raises it). Induction on the sequence. `mut_retired_dir_never_removed` fails it in Verus.
+/// falls on every open, to 0 on the one whose stat found it; none raises it). Induction on the sequence. `mut_retired_dir_never_removed` cfgs
+/// [`retired_licensed_spec`], which this lemma reads, so it fails in Verus.
 pub proof fn lemma_a_fair_retired_stat_then_open_removes_the_dir(there: bool, class: DirClass, evs: Seq<Seen>)
     requires
         fair_stat_present(class, evs),
@@ -144,8 +177,11 @@ pub proof fn lemma_a_fair_retired_stat_then_open_removes_the_dir(there: bool, cl
     decreases evs.len(),
 {
     let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == Seen::Present;
+    if there {
+        lemma_a_every_open_lowers_the_rank(there, class, evs);
+    }
     if i == 0 {
-        assert(retired_rank(retired_step(there, class, evs[0])) == 0);
+        assert(retired_rank(retired_step(there, class, evs[0]), class, evs.skip(1)) == 0);
         lemma_a_retired_gone_stays_gone(class, evs.skip(1));
     } else {
         assert(evs.skip(1)[i - 1] == evs[i]);
@@ -153,8 +189,15 @@ pub proof fn lemma_a_fair_retired_stat_then_open_removes_the_dir(there: bool, cl
     }
 }
 
+#[cfg(not(feature = "mut_probe_never_licensed"))]
 pub open spec fn probe_licensed_spec(seen: Seen) -> bool {
     seen == Seen::Absent
+}
+
+/// Mutation (the spec the exec early return implements): the probe is never licensed. The liveness lemma reads this spec, so it goes red in Verus.
+#[cfg(feature = "mut_probe_never_licensed")]
+pub open spec fn probe_licensed_spec(seen: Seen) -> bool {
+    false
 }
 
 /// Whether the readiness probe writes and removes the file a `stat` found as `seen`: only where nothing is, so it never overwrites or removes a file it did
@@ -198,9 +241,34 @@ pub open spec fn probe_step(waiting: bool, seen: Seen) -> bool {
     waiting && !probe_licensed_spec(seen)
 }
 
-/// Ranking: the probe still to run (1), or run (0).
-pub open spec fn probe_rank(waiting: bool) -> nat {
-    if waiting { 1nat } else { 0nat }
+/// Attempts from the first of `evs` to the first that runs the probe ([`probe_licensed_spec`], so a mutant of the decision moves the distance); `evs.len()`
+/// when none does.
+pub open spec fn probe_dist(evs: Seq<Seen>) -> nat
+    decreases evs.len(),
+{
+    if evs.len() == 0 {
+        0nat
+    } else if probe_licensed_spec(evs[0]) {
+        0nat
+    } else {
+        (1 + probe_dist(evs.skip(1))) as nat
+    }
+}
+
+/// Ranking over the attempts still to come: the attempts until the one that runs the probe, plus the probe itself (1), or 0 once it ran. EVERY attempt
+/// from a state with the probe waiting lowers it ([`lemma_a_every_attempt_lowers_the_probe_rank`]); none raises it.
+pub open spec fn probe_rank(waiting: bool, evs: Seq<Seen>) -> nat {
+    if waiting { (1 + probe_dist(evs)) as nat } else { 0nat }
+}
+
+/// Every attempt (the one that runs the probe and each before it) strictly lowers the rank while the probe waits.
+pub proof fn lemma_a_every_attempt_lowers_the_probe_rank(waiting: bool, evs: Seq<Seen>)
+    requires
+        waiting,
+        evs.len() > 0,
+    ensures
+        probe_rank(probe_step(waiting, evs[0]), evs.skip(1)) < probe_rank(waiting, evs),
+{
 }
 
 /// Whether the probe still waits after the attempts whose stats found `evs`, from `waiting`.
@@ -226,8 +294,9 @@ proof fn lemma_a_probe_ran_stays_ran(evs: Seq<Seen>)
     }
 }
 
-/// Liveness partner of `probe_licensed`'s refusals: under FA-probe-name-free (`requires`), the run of attempts runs the probe ([`probe_rank`] falls on the
-/// attempt that finds the name free, and none raises it). Induction on the sequence. `mut_probe_never_licensed` fails it in Verus.
+/// Liveness partner of `probe_licensed`'s refusals: under FA-probe-name-free (`requires`), the run of attempts runs the probe ([`probe_rank`] falls on every
+/// attempt, to 0 on the one that finds the name free; none raises it). Induction on the sequence. `mut_probe_never_licensed` cfgs [`probe_licensed_spec`],
+/// which this lemma reads, so it fails in Verus.
 pub proof fn lemma_a_fair_absent_stat_then_probe_runs(waiting: bool, evs: Seq<Seen>)
     requires
         fair_probe_name_free(evs),
@@ -236,8 +305,11 @@ pub proof fn lemma_a_fair_absent_stat_then_probe_runs(waiting: bool, evs: Seq<Se
     decreases evs.len(),
 {
     let i = choose|i: int| 0 <= i < evs.len() && (#[trigger] evs[i]) == Seen::Absent;
+    if waiting {
+        lemma_a_every_attempt_lowers_the_probe_rank(waiting, evs);
+    }
     if i == 0 {
-        assert(probe_rank(probe_step(waiting, evs[0])) == 0);
+        assert(probe_rank(probe_step(waiting, evs[0]), evs.skip(1)) == 0);
         lemma_a_probe_ran_stays_ran(evs.skip(1));
     } else {
         assert(evs.skip(1)[i - 1] == evs[i]);

@@ -50,7 +50,13 @@ fn idents_of(ts: proc_macro2::TokenStream, out: &mut HashSet<String>) {
 }
 fn type_mentions(t: &Type, name: &str) -> bool { let mut s = HashSet::new(); idents_of(t.to_token_stream(), &mut s); s.contains(name) }
 fn attr_is_cfg_test(a: &Attribute) -> bool { a.path().is_ident("cfg") && { let mut s = HashSet::new(); idents_of(a.meta.to_token_stream(), &mut s); s.contains("test") } }
-fn mutant_cfg(a: &Attribute) -> bool { a.path().is_ident("cfg") && a.meta.to_token_stream().to_string().contains("mut_") }
+/// Exactly `feature = "mut_..."`: a seeded mutant's own switch. `any(unix, feature = "mut_x")`, `not(feature = "mut_x")` and `all(..)` are production code too.
+fn is_mut_feature(m: &Meta) -> bool {
+    matches!(m, Meta::NameValue(nv) if nv.path.is_ident("feature") && matches!(&nv.value, Expr::Lit(ExprLit { lit: Lit::Str(s), .. }) if s.value().starts_with("mut_")))
+}
+fn mutant_cfg(a: &Attribute) -> bool {
+    a.path().is_ident("cfg") && matches!(&a.meta, Meta::List(l) if l.parse_args::<Meta>().map_or(false, |m| is_mut_feature(&m)))
+}
 fn is_cfg_test(attrs: &[Attribute]) -> bool { attrs.iter().any(attr_is_cfg_test) }
 fn line(sp: proc_macro2::Span) -> usize { sp.start().line }
 fn stem(f: &str) -> String { f.rsplit('/').next().unwrap_or(f).trim_end_matches(".rs").to_string() }
@@ -71,23 +77,41 @@ fn fix_not_is(ts: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
     out.into_iter().collect()
 }
 
-/// Every item of a file, flattened through `mod { }` and `verus! { }`; `skip_test` drops `#[cfg(test)]` items.
-fn flat(items: &[Item], skip_test: bool, out: &mut Vec<Item>, errs: &mut Vec<String>, file: &str) {
-    for it in items {
-        let attrs: &[Attribute] = match it {
-            Item::Fn(i) => &i.attrs, Item::Impl(i) => &i.attrs, Item::Mod(i) => &i.attrs, Item::Struct(i) => &i.attrs, Item::Enum(i) => &i.attrs,
-            Item::Macro(i) => &i.attrs, _ => &[],
-        };
-        if skip_test && is_cfg_test(attrs) { continue; }
-        match it {
-            Item::Mod(m) => if let Some((_, c)) = &m.content { flat(c, skip_test, out, errs, file) },
-            Item::Macro(m) if m.mac.path.is_ident("verus") || m.mac.path.is_ident("verus_") => match parse2::<File>(fix_not_is(m.mac.tokens.clone())) {
-                Ok(g) => flat(&g.items, skip_test, out, errs, file),
-                Err(e) => errs.push(format!("PARSE {file}:{}: the verus! block does not parse ({e}); the gate cannot read it", e.span().start().line)),
-            },
-            other => out.push(other.clone()),
-        }
+fn item_attrs(it: &Item) -> &[Attribute] {
+    match it {
+        Item::Fn(i) => &i.attrs, Item::Impl(i) => &i.attrs, Item::Mod(i) => &i.attrs, Item::Struct(i) => &i.attrs, Item::Enum(i) => &i.attrs,
+        Item::Macro(i) => &i.attrs, Item::Trait(i) => &i.attrs, Item::Const(i) => &i.attrs, Item::Static(i) => &i.attrs, Item::Type(i) => &i.attrs,
+        Item::Use(i) => &i.attrs, Item::Union(i) => &i.attrs, _ => &[],
     }
+}
+/// Every item at ANY depth: through `mod { }`, `verus! { }`, and fn bodies and blocks (an `impl Default for Tok` inside a fn body is an impl like any
+/// other). `skip_test` drops `#[cfg(test)]` items and methods.
+struct Collect<'a> { skip_cfg: bool, skip_test: bool, out: &'a mut Vec<Item>, errs: &'a mut Vec<String>, file: &'a str }
+impl<'a, 'ast> Visit<'ast> for Collect<'a> {
+    fn visit_item(&mut self, it: &'ast Item) {
+        if self.skip_test && is_cfg_test(item_attrs(it)) { return; }
+        if self.skip_cfg && item_attrs(it).iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) { return; }   // a cfg'd item, and everything under it, may never compile
+        if let Item::Macro(m) = it {
+            if m.mac.path.is_ident("verus") || m.mac.path.is_ident("verus_") {
+                match parse2::<File>(fix_not_is(m.mac.tokens.clone())) {
+                    Ok(g) => for x in &g.items { self.visit_item(x); },
+                    Err(e) => self.errs.push(format!("PARSE {}:{}: the verus! block does not parse ({e}); the gate cannot read it", self.file, e.span().start().line)),
+                }
+                return;
+            }
+        }
+        self.out.push(it.clone());
+        visit::visit_item(self, it);
+    }
+    fn visit_impl_item_fn(&mut self, f: &'ast ImplItemFn) {
+        if self.skip_test && is_cfg_test(&f.attrs) { return; }
+        visit::visit_impl_item_fn(self, f);
+    }
+}
+fn flat(items: &[Item], skip_test: bool, out: &mut Vec<Item>, errs: &mut Vec<String>, file: &str) { flat_cfg(items, skip_test, false, out, errs, file) }
+fn flat_cfg(items: &[Item], skip_test: bool, skip_cfg: bool, out: &mut Vec<Item>, errs: &mut Vec<String>, file: &str) {
+    let mut c = Collect { skip_cfg, skip_test, out, errs, file };
+    for it in items { c.visit_item(it); }
 }
 
 fn fn_of(file: &str, impl_ty: Option<String>, vis_pub: bool, attrs: &[Attribute], sig: &Signature, block: &Block) -> Option<F> {
@@ -133,7 +157,8 @@ impl Pool {
 struct Sum { branch: bool, leaves: Vec<String> }
 
 struct Walk<'a> { pool: &'a Pool, cur: &'a F, t: &'a str, depth: usize, seen: &'a mut Vec<usize>, sum: Sum, in_leaf: bool }
-fn is_cfg_macro(e: &Expr) -> bool { matches!(e, Expr::Macro(m) if m.mac.path.is_ident("cfg")) }
+/// `cfg!(feature = "mut_..")` exactly: a seeded mutant's arm. Any other `cfg!(..)` is a real branch of the fn.
+fn is_cfg_macro(e: &Expr) -> bool { matches!(e, Expr::Macro(m) if m.mac.path.is_ident("cfg") && parse2::<Meta>(m.mac.tokens.clone()).map_or(false, |x| is_mut_feature(&x))) }
 impl<'a> Walk<'a> {
     fn call(&mut self, path: Vec<String>, method: u8, args: &str) {
         if self.depth >= 8 { return; }
@@ -247,6 +272,11 @@ fn tail_echo(pool: &Pool, f: &F, e: &Expr, bools: &HashSet<String>, depth: usize
     }
 }
 
+fn pat_names(p: &Pat, out: &mut HashSet<String>) {
+    struct N<'a>(&'a mut HashSet<String>);
+    impl<'a, 'ast> Visit<'ast> for N<'a> { fn visit_pat_ident(&mut self, i: &'ast PatIdent) { self.0.insert(i.ident.to_string()); visit::visit_pat_ident(self, i); } }
+    N(out).visit_pat(p);
+}
 /// The fn's first branching statement (an `if` or a `match`, after any `let` bindings) reads one of its own bool parameters itself, directly or through a
 /// binding of one (`if has_map && unconfirmed == 0`, `if !has_map { return None }`, `let ok = has_map && n == 0; if ok`, `match has_map`): a bool is a fact
 /// the caller asserts, not an observation. A bool handed to a call (`reapable(pack_gone, ..)`) is that fn's input and passes.
@@ -266,7 +296,11 @@ fn reads_bool_param(f: &F) -> bool {
     for st in &f.body.stmts {
         match st {
             Stmt::Local(l) => {
-                if let (Pat::Ident(i), Some(init)) = (&l.pat, &l.init) { if reads(&init.expr, &tainted) { tainted.insert(i.ident.to_string()); } }
+                let Some(init) = &l.init else { continue };
+                // `let (ok, n) = (has_map, n)`: element by element when both sides are tuples of one length; any other pattern taints every name it binds
+                let (mut pats, mut es): (Vec<&Pat>, Vec<&Expr>) = (vec![&l.pat], vec![&*init.expr]);
+                if let (Pat::Tuple(pt), Expr::Tuple(et)) = (&l.pat, &*init.expr) { if pt.elems.len() == et.elems.len() { pats = pt.elems.iter().collect(); es = et.elems.iter().collect(); } }
+                for (p, e) in pats.into_iter().zip(es) { if reads(e, &tainted) { pat_names(p, &mut tainted); } }
             }
             Stmt::Expr(Expr::If(i), _) => return !is_cfg_macro(&i.cond) && reads(&i.cond, &tainted),
             Stmt::Expr(Expr::Match(m), _) => return reads(&m.expr, &tainted),
@@ -340,13 +374,15 @@ fn main() {
     let root = std::env::var("MINTCHECK_ROOT").unwrap_or_else(|_| ".".into());
     let mut out: Vec<String> = vec![];
     let mut pool = Pool { fns: vec![] };
-    let mut per_file: Vec<(String, String, Vec<Item>, Vec<Item>)> = vec![]; // flags, path, all items, non-test items
+    let mut per_file: Vec<(String, String, Vec<Item>, Vec<Item>, Vec<Item>)> = vec![]; // flags, path, all items, non-test items, items under no #[cfg] (P files only)
     for (fl, p) in &files {
         let src = match std::fs::read_to_string(format!("{root}/{p}")) { Ok(s) => s, Err(e) => { out.push(format!("PARSE {p}: unreadable ({e})")); continue } };
         let file = match parse_file(&src) { Ok(f) => f, Err(e) => { out.push(format!("PARSE {p}:{}: does not parse ({e}); the gate cannot read it", e.span().start().line)); continue } };
         let (mut all, mut live) = (vec![], vec![]);
         flat(&file.items, false, &mut all, &mut out, p);
         flat(&file.items, true, &mut live, &mut out, p);
+        let mut uncfg = vec![];
+        if fl.contains('P') { flat_cfg(&file.items, false, true, &mut uncfg, &mut vec![], p); }   // P reads only items no enclosing #[cfg] can switch off
         for it in &live {
             match it {
                 Item::Fn(f) => if let Some(g) = fn_of(p, None, is_pub(&f.vis), &f.attrs, &f.sig, &f.block) { pool.fns.push(g) },
@@ -359,16 +395,35 @@ fn main() {
                 _ => {}
             }
         }
-        per_file.push((fl.clone(), p.clone(), all, live));
+        per_file.push((fl.clone(), p.clone(), all, live, uncfg));
     }
     let exempt = |keys: &[String]| keys.iter().any(|k| ex.contains(k));
     // MINT-NO-OBSERVATION / MINT-ECHO: the pub fns of a defining file that return a performer type
     for (i, f) in pool.fns.iter().enumerate() {
-        if !per_file.iter().any(|(fl, p, _, _)| *p == f.file && fl.contains('M')) || !f.is_pub || f.mutant_only { continue; }
+        if !per_file.iter().any(|(fl, p, _, _, _)| *p == f.file && fl.contains('M')) || !f.is_pub || f.mutant_only { continue; }
         for t in &perf {
-            if !pool.returns(f, t) { continue; }
+            let nested = !pool.returns(f, t);
             let key = format!("{}{}", f.impl_ty.as_ref().map(|x| format!("{x}::")).unwrap_or_default(), f.name);
             if exempt(&[format!("{t}::{}", f.name), f.impl_ty.as_ref().map(|x| format!("{x}::{}", f.name)).unwrap_or_default(), format!("{}::{}", stem(&f.file), f.name)]) { continue; }
+            if nested {
+                // A performer type built INSIDE an answer of another type (`Load::Quarantine(SetAside { .. })`, `PathAct::RemoveAndBind(RemoveStale { .. })`): the pub fn that
+                // builds it is the mint, whatever it returns. It must take an observation, branch, and not build one value on every branch.
+                if f.has_self { continue; }
+                let mut seen = vec![i];
+                let mut w = Walk { pool: &pool, cur: f, t, depth: 0, seen: &mut seen, sum: Sum::default(), in_leaf: false };
+                w.visit_block(&f.body);
+                let s = w.sum;
+                if s.leaves.is_empty() { continue; }
+                let at = format!("{}: pub fn {key}", f.file);
+                if f.params.is_empty() {
+                    out.push(format!("MINT-NO-OBSERVATION {at} builds the performer type {t} inside its answer and takes no observation: anyone can call it for a go-ahead no decision made"));
+                } else if !s.branch {
+                    out.push(format!("MINT-ECHO {at} builds the performer type {t} inside its answer with no branch: the go-ahead is an echo of caller input, not the output of a decision (make it branch on a check, or delist {t})"));
+                } else if s.leaves.len() >= 2 && s.leaves.iter().all(|l| *l == s.leaves[0]) {
+                    out.push(format!("MINT-ECHO {at} builds the performer type {t} inside its answer and builds the same value on every branch: a branch that cannot change the answer decides nothing"));
+                }
+                continue;
+            }
             let r = f.ret.as_ref().unwrap();
             let top = match r { Type::Path(p) => last_ident(&p.path), _ => String::new() };
             let wrapped = top == "Option" || top == "Result";
@@ -395,7 +450,7 @@ fn main() {
         }
     }
     // MINT-TRAIT: a trait impl for / returning a performer type, a derive that copies or builds one from nothing
-    for (fl, p, _all, live) in &per_file {
+    for (fl, p, _all, live, _) in &per_file {
         if !fl.contains('T') { continue; }
         for it in live {
             match it {
@@ -426,7 +481,7 @@ fn main() {
         }
     }
     // SEALED-IMPL: an impl of a sealed trait anywhere (tests included) but its home, unless it is a seeded mutant's (`#[cfg(feature = "mut_..")]`)
-    for (fl, p, all, _live) in &per_file {
+    for (fl, p, all, _live, _) in &per_file {
         if !fl.contains('S') { continue; }
         for it in all {
             let Item::Impl(im) = it else { continue };
@@ -439,6 +494,31 @@ fn main() {
                 if (ty == *home_ty && p == home_file) || im.attrs.iter().any(mutant_cfg) { continue; }
                 out.push(format!("SEALED-IMPL {p}:{}: `impl {st} for {ty}`; the only impl is {home_ty} in {home_file} (a no-op impl mints a Marked with no PUT); a mutant's impl carries #[cfg(feature = \"mut_...\")] on the line above", line(im.impl_token.span)));
             }
+        }
+    }
+    // `P` files: the compiler test of the performer types. `assert_not_impl_any!(path::Type: Clone, Copy)` counts only as a real item of the file: a comment, a
+    // string or a `#[cfg(..)]`'d assertion (`#[cfg(any())]` never compiles) is not read.
+    for (fl, p, _all, _live, all) in &per_file {
+        if !fl.contains('P') { continue; }
+        for it in all {
+            let Item::Macro(m) = it else { continue };
+            if !m.mac.path.is_ident("assert_not_impl_any") || m.attrs.iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) { continue; }
+            let (mut ty, mut angle, mut after, mut traits, mut prev_colon): (Option<String>, i32, bool, Vec<String>, bool) = (None, 0, false, vec![], false);
+            let toks: Vec<proc_macro2::TokenTree> = m.mac.tokens.clone().into_iter().collect();
+            for (k, t) in toks.iter().enumerate() {
+                match t {
+                    proc_macro2::TokenTree::Punct(pu) if pu.as_char() == '<' && !after => angle += 1,
+                    proc_macro2::TokenTree::Punct(pu) if pu.as_char() == '>' && !after => angle -= 1,
+                    proc_macro2::TokenTree::Punct(pu) if pu.as_char() == ':' => {
+                        let joint = pu.spacing() == proc_macro2::Spacing::Joint;
+                        if !after && angle == 0 && !joint && !prev_colon { after = true; }
+                        prev_colon = joint;
+                    }
+                    proc_macro2::TokenTree::Ident(i) => { prev_colon = false; if after { traits.push(i.to_string()); } else if angle == 0 { ty = Some(i.to_string()); } }
+                    _ => { prev_colon = false; let _ = k; }
+                }
+            }
+            if let Some(t) = ty { if traits.iter().any(|x| x == "Clone") && traits.iter().any(|x| x == "Copy") { out.push(format!("ASSERTED {t} {p}")); } }
         }
     }
     out.sort(); out.dedup();

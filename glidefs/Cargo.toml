@@ -248,6 +248,12 @@ mut_whiteout_remove_error_ignored_today = []
 mut_gc_claim_delete_uncounted = []
 # The abandon reads only the pack collectors' `gc.lease`, not `gc.oci.lease` / `gc.layers.lease` (BUG 30): `bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands`.
 mut_abandon_skips_blob_and_layer_leases = []
+# The abandon does not read the base's `bless-lease/bases/{name}` though it deletes the bless claim (BUG 31b): `bug_repro_abandon_refuses_while_the_bless_lease_stands`.
+mut_abandon_skips_bless_lease = []
+# The layer and blob passes act on a lease past its expiry (BUG 31): `bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry`.
+mut_layer_blob_unfenced = []
+# `unfreeze_all` reopens a successor's held gates: `unfreeze_all_leaves_a_held_successor_gate_held`.
+mut_unfreeze_all_ignores_held = []
 mut_gc_claim_delete_no_retry = []
 mut_gc_claim_plain_put = []
 # `gc_one_shot` does not write the state file back / `reconcile_chunk_packs` does not keep the Creating first sights: two one-shot runs share no memory.
@@ -596,6 +602,7 @@ mut_delete_snapshot_unlicensed = []
 # `Reclaim`'s mints license a key whatever the verdict: the collector deletes a pack decided Release, keeps nothing: `a_licence_to_delete_is_minted_only_on_the_kernels_verdict` (kernels).
 # The operator's abandon runs under a live collector lease: `an_abandon_refuses_while_a_collector_lease_stands`.
 mut_abandon_ignores_lease = ["glidefs-kernels/mut_abandon_ignores_lease"]
+mut_quiet_skips_bless = ["glidefs-kernels/mut_quiet_skips_bless"]
 mut_reclaim_unjudged = ["glidefs-kernels/mut_reclaim_unjudged"]
 # `WriteCache::close_owner` sweeps the closed markers after releasing `flush_lock`: `test_close_owner_sweeps_closed_markers_under_the_flush_lock` must fail.
 mut_closed_gc_outside_lock = []
@@ -684,6 +691,7 @@ mut_second_slot_lost_merges = ["glidefs-kernels/mut_second_slot_lost_merges"]
 mut_seize_admits_lower = ["glidefs-kernels/mut_seize_admits_lower"]
 mut_cache_loss_today = ["glidefs-kernels/mut_cache_loss_today"]
 mut_drain_alone_clears_mark = ["glidefs-kernels/mut_drain_alone_clears_mark"]
+mut_failed_create_clears_ahead = ["glidefs-kernels/mut_failed_create_clears_ahead"]
 mut_drain_rank_flat = ["glidefs-kernels/mut_drain_rank_flat"]
 mut_seize_overwrites_foreign_mark = ["glidefs-kernels/mut_seize_overwrites_foreign_mark"]
 mut_clear_keeps_mark = ["glidefs-kernels/mut_clear_keeps_mark"]
@@ -776,6 +784,7 @@ io-uring = { version = "0.7", optional = true }
 seccompiler = "0.5"
 
 [dev-dependencies]
+glidefs-kernels = { path = "../kernels", features = ["test-utils"] } # a plain `cargo test -p glidefs` builds the fixtures' `attach_go_keeping_the_mark` (dev-only: TESTUTILS-PROD)
 trybuild = "1"
 oci-registry = { path = "../oci-registry", features = ["fixture"] }
 tokio = { version = "1.49", features = ["test-util"] }

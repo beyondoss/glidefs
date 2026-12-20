@@ -127,6 +127,69 @@ pub proof fn lemma_a_quiesced_clean_drain_may_clear()
 {
 }
 
+/// When a failed create's unwind may clear the writer mark its attempt set (`Router::cleanup_failed_create`). The unwind has no drain and no manifest to stay
+/// consistent with, so it clears only when nothing can be lost by it: the export is quiesced (its device is gone, nothing can write), the cache owes the store
+/// nothing (`drained`: no dirty or syncing block), the manifest is not ahead of the store (`manifest_ahead`: an unpublished pack is covered only by the mark),
+/// and the writer is not superseded (`fenced_out`: the mark is the new owner's).
+pub open spec fn may_clear_failed_create_spec(quiesced: bool, drained: bool, fenced_out: bool, manifest_ahead: bool) -> bool {
+    // `mut_failed_create_clears_ahead`: the unwind clears a mark the store's manifest does not yet cover.
+    quiesced && drained && !fenced_out && (!manifest_ahead || cfg!(feature = "mut_failed_create_clears_ahead"))
+}
+
+pub fn may_clear_failed_create(quiesced: bool, drained: bool, fenced_out: bool, manifest_ahead: bool) -> (b: bool)
+    ensures
+        b == may_clear_failed_create_spec(quiesced, drained, fenced_out, manifest_ahead),
+{
+    quiesced && drained && !fenced_out && (!manifest_ahead || cfg!(feature = "mut_failed_create_clears_ahead"))
+}
+
+/// Safety: a failed create's unwind never clears while the cache owes the store a block, the manifest is ahead of the store, or the export can still write.
+pub proof fn thm_a_failed_create_never_clears_an_unpublished_mark(quiesced: bool, drained: bool, fenced_out: bool, manifest_ahead: bool)
+    ensures
+        may_clear_failed_create_spec(quiesced, drained, fenced_out, manifest_ahead) ==> quiesced && drained && !fenced_out && !manifest_ahead,
+{
+}
+
+/// Liveness (completeness of the validator): a quiesced, drained, unsuperseded unwind whose manifest the store holds may clear, so a retry of the create meets no mark
+/// its emptied directory does not own (bug 22).
+pub proof fn lemma_a_quiesced_clean_failed_create_may_clear()
+    ensures
+        may_clear_failed_create_spec(true, true, false, false),
+{
+}
+
+/// The go-ahead to clear a head's writer mark: built only by [`clear_go`] (the detach teardown) or [`clear_go_failed_create`] (a failed create's unwind),
+/// each from its own kernel decision. `WriteCache::clear_writer_mark`, the one fn that clears, takes one, so no path clears without having decided.
+#[derive(Debug)]
+pub struct ClearGo {
+    #[allow(dead_code)] // the private field is what seals the type: only this module builds one
+    sealed: (),
+}
+
+/// `Some` exactly when [`may_clear_mark`] allows the detach teardown's clear.
+pub fn clear_go(quiesced: bool, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> (r: Option<ClearGo>)
+    ensures
+        r is Some <==> may_clear_mark_spec(quiesced, remaining, skip_drain, fenced_out, drained, manifest_ahead),
+{
+    if may_clear_mark(quiesced, remaining, skip_drain, fenced_out, drained, manifest_ahead) {
+        Some(ClearGo { sealed: () })
+    } else {
+        None
+    }
+}
+
+/// `Some` exactly when [`may_clear_failed_create`] allows a failed create's clear.
+pub fn clear_go_failed_create(quiesced: bool, drained: bool, fenced_out: bool, manifest_ahead: bool) -> (r: Option<ClearGo>)
+    ensures
+        r is Some <==> may_clear_failed_create_spec(quiesced, drained, fenced_out, manifest_ahead),
+{
+    if may_clear_failed_create(quiesced, drained, fenced_out, manifest_ahead) {
+        Some(ClearGo { sealed: () })
+    } else {
+        None
+    }
+}
+
 /// The go-ahead to seize a head (bug 26): built only by [`attach_go`], from the cache-loss verdict, and carrying the writer mark the seize sets. Every
 /// path that writes a seize (`HeadRegister::attach_marked`) takes one, so a caller cannot attach without having decided the verdict first.
 #[derive(Debug)]
@@ -366,7 +429,7 @@ proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
 /// WHY NO STRICTLY FALLING STATE RANK: `mark_rank(head)` is `1` while a mark stands and `0` otherwise, and a write BEFORE the clear can RAISE it (a
 /// foreign attach `Seize`s with `mark != 0`, [`sets_a_mark`]; DRAIN-DELIVERED allows it, it asks only that the clear arrive and no write supersede the
 /// writer). So `mark_rank` is not monotone per step before the clear, and the induction here is not on it. The measure that carries it is the remaining
-/// sequence, `decreases evs.len()`, well-founded because the axiom makes the pre-clear prefix finite: each pre-clear step consumes one event (and
+/// sequence, `decreases evs.len()`, well-founded because a `Seq` is always finite (each step drops one event); the axiom's part is not termination but that the clear IS in the sequence, so the induction reaches the clear's case: each pre-clear step consumes one event (and
 /// leaves the writer standing, `lemma_a_standing_writer_survives_a_write`), the clear lowers `mark_rank` to `0`
 /// (`lemma_a_standing_writers_clear_lowers_the_rank`, derived from the kernel's own `Clear`), and past it the rank is held at `0` by
 /// `lemma_no_marking_write_keeps_the_rank_at_zero` (`decreases evs.len()` again). Read as a lexicographic pair (phase: before / at-or-after the clear,
