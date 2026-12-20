@@ -592,5 +592,5 @@ mut_h_partial_recovery_serves	y	glidefs:a_takeover_that_recovered_fewer_devices_
 mut_h_incomplete_revival_revived	y	glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
 mut_h_unreaped_finish_ok	y	models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_layer_blob_unfenced	-	glidefs:bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry	-
-mut_quiet_skips_bless	y	kernels	-
+mut_quiet_skips_bless	-	kernels	-
 mut_unfreeze_all_ignores_held	-	glidefs:unfreeze_all_leaves_a_held_successor_gate_held	-
