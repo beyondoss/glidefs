@@ -103,7 +103,7 @@ def resolve(r, open_row=False):
         mr = mrows.get(m)
         if not mr: p.append(f"MUTANT-UNREGISTERED {rid}: {m} is not in {MUTS}"); continue
         if mr[1] != "y": p.append(f"MUTANT-NOT-VERUS {rid}: {m} has verus={mr[1]} (needs y)")
-        if not (mr[2] == "kernels" or mr[2].startswith("glidefs:")): p.append(f"MUTANT-NO-RUST-TEST {rid}: {m} has rust={mr[2]} (needs kernels or glidefs:<test>)")
+        if not any(leg == "kernels" or leg.startswith("glidefs:") for leg in mr[2].split("+")): p.append(f"MUTANT-NO-RUST-TEST {rid}: {m} has rust={mr[2]} (needs kernels or glidefs:<test>)")
         if f"kernels/src/{km}.rs" not in cfg_sites.get(m, set()): p.append(f"MUTANT-ELSEWHERE {rid}: {m} has no cfg site in kernels/src/{km}.rs (it is not a mutant of {kern})")
     if not backend: p.append(f"BACKEND-EMPTY {rid}: backend clauses (s3, ddb, or `-`)")
     return p, complete
