@@ -8277,6 +8277,7 @@ mod tests {
     /// The head register lives in the daemon's metadata store (`with_metastore`), whichever backend it is, and nowhere else: a DynamoDB-shaped store
     /// holds every head from create (and a fork's child, a drain's commit) to purge, the collector's root scan finds them there, and the object
     /// store holds no `h/` key at any step. Red under `mut_heads_in_object_store` (the head register ignores the store and writes the object store).
+    #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn heads_land_in_the_metastore_and_never_in_the_object_store() {
         use crate::metastore::MemMetaStore;
@@ -11540,6 +11541,7 @@ mod tests {
     /// A fork fails, its rollback delete fails, and the process restarts: the in-memory owed list is gone, and the child's `Creating` head pins its
     /// packs as a GC root. The collector reclaims it once it is stale (`gc_liveness::creating_head_reapable`): not before. Red under
     /// `mut_creating_reaped_early` (a young `Creating` head, whose create may still be running, is deleted).
+    #[cfg(feature = "test-utils")]
     #[tokio::test]
     async fn a_failed_forks_forgotten_creating_head_is_reaped_once_stale() {
         let temp = TempDir::new().unwrap();
