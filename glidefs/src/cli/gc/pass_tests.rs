@@ -210,7 +210,7 @@ fn manifest_naming(names: &[PackRef]) -> Vec<u8> {
 }
 
 /// DESIGN-v5.1 s5.2 and s9.2 through production: a pack no root names, whose volume has no head, is deleted by the pass of a run that finds it dead
-/// twice (the margin), and a pack a head names stays. Red under `mut_gc_pass_dry_run_deletes` (dry run) and `mut_pass_margin_ignored`.
+/// twice (the margin), and a pack a head names stays. Red under `mut_pass_margin_ignored`; the dry run is `a_dry_run_deletes_no_pack`'s.
 #[tokio::test]
 async fn a_pack_no_root_names_is_deleted_and_a_named_one_stays() {
     let w = World::new();
@@ -264,8 +264,8 @@ async fn the_delete_budget_caps_what_a_run_sends() {
     assert_eq!((stats.pass_packs_deleted, stats.pass_budget_denied, stats.pass_deletes_failed), (1, 1, 1));
 }
 
-/// A base (`manifests/`) is a root: a pack only it names stays (s9.1). Red under `mut_pass_ignores_snapshots`-style loss of a root class, and under
-/// `mut_gc_pass_base_unread` (the performer answers a base GET as naming nothing).
+/// A base (`manifests/`) is a root: a pack only it names stays (s9.1). Red under `mut_gc_pass_base_unread` (the performer answers a base GET as
+/// naming nothing).
 #[tokio::test]
 async fn a_pack_a_base_names_stays() {
     let w = World::new();
@@ -529,8 +529,7 @@ fn spill_key_of(vol: &str, inc: u128, seq: u64) -> String {
 }
 
 /// Row 1.22 through the collector: the packs a DynamoDB head names only through its spilled manifest stay, the `m/` the head names stays (a root, named at
-/// once), and what nothing names (an orphan pack, an orphan `m/` of a lost CAS) is deleted by the same rule. Red under `mut_dead_ignores_named` and
-/// `mut_gc_pass_base_unread`-style loss of the spill root (the performer answering the `m/` GET as naming nothing).
+/// once), and what nothing names (an orphan pack, an orphan `m/` of a lost CAS) is deleted by the same rule. Red under `mut_dead_ignores_named`.
 #[tokio::test]
 async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
     let w = ddb_world().await;
