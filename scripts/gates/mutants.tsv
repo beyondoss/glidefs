@@ -255,7 +255,7 @@ mut_json_deleted_is_conflict	y	kernels	-
 mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_keymap_insert_drops	y	kernels	-
-mut_image_kind_unchecked	-	glidefs:an_image_entry_of_the_wrong_kind_is_refused+glidefs:a_tag_is_a_pointer_to_a_snapshot_not_a_manifest_copy+glidefs:a_base_entry_without_its_manifest_is_refused	-
+mut_image_kind_unchecked	-	glidefs:an_image_entry_of_the_wrong_kind_is_refused+glidefs:a_base_entry_without_its_manifest_is_refused	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
 mut_legacy_retries_any_error	y	kernels	-
 mut_lineage_failed_is_none	claimed	kernels	GATES-1
@@ -328,7 +328,7 @@ mut_owed_bad_nonce_is_zero	-	glidefs:an_unparsable_entry_or_a_bad_nonce_is_repor
 mut_owed_forgets_failed	y	glidefs:a_failed_unwind_is_owed_and_a_later_pass_finishes_it	-
 mut_owed_keyed_by_name	-	glidefs:a_purge_and_an_unwind_owed_for_one_name_both_settle	-
 mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
-mut_own_conflict_ends_the_drain	-	kernels+glidefs:a_lost_response_then_newer_bytes_is_rebased_not_fenced	-
+mut_own_conflict_ends_the_drain	-	kernels+glidefs:a_publish_that_is_always_raced_gives_up_after_its_bound	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
@@ -499,7 +499,7 @@ mut_zc1_evict_ignores_pin	y	glidefs:a_pinned_block_is_not_evicted+glidefs:zc_pre
 mut_zc2_refusal_gives_up_at_once	y	kernels+glidefs:a_zc_write_refused_by_two_siblings_in_turn_still_lands	-
 mut_zc3_slot_wait_proceeds	y	kernels+glidefs:a_zc_write_waits_out_a_sibling_slot_then_proceeds	-
 mut_zc4_slot_wait_ignores_deadline	y	kernels+glidefs:a_zc_write_held_past_the_slot_deadline_fails_eio	-
-mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio+glidefs:a_zc_write_behind_a_hung_clean_claim_fails_eio	-
+mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zc7_evict_refusal_spins	y	kernels+glidefs:an_evicted_zc_write_pauses_between_refusals	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel

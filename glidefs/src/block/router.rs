@@ -9320,7 +9320,7 @@ mod tests {
 
     /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
     /// `snap/{vol}@{inc}@{seq}` of kind Tag, and no `manifests/{tag}` is written. A retag moves the entry; a tag never replaces a base; a tag is still no create
-    /// source. Red under `mut_tag_source_accepted`, and `mut_image_kind_unchecked` for the entry's kind.
+    /// source. Red under `mut_tag_source_accepted`. (`mut_image_kind_unchecked` is pinned by the registry tests, not here: this test never builds a wrongly-kinded entry.)
     #[tokio::test]
     async fn a_tag_is_a_pointer_to_a_snapshot_not_a_manifest_copy() {
         let temp = TempDir::new().unwrap();

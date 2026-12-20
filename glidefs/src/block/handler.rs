@@ -2425,7 +2425,7 @@ pub(crate) mod tests {
 
     /// A zero-copy write on a block whose claimant is hung in a store fetch fails with EIO within the write's one deadline (well before the store's
     /// 300 s request timeout), never completing over the half-filled block; the hung fetch is abandoned at the same deadline, counted, and its
-    /// claim released, so the block is not left CLEAN. Red under `mut_zc5_clean_wait_ignores_deadline` or a missing fetch bound (the write hangs).
+    /// claim released, so the block is not left CLEAN. A missing fetch bound makes the write hang (the outer timeout fails the test). This path waits on a sibling's claim and stays green under `mut_zc5_clean_wait_ignores_deadline`; the plain-write twin below is the test pinned to it.
     #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_behind_a_hung_clean_claim_fails_eio() {

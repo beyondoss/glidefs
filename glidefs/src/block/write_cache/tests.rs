@@ -858,7 +858,7 @@ fn a_delete_that_won_a_publish_abandons_the_writer_and_is_never_retried() {
 /// The current owner's own lost reply is not a conflict with another holder. Pass 1's manifest PUT (bytes B1) lands and its reply is lost, so
 /// the writer still holds the old ETag; pass 2 has new bytes (B2). Its `If-Match` PUT is refused, the re-read finds B1 under the writer's
 /// OWN token, and the publish rebases onto it (`manifest_publish::Resolution::Rebase`): the writer is not fenced, drops nothing, and B2
-/// lands with every block. Red under `mut_own_conflict_ends_the_drain`, which reads it as a conflict that fences the owner.
+/// lands with every block. The head path decides this resolution, not `manifest_publish`, so this test stays green under `mut_own_conflict_ends_the_drain`; `a_publish_that_is_always_raced_gives_up_after_its_bound` (content_store) is the test pinned to it.
 #[tokio::test]
 async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     let store = Arc::new(LostReplyStore {
