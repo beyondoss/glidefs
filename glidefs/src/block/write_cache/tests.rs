@@ -86,7 +86,7 @@ async fn test_write_read() {
     assert!(cache.dirty_block_count() > 0);
 }
 
-/// Red under `mut_d1_today` (the rotated file is never synced) and `mut_d7b_today` (a FLUSH ignores unsynced directory changes): after a
+/// unswept (no registered leg yet) `mut_d1_today` (the rotated file is never synced) and `mut_d7b_today` (a FLUSH ignores unsynced directory changes): after a
 /// rotation, an acknowledged FLUSH has synced the rotated file and every directory change, even one whose own directory fsync failed.
 #[tokio::test]
 async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() {
@@ -108,7 +108,7 @@ async fn test_flush_after_a_rotation_syncs_the_rotated_file_and_the_directory() 
     );
 }
 
-/// Red under `mut_d7_today`: a checkpoint whose directory fsync failed truncated the WAL anyway; now it keeps the WAL, reports the failure,
+/// unswept (no registered leg yet) `mut_d7_today`: a checkpoint whose directory fsync failed truncated the WAL anyway; now it keeps the WAL, reports the failure,
 /// and the next checkpoint (the directory fsync succeeding) truncates.
 #[tokio::test]
 async fn test_checkpoint_keeps_the_wal_while_the_metadata_rename_is_not_durable() {
@@ -232,7 +232,7 @@ async fn test_concurrent_flushes_share_syncs_and_a_failed_one_acknowledges_nobod
     cache.flush().unwrap();
 }
 
-/// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
+/// unswept (no registered leg yet) `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
 /// others refuse (NEW-7: `write_materialized`, `zero_range`, `pwrite_and_commit` and the zero-copy commit had no fence check).
 #[tokio::test]
 async fn test_every_cache_write_path_refuses_when_fenced() {
@@ -313,7 +313,7 @@ async fn test_a_failed_rotation_rename_resets_the_rotation_flags() {
     assert!(cache.inner.flushing_active.load(Ordering::Acquire));
 }
 
-/// Red under `mut_d5c_today`: an export whose WAL is the previous release's (20-byte records, no header: a cold boot on its files, or a handoff
+/// unswept (no registered leg yet) `mut_d5c_today`: an export whose WAL is the previous release's (20-byte records, no header: a cold boot on its files, or a handoff
 /// from its predecessor) recovers, its dirty marks replayed, and the next open reads the V2 rewrite.
 #[tokio::test]
 async fn test_a_previous_release_wal_recovers() {
@@ -345,7 +345,7 @@ async fn test_a_previous_release_wal_recovers() {
     assert_eq!(cache.dirty_block_count(), 4, "the V2 WAL recovers too");
 }
 
-/// Red under `mut_h2_today`: a WAL sync that made a record durable without a marker covering it (a write that landed after a FLUSH's data
+/// unswept (no registered leg yet) `mut_h2_today`: a WAL sync that made a record durable without a marker covering it (a write that landed after a FLUSH's data
 /// syncs began) must not mark its block after a power loss: its data may not be durable, and a DIRTY block over zeros hides the store's value.
 #[tokio::test]
 async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
@@ -366,7 +366,7 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
     assert_eq!(cache.dirty_block_count(), 1);
 }
 
-/// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
+/// unswept (no registered leg yet) `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
 #[tokio::test]
 async fn test_a_checkpoint_syncs_the_data_it_names() {
     let dir = TempDir::new().unwrap();
@@ -766,7 +766,7 @@ async fn test_a_conflicting_manifest_at_a_lower_token_fences_the_writer() {
 }
 
 /// A publish that lost every rebase (`ManifestRaced`) stops the flush scheduler (`Failure::Raced` is `Halt`), so it must also latch `fenced`
-/// (`manifest_publish::latches_fence`): the next guest write is refused, not acked into a cache nothing flushes (NEW-5). Red under
+/// (`manifest_publish::latches_fence`): the next guest write is refused, not acked into a cache nothing flushes (NEW-5). unswept (no registered leg yet)
 /// `mut_halt_without_fence`.
 #[tokio::test]
 async fn test_a_raced_publish_latches_the_fence_and_the_next_write_is_refused() {
@@ -858,7 +858,7 @@ fn a_delete_that_won_a_publish_abandons_the_writer_and_is_never_retried() {
 /// The current owner's own lost reply is not a conflict with another holder. Pass 1's manifest PUT (bytes B1) lands and its reply is lost, so
 /// the writer still holds the old ETag; pass 2 has new bytes (B2). Its `If-Match` PUT is refused, the re-read finds B1 under the writer's
 /// OWN token, and the publish rebases onto it (`manifest_publish::Resolution::Rebase`): the writer is not fenced, drops nothing, and B2
-/// lands with every block. Red under `mut_own_conflict_ends_the_drain`, which reads it as a conflict that fences the owner.
+/// lands with every block. unswept (no registered leg yet) `mut_own_conflict_ends_the_drain`, which reads it as a conflict that fences the owner.
 #[tokio::test]
 async fn a_lost_response_then_newer_bytes_is_rebased_not_fenced() {
     let store = Arc::new(LostReplyStore {
@@ -3816,7 +3816,7 @@ async fn test_flush_failure_does_not_block_subsequent_flush() {
 
 /// NEW-4: a flush whose manifest PUT failed leaves the in-memory manifest naming packs the stored one does not. The next flush finds those packs
 /// there, stages nothing, and must still PUT the manifest before it evicts a block (`manifest_cover::needs_put`; `mut_new4_today` evicts
-/// without the PUT and this test goes red): no block is NOT_PRESENT unless the stored manifest names its pack, and once the store recovers the
+/// without the PUT and this test is unswept: no registered leg yet): no block is NOT_PRESENT unless the stored manifest names its pack, and once the store recovers the
 /// flush lands and evicts.
 #[tokio::test]
 async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
@@ -4925,7 +4925,7 @@ async fn plain_writer_takes_over_a_stale_materialization_claim() {
 
 /// A promoter that parks behind another promoter's claim on a NOT_PRESENT block and wakes to find the block CLEAN has met a bypassing writer's
 /// block (`mark_present`: the zero-copy `pre_write` of a full-block write): a sub-block write must refuse it (`BlockEvicted`, its caller waits
-/// for the commit), not write beside a pre-image that is still to land. Red under `mut_x15_reread_clean_proceeds`.
+/// for the commit), not write beside a pre-image that is still to land. unswept (no registered leg yet) `mut_x15_reread_clean_proceeds`.
 #[tokio::test]
 async fn a_promote_reread_of_a_clean_block_bails() {
     let block_size = 128 * 1024usize;
@@ -4965,7 +4965,7 @@ async fn a_promote_reread_of_a_clean_block_bails() {
 
 /// A promoter's copy of a NOT_PRESENT block lands only under its live claim. The flushing file still holds the block's last version (the flush
 /// evicted it a moment ago); between the promoter's read of it and its copy a full-block write makes the block present without the claim
-/// (`mark_present` invalidates the promoter's) and lands its data. The copy must not land over it. Red under `mut_x13_copy_ignores_token`.
+/// (`mark_present` invalidates the promoter's) and lands its data. The copy must not land over it. unswept (no registered leg yet) `mut_x13_copy_ignores_token`.
 #[cfg(feature = "test-utils")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
@@ -5015,7 +5015,7 @@ async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
 }
 
 /// An eviction runs only with the data-file write lock held: with a writer inside the gate the lock is not held and the kernel refuses; under the
-/// drain it is and the eviction goes through. Red under `mut_x14_evict_without_drain`.
+/// drain it is and the eviction goes through. unswept (no registered leg yet) `mut_x14_evict_without_drain`.
 #[tokio::test]
 async fn an_eviction_needs_the_write_lock() {
     let block_size = 128 * 1024usize;
@@ -5813,7 +5813,7 @@ async fn test_a_failed_append_leaves_the_obligation_standing() {
 }
 
 
-/// Red under `mut_x9_fetch_before_claim`: a materialization is claim, then fetch under the claim, then land; the claim applies `preimage::mat_step`
+/// unswept (no registered leg yet) `mut_x9_fetch_before_claim`: a materialization is claim, then fetch under the claim, then land; the claim applies `preimage::mat_step`
 /// at each, and a step out of order is refused.
 #[tokio::test]
 async fn a_materialization_takes_its_steps_in_the_kernels_order() {
@@ -6087,7 +6087,7 @@ fn a_slot_lost_publish_error_never_retries_in_place() {
 
 /// `copy_back_plan` passes `wal_corrupt: false` because `open` refused any WAL that is not clean (`init.rs`): the plan a running cache gets for its copy-back
 /// is the one `recover_plan` gives `open` on a clean WAL, with the flushing file present, whatever the sequence. With `wal_corrupt: true` the decision
-/// is `Refuse`, so the literal is what lets a copy-back run at all (red under `mut_d5_today`, which makes a corrupt WAL a Go, for the second half).
+/// is `Refuse`, so the literal is what lets a copy-back run at all (unswept (no registered leg yet) `mut_d5_today`, which makes a corrupt WAL a Go, for the second half).
 #[test]
 fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
     use glidefs_kernels::durability::{Recover, RecoverFacts, recover_plan};
@@ -6114,7 +6114,7 @@ fn dir_names(dir: &Path) -> Vec<String> {
 }
 
 /// A cold open removes the temporaries a crash left (a checkpoint's `meta.tmp.{id}`, the WAL's `wal.tmp` and `wal.v2tmp`) and nothing else: the
-/// export's `.meta`, another export's temporaries and a lookalike stay. Red under `mut_sweep_ignores_lease` only for a passive open
+/// export's `.meta`, another export's temporaries and a lookalike stay. unswept (no registered leg yet) `mut_sweep_ignores_lease` only for a passive open
 /// (`local_tmp::tests`), under `mut_local_file_any` here (the sweep names every file).
 #[test]
 fn a_cold_open_sweeps_the_temporaries_a_crash_left() {

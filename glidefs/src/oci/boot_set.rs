@@ -688,7 +688,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    /// A chain of `attempts::bound(SymlinkChain) - 1` links resolves; one more link is nothing (red under `mut_attempts_off_by_one`, `mut_attempts_unbounded`).
+    /// A chain of `attempts::bound(SymlinkChain) - 1` links resolves; one more link is nothing (unswept (no registered leg yet) `mut_attempts_off_by_one`, `mut_attempts_unbounded`).
     #[test]
     fn a_symlink_chain_resolves_within_the_kernels_bound_and_not_past_it() {
         let max = glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::SymlinkChain) as usize;

@@ -48,7 +48,7 @@ fn a_single_evacuation_loses_no_pack() {
 /// DESIGN-v5.2-delta T2.2: a cut whose snapshot PUT times out three times is given up on (it tombs its slot first, `cut_plan::Phase::Abandon`), and the
 /// abandoned requests are still in flight. The collector may remove that tomb (an orphan: `gc_pass::tomb_f`) and one request then land unhidden, after the
 /// collector deleted the pack the head dropped. The owned retry answers a snapshot with no index entry only after its recheck committed (`cut_plan::retry_plan`,
-/// `cut_recheck`), and the head has moved: it tombs the snapshot and cuts again, so no root names the missing pack (P1). Red under
+/// `cut_recheck`), and the head has moved: it tombs the snapshot and cuts again, so no root names the missing pack (P1). unswept (no registered leg yet)
 /// `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
 #[test]
 fn a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_no_pack() {
@@ -56,7 +56,7 @@ fn a_cut_put_that_lands_after_the_cut_gave_up_and_its_tomb_was_collected_loses_n
 }
 
 /// The same retry after a cut that crashed (was killed) between its snapshot PUT and its index entry: the snapshot is there, untombed, with no entry, and the
-/// head has moved on. Without the recheck the retry would answer it. Red under `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
+/// head has moved on. Without the recheck the retry would answer it. unswept (no registered leg yet) `glidefs-kernels/mut_cut_plan_retry_answers_unchecked`.
 #[test]
 fn a_cut_that_crashed_before_its_index_entry_loses_no_pack() {
     green("crash before index", v51::crash_before_index());
@@ -81,14 +81,14 @@ fn a_relocated_volume_cuts_above_every_earlier_slot() {
     green("relocated cut", v51::relocated_cut());
 }
 
-/// A cut that crashed after its W-cut and is cut again takes a new slot above the crashed one's (P7, P8; red under `mut_cut_names_by_wal_counter`).
+/// A cut that crashed after its W-cut and is cut again takes a new slot above the crashed one's (P7, P8; unswept (no registered leg yet) `mut_cut_names_by_wal_counter`).
 #[test]
 fn a_crashed_cut_is_cut_again_above_its_slot() {
     green("crashed cut", v51::crashed_cut_is_cut_again());
 }
 
 /// Row 1.22 on DynamoDB: a manifest over 8 KB is an `m/` PUT before the head that names it; the collector reads the `m/` with the head (`Dec::Spill`), so
-/// the packs only the `m/` names are never deleted (P1), no head names a missing `m/` (P11), and nothing over 8 KB is held inline (P10). Red under
+/// the packs only the `m/` names are never deleted (P1), no head names a missing `m/` (P11), and nothing over 8 KB is held inline (P10). unswept (no registered leg yet)
 /// `mut_ddb_inline_unbounded` (P10), `mut_delete_pending` (the pending `m/` and pack are deleted: P1, P11).
 #[test]
 fn a_spilled_commit_names_its_m_first_and_loses_no_pack() {
@@ -102,7 +102,7 @@ fn a_manifest_under_8_kb_stays_inline() {
 }
 
 /// Row 5.9: a wake that finds its `m/` gone re-reads the head and follows it to the new `m/`; LineageLost only if the head still names the missing one (P9).
-/// Red under `mut_m404_is_lineage_lost` (a failed re-read is Lost).
+/// unswept (no registered leg yet) `mut_m404_is_lineage_lost` (a failed re-read is Lost).
 #[test]
 fn a_wake_whose_m_is_collected_follows_the_head_and_is_never_lost_in_error() {
     green("spill moves", v51::spill_moves());

@@ -486,7 +486,7 @@ mod tests {
     }
 
     /// Two blesses of one image name hold one layer; one fails and settles; the survivor's marker still stands, so the collector keeps the layer
-    /// its descriptor is about to name. Red under `mut_oci_marker_by_name_today` (main's key `{image}.mk`: the failed bless removes the survivor's marker).
+    /// its descriptor is about to name. unswept (no registered leg yet) `mut_oci_marker_by_name_today` (main's key `{image}.mk`: the failed bless removes the survivor's marker).
     #[tokio::test]
     async fn test_a_failed_bless_does_not_release_another_blesss_marker_of_the_same_name() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
