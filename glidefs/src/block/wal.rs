@@ -1512,8 +1512,8 @@ mod tests {
         file.write_all(&b).unwrap();
     }
 
-    /// unswept (no registered leg yet) `mut_d5_today` (a bad record was skipped and nothing counted): a bad record a completed WAL sync covered is counted and
-    /// refused.
+    /// A bad record a completed WAL sync covered is counted and refused (the `Corrupt` tally and the refusal in `replay`; `mut_d5_today` changes the
+    /// `TornTail` tally and the open decision, which the next test and `copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal` see).
     #[test]
     fn a_bad_record_a_completed_sync_covered_is_counted_and_refused() {
         let dir = TempDir::new().unwrap();
@@ -1535,7 +1535,7 @@ mod tests {
         assert!(Wal::replay(&wal_path, 0).is_err(), "replay must refuse, never skip");
     }
 
-    /// unswept (no registered leg yet) `mut_d5b_today` (a bad record refuses whenever a later record landed): a power loss tears unsynced records anywhere in the
+    /// Red under `mut_d5b_today` (a bad record refuses whenever a later record landed) and under `mut_d5_today` (a dropped record is not counted): a power loss tears unsynced records anywhere in the
     /// unsynced tail, so a bad record no completed sync covered is dropped and counted and the later records that landed are kept.
     #[test]
     fn a_bad_record_no_completed_sync_covered_is_dropped_and_counted_and_later_records_are_kept() {

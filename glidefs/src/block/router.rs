@@ -9272,6 +9272,8 @@ mod tests {
         }
         async fn delete(&self, location: &Path) -> object_store::Result<()> {
             self.log.lock().push(format!("DELETE {}", location.as_ref()));
+            // The in-memory store never yields: let a delete loop that never ends reach its caller's timeout.
+            tokio::task::yield_now().await;
             self.inner.delete(location).await
         }
         fn list(&self, prefix: Option<&Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
@@ -9352,7 +9354,7 @@ mod tests {
 
     /// A snapshot delete is a tomb (DESIGN-v5.1 s7.2, CT 4.6): the tomb is PUT, the index entry and the owner markers go, and the snapshot object is NEVER
     /// deleted (the collector removes it). The snapshot is gone to a list and to a fork, a second delete is success, and a delete that crashed after its tomb is
-    /// finished by the retry. unswept (no registered leg yet) `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`. (A failing step needs a fault store this test lacks: `mut_snapshot_delete_error_is_done` is the kernel test's.)
+    /// finished by the retry. Red under `mut_snapshot_delete_ix_before_tomb` and `mut_snapshot_delete_markers_before_ix` (its steps cycle: the delete never ends, the bounded call fails). (A failing step needs a fault store this test lacks: `mut_snapshot_delete_error_is_done` is the kernel test's.)
     #[tokio::test]
     async fn a_deleted_snapshot_is_tombed_and_its_object_stays() {
         let temp = TempDir::new().unwrap();
@@ -9363,7 +9365,8 @@ mod tests {
         let object = crate::block::manifest::snapshot_s3_key("src", inc, owned.sequence);
         store.log.lock().clear();
 
-        router.delete_export_snapshot("src", owned.sequence).await.unwrap();
+        // Bounded: a delete whose steps cycle (`mut_snapshot_delete_markers_before_ix`: entry, markers, entry, ...) never ends, and must fail here, not hang.
+        tokio::time::timeout(std::time::Duration::from_secs(10), router.delete_export_snapshot("src", owned.sequence)).await.expect("the delete ends").unwrap();
         let keys = store.keys().await;
         assert!(keys.iter().any(|k| k.ends_with(&crate::block::manifest::snapshot_tomb_s3_key("src", inc, owned.sequence))), "the tomb is put: {keys:?}");
         assert!(keys.iter().any(|k| k.ends_with(&object)), "the snapshot object stays for the collector");
@@ -9430,7 +9433,7 @@ mod tests {
     }
 
     /// A cut writes its index entry after the snapshot and after the recheck of the head: the order is `snapshot PUT < index PUT`, and a cut that landed
-    /// is acknowledged persisted (`cut_plan::Next::PutIx`). unswept (no registered leg yet) `mut_cut_plan_index_without_recheck`.
+    /// is acknowledged persisted (`cut_plan::Next::PutIx`). The recheck's own mutant (`mut_cut_plan_index_without_recheck`) leaves this order alone and stays green here; `a_cut_whose_head_vanished_before_the_recheck_is_tombed_and_not_indexed` is red under it.
     #[tokio::test]
     async fn a_cut_indexes_its_snapshot_only_after_the_recheck() {
         let temp = TempDir::new().unwrap();
