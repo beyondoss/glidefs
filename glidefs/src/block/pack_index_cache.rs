@@ -475,8 +475,9 @@ mod tests {
         assert!(r.is_err());
     }
 
-    /// Opening removes the retired v2 layout and nothing else: the live tier's directory (and what sits in it) survives a reopen. unswept (no registered leg yet)
-    /// `mut_retired_dirs_include_live` (the live tier is retired and removed with its contents); `mut_retired_dir_unseen` unswept (no registered leg yet) in the kernels test (a directory nothing found is licensed).
+    /// Opening removes the retired v2 layout and nothing else: the live tier's directory (and what sits in it) survives a reopen. The kernel names the retired directories (`retired_names`, never the live tier), so no open can ask to remove the live one:
+    /// `mut_retired_dirs_include_live` is red in the kernels test `the_live_tier_is_never_retired` (it retires the live tier, removed with its contents),
+    /// and `mut_retired_dir_unseen` is red in the kernels test `a_retired_dir_is_licensed_only_when_it_is_there` (it licenses a directory nothing found).
     #[tokio::test]
     async fn test_open_removes_the_retired_layout_and_keeps_the_live_tier() {
         let tmp = TempDir::new().unwrap();

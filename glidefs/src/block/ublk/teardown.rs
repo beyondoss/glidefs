@@ -603,7 +603,7 @@ mod tests {
     }
 
     /// A device whose `DEL_DEV` keeps failing stays counted against capacity (every queue it had removed holds its slot) until the delete
-    /// happens. unswept (no registered leg yet) `mut_teardown_releases_before_delete`.
+    /// happens. Red under `mut_teardown_releases_before_delete`.
     #[test]
     fn a_failed_delete_keeps_the_slots_held() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -679,7 +679,7 @@ mod tests {
     }
 
     /// The device's last open handle outlives `DEL_DEV_ASYNC`: the kernel's put inside the delete is then not the last one, and the release
-    /// (an SRCU grace period) runs in our `close(2)`, not under the kernel's global `ublk_ctl_mutex`. unswept (no registered leg yet) `mut_teardown_closes_before_delete`.
+    /// (an SRCU grace period) runs in our `close(2)`, not under the kernel's global `ublk_ctl_mutex`. Red under `mut_teardown_closes_before_delete`.
     #[test]
     fn the_char_device_handle_closes_after_the_delete_not_before() {
         struct Handle(Arc<Fake>);
@@ -724,7 +724,7 @@ mod tests {
         assert_eq!(log.last(), Some(&"gone"));
     }
     /// A kernel without `DEL_DEV_ASYNC` answers it `-EOPNOTSUPP`: the delete falls back to the synchronous `DEL_DEV`, handle closed first, counted and
-    /// remembered (the next delete does not ask the async opcode again). unswept (no registered leg yet) `mut_del_mode_ignores_support` (never learns, never deletes).
+    /// remembered (the next delete does not ask the async opcode again). Red under `mut_del_mode_ignores_support` (never learns, never deletes).
     #[test]
     fn a_kernel_without_async_delete_falls_back_to_the_synchronous_delete_visibly() {
         struct Handle(Arc<Fake>);
@@ -754,7 +754,7 @@ mod tests {
 
     /// Only the answer to an opcode the kernel does not know falls back: an `-EBUSY` (or any other failure) of the asynchronous delete fails the step
     /// visibly and is retried asynchronously, never turned into a synchronous delete that could hang on a handle that is still open.
-    /// unswept (no registered leg yet) `mut_any_error_is_unsupported`.
+    /// Red under `mut_any_error_is_unsupported`.
     #[test]
     fn a_failed_async_delete_is_retried_not_turned_into_a_synchronous_one() {
         let failed0 = TEARDOWN_ATTEMPTS_FAILED.load(Ordering::Relaxed);
@@ -767,7 +767,7 @@ mod tests {
         assert_eq!(*ops.log.lock().unwrap(), ["stop", "del-fail", "del", "gone"], "retried with the same asynchronous delete");
     }
     /// A delete the kernel took is never sent again: the kernel frees the device number at its release, so a retry after the number went to a new device
-    /// would delete that device. The retry only polls. unswept (no registered leg yet) `mut_reissue_delete_on_retry`.
+    /// would delete that device. The retry only polls. Red under `mut_reissue_delete_on_retry`.
     #[test]
     fn a_retry_after_an_unreleased_delete_only_polls_and_never_deletes_a_reused_id() {
         let counter = Arc::new(AtomicUsize::new(0));
