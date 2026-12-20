@@ -297,6 +297,37 @@ def mint_check(read, files, PERFT):
                 if re.match(r"\s*(=>|=(?!=))", t[k:k + 4]): continue   # a pattern, not a construction
                 out.append(f"MINT-OUTSIDE {f}:{t.count(chr(10), 0, m.start()) + 1}: the performer type {T} is built here, outside {home[T]}: only its defining module may mint it")
     return sorted(set(out))
+# A literal go-ahead: a constructor that decides nothing and exists only for test fixtures (`#[cfg(feature = "test-utils")]` in the kernel). A call outside test
+# code (a test dir, `#[cfg(test)]`, a `test-utils`-only fn) is a go-ahead minted with no decision: LITERAL-MINT.
+TESTONLY_MINTS = re.compile(r"\b(attach_go_keeping_the_mark)\b")
+def literal_mints(read, files):
+    out = []
+    for f in files:
+        if not f.endswith(".rs") or re.search(r"(^|/)(tests|benches|examples)/|(^|/)build\.rs$", f): continue
+        t = drop_tests(drop_testonly_fns(read(f)))
+        for m in TESTONLY_MINTS.finditer(t):
+            out.append(f"LITERAL-MINT {f}:{t.count(chr(10), 0, m.start()) + 1}: `{m.group(1)}` is a test fixture's go-ahead (it decides nothing) and is called outside test code: mint through the decision (`cache_loss::attach_go` over the head's mark and the cache's id)")
+    return sorted(set(out))
+GATED = "scripts/gates/performer-gated.txt"
+def gated_check(read):
+    """The fns that OPEN a held gate (the successor's write gates, the caches' flush gates) take the go-ahead, never a caller's bool. Each row of
+    performer-gated.txt (`file<TAB>fn<TAB>Type<TAB>why >= 20`) names a fn that must exist in that file (outside tests) with a parameter whose type
+    text names `Type`: a rename, a deleted fn or a signature that went back to `bool` is red."""
+    try: txt = read(GATED)
+    except Exception: return [f"GATED-NO-FILE {GATED}: missing or unreadable, so no gate-opening fn is guarded (a silent no-op is not a pass)"]
+    out = []
+    for r in tab(txt):
+        if len(r) < 4 or len(r[3].strip()) < 20: out.append(f"GATED-BAD-ROW {' '.join(r[:3])}: want file fn Type why(>= 20 chars)"); continue
+        f, fn, T = r[0], r[1], r[2]
+        try: t = drop_tests(code(read(f)))
+        except Exception: out.append(f"GATED-MISSING {f}: no such file"); continue
+        sigs = [m.group(0)[:-1] for m in FNRE.finditer(t) if m.group(1) == fn]
+        if not sigs: out.append(f"GATED-MISSING {f}: no fn {fn} (renamed or deleted: the gate that opens it is unguarded)"); continue
+        for sg in sigs:
+            ps = sig_params(sg)
+            if ps is None or not any(re.search(r"\b" + re.escape(T) + r"\b", ty) for _, ty in ps):
+                out.append(f"GATED-NO-TOKEN {f}: fn {fn} opens a held gate and takes no {T} parameter: a caller's bool must not open it")
+    return out
 def tab(text):
     return [l.split("\t") for l in text.split("\n") if l.strip() and not l.startswith("#")]
 def keyof(r): return (r[0], r[1], r[2], r[3], int(r[4]))
@@ -324,6 +355,8 @@ for k in sorted(listed):
     elif sites[k][0] == "GUARDED": bad.append(f"STALE-ROW {' '.join(map(str, k))}: now guarded; delete the row")
 new = sorted(k for k, v in verdict.items() if v == "NEW")
 bad += mint_check(rd, lsfiles(), performers(rd, lsfiles()))
+bad += literal_mints(rd, lsfiles())
+bad += gated_check(rd)
 if nfiles == 0: bad.append("NO-SOURCES: the scan matched no source file (SRC is tied to directory names; a rename would otherwise pass with 0 sites)")
 VIS = re.compile(r"^visible:\s*\S")   # a failloud/bound `ok` row says the visible outcome: `visible: metric <name>` or `visible: error <where>`
 if not base: bad.append("NO-BASE: pass the base ref (origin/<base>); the ratchet cannot run without it")

@@ -720,7 +720,8 @@ impl HeadRegister {
     /// [`Self::attach`] on a read the caller just made (`first`), as `who`: a test fixture's attach (see `attach`).
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
-        let go = glidefs_kernels::cache_loss::attach_go(glidefs_kernels::cache_loss::Verdict::Replay, 0).expect("a Replay verdict mints a go-ahead");
+        // Test-only: this fn and the constructor exist only with `test-utils`, so no production build mints a go-ahead by literal.
+        let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
         self.attach_marked(name, held, first, who, go).await
     }
 
@@ -731,7 +732,7 @@ impl HeadRegister {
     /// the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored holder is not `who` (every holder change
     /// moves `ver`); with no `who` (a recovery or a collector attach) the stored holder and class are kept.
     ///
-    /// `go` is the cache-loss verdict's go-ahead (bug 26, `cache_loss::attach_go`: only a verdict that is not `CacheLost` mints one), the only way into a
+    /// `go` is the cache-loss verdict's go-ahead (bug 26, `cache_loss::attach_go`: decided over the head's mark and the cache's id, and `CacheLost` mints none), the only way into a
     /// seize, so no attach path can skip the verdict. It carries the writer mark (the attach id, `0` = leave the head's) the seize's own CAS sets
     /// (bug 22, `cache_loss::mark_to_set`): the attach writes whenever it carries a mark the head does not hold, so a writer that sets its mark costs no
     /// CAS beyond the seize it would have made, and one more when the token and holder were unchanged.

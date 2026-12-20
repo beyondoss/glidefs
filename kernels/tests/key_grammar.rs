@@ -217,3 +217,15 @@ fn an_incarnation_purge_deletes_owner_markers_and_index_entries_and_no_snapshot_
     let other = String::from_utf8(build(b"db/exports/other", D, &KeyArgs { inc: INC, seq: 7, ..args(Fam::Owner, b"vol", b"owner") })).unwrap();
     assert!(purge_gate_in("db", "db/exports/pool", &other).is_none(), "{other}");
 }
+
+/// Red under `mut_purge_gate_unnormalized_key`: the gate reads the key through the one `grammar_key` that `PurgeTarget::admit` calls itself (no second
+/// argument to carry the bytes), so a bucket-root store's (empty `db`) unslashed purge keys are admitted and its pack keys refused. Liveness partner:
+/// the keys a purge deletes are licensed there as under a `db`.
+#[test]
+fn the_gate_reads_a_bucket_root_key_as_the_grammar_does() {
+    for k in ["exports/vol/export.json", "exports/vol/manifests/vol", "index/images/vol.json"] {
+        assert!(purge_gate("", k).is_some(), "{k}");
+    }
+    assert!(purge_gate("", "exports/vol/chunks/0001/00000000000000ab.pack").is_none());
+    assert!(purge_gate("", "zzz/unknown").is_none());
+}

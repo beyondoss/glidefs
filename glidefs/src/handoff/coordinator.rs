@@ -15,14 +15,14 @@ use std::marker::PhantomData;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::block::handler::BlockHandler;
 use crate::block::router::{ExportRouter, RouterError};
 use crate::block::state::Active;
 use crate::block::write_cache::{HandoffPhase, WriteCache};
 use crate::handoff::protocol::ExportSnapshot;
-use glidefs_kernels::handoff_phase::{commit_wait, serve_token, CommitGoAhead};
+use glidefs_kernels::handoff_phase::{commit_wait, pred_reopens, serve_token, CommitGoAhead, Ended};
 
 /// How long `freeze_all` waits for the writes admitted before the freeze to complete before it fails the handoff.
 const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -34,6 +34,9 @@ const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// is encouraged when the coordinator needs to be shared across tasks.
 pub struct HandoffCoordinator {
     router: Arc<ExportRouter>,
+    /// This process holds a successor's gates ([`Self::hold_gates`] ran, [`Self::reopen_caches_after_commit`] has not): the predecessor path
+    /// ([`Self::reopen_caches`]) must not reopen them (`handoff_phase::pred_reopens`).
+    successor_gates_held: std::sync::atomic::AtomicBool,
     /// Test seam: the next `revive_after_failed_handoff` fails.
     #[cfg(test)]
     pub(crate) fail_revival: std::sync::atomic::AtomicBool,
@@ -52,6 +55,7 @@ impl HandoffCoordinator {
     pub fn new(router: Arc<ExportRouter>) -> Self {
         Self {
             router,
+            successor_gates_held: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_revival: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -308,12 +312,17 @@ impl HandoffCoordinator {
         }
     }
 
-    /// The handoff ended: every cache goes back to `Idle` and its flush gate reopens (a checkpoint may truncate the WAL, a PUT may go out) when
-    /// `reopen` says so. `reopen` is `handoff_phase::end_reopens` for the predecessor (never after a successor took over or may be
-    /// replaying), and `true` for the successor itself once it owns the WAL. With `reopen` false nothing changes.
-    pub async fn reopen_caches(&self, reopen: bool) {
-        if reopen {
+    /// The predecessor's handoff ended as `ended`: every cache goes back to `Idle` and its flush gate reopens (a checkpoint may truncate the WAL, a
+    /// PUT may go out) only where `handoff_phase::pred_reopens` says: never after a successor took over or may be replaying, and never while this
+    /// process holds a successor's gates. The successor's caches reopen only through [`Self::reopen_caches_after_commit`], the one path that takes the
+    /// `CommitGoAhead`: no bool and no `Ended` verdict reaches a successor's flush gate. A predecessor-path call that the held gates alone refuse
+    /// (`Ended` said reopen) is a bug of the caller and is logged at error.
+    pub async fn reopen_caches(&self, ended: Ended) {
+        let held = self.successor_gates_held.load(std::sync::atomic::Ordering::Acquire);
+        if pred_reopens(ended, held) {
             self.reopen_all_caches().await;
+        } else if held && pred_reopens(ended, false) {
+            error!(?ended, "the predecessor path asked to reopen caches while a successor's gates are held: they stay held until COMMIT's go-ahead");
         }
     }
 
@@ -321,6 +330,7 @@ impl HandoffCoordinator {
     /// with the go-ahead [`Self::release_gates`] returns.
     pub async fn reopen_caches_after_commit(&self, _go: &CommitGoAhead) {
         self.reopen_all_caches().await;
+        self.successor_gates_held.store(false, std::sync::atomic::Ordering::Release);
     }
 
     async fn reopen_all_caches(&self) {
@@ -466,23 +476,25 @@ impl HandoffCoordinator {
     /// `GatesHeld`'s field is private, so no strategy can name one without calling this.
     #[must_use = "recovering a device needs the proof the gates are held"]
     pub fn hold_gates(&self) -> GatesHeld {
+        self.successor_gates_held.store(true, std::sync::atomic::Ordering::Release);
         for e in self.router.exports_map().iter() {
             e.value().handler.hold_for_commit();
         }
         GatesHeld(PhantomData)
     }
 
-    /// Successor-side, after ALIVE: the wait for COMMIT ended. `committed` opens every handler's gate; otherwise they stay held and the
-    /// successor exits (`handoff_phase::succ_release`).
+    /// Successor-side, after ALIVE: the wait for COMMIT ended. The verdict (`handoff_phase::commit_wait`) mints the go-ahead first
+    /// (`handoff_phase::serve_token`: `Some` only when COMMIT arrived); every handler's gate opens only with it (`handoff_phase::succ_open`, the
+    /// only fn that opens a held gate; no bool reaches it). Without it they stay held and the successor exits.
     ///
-    /// Returns the go-ahead to serve (`handoff_phase::serve_token` of the wait's verdict): `Some` only when COMMIT arrived. The successor's
-    /// serving path ([`Self::reopen_caches_after_commit`]) takes it, so nothing serves before COMMIT.
+    /// Returns the go-ahead. The successor's serving path ([`Self::reopen_caches_after_commit`]) takes it, so nothing serves before COMMIT.
     #[must_use = "the successor serves only with the go-ahead"]
     pub fn release_gates(&self, committed: bool) -> Option<CommitGoAhead> {
+        let go = serve_token(commit_wait(committed));
         for e in self.router.exports_map().iter() {
-            e.value().handler.release_after_commit(committed);
+            e.value().handler.release_after_commit(go.as_ref());
         }
-        serve_token(commit_wait(committed))
+        go
     }
 
     /// Take the UblkServer out of the router and drop it. This is the
@@ -744,6 +756,31 @@ mod tests {
     /// The successor warmed {kept, gone, grown@0.01}; the predecessor now lists
     /// {kept, grown@0.02, born}. Adopting must leave exactly that set, at those
     /// sizes, and report an export it cannot warm instead of skipping it.
+    /// A successor's held flush gates are reopened only through the go-ahead: the predecessor path (`reopen_caches`), whatever its `Ended` verdict, leaves
+    /// them held while `hold_gates` stands, and `reopen_caches_after_commit` (taking the `CommitGoAhead`) reopens them. Red under
+    /// `mut_h_held_pred_reopens` (the held flag is ignored).
+    #[tokio::test]
+    async fn a_predecessor_reopen_leaves_a_held_successor_gate_held() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
+        router.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        let coord = HandoffCoordinator::new(Arc::clone(&router));
+        let cache = Arc::clone(&router.exports_map().get("vol").unwrap().value().cache);
+        let _held = coord.hold_gates();
+        coord.set_all_caches_phase(HandoffPhase::Cutover).await;
+        for ended in [Ended::Aborted, Ended::Revived, Ended::Succeeded, Ended::NotServed] {
+            coord.reopen_caches(ended).await;
+            assert_eq!(cache.handoff_phase(), HandoffPhase::Cutover, "{ended:?}: the predecessor path left the successor's held gate held");
+        }
+        let go = coord.release_gates(true).expect("COMMIT arrived");
+        coord.reopen_caches_after_commit(&go).await;
+        assert_eq!(cache.handoff_phase(), HandoffPhase::Idle, "the go-ahead reopens it");
+        // With nothing held, the predecessor's aborted handoff reopens as before.
+        coord.set_all_caches_phase(HandoffPhase::Cutover).await;
+        coord.reopen_caches(Ended::Aborted).await;
+        assert_eq!(cache.handoff_phase(), HandoffPhase::Idle, "no held successor gate: an aborted handoff reopens");
+    }
+
     #[tokio::test]
     async fn adopt_snapshot_matches_the_listed_set() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());

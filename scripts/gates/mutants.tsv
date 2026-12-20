@@ -1,6 +1,7 @@
 # GlideFS mutant registry (scripts/gates/gate-mutants.py): mutant, verus (y = CI sweeps it red | claimed = the Cargo.toml comment claims it, not yet swept | -), rust (kernels | glidefs:<test filter> | - none), ref.
 mut_a_taken_id_is_fatal	y	kernels	-
 mut_abandon_ignores_lease	y	kernels+glidefs:an_abandon_refuses_while_a_collector_lease_stands	-
+mut_abandon_skips_blob_and_layer_leases	-	glidefs:bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands	-
 mut_absent_after_conflict_is_ok	y	kernels	-
 mut_absent_block_reads_local	-	kernels	-
 mut_absent_head_reads_pending	y	kernels	-
@@ -34,6 +35,7 @@ mut_bless_publish_ungated	-	glidefs:a_bless_scratch_past_its_ttl_does_not_publis
 mut_bless_uuid_random	-	glidefs:a_bless_run_again_after_a_failed_cleanup_succeeds_and_leaves_no_scratch_manifest	-
 mut_boot_serves_unrecovered	claimed	kernels	GATES-1
 mut_cache_loss_today	y	kernels+glidefs:a_create_retry_over_a_foreign_mark_is_refused+glidefs:a_fresh_cache_over_an_undrained_head_is_refused_until_the_operator_rolls_back+glidefs:an_in_place_fork_on_a_fresh_cache_over_a_foreign_mark_is_refused+glidefs:seize_marked_refuses_an_empty_cache_over_a_foreign_mark+glidefs:a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover+models:h2_a_lost_cache_is_refused_never_served_empty	-
+mut_cache_loss_cleared_refuses	y	kernels	-
 mut_clear_keeps_mark	y	kernels	-
 mut_closed_gc_outside_lock	-	glidefs:test_close_owner_sweeps_closed_markers_under_the_flush_lock	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
@@ -224,6 +226,7 @@ mut_h_never_revives	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_ack
 mut_h_opens_before_revive	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_h_partial_revival_ok	-	kernels+glidefs:a_partial_revival_serves_nothing_and_names_the_missing_device	-
 mut_h_serves_unreaped	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
+mut_h_held_pred_reopens	-	kernels+glidefs:a_predecessor_reopen_leaves_a_held_successor_gate_held	-
 mut_h_succeeded_reopens	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_halt_without_fence	y	kernels	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
@@ -362,6 +365,7 @@ mut_purge_admits_stale	claimed	kernels	GATES-1
 mut_purge_deletes_snapshot_object	y	kernels	-
 mut_purge_gate_admits_packs	y	kernels	-
 mut_purge_gate_family_set_drifts	y	kernels	-
+mut_purge_gate_unnormalized_key	y	kernels	-
 mut_purge_gate_skips_image_index	claimed	kernels	GATES-1
 mut_purge_ignores_expect	-	glidefs:a_purge_on_a_stale_read_is_409_and_leaves_the_head	P6b
 mut_purge_ignores_inc	y	kernels	head_kernel
@@ -535,7 +539,7 @@ mut_cut_plan_retry_never_answers	y	kernels	cut_plan
 mut_cut_plan_index_without_recheck	y	kernels	cut_plan
 mut_cut_plan_refused_cut_indexed	y	kernels	cut_plan
 mut_cut_plan_recheck_tombs_a_clean_cut	y	kernels	cut_plan
-mut_snapshot_delete_ix_before_tomb	y	kernels	snapshot_delete
+mut_snapshot_delete_ix_before_tomb	y	glidefs:a_deleted_snapshot_is_tombed_and_its_object_stays+models:a_snapshot_delete_racing_a_fork_loses_no_pack	snapshot_delete
 mut_snapshot_delete_markers_before_ix	y	kernels	snapshot_delete
 mut_snapshot_delete_error_is_done	y	kernels	snapshot_delete
 mut_snapshot_delete_stops_after_the_tomb	y	kernels	snapshot_delete
@@ -581,7 +585,7 @@ mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+mo
 mut_f1_never_rotates	y	glidefs:test_a_rotation_with_every_directory_change_synced_needs_no_directory_fsync	-
 mut_h_succ_serves_today	y	kernels+models:h2_an_alive_timeout_never_revives_over_a_write_the_successor_acknowledged+glidefs:a_wait_without_commit_fails_loudly_with_the_gates_held	-
 mut_h_succ_releases_uncommitted	y	kernels+models:h2_a_successor_without_a_commit_acknowledges_no_write+glidefs:a_wait_without_commit_fails_loudly_with_the_gates_held	-
-mut_h_succ_commit_never_opens	y	kernels+glidefs:a_commit_opens_the_gate_and_yields_the_go_ahead	-
+mut_h_succ_commit_never_opens	y	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write+glidefs:a_commit_opens_the_gate_and_yields_the_go_ahead	-
 mut_h_late_commit_silent	y	kernels+models:h3_a_commit_wait_that_expires_after_a_delivered_commit_fails_loudly+glidefs:a_wait_without_commit_fails_loudly_with_the_gates_held	-
 mut_marker_put_any_key	-	glidefs:a_marker_put_cannot_write_another_owners_key	-
 mut_h_partial_recovery_serves	y	glidefs:a_takeover_that_recovered_fewer_devices_than_listed_fails+models:h3_a_partial_device_recovery_is_never_served	-

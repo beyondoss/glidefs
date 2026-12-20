@@ -6,7 +6,7 @@
 //! and holds the returned [`WriteGuard`] until it completes (or is cancelled and dropped); `freeze_all` takes [`WriteGate::freeze`] and then
 //! [`WriteGate::cut`] on every handler, and sends `PREDS_DEAD` only when every cut answered.
 
-use glidefs_kernels::handoff_phase::{self as kernel, Gate, Phase};
+use glidefs_kernels::handoff_phase::{self as kernel, CommitGoAhead, Gate, Phase};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHASE_SHIFT: u32 = 62;
@@ -154,9 +154,10 @@ impl WriteGate {
         self.apply(|g| Some(kernel::succ_hold(g)));
     }
 
-    /// The successor's gate after the wait for COMMIT: opens only when `committed` (`handoff_phase::succ_release`).
-    pub fn release(&self, committed: bool) {
-        self.apply(|g| Some(kernel::succ_release(g, committed)));
+    /// The successor's gate after the wait for COMMIT: opens only with the go-ahead the wait's verdict minted (`handoff_phase::succ_open`); with
+    /// none it stays held.
+    pub fn release(&self, go: Option<&CommitGoAhead>) {
+        self.apply(|g| Some(kernel::succ_open(g, go)));
         self.reopened.notify_waiters();
     }
 
@@ -212,9 +213,10 @@ mod tests {
         let gate = WriteGate::default();
         gate.hold();
         assert!(gate.enter().is_err(), "a held gate admits no write");
-        gate.release(false);
-        assert!(gate.enter().is_err(), "no COMMIT: still held");
-        gate.release(true);
+        gate.release(kernel::serve_token(kernel::commit_wait(false)).as_ref());
+        assert!(gate.enter().is_err(), "no COMMIT: no go-ahead, still held");
+        let go = kernel::serve_token(kernel::commit_wait(true)).expect("COMMIT arrived");
+        gate.release(Some(&go));
         assert!(gate.enter().is_ok(), "COMMIT: the gate admits");
     }
 

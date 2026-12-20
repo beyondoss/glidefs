@@ -108,11 +108,17 @@ fn a_wake_whose_m_is_collected_follows_the_head_and_is_never_lost_in_error() {
     green("spill moves", v51::spill_moves());
 }
 
-/// A snapshot delete is a tomb (`snapshot_delete::step`, called by the model's deleter as production calls it): racing a fork of the same snapshot, the
+/// A snapshot delete is a tomb (`snapshot_delete::step_go`, called by the model's deleter as production calls it): racing a fork of the same snapshot, the
 /// volume's guest dropping the pack and the collector's pass, no pack a committed root names is missing in any order, and the tombed snapshot is no root.
-/// Red under `glidefs-kernels/mut_snapshot_delete_ix_before_tomb` (the deleter asks for the entry first, never the tomb).
+/// The deleter's two store requests are the tomb PUT and the entry's DELETE (P16: the entry goes only after the tomb stands). Red under
+/// `glidefs-models/mut_snapshot_delete_ix_before_tomb` (the deleter asks for the entry first), and red BY P16 alone: the mutant loses no pack, it breaks the order.
 #[test]
 fn a_snapshot_delete_racing_a_fork_loses_no_pack() {
+    let c = v51::delete_races_a_fork(true).checker().threads(8).spawn_dfs().join();
+    let found: Vec<&str> = c.discoveries().into_keys().collect();
+    if cfg!(feature = "mut_snapshot_delete_ix_before_tomb") {
+        assert_eq!(found, ["P16 a snapshot's index entry is deleted only after its tomb stands"], "mut_snapshot_delete_ix_before_tomb must be caught by P16 alone");
+    }
     green("delete races a fork", v51::delete_races_a_fork(true));
 }
 

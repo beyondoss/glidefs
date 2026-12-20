@@ -12,8 +12,8 @@
 //!   not own: typed refusal, never an open).
 //! * [`thm_an_empty_cache_never_proceeds_over_a_mark`]: no `Proceed` over a mark, and in particular none with an absent cache.
 //! * [`thm_a_cache_replays_only_its_own_mark`]: `Replay` exactly when the mark is the cache's own id.
-//! * [`AttachGo`] / [`attach_go`] (bug 26): the go-ahead every seize (`HeadRegister::attach_marked`) takes, minted only from a verdict that is not
-//!   `CacheLost`, so no attach path can skip the verdict.
+//! * [`AttachGo`] / [`attach_go`] (bug 26): the go-ahead every seize (`HeadRegister::attach_marked`) takes, minted only from the head's mark and the cache's own
+//!   id (the verdict is decided inside, never handed in) and never for `CacheLost`, so no attach path can skip or choose the verdict.
 //! * Liveness partners: [`lemma_a_cleared_mark_lets_a_fresh_attach_proceed`],
 //!   [`lemma_a_delivered_drain_clears_the_mark_in_rank_steps`] and [`lemma_a_delivered_drain_lets_a_fresh_attach_proceed`] (the ranking [`drain_rank`], the
 //!   writes up to the clear; `run_k` over the environment's write sequence; the named axiom DRAIN-DELIVERED, [`drain_delivered`], a `requires` on that
@@ -49,7 +49,7 @@ pub enum Verdict {
 }
 
 pub open spec fn verdict_spec(mark: u128, local: Local) -> Verdict {
-    if mark == 0 {
+    if mark == 0 && !(cfg!(feature = "mut_cache_loss_cleared_refuses") && local == Local::Absent) {
         Verdict::Proceed
     } else if local == Local::Attached(mark) {
         Verdict::Replay
@@ -63,7 +63,7 @@ pub fn attach_verdict(mark: u128, local: Local) -> (v: Verdict)
     ensures
         v == verdict_spec(mark, local),
 {
-    if mark == 0 {
+    if mark == 0 && !(cfg!(feature = "mut_cache_loss_cleared_refuses") && matches!(local, Local::Absent)) {
         Verdict::Proceed
     } else if matches!(local, Local::Attached(id) if id == mark) {
         Verdict::Replay
@@ -211,17 +211,29 @@ impl AttachGo {
     }
 }
 
-/// `Some` exactly when the verdict lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an [`AttachGo`]. A `CacheLost`
-/// verdict mints none.
-pub fn attach_go(v: Verdict, id: u128) -> (r: Option<AttachGo>)
+/// `Some` exactly when the verdict over the OBSERVED facts lets the attach seize (`Proceed` or `Replay`), carrying `mark_to_set`: the only way to an
+/// [`AttachGo`] in production. It takes the head's mark and what the cache directory holds, never a [`Verdict`], so a caller cannot hand in a verdict
+/// it chose: the decision ([`attach_verdict`]) is made here, over the read head and this cache's own id. A `CacheLost` verdict mints none.
+pub fn attach_go(mark: u128, local: Local, id: u128) -> (r: Option<AttachGo>)
     ensures
-        r is Some <==> v != Verdict::CacheLost,
-        r is Some ==> r->Some_0.mark_of() == mark_to_set_spec(v, id),
+        r is Some <==> verdict_spec(mark, local) != Verdict::CacheLost,
+        r is Some ==> r->Some_0.mark_of() == mark_to_set_spec(verdict_spec(mark, local), id),
 {
+    let v = attach_verdict(mark, local);
     match v {
         Verdict::CacheLost => None,
         _ => Some(AttachGo { mark: mark_to_set(v, id) }),
     }
+}
+
+/// A test fixture's go-ahead: it keeps the head's mark (`mark_of() == 0`, what a `Replay` carries) and decides nothing. Compiled only with the
+/// `test-utils` feature (never default, never on a non-dev dependency: `TESTUTILS-PROD`), so no production build can mint a go-ahead by literal.
+#[cfg(feature = "test-utils")]
+pub fn attach_go_keeping_the_mark() -> (r: AttachGo)
+    ensures
+        r.mark_of() == 0,
+{
+    AttachGo { mark: 0 }
 }
 
 /// The rule: a cache never proceeds over an undrained mark, whatever it holds, and in particular an absent one (a lost or fresh directory) never does.
@@ -255,8 +267,8 @@ pub proof fn lemma_a_cleared_mark_lets_a_fresh_attach_proceed(pred: Head, held: 
 }
 
 /// The mark's rank: `1` while a writer's acknowledged writes may be unpublished, `0` once none are.
-pub open spec fn mark_rank(h: Head) -> int {
-    if h.mark == 0 { 0 } else { 1 }
+pub open spec fn mark_rank(h: Head) -> nat {
+    if h.mark == 0 { 0nat } else { 1nat }
 }
 
 /// A ranking, with no step but an attach able to raise it: any write that is admitted leaves the rank where it was or lowers it, except a `Seize`
@@ -412,11 +424,17 @@ proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
     }
 }
 
-/// The end state: under [`drain_delivered_and_quiet`] (DRAIN-DELIVERED and no mark set after the clear), induction over the sequence (`decreases evs.len()`). Every write before the clear
-/// leaves the writer standing (`lemma_a_standing_writer_survives_a_write`), so at the clear the kernel admits it (`lemma_a_standing_writers_clear_lowers_the_rank`:
-/// the rank falls from `1` to `0` if the head held a mark, derived from the kernel's own `Clear`, not assumed), and from then on no write raises the rank
-/// (`lemma_no_marking_write_keeps_the_rank_at_zero`). So the head the sequence ends on has rank `0`, and a fresh attach `Proceed`s whatever its cache
-/// holds: a drain that succeeds makes a later fresh attach proceed. `ver + len < 2^64` bounds the sequence (a head's writes are counted).
+/// END-STATE COROLLARY, not the liveness lemma (that is [`lemma_a_delivered_drain_clears_the_mark_in_rank_steps`], rank [`drain_rank`], bound `k`): under
+/// [`drain_delivered_and_quiet`] (DRAIN-DELIVERED, and no write after the clear sets a mark) the head the WHOLE sequence ends on holds no mark.
+/// WHY NO STRICTLY FALLING STATE RANK: `mark_rank(head)` is `1` while a mark stands and `0` otherwise, and a write BEFORE the clear can RAISE it (a
+/// foreign attach `Seize`s with `mark != 0`, [`sets_a_mark`]; DRAIN-DELIVERED allows it, it asks only that the clear arrive and no write supersede the
+/// writer). So `mark_rank` is not monotone per step before the clear, and the induction here is not on it. The measure that carries it is the remaining
+/// sequence, `decreases evs.len()`, well-founded because the axiom makes the pre-clear prefix finite: each pre-clear step consumes one event (and
+/// leaves the writer standing, `lemma_a_standing_writer_survives_a_write`), the clear lowers `mark_rank` to `0`
+/// (`lemma_a_standing_writers_clear_lowers_the_rank`, derived from the kernel's own `Clear`), and past it the rank is held at `0` by
+/// `lemma_no_marking_write_keeps_the_rank_at_zero` (`decreases evs.len()` again). Read as a lexicographic pair (phase: before / at-or-after the clear,
+/// then `mark_rank`), the first component falls only AT the clear: no per-step state rank is claimed. `ver + len < 2^64` bounds the sequence (a head's
+/// writes are counted).
 pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds(h: Head, evs: Seq<TEv>, held: u128, local: Local)
     requires
         standing(h, h.inc, held),
@@ -425,6 +443,7 @@ pub proof fn lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proc
         drain_delivered_and_quiet(h, evs, held),
     ensures
         mark_rank(run(h, evs)) == 0,
+        h.mark != 0 ==> mark_rank(run(h, evs)) < mark_rank(h),
         verdict_spec(run(h, evs).mark, local) == Verdict::Proceed,
     decreases evs.len(),
 {

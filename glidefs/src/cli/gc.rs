@@ -527,6 +527,12 @@ pub async fn run_gc(
     if let Some(path) = &metrics_file {
         write_metrics_file(path, gauge_of(&stats), (stats.prefix_failures, stats.corrupt_leases))?;
     }
+    exit_verdict(&stats)
+}
+
+/// The run's exit status, from its report: any failed prefix, refused pool or pass without a verdict is the run's error (non-zero exit), after every
+/// other prefix has collected and its state was saved.
+fn exit_verdict(stats: &GcStats) -> Result<()> {
     if stats.prefix_failures > 0 {
         anyhow::bail!("{} prefix(es) were not collected ({} with a corrupt `gc.lease`: delete the lease object once no collector runs; see ARCHITECTURE.md, \"A corrupt lease\"); the other prefixes were collected and their state saved", stats.prefix_failures, stats.corrupt_leases);
     }
@@ -1240,30 +1246,47 @@ async fn list_all_packs(
 /// Operator-driven: remove the pending-publish markers of a base whose bless crashed and is never retried (and the layer claims left by a
 /// crashed collector). The operator asserts no bless of
 /// the base is running (a live one could still publish, which is what a marker guards); this is the same removal a newer bless's publish
-/// makes by superseding them. It touches no claim and no pack: the packs become collectable by the next pass, which claims, lists markers,
+/// makes by superseding them. It deletes the layer claims and the bless's own claim (below) but no pack: the packs become collectable by the next pass, which claims, lists markers,
 /// rescans and deletes only what nothing names.
 ///
-/// What the operator asserts about collectors is CHECKED, not trusted, and checked again before every group of deletes: every prefix's `gc.lease`
-/// is read and a group runs only when none was live at that read ([`Quiet::after_leases`]: each expired by the reap margin; an unparseable
-/// lease refuses), so a collector that takes a lease after one read is seen by the next one and stops the abandon (the deletes already made stay
-/// made; rerun once its lease has expired). What is NOT closed: the lease is a fence, not a lock (`acquire_lease` takes it over whatever
-/// stands), so nothing here keeps a collector from taking its lease between a read and the group of deletes it licenses. That window is one
-/// group wide, and the deletes in it are of markers and claims no collector decision rests on once its lease is past (a collector that
-/// started inside the window reads the markers after its own claim, as for any crashed bless).
+/// What the operator asserts about collectors is CHECKED, not trusted, and checked again before every group of deletes: every collector lease
+/// (each prefix's `gc.lease` and `gc.oci.lease`, and the db's `gc.layers.lease`) is read and a group runs only when none was live at that read
+/// ([`Quiet::after_leases`]: each expired by the reap margin; an unparseable lease refuses), so a collector that takes a lease after one read is
+/// seen by the next one and stops the abandon (the deletes already made stay made; rerun once its lease has expired). A layer collector holds
+/// `gc.layers.lease` for its whole pass and claims only after taking it, so a claim of a collector whose lease is past by the margin is a crashed
+/// collector's: the layer claims deleted here are only such. What is NOT closed: the lease is a fence, not a lock (`acquire_lease` takes it over
+/// whatever stands), so nothing here keeps a collector from taking its lease between a read and the group of deletes it licenses. That window is
+/// one group wide. A collector that starts inside it and claims a layer can have its claim deleted from under it, and then only the absence of a
+/// running bless (the operator's assertion, not checked) keeps the layer's key from being revived. The deletes in a group are of the bless's
+/// markers (`marker_reclaimable_at` reads them: a marker held back a pack or layer, and its removal is the abandon's purpose), the layer claims
+/// and the bless's own `If-Match` claim. A collector that started inside the window and only reads markers reads them after its own claim, as for
+/// any crashed bless.
 pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, cond_delete: &Arc<dyn crate::metastore::CondDelete>) -> Result<(usize, usize)> {
     let prefixes = discover_s3_prefixes(&**store, db_path).await?;
     abandon_markers(store, db_path, base, cond_delete, &prefixes).await
 }
 
-/// Read every prefix's `gc.lease` and mint the [`Quiet`] licence for the group of deletes that follows: `Err` when a lease is unreadable, corrupt
-/// or not expired by the margin.
-async fn quiet_now(store: &Arc<dyn object_store::ObjectStore>, prefixes: &[String]) -> Result<Quiet> {
-    let mut leases = Vec::new();
+/// Read every collector lease and mint the [`Quiet`] licence for the group of deletes that follows: `Err` when a lease is unreadable, corrupt
+/// or not expired by the margin. The leases are those of EVERY collector whose claims or markers the abandon deletes: each prefix's pack
+/// collector (`{prefix}/gc.lease`) and blob collector (`{prefix}/gc.oci.lease`), and the layer collector's (`{db}/gc.layers.lease`, one per db:
+/// the layer sweep holds no `gc.lease`, so reading only those left a live layer collector's claim deletable, BUG 30).
+async fn quiet_now(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, prefixes: &[String]) -> Result<Quiet> {
+    let mut keys: Vec<String> = Vec::new();
     for prefix in prefixes {
-        match store.get(&ObjectPath::from(format!("{prefix}/gc.lease"))).await {
-            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease of {prefix} is corrupt: nothing more was abandoned (delete it once no collector runs)"))?.1),
+        keys.push(format!("{prefix}/gc.lease"));
+        if !cfg!(feature = "mut_abandon_skips_blob_and_layer_leases") {
+            keys.push(format!("{prefix}/gc.oci.lease"));
+        }
+    }
+    if !cfg!(feature = "mut_abandon_skips_blob_and_layer_leases") {
+        keys.push(format!("{}/gc.layers.lease", db_path.trim_end_matches('/')));
+    }
+    let mut leases = Vec::new();
+    for key in keys {
+        match store.get(&ObjectPath::from(key.clone())).await {
+            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease {key} is corrupt: nothing more was abandoned (delete it once no collector runs)"))?.1),
             Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e).with_context(|| format!("cannot read the collector lease of {prefix}: the abandon needs to know no collector runs")),
+            Err(e) => return Err(e).with_context(|| format!("cannot read the collector lease {key}: the abandon needs to know no collector runs")),
         }
     }
     Quiet::after_leases(&leases, now_ms()).ok_or_else(|| anyhow::anyhow!("a collector lease has not expired: a pass may still act on it, so nothing more was abandoned; rerun after it has (its expiry plus {} s)", gc_liveness::REAP_MARGIN_MS / 1000))
@@ -1276,6 +1299,12 @@ async fn delete_quiet(store: &Arc<dyn object_store::ObjectStore>, keys: Vec<Obje
         store.delete(&key).await?;
     }
     Ok(n)
+}
+
+/// Drop the bless claim of `token` on `name` under the [`Quiet`] licence just minted for it (`ContentStore::drop_base_claim`, `If-Match`): the licence is a
+/// parameter, so the abandon's claim delete cannot run without one, as [`delete_quiet`]'s cannot.
+async fn drop_claim_quiet(cs: &ContentStore, name: &str, token: u64, _quiet: &Quiet) -> Result<bool, crate::block::content_store::ContentStoreError> {
+    cs.drop_base_claim(name, token).await
 }
 
 /// The deletes of [`abandon_bless_markers`]: each group is licensed by a [`Quiet`] minted from a fresh read of the leases just before it.
@@ -1299,7 +1328,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
             }
         }
         drop(stream);
-        let quiet = quiet_now(store, prefixes).await?;
+        let quiet = quiet_now(store, db_path, prefixes).await?;
         removed += delete_quiet(store, keys, &quiet).await?;
     }
     for prefix in prefixes {
@@ -1315,7 +1344,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
             }
         }
         drop(stream);
-        let quiet = quiet_now(store, prefixes).await?;
+        let quiet = quiet_now(store, db_path, prefixes).await?;
         removed += delete_quiet(store, marks, &quiet).await?;
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
@@ -1327,8 +1356,8 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
         if let Some((bytes, _)) = cs.get_bless_slot(&format!("bases/{base}")).await?
             && let Some(token) = crate::block::base_trailer::claim_token(&bytes)
         {
-            let _quiet = quiet_now(store, prefixes).await?;
-            if cs.drop_base_claim(&format!("bases/{base}"), token).await? {
+            let quiet = quiet_now(store, db_path, prefixes).await?;
+            if drop_claim_quiet(&cs, &format!("bases/{base}"), token, &quiet).await? {
                 removed += 1;
             } else {
                 warn!(base, token, "the claim read is no longer there (a base landed, or another bless took the name): left");
@@ -1345,7 +1374,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
             }
         }
         drop(stream);
-        let quiet = quiet_now(store, prefixes).await?;
+        let quiet = quiet_now(store, db_path, prefixes).await?;
         removed += delete_quiet(store, keys, &quiet).await?;
     }
     Ok((removed, left))
@@ -5017,6 +5046,32 @@ mod tests {
         assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "the legacy `{{token}}` lease is expired");
     }
 
+    /// BUG 30: the layer collector holds `{db}/gc.layers.lease` (never a prefix's `gc.lease`), and the abandon read only the latter, so with every
+    /// pack lease expired it deleted a LIVE layer collector's claim from under it (a bless could then revive the layer being deleted). The blob
+    /// collector's `{prefix}/gc.oci.lease` was likewise unread. Either live lease now refuses the abandon before any delete. Red under
+    /// `mut_abandon_skips_blob_and_layer_leases`.
+    #[tokio::test]
+    async fn bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands() {
+        use crate::oci::layer_store::layer_claim_key;
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        // A prefix exists, its pack collector long gone.
+        s3.put(&ObjectPath::from("test/exports/vm1/gc.lease"), format!("7 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1).into()).await.unwrap();
+        let layer = format!("sha256:{}", "ee".repeat(32));
+        let claim = ObjectPath::from(layer_claim_key("test", &layer, 4));
+        s3.put(&claim, object_store::PutPayload::from_static(b"4")).await.unwrap();
+        for lease in ["test/gc.layers.lease", "test/exports/vm1/gc.oci.lease"] {
+            let key = ObjectPath::from(lease);
+            s3.put(&key, format!("9 {}", now_ms() + 600_000).into()).await.unwrap();
+            let err = abandon_bless_markers(&s3, "test", "img", &cd).await.expect_err("a live layer or blob collector refuses the abandon");
+            assert!(err.to_string().contains("lease has not expired"), "{lease}: {err:#}");
+            assert!(s3.head(&claim).await.is_ok(), "{lease}: the live collector's claim was not deleted");
+            s3.put(&key, format!("9 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1).into()).await.unwrap();
+        }
+        abandon_bless_markers(&s3, "test", "img", &cd).await.unwrap();
+        assert!(s3.head(&claim).await.is_err(), "once every lease is past, the abandoned claim goes");
+    }
+
     /// The abandon's check is repeated before every group of deletes: a collector that takes its lease AFTER the first read (here, while the base's
     /// claim is being dropped) stops the abandon before the next group, and that group's markers stay. Red under `mut_abandon_ignores_lease`
     /// (the licence is minted whatever the leases say).
@@ -5067,6 +5122,59 @@ mod tests {
         assert!(!keys.iter().any(|k| k.starts_with("test/exports/vm1/chunks") && k.ends_with(".pack")), "vm1's pack went: {keys:?}");
         assert!(keys.iter().any(|k| k.starts_with("test/exports/vm2/chunks") && k.ends_with(".pack")), "vm2's pack stays: its lease could not be taken");
         assert_eq!(s3.get(&bad).await.unwrap().bytes().await.unwrap().as_ref(), b"garbage", "the corrupt lease is left as found");
+    }
+
+    /// The run's exit is non-zero when a prefix failed ([`exit_verdict`], what `run_gc` returns after its report), AND the db-wide sweeps that follow the
+    /// per-prefix pass still ran: the layer sweep and the snapshot-index sweep read the layer descriptors (`images/*`), the layer tree and the index with
+    /// each snapshot's manifest, never a prefix's `gc.lease`, gc state delta or heads, so a failed prefix changes nothing they judge. Shown: with one
+    /// corrupt prefix, an orphan layer and an orphan snapshot-index entry are both swept and the run still exits non-zero; the failed prefix's pack stays.
+    #[tokio::test]
+    async fn a_failed_prefix_exits_non_zero_and_the_layer_and_index_sweeps_still_run() {
+        use crate::oci::layer_store::ensure_layer_stored;
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let meta: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
+            Arc::clone(&s3),
+            Arc::new(crate::metastore::StoreCondDelete(Arc::clone(&s3))),
+            ObjectPath::from("register"),
+        ));
+        let mut state = new_gc_state_for_test();
+        let old_ts = Utc::now() - chrono::Duration::hours(25);
+        let cs = ContentStore::new_for_test(Arc::clone(&s3), "test/exports/vm2").with_metastore(Some(Arc::clone(&meta)));
+        cs.put_chunk_pack(0, 8, vec![0u8; 100]).await.unwrap();
+        inject_dead_pack_for_test(&mut state, 0, 8, old_ts);
+        let empty = VolumeManifest::new(1024 * 1024 * 1024, 131072).serialize().unwrap();
+        cs.heads().unwrap().create_unheld("vm2", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), empty.into()).await.unwrap();
+        let bad = ObjectPath::from("test/exports/vm2/gc.lease");
+        s3.put(&bad, "garbage".to_string().into()).await.unwrap();
+        // An orphan layer (no image descriptor names it) and an orphan snapshot-index entry (its manifest is gone).
+        let orphan = format!("sha256:{}", "cc".repeat(32));
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_path("f").unwrap();
+        h.set_size(4);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_cksum();
+        b.append(&h, &b"abcd"[..]).unwrap();
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        ensure_layer_stored(&s3, "test", &orphan, std::io::Cursor::new(b.into_inner().unwrap()), Arc::clone(&cd)).await.unwrap();
+        let ix = crate::block::registry::snapshot_index_path("test", &crate::block::registry::snapshot_id("gone", 0x7e57u128, 5)).unwrap();
+        let entry = crate::block::registry::SnapshotEntry { id: crate::block::registry::snapshot_id("gone", 0x7e57u128, 5), pool: "pool1".into(), volume: "gone".into(), sequence: 5, label: None, parent: None, inc: 0x7e57u128 };
+        s3.put(&ix, serde_json::to_vec(&entry).unwrap().into()).await.unwrap();
+
+        // The layer sweep marks the orphan dead on one pass and deletes it on a later one (`reconcile_layers`): two runs, the second after the first's state.
+        let mut stats = GcStats::default();
+        for _ in 0..2 {
+            stats = gc_orchestrate(&s3, "test", &mut state, Duration::ZERO, 100, false, None, Some(&meta), &[], &cd, &test_collector()).await.expect("a prefix's failure is not the run's abort");
+        }
+        assert_eq!(stats.prefix_failures, 1, "{stats:?}");
+        let err = exit_verdict(&stats).expect_err("a failed prefix is a non-zero exit");
+        assert!(format!("{err:#}").contains("1 prefix(es) were not collected"), "{err:#}");
+        let keys = all_keys(&s3).await;
+        assert!(!keys.iter().any(|k| k.contains("layers/") || k.contains(&"cc".repeat(32))), "the orphan layer was swept after the prefix failure: {keys:?}");
+        assert!(s3.head(&ix).await.is_err(), "the orphan snapshot-index entry was swept after the prefix failure");
+        assert!(keys.iter().any(|k| k.starts_with("test/exports/vm2/chunks") && k.ends_with(".pack")), "the failed prefix's pack stays");
+        assert!(exit_verdict(&GcStats::default()).is_ok(), "a clean run exits zero");
     }
 
     /// `settle_lease` leaves a lone corrupt lease in place and counts it twice over: as unreaped and as a corrupt lease (the run's metric and exit code).

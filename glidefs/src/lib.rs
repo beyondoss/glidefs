@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)] // a spawn or fork outside `spawn_gate` (clippy.toml)
 #![deny(unsafe_code)]
 
 pub mod circuit_breaker;
