@@ -39,6 +39,34 @@ use tokio::task::JoinHandle;
 use serde::Deserialize;
 use tracing::{debug, error, info, trace, warn};
 
+/// The export's handler is closed: every session that held it has ended, so nothing can write (`cache_loss::may_clear_mark`'s `quiesced`). The type is
+/// built only by [`quiesce`](quiesce::quiesce), which closes the handler, and the clear's decision ([`clear_go`], [`clear_go_failed_create`]) takes one: the gate is
+/// enforced by the type, not by where a call sits in a fn.
+mod quiesce {
+    use crate::block::handler::BlockHandler;
+    use std::sync::Arc;
+    pub struct Quiesced(());
+    /// Close the handler (idempotent) and say so. `None` is a retry of a teardown whose first attempt closed it (`close_export(.., None, ..)` runs only for a cache
+    /// that attempt kept).
+    pub fn quiesce(handler: Option<Arc<BlockHandler>>) -> Quiesced {
+        if let Some(h) = handler {
+            h.close();
+        }
+        Quiesced(())
+    }
+}
+use quiesce::{Quiesced, quiesce};
+
+/// The detach teardown's decision to clear the writer mark (`cache_loss::clear_go`), asked only with proof the export is quiesced.
+fn clear_go(_q: &Quiesced, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> Option<glidefs_kernels::cache_loss::ClearGo> {
+    glidefs_kernels::cache_loss::clear_go(true, remaining, skip_drain, fenced_out, drained, manifest_ahead)
+}
+
+/// A failed create's decision to clear the writer mark (`cache_loss::clear_go_failed_create`), asked only with proof the export is quiesced.
+fn clear_go_failed_create(_q: &Quiesced, drained: bool, fenced_out: bool, manifest_ahead: bool) -> Option<glidefs_kernels::cache_loss::ClearGo> {
+    glidefs_kernels::cache_loss::clear_go_failed_create(true, drained, fenced_out, manifest_ahead)
+}
+
 /// Per-transport device-map filenames in `cache_dir`. Each maps
 /// `export_name → dev_id` and is rewritten on every device add/remove, so it
 /// names exactly the exports this node currently owns a device for. Boot uses
@@ -5658,10 +5686,27 @@ impl ExportRouter {
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
         let mut removes = glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing);
         // The head stays (this is a retry's to find) and holds this writer's mark, whose id lives in the local files: a cache that owes nothing clears
-        // the mark before its files go, or the retry would meet a mark its empty directory does not own (`CacheLost`, bug 22). A clear that fails keeps the files.
-        if removes && let Err(e) = state.cache.clear_writer_mark().await {
-            self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
-            removes = false;
+        // the mark before its files go, or the retry would meet a mark its empty directory does not own (`CacheLost`, bug 22). The clear is the kernel's
+        // decision (`cache_loss::clear_go_failed_create`: quiesced, drained, not superseded, manifest not ahead of the store): a manifest ahead of the store
+        // is covered only by the mark, so the mark and the files both stay for the retry. A superseded writer's mark is the new owner's: nothing to clear,
+        // the files go. A clear that fails keeps the files.
+        if removes {
+            let quiesced = quiesce(Some(state.handler.clone()));
+            let fenced_out = state.cache.is_fenced();
+            let ahead = state.cache.manifest_ahead(&state.volume_manifest);
+            match clear_go_failed_create(&quiesced, removes, fenced_out, ahead) {
+                Some(go) => {
+                    if let Err(e) = state.cache.clear_writer_mark(go).await {
+                        self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
+                        removes = false;
+                    }
+                }
+                None if fenced_out => {}
+                None => {
+                    self.fail_cleanup(name, "the manifest is ahead of the store: the writer mark and the local files stay for the retry");
+                    removes = false;
+                }
+            }
         }
 
         let retain = false;
@@ -6629,26 +6674,23 @@ impl ExportRouter {
             remaining
         };
 
-        // 4. Close the handler (every session that holds it ends) and drop ours (releases its Arc clone)
-        if let Some(handler) = handler {
-            handler.close();
-        }
+        // 4. Close the handler (every session that holds it ends) and drop ours (releases its Arc clone): `quiesce` below, before the clear is decided.
 
         // Bug 22: the export drained clean and nothing can write now, so the head's writer mark goes and a later fresh attach proceeds
         // (`cache_loss`). A block dirty again (a write that landed after the drain) keeps the mark: the directory still holds it and replays it. A clear
         // the store refuses is owed like a failed final sync: the detach is not reported and the retry clears again.
-        // The handler was closed above (or by the attempt this one retries): nothing can write, which `may_clear_mark` requires (bug 29: a drain that
-        // leaves the export writable, `POST /drain`, never clears).
-        let quiesced = true;
-        let remaining = if glidefs_kernels::cache_loss::may_clear_mark(
-            quiesced,
+        // The handler is closed here (or was by the attempt this one retries): nothing can write. `quiesce` is the only way to a `Quiesced`, which the clear's
+        // decision takes, so a clear is never decided before the handler is closed (`cache_loss::may_clear_mark` requires it; bug 29).
+        let quiesced = quiesce(handler);
+        let remaining = if let Some(go) = clear_go(
+            &quiesced,
             remaining,
             skip_drain,
             fenced_out,
             glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()),
             cache.manifest_ahead(&volume_manifest),
         ) {
-            match cache.clear_writer_mark().await {
+            match cache.clear_writer_mark(go).await {
                 Ok(()) => 0,
                 Err(e) => {
                     warn!("Clearing the writer mark of '{}' failed: {} — the detach is not reported", name, e);

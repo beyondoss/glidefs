@@ -1324,6 +1324,8 @@ mod tests {
     /// The availability half of the spawn race: a daemon that releases an export's WAL (a detach, a handoff's end) while another thread is between a spawn's
     /// `fork` and `exec` must find the lock free for the next open. Without the gate the child's copy of the lockfile descriptor holds it, and the open is refused
     /// `WouldBlock`: a takeover or a re-attach that fails for no reason. Red under `mut_wal_release_ungated`.
+    // `pre_exec` is banned (clippy.toml): here it only holds the child mid-fork on purpose, and the spawn itself still goes through `spawn_gated`.
+    #[allow(clippy::disallowed_methods)]
     #[test]
     fn a_wal_reopened_right_after_its_release_does_not_lose_to_a_child_mid_exec() {
         use std::os::unix::process::CommandExt;

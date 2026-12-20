@@ -41,6 +41,7 @@ mut_clear_keeps_mark	y	kernels	-
 mut_closed_gc_outside_lock	-	glidefs:test_close_owner_sweeps_closed_markers_under_the_flush_lock	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
 mut_drain_alone_clears_mark	y	kernels	-
+mut_failed_create_clears_ahead	y	kernels	-
 mut_drain_rank_flat	y	verus-only	a spec-fn mutant: the ranking's bound, which no Rust test sees
 mut_reclaim_unjudged	y	kernels	-
 mut_rollback_keeps_mark	y	kernels	-
