@@ -17,6 +17,7 @@ rows=scripts/gates/sites.tsv
 printf 'failloud\tglidefs/src/a.rs\tquiet\tlet_discard\t1\tok\t-\tchannel closed means the peer is gone, nobody to tell\n' > $rows
 printf 'failloud\tglidefs/src/a.rs\ttracked\tlet_discard\t1\tgap\tGAPS:D3\tknown audit row\n' >> $rows
 printf 'effect\tglidefs/src/a.rs\ttracked\tstore_delete\t1\tgap\tGAPS:A1\tknown audit row\n' >> $rows
+printf '# fixture: no gate-opening fn\n' > scripts/gates/performer-gated.txt   # a missing file is red (GATED-NO-FILE), so the fixture carries one
 touch scripts/gates/gate-sites.py   # the base has the gate (else the run is a bootstrap)
 git add -A; git commit -qm base
 # the compiler test of the performer types (glidefs/tests/performer_types_unforgeable.rs) names every listed type; the fixtures regenerate it from the list
@@ -247,6 +248,7 @@ gatedfix 'pub fn release(&self, committed: bool) { self.apply(committed); }'; re
 gatedfix 'pub fn open(&self, go: &CommitGoAhead) { self.apply(go); }'; red "the gated fn renamed away (a bool path may have replaced it)" 'GATED-MISSING glidefs/src/gate.rs: no fn release'
 gatedfix 'pub fn release(&self, go: &CommitGoAhead) { self.apply(go); } pub fn release(&self, committed: bool) { self.apply(committed); }'; red "a second overload that takes a bool" 'GATED-NO-TOKEN glidefs/src/gate.rs: fn release'
 printf 'glidefs/src/gate.rs\trelease\tCommitGoAhead\tshort\n' > scripts/gates/performer-gated.txt; git add -A; red "a gated row with no reason" 'GATED-BAD-ROW'
+rm scripts/gates/performer-gated.txt; git add -A; red "a missing performer-gated.txt (it was a silent no-op)" 'GATED-NO-FILE'
 git checkout -q -- .; git reset -q; git clean -fdq
 # an atomic file replace (temp file beside the target, synced, persisted, synced again) is no open fs_write; a plain fs::write, or a replace with a step missing, is
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs
@@ -257,6 +259,19 @@ printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs:
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; std::fs::write(other, &k)?; }\n' > glidefs/src/t.rs; git add -A; red "a plain write beside an atomic replace in one fn is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(p, &j)?; tmp.as_file().sync_all()?; tmp.persist(p)?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a write to the final path, not the temp, is a site" 'NEW-SITE glidefs/src/t.rs.*fs_write'
 printf 'fn save(p: &P) { let tmp = tempfile::NamedTempFile::new_in(d)?; std::fs::write(tmp.path(), &j)?; tmp.persist(p)?; tmp.as_file().sync_all()?; std::fs::File::open(d)?.sync_all()?; }\n' > glidefs/src/t.rs; git add -A; red "a sync only before the write is no sync before the rename" 'NEW-SITE glidefs/src/t.rs.*fs_write'
+# AttachGo lists `Verdict` as a verdict enum a mint must not take: `attach_go(v: Verdict, ..)` is the caller's decision, `attach_go(mark, ..)` decides over the facts
+git checkout -q -- .; git reset -q; git clean -fdq
+amint() { printf 'AttachGo\tdec::attach_go\tthe go-ahead to seize a head, minted only from a cache-loss verdict that is not CacheLost\tVerdict\n' > scripts/gates/performer-types.txt; printf 'pub struct AttachGo { m: u128 }\npub enum Verdict { Ok, Lost }\npub fn verdict_of(mark: u128) -> Verdict { if mark == 0 { Verdict::Ok } else { Verdict::Lost } }\n%s\n' "$1" > kernels/src/dec.rs; echo 'pub mod dec;' >> kernels/src/lib.rs; sync_pt; git add -A; }
+amint 'pub fn attach_go(v: Verdict, id: u128) -> Option<AttachGo> { match v { Verdict::Lost => None, _ => Some(AttachGo { m: id }) } }'; red "an AttachGo mint that takes the verdict (attach_go(v: Verdict, id))" 'MINT-ECHO kernels/src/dec.rs: pub fn attach_go .*verdict'
+git checkout -q -- .; git reset -q; git clean -fdq
+amint 'pub fn attach_go(mark: u128, id: u128) -> Option<AttachGo> { match verdict_of(mark) { Verdict::Lost => None, _ => Some(AttachGo { m: id }) } }'
+python3 "$here/gate-sites.py" "$d" HEAD | tee /dev/stderr | grep -q "gate-sites OK" || { echo "FAIL: an AttachGo mint that decides over the head mark must be green"; exit 1; }; echo "green ok: an AttachGo decided over the facts"
+# a test fixture's literal go-ahead (`attach_go_keeping_the_mark`) is no production mint: red in production code, green in a test-only fn or a tests/ dir
+mkdir -p glidefs/tests
+printf 'fn prod() { let g = attach_go_keeping_the_mark(); }\n' > glidefs/src/lit.rs; git add -A; red "a literal go-ahead in production code" 'LITERAL-MINT glidefs/src/lit.rs:1'
+printf '#[cfg(feature = "test-utils")]\nfn fx() { let g = attach_go_keeping_the_mark(); }\n#[cfg(test)]\nmod t { fn y() { attach_go_keeping_the_mark(); } }\n' > glidefs/src/lit.rs; mkdir -p glidefs/tests; printf 'fn z() { attach_go_keeping_the_mark(); }\n' > glidefs/tests/z.rs; git add -A
+python3 "$here/gate-sites.py" "$d" HEAD | grep -q 'gate-sites OK' || { echo "FAIL: a literal go-ahead in test-only code must be green"; exit 1; }; echo "green ok: a literal go-ahead in test code"
+printf 'fn prod() { let g = attach_go_keeping_the_mark(); }\n#[cfg(test)]\nfn t() {}\n' > glidefs/src/lit.rs; git add -A; red "a literal go-ahead beside a test fn" 'LITERAL-MINT glidefs/src/lit.rs:1'
 git checkout -q -- .; git reset -q; git clean -fdq
 git rm -q --cached scripts/gates/gate-sites.py; git commit -qm nogate; git checkout -q HEAD~1 -- scripts/gates/gate-sites.py 2>/dev/null || true
 python3 "$here/gate-sites.py" "$d" HEAD~1 | grep -q 'gate-sites OK' || { echo "FAIL: the bootstrap (base without the gate) must be green and say BOOTSTRAP"; exit 1; }; echo "green ok: bootstrap"

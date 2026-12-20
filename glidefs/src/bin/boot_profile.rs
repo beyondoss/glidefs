@@ -19,6 +19,7 @@
 //!
 //! Writes the ordered boot block list (one u64 per line) to `GLIDEFS_BOOT_SET_OUT`
 //! if set, for the cold-replay harness to consume as a real oracle trace.
+#![deny(clippy::disallowed_methods)] // a spawn outside `glidefs::spawn_gate` (clippy.toml)
 
 #[cfg(not(feature = "ublk"))]
 fn main() {
@@ -323,9 +324,10 @@ async fn profile_layered(
     let lowerdirs: Vec<String> = layers.iter().rev().map(|l| l.lower.display().to_string()).collect();
     let run_cmd_c = run_cmd.to_vec();
     let ran = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use glidefs::spawn_gate::StdGated;
         use std::process::Command;
         for (dev, lower) in &mounts {
-            let m = Command::new("mount").args(["-t", "ext4", "-o", "ro"]).arg(dev).arg(lower).status();
+            let m = Command::new("mount").args(["-t", "ext4", "-o", "ro"]).arg(dev).arg(lower).status_gated();
             if !matches!(m, Ok(s) if s.success()) {
                 return Err(format!("mount ext4 {} failed: {m:?}", dev.display()));
             }
@@ -336,13 +338,13 @@ async fn profile_layered(
             upper.display(),
             work.display()
         );
-        let m = Command::new("mount").args(["-t", "overlay", "overlay", "-o", &opt]).arg(&merged).status();
+        let m = Command::new("mount").args(["-t", "overlay", "overlay", "-o", &opt]).arg(&merged).status_gated();
         if !matches!(m, Ok(s) if s.success()) {
             return Err(format!("overlay mount failed: {m:?}"));
         }
-        let _ = Command::new("mount").args(["--bind", "/proc"]).arg(merged.join("proc")).status();
-        let _ = Command::new("mount").args(["--bind", "/dev"]).arg(merged.join("dev")).status();
-        let _ = Command::new("mount").args(["--bind", "/sys"]).arg(merged.join("sys")).status();
+        let _ = Command::new("mount").args(["--bind", "/proc"]).arg(merged.join("proc")).status_gated();
+        let _ = Command::new("mount").args(["--bind", "/dev"]).arg(merged.join("dev")).status_gated();
+        let _ = Command::new("mount").args(["--bind", "/sys"]).arg(merged.join("sys")).status_gated();
         let timeout_s = std::env::var("GLIDEFS_PROFILE_TIMEOUT").unwrap_or_else(|_| "60".into());
         let mut chroot = Command::new("timeout");
         chroot.args(["--signal=KILL", &timeout_s, "chroot"]).arg(&merged);
@@ -351,14 +353,14 @@ async fn profile_layered(
         chroot.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         chroot.env("HOME", "/root");
         chroot.env("LANG", "C");
-        let st = chroot.status();
+        let st = chroot.status_gated();
         eprintln!("[layered] workload exited: {st:?}");
-        let _ = Command::new("umount").arg(merged.join("sys")).status();
-        let _ = Command::new("umount").arg(merged.join("dev")).status();
-        let _ = Command::new("umount").arg(merged.join("proc")).status();
-        let _ = Command::new("umount").arg(&merged).status();
+        let _ = Command::new("umount").arg(merged.join("sys")).status_gated();
+        let _ = Command::new("umount").arg(merged.join("dev")).status_gated();
+        let _ = Command::new("umount").arg(merged.join("proc")).status_gated();
+        let _ = Command::new("umount").arg(&merged).status_gated();
         for (_, lower) in mounts.iter().rev() {
-            let _ = Command::new("umount").arg(lower).status();
+            let _ = Command::new("umount").arg(lower).status_gated();
         }
         Ok(())
     })

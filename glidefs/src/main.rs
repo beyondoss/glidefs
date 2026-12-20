@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)] // a spawn or fork outside `spawn_gate` (clippy.toml)
 use anyhow::Result;
 
 mod circuit_breaker;
