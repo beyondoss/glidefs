@@ -22,13 +22,17 @@ transport_test! {
 
         server_a.snapshot_export("vm1").await;
 
-        // --- Server B: fork "vm1" as readonly from source manifest, under its own name ---
-        // Same db_path so server B can see server A's manifests and packs in S3. Server A is still attached and holds "vm1"'s writer mark, so the
-        // fork is its own head: a fresh cache over a live holder's head is refused `CacheLost` by design (bug 22), and a fork never was that head.
-        let server_b = TestServer::start(Arc::clone(&ctx.object_store), "mig-a", transport).await;
-        server_b.fork_export_readonly("vm1-fork", "vm1", 0.01).await;
+        // Server A hands "vm1" over: it disconnects and shuts down (drain + clear the head's writer mark). Only the holder can cut a fork of a live
+        // volume (`SourceNotHeld`), and a fresh cache over a live holder's mark is `CacheLost` (bug 22), so a second node takes the head only after.
+        client_a.disconnect().await.unwrap();
+        server_a.shutdown().await;
 
-        let mut client_b = server_b.connect("vm1-fork").await;
+        // --- Server B: fork "vm1" as readonly from source manifest ---
+        // Same db_path so server B can see server A's manifests and packs in S3.
+        let server_b = TestServer::start(Arc::clone(&ctx.object_store), "mig-a", transport).await;
+        server_b.fork_export_readonly("vm1", "vm1", 0.01).await;
+
+        let mut client_b = server_b.connect("vm1").await;
 
         // Verify all 4 blocks read back correctly on Server B
         let patterns: &[u8] = &[0xAA, 0xBB, 0xCC, 0xDD];
@@ -49,11 +53,11 @@ transport_test! {
         assert_ne!(err_code, 0, "write to readonly fork should return non-zero error code");
 
         // Promote the fork to read-write
-        server_b.promote_export("vm1-fork").await;
+        server_b.promote_export("vm1").await;
 
         // Reconnect after promote (the old connection may still see old state)
         client_b.disconnect().await.unwrap();
-        let mut client_b = server_b.connect("vm1-fork").await;
+        let mut client_b = server_b.connect("vm1").await;
 
         // Write new data to block 4
         client_b.write(4 * BLOCK_SIZE as u64, &vec![0xEE; BLOCK_SIZE]).await.unwrap();
@@ -70,20 +74,8 @@ transport_test! {
             );
         }
 
-        // Read blocks 0-3 on Server A -- source data must be unaffected
-        for (i, &expected) in patterns.iter().enumerate() {
-            let data = client_a.read(i as u64 * BLOCK_SIZE as u64, BLOCK_SIZE as u32).await.unwrap();
-            assert!(
-                data.iter().all(|&b| b == expected),
-                "block {} on source should still be {:#x}, got {:#x}",
-                i, expected, data[0],
-            );
-        }
-
         // Cleanup
-        client_a.disconnect().await.unwrap();
         client_b.disconnect().await.unwrap();
-        server_a.shutdown().await;
         server_b.shutdown().await;
     }
 }
