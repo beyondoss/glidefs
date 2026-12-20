@@ -2901,7 +2901,7 @@ mod tests {
     }
 
     /// Row 2.8: `--metrics-file` writes the gauges as a Prometheus textfile, atomically (no temp file is left, the old file is replaced whole), and with no
-    /// verdict to report it removes the file rather than leave a stale number. unswept (no registered leg yet) `mut_gauge_reported_without_a_verdict` (the no-verdict run writes).
+    /// verdict to report it removes the file rather than leave a stale number. red under `mut_gauge_reported_without_a_verdict` (the no-verdict run writes).
     #[test]
     fn a_run_without_a_verdict_reports_no_pending_gauge() {
         let dir = tempfile::tempdir().unwrap();
@@ -3109,7 +3109,7 @@ mod tests {
     }
 
     /// The refusal stops every phase for the pool, and the layer and index sweeps of the run: with an empty register over a pool that holds a pack,
-    /// an unnamed oci blob, an orphan layer and an index entry, a run deletes none of them (`mut_gc_total_wipe_unguarded` unswept (no registered leg yet)). `--pool-drained`
+    /// an unnamed oci blob, an orphan layer and an index entry, a run deletes none of them (red under `mut_gc_total_wipe_unguarded`). `--pool-drained`
     /// for that pool (its register still empty) is the exit: the same run then reclaims the pack and the blob. A drained pool that has a head is
     /// not drained (the listing decides): see the next test.
     #[tokio::test]
@@ -4360,7 +4360,7 @@ mod tests {
     }
 
     /// The marker blocks the delete at grace ZERO, and goes once the manifest naming the pack is published (the claim step's own wait on a
-    /// marker; `delete_decision`'s second-line marker check is `mut_delete_ignores_marker`'s, unswept (no registered leg yet) `test_the_delete_decision_needs_every_condition`).
+    /// marker; `delete_decision`'s second-line marker check is red under `mut_delete_ignores_marker` in `test_the_delete_decision_needs_every_condition`).
     #[tokio::test]
     async fn test_a_pending_publish_marker_blocks_the_delete_until_its_manifest_is_published() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -4610,7 +4610,7 @@ mod tests {
 
     /// A pack the bulk DELETE does not confirm gone stays in the store, is counted (`pack_deletes_failed`) and is not reported as deleted, and
     /// its own claim STAYS (`claims_kept`): a request that may still land must not free the key, so a writer of the same bytes gets a fresh id.
-    /// The pack that did go is deleted in the same batch and its claim is removed. The next pass reclaims the stayed pack. unswept (no registered leg yet)
+    /// The pack that did go is deleted in the same batch and its claim is removed. The next pass reclaims the stayed pack. red under
     /// `mut_clear_claim_after_failed_delete` (kernel mutant; the real kernel is called here).
     #[tokio::test]
     async fn test_a_pack_the_bulk_delete_did_not_confirm_keeps_its_claim_and_is_reclaimed_next_pass() {
@@ -4651,7 +4651,7 @@ mod tests {
     }
 
     /// A claim of an earlier pass is removed only when its pack is gone AND its pass is over (`gc_liveness::stale_claim_reapable`): a claim on a
-    /// pack that stands stays however old, and a claim on a gone pack stays while its pass may still act. unswept (no registered leg yet)
+    /// pack that stands stays however old, and a claim on a gone pack stays while its pass may still act. red under
     /// `mut_reap_claim_pack_present` and `mut_reap_claim_unexpired`.
     #[tokio::test]
     async fn test_an_earlier_passs_claim_goes_only_with_its_pack_gone_and_its_pass_over() {
@@ -4867,7 +4867,7 @@ mod tests {
 
     /// A bless that crashed mid-scratch (its markers pending in a store that died with it, no manifest, no head) pins its pack until the collector
     /// decides its bless is dead: its token (`now_ms << 16 | n`) is older than `SCRATCH_MARKER_TTL_MS` + `REAP_MARGIN_MS`. A younger one (a live
-    /// bless) keeps blocking. unswept (no registered leg yet) `mut_scratch_reclaim_unexpired` (a live bless's marker is reclaimed) and `mut_scratch_marker_reclaimable`.
+    /// bless) keeps blocking. red under `mut_scratch_reclaim_unexpired` (a live bless's marker is reclaimed) and `mut_scratch_marker_reclaimable`.
     #[tokio::test]
     async fn a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -5106,7 +5106,7 @@ mod tests {
 
     /// BUG 31b: the abandon dropped the base's bless claim (`bases/{base}`, `If-Match`) without reading the bless's own lease
     /// `{db}/bless-lease/bases/{base}`, so a bless inside its lease lost its claim. A live bless lease now refuses the abandon before any delete;
-    /// once it is past by the margin the claim goes. unswept (no registered leg yet) `mut_abandon_skips_bless_lease` and `mut_quiet_skips_bless`.
+    /// once it is past by the margin the claim goes. red under `mut_abandon_skips_bless_lease` and `mut_quiet_skips_bless`.
     #[tokio::test]
     async fn bug_repro_abandon_refuses_while_the_bless_lease_stands() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -5156,7 +5156,7 @@ mod tests {
     }
 
     /// The abandon's check is repeated before every group of deletes: a collector that takes its lease AFTER the first read (here, while the base's
-    /// claim is being dropped) stops the abandon before the next group, and that group's markers stay. unswept (no registered leg yet) `mut_abandon_ignores_lease`
+    /// claim is being dropped) stops the abandon before the next group, and that group's markers stay. red under `mut_abandon_ignores_lease`
     /// (the licence is minted whatever the leases say).
     #[tokio::test]
     async fn an_abandon_stops_when_a_collector_takes_its_lease_between_groups() {
@@ -5456,7 +5456,7 @@ mod tests {
     }
 
     /// The delete decision on the real kernel: only with the own claim standing, no blocking marker, no root naming the pack and a complete
-    /// scan; unswept (no registered leg yet) `mut_delete_without_claim`, `mut_delete_ignores_marker`, `mut_delete_ignores_snapshots`, `mut_g4_skip_unreadable`.
+    /// scan; red under `mut_delete_without_claim`, `mut_delete_ignores_marker`, `mut_delete_ignores_snapshots`, `mut_g4_skip_unreadable`.
     /// A claim is removable only by its owner: red under `mut_drops_older_claim`.
     #[test]
     fn test_the_delete_decision_needs_every_condition() {
@@ -5588,7 +5588,7 @@ mod tests {
     }
 
     /// The pass that deletes a volume's last pack leaves its lease; nothing of that pass deletes it (review B1: another pass may have
-    /// taken it since), and the next pass counts it while it waits. unswept (no registered leg yet) `mut_reap_unexpired`.
+    /// taken it since), and the next pass counts it while it waits. red under `mut_reap_unexpired`.
     #[tokio::test]
     async fn test_a_lease_a_pass_took_is_left_to_expire() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
@@ -5679,14 +5679,14 @@ mod tests {
         );
     }
 
-    /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; unswept (no registered leg yet) `mut_never_claims`.
+    /// Liveness on the real kernel: an unnamed, unblocked pack whose grace elapsed is claimed; red under `mut_never_claims`.
     #[test]
     fn test_an_unnamed_pack_is_claimed() {
         assert_eq!(gc_liveness::gc_action(false, false, true, false, true, true), GcAction::Claim);
     }
 
     /// NEW-14: a layer a layered bless reused is not deleted before its image descriptor is written (the bless's marker stands), and a
-    /// layer the collector claimed makes the bless retry; unswept (no registered leg yet) `mut_delete_ignores_marker` and `mut_g1_today`.
+    /// layer the collector claimed makes the bless retry; red under `mut_delete_ignores_marker` and `mut_g1_today`.
     #[tokio::test]
     async fn test_new14_a_reused_layer_survives_until_its_descriptor_is_written() {
         use crate::oci::layer_store::{hold_layer_for_publish, layer_base_path, layer_claim_key, put_image_descriptor, release_layers, ImageDescriptor};
@@ -5776,7 +5776,7 @@ mod tests {
         assert!(!state.dead_packs.contains_key(&pack_key(0, pack)), "a snapshot-kept pack's old mark is void");
     }
 
-    /// G-4: a manifest that cannot be read keeps every pack of the prefix; unswept (no registered leg yet) `mut_g4_skip_unreadable`.
+    /// G-4: a manifest that cannot be read keeps every pack of the prefix; red under `mut_g4_skip_unreadable`.
     #[tokio::test]
     async fn test_g4_a_manifest_that_cannot_be_read_keeps_every_pack() {
         let faulty = Arc::new(FaultyGetStore::new());
@@ -5795,7 +5795,7 @@ mod tests {
         assert!(list_all_packs(&cs).await.unwrap().contains(&(0, pack)));
     }
 
-    /// G-3, the scan order: the pass reads every snapshot before any manifest; unswept (no registered leg yet) `mut_g3_manifests_first`.
+    /// G-3, the scan order: the pass reads every snapshot before any manifest; red under `mut_g3_manifests_first`.
     #[tokio::test]
     async fn test_g3_a_pass_reads_the_snapshots_before_the_manifests() {
         use gc_liveness::Root;
@@ -6185,7 +6185,7 @@ mod tests {
 
     /// The collector sweeps an index entry whose manifest is gone (the old delete order, then a crash: a purge lists manifests, so it never
     /// finds the entry) and keeps one whose manifest exists, one it cannot read or that does not name its own key, and one inside the grace
-    /// period; a dry run and an empty budget delete nothing; a second pass finds nothing. unswept (no registered leg yet) `mut_sweep_ignores_manifest`,
+    /// period; a dry run and an empty budget delete nothing; a second pass finds nothing. red under `mut_sweep_ignores_manifest`,
     /// `mut_sweep_deletes_unknown` and `mut_sweep_ignores_age`.
     #[tokio::test]
     async fn test_the_gc_sweeps_an_orphaned_snapshot_index_entry_and_keeps_a_live_one() {

@@ -3,7 +3,7 @@
 //!
 //! Every decision of the pass (`scan_after`, `record_begins`, `record_stands`, `gc_action`, `delete_decision`) is a call into `glidefs_kernels`, the
 //! functions `cli::gc` runs. Each scenario is green with the real kernels; the order production does not have (a cut without its head's flush lock) fails
-//! the scenario, and the old scan order under `--features glidefs-kernels/mut_scan_heads_last` is kernel-side only (the kernels tests, `tests/gc_mutants.rs`).
+//! the scenario, and the old scan order under `--features glidefs-kernels/mut_scan_heads_last` is red in the kernels tests (`kernels/tests/gc_scan.rs`, leg `kernels`) and in Verus, not in this model (`tests/gc_mutants.rs`).
 //! What this model leaves to others: a snapshot is removed only by the `p/` pass, whose removal waits for every record open when it first saw the
 //! snapshot tombed (`gc_pass::snap_f`; `glidefs/src/cli/gc/pass_tests.rs`: `a_snapshot_waits_for_a_chunks_pass_record`), so no snapshot vanishes
 //! while a pass stands on it: the model removes none.

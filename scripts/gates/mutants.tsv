@@ -551,7 +551,7 @@ mut_head_fmt_unchecked	y	glidefs:a_head_of_another_fmt_is_refused_loudly_and_cou
 mut_tag_unconditional	-	glidefs:a_fenced_holders_tag_is_refused_409_and_writes_nothing	-
 mut_promote_trailer_source_inc_zero	y	glidefs:a_promoted_base_names_the_snapshot_it_was_read_from+models:a_promoted_base_names_the_snapshot_it_was_read_from	-
 mut_promote_trailer_source_ignores_move	y	kernels	-
-mut_scan_heads_last	y	kernels+models:scenario_a_hop_chain_through_snapshots_is_found_by_the_scan_order	-
+mut_scan_heads_last	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_lease_corrupt_is_expired	-	glidefs:acquire_refuses_a_corrupt_lease_and_writes_nothing	#408 review (d)
 mut_gc_prefix_failure_aborts_run	-	glidefs:a_corrupt_lease_on_one_prefix_fails_that_prefix_and_the_others_collect	#408 review (c)
