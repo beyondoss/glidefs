@@ -1,6 +1,6 @@
 # file<TAB>count of unsafe sites without a SAFETY comment; only shrinks (gate-unsafe.py)
 bench/src/benchmark.rs	1
-glidefs/examples/repro_2mib_abort.rs	7
+glidefs/examples/repro_2mib_abort.rs	6
 glidefs/src/bin/block_churn_measure.rs	1
 glidefs/src/bin/compress_probe.rs	1
 glidefs/src/bin/dedup_measure.rs	1
