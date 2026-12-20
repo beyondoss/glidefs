@@ -58,15 +58,16 @@ struct TestProfile {
     p999_stall_ms: u64,
 }
 
-#[allow(dead_code)]
 /// How long a predecessor may take to exit after SIGHUP before the test calls it hung.
 /// The handoff may wait up to 30 s to fence the export set and up to 30 s more for an
 /// admitted flush cycle to finish (`EXPORT_SET_FENCE_WAIT`, `CUT_WAIT`); on a loaded CI
 /// runner the flush cycle alone took 30 s (v0.11.1 tag, Kernel Devices user-copy), which a
 /// 30 s budget failed although the handoff was correct. Two minutes covers both waits with
-/// room for the cutover; a predecessor still alive past it is stuck.
+/// room for the cutover. It does not cover the product's whole READY wait (`ready_wait`,
+/// 180 s): this test's successor opens one 1 GiB export, so a READY that late means it is stuck.
 const PREDECESSOR_EXIT_DEADLINE: Duration = Duration::from_secs(120);
 
+#[allow(dead_code)]
 const PR_PROFILE: TestProfile = TestProfile {
     name: "per-pr",
     device_count: 1,
