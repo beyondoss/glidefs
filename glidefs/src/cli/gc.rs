@@ -913,6 +913,18 @@ fn digest_hex(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
+/// Whether a claim or delete of the layer or blob `what` may start under a lease that expires at `expires_ms` (`gc_liveness::may_act`, the pack path's
+/// fence): a pass that has run past its lease takes the lease's end as its own and leaves the rest to the next pass, counted and logged, never silently.
+/// Red under `mut_layer_blob_unfenced` (the pass never re-checks: a lease another collector may already hold is still acted on).
+fn lease_window_open(expires_ms: u64, stats: &mut GcStats, kind: &str, what: &str) -> bool {
+    if cfg!(feature = "mut_layer_blob_unfenced") || gc_liveness::may_act(now_ms(), expires_ms) {
+        return true;
+    }
+    stats.claims_expired += 1;
+    warn!(kind, what, "claim or delete skipped: the collector lease would expire first");
+    false
+}
+
 /// Reconcile the global `layers/` pool: a layer is live iff some `images/*`
 /// descriptor references its digest. Unreferenced layers are marked dead and,
 /// after the grace period, their whole subtree is deleted.
@@ -930,7 +942,8 @@ async fn reconcile_layers(
     dry_run: bool,
 ) -> Result<(GcStateDelta, GcStats)> {
     let lease_key = format!("{}/gc.layers.lease", db_path.trim_end_matches('/'));
-    let token = if dry_run { 0 } else { acquire_lease(object_store, &lease_key, now_ms()).await?.0 };
+    // The lease's expiry fences every claim and delete below (`lease_window_open`, as the pack path's `may_act`): a pass that runs past it leaves the rest.
+    let (token, expires_ms) = if dry_run { (0, 0) } else { acquire_lease(object_store, &lease_key, now_ms()).await? };
     let live = collect_referenced_layers(object_store, db_path).await?;
     let present = list_layer_digests(object_store, db_path).await?;
 
@@ -969,6 +982,9 @@ async fn reconcile_layers(
                 delta.deleted_layers.push(digest.clone());
                 continue;
             }
+            if !lease_window_open(expires_ms, &mut stats, "layer", &digest) {
+                continue;
+            }
             // Claim (own key), list the pending-publish markers, read the descriptors again, and only then delete: a bless that reused
             // the layer after our first read has its marker down (and lists the claims after it); one that wrote its descriptor and
             // removed its marker before our listing is seen by the second read (`gc_liveness::delete_decision`, the pack path's own).
@@ -992,7 +1008,9 @@ async fn reconcile_layers(
             let markers_prefix = ObjectPath::from(format!("{}/layer-pending/{}", db_path.trim_end_matches('/'), digest));
             let blocking = object_store.list(Some(&markers_prefix)).next().await.is_some();
             let live_now = collect_referenced_layers(object_store, db_path).await?.contains(&digest);
-            if let Some(go) = Reclaim::layer(digest.clone(), own_claim, blocking, live_now, false, true) {
+            // The delete starts only inside the lease too: a claim made late is released, the layer stays for the next pass.
+            let go = Reclaim::layer(digest.clone(), own_claim, blocking, live_now, false, true).filter(|_| lease_window_open(expires_ms, &mut stats, "layer", &digest));
+            if let Some(go) = go {
                 let deleted = delete_layer_subtree(object_store, db_path, &go).await?;
                 info!(layer = %digest, objects = deleted, "deleted orphaned layer");
                 stats.layers_deleted += 1;
@@ -1270,26 +1288,37 @@ pub(crate) async fn abandon_bless_markers(store: &Arc<dyn object_store::ObjectSt
 /// or not expired by the margin. The leases are those of EVERY collector whose claims or markers the abandon deletes: each prefix's pack
 /// collector (`{prefix}/gc.lease`) and blob collector (`{prefix}/gc.oci.lease`), and the layer collector's (`{db}/gc.layers.lease`, one per db:
 /// the layer sweep holds no `gc.lease`, so reading only those left a live layer collector's claim deletable, BUG 30).
-async fn quiet_now(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, prefixes: &[String]) -> Result<Quiet> {
-    let mut keys: Vec<String> = Vec::new();
+async fn quiet_now(store: &Arc<dyn object_store::ObjectStore>, db_path: &str, base: &str, prefixes: &[String]) -> Result<Quiet> {
+    // The one table of lease keys the abandon depends on, by kind: `LeaseSet` has a field per kind, so a kind left out does not compile.
+    let db = db_path.trim_end_matches('/');
+    let mut pack = Vec::new();
+    let mut blob = Vec::new();
     for prefix in prefixes {
-        keys.push(format!("{prefix}/gc.lease"));
-        if !cfg!(feature = "mut_abandon_skips_blob_and_layer_leases") {
-            keys.push(format!("{prefix}/gc.oci.lease"));
-        }
+        pack.push(format!("{prefix}/gc.lease"));
+        blob.push(format!("{prefix}/gc.oci.lease"));
     }
-    if !cfg!(feature = "mut_abandon_skips_blob_and_layer_leases") {
-        keys.push(format!("{}/gc.layers.lease", db_path.trim_end_matches('/')));
-    }
-    let mut leases = Vec::new();
+    let layer = vec![format!("{db}/gc.layers.lease")];
+    // The bless's own fence lease (`bless.rs`, `lease::install_scratch_token`): a bless inside its lease holds the claim this abandon drops.
+    let bless = vec![format!("{db_path}/bless-lease/bases/{base}")];
+    let pack = read_lease_expiries(store, pack).await?;
+    // BUG 30's mutant leaves the blob and layer kinds unread.
+    let blob = if cfg!(feature = "mut_abandon_skips_blob_and_layer_leases") { Vec::new() } else { read_lease_expiries(store, blob).await? };
+    let layer = if cfg!(feature = "mut_abandon_skips_blob_and_layer_leases") { Vec::new() } else { read_lease_expiries(store, layer).await? };
+    let bless = if cfg!(feature = "mut_abandon_skips_bless_lease") { Vec::new() } else { read_lease_expiries(store, bless).await? };
+    Quiet::after_leases(gc_liveness::LeaseSet { pack: &pack, blob: &blob, layer: &layer, bless: &bless }, now_ms()).ok_or_else(|| anyhow::anyhow!("a collector or bless lease has not expired: a pass may still act on it, so nothing more was abandoned; rerun after it has (its expiry plus {} s)", gc_liveness::REAP_MARGIN_MS / 1000))
+}
+
+/// The expiry of each lease in `keys` that exists: `Err` when one is unreadable or corrupt (the abandon needs to know no collector or bless runs).
+async fn read_lease_expiries(store: &Arc<dyn object_store::ObjectStore>, keys: Vec<String>) -> Result<Vec<u64>> {
+    let mut out = Vec::new();
     for key in keys {
         match store.get(&ObjectPath::from(key.clone())).await {
-            Ok(r) => leases.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the collector lease {key} is corrupt: nothing more was abandoned (delete it once no collector runs)"))?.1),
+            Ok(r) => out.push(crate::block::lease::parse_lease(&r.bytes().await?).with_context(|| format!("the lease {key} is corrupt: nothing more was abandoned (delete it once no collector or bless runs)"))?.1),
             Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e).with_context(|| format!("cannot read the collector lease {key}: the abandon needs to know no collector runs")),
+            Err(e) => return Err(e).with_context(|| format!("cannot read the lease {key}: the abandon needs to know no collector or bless runs")),
         }
     }
-    Quiet::after_leases(&leases, now_ms()).ok_or_else(|| anyhow::anyhow!("a collector lease has not expired: a pass may still act on it, so nothing more was abandoned; rerun after it has (its expiry plus {} s)", gc_liveness::REAP_MARGIN_MS / 1000))
+    Ok(out)
 }
 
 /// Delete `keys` under the [`Quiet`] licence just minted for them; each delete's error is the call's.
@@ -1328,7 +1357,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
             }
         }
         drop(stream);
-        let quiet = quiet_now(store, db_path, prefixes).await?;
+        let quiet = quiet_now(store, db_path, base, prefixes).await?;
         removed += delete_quiet(store, keys, &quiet).await?;
     }
     for prefix in prefixes {
@@ -1344,7 +1373,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
             }
         }
         drop(stream);
-        let quiet = quiet_now(store, db_path, prefixes).await?;
+        let quiet = quiet_now(store, db_path, base, prefixes).await?;
         removed += delete_quiet(store, marks, &quiet).await?;
         let chunks = ObjectPath::from(format!("{}/chunks/", prefix));
         let mut stream = store.list(Some(&chunks));
@@ -1356,7 +1385,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
         if let Some((bytes, _)) = cs.get_bless_slot(&format!("bases/{base}")).await?
             && let Some(token) = crate::block::base_trailer::claim_token(&bytes)
         {
-            let quiet = quiet_now(store, db_path, prefixes).await?;
+            let quiet = quiet_now(store, db_path, base, prefixes).await?;
             if drop_claim_quiet(&cs, &format!("bases/{base}"), token, &quiet).await? {
                 removed += 1;
             } else {
@@ -1374,7 +1403,7 @@ async fn abandon_markers(store: &Arc<dyn object_store::ObjectStore>, db_path: &s
             }
         }
         drop(stream);
-        let quiet = quiet_now(store, db_path, prefixes).await?;
+        let quiet = quiet_now(store, db_path, base, prefixes).await?;
         removed += delete_quiet(store, keys, &quiet).await?;
     }
     Ok((removed, left))
@@ -1569,9 +1598,12 @@ async fn reconcile_oci_blobs(
     }
 
     // Claim (own key), list the markers, read the manifests again, and only then delete (`gc_liveness::delete_decision`).
-    let token = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/')), now_ms()).await?.0;
+    let (token, expires_ms) = acquire_lease(store, &format!("{}/gc.oci.lease", base.trim_end_matches('/')), now_ms()).await?;
     let mut claimed: Vec<(String, bool, bool)> = Vec::new();
     for hex in to_claim {
+        if !lease_window_open(expires_ms, &mut stats, "oci blob", &hex) {
+            continue;
+        }
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
         let own_claim = match put_claim(store, &claim_path, token, if cfg!(feature = "mut_gc_claim_plain_put") { object_store::PutMode::Overwrite } else { object_store::PutMode::Create }).await {
             ClaimEnd::Held => true,
@@ -1595,7 +1627,7 @@ async fn reconcile_oci_blobs(
     for (hex, own_claim, blocking) in claimed {
         let named_now = blob_named(&second, hex.as_bytes());
         let claim_path = ObjectPath::from(blob_pool::blob_claim_key(&oci_base, &hex, token));
-        let deleted = if blob_delete(own_claim, blocking, named_now, complete2) == FinalAction::Delete {
+        let deleted = if blob_delete(own_claim, blocking, named_now, complete2) == FinalAction::Delete && lease_window_open(expires_ms, &mut stats, "oci blob", &hex) {
             match store.delete(&ObjectPath::from(blob_pool::blob_key(&oci_base, &hex))).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => true,
                 Err(e) => {
@@ -5070,6 +5102,57 @@ mod tests {
         }
         abandon_bless_markers(&s3, "test", "img", &cd).await.unwrap();
         assert!(s3.head(&claim).await.is_err(), "once every lease is past, the abandoned claim goes");
+    }
+
+    /// BUG 31b: the abandon dropped the base's bless claim (`bases/{base}`, `If-Match`) without reading the bless's own lease
+    /// `{db}/bless-lease/bases/{base}`, so a bless inside its lease lost its claim. A live bless lease now refuses the abandon before any delete;
+    /// once it is past by the margin the claim goes. Red under `mut_abandon_skips_bless_lease` and `mut_quiet_skips_bless`.
+    #[tokio::test]
+    async fn bug_repro_abandon_refuses_while_the_bless_lease_stands() {
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let cd = crate::block::content_store::test_cond_delete(&s3);
+        let cs = ContentStore::new(Arc::clone(&s3), "test/exports/vm1", Arc::clone(&cd));
+        cs.claim_base("bases/x", ((now_ms() - 60_000) << 16) | 1).await.unwrap();
+        let lease = ObjectPath::from("test/bless-lease/bases/x");
+        s3.put(&lease, format!("9 {}", now_ms() + 600_000).into()).await.unwrap();
+        let err = abandon_bless_markers(&s3, "test", "x", &cd).await.expect_err("a live bless lease refuses the abandon");
+        assert!(err.to_string().contains("lease has not expired"), "{err:#}");
+        assert!(cs.get_bless_slot("bases/x").await.unwrap().is_some(), "the live bless kept its claim");
+        s3.put(&lease, format!("9 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1).into()).await.unwrap();
+        assert_eq!(abandon_bless_markers(&s3, "test", "x", &cd).await.unwrap(), (1, 0), "past the margin, the claim goes");
+    }
+
+    /// BUG 31: the layer and blob passes took their lease once and never re-checked its expiry, so a pass running past it kept claiming and
+    /// deleting after another collector could hold the lease. With a lease that cannot cover a step each pass now claims and deletes nothing, counts it
+    /// (`claims_expired`) and leaves the layer and blob for the next pass, which (lease covering a step) reclaims them. Red under `mut_layer_blob_unfenced`.
+    #[tokio::test]
+    async fn bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry() {
+        use crate::oci::layer_store::layer_base_path;
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let db = "test";
+        let layer = format!("sha256:{}", "dd".repeat(32));
+        s3.put(&ObjectPath::from(format!("{}/m", layer_base_path(db, &layer))), object_store::PutPayload::from_static(b"x")).await.unwrap();
+        let blob = ObjectPath::from(crate::oci::blob_pool::blob_key("test/exports/pfx/oci", "orphan"));
+        s3.put(&blob, object_store::PutPayload::from_static(b"1")).await.unwrap();
+        let mut state = GcState::default();
+        state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
+        let budget = AtomicUsize::new(100);
+        LEASE_TTL_OVERRIDE_MS.with(|c| c.set(Some(1000)));
+        let layers = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await;
+        let blobs = reconcile_oci_blobs(&s3, "test/exports/pfx", &GcState::default(), Duration::ZERO, &budget, false).await;
+        LEASE_TTL_OVERRIDE_MS.with(|c| c.set(None));
+        let (delta, stats) = layers.unwrap();
+        assert_eq!((stats.layers_deleted, stats.claims_expired), (0, 1), "the layer pass left the layer: its lease could not cover a step");
+        assert!(delta.deleted_layers.is_empty());
+        assert!(s3.head(&ObjectPath::from(format!("{}/m", layer_base_path(db, &layer)))).await.is_ok(), "the layer stays");
+        let (delta, stats) = blobs.unwrap();
+        assert_eq!((stats.oci_blobs_deleted, stats.claims_expired), (0, 1), "the blob pass left the blob");
+        assert!(delta.deleted_layers.is_empty());
+        assert!(s3.head(&blob).await.is_ok(), "the blob stays");
+        let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false).await.unwrap();
+        assert_eq!((stats.layers_deleted, stats.claims_expired), (1, 0), "the next pass, its lease covering a step, reclaims the layer");
+        let (_, stats) = reconcile_oci_blobs(&s3, "test/exports/pfx", &GcState::default(), Duration::ZERO, &budget, false).await.unwrap();
+        assert_eq!((stats.oci_blobs_deleted, stats.claims_expired), (1, 0), "and the blob");
     }
 
     /// The abandon's check is repeated before every group of deletes: a collector that takes its lease AFTER the first read (here, while the base's

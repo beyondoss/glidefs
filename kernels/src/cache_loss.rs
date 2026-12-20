@@ -429,7 +429,7 @@ proof fn lemma_no_marking_write_keeps_the_rank_at_zero(h: Head, evs: Seq<TEv>)
 /// WHY NO STRICTLY FALLING STATE RANK: `mark_rank(head)` is `1` while a mark stands and `0` otherwise, and a write BEFORE the clear can RAISE it (a
 /// foreign attach `Seize`s with `mark != 0`, [`sets_a_mark`]; DRAIN-DELIVERED allows it, it asks only that the clear arrive and no write supersede the
 /// writer). So `mark_rank` is not monotone per step before the clear, and the induction here is not on it. The measure that carries it is the remaining
-/// sequence, `decreases evs.len()`, well-founded because the axiom makes the pre-clear prefix finite: each pre-clear step consumes one event (and
+/// sequence, `decreases evs.len()`, well-founded because a `Seq` is always finite (each step drops one event); the axiom's part is not termination but that the clear IS in the sequence, so the induction reaches the clear's case: each pre-clear step consumes one event (and
 /// leaves the writer standing, `lemma_a_standing_writer_survives_a_write`), the clear lowers `mark_rank` to `0`
 /// (`lemma_a_standing_writers_clear_lowers_the_rank`, derived from the kernel's own `Clear`), and past it the rank is held at `0` by
 /// `lemma_no_marking_write_keeps_the_rank_at_zero` (`decreases evs.len()` again). Read as a lexicographic pair (phase: before / at-or-after the clear,

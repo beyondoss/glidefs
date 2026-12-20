@@ -449,7 +449,16 @@ impl HandoffCoordinator {
     /// ALIVE.
     /// Reopen every gate: a cut gate reopens only when `successor_quiet` (the kernel's `abort_quiet`: PREDS_DEAD was not sent, or the successor
     /// was reaped). Called only when `handoff_phase::gate_after` says to open them.
+    ///
+    /// A successor's held gates (`hold_gates`) are never reopened here, whatever the predecessor path says (`handoff_phase::pred_reopens`, the same
+    /// decision as [`Self::reopen_caches`]): they reopen only through [`Self::reopen_caches_after_commit`]. A call that finds them held is a bug of the
+    /// caller and is logged at error.
     pub async fn unfreeze_all(&self, successor_quiet: bool) {
+        let held = self.successor_gates_held.load(std::sync::atomic::Ordering::Acquire);
+        if !pred_reopens(Ended::Aborted, held) && !cfg!(feature = "mut_unfreeze_all_ignores_held") {
+            error!("the predecessor path asked to unfreeze while a successor's gates are held: they stay held until COMMIT's go-ahead");
+            return;
+        }
         let states: Vec<(Arc<BlockHandler>, Arc<WriteCache<Active>>)> = self
             .router
             .exports_map()
@@ -753,9 +762,6 @@ mod tests {
         assert!(router.get_handler("removed").await.is_none());
     }
 
-    /// The successor warmed {kept, gone, grown@0.01}; the predecessor now lists
-    /// {kept, grown@0.02, born}. Adopting must leave exactly that set, at those
-    /// sizes, and report an export it cannot warm instead of skipping it.
     /// A successor's held flush gates are reopened only through the go-ahead: the predecessor path (`reopen_caches`), whatever its `Ended` verdict, leaves
     /// them held while `hold_gates` stands, and `reopen_caches_after_commit` (taking the `CommitGoAhead`) reopens them. Red under
     /// `mut_h_held_pred_reopens` (the held flag is ignored).
@@ -781,6 +787,32 @@ mod tests {
         assert_eq!(cache.handoff_phase(), HandoffPhase::Idle, "no held successor gate: an aborted handoff reopens");
     }
 
+    /// `unfreeze_all` (every predecessor abort path: `predecessor.rs` freeze failure, serve and revive) reopens nothing while a successor's gates are held,
+    /// for either `successor_quiet`; once COMMIT's go-ahead reopens them and nothing is held it reopens again. Red under `mut_unfreeze_all_ignores_held`.
+    #[tokio::test]
+    async fn unfreeze_all_leaves_a_held_successor_gate_held() {
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
+        router.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        let coord = HandoffCoordinator::new(Arc::clone(&router));
+        let cache = Arc::clone(&router.exports_map().get("vol").unwrap().value().cache);
+        let _held = coord.hold_gates();
+        coord.set_all_caches_phase(HandoffPhase::Cutover).await;
+        for quiet in [true, false] {
+            coord.unfreeze_all(quiet).await;
+            assert_eq!(cache.handoff_phase(), HandoffPhase::Cutover, "quiet={quiet}: unfreeze_all left the successor's held gate held");
+        }
+        let go = coord.release_gates(true).expect("COMMIT arrived");
+        coord.reopen_caches_after_commit(&go).await;
+        assert_eq!(cache.handoff_phase(), HandoffPhase::Idle, "the go-ahead reopens it");
+        coord.set_all_caches_phase(HandoffPhase::Cutover).await;
+        coord.unfreeze_all(true).await;
+        assert_eq!(cache.handoff_phase(), HandoffPhase::Idle, "nothing held: the abort path reopens");
+    }
+
+    /// The successor warmed {kept, gone, grown@0.01}; the predecessor now lists
+    /// {kept, grown@0.02, born}. Adopting must leave exactly that set, at those
+    /// sizes, and report an export it cannot warm instead of skipping it.
     #[tokio::test]
     async fn adopt_snapshot_matches_the_listed_set() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
