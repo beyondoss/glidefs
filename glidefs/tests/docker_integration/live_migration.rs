@@ -22,12 +22,13 @@ transport_test! {
 
         server_a.snapshot_export("vm1").await;
 
-        // --- Server B: fork "vm1" as readonly from source manifest ---
-        // Same db_path so server B can see server A's manifests and packs in S3.
+        // --- Server B: fork "vm1" as readonly from source manifest, under its own name ---
+        // Same db_path so server B can see server A's manifests and packs in S3. Server A is still attached and holds "vm1"'s writer mark, so the
+        // fork is its own head: a fresh cache over a live holder's head is refused `CacheLost` by design (bug 22), and a fork never was that head.
         let server_b = TestServer::start(Arc::clone(&ctx.object_store), "mig-a", transport).await;
-        server_b.fork_export_readonly("vm1", "vm1", 0.01).await;
+        server_b.fork_export_readonly("vm1-fork", "vm1", 0.01).await;
 
-        let mut client_b = server_b.connect("vm1").await;
+        let mut client_b = server_b.connect("vm1-fork").await;
 
         // Verify all 4 blocks read back correctly on Server B
         let patterns: &[u8] = &[0xAA, 0xBB, 0xCC, 0xDD];
@@ -48,11 +49,11 @@ transport_test! {
         assert_ne!(err_code, 0, "write to readonly fork should return non-zero error code");
 
         // Promote the fork to read-write
-        server_b.promote_export("vm1").await;
+        server_b.promote_export("vm1-fork").await;
 
         // Reconnect after promote (the old connection may still see old state)
         client_b.disconnect().await.unwrap();
-        let mut client_b = server_b.connect("vm1").await;
+        let mut client_b = server_b.connect("vm1-fork").await;
 
         // Write new data to block 4
         client_b.write(4 * BLOCK_SIZE as u64, &vec![0xEE; BLOCK_SIZE]).await.unwrap();

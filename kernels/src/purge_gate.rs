@@ -32,6 +32,7 @@ pub open spec fn grammar_key_spec(db: Seq<u8>, key: Seq<u8>) -> Seq<u8> {
 }
 
 /// The one normalization of a key to the bytes the grammar reads ([`grammar_key_spec`]); [`PurgeTarget::admit`] and [`purge_refusal`] both go through it.
+#[allow(clippy::len_zero)] // verus! exec code: the form Verus verifies
 pub fn grammar_key(db: &[u8], key: &[u8]) -> (r: Vec<u8>)
     ensures
         r@ == grammar_key_spec(db@, key@),
@@ -114,6 +115,7 @@ impl PurgeTarget {
 
     /// The target for `key` when the grammar allows it under the database prefix `db`. The bytes the grammar judges are DERIVED from `key` here
     /// ([`grammar_key`]), not passed in: a caller cannot name an allowed key and be licensed for another.
+    #[allow(clippy::redundant_as_str)] // verus! exec code: Verus knows `String::as_str`, not the deref
     pub fn admit(db: &str, key: String) -> (r: Option<PurgeTarget>)
         ensures
             r.is_some() == crate::key_grammar::purge_allowed_spec(db.spec_bytes(), grammar_key_spec(db.spec_bytes(), vstd::utf8::encode_utf8(key@))),
@@ -125,6 +127,7 @@ impl PurgeTarget {
 
     /// The target for `key` when the grammar reads it as an owner marker or an index entry of one incarnation (`p`: the pool prefix, `d`: the database
     /// prefix). The grammar reads `key`'s own bytes: there is no second argument to disagree with it.
+    #[allow(clippy::redundant_as_str)] // verus! exec code: Verus knows `String::as_str`, not the deref
     pub fn admit_in(p: &str, d: &str, key: String) -> (r: Option<PurgeTarget>)
         ensures
             r.is_some() == crate::key_grammar::purge_inc_scope(crate::key_grammar::key_of(p.spec_bytes(), d.spec_bytes(), vstd::utf8::encode_utf8(key@)).fam),

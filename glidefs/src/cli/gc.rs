@@ -3581,6 +3581,11 @@ mod tests {
         // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
         hold_blob(&s3, oci, "layer", "crashed", crate::oci::blob_pool::fresh_owner(), 1).await.unwrap();
+        // The passes above are over: the leases they left are the ones an operator waits out (`an_abandon_refuses_while_a_collector_lease_stands`
+        // is the refusal while one stands), so the abandon runs on a pool whose collectors have expired.
+        let past = format!("7 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1);
+        let leases: Vec<ObjectPath> = s3.list(None).filter_map(|m| async move { m.ok().map(|m| m.location).filter(|l| l.as_ref().ends_with(".lease")) }).collect().await;
+        for l in leases { s3.put(&l, past.clone().into()).await.unwrap(); }
         assert_eq!(abandon_bless_markers(&s3, "test", "crashed", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
         assert!(crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().is_empty());
     }

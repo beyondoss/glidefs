@@ -57,6 +57,7 @@ pub open spec fn retired_licensed_spec(class: DirClass, seen: Seen) -> bool {
 /// Whether a directory of `class`, that a `stat` found as `seen`, is removed: only a retired one that is there. An absent directory is done (nothing to
 /// remove) and an unknown one is the shell's error, so neither licenses a remove.
 #[cfg(not(any(feature = "mut_retired_dirs_include_live", feature = "mut_retired_dir_unseen")))]
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn retired_licensed(class: DirClass, seen: Seen) -> (r: bool)
     ensures
         r == retired_licensed_spec(class, seen),
@@ -203,6 +204,7 @@ pub open spec fn probe_licensed_spec(seen: Seen) -> bool {
 /// Whether the readiness probe writes and removes the file a `stat` found as `seen`: only where nothing is, so it never overwrites or removes a file it did
 /// not create.
 #[cfg(not(feature = "mut_probe_overwrites"))]
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn probe_licensed(seen: Seen) -> (r: bool)
     ensures
         r == probe_licensed_spec(seen),

@@ -321,7 +321,7 @@ pub fn commit_wait(arrived: bool) -> (r: CommitWait)
 /// ([`serve_token`]). The fns that open the successor's serving path (`HandoffCoordinator::reopen_caches_after_commit`, the caches' flush gates)
 /// take one, so no path serves before the wait for COMMIT ended in [`CommitWait::Serve`].
 pub struct CommitGoAhead {
-    served: (),
+    _served: (),
 }
 
 /// The successor's gate after the wait for COMMIT, from the go-ahead [`serve_token`] minted for the wait's verdict: `succ_release` with
@@ -340,7 +340,7 @@ pub fn serve_token(v: CommitWait) -> (r: Option<CommitGoAhead>)
         r is Some <==> v is Serve,
 {
     match v {
-        CommitWait::Serve => Some(CommitGoAhead { served: () }),
+        CommitWait::Serve => Some(CommitGoAhead { _served: () }),
         CommitWait::FailLoud => None,
     }
 }

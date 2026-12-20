@@ -37,6 +37,7 @@ pub open spec fn removes_spec(held: Held, kind: Kind) -> bool {
 }
 
 #[cfg(not(feature = "mut_sweep_ignores_lease"))]
+#[allow(clippy::match_like_matches_macro)] // verus! code: the form the proof needs
 pub fn removes(held: Held, kind: Kind) -> (r: bool)
     ensures
         r == removes_spec(held, kind),
