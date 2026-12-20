@@ -3035,7 +3035,7 @@ mod tests {
     }
 
     /// `attempts::Site::ManifestRebase`: a publish whose conditional PUT is refused every time, against the writer's own token, rebases and
-    /// is refused again; it gives up with `ManifestRaced` after exactly the bound's PUTs (unswept (no registered leg yet) `mut_attempts_off_by_one`: one more;
+    /// is refused again; it gives up with `ManifestRaced` after exactly the bound's PUTs (red under `mut_attempts_off_by_one`: one more;
     /// `mut_attempts_unbounded`: never returns, the test times out the loop by its PUT count).
     #[tokio::test]
     async fn a_publish_that_is_always_raced_gives_up_after_its_bound() {
@@ -3071,7 +3071,7 @@ mod tests {
     }
 
     /// `marker_release`: a publish deletes only the markers of packs its manifest names, and a marker whose delete the store did not confirm
-    /// returns to the pending list (unswept (no registered leg yet) `mut_marker_released_unnamed` and `mut_marker_retired_unconfirmed`).
+    /// returns to the pending list (red under `mut_marker_released_unnamed` and `mut_marker_retired_unconfirmed`).
     #[tokio::test]
     async fn an_unnamed_marker_stays_and_an_unconfirmed_one_returns() {
         async fn pack(cs: &ContentStore, id: u64) {
@@ -3207,7 +3207,7 @@ mod tests {
 
     /// `pack_put::after_exists` at `upload_pack`: a create-only PUT that answers `AlreadyExists` while the key is absent never reports the pack
     /// stored. One conflict then success lands the pack (created again); conflicts past `attempts::Site::PackCreate`'s bound, or a HEAD that
-    /// fails, are errors with nothing in the store. unswept (no registered leg yet) `mut_alreadyexists_is_present` and `mut_absent_after_conflict_is_ok`.
+    /// fails, are errors with nothing in the store. Red under `mut_alreadyexists_is_present` and `mut_absent_after_conflict_is_ok`.
     #[tokio::test]
     async fn an_already_exists_pack_that_is_absent_is_not_reported_stored() {
         use std::sync::atomic::Ordering::SeqCst;
@@ -3246,7 +3246,7 @@ mod tests {
 
     /// CT 2.6 on the pack path, against a fake S3 that enforces `If-None-Match` on the completion: a pack over the multipart cutoff is created
     /// with a create-only completion; the same pack again is a dedup hit (the refused upload aborted, the object untouched); another object at
-    /// the key is an error and is not replaced. unswept (no registered leg yet) `mut_multipart_unconditional` (the completion carries no header, so it overwrites).
+    /// the key is an error and is not replaced. Red under `mut_multipart_unconditional` (the completion carries no header, so it overwrites).
     #[tokio::test]
     async fn the_multipart_completion_is_create_only_on_the_pack_path() {
         use crate::parse_object_store::slack_tests::fake_mp;
@@ -3584,7 +3584,7 @@ mod tests {
     /// trailer via `WriteMultipart`. This test verifies that `get_pack_index`
     /// can parse the footer and that `get_chunk_block` returns data that
     /// decompresses to the original block content.
-    /// G-3: a fork commits only if its source is still found at the version it read (`copy_verdict::copy_verdict`); unswept (no registered leg yet)
+    /// G-3: a fork commits only if its source is still found at the version it read (`copy_verdict::copy_verdict`); red under
     /// `mut_g3_no_recheck`.
     #[tokio::test]
     async fn test_g3_a_fork_commits_only_if_its_source_is_unchanged() {
@@ -3951,7 +3951,7 @@ mod tests {
     }
 
     /// A create-only manifest PUT that landed and answered 503 is the writer's: it holds the store's version and can publish on it
-    /// (`manifest_publish::on_ambiguous`, unswept (no registered leg yet) `mut_ambiguous_not_landed`). Before the fix this returned the 503 and the object sat in the
+    /// (`manifest_publish::on_ambiguous`, red under `mut_ambiguous_not_landed`). Before the fix this returned the 503 and the object sat in the
     /// store with no holder: a GC root nothing owned.
     #[tokio::test]
     async fn a_create_only_put_that_landed_and_errored_is_owned() {
@@ -4098,7 +4098,7 @@ mod tests {
         assert_eq!(store.owed_takebacks(), 0);
     }
 
-    /// A snapshot manifest PUT that landed and answered 503 is the writer's (`manifest_publish::on_ambiguous`, unswept (no registered leg yet)
+    /// A snapshot manifest PUT that landed and answered 503 is the writer's (`manifest_publish::on_ambiguous`, red under
     /// `mut_ambiguous_not_landed`): it is acknowledged with the store's version, not reported failed with the object left in the store. A
     /// re-send that answers `AlreadyExists` stays the idempotent retry: identical bytes are an Ack, never a conflict.
     #[tokio::test]
@@ -4165,7 +4165,7 @@ mod tests {
     }
 
     /// A guarded PUT whose first attempt landed and whose client re-send answered `AlreadyExists` (create-only) or `Precondition` (If-Match) is
-    /// the caller's own write, not a conflict (`manifest_publish::on_ambiguous`, unswept (no registered leg yet) `mut_ambiguous_not_landed`).
+    /// the caller's own write, not a conflict (`manifest_publish::on_ambiguous`, red under `mut_ambiguous_not_landed`).
     #[tokio::test]
     async fn a_guarded_json_put_that_landed_and_was_resent_is_ok() {
         let raw = EffectThenErr::new();
