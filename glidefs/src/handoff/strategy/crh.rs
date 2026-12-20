@@ -139,7 +139,7 @@ mod tests {
     }
 
     /// The call itself, not only its helper (`successor_takeover` -> `require_all_recovered`): a snapshot that lists a ublk device the kernel
-    /// does not have recovers none, so the takeover fails before ALIVE with every gate held. unswept (no registered leg yet) `mut_h_partial_recovery_serves`, and
+    /// does not have recovers none, so the takeover fails before ALIVE with every gate held. Red under `mut_h_partial_recovery_serves`, and
     /// with the call removed (the takeover would return `Ok(0)`).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test]

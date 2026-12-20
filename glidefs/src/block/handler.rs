@@ -2065,7 +2065,7 @@ pub(crate) mod tests {
         assert!(matches!(result, Err(CommandError::ReadOnly)));
     }
 
-    /// unswept (no registered leg yet) `mut_w1_today`: the zero-copy path (pre-write and commit) acknowledged writes on a fenced or degraded export.
+    /// Red under `mut_w1_today`: the zero-copy path (pre-write and commit) acknowledged writes on a fenced or degraded export.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test]
     async fn test_zero_copy_writes_are_refused_when_fenced_or_degraded() {
@@ -2097,7 +2097,7 @@ pub(crate) mod tests {
     /// A zero-copy write the guest issued lands: a flush that runs a whole cycle (rotate, upload, manifest, eviction) in EVERY backfill-to-gate
     /// gap does not take the block the write is preparing. Before the pin, each attempt's backfill left the block DIRTY and the flush evicted it
     /// before the gate: `BlockEvicted` 16 times, then EIO ("gave up after repeated flush-eviction races").
-    /// unswept (no registered leg yet) `mut_zc1_evict_ignores_pin` (the flusher evicts the pinned block: EIO), and `mut_zc2_refusal_gives_up_at_once` unswept (no registered leg yet) in the kernel.
+    /// Red under `mut_zc1_evict_ignores_pin` (the flusher evicts the pinned block: EIO). This test stays green under `mut_zc2_refusal_gives_up_at_once` (its refusals never reach the give-up decision); `a_zc_write_refused_by_two_siblings_in_turn_still_lands` is the test red under it.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zc_prepare_write_never_loses_to_the_flusher() {
@@ -2258,7 +2258,7 @@ pub(crate) mod tests {
     }
 
     /// A sibling's promote slot held over the write's block refuses its promote; the write waits the slot out (woken by the release, not a spin) and
-    /// then proceeds. unswept (no registered leg yet) `mut_zc3_slot_wait_proceeds` (the retries are spent against the held slot: EIO).
+    /// then proceeds. Red under `mut_zc3_slot_wait_proceeds` (the retries are spent against the held slot: EIO).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_waits_out_a_sibling_slot_then_proceeds() {
@@ -2283,7 +2283,7 @@ pub(crate) mod tests {
     /// A write refused by one sibling after another is not given up on while its deadline lasts: block 1 meets a sibling's held slot, waits it out,
     /// meets the next sibling's, waits that out, and lands. Before, the second refusal of a one-block write was over its range's bound (`held=2
     /// blocks=1`, or `held=1 evicted=1` when the slot was released between the refusal and its classification): EIO for a write that lost nothing
-    /// (m19: 26 per 240,000 sandboxes). unswept (no registered leg yet) `mut_zc2_refusal_gives_up_at_once`.
+    /// (m19: 26 per 240,000 sandboxes). Red under `mut_zc2_refusal_gives_up_at_once`.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_refused_by_two_siblings_in_turn_still_lands() {
@@ -2298,7 +2298,7 @@ pub(crate) mod tests {
     }
 
     /// A zero-copy write refused with NO slot held (an eviction before its promote, every attempt) pauses between refusals instead of spinning:
-    /// over a 600 ms deadline it makes tens of attempts, not thousands, and still fails loud at the deadline. unswept (no registered leg yet) `mut_zc7_evict_refusal_spins`.
+    /// over a 600 ms deadline it makes tens of attempts, not thousands, and still fails loud at the deadline. Red under `mut_zc7_evict_refusal_spins`.
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_evicted_zc_write_pauses_between_refusals() {
@@ -2343,7 +2343,7 @@ pub(crate) mod tests {
     }
 
     /// A slot held past the deadline fails the write with EIO, counted and logged, and the pin is released (the next write proceeds once the slot is
-    /// gone). unswept (no registered leg yet) `mut_zc4_slot_wait_ignores_deadline` (the write hangs: the outer timeout fails the test).
+    /// gone). Red under `mut_zc4_slot_wait_ignores_deadline` (the write hangs: the outer timeout fails the test).
     #[cfg(all(target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_held_past_the_slot_deadline_fails_eio() {
@@ -2425,7 +2425,7 @@ pub(crate) mod tests {
 
     /// A zero-copy write on a block whose claimant is hung in a store fetch fails with EIO within the write's one deadline (well before the store's
     /// 300 s request timeout), never completing over the half-filled block; the hung fetch is abandoned at the same deadline, counted, and its
-    /// claim released, so the block is not left CLEAN. unswept (no registered leg yet) `mut_zc5_clean_wait_ignores_deadline` or a missing fetch bound (the write hangs).
+    /// claim released, so the block is not left CLEAN. A missing fetch bound makes the write hang (the outer timeout fails the test). This path waits on a sibling's claim and stays green under `mut_zc5_clean_wait_ignores_deadline`; the plain-write twin below is the test pinned to it.
     #[cfg(all(feature = "test-utils", target_os = "linux", feature = "ublk"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_zc_write_behind_a_hung_clean_claim_fails_eio() {
@@ -2469,7 +2469,7 @@ pub(crate) mod tests {
         sibling.abort();
     }
 
-    /// unswept (no registered leg yet) `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).
+    /// Red under `mut_x6_shard_out_of_range`: a block past the lock array's length locks a shard of the array (and a range locks each of its shards once).
     #[tokio::test]
     async fn a_range_past_the_lock_array_locks_shards_of_the_array() {
         let (handler, _temp) = test_handler().await;
@@ -2487,7 +2487,7 @@ pub(crate) mod tests {
         assert_eq!(handler.lock_write_range(7, 7).await.len(), 1);
     }
 
-    /// unswept (no registered leg yet) `mut_x8_block_order`: a writer takes its shards lowest first, so one waiting on its lowest shard holds none of the higher ones (a
+    /// Red under `mut_x8_block_order`: a writer takes its shards lowest first, so one waiting on its lowest shard holds none of the higher ones (a
     /// writer whose range wraps the array and one that covers it cannot each hold what the other waits for).
     #[tokio::test]
     async fn a_writer_waiting_on_its_lowest_shard_holds_no_higher_one() {
