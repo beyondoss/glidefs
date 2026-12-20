@@ -9309,7 +9309,7 @@ mod tests {
 
     /// A snapshot delete is a tomb (DESIGN-v5.1 s7.2, CT 4.6): the tomb is PUT, the index entry and the owner markers go, and the snapshot object is NEVER
     /// deleted (the collector removes it). The snapshot is gone to a list and to a fork, a second delete is success, and a delete that crashed after its tomb is
-    /// finished by the retry. Red under `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`, `mut_snapshot_delete_error_is_done`.
+    /// finished by the retry. Red under `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`. (A failing step needs a fault store this test lacks: `mut_snapshot_delete_error_is_done` is the kernel test's.)
     #[tokio::test]
     async fn a_deleted_snapshot_is_tombed_and_its_object_stays() {
         let temp = TempDir::new().unwrap();
@@ -11318,7 +11318,7 @@ mod tests {
 
     /// A fork whose child-manifest PUT lands and then errors (a 503 after the write) leaves nothing: the failed create removes the manifest it
     /// wrote, which no definition names and no later purge can find (it is a GC root: it would pin every pack it names for ever). The retry
-    /// then creates the child afresh. (`mut_rollback_keeps_sent` leaves it and this test goes red.)
+    /// then creates the child afresh. (The `Sent` rollback decision, `mut_rollback_keeps_sent`, is the kernel test's: this path reads the child as unread, not sent.)
     #[tokio::test]
     async fn a_fork_that_fails_after_its_put_leaves_no_manifest() {
         let temp = TempDir::new().unwrap();
