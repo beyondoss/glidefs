@@ -4982,14 +4982,20 @@ async fn a_promote_copy_of_a_bypassed_block_does_not_land() {
     let (sp, mut events, proceed) = super::inner::PromoteSyncPoints::new();
     h.cache.set_promote_sync(Arc::new(sp));
     let cache = &h.cache;
-    let result = std::thread::scope(|s| {
+    // `move`: a panic below drops `proceed`, which unparks the promoter (its gate ignores a closed channel), so the scope can join it.
+    let result = std::thread::scope(move |s| {
         // A sub-block write: its promote reads the flushing file and parks after the read, claim held.
         let promoter = s.spawn(move || cache.write_with_eviction_check(0, &[0xCC; 4096]));
-        let wait_for = |events: &mut tokio::sync::mpsc::UnboundedReceiver<super::inner::PromoteGateEvent>| loop {
-            if let Ok(ev) = events.try_recv() {
-                break ev.step;
+        // Bounded: under a fault the promoter may never reach this step; the test must fail, not hang.
+        let wait_for = |events: &mut tokio::sync::mpsc::UnboundedReceiver<super::inner::PromoteGateEvent>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Ok(ev) = events.try_recv() {
+                    break ev.step;
+                }
+                assert!(std::time::Instant::now() < deadline, "the promoter never reached its next sync point");
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(wait_for(&mut events), super::inner::PromoteStep::AfterCloneArc);
         proceed.send(()).unwrap();
