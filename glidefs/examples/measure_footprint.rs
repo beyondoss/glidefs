@@ -5,10 +5,13 @@
 //!
 //! Run with: cargo run --example measure_footprint --features test-utils
 
+#![deny(clippy::disallowed_methods)] // a spawn outside `glidefs::spawn_gate` (clippy.toml)
+
 use std::sync::Arc;
 use std::time::Instant;
 
 use glidefs::block::cache::SimpleBlockCache;
+use glidefs::spawn_gate::StdGated;
 use glidefs::block::state::Active;
 use glidefs::block::write_cache::{WriteCache, WriteCacheConfig};
 
@@ -18,7 +21,7 @@ fn rss_mb() -> f64 {
     // macOS: use mach API via ps
     let output = std::process::Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
+        .output_gated()
         .expect("ps failed");
     let rss_kb: f64 = String::from_utf8_lossy(&output.stdout)
         .trim()
@@ -30,7 +33,7 @@ fn rss_mb() -> f64 {
 fn disk_usage_mb(path: &std::path::Path) -> f64 {
     let output = std::process::Command::new("du")
         .args(["-sm", &path.to_string_lossy()])
-        .output()
+        .output_gated()
         .expect("du failed");
     let s = String::from_utf8_lossy(&output.stdout);
     s.split_whitespace()

@@ -1,7 +1,9 @@
 # Every spawn goes through `glidefs/src/spawn_gate.rs` (`spawn_gated`, `status_gated`, `output_gated`, `fork_gated`): a child must not outlive a lock this
 # process just released (see that module). This turns "a new spawn must use the gated methods" from review into a compile-time lint
 # (`cargo clippy -p glidefs --all-targets`): the glidefs library and binaries `#![deny(clippy::disallowed_methods)]` it, spawn_gate.rs is the only file that
-# allows it. Integration tests, examples and ext4's tests are separate processes that hold no WAL lock; there it is only a warning.
+# allows it, with ONE named exception: `glidefs/build.rs` (a build script is its own process at compile time, before any lock exists, so the gate has nothing
+# to order). The examples deny it too (`--examples` in the lint sets). Integration tests and ext4's tests are separate processes that hold no WAL lock; there
+# it is only a warning.
 disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "use StdGated::spawn_gated (spawn_gate.rs): a forked child must not hold a released lock" },
     { path = "std::process::Command::status", reason = "use StdGated::status_gated (spawn_gate.rs)" },
@@ -10,4 +12,7 @@ disallowed-methods = [
     { path = "tokio::process::Command::status", reason = "tokio's status spawns outside the gate: spawn_gated, then wait" },
     { path = "tokio::process::Command::output", reason = "tokio's output spawns outside the gate: spawn_gated, then wait_with_output" },
     { path = "libc::fork", reason = "use spawn_gate::fork_gated" },
+    { path = "std::os::unix::process::CommandExt::exec", reason = "exec replaces the process outside the gate: a lock closed across it is inherited" },
+    { path = "std::os::unix::process::CommandExt::pre_exec", reason = "pre_exec runs in the forked child: allowed only in spawn_gate.rs tests" },
+    { path = "libc::vfork", reason = "vfork shares the parent's descriptors outside the gate; use spawn_gate" },
 ]

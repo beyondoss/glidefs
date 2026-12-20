@@ -1,3 +1,4 @@
+#![deny(clippy::disallowed_methods)] // a spawn or fork outside `glidefs::spawn_gate` (clippy.toml)
 //! Verifies the `decompress_block` fix (right-sized + fallible allocation).
 //!
 //! A probe global allocator watches allocations that happen *inside* a real
@@ -59,7 +60,8 @@ fn main() {
     let compressed = compressed_block();
 
     if oom {
-        let pid = unsafe { libc::fork() };
+        // SAFETY: the process is single-threaded here; the child decompresses and `_exit`s.
+        let pid = unsafe { glidefs::spawn_gate::fork_gated() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
             // Fail any allocation >= 64 KiB during decompress — this nulls the
