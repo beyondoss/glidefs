@@ -188,11 +188,25 @@ fn a_licence_to_delete_is_minted_only_on_the_kernels_verdict() {
 /// an implausible expiry); no lease at all, or only expired ones, license it. Red under `mut_abandon_ignores_lease`.
 #[test]
 fn an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on() {
-    use glidefs_kernels::gc_liveness::Quiet;
+    use glidefs_kernels::gc_liveness::{LeaseSet, Quiet};
     let now = 10_000_000_000_000u64;
-    assert!(Quiet::after_leases(&[], now).is_some(), "no lease: no collector holds one");
-    assert!(Quiet::after_leases(&[now - REAP_MARGIN_MS, 1], now).is_some(), "expired by the margin");
-    assert!(Quiet::after_leases(&[now - REAP_MARGIN_MS + 1], now).is_none(), "expired, but a step may have started before it");
-    assert!(Quiet::after_leases(&[1, now + 60_000], now).is_none(), "one live lease refuses");
-    assert!(Quiet::after_leases(&[u64::MAX], now).is_none(), "a lease that never expires");
+    let packs = |l: &'static [u64]| LeaseSet { pack: l, blob: &[], layer: &[], bless: &[] };
+    assert!(Quiet::after_leases(packs(&[]), now).is_some(), "no lease: no collector holds one");
+    assert!(Quiet::after_leases(packs(&[now - REAP_MARGIN_MS, 1]), now).is_some(), "expired by the margin");
+    assert!(Quiet::after_leases(packs(&[now - REAP_MARGIN_MS + 1]), now).is_none(), "expired, but a step may have started before it");
+    assert!(Quiet::after_leases(packs(&[1, now + 60_000]), now).is_none(), "one live lease refuses");
+    assert!(Quiet::after_leases(packs(&[u64::MAX]), now).is_none(), "a lease that never expires");
+    // BUG 30 / 31b: a live lease of ANY kind refuses (blob and layer collectors, a bless). Red under `mut_quiet_skips_bless` for the bless kind.
+    let live = [now + 60_000];
+    let none: [u64; 0] = [];
+    for (i, set) in [
+        LeaseSet { pack: &none, blob: &live, layer: &none, bless: &none },
+        LeaseSet { pack: &none, blob: &none, layer: &live, bless: &none },
+        LeaseSet { pack: &none, blob: &none, layer: &none, bless: &live },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(Quiet::after_leases(set, now).is_none(), "kind {i}: a live lease refuses");
+    }
 }

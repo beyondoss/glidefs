@@ -943,6 +943,8 @@ mut_pass_ignores_snapshots = []
 mut_reclaim_unjudged = []
 # `Quiet::after_leases` is minted whatever the leases say: `kernels/tests/gc_claims.rs::an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on`, `glidefs::an_abandon_refuses_while_a_collector_lease_stands`.
 mut_abandon_ignores_lease = []
+# The licence ignores the bless lease kind (BUG 31b): `an_abandon_is_licensed_only_when_no_lease_can_still_be_acted_on`.
+mut_quiet_skips_bless = []
 
 [dependencies]
 # The `verus!` macro and the spec library. A normal build erases every proof; only a `cargo verus` build checks them.

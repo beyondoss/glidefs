@@ -2489,43 +2489,78 @@ pub struct Quiet {
     _sealed: (),
 }
 
-/// Every lease expiry is a plausible clock reading (`< 2^62`; one beyond it never expires) and is past by the reap margin at `now_ms`.
-pub open spec fn quiet_spec(leases: Seq<u64>, now_ms: int) -> bool {
+/// The expiries (ms) of every lease the abandon's deletes depend on, one slice per kind: the pack collector's `{prefix}/gc.lease`, the blob
+/// collector's `{prefix}/gc.oci.lease`, the layer collector's `{db}/gc.layers.lease`, and the base's bless `{db}/bless-lease/bases/{name}` (a live bless
+/// holds the claim the abandon drops). A struct with no default, so a kind left out is a compile error at the caller, not an inline omission (BUG 30
+/// skipped the layer and blob kinds, BUG 31b the bless). A lease that is absent is not listed. Every kind is read as LONE: the abandon deletes only
+/// where no collector or bless can still act ([`lone_lease_reapable_spec`]'s `lone` is true for each kind, so none is exempted by the flag).
+#[derive(Clone, Copy)]
+pub struct LeaseSet<'a> {
+    pub pack: &'a [u64],
+    pub blob: &'a [u64],
+    pub layer: &'a [u64],
+    pub bless: &'a [u64],
+}
+
+/// Every lease expiry in `leases` is a plausible clock reading (`< 2^62`; one beyond it never expires) and is past by the reap margin at `now_ms`.
+pub open spec fn all_reapable_spec(leases: Seq<u64>, now_ms: int) -> bool {
     forall|i: int| 0 <= i < leases.len() ==> #[trigger] leases[i] < 0x4000_0000_0000_0000 && lone_lease_reapable_spec(true, now_ms, leases[i] as int)
 }
 
+/// Every lease of every kind is reapable.
+pub open spec fn quiet_spec(s: LeaseSet<'_>, now_ms: int) -> bool {
+    all_reapable_spec(s.pack@, now_ms) && all_reapable_spec(s.blob@, now_ms) && all_reapable_spec(s.layer@, now_ms)
+        && (cfg!(feature = "mut_quiet_skips_bless") || all_reapable_spec(s.bless@, now_ms))
+}
+
+/// Whether every expiry in `leases` is reapable at `now_ms` (the exec form of [`all_reapable_spec`]).
+fn all_reapable(leases: &[u64], now_ms: u64) -> (r: bool)
+    ensures
+        r == all_reapable_spec(leases@, now_ms as int),
+{
+    let mut i: usize = 0;
+    while i < leases.len()
+        invariant
+            0 <= i <= leases.len(),
+            forall|k: int| 0 <= k < i ==> #[trigger] leases@[k] < 0x4000_0000_0000_0000 && lone_lease_reapable_spec(true, now_ms as int, leases@[k] as int),
+        decreases leases.len() - i,
+    {
+        if leases[i] >= 0x4000_0000_0000_0000 || !lone_lease_reapable(true, now_ms, leases[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 impl Quiet {
-    /// `leases`: the expiry (ms) of every `gc.lease` found. A lease whose expiry is not a plausible clock reading (`>= 2^62`) never expires.
-    pub fn after_leases(leases: &[u64], now_ms: u64) -> (r: Option<Quiet>)
+    /// `leases`: the expiry (ms) of every lease found, by kind. A lease whose expiry is not a plausible clock reading (`>= 2^62`) never expires.
+    pub fn after_leases(leases: LeaseSet<'_>, now_ms: u64) -> (r: Option<Quiet>)
         ensures
-            r.is_some() == quiet_spec(leases@, now_ms as int),
+            r.is_some() == quiet_spec(leases, now_ms as int),
     {
         if cfg!(feature = "mut_abandon_ignores_lease") {
             return Some(Quiet { _sealed: () });
         }
-        let mut i: usize = 0;
-        while i < leases.len()
-            invariant
-                0 <= i <= leases.len(),
-                forall|k: int| 0 <= k < i ==> #[trigger] leases@[k] < 0x4000_0000_0000_0000 && lone_lease_reapable_spec(true, now_ms as int, leases@[k] as int),
-            decreases leases.len() - i,
+        if all_reapable(leases.pack, now_ms) && all_reapable(leases.blob, now_ms) && all_reapable(leases.layer, now_ms)
+            && (cfg!(feature = "mut_quiet_skips_bless") || all_reapable(leases.bless, now_ms))
         {
-            if leases[i] >= 0x4000_0000_0000_0000 || !lone_lease_reapable(true, now_ms, leases[i]) {
-                return None;
-            }
-            i += 1;
+            Some(Quiet { _sealed: () })
+        } else {
+            None
         }
-        Some(Quiet { _sealed: () })
     }
 }
 
 /// Liveness partner of [`Quiet::after_leases`] (a validator's completeness): no lease at all is quiet, and a set of leases each past the reap margin is.
-pub proof fn lemma_no_lease_and_expired_leases_are_quiet(leases: Seq<u64>, now_ms: int)
+pub proof fn lemma_no_lease_and_expired_leases_are_quiet(s: LeaseSet<'_>, now_ms: int)
     requires
-        forall|i: int| 0 <= i < leases.len() ==> #[trigger] leases[i] < 0x4000_0000_0000_0000 && now_ms >= leases[i] as int + 300000,
+        forall|i: int| 0 <= i < s.pack@.len() ==> #[trigger] s.pack@[i] < 0x4000_0000_0000_0000 && now_ms >= s.pack@[i] as int + 300000,
+        forall|i: int| 0 <= i < s.blob@.len() ==> #[trigger] s.blob@[i] < 0x4000_0000_0000_0000 && now_ms >= s.blob@[i] as int + 300000,
+        forall|i: int| 0 <= i < s.layer@.len() ==> #[trigger] s.layer@[i] < 0x4000_0000_0000_0000 && now_ms >= s.layer@[i] as int + 300000,
+        forall|i: int| 0 <= i < s.bless@.len() ==> #[trigger] s.bless@[i] < 0x4000_0000_0000_0000 && now_ms >= s.bless@[i] as int + 300000,
     ensures
-        quiet_spec(leases, now_ms),
-        quiet_spec(Seq::<u64>::empty(), now_ms),
+        quiet_spec(s, now_ms),
 {
 }
 
