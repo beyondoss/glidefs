@@ -569,6 +569,8 @@ mut_save_leaves_tmp = []
 mut_pid_alive_exists_today = []
 mut_worker_panic_forgiven = []
 mut_cgroup_failure_uncounted = []
+# A zc worker whose ring setup failed once answers every later add with EIO until shutdown: `a_worker_whose_ring_setup_failed_once_serves_the_next_add` must fail.
+mut_zc_ring_failure_permanent = ["ublk-core?/mut_zc_ring_failure_permanent"]
 mut_handoff_ctl_failure_uncounted = []
 mut_unlink_dir_sync_uncounted = []
 mut_pressure_timeout_uncounted = []
@@ -896,3 +898,8 @@ required-features = ["fio-bench", "ublk"]
 name = "g4_crash_replay"
 path = "tests/g4_crash_replay/main.rs"
 required-features = ["test-utils"]
+
+[[test]]
+name = "zc_ring_self_heal"
+path = "tests/zc_ring_self_heal.rs"
+required-features = ["ublk", "test-utils"]

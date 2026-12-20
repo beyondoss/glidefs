@@ -9,6 +9,7 @@ publish = false
 
 [features]
 fat_complete = []
+mut_zc_ring_failure_permanent = []
 
 # See libublk Cargo.toml for why this ordering matters.
 [dependencies]

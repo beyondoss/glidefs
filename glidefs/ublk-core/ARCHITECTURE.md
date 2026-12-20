@@ -275,6 +275,7 @@ The `UBLK_F_AUTO_BUF_REG` protocol encodes buffer info into the sqe rather than 
 | `io_uring` submission error | `UblkError::UringIOError(errno)` returned to handler | Handler decides: propagate or retry |
 | Buffer type mismatch | `validate_compatibility()` returns `UblkError::InvalidVal` | Fix caller to use correct `BufDesc` variant |
 | Control ring not initialized | Panic in `with_ctrl_ring!()` macro | Always init via `UblkCtrl::new()` before using control methods |
+| A zero-copy worker cannot build its io_uring ring (`zc::build_ring`: `io_uring_setup`, `register_buffers_sparse` or `register_files_sparse` fails, e.g. a transient ENOMEM) | The worker thread starts without a ring and builds it on its first `Msg::Add`. A failed build answers that add (`ready`, `done`) with the errno, logs at error the failing step with its sizes, the errno, VmRSS, VmLck and the line count of `/proc/self/maps`, and counts `ZC_RING_SETUP_FAILURES` (`glidefs_zc_ring_setup_failures_total`). The worker stays alive without a ring and tries again on the next add: no sleep loop, no background retry, so every attempt is a real add and every failure is visible. A built ring re-queues the add that built it and the worker runs as usual (red under `mut_zc_ring_failure_permanent`: `a_worker_whose_ring_setup_failed_once_serves_the_next_add`). Before, one failure answered every add with EIO until glidefs restarted (proof stack j4c, 2026-12-20) | The caller retries the add; a persistent failure shows as a rising counter and error logs
 
 ## Trust Boundaries
 

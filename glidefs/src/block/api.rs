@@ -2273,6 +2273,7 @@ where
                         ("glidefs_ublk_scan_reclaim_failures_total", "Leftover glidefs ublk devices the startup scan could not delete: each is leaked and logged at error", crate::block::ublk::SCAN_RECLAIM_FAILURES.load(Ordering::Relaxed)),
                         ("glidefs_ublk_late_register_cleanups_total", "ublk registers that returned after their caller gave up at the deadline: a device they built was deleted and the name released (never published)", crate::block::ublk::LATE_REGISTER_CLEANUPS.load(Ordering::Relaxed)),
                         ("glidefs_ublk_reservations_abandoned_total", "ublk reservations dropped without a settle (a register whose task was cancelled); the next table operation released the name", crate::block::ublk::RESERVATIONS_ABANDONED.load(Ordering::Relaxed)),
+                        ("glidefs_zc_ring_setup_failures_total", "zero-copy worker io_uring ring builds that failed (the add that asked failed with the errno; the next add tries again). Logged at error with the failing step", ublk_core::zc::ZC_RING_SETUP_FAILURES.load(Ordering::Relaxed)),
                     ] {
                         let _ = writeln!(output, "# HELP {name} {help}");
                         let _ = writeln!(output, "# TYPE {name} counter");
