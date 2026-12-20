@@ -125,7 +125,7 @@ mut_ddb_probe_skips_protection	y	kernels	-
 mut_ddb_probe_skips_ttl	y	kernels	-
 mut_ddb_table_missing_is_absent	y	kernels	-
 mut_ddb_inline_unbounded	y	glidefs:a_large_manifest_on_ddb_spills_before_the_head_names_it+kernels+models:a_spilled_commit_names_its_m_first_and_loses_no_pack	-
-mut_dead_ignores_named	y	kernels+glidefs:a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes+glidefs:an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing	-
+mut_dead_ignores_named	y	kernels+glidefs:a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes	-
 mut_del_before_removed	-	kernels	-
 mut_del_mode_ignores_support	y	kernels+glidefs:a_kernel_without_async_delete_falls_back_to_the_synchronous_delete_visibly	-
 mut_delete_ignores_fence	y	kernels	head_kernel
@@ -265,7 +265,7 @@ mut_local_remove_forgiven	y	glidefs:a_purge_with_an_unremovable_local_file_fails
 mut_lone_lease_kept	y	glidefs:test_a_lone_lease_is_reaped_only_after_its_expiry_and_margin	-
 mut_m1_today	-	kernels	-
 mut_m2_today	-	kernels	-
-mut_m404_is_lineage_lost	y	kernels+glidefs:an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing+models:a_wake_whose_m_is_collected_follows_the_head_and_is_never_lost_in_error	-
+mut_m404_is_lineage_lost	y	kernels+models:a_wake_whose_m_is_collected_follows_the_head_and_is_never_lost_in_error	-
 mut_m5_today	-	kernels	-
 mut_map_ignores_inc	-	glidefs:a_stale_record_is_409_on_every_route	P6b
 mut_marker_forgets_failed	-	kernels	-
@@ -282,7 +282,7 @@ mut_metastore_cap_ignored	-	glidefs:a_value_over_the_backends_cap_is_refused_bef
 mut_metastore_deleted_is_exists	y	kernels	-
 mut_metastore_other_is_rejected	y	kernels	-
 mut_metastore_retries	-	glidefs:a_conditional_write_that_applied_then_answered_5xx_is_ambiguous	-
-mut_pass_margin_ignored	y	kernels+glidefs:a_pack_no_root_names_is_deleted_and_a_named_one_stays+glidefs:the_first_pass_of_a_run_deletes_nothing	-
+mut_pass_margin_ignored	y	kernels+glidefs:the_first_pass_of_a_run_deletes_nothing	-
 mut_gc_new_without_margin	-	kernels	-
 mut_pack_margin_never_goes	y	kernels	-
 mut_resolve_ungated	-	glidefs:a_resolve_on_a_restored_table_is_refused_with_no_write	-

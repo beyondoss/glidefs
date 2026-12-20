@@ -383,6 +383,10 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+            // Yield before failing: an unbounded re-read (`mut_probe_reread_unbounded`) must let the caller's timeout fire, not spin the runtime forever.
+            if self.reads_fail.is_some() {
+                tokio::task::yield_now().await;
+            }
             match self.reads_fail {
                 Some(true) => return Err(Error::PermissionDenied { path: location.to_string(), source: "403 AccessDenied".into() }),
                 Some(false) => return Err(Error::Generic { store: "Flaky", source: "503 SlowDown".into() }),

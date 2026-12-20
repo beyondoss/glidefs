@@ -210,7 +210,7 @@ fn manifest_naming(names: &[PackRef]) -> Vec<u8> {
 }
 
 /// DESIGN-v5.1 s5.2 and s9.2 through production: a pack no root names, whose volume has no head, is deleted by the pass of a run that finds it dead
-/// twice (the margin), and a pack a head names stays. red under `mut_pass_margin_ignored`; the dry run is `a_dry_run_deletes_no_pack`'s.
+/// twice (the margin), and a pack a head names stays. The final state is the same with or without the margin, so `mut_pass_margin_ignored` is `the_first_pass_of_a_run_deletes_nothing`'s (it reads the pass-1 LIST), not this test's; the dry run is `a_dry_run_deletes_no_pack`'s.
 #[tokio::test]
 async fn a_pack_no_root_names_is_deleted_and_a_named_one_stays() {
     let w = World::new();
@@ -555,7 +555,7 @@ async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
 }
 
 /// Row 5.9 through the collector: an `m/` the head still names that answers 404 is `after_404`'s Lost: the pass has no verdict and deletes nothing
-/// (s5.4). red under `mut_m404_is_lineage_lost` in the kernel and `mut_dead_ignores_named`.
+/// (s5.4). The head still names the `m/` (`HeadNow::NamesSame`), a verdict every mutant of `after_404` leaves Lost and a verdict-less pass reaches without the `dead`/`named` test, so no `mut_` feature turns this red: `mut_m404_is_lineage_lost` (the re-read arms) is red in the kernel and in `models/tests/gc_pass_v51.rs`, `mut_dead_ignores_named` in `a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes`.
 #[tokio::test]
 async fn an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing() {
     let w = ddb_world().await;
