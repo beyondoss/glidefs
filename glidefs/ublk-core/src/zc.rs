@@ -75,6 +75,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 
@@ -592,20 +593,63 @@ struct Worker {
     shutdown: bool,
 }
 
+/// Rings whose setup failed, any step, any worker: a worker that cannot build its ring answers the add that asked with the errno and
+/// counts it here (`glidefs_zc_ring_setup_failures_total`). Each is driven by a real add; nothing retries behind its back.
+pub static ZC_RING_SETUP_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Test seam: the next `n` ring builds fail with ENOMEM at `io_uring_setup`, as the transient failure seen on a proof stack did.
+#[doc(hidden)]
+pub static ZC_FAIL_NEXT_RING_SETUPS: AtomicU32 = AtomicU32::new(0);
+
+/// Why a ring could not be built: the step that failed, its errno and the process's memory state, logged once per failure.
+fn ring_failure(step: &str, e: &std::io::Error) -> UblkError {
+    ZC_RING_SETUP_FAILURES.fetch_add(1, Ordering::Relaxed);
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map_or("?", str::trim)
+            .to_string()
+    };
+    let maps = std::fs::read_to_string("/proc/self/maps").map_or(0, |m| m.lines().count());
+    log::error!(
+        "zc worker: ring setup failed at {step}: {e} (errno {:?}); VmRSS {} VmLck {} maps {maps}",
+        e.raw_os_error(),
+        field("VmRSS:"),
+        field("VmLck:"),
+    );
+    UblkError::IOError(std::io::Error::from_raw_os_error(e.raw_os_error().unwrap_or(libc::EIO)))
+}
+
 fn build_ring() -> Result<IoUring<squeue::Entry, cqueue::Entry>, UblkError> {
+    if ZC_FAIL_NEXT_RING_SETUPS
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return Err(ring_failure(
+            "io_uring_setup (injected)",
+            &std::io::Error::from_raw_os_error(libc::ENOMEM),
+        ));
+    }
     let ring: IoUring<squeue::Entry, cqueue::Entry> = IoUring::builder()
         .setup_coop_taskrun()
         .setup_single_issuer()
         .setup_defer_taskrun()
         .setup_cqsize(ZC_CQ_ENTRIES)
         .build(ZC_SQ_ENTRIES)
-        .map_err(UblkError::IOError)?;
+        .map_err(|e| {
+            ring_failure(
+                &format!("io_uring_setup (sq {ZC_SQ_ENTRIES}, cq {ZC_CQ_ENTRIES})"),
+                &e,
+            )
+        })?;
     ring.submitter()
         .register_buffers_sparse(ZC_BUF_TABLE)
-        .map_err(UblkError::IOError)?;
+        .map_err(|e| ring_failure(&format!("register_buffers_sparse ({ZC_BUF_TABLE})"), &e))?;
     ring.submitter()
         .register_files_sparse(ZC_MAX_QUEUES as u32)
-        .map_err(UblkError::IOError)?;
+        .map_err(|e| ring_failure(&format!("register_files_sparse ({ZC_MAX_QUEUES})"), &e))?;
     // Bound io-wq. Requests that cannot complete inline (a regular file
     // without nowait support, a cold page, an extending write) are punted
     // to a kernel worker that blocks for the duration; unbounded, each ring
@@ -619,28 +663,45 @@ fn build_ring() -> Result<IoUring<squeue::Entry, cqueue::Entry>, UblkError> {
 }
 
 /// Run a zero-copy worker until [`ZcWorkerHandle::shutdown`]. Returns after
-/// the ring is torn down (its fd closed); ring setup failure is reported to
-/// every `add_queue` it receives until shutdown.
+/// the ring is torn down (its fd closed); a worker whose ring setup fails answers that
+/// `add_queue` with the errno and tries again on the next one.
 ///
 /// See module docs for the architecture.
 pub fn run_zc_worker(inbox: ZcWorkerInbox) {
     let ZcWorkerInbox { rx, handle } = inbox;
-    let ring = match build_ring() {
-        Ok(r) => r,
-        Err(e) => {
-            log::error!("zc worker: io_uring setup failed: {e:?}");
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    Msg::Add(spec) => {
-                        let ZcQueueSpec { ready, done, .. } = *spec;
-                        ready(Err(UblkError::OtherError(-libc::EIO)));
-                        done(Err(UblkError::OtherError(-libc::EIO)));
-                    }
-                    Msg::Shutdown => break,
-                    _ => {}
+    // A worker without a ring tries again on each add, so one transient ENOMEM fails one add (visibly, with its errno) and not the
+    // worker for good. A built ring re-queues the add that built it and the worker runs as usual.
+    let ring = loop {
+        match rx.recv() {
+            Ok(Msg::Add(spec)) => match build_ring() {
+                Ok(r) => {
+                    handle.send(Msg::Add(spec));
+                    break r;
                 }
-            }
-            return;
+                Err(e) => {
+                    let ZcQueueSpec { ready, done, .. } = *spec;
+                    ready(Err(e));
+                    done(Err(UblkError::OtherError(-libc::EIO)));
+                    // `mut_zc_ring_failure_permanent`: the old behaviour, the first failure poisons the worker until shutdown. Red:
+                    // `a_worker_whose_ring_setup_failed_once_serves_the_next_add`.
+                    if cfg!(feature = "mut_zc_ring_failure_permanent") {
+                        while let Ok(msg) = rx.recv() {
+                            match msg {
+                                Msg::Add(spec) => {
+                                    let ZcQueueSpec { ready, done, .. } = *spec;
+                                    ready(Err(UblkError::OtherError(-libc::EIO)));
+                                    done(Err(UblkError::OtherError(-libc::EIO)));
+                                }
+                                Msg::Shutdown => break,
+                                _ => {}
+                            }
+                        }
+                        return;
+                    }
+                }
+            },
+            Ok(Msg::Shutdown) | Err(_) => return,
+            Ok(_) => {}
         }
     };
     let wake_fd = handle.wake.as_raw_fd();

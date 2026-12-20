@@ -595,3 +595,4 @@ mut_h_unreaped_finish_ok	y	models:a_handoff_keeps_one_writer_and_loses_no_acked_
 mut_layer_blob_unfenced	-	glidefs:bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry	-
 mut_quiet_skips_bless	-	kernels+glidefs:bug_repro_abandon_refuses_while_the_bless_lease_stands	-
 mut_unfreeze_all_ignores_held	-	glidefs:unfreeze_all_leaves_a_held_successor_gate_held	-
+mut_zc_ring_failure_permanent	-	glidefs:a_worker_whose_ring_setup_failed_once_serves_the_next_add	-
