@@ -5,7 +5,7 @@
 # group, torn down on exit), never on the runner: a glidefs variant is a full rebuild.
 #   --changed <base>  only rows whose cfg-site file, Cargo.toml row or registry row changed vs <base> (the PR gate); default: every row
 #   --only <regex>    only mutants matching it
-# A glidefs row's filter is passed per variant (@TF=, an env var model-run-aws.sh appends to the test args); a glidefs variant is `--lib` only.
+# A glidefs row's filter is passed per variant (@TF=, an env var model-run-aws.sh appends to the test args); a glidefs variant is `--lib` only. Built with `test-utils,ublk`, so a ublk-gated test is a leg too.
 # A models: leg builds glidefs-models with the mutant (models/Cargo.toml forwards it to the kernels) and filters the same way.
 # Needs MODEL_RUN_AWS (default ~/.cache/tmp/model-run-aws.sh) and MR_LAUNCH_TREE (a beyond tree that has proof/aws/up.sh).
 set -euo pipefail
@@ -39,7 +39,7 @@ if [ "$nk" -gt 0 ]; then
 fi
 if [ "$ng" -gt 0 ]; then
   args=(); while IFS=$'\t' read -r m _ r; do args+=(--expect-red "$m@TF=${r#glidefs:}"); done < <(awk -F'\t' '$3 ~ /^glidefs:/' "$sel")
-  "$MR" --worktree "$wt" --name "$name-g" --type "$type" --features test-utils "${args[@]}" -- -p glidefs --lib -- --test-threads=8 || rc=1
+  "$MR" --worktree "$wt" --name "$name-g" --type "$type" --features test-utils,ublk "${args[@]}" -- -p glidefs --lib -- --test-threads=8 || rc=1
 fi
 if [ "$nm" -gt 0 ]; then
   args=(); while IFS=$'\t' read -r m _ r; do args+=(--expect-red "$m@TF=${r#models:}"); done < <(awk -F'\t' '$3 ~ /^models:/' "$sel")

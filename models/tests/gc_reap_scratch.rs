@@ -4,7 +4,7 @@
 //!
 //! * a fork whose child head is reaped while it runs fails at its `Live` write (a version-conditional PUT on a head that is gone): no pack a
 //!   committed root names is lost (P1), and the fork does not commit. Visible failure, never data loss.
-//! * a young `Creating` head is never reaped (P6; red under `mut_creating_reaped_early`).
+//! * a young `Creating` head is never reaped (P6; unswept (no registered leg yet) `mut_creating_reaped_early`).
 #![allow(clippy::expect_used, clippy::panic, clippy::never_loop, clippy::unwrap_used)]
 use glidefs_models::gc::{self, Gate};
 use glidefs_models::harness::{Act, Actor};

@@ -561,7 +561,7 @@ mod tests {
     }
 
     /// Clause C1-mp (`store_probe`): a store whose multipart completion takes `If-None-Match` and ignores it is refused at once, naming the
-    /// clause. Red under `mut_probe_skips_c1mp` and `mut_probe_c1mp_duplicate_unprobed`: the probe then passes it and the flush would complete
+    /// clause. unswept (no registered leg yet) `mut_probe_skips_c1mp` and `mut_probe_c1mp_duplicate_unprobed`: the probe then passes it and the flush would complete
     /// unconditionally.
     #[tokio::test]
     async fn a_store_whose_multipart_completion_ignores_if_none_match_is_refused() {
@@ -597,7 +597,7 @@ mod tests {
     }
 
     /// `store_probe::after_rejection`: the matching update landed, its response was a 5xx, and the client's re-send met its own write
-    /// (`Precondition`). The store is fine: the probe passes (red under `mut_probe_landed_match_rejected`). Before the fix this was
+    /// (`Precondition`). The store is fine: the probe passes (unswept (no registered leg yet) `mut_probe_landed_match_rejected`). Before the fix this was
     /// "does not enforce conditional writes" and the daemon refused to start.
     #[tokio::test]
     async fn a_matching_update_that_landed_and_was_resent_passes() {
@@ -605,7 +605,7 @@ mod tests {
         check_once(&store, None, None, "landed").await.expect("the store applied the update once");
     }
 
-    /// A store that applies every conditional write and answers 412 is not enforcing them: unsupported at the create step (red under
+    /// A store that applies every conditional write and answers 412 is not enforcing them: unsupported at the create step (unswept (no registered leg yet)
     /// `mut_probe_applied_write_rejected`).
     #[tokio::test]
     async fn a_store_that_applies_every_write_and_answers_412_is_unsupported() {
@@ -613,14 +613,14 @@ mod tests {
         assert!(matches!(probed(&store, "lies").await, Ok(Err(CheckFailure::Unsupported(_)))));
     }
 
-    /// A store that refuses the matching update and leaves the key unchanged is unsupported (red under `mut_probe_foreign_match_accepted`).
+    /// A store that refuses the matching update and leaves the key unchanged is unsupported (unswept (no registered leg yet) `mut_probe_foreign_match_accepted`).
     #[tokio::test]
     async fn a_refused_matching_update_over_other_bytes_is_unsupported() {
         let store = Flaky::custom(|f| f.refuses_match = true);
         assert!(matches!(probed(&store, "refuses").await, Ok(Err(CheckFailure::Unsupported(_)))));
     }
 
-    /// A 403 on the scratch re-read ends the probe at once with the read's cause, not a wait (red under `mut_probe_unreadable_retries`).
+    /// A 403 on the scratch re-read ends the probe at once with the read's cause, not a wait (unswept (no registered leg yet) `mut_probe_unreadable_retries`).
     #[tokio::test]
     async fn a_403_on_the_scratch_reread_fails_at_once() {
         let store = Flaky::custom(|f| f.reads_fail = Some(true));
@@ -628,7 +628,7 @@ mod tests {
         assert!(matches!(&waited, Ok(Err(e)) if e.to_string().contains("AccessDenied")), "{waited:?}");
     }
 
-    /// A scratch key whose read keeps failing is read `Site::ProbeReread` times, then refused with the error (red under
+    /// A scratch key whose read keeps failing is read `Site::ProbeReread` times, then refused with the error (unswept (no registered leg yet)
     /// `mut_probe_reread_unbounded`).
     #[tokio::test]
     async fn a_scratch_key_that_keeps_failing_is_refused_after_its_bound() {

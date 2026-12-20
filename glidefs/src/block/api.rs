@@ -2684,7 +2684,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
-    /// `ublk_queues` outside 1..=4 is a typed 400 before any export exists; 1 and 4 are accepted. Red under `mut_queues_unbounded`.
+    /// `ublk_queues` outside 1..=4 is a typed 400 before any export exists; 1 and 4 are accepted. unswept (no registered leg yet) `mut_queues_unbounded`.
     #[tokio::test]
     async fn a_ublk_queues_request_outside_one_to_four_is_a_typed_400() {
         let temp = TempDir::new().unwrap();
@@ -2806,7 +2806,7 @@ mod tests {
 
     /// A create PUT that finds its own head on another node (its reply was lost, or it is redelivered) adopts it: the same `{pool, inc}`, 200,
     /// and no second head (T4.2). A create of another definition under the name is `409 name_exists:`, never adopted
-    /// (red under `mut_create_retry_adopts_other`).
+    /// (unswept (no registered leg yet) `mut_create_retry_adopts_other`).
     #[tokio::test]
     async fn a_create_onto_another_definition_is_name_exists_and_its_own_is_adopted() {
         let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -5225,7 +5225,7 @@ mod tests {
 
     /// The fork's `Creating -> Live` PUT runs beside the device registration. When it fails, the create answers 503, the
     /// export (and the device it registered, if any) leaves the map, the child head the create wrote is deleted, and the failure is counted: the
-    /// attach is kept only for a head acknowledged `Live` (`attach_kernel::attach_fate`). Red under `mut_attach_answers_before_live` (201 on a `Creating` head).
+    /// attach is kept only for a head acknowledged `Live` (`attach_kernel::attach_fate`). unswept (no registered leg yet) `mut_attach_answers_before_live` (201 on a `Creating` head).
     /// The same name then creates cleanly.
     #[tokio::test]
     async fn a_fork_whose_live_put_fails_is_unwound_and_answers_503() {

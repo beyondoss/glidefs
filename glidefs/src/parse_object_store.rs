@@ -1078,7 +1078,7 @@ pub(crate) mod slack_tests {
     }
 
     /// The conditional DELETE leaves an object a newer writer replaced (412) and removes the one at the version it read; a gone object is
-    /// a finished delete. Red under `mut_sweep_ignores_version`, which sends no `If-Match`.
+    /// a finished delete. unswept (no registered leg yet) `mut_sweep_ignores_version`, which sends no `If-Match`.
     #[tokio::test]
     async fn the_conditional_delete_leaves_a_replaced_object() {
         let fake = Arc::new(fake_s3::Fake { etag: std::sync::Mutex::new(Some("\"v2\"".into())), asked: Default::default(), fail: Default::default() });
@@ -1094,7 +1094,7 @@ pub(crate) mod slack_tests {
     }
 
     /// A conditional DELETE answered 503 (SlowDown) is sent again and lands when the store recovers; a 412 is never repeated, and a store that
-    /// keeps throttling gets exactly `bound(ConditionalDelete)` tries. Red under `mut_attempts_unbounded` (it never gives up) and when the
+    /// keeps throttling gets exactly `bound(ConditionalDelete)` tries. unswept (no registered leg yet) `mut_attempts_unbounded` (it never gives up) and when the
     /// retry is removed (the first 503 is the answer).
     #[tokio::test]
     async fn a_throttled_conditional_delete_is_sent_again_and_a_412_is_not() {
@@ -1124,7 +1124,7 @@ pub(crate) mod slack_tests {
     }
 
     /// A DELETE that never answers is a try with no answer: it times out, is repeated `bound(ConditionalDelete)` times, counted, and the call
-    /// ends in an error (the purge books it owed) within the bound. Red under `mut_attempts_unbounded` and when `send` has no timeout (hangs).
+    /// ends in an error (the purge books it owed) within the bound. unswept (no registered leg yet) `mut_attempts_unbounded` and when `send` has no timeout (hangs).
     #[tokio::test]
     async fn a_conditional_delete_that_never_answers_ends_as_an_error_within_the_bound() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

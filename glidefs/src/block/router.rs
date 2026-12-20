@@ -8905,7 +8905,7 @@ mod tests {
 
     /// P.snapshot.a-snapshot-taken-on-one-node-is-obtainable-on-a-second-node, on one store with two routers (two nodes, two cache dirs): a cut
     /// whose index entry could not be saved is not reported persisted (`snapshot_objects::snapshot_reported`; its
-    /// `mut_report_without_index` is red in `kernels/tests/snapshot_objects.rs`: the cut now fails loud on an unsaved entry, so this call's `indexed` is always true) and the second node cannot resolve it; the owner's retry answers the same sequence, saves the entry, and the
+    /// `mut_report_without_index` unswept (no registered leg yet) in `kernels/tests/snapshot_objects.rs`: the cut now fails loud on an unsaved entry, so this call's `indexed` is always true) and the second node cannot resolve it; the owner's retry answers the same sequence, saves the entry, and the
     /// second node resolves the snapshot.
     #[tokio::test]
     async fn test_a_snapshot_is_obtainable_on_a_second_node_only_once_it_is_reported_and_outlives_its_source() {
@@ -9318,7 +9318,7 @@ mod tests {
 
     /// A tag is a pointer, not a manifest copy (DESIGN-v5.2-delta CT 3.5/4.8): `tag_export` of another name is a cut plus an image-index entry
     /// `snap/{vol}@{inc}@{seq}` of kind Tag, and no `manifests/{tag}` is written. A retag moves the entry; a tag never replaces a base; a tag is still no create
-    /// source. Red under `mut_tag_source_accepted`, and `mut_image_kind_unchecked` for the entry's kind.
+    /// source. unswept (no registered leg yet) `mut_tag_source_accepted`, and `mut_image_kind_unchecked` for the entry's kind.
     #[tokio::test]
     async fn a_tag_is_a_pointer_to_a_snapshot_not_a_manifest_copy() {
         let temp = TempDir::new().unwrap();
@@ -9352,7 +9352,7 @@ mod tests {
 
     /// A snapshot delete is a tomb (DESIGN-v5.1 s7.2, CT 4.6): the tomb is PUT, the index entry and the owner markers go, and the snapshot object is NEVER
     /// deleted (the collector removes it). The snapshot is gone to a list and to a fork, a second delete is success, and a delete that crashed after its tomb is
-    /// finished by the retry. Red under `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`, `mut_snapshot_delete_error_is_done`.
+    /// finished by the retry. unswept (no registered leg yet) `mut_snapshot_delete_ix_before_tomb`, `mut_snapshot_delete_markers_before_ix`. (A failing step needs a fault store this test lacks: `mut_snapshot_delete_error_is_done` is the kernel test's.)
     #[tokio::test]
     async fn a_deleted_snapshot_is_tombed_and_its_object_stays() {
         let temp = TempDir::new().unwrap();
@@ -9407,7 +9407,7 @@ mod tests {
     }
 
     /// The cut's recheck (`copy_verdict::cut_recheck`, T2.2 (5)): the head is read fresh after the snapshot lands, and a head that is gone refuses the cut. The
-    /// snapshot is tombed (`PUT s/.../{seq}.tomb`), never indexed, nothing is tagged, and the call is an error: no unindexed snapshot is acknowledged. Red under
+    /// snapshot is tombed (`PUT s/.../{seq}.tomb`), never indexed, nothing is tagged, and the call is an error: no unindexed snapshot is acknowledged. unswept (no registered leg yet)
     /// `mut_cut_reports_without_recheck`, `mut_cut_plan_refused_cut_indexed`, `mut_cut_plan_index_without_recheck`.
     #[tokio::test]
     async fn a_cut_whose_head_vanished_before_the_recheck_is_tombed_and_not_indexed() {
@@ -9430,7 +9430,7 @@ mod tests {
     }
 
     /// A cut writes its index entry after the snapshot and after the recheck of the head: the order is `snapshot PUT < index PUT`, and a cut that landed
-    /// is acknowledged persisted (`cut_plan::Next::PutIx`). Red under `mut_cut_plan_index_without_recheck`.
+    /// is acknowledged persisted (`cut_plan::Next::PutIx`). unswept (no registered leg yet) `mut_cut_plan_index_without_recheck`.
     #[tokio::test]
     async fn a_cut_indexes_its_snapshot_only_after_the_recheck() {
         let temp = TempDir::new().unwrap();
@@ -11361,7 +11361,7 @@ mod tests {
 
     /// A fork whose child-manifest PUT lands and then errors (a 503 after the write) leaves nothing: the failed create removes the manifest it
     /// wrote, which no definition names and no later purge can find (it is a GC root: it would pin every pack it names for ever). The retry
-    /// then creates the child afresh. (`mut_rollback_keeps_sent` leaves it and this test goes red.)
+    /// then creates the child afresh. (The `Sent` rollback decision, `mut_rollback_keeps_sent`, is the kernel test's: this path reads the child as unread, not sent.)
     #[tokio::test]
     async fn a_fork_that_fails_after_its_put_leaves_no_manifest() {
         let temp = TempDir::new().unwrap();
@@ -11884,7 +11884,7 @@ mod tests {
 
         /// A register that does not return (a hung kernel call) fails the add loudly at its deadline and is counted, but its name stays reserved: nothing
         /// can add or take the name under the running register. When the register returns late, its name is released and counted
-        /// (`glidefs_ublk_late_register_cleanups_total`). Red under `mut_wait_ignores_deadline` (no deadline) and `mut_release_before_late_register_returns`.
+        /// (`glidefs_ublk_late_register_cleanups_total`). unswept (no registered leg yet) `mut_wait_ignores_deadline` (no deadline) and `mut_release_before_late_register_returns`.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn ublk_reserve_a_late_register_holds_its_name_until_it_returns() {
             let temp = TempDir::new().unwrap();

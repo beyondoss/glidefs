@@ -65,8 +65,8 @@ async fn the_dynamodb_store_conforms_without_faults() {
     assert_eq!(sum.ambiguous, 0);
 }
 
-/// D18, C15: a purge and re-create restarts `ver` at 1 under a new incarnation; the stale holder's `(ver, inc)` is refused. Red under
-/// `mut_ddb_condition_drops_inc`.
+/// D18, C15: a purge and re-create restarts `ver` at 1 under a new incarnation; the stale holder's `(ver, inc)` is refused. Fails with `mut_ddb_condition_drops_inc`
+/// on (run `--test store_contract`; the mutant sweep is `--lib` only, so no registry leg).
 #[tokio::test]
 async fn a_stale_incarnation_is_refused() {
     let c = contract(Arc::new(MemDdb::clean(1)));

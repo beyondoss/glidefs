@@ -72,6 +72,47 @@ for m, r in sorted(rows.items()):
         if r[1] != "y": bad.append(f"BAD-ROW {m}: verus-only needs verus `y` (Verus must sweep it red)")
         if len(r[3]) < 20: bad.append(f"BAD-ROW {m}: verus-only needs a reason (>= 20 chars) in ref")
     if (rust == "-" or r[1] == "claimed") and not re.match(r"^(GAPS:[A-D]\d+|[A-Za-z]+-\d+|#\d+)$", r[3]): bad.append(f"NO-TRACKER {m}: rust `-` or verus `claimed` needs a tracker row in ref")
+# A doc comment that says a mutant turns a test red must be that mutant's registered leg (the sweep runs only registered legs: #419 found a test
+# that passed vacuously because its "red under mut_x" lived only in a comment). Scope: comment blocks in glidefs/ and models/ that sit on a
+# test fn (or inside one); a `//!` block belongs to its file, so some leg of the mutant must name a test of that file. A mutant named next to
+# "in the kernel(s)" is the kernel test's claim, not this test's. RED is the phrase list; widen it, never skip a file.
+RED = re.compile(r"\bred (?:under|in|by|with|when)\b|\bgoes red\b|\bis red\b|\bred:|\bcaught by\b", re.I)
+KERNEL_SIDE = re.compile(r"^[`\s)]*(?:in|is red in|are red in)\s+(?:the\s+)?kernels?\b|^[`\s)]*in `?kernels/", re.I)
+legtests = {m: {leg.split(":", 1)[1].split("::")[-1] for leg in r[2].split("+") if leg.startswith(("glidefs:", "models:"))} for m, r in rows.items()}
+for f in files:
+    if not f.startswith(("glidefs/", "models/")): continue
+    raw = rd(f).split("\n")
+    ftests = {n for ff, n in tests if ff == f}
+    i = 0
+    while i < len(raw):
+        if not re.match(r"\s*//", raw[i]): i += 1; continue
+        j = i
+        while j < len(raw) and re.match(r"\s*//", raw[j]): j += 1
+        block = raw[i:j]; inner = block[0].lstrip().startswith("//!")
+        text = " ".join(re.sub(r"^\s*//[/!]?\s?", "", b) for b in block)
+        owner = None
+        if inner: owner = "<file>"
+        else:
+            k = j
+            while k < len(raw) and re.match(r"\s*#\[", raw[k]): k += 1
+            m = re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)", raw[k]) if k < len(raw) else None
+            if m: owner = m.group(1)
+            else:
+                ind = len(raw[i]) - len(raw[i].lstrip())
+                for k in range(i - 1, -1, -1):
+                    m = re.match(r"(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)", raw[k])
+                    if m and len(m.group(1)) < ind: owner = m.group(2); break
+        if owner and (owner == "<file>" or owner in ftests):
+            for clause in re.split(r"(?<=[.;])\s+", text):
+                if not RED.search(clause): continue
+                for mm in re.finditer(r"\b(mut_[a-z0-9_]+)\b", clause):
+                    name = mm.group(1)
+                    if name not in declared or KERNEL_SIDE.match(clause[mm.end():mm.end() + 60]): continue
+                    have = legtests.get(name, set())
+                    if owner == "<file>": ok = bool(have & ftests)
+                    else: ok = owner in have
+                    if not ok: bad.append(f"UNREGISTERED-CLAIM {name}: {f}:{i + 1} says {'a test of this file' if owner == '<file>' else owner} is red under it, but {REG} has no glidefs:/models: leg naming {'one' if owner == '<file>' else owner} (register the leg and run it red on AWS, or fix the comment)")
+        i = j
 # CI holds no hand-written mutant list
 for wf in ("rust.yml",):
     p = f".github/workflows/{wf}"

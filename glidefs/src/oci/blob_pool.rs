@@ -316,7 +316,7 @@ mod failloud_tests {
     }
 
     /// Two publishes of one tag hold one blob; one fails and releases; the survivor's marker still stands, so the collector keeps the blob its
-    /// manifests are about to name. Red under `mut_oci_marker_by_name_today` (main's key `{tag}.mk` is shared: the failed publish removes the survivor's).
+    /// manifests are about to name. unswept (no registered leg yet) `mut_oci_marker_by_name_today` (main's key `{tag}.mk` is shared: the failed publish removes the survivor's).
     #[tokio::test]
     async fn a_failed_publish_does_not_release_another_publishs_marker_of_the_same_tag() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
