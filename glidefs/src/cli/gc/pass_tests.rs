@@ -555,7 +555,7 @@ async fn a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes() {
 }
 
 /// Row 5.9 through the collector: an `m/` the head still names that answers 404 is `after_404`'s Lost: the pass has no verdict and deletes nothing
-/// (s5.4). The head still names the `m/` (`HeadNow::NamesSame`), a verdict every mutant of `after_404` leaves Lost and a verdict-less pass reaches without the `dead`/`named` test, so no `mut_` feature turns this red: `mut_m404_is_lineage_lost` (the re-read arms) is red in the kernel and in `models/tests/gc_pass_v51.rs`, `mut_dead_ignores_named` in `a_spilled_manifests_packs_and_m_stay_and_an_orphan_m_goes`.
+/// (s5.4). The head still names the `m/` (`HeadNow::NamesSame`), a verdict every mutant of `after_404` leaves Lost and a verdict-less pass reaches without the `dead`/`named` test, so no `mut_` feature fails this test; the `after_404` re-read arms (`mut_m404_is_lineage_lost`) are the kernel's and the model's (`models/tests/gc_pass_v51.rs`), and `mut_dead_ignores_named` belongs to the spilled-manifest test above.
 #[tokio::test]
 async fn an_m_that_is_gone_under_its_head_is_no_verdict_and_deletes_nothing() {
     let w = ddb_world().await;

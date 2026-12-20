@@ -4360,7 +4360,7 @@ mod tests {
     }
 
     /// The marker blocks the delete at grace ZERO, and goes once the manifest naming the pack is published (the claim step's own wait on a
-    /// marker; `delete_decision`'s second-line marker check is red under `mut_delete_ignores_marker` in `test_the_delete_decision_needs_every_condition`).
+    /// marker; `delete_decision`'s second-line marker check is the registered leg of `mut_delete_ignores_marker` in `test_the_delete_decision_needs_every_condition`).
     #[tokio::test]
     async fn test_a_pending_publish_marker_blocks_the_delete_until_its_manifest_is_published() {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());

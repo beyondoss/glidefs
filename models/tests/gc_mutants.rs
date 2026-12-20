@@ -57,7 +57,7 @@ fn scenario_one_kill_never_loses_a_pack() {
 
 /// A cut lands its snapshot after the pass listed the snapshots, then the volume drops the pack; a fork child of it lands after the heads were
 /// listed: the heads are read first, then the snapshots, and the cut's snapshot is the root the pass finds (`mut_scan_heads_last`: the kernel's
-/// old order is red in `kernels/tests/gc_scan.rs` (registered leg `kernels`) and in Verus; this model test stays green under it, because no snapshot is removed here).
+/// old order fails in `kernels/tests/gc_scan.rs` (registered leg `kernels`) and in Verus; this model test passes under it, because no snapshot is removed here).
 #[test]
 fn scenario_a_hop_chain_through_snapshots_is_found_by_the_scan_order() {
     no_property_is_violated(gc::hop_chain(true));
