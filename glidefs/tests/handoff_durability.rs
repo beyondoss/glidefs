@@ -59,6 +59,14 @@ struct TestProfile {
 }
 
 #[allow(dead_code)]
+/// How long a predecessor may take to exit after SIGHUP before the test calls it hung.
+/// The handoff may wait up to 30 s to fence the export set and up to 30 s more for an
+/// admitted flush cycle to finish (`EXPORT_SET_FENCE_WAIT`, `CUT_WAIT`); on a loaded CI
+/// runner the flush cycle alone took 30 s (v0.11.1 tag, Kernel Devices user-copy), which a
+/// 30 s budget failed although the handoff was correct. Two minutes covers both waits with
+/// room for the cutover; a predecessor still alive past it is stuck.
+const PREDECESSOR_EXIT_DEADLINE: Duration = Duration::from_secs(120);
+
 const PR_PROFILE: TestProfile = TestProfile {
     name: "per-pr",
     device_count: 1,
@@ -964,23 +972,23 @@ async fn run_handoff_durability_test(
         // poll its PID via /proc.
         match p.process.take() {
             Some(mut child) => {
-                match tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+                match tokio::time::timeout(PREDECESSOR_EXIT_DEADLINE, child.wait()).await {
                     Ok(Ok(status)) if !status.success() => {
                         anyhow::bail!("predecessor exited with status {status:?}");
                     }
                     Ok(Ok(_)) => { /* clean exit */ }
                     Ok(Err(e)) => anyhow::bail!("wait on predecessor: {e}"),
                     Err(_) => anyhow::bail!(
-                        "predecessor pid {old_pid} did not exit in 30s"
+                        "predecessor pid {old_pid} did not exit in {}s", PREDECESSOR_EXIT_DEADLINE.as_secs()
                     ),
                 }
             }
             None => {
                 // Adopted process — poll /proc/<pid>.
-                let deadline = t0 + Duration::from_secs(30);
+                let deadline = t0 + PREDECESSOR_EXIT_DEADLINE;
                 while std::path::Path::new(&format!("/proc/{old_pid}")).exists() {
                     if Instant::now() > deadline {
-                        anyhow::bail!("predecessor pid {old_pid} did not exit in 30s");
+                        anyhow::bail!("predecessor pid {old_pid} did not exit in {}s", PREDECESSOR_EXIT_DEADLINE.as_secs());
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }

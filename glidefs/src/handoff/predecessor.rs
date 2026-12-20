@@ -275,6 +275,7 @@ async fn run_protocol(
     // created or removed, so this snapshot is the final export set and the
     // successor's HELLO_ACK reconcile makes it match. Taken before the
     // snapshot; waits for creates and removes already in flight.
+    let fence_started = Instant::now();
     let Some(set_fence) = coord.router().fence_export_set(EXPORT_SET_FENCE_WAIT).await else {
         let reason = AbortReason::Other(format!(
             "an export create or remove did not finish within {}s; handoff not started",
@@ -294,7 +295,11 @@ async fn run_protocol(
         send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.into()))).await?;
         return Ok(HandoffOutcome::Aborted { reason: reason.into(), duration: started.elapsed() });
     }
+    let fence_ms = fence_started.elapsed().as_millis() as u64;
+    let cut_started = Instant::now();
     coord.prepare_snapshot().await?;
+    // Both waits are bounded (EXPORT_SET_FENCE_WAIT, CUT_WAIT); a slow handoff shows which one it spent.
+    tracing::info!(target: "glidefs.timing", fence_ms, cut_ms = cut_started.elapsed().as_millis() as u64, "handoff: export set fenced and flushes cut");
 
     // Build snapshot of our exports.
     let exports = coord.snapshot().await;
