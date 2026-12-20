@@ -33,3 +33,4 @@ assert_not_impl_any!(glidefs_kernels::cache_loss::AttachGo: Clone, Copy);
 fn the_performer_types_cannot_be_copied() {
     // the assertions above are compile-time; this test exists so `cargo test` builds the file
 }
+assert_not_impl_any!(glidefs_kernels::socket_path::RemoveStale: Clone, Copy);
