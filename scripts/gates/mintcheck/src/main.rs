@@ -86,10 +86,11 @@ fn item_attrs(it: &Item) -> &[Attribute] {
 }
 /// Every item at ANY depth: through `mod { }`, `verus! { }`, and fn bodies and blocks (an `impl Default for Tok` inside a fn body is an impl like any
 /// other). `skip_test` drops `#[cfg(test)]` items and methods.
-struct Collect<'a> { skip_test: bool, out: &'a mut Vec<Item>, errs: &'a mut Vec<String>, file: &'a str }
+struct Collect<'a> { skip_cfg: bool, skip_test: bool, out: &'a mut Vec<Item>, errs: &'a mut Vec<String>, file: &'a str }
 impl<'a, 'ast> Visit<'ast> for Collect<'a> {
     fn visit_item(&mut self, it: &'ast Item) {
         if self.skip_test && is_cfg_test(item_attrs(it)) { return; }
+        if self.skip_cfg && item_attrs(it).iter().any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")) { return; }   // a cfg'd item, and everything under it, may never compile
         if let Item::Macro(m) = it {
             if m.mac.path.is_ident("verus") || m.mac.path.is_ident("verus_") {
                 match parse2::<File>(fix_not_is(m.mac.tokens.clone())) {
@@ -107,8 +108,9 @@ impl<'a, 'ast> Visit<'ast> for Collect<'a> {
         visit::visit_impl_item_fn(self, f);
     }
 }
-fn flat(items: &[Item], skip_test: bool, out: &mut Vec<Item>, errs: &mut Vec<String>, file: &str) {
-    let mut c = Collect { skip_test, out, errs, file };
+fn flat(items: &[Item], skip_test: bool, out: &mut Vec<Item>, errs: &mut Vec<String>, file: &str) { flat_cfg(items, skip_test, false, out, errs, file) }
+fn flat_cfg(items: &[Item], skip_test: bool, skip_cfg: bool, out: &mut Vec<Item>, errs: &mut Vec<String>, file: &str) {
+    let mut c = Collect { skip_cfg, skip_test, out, errs, file };
     for it in items { c.visit_item(it); }
 }
 
@@ -372,13 +374,15 @@ fn main() {
     let root = std::env::var("MINTCHECK_ROOT").unwrap_or_else(|_| ".".into());
     let mut out: Vec<String> = vec![];
     let mut pool = Pool { fns: vec![] };
-    let mut per_file: Vec<(String, String, Vec<Item>, Vec<Item>)> = vec![]; // flags, path, all items, non-test items
+    let mut per_file: Vec<(String, String, Vec<Item>, Vec<Item>, Vec<Item>)> = vec![]; // flags, path, all items, non-test items, items under no #[cfg] (P files only)
     for (fl, p) in &files {
         let src = match std::fs::read_to_string(format!("{root}/{p}")) { Ok(s) => s, Err(e) => { out.push(format!("PARSE {p}: unreadable ({e})")); continue } };
         let file = match parse_file(&src) { Ok(f) => f, Err(e) => { out.push(format!("PARSE {p}:{}: does not parse ({e}); the gate cannot read it", e.span().start().line)); continue } };
         let (mut all, mut live) = (vec![], vec![]);
         flat(&file.items, false, &mut all, &mut out, p);
         flat(&file.items, true, &mut live, &mut out, p);
+        let mut uncfg = vec![];
+        if fl.contains('P') { flat_cfg(&file.items, false, true, &mut uncfg, &mut vec![], p); }   // P reads only items no enclosing #[cfg] can switch off
         for it in &live {
             match it {
                 Item::Fn(f) => if let Some(g) = fn_of(p, None, is_pub(&f.vis), &f.attrs, &f.sig, &f.block) { pool.fns.push(g) },
@@ -391,12 +395,12 @@ fn main() {
                 _ => {}
             }
         }
-        per_file.push((fl.clone(), p.clone(), all, live));
+        per_file.push((fl.clone(), p.clone(), all, live, uncfg));
     }
     let exempt = |keys: &[String]| keys.iter().any(|k| ex.contains(k));
     // MINT-NO-OBSERVATION / MINT-ECHO: the pub fns of a defining file that return a performer type
     for (i, f) in pool.fns.iter().enumerate() {
-        if !per_file.iter().any(|(fl, p, _, _)| *p == f.file && fl.contains('M')) || !f.is_pub || f.mutant_only { continue; }
+        if !per_file.iter().any(|(fl, p, _, _, _)| *p == f.file && fl.contains('M')) || !f.is_pub || f.mutant_only { continue; }
         for t in &perf {
             let nested = !pool.returns(f, t);
             let key = format!("{}{}", f.impl_ty.as_ref().map(|x| format!("{x}::")).unwrap_or_default(), f.name);
@@ -446,7 +450,7 @@ fn main() {
         }
     }
     // MINT-TRAIT: a trait impl for / returning a performer type, a derive that copies or builds one from nothing
-    for (fl, p, _all, live) in &per_file {
+    for (fl, p, _all, live, _) in &per_file {
         if !fl.contains('T') { continue; }
         for it in live {
             match it {
@@ -477,7 +481,7 @@ fn main() {
         }
     }
     // SEALED-IMPL: an impl of a sealed trait anywhere (tests included) but its home, unless it is a seeded mutant's (`#[cfg(feature = "mut_..")]`)
-    for (fl, p, all, _live) in &per_file {
+    for (fl, p, all, _live, _) in &per_file {
         if !fl.contains('S') { continue; }
         for it in all {
             let Item::Impl(im) = it else { continue };
@@ -494,7 +498,7 @@ fn main() {
     }
     // `P` files: the compiler test of the performer types. `assert_not_impl_any!(path::Type: Clone, Copy)` counts only as a real item of the file: a comment, a
     // string or a `#[cfg(..)]`'d assertion (`#[cfg(any())]` never compiles) is not read.
-    for (fl, p, all, _live) in &per_file {
+    for (fl, p, _all, _live, all) in &per_file {
         if !fl.contains('P') { continue; }
         for it in all {
             let Item::Macro(m) = it else { continue };
