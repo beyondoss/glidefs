@@ -1113,7 +1113,8 @@ pub(crate) mod slack_tests {
 
         *fake.fail.lock().unwrap() = (1000, 503);
         fake.asked.lock().unwrap().clear();
-        let err = d.delete_if_match(&key, "\"v9\"").await.unwrap_err();
+        // An unbounded retry never ends: the timeout turns that hang into a loud failure.
+        let err = tokio::time::timeout(Duration::from_secs(30), d.delete_if_match(&key, "\"v9\"")).await.expect("a throttled delete ends within the bound").unwrap_err();
         assert!(err.contains("503"), "{err}");
         assert_eq!(fake.asked.lock().unwrap().len() as u32, glidefs_kernels::attempts::bound(glidefs_kernels::attempts::Site::ConditionalDelete));
 
