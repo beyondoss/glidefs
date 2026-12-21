@@ -1,5 +1,8 @@
 name: Cross Compile
 
+# On a v* tag this is the release: it builds, runs the whole gate (rust.yml and crash-replay.yml), and publishes (GitHub release, S3) only when
+# the build and every gate job are green. A flaky gate job: "Re-run failed jobs" on this run. On demand (workflow_dispatch) it only builds.
+
 on:
   push:
     tags:
@@ -120,9 +123,19 @@ jobs:
           path: artifacts/
           retention-days: 7
 
+  gate-rust:
+    name: Gate
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/rust.yml
+
+  gate-crash-replay:
+    name: Gate
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/crash-replay.yml
+
   release:
     name: Create GitHub Release
-    needs: cross-compile
+    needs: [cross-compile, gate-rust, gate-crash-replay]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
@@ -153,9 +166,10 @@ jobs:
 
   publish-s3:
     name: Publish binaries to S3
-    needs: cross-compile
+    needs: [cross-compile, gate-rust, gate-crash-replay]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    # Tags only: a manual run of any branch used to overwrite glidefs/latest/ with an untested build.
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       id-token: write
       contents: read

@@ -1,16 +1,16 @@
 name: Rust
 
-# CI is a release gate, not a merge gate (fix forward): it runs on a v* tag, and on demand for any branch or PR head
-# (`gh workflow run rust.yml --ref <branch>`, or "Run workflow" in the Actions tab). Merges to main do not wait on it.
+# CI is a release gate, not a merge gate (fix forward): the release workflow (cross-compile.yml) calls it on a v* tag and publishes nothing
+# unless every job here is green. On demand for any branch or PR head: `gh workflow run rust.yml --ref <branch>`, or "Run workflow" in the
+# Actions tab. Merges to main do not wait on it.
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
   workflow_dispatch:
 
 # A new on-demand run of a branch cancels that branch's older run; a tag always runs to the end.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A literal name: in a called workflow `github.workflow` is the CALLER's, so the two would share a group and cancel each other.
+  group: rust-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
@@ -67,7 +67,8 @@ jobs:
       # The models drive the real kernels. `bug_repro_*` tests pass while today's collector still loses the pack they name.
       - name: Test (glidefs-models)
         # One test at a time: each explores up to ~150M states on 8 threads, and the sum of several in one process does not fit the runner.
-        run: cargo test -p glidefs-models --profile ci -- --test-threads=1
+        # --no-fail-fast: a stale CORRESPONDENCE.md is the first test binary, and it stopped every model behind it from running (v0.11.1, .3, .4).
+        run: cargo test -p glidefs-models --profile ci --no-fail-fast -- --test-threads=1
 
   vm-init:
     name: VM profiling initramfs
