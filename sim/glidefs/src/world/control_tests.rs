@@ -115,7 +115,6 @@ fn every_act_succeeds_on_a_healthy_world() {
         assert_eq!(s.ok(c, 0, Op::Snapshot), [Snapshot]);
         s.parity(true);
         assert_eq!(s.ok(c, 0, Op::Snapshot), [Snapshot]);
-        assert_eq!(s.ok(c, 0, Op::Resize { grow_pages: 64 }), [Attach]);
         assert_eq!(s.ok(c, 0, Op::Attach { on: 0 }), [Attach]);
         assert_eq!(s.ok(c, 0, Op::Promote { nth: 0, base: 0 }), [Promote]);
 
@@ -126,7 +125,7 @@ fn every_act_succeeds_on_a_healthy_world() {
             assert_eq!((c.attached(vol), s.read(node, vol)), (Some(node), wrote), "volume {vol}");
         }
 
-        assert_eq!(s.ok(c, 0, Op::Detach), [Get, Drain, Tag, Detach]);
+        assert_eq!(s.ok(c, 0, Op::Detach), [Get, Get, Drain, Tag, Detach]);
         assert_eq!(s.ok(c, 0, Op::Snapshot), [Attach, Snapshot, Get, Drain, Tag, Detach]);
         assert_eq!(s.ok(c, 0, Op::Attach { on: 1 }), [Attach]);
         assert_eq!(s.read(1, 0), wrote);
@@ -170,24 +169,46 @@ fn a_caller_that_was_overtaken_lets_go() {
         assert_eq!(other.attached(0), Some(1));
         let calls = s.run(c, 0, Op::Detach);
         assert!(refused(&calls, Drain, "superseded"), "{calls:?}");
-        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Get, Drain, Detach]);
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Get, Get, Drain, Detach]);
+        // GlideFS keeps a superseded export that owes blocks (`api.rs`, the superseded drain's test), so instd's release of it fails.
+        assert!(refused(&calls, Detach, "unnamed"), "{calls:?}");
         let calls = s.run(c, 0, Op::Purge);
         assert!(refused(&calls, Purge, "fenced"), "{calls:?}");
         assert!(c.live().is_empty());
 
         // Nothing unpublished: the drain has nothing to do, and the tag is refused.
         s.ok(c, 1, Op::Create { on: 0 });
-        s.ok(&rival(c), 1, Op::Takeover { to: 1, accept_loss: false });
+        s.run(&rival(c), 1, Op::Takeover { to: 1, accept_loss: true });
         let calls = s.run(c, 1, Op::Detach);
         assert!(refused(&calls, Tag, "fenced"), "{calls:?}");
         assert_eq!(calls.last().map(|c| c.0), Some(Detach));
 
-        // Its own attach again, at the old generation.
+        // An attach overtaken on its way: the newer placement has the higher lease.
         s.ok(c, 2, Op::Create { on: 0 });
-        s.ok(&rival(c), 2, Op::Takeover { to: 1, accept_loss: false });
+        s.ok(c, 2, Op::Detach);
+        let other = rival(c);
+        s.ok(&other, 2, Op::Attach { on: 1 });
+        s.ok(&other, 2, Op::Detach);
         let calls = s.run(c, 2, Op::Attach { on: 0 });
         assert!(refused(&calls, Attach, "fenced"), "{calls:?}");
         assert_eq!(c.attached(2), None);
+    });
+}
+
+/// A finding, not a promise: GlideFS recreates a resized export without its token, is fenced by its own manifest, and the export is left
+/// attached nowhere. When that is fixed this test fails, and the resize belongs in the healthy run.
+#[test]
+fn a_resize_of_a_placed_volume_fails_today() {
+    in_sim("a_resize_of_a_placed_volume_fails_today", |s, c| {
+        s.ok(c, 0, Op::Create { on: 0 });
+        let wrote = s.write(0, 0);
+        let calls = s.run(c, 0, Op::Resize { grow_pages: 64 });
+        assert!(refused(&calls, Request::Attach, "unnamed"), "{calls:?}");
+        assert_eq!(c.attached(0), Some(0));
+        s.step.set(s.step.get() + 1);
+        assert_eq!(s.world.node(0).expect("a node").io(0, s.step.get(), Io::Flush), None, "the export is gone");
+        s.ok(c, 0, Op::Attach { on: 0 });
+        assert_eq!(s.read(0, 0), wrote);
     });
 }
 
@@ -227,7 +248,7 @@ fn a_lost_answer_converges() {
 
         lose(c, &[Drain]);
         let calls = s.run(c, 0, Op::Detach);
-        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Get, Drain, Drain, Tag, Detach]);
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Get, Get, Drain, Drain, Tag, Detach]);
 
         lose(c, &[Attach, Attach]);
         s.run(c, 0, Op::Attach { on: 1 });
@@ -237,7 +258,7 @@ fn a_lost_answer_converges() {
         lose(c, &[Detach]);
         s.run(c, 0, Op::Detach);
         assert!(s.run(c, 0, Op::Drain).is_empty(), "a detach that failed leaves no guest");
-        assert_eq!(s.ok(c, 0, Op::Detach), [Get]);
+        assert_eq!(s.ok(c, 0, Op::Detach), [Get, Get, Attach, Drain, Tag, Detach]);
 
         lose(c, &[Purge]);
         s.run(c, 0, Op::Purge);

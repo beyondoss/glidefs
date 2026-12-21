@@ -13,7 +13,7 @@
 //! | `503 retry_later` on any PUT (`G:947`) | the same PUT, six times at most, after 1 s or more | Spent: a refused call |
 //! | Attach (`M:597`, `G:1660`) | `PUT ?intent=attach&ref&who` `{size_gb, kind, ublk_queues, tok}` | OK: attached. Anything else: `Detached`, with no cleanup. No answer: delivered again once |
 //! | Attach of an attached volume (`M:628`): a redelivery, or the node restarted | the same PUT, same generation, the node's present lease | 4xx: the VM is lost, the volume is `Detached`. Else unchanged |
-//! | Detach (`G:2352`) | `GET ?ref`; `POST /drain`; `POST /tag {tag}`; `DELETE ?ref` | GET 404: done. Drain: three tries on 5xx or none (`G:2239`). `superseded` or `(fenced)`: skip to the DELETE. Any other failure: `Failed`, and the next detach starts over |
+//! | Detach (`M:1583`, `M:1631`, `G:2352`) | `GET ?ref`; the device, and an attach if it is gone; `POST /drain`; `POST /tag {tag}`; `DELETE ?ref` | GET 404: done. Drain: three tries on 5xx or none (`G:2239`). `superseded` or `(fenced)`: skip to the DELETE. Any other failure: `Failed`, and the next detach starts over |
 //! | Drain (`G:2239`) | `POST /drain?ref` | Three tries |
 //! | Snapshot (`M:1151`, `G:2453`) | `POST /snapshot?ref`, or `{owner}` for a capture's cut (`S:274`) | `snapshot_persisted: false`: three tries, then an error. A capture's cut with no answer: close the tag, list it, delete each, list (`S:345`, `S:395`) |
 //! | Snapshot of a detached volume (`M:1178`) | attach at the record's own token; `POST /snapshot`; detach | |
@@ -23,7 +23,7 @@
 //! | Takeover (`orchestrator/src/coordinator/creation.rs:181`) | an attach at a new token on another node | `cache_lost` and the loss accepted: `POST /rollback?ref`, then the attach again. Beyond never sends a rollback itself: an operator does |
 //! | Resize | the attach PUT with a larger `size_gb` | GlideFS's contract (`glidefs/src/block/api.rs`, "resize"); instd never sends it |
 //!
-//! Left out: the `fsync` of the host's device before a detach (`M:1631`; there is no page cache here), and `GET`s that only fill instd's caches.
+//! Left out: the `fsync` itself (there is no page cache here), and `GET`s that only fill instd's caches.
 use super::World;
 use crate::history::{Answer, Boot, DiskLeft, Request, Token, What};
 use crate::plan::{self, NodeId, Source, StepId, Vol};
@@ -289,7 +289,7 @@ impl Control {
                 // instd's sweep finishes a failed detach before the volume is placed again.
                 Life::Detaching if run.up(v.home).is_some() => {
                     run.op = Op::Detach;
-                    self.detach(run, v);
+                    self.detach(run, v, true);
                     run.op = op;
                     if matches!(v.life, Life::Detached) {
                         self.place(run, v, on);
@@ -297,7 +297,7 @@ impl Control {
                 }
                 _ => {}
             },
-            Op::Detach if attached.is_some() || matches!(v.life, Life::Detaching) && run.up(v.home).is_some() => self.detach(run, v),
+            Op::Detach if attached.is_some() || matches!(v.life, Life::Detaching) && run.up(v.home).is_some() => self.detach(run, v, true),
             Op::Drain => {
                 if let Some(on) = attached {
                     self.drain(run, v, on);
@@ -567,8 +567,8 @@ impl Control {
         self.call(run, on, Request::Drain, v.token, Method::POST, run.named("/drain", v), vec![], COMMAND)
     }
 
-    /// `run_detach_plan`, on the record's node.
-    fn detach(&self, run: &mut Run, v: &mut Volume) {
+    /// `run_detach_plan`, on the record's node. `keep`: a guest wrote through this export, so its device is flushed first.
+    fn detach(&self, run: &mut Run, v: &mut Volume, keep: bool) {
         let on = match v.life {
             Life::Attached { on, .. } => on,
             _ => v.home,
@@ -576,10 +576,9 @@ impl Control {
         // The VM is gone before the first request, and a detach that fails leaves the volume here.
         (v.life, v.home) = (Life::Detaching, on);
         self.save(run.vol, v);
-        let got = self.call(run, on, Request::Get, v.token, Method::GET, run.named("", v), vec![], COMMAND);
-        match got {
+        match self.call(run, on, Request::Get, v.token, Method::GET, run.named("", v), vec![], COMMAND) {
             Got::Refused { status: 404, .. } => v.life = Life::Detached,
-            Got::Ok(_) => {
+            Got::Ok(_) if !keep || self.device(run, v, on) => {
                 let drained = self.drain(run, v, on);
                 let release = drained.is("superseded") || drained.ok() && {
                     let tag = body(json!({ "tag": run.name() }));
@@ -595,6 +594,16 @@ impl Control {
             }
             _ => {}
         }
+    }
+
+    /// `flush_device`: instd opens the volume's device, and if there is none while the export "exists" (GlideFS answers a `GET` of a detached
+    /// volume from its head), it asks for the device with its attach again. The daemon's list stands for the device: an export has one while it
+    /// is listed.
+    fn device(&self, run: &mut Run, v: &Volume, on: NodeId) -> bool {
+        let Got::Ok(listed) = self.call(run, on, Request::Get, v.token, Method::GET, "/api/exports".into(), vec![], COMMAND) else { return false };
+        let name = run.name();
+        listed["exports"].as_array().is_some_and(|all| all.iter().any(|e| e["name"] == name.as_str()))
+            || self.attach(run, v, on, v.token, v.bytes).ok()
     }
 
     /// A cut, sent again while GlideFS says it did not reach the store.
@@ -631,7 +640,7 @@ impl Control {
         let on = v.home;
         if self.attach(run, v, on, v.token, v.bytes).ok() {
             self.cut(run, v, on, None);
-            self.detach(run, v);
+            self.detach(run, v, false);
             // The record was `Detached` throughout: a transient export left behind is the sweep's.
             v.life = Life::Detached;
         }
