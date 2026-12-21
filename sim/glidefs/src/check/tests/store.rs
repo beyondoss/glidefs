@@ -72,6 +72,10 @@ impl Cell {
             cut(&mut self.store);
             // What a crash took from the disk was never published: a publish of what is there leaves the store no other.
             self.store.retain(|e| self.disk.contains(e));
+            if self.store.is_empty() {
+                // Only a broken store gets here.
+                self.store.extend(self.disk.last().copied());
+            }
         }
     }
 }

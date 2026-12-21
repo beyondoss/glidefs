@@ -92,6 +92,8 @@ impl Owner {
             (self.token, self.token_at) = (token, now);
         }
         self.mark = Mark::from([Some(disk)]);
+        // The newest owner again: what its guest writes from here on can be published.
+        self.owes.retain(|boot, _| boot.node != disk.node);
         let served = match self.holder {
             Some(was) if was != disk => Served::Reloaded { same_disk: false },
             Some(_) if self.fenced => Served::Reloaded { same_disk: true },
