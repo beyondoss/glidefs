@@ -315,7 +315,7 @@ fn an_unread_page_stays_open_through_a_flush_and_is_then_covered() {
     h.flush(0);
     h.down(0, DiskLeft::Whole);
     h.read(0, w(b));
-    h.illegal("lost_flushed_write");
+    h.illegal("unsettled");
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn a_clean_detach_moves_everything() {
     h.read(1, w(b));
     h.legal();
     h.read(1, ZERO);
-    h.illegal("stale_read");
+    h.illegal("lost_flushed_write");
     let h = story(|h| {
         let a = h.write(0);
         h.write(0);
@@ -577,5 +577,20 @@ fn a_purged_name_starts_again_blank() {
     h.ctl(0, 0, Control::Purge, 1);
     h.ctl(0, 0, Control::Create { on: 0 }, 2);
     h.read(0, ZERO);
+    h.legal();
+}
+
+#[test]
+fn a_crash_of_the_disk_does_not_take_from_the_store() {
+    // `b` may have been published by the background flush before the crash put the disk back to the drained `a`.
+    let mut h = H::new();
+    let a = h.write(0);
+    h.ctl(0, 0, DRAIN, 1);
+    let b = h.write(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(a));
+    h.down(0, DiskLeft::Nothing);
+    h.takeover();
+    h.read(1, w(b));
     h.legal();
 }

@@ -9,9 +9,10 @@ use std::rc::Rc;
 
 #[derive(Debug)]
 pub struct Cell {
+    /// What the page may hold: one value once a fork has read it.
     pub values: BTreeSet<Page>,
-    /// A fork has read it: `values` is the one it saw.
-    pub read: bool,
+    /// What it could hold when it was cut.
+    pub cut: BTreeSet<Page>,
 }
 
 #[derive(Debug)]
@@ -26,7 +27,10 @@ pub struct Cut {
 impl Cut {
     /// Copy a volume with these `pages`, itself made from `origin`, for a request sent at `sent` and answered at `now`.
     pub fn of(pages: &BTreeMap<u32, Content>, origin: Option<&Rc<Cut>>, sent: Time, now: Time) -> Rc<Cut> {
-        let cell = |c: &Content| Rc::new(RefCell::new(Cell { values: c.cut(sent), read: false }));
+        let cell = |c: &Content| {
+            let values = c.cut(sent);
+            Rc::new(RefCell::new(Cell { cut: values.clone(), values }))
+        };
         Rc::new(Cut { answered: now, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), origin: origin.cloned() })
     }
 

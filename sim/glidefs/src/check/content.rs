@@ -48,22 +48,27 @@ enum Place {
 struct Cluster {
     value: Page,
     step: Option<StepId>,
+    /// When the write was sent: unlike `s`, no read moves it.
+    sent: Time,
     s: Time,
     done: Time,
     happened: bool,
     /// When the write was answered Ok, else never.
     ok: Time,
     place: Place,
-    /// Covered on the disk, and in the store.
+    /// A cover reached it.
     durable: bool,
-    published: bool,
+    /// Whether the disk, and the store, may still hold it. A cover ends that for everything certainly older than what it covers, then and
+    /// there: a read that comes later orders nothing that was already covered.
+    on_disk: bool,
+    in_store: bool,
     /// Came with the copy this volume was forked from.
     origin: bool,
 }
 
 impl Cluster {
     fn held(value: Page, at: Time) -> Cluster {
-        Cluster { value, step: None, s: at, done: at, happened: true, ok: NEVER, place: Place::Initial, durable: true, published: true, origin: false }
+        Cluster { value, step: None, sent: at, s: at, done: at, happened: true, ok: NEVER, place: Place::Initial, durable: true, on_disk: true, in_store: true, origin: false }
     }
     /// The finish that reads must respect: a write that may never have happened forces nothing.
     fn f(&self) -> Time {
@@ -91,10 +96,16 @@ impl World {
         }
     }
 
-    /// Whether some cluster covered by `by` is certainly newer than cluster `i`.
-    fn dead(&self, i: usize, by: fn(&Cluster) -> bool) -> bool {
-        let done = self.clusters[i].done;
-        self.clusters.iter().enumerate().any(|(j, c)| j != i && by(c) && done < c.s)
+    /// Cluster `i` is covered: what is certainly older than it is gone from the disk, and with `publish` from the store.
+    fn supersede(&mut self, i: usize, publish: bool) {
+        self.clusters[i].durable = true;
+        let s = self.clusters[i].s;
+        for (j, x) in self.clusters.iter_mut().enumerate() {
+            if j != i && x.done < s {
+                x.on_disk = false;
+                x.in_store &= !publish;
+            }
+        }
     }
 
     /// The world in which the read sent at `sent` and answered `now` returned cluster `i`, if that is legal.
@@ -116,33 +127,38 @@ impl World {
                     y.place = if before.done < y.s { Place::Lost } else { Place::Shadowed };
                 }
             }
-            let c = &mut w.clusters[i];
-            c.place = Place::Chosen;
+            w.clusters[i].place = Place::Chosen;
+            // What was there when the cover ran is what is read now, so the other survivors were not.
             if let Some(publish) = w.covered {
-                c.durable = true;
-                c.published |= publish;
+                w.clusters[i].durable = true;
+                for (j, x) in w.clusters.iter_mut().enumerate() {
+                    if j != i && x.place != Place::Write {
+                        x.on_disk = false;
+                        x.in_store &= !publish;
+                    }
+                }
             }
         }
         Some(w)
     }
 
-    fn cover(&mut self, before: Time, publish: bool) {
+    /// A cover of what was answered before `before`, and of `fua`'s write.
+    fn cover(&mut self, before: Time, publish: bool, fua: Option<StepId>) {
         self.covered = Some(publish || self.covered == Some(true));
         let sole = !self.chosen() && self.clusters.iter().filter(|c| c.place == Place::Initial).count() == 1;
-        for c in &mut self.clusters {
+        for i in 0..self.clusters.len() {
+            let c = self.clusters[i];
             let there = c.place == Place::Chosen || (sole && c.place == Place::Initial);
-            if there || (c.place == Place::Write && c.ok < before) {
-                c.durable = true;
-                c.published |= publish;
+            if there || (c.place == Place::Write && (c.ok < before || (fua.is_some() && c.step == fua))) {
+                self.supersede(i, publish);
             }
         }
     }
 
     fn crash(&mut self, now: Time, torn: bool) {
-        let dead: Vec<bool> = (0..self.clusters.len()).map(|i| self.clusters[i].place == Place::Lost || self.dead(i, |c| c.durable)).collect();
-        for (c, dead) in self.clusters.iter_mut().zip(dead) {
-            if dead {
-                c.place = Place::Lost;
+        for c in &mut self.clusters {
+            if c.place == Place::Lost || !c.on_disk {
+                (c.place, c.on_disk) = (Place::Lost, false);
             } else {
                 c.place = Place::Initial;
                 c.done = c.done.min(now);
@@ -151,19 +167,18 @@ impl World {
         self.covered = None;
         // Power loss may tear unsynced bytes at 512 (`E-powerloss`, `kernels/src/durability.rs`): a page with an uncovered write may be a mix.
         if torn && self.clusters.iter().any(|c| c.place == Place::Initial && !c.durable && c.step.is_some()) {
-            self.clusters.push(Cluster { durable: false, published: false, ..Cluster::held(Page::Garbage, now) });
+            self.clusters.push(Cluster { durable: false, in_store: false, ..Cluster::held(Page::Garbage, now) });
         }
     }
 
     fn reload(&mut self, now: Time, same_disk: bool) {
-        let alive: Vec<bool> = (0..self.clusters.len())
-            .map(|i| !self.dead(i, |c| c.published) || (same_disk && self.clusters[i].place != Place::Lost && !self.dead(i, |c| c.durable)))
-            .collect();
-        // What is in neither is kept as lost: it still says what is older than it, and what a later read of it was.
-        for (c, alive) in self.clusters.iter_mut().zip(alive) {
+        // What neither holds is kept as lost: it still says what a later read of it was.
+        for c in &mut self.clusters {
+            let alive = c.in_store || (same_disk && c.place != Place::Lost && c.on_disk);
             c.place = if alive { Place::Initial } else { Place::Lost };
+            c.on_disk = alive;
             c.done = c.done.min(now);
-            c.durable = c.published;
+            c.durable = c.in_store;
         }
         self.covered = Some(true);
     }
@@ -211,7 +226,7 @@ impl Content {
 
     pub fn write(&mut self, step: StepId, value: Page, now: Time) {
         for w in &mut self.0 {
-            let c = Cluster { step: Some(step), done: NEVER, happened: false, place: Place::Write, durable: false, published: false, ..Cluster::held(value, now) };
+            let c = Cluster { step: Some(step), done: NEVER, happened: false, place: Place::Write, durable: false, ..Cluster::held(value, now) };
             w.clusters.push(c);
         }
     }
@@ -229,14 +244,12 @@ impl Content {
 
     /// A flush (or with `publish`, a drain, snapshot or detach) sent at `before` succeeded.
     pub fn cover(&mut self, before: Time, publish: bool) {
-        self.0.iter_mut().for_each(|w| w.cover(before, publish));
+        self.0.iter_mut().for_each(|w| w.cover(before, publish, None));
     }
 
-    /// The write of `step` carried FUA and was answered Ok: it covers itself.
-    pub fn forced(&mut self, step: StepId) {
-        for c in self.0.iter_mut().flat_map(|w| &mut w.clusters).filter(|c| c.step == Some(step)) {
-            c.durable = true;
-        }
+    /// The write of `step`, sent at `before`, carried FUA and was answered Ok: a flush that covers itself too.
+    pub fn fua(&mut self, step: StepId, before: Time) {
+        self.0.iter_mut().for_each(|w| w.cover(before, false, Some(step)));
     }
 
     /// The process holding the disk died. `torn`: by power loss.
@@ -285,7 +298,9 @@ impl Content {
             if value == Page::Garbage { "garbage" } else { "future_or_foreign_write" }
         } else if found.iter().any(|i| w.readable(&w.clusters[*i])) {
             "stale_read"
-        } else if found.iter().all(|i| w.clusters[*i].place != Place::Shadowed) && found.iter().any(|i| w.dead(*i, |c| c.durable || c.published)) {
+        } else if found.iter().all(|i| w.clusters[*i].place != Place::Shadowed)
+            && found.iter().any(|i| w.clusters.iter().any(|c| c.durable && w.clusters[*i].done < c.sent))
+        {
             "lost_flushed_write"
         } else {
             "unsettled"

@@ -136,7 +136,7 @@ impl Data {
                     // A FUA write is a flush: it covers every write answered before it, and itself.
                     if fua && v.owner.holds(on.node) {
                         v.cover(at, false);
-                        (page..page + pages).for_each(|p| v.page(p).forced(step));
+                        (page..page + pages).for_each(|p| v.page(p).fua(step, at));
                     }
                 }
             }
@@ -164,9 +164,7 @@ impl Data {
         match content.read(got, sent, now) {
             Ok(true) => {
                 if let Some(cell) = cell {
-                    let mut cell = cell.borrow_mut();
-                    cell.values = BTreeSet::from([got]);
-                    cell.read = true;
+                    cell.borrow_mut().values = BTreeSet::from([got]);
                 }
                 Ok(())
             }
@@ -188,7 +186,7 @@ impl Data {
                     let own = matches!(got, Page::Written(s) if self.written.get(&s).is_some_and(|(of, _)| *of == vol));
                     if !own && got != Page::Garbage && !cell.values.contains(&got) {
                         let late = matches!(got, Page::Written(s) if self.written.get(&s).is_some_and(|(_, at)| *at > origin.answered));
-                        let kind = if cell.read || late { "copy_changed" } else { "copy_missed_write" };
+                        let kind = if cell.cut.contains(&got) || late { "copy_changed" } else { "copy_missed_write" };
                         return Err(broken("copies", kind, text(kind)));
                     }
                 }
