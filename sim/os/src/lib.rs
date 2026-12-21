@@ -7,6 +7,10 @@
 //! interleaving between hooked calls (a race on bare atomics; loom's job).
 //!
 //! One simulation per OS process: [`run`] leaves killed and unfinished threads parked for ever, as a dead process leaves nothing running.
+//!
+//! A call this cannot simulate ends the run by name. A run that cannot go on exits with [`EXIT_HANG`], [`EXIT_STUCK`] or [`EXIT_LIMIT`].
+use std::os::unix::process::CommandExt;
+
 mod disk;
 mod hooks;
 mod hooks_fs;
@@ -16,15 +20,40 @@ mod sched;
 
 pub use disk::Disk;
 pub use rng::Rng;
-pub use sched::{Config, Proc, Report};
+pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule};
 
 /// Run `f` as the simulation's first thread, in [`Proc::WORLD`]. Call once per OS process, from its main thread.
+///
+/// Calls [`fix_layout`] first.
 pub fn run<R>(config: Config, f: impl FnOnce() -> R) -> (R, Report) {
+    fix_layout();
     hooks::assert_linked();
     hooks_fs::assert_linked();
+    sched::watch();
     sched::start(config);
     let r = f();
     (r, sched::stop())
+}
+
+/// Addresses decide which futexes share a bucket in a lock's wait table, so a run repeats only if they do. Unless the process already has a fixed
+/// address layout, this executes the program again with one, and the same arguments: whatever it did before happens twice. A program that consumes
+/// something it cannot read again (standard input) calls this first.
+pub fn fix_layout() {
+    const QUERY: libc::c_ulong = 0xffff_ffff;
+    let fixed = libc::ADDR_NO_RANDOMIZE;
+    // SAFETY: no pointers.
+    let persona = unsafe { libc::personality(QUERY) };
+    if persona & fixed != 0 {
+        return;
+    }
+    // SAFETY: no pointers.
+    assert_ne!(unsafe { libc::personality((persona | fixed) as libc::c_ulong) }, -1, "the kernel refused a fixed address layout");
+    let mut args = std::env::args_os();
+    let mut again = std::process::Command::new("/proc/self/exe");
+    if let Some(name) = args.next() {
+        again.arg0(name);
+    }
+    panic!("this program could not run itself again: {}", again.args(args).exec());
 }
 
 /// Run `f` on a new thread of `proc`. Threads it creates belong to `proc` too.
@@ -36,6 +65,16 @@ pub fn spawn_in(proc: Proc, f: impl FnOnce() + Send + 'static) -> std::thread::J
 pub fn kill(proc: Proc) {
     disk::release(proc);
     sched::kill(proc);
+}
+
+/// `SIGSTOP`: no thread of `proc` runs until [`resume`]. Its deadlines pass meanwhile and its clocks go on.
+pub fn stall(proc: Proc) {
+    sched::stall(proc);
+}
+
+/// `SIGCONT`.
+pub fn resume(proc: Proc) {
+    sched::resume(proc);
 }
 
 /// Shift what `proc` reads as the wall clock. Its monotonic clock does not move.

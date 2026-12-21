@@ -220,6 +220,8 @@ fn wrong_rule(history: &[Event]) -> Option<Violation> {
 }
 
 fn one() -> ! {
+    // Before the plan is read: standard input cannot be read twice.
+    simos::fix_layout();
     let plan: Plan = serde_json::from_reader(std::io::stdin().lock()).expect("a plan on stdin");
     let selftest = selftest();
     history::tap(|e| send(&Msg::Event(e.clone())));
@@ -230,7 +232,8 @@ fn one() -> ! {
         send(&Msg::Panic(panic.to_string().replace('\n', " ")));
         report(panic);
     }));
-    let config = simos::Config { seed: plan.seed, preempt_one_in: 2 };
+    let schedule = simos::Schedule::Random { one_in: 2 };
+    let config = simos::Config { seed: plan.seed, schedule, trace: None, limit: Duration::from_secs(24 * 3600) };
     let (history, report) = simos::run(config, || {
         if selftest == Selftest::Panic {
             drop(std::thread::spawn(|| panic!("selftest")).join());

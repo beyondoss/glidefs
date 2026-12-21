@@ -124,19 +124,20 @@ impl Runner {
 
     fn child(&self, plan: &Plan, dir: &Path) -> Option<Outcome> {
         let me = std::env::current_exe().expect("this program");
-        // Address layout decides some orders, so it is the same for every story.
-        let mut command = Command::new("setarch");
-        command.arg("-R").arg(me).arg("one").env("TMPDIR", dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut command = Command::new(me);
+        command.arg("one").env("TMPDIR", dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own group, so that Ctrl-C reaches this process only and a story is never mistaken for a crash.
         command.process_group(0);
         // SAFETY: prctl is async-signal-safe. A child must not outlive a runner that was killed.
         unsafe {
             command.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                // Or the story starts twice: `simos::fix_layout`.
+                libc::personality(libc::ADDR_NO_RANDOMIZE as libc::c_ulong);
                 Ok(())
             })
         };
-        let mut child = command.spawn().expect("setarch runs this program");
+        let mut child = command.spawn().expect("this program runs");
         let mut stdin = child.stdin.take().expect("piped");
         // A child that dies before it has read its plan is judged by how it died.
         drop(stdin.write_all(&serde_json::to_vec(plan).expect("a plan is JSON")));

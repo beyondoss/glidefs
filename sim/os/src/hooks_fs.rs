@@ -9,17 +9,10 @@
 #![allow(clippy::missing_safety_doc)]
 use crate::disk::{At, Change, DirChange, state};
 use crate::raw::{self, errno_result};
-use crate::sched::{Ctx, Wait, enter};
+use crate::sched::{Ctx, Event, Wait, enter};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
 use std::ffi::{CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
-
-// What a call is, in the fingerprint.
-const OPEN: u64 = 20;
-const DATA: u64 = 21;
-const NAME: u64 = 22;
-const SYNC: u64 = 23;
-const LOCK: u64 = 24;
 
 fn sys(n: i64, a: [i64; 6]) -> i64 {
     // SAFETY: every caller passes on the arguments of the libc call it stands for, or its own live buffers.
@@ -83,7 +76,7 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
         if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 && parent(dirfd, name).is_some() {
-            c.preempt(OPEN, flags as u64);
+            c.preempt(Event::Open, flags as u64);
         }
         // An `O_TMPFILE` file has no name to survive with, and naming it later is refused: nothing to record.
         let entry = parent(dirfd, name).filter(|_| flags & libc::O_TMPFILE != libc::O_TMPFILE);
@@ -213,7 +206,7 @@ unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: i64) -> c_int {
 unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
     let r = enter(|c| {
         tracked(fd)?;
-        c.preempt(LOCK, op as u64);
+        c.preempt(Event::Lock, op as u64);
         let proc = c.proc();
         let lock = match op & !libc::LOCK_NB {
             libc::LOCK_SH => Some(false),
@@ -283,7 +276,7 @@ unsafe fn bytes<'a>(at: *const c_void, len: size_t) -> &'a [u8] {
 fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce() -> i64) -> Option<i64> {
     on_fd(fd, |c, at| {
         let len: usize = parts.iter().map(|p| p.len()).sum();
-        c.preempt(DATA, len as u64);
+        c.preempt(Event::Data, len as u64);
         // `pwrite(2)`, BUGS: on a descriptor opened with O_APPEND, Linux appends whatever the offset.
         let append = status_flags(fd) & libc::O_APPEND != 0;
         if state().is_full(at.disk) {
@@ -339,7 +332,7 @@ unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
 fn truncate_fd(fd: c_int, len: off_t) -> c_int {
     let call = || sys(libc::SYS_ftruncate, [i64::from(fd), len, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
-        c.preempt(DATA, len as u64);
+        c.preempt(Event::Data, len as u64);
         let r = call();
         if r == 0 {
             state().file_change(at, Change::Resize(len as u64));
@@ -363,7 +356,7 @@ unsafe extern "C" fn ftruncate64(fd: c_int, len: off_t) -> c_int {
 unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -> c_int {
     let call = || sys(libc::SYS_fallocate, [i64::from(fd), i64::from(mode), off, len, 0, 0]);
     let r = on_fd(fd, |c, at| {
-        c.preempt(DATA, len as u64);
+        c.preempt(Event::Data, len as u64);
         let punch = mode == libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
         let zero = mode & !libc::FALLOC_FL_KEEP_SIZE == libc::FALLOC_FL_ZERO_RANGE;
         if !(punch || zero || mode & !libc::FALLOC_FL_KEEP_SIZE == 0) {
@@ -392,7 +385,7 @@ unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -
 fn sync(n: i64, fd: c_int) -> c_int {
     let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
-        c.preempt(SYNC, n as u64);
+        c.preempt(Event::Sync, n as u64);
         let (covers, takes, fails) = state().sync_begins(at.disk);
         let until = c.now() + takes;
         c.block(Wait::Sleep, Some(until));
@@ -469,7 +462,7 @@ fn rename_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_c
         if parent(from_dir, from_path).is_none() && parent(to_dir, to_path).is_none() {
             return None;
         }
-        c.preempt(NAME, u64::from(flags));
+        c.preempt(Event::Name, u64::from(flags));
         let (Some((a, a_name)), Some((b, b_name))) = (parent(from_dir, from_path), parent(to_dir, to_path)) else {
             refuse("a rename into or out of the disk")
         };
@@ -518,7 +511,7 @@ fn link_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_cha
         if parent(from_dir, from_path).is_none() && parent(to_dir, to_path).is_none() {
             return None;
         }
-        c.preempt(NAME, flags as u64);
+        c.preempt(Event::Name, flags as u64);
         let (Some((a, a_name)), Some((b, b_name))) = (parent(from_dir, from_path), parent(to_dir, to_path)) else {
             refuse("a link into or out of the disk")
         };
@@ -553,7 +546,7 @@ fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
         if parent(dirfd, name).is_some() {
-            c.preempt(NAME, flags as u64);
+            c.preempt(Event::Name, flags as u64);
         }
         let entry = parent(dirfd, name);
         let dir = (flags & libc::AT_REMOVEDIR != 0).then(|| stat(dirfd, name, libc::AT_SYMLINK_NOFOLLOW)).flatten();
@@ -594,7 +587,7 @@ fn mkdir_at(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
         parent(dirfd, name)?;
-        c.preempt(NAME, u64::from(mode));
+        c.preempt(Event::Name, u64::from(mode));
         let entry = parent(dirfd, name);
         let r = call();
         if r == 0

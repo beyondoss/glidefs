@@ -1,47 +1,266 @@
-//! The ground everything else stands on: a run is a function of its seed. Each scenario runs in its own OS process, twice per seed; the two reports
-//! must be identical, and different seeds must reach different interleavings (or the scheduler explores nothing).
-use simos::{Config, Proc};
-use std::process::Command;
+//! The ground everything else stands on. Three kinds of test, each run in OS processes of its own (one simulation per process):
+//! a scenario must repeat, event for event, under every seed, and different seeds must reach different interleavings (or nothing is explored);
+//! a run that must not go on must end with the verdict that says why; and each schedule must find the order bugs it is there to find.
+use simos::{Config, Proc, Schedule};
+use std::io::Write;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-type Scenario = fn() -> String;
-const SCENARIOS: &[(&str, Scenario)] = &[("threads", threads), ("parking_lot", parking), ("tokio", tokio_runtime), ("rayon", rayon_pool), ("kill", kill_a_proc), ("glidefs", glidefs_router)];
+const RANDOM: Schedule = Schedule::Random { one_in: 2 };
+const PCT: Schedule = Schedule::Pct { depth: 3 };
+
+struct Scenario {
+    name: &'static str,
+    run: fn() -> String,
+    /// Whether the outcome it prints depends on the schedule. A scenario with one right answer only has to repeat.
+    varies: bool,
+}
+
+macro_rules! scenarios {
+    ($($name:ident: $varies:literal),* $(,)?) => { &[$(Scenario { name: stringify!($name), run: $name, varies: $varies }),*] };
+}
+
+/// Every one repeats; its asserts hold under every schedule.
+const SCENARIOS: &[Scenario] = scenarios![
+    threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
+    in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
+    detached: true, failed_create: false, yield_spin: true, silent_spin: false, many_threads: false, parked_memory: false, glidefs_router: false,
+];
+
+/// A run that cannot go on: how it ends, and what it says.
+const VERDICTS: &[(&str, fn() -> String, Ending, &[&str])] = &[
+    ("deadlock", deadlock, Ending::Exit(simos::EXIT_HANG), &["asleep", "\"main\" of Proc(0)", "\"holder\" of Proc(7)", "Futex"]),
+    ("join_killed", join_killed, Ending::Exit(simos::EXIT_HANG), &["joins"]),
+    ("killed_while_joined", killed_while_joined, Ending::Exit(simos::EXIT_HANG), &["joins a thread of killed Proc(1)"]),
+    ("stalled_for_ever", stalled_for_ever, Ending::Exit(simos::EXIT_HANG), &["\"sleeper\" of Proc(1): Ready (stalled)"]),
+    ("stuck", stuck, Ending::Exit(simos::EXIT_STUCK), &["\"stuck\"", "without reaching a preemption point"]),
+    ("too_long", too_long, Ending::Exit(simos::EXIT_LIMIT), &["passed the limit"]),
+    ("refused_poll", refused_poll, Ending::Abort, &["made poll,"]),
+    ("refused_exit", refused_exit, Ending::Abort, &["made exit,"]),
+    ("unknown_syscall", unknown_syscall, Ending::Abort, &["syscall number 39"]),
+];
+
+#[derive(Clone, Copy)]
+enum Ending {
+    Exit(i32),
+    Abort,
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let [_, flag, name, seed] = args.as_slice()
+    if let [_, flag, name, seed, schedule, trace] = args.as_slice()
         && flag == "--child"
     {
-        let f = SCENARIOS.iter().find(|(n, _)| n == name).expect("scenario").1;
-        let (out, report) = simos::run(Config { seed: seed.parse().expect("seed"), preempt_one_in: 2 }, f);
-        println!("{out} {report:?}");
-        std::process::exit(0);
+        child(name, seed.parse().expect("seed"), schedule, trace);
     }
-    let run = |name: &str, seed: u64| {
-        let o = Command::new("setarch").args(["-R"]).arg(&args[0]).args(["--child", name, &seed.to_string()]).output().expect("spawn");
-        assert!(o.status.success(), "{name} seed {seed}: {}\n{}", o.status, String::from_utf8_lossy(&o.stderr));
-        String::from_utf8(o.stdout).expect("utf8")
-    };
-    let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    // Every child inherits it, and starts once instead of twice.
+    simos::fix_layout();
+    let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
     let mut failed = false;
-    for (name, _) in SCENARIOS {
-        let t = Instant::now();
-        let mut seen = std::collections::HashSet::new();
-        let mut same = 0;
-        for seed in 0..seeds {
-            let (a, b) = (run(name, seed), run(name, seed));
-            if a == b { same += 1 } else { println!("  {name} seed {seed} differs:\n    {a}    {b}") }
-            if seed == 0 { println!("  {name}: {}", a.trim()) }
-            seen.insert(a.split(" Report").next().expect("split").to_string());
+    let mut report = |name: &str, result: Result<String, String>| match result {
+        Ok(note) => println!("test {name} ... ok ({note})"),
+        Err(why) => {
+            println!("test {name} ... FAILED\n{why}");
+            failed = true;
         }
-        // `glidefs` has one right answer; every other scenario prints an order the schedule decides.
-        let ok = same == seeds && (*name == "glidefs" || seen.len() as u64 > seeds / 2);
-        failed |= !ok;
-        println!("test {name} ... {} ({same}/{seeds} seeds repeat, {} distinct outcomes, {:?} per run)", if ok { "ok" } else { "FAILED" }, seen.len(), t.elapsed() / (2 * seeds as u32));
+    };
+    for s in SCENARIOS {
+        for schedule in [RANDOM, PCT] {
+            report(&format!("{} {schedule:?}", s.name), repeats(s, schedule, seeds));
+        }
     }
+    report("the_comparison_sees_a_leak", sees_a_leak());
+    for (name, _, ending, says) in VERDICTS {
+        report(name, verdict(name, *ending, says));
+    }
+    report("a_run_fixes_its_own_layout", fixes_its_layout());
+    for depth in [2, 3] {
+        report(&format!("order_bug_of_depth_{depth}"), order_bug(depth));
+    }
+    speed();
     println!("test result: {}", if failed { "FAILED" } else { "ok" });
     std::process::exit(i32::from(failed));
+}
+
+fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
+    let schedule = match schedule.split_once(':') {
+        Some(("random", n)) => Schedule::Random { one_in: n.parse().expect("one_in") },
+        Some(("pct", d)) => Schedule::Pct { depth: d.parse().expect("depth") },
+        _ => panic!("schedule {schedule}"),
+    };
+    let f = SCENARIOS
+        .iter()
+        .map(|s| (s.name, s.run))
+        .chain(VERDICTS.iter().map(|v| (v.0, v.1)))
+        .chain([("leak", leak as fn() -> String), ("depth_2", depth_2), ("depth_3", depth_3), ("switches", switches), ("calls", calls), ("switches_among_dead", switches_among_dead), ("idle", idle), ("dead", dead), ("addresses", addresses)])
+        .find(|(n, _)| *n == name)
+        .expect("a scenario")
+        .1;
+    let limit = Duration::from_secs(if name == "too_long" { 60 } else { 24 * 3600 });
+    let trace = (trace != "-").then(|| trace.into());
+    let (out, report) = simos::run(Config { seed, schedule, trace, limit }, f);
+    println!("{out} {report:?}");
+    std::process::exit(0);
+}
+
+fn start(name: &str, seed: u64, schedule: Schedule, trace: &str) -> Output {
+    let schedule = match schedule {
+        Schedule::Random { one_in } => format!("random:{one_in}"),
+        Schedule::Pct { depth } => format!("pct:{depth}"),
+    };
+    let me = std::env::current_exe().expect("this program");
+    Command::new(me).args(["--child", name, &seed.to_string(), &schedule, trace]).output().expect("spawn")
+}
+
+fn describe(o: &Output) -> String {
+    format!("{}\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+/// Run a seed twice, traced. The outcome if both runs succeed and agree on every event; else the first line they differ at and the ten before it.
+fn twice(name: &str, seed: u64, schedule: Schedule) -> Result<String, String> {
+    let path = format!("{}/{name}-{seed}-{}.trace", env!("CARGO_TARGET_TMPDIR"), matches!(schedule, Schedule::Pct { .. }));
+    let go = || {
+        let o = start(name, seed, schedule, &path);
+        if !o.status.success() {
+            return Err(format!("{name} seed {seed}: {}", describe(&o)));
+        }
+        let trace = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        std::fs::remove_file(&path).map_err(|e| format!("{path}: {e}"))?;
+        Ok((String::from_utf8_lossy(&o.stdout).into_owned(), trace))
+    };
+    let ((out_a, a), (out_b, b)) = (go()?, go()?);
+    if a != b {
+        let lines = a.lines().zip(b.lines()).take_while(|(a, b)| a == b).count();
+        let before: Vec<_> = a.lines().take(lines).skip(lines.saturating_sub(10)).collect();
+        return Err(format!(
+            "{name} seed {seed} differs at line {}:\n{}\n- {}\n+ {}",
+            lines + 1,
+            before.join("\n"),
+            a.lines().nth(lines).unwrap_or("(ends)"),
+            b.lines().nth(lines).unwrap_or("(ends)")
+        ));
+    }
+    if out_a != out_b {
+        return Err(format!("{name} seed {seed}: same trace, different outcome:\n{out_a}{out_b}"));
+    }
+    Ok(out_a)
+}
+
+/// `f` of every seed in `0..seeds`, on every core.
+fn each_seed<T: Send>(seeds: std::ops::Range<u64>, f: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicU64::new(seeds.start);
+    let done = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().expect("cores").get() {
+            s.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, Ordering::Relaxed);
+                    if seed >= seeds.end {
+                        break;
+                    }
+                    let r = f(seed);
+                    done.lock().unwrap().push((seed, r));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|(seed, _)| *seed);
+    done.into_iter().map(|(_, r)| r).collect()
+}
+
+fn repeats(s: &Scenario, schedule: Schedule, seeds: u64) -> Result<String, String> {
+    let t = Instant::now();
+    let mut seen = std::collections::HashSet::new();
+    for r in each_seed(0..seeds, |seed| twice(s.name, seed, schedule)) {
+        let out = r?;
+        seen.insert(out.split(" Report").next().expect("split").to_string());
+    }
+    // PCT runs one thread until it waits, so its outcomes vary far less than a random walk's.
+    let least = if matches!(schedule, Schedule::Random { .. }) && s.varies { seeds / 2 } else { 0 };
+    let note = format!("{seeds} seeds repeat, {} distinct outcomes, {:?}", seen.len(), t.elapsed());
+    if seen.len() as u64 <= least { Err(format!("{}: {note}: the seed decides too little", s.name)) } else { Ok(note) }
+}
+
+fn sees_a_leak() -> Result<String, String> {
+    match twice("leak", 0, RANDOM) {
+        Err(why) if why.contains("differs at line") => Ok(why.lines().next().expect("a line").to_string()),
+        other => Err(format!("a run that reads the hardware's clock was not seen to differ: {other:?}")),
+    }
+}
+
+fn verdict(name: &str, ending: Ending, says: &[&str]) -> Result<String, String> {
+    let o = start(name, 1, Schedule::Random { one_in: 1_000_000 }, "-");
+    let ended = match ending {
+        Ending::Exit(code) => o.status.code() == Some(code),
+        Ending::Abort => std::os::unix::process::ExitStatusExt::signal(&o.status) == Some(libc::SIGABRT),
+    };
+    let err = String::from_utf8_lossy(&o.stderr);
+    if ended && says.iter().all(|s| err.contains(s)) { Ok(o.status.to_string()) } else { Err(describe(&o)) }
+}
+
+/// A process started with a random layout runs itself again with a fixed one: two of them see the same addresses.
+fn fixes_its_layout() -> Result<String, String> {
+    let go = || {
+        let me = std::env::current_exe().expect("this program");
+        let mut command = Command::new(me);
+        command.args(["--child", "addresses", "0", "random:2", "-"]);
+        // SAFETY: `personality` is async-signal-safe.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || Ok(drop(libc::personality(0)))) };
+        let o = command.output().expect("spawn");
+        if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(describe(&o)) }
+    };
+    let (a, b) = (go()?, go()?);
+    if a == b { Ok(a.split(" Report").next().expect("split").to_string()) } else { Err(format!("addresses moved:\n{a}{b}")) }
+}
+
+/// Where the heap, a stack and the program are.
+fn addresses() -> String {
+    let here = 0u8;
+    format!("{:p} {:p} {:p}", Box::new(0u8), &raw const here, addresses as *const ())
+}
+
+/// How many seeds each schedule needs to find a bug that takes `depth` ordering constraints.
+fn order_bug(depth: u32) -> Result<String, String> {
+    const MOST: u64 = 40_000;
+    let name = format!("depth_{depth}");
+    let first = |schedule: Schedule| {
+        (0..MOST).step_by(400).find_map(|from| {
+            let found = each_seed(from..from + 400, |seed| {
+                let o = start(&name, seed, schedule, "-");
+                assert!(o.status.success(), "{}", describe(&o));
+                String::from_utf8_lossy(&o.stdout).starts_with("BUG")
+            });
+            found.iter().position(|b| *b).map(|i| from + i as u64 + 1)
+        })
+    };
+    let pct = Schedule::Pct { depth };
+    let (random, ranked) = (first(Schedule::Random { one_in: 2 }), first(pct));
+    let say = |n: Option<u64>| n.map_or(format!("not in {MOST}"), |n| n.to_string());
+    let note = format!("seeds until found: Random{{one_in: 2}} {}, {pct:?} {}", say(random), say(ranked));
+    if ranked.is_some() { Ok(note) } else { Err(note) }
+}
+
+fn speed() {
+    let run = |name: &str| {
+        let t = Instant::now();
+        let o = start(name, 1, Schedule::Random { one_in: usize::MAX }, "-");
+        assert!(o.status.success(), "{}", describe(&o));
+        t.elapsed()
+    };
+    let per = |name: &str, base: &str| run(name).saturating_sub(run(base)).as_nanos() / u128::from(ROUNDS);
+    let (switch, among_dead, call) = (per("switches", "idle"), per("switches_among_dead", "dead"), per("calls", "idle"));
+    println!("speed: {switch} ns per round trip (two switches), {among_dead} ns after 2000 threads died, {call} ns per hooked call that does not switch");
+}
+
+// --- scenarios ---
+
+/// A preemption point that changes nothing else.
+fn step() {
+    static NULL: std::sync::OnceLock<std::fs::File> = std::sync::OnceLock::new();
+    NULL.get_or_init(|| std::fs::File::options().write(true).open("/dev/null").expect("/dev/null")).write_all(b".").expect("write");
 }
 
 /// std threads, a contended mutex, a condvar and an hour of sleep.
@@ -100,25 +319,115 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
-fn tokio_runtime() -> String {
+type Log = Arc<parking_lot::Mutex<String>>;
+
+/// Run one task per letter on a runtime and return what they logged.
+fn tasks<F: Future<Output = ()> + Send + 'static>(letters: std::ops::RangeInclusive<char>, f: impl Fn(char, Log) -> F) -> String {
     runtime().block_on(async {
-        let log = Arc::new(parking_lot::Mutex::new(String::new()));
+        let log = Log::default();
         let mut set = tokio::task::JoinSet::new();
-        for c in 'a'..='d' {
-            let log = Arc::clone(&log);
-            set.spawn(async move {
-                for i in 0..4u64 {
-                    tokio::time::sleep(Duration::from_secs(rand::random::<u64>() % 600)).await;
-                    let l = Arc::clone(&log);
-                    tokio::task::spawn_blocking(move || l.lock().push(c)).await.unwrap();
-                    let slow = tokio::time::sleep(Duration::from_millis(10 + i));
-                    tokio::select! { () = slow => {} () = tokio::time::sleep(Duration::from_millis(12)) => log.lock().push('!') }
-                }
-            });
+        for c in letters {
+            set.spawn(f(c, Arc::clone(&log)));
         }
-        while set.join_next().await.is_some() {}
+        while let Some(r) = set.join_next().await {
+            r.expect("a task");
+        }
         let s = log.lock().clone();
         s
+    })
+}
+
+fn tokio_runtime() -> String {
+    tasks('a'..='d', |c, log| async move {
+        for i in 0..4u64 {
+            tokio::time::sleep(Duration::from_secs(rand::random::<u64>() % 600)).await;
+            let l = Arc::clone(&log);
+            tokio::task::spawn_blocking(move || l.lock().push(c)).await.unwrap();
+            let slow = tokio::time::sleep(Duration::from_millis(10 + i));
+            tokio::select! { () = slow => {} () = tokio::time::sleep(Duration::from_millis(12)) => log.lock().push('!') }
+        }
+    })
+}
+
+fn tokio_fs() -> String {
+    // the same names in every run: a path's length decides what is allocated, and so where
+    let dir = format!("{}/fs-{}", env!("CARGO_TARGET_TMPDIR"), std::process::id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = tasks('a'..='d', |c, log| {
+        let path = format!("{dir}/{c}");
+        async move {
+            for i in 0..3 {
+                tokio::fs::write(&path, format!("{c}{i}")).await.unwrap();
+                let back = tokio::fs::read_to_string(&path).await.unwrap();
+                log.lock().push_str(&back);
+            }
+        }
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    out
+}
+
+fn notify() -> String {
+    let bell = Arc::new(tokio::sync::Notify::new());
+    tasks('a'..='f', move |c, log| {
+        let bell = Arc::clone(&bell);
+        async move {
+            for _ in 0..4 {
+                // `a` rings, the others wait for a ring or give up
+                if c == 'a' {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    bell.notify_one();
+                } else if tokio::time::timeout(Duration::from_millis(2), bell.notified()).await.is_ok() {
+                    log.lock().push(c);
+                }
+            }
+        }
+    })
+}
+
+fn rwlock() -> String {
+    let lock = Arc::new(tokio::sync::RwLock::new(0));
+    tasks('a'..='f', move |c, log| {
+        let lock = Arc::clone(&lock);
+        async move {
+            for _ in 0..3 {
+                if c < 'c' {
+                    let mut n = lock.write().await;
+                    tokio::task::yield_now().await;
+                    *n += 1;
+                } else {
+                    let n = lock.read().await;
+                    log.lock().push_str(&format!("{c}{}", *n));
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+}
+
+/// Many timers due close together while the workers are busy.
+fn timers_under_load() -> String {
+    tasks('a'..='p', |c, log| async move {
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_micros(rand::random::<u64>() % 2000)).await;
+            for _ in 0..3 {
+                step();
+                tokio::task::yield_now().await;
+            }
+            log.lock().push(c);
+        }
+    })
+}
+
+fn in_place() -> String {
+    tasks('a'..='d', |c, log| async move {
+        for _ in 0..3 {
+            tokio::task::block_in_place(|| {
+                std::thread::sleep(Duration::from_millis(1));
+                log.lock().push(c);
+            });
+            tokio::task::yield_now().await;
+        }
     })
 }
 
@@ -127,6 +436,69 @@ fn rayon_pool() -> String {
     let order = Mutex::new(Vec::new());
     let sum: u64 = (0..64u64).into_par_iter().map(|i| { order.lock().unwrap().push(i); std::thread::yield_now(); i }).sum();
     format!("{sum} {:?}", &order.lock().unwrap()[..8])
+}
+
+/// Two threads placing threads in two processes at once: each child lands in the one its creator named.
+fn two_spawners() -> String {
+    for p in [1, 2] {
+        simos::set_wall_skew(Proc(p), Duration::from_secs(u64::from(p) * 10_000 + 100), true);
+    }
+    let log = Arc::new(Mutex::new(String::new()));
+    let hs: Vec<_> = [1u32, 2]
+        .into_iter()
+        .map(|p| {
+            let log = Arc::clone(&log);
+            std::thread::spawn(move || {
+                for _ in 0..6 {
+                    let log = Arc::clone(&log);
+                    let child = simos::spawn_in(Proc(p), move || {
+                        // the wall clock names the process the thread is in
+                        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                        let real = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+                        let skewed = wall - real.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+                        assert_eq!(skewed / 10_000, u64::from(p), "a thread landed in the other spawner's process");
+                        log.lock().unwrap().push(char::from(b'0' + p as u8));
+                    });
+                    step();
+                    child.join().unwrap();
+                }
+            })
+        })
+        .collect();
+    hs.into_iter().for_each(|h| h.join().unwrap());
+    let s = log.lock().unwrap().clone();
+    s
+}
+
+fn futex(word: &AtomicU32, op: libc::c_int, val: u32) -> i64 {
+    // SAFETY: a live word and no timeout.
+    unsafe { libc::syscall(libc::SYS_futex, word.as_ptr(), op | libc::FUTEX_PRIVATE_FLAG, val, 0usize, 0usize, 0u32) }
+}
+
+/// Waiters wake in the order they began to wait, whatever order their threads were made in.
+fn wake_order() -> String {
+    let word = Arc::new(AtomicU32::new(0));
+    let order = Arc::new(Mutex::new(String::new()));
+    let hs: Vec<_> = ('a'..='e')
+        .zip([40, 10, 50, 20, 30])
+        .map(|(c, delay)| {
+            let (word, order) = (Arc::clone(&word), Arc::clone(&order));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                assert_eq!(futex(&word, libc::FUTEX_WAIT, 0), 0);
+                order.lock().unwrap().push(c);
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_secs(1));
+    for _ in 0..5 {
+        assert_eq!(futex(&word, libc::FUTEX_WAKE, 1), 1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    hs.into_iter().for_each(|h| h.join().unwrap());
+    let s = order.lock().unwrap().clone();
+    assert_eq!(s, "bdeac", "not the order they began to wait");
+    s
 }
 
 /// A killed process stops where it is: its drop glue does not run, and the world goes on.
@@ -153,6 +525,204 @@ fn kill_a_proc() -> String {
     assert_eq!(*n.lock().unwrap(), at_death, "a killed process kept running");
     assert_ne!(at_death, u64::MAX, "a killed process ran a destructor");
     format!("{at_death}")
+}
+
+/// A process with a thread in every state a thread can be in, killed at a random moment: not one of them runs again.
+fn kill_every_wait() -> String {
+    let beats = Arc::new(AtomicUsize::new(0));
+    let b = Arc::clone(&beats);
+    let spawned = simos::spawn_in(Proc(1), move || {
+        let beat = move |b: &Arc<AtomicUsize>| {
+            b.fetch_add(1, Ordering::Relaxed);
+        };
+        let held = Arc::new(Mutex::new(()));
+        let mut hs = Vec::new();
+        // holds a mutex, asleep with a deadline
+        let (h, c) = (Arc::clone(&held), Arc::clone(&b));
+        hs.push(std::thread::spawn(move || {
+            let _g = h.lock().unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(1));
+                beat(&c);
+            }
+        }));
+        // waits on that mutex: a futex
+        let h = Arc::clone(&held);
+        hs.push(std::thread::spawn(move || drop(h.lock())));
+        // always ready
+        let c = Arc::clone(&b);
+        hs.push(std::thread::spawn(move || {
+            loop {
+                std::thread::yield_now();
+                beat(&c);
+            }
+        }));
+        // a runtime idle in epoll
+        hs.push(std::thread::spawn(|| runtime().block_on(std::future::pending::<()>())));
+        // creates threads that may die before they first run
+        let c = Arc::clone(&b);
+        hs.push(std::thread::spawn(move || {
+            loop {
+                let c = Arc::clone(&c);
+                std::thread::spawn(move || beat(&c)).join().unwrap();
+            }
+        }));
+        // joins a sibling
+        for h in hs {
+            h.join().unwrap();
+        }
+    });
+    drop(spawned);
+    std::thread::sleep(Duration::from_micros(simos::random() % 3000));
+    simos::kill(Proc(1));
+    let at_death = beats.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(beats.load(Ordering::Relaxed), at_death, "a killed process kept running");
+    // the same process id starts again
+    simos::spawn_in(Proc(1), || std::thread::sleep(Duration::from_millis(1))).join().unwrap();
+    format!("{at_death}")
+}
+
+fn kill_self() -> String {
+    let after = Arc::new(AtomicBool::new(false));
+    let a = Arc::clone(&after);
+    drop(simos::spawn_in(Proc(1), move || {
+        simos::kill(Proc(1));
+        a.store(true, Ordering::Relaxed);
+    }));
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!after.load(Ordering::Relaxed), "the caller outlived its own process");
+    "gone".into()
+}
+
+/// A stalled process does nothing while the world's time goes on; resumed, it finds its deadlines passed and lost no wake-up.
+fn stall_a_proc() -> String {
+    let beats = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel::<u32>();
+    let slept = Arc::new(Mutex::new(Duration::ZERO));
+    let (b, s) = (Arc::clone(&beats), Arc::clone(&slept));
+    let node = simos::spawn_in(Proc(1), move || {
+        let waiter = std::thread::spawn(move || rx.iter().sum::<u32>());
+        let t = Instant::now();
+        std::thread::sleep(Duration::from_secs(10));
+        *s.lock().unwrap() = t.elapsed();
+        b.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(waiter.join().unwrap(), 6);
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    simos::stall(Proc(1));
+    let before = simos::now();
+    // sent to a stalled receiver: the wake-up must reach it when it goes on
+    (1..=3).for_each(|i| tx.send(i).unwrap());
+    drop(tx);
+    std::thread::sleep(Duration::from_secs(100));
+    assert_eq!(beats.load(Ordering::Relaxed), 0, "a stalled process ran");
+    assert!(simos::now() - before >= Duration::from_secs(100));
+    simos::resume(Proc(1));
+    node.join().unwrap();
+    let slept = *slept.lock().unwrap();
+    assert!(slept >= Duration::from_millis(100_900) && slept < Duration::from_secs(102), "its deadline passed while it was stopped: slept {slept:?}");
+    "resumed".into()
+}
+
+fn detached() -> String {
+    let order = Arc::new(Mutex::new(String::new()));
+    for c in 'a'..='f' {
+        let order = Arc::clone(&order);
+        // dropping the handle detaches the thread
+        drop(std::thread::spawn(move || {
+            step();
+            order.lock().unwrap().push(c);
+        }));
+        step();
+    }
+    while order.lock().unwrap().len() < 6 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let s = order.lock().unwrap().clone();
+    s
+}
+
+fn failed_create() -> String {
+    let huge = std::thread::Builder::new().stack_size(1 << 46).spawn(|| {});
+    assert!(huge.is_err(), "a stack of 64 TiB was mapped");
+    std::thread::spawn(step).join().unwrap();
+    "refused and went on".into()
+}
+
+/// A thread that spins on `sched_yield` for another's work gets out of its way, whatever their priorities.
+fn yield_spin() -> String {
+    let flag = Arc::new(AtomicBool::new(false));
+    let turns = Arc::new(AtomicUsize::new(0));
+    let (f, t) = (Arc::clone(&flag), Arc::clone(&turns));
+    let spinner = std::thread::spawn(move || {
+        while !f.load(Ordering::Relaxed) {
+            t.fetch_add(1, Ordering::Relaxed);
+            std::thread::yield_now();
+        }
+    });
+    let f = Arc::clone(&flag);
+    let setter = std::thread::spawn(move || {
+        (0..20).for_each(|_| step());
+        f.store(true, Ordering::Relaxed);
+    });
+    setter.join().unwrap();
+    spinner.join().unwrap();
+    format!("{}", turns.load(Ordering::Relaxed))
+}
+
+/// A thread that polls through hooked calls that are not yields.
+fn silent_spin() -> String {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&flag);
+    let spinner = std::thread::spawn(move || {
+        while !f.load(Ordering::Relaxed) {
+            step();
+        }
+    });
+    let f = Arc::clone(&flag);
+    let setter = std::thread::spawn(move || {
+        step();
+        f.store(true, Ordering::Relaxed);
+    });
+    setter.join().unwrap();
+    spinner.join().unwrap();
+    "done".into()
+}
+
+fn many_threads() -> String {
+    for p in 1..=300 {
+        drop(simos::spawn_in(Proc(p), || {
+            for _ in 0..4 {
+                drop(std::thread::spawn(|| std::thread::park()));
+            }
+            std::thread::park();
+        }));
+        std::thread::sleep(Duration::from_millis(1));
+        simos::kill(Proc(p));
+    }
+    for _ in 0..200 {
+        std::thread::spawn(step).join().unwrap();
+    }
+    "1700 threads".into()
+}
+
+fn resident_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmRSS:")).expect("VmRSS");
+    line.split_whitespace().nth(1).expect("a number").parse().expect("a number")
+}
+
+/// A parked thread costs the pages of its stack it has touched, not the stack it was promised.
+fn parked_memory() -> String {
+    let before = resident_kib();
+    for _ in 0..500 {
+        drop(std::thread::spawn(|| std::thread::park()));
+    }
+    std::thread::sleep(Duration::from_millis(1));
+    let grew = resident_kib() - before;
+    assert!(grew < 64 * 1024, "500 parked threads took {grew} KiB");
+    "cheap".into()
 }
 
 /// The production router, unmodified: create, write, flush, snapshot, read back.
@@ -192,4 +762,186 @@ fn glidefs_router() -> String {
         }
         format!("snap {snap}")
     })
+}
+
+/// Sleeps by the hardware's cycle counter, which no simulation answers for: the runs of one seed differ.
+fn leak() -> String {
+    // SAFETY: no preconditions.
+    let cycles = unsafe { core::arch::x86_64::_rdtsc() };
+    std::thread::sleep(Duration::from_nanos(cycles % 1_000_000_000));
+    std::thread::spawn(step).join().unwrap();
+    String::new()
+}
+
+// --- verdicts ---
+
+fn named(name: &str, proc: Proc, f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    let name = name.to_string();
+    let out = Arc::new(Mutex::new(None));
+    let o = Arc::clone(&out);
+    simos::spawn_in(proc, move || *o.lock().unwrap() = Some(std::thread::Builder::new().name(name).spawn(f).unwrap()))
+        .join()
+        .unwrap();
+    out.lock().unwrap().take().unwrap()
+}
+
+fn deadlock() -> String {
+    let m = Arc::new(Mutex::new(()));
+    let _held = m.lock().unwrap();
+    let n = Arc::clone(&m);
+    named("holder", Proc(7), move || drop(n.lock())).join().unwrap();
+    String::new()
+}
+
+fn join_killed() -> String {
+    let h = named("sleeper", Proc(1), || std::thread::sleep(Duration::from_secs(9)));
+    simos::kill(Proc(1));
+    h.join().unwrap();
+    String::new()
+}
+
+fn killed_while_joined() -> String {
+    let h = named("sleeper", Proc(1), || std::thread::sleep(Duration::from_secs(9)));
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        simos::kill(Proc(1));
+    });
+    h.join().unwrap();
+    String::new()
+}
+
+fn stalled_for_ever() -> String {
+    let h = named("sleeper", Proc(1), || std::thread::sleep(Duration::from_secs(1)));
+    simos::stall(Proc(1));
+    h.join().unwrap();
+    String::new()
+}
+
+fn stuck() -> String {
+    let never = Arc::new(AtomicBool::new(false));
+    std::thread::Builder::new()
+        .name("stuck".into())
+        .spawn(move || {
+            while !never.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    String::new()
+}
+
+fn too_long() -> String {
+    loop {
+        std::thread::sleep(Duration::from_secs(7));
+    }
+}
+
+fn refused_poll() -> String {
+    // SAFETY: no descriptors.
+    unsafe { libc::poll(std::ptr::null_mut(), 0, 1) };
+    String::new()
+}
+
+fn refused_exit() -> String {
+    std::process::exit(0)
+}
+
+fn unknown_syscall() -> String {
+    // SAFETY: no arguments.
+    unsafe { libc::syscall(libc::SYS_getpid) };
+    String::new()
+}
+
+// --- order bugs ---
+
+/// Two threads; the bug needs the second to run from its first step to its last inside one window of the first: two ordering constraints. The
+/// second is long, so a random walk, which leaves a thread at every other step, all but never gets there.
+fn depth_2() -> String {
+    order_bug_between(|started, done| {
+        (0..100).for_each(|_| step_after(&started));
+        done.store(true, Ordering::Relaxed);
+    })
+}
+
+/// The second thread must start inside the first's window and be left inside a window of its own: three ordering constraints.
+fn depth_3() -> String {
+    order_bug_between(|started, inside| {
+        (0..8).for_each(|_| step_after(&started));
+        inside.store(true, Ordering::Relaxed);
+        step();
+        inside.store(false, Ordering::Relaxed);
+        (0..10).for_each(|_| step());
+    })
+}
+
+fn step_after(started: &AtomicBool) {
+    started.store(true, Ordering::Relaxed);
+    step();
+}
+
+/// The first thread checks that the second has not started, takes one step, and finds what the second only sets far into its run.
+fn order_bug_between(second: fn(Arc<AtomicBool>, Arc<AtomicBool>)) -> String {
+    let started = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicBool::new(false));
+    let bug = Arc::new(AtomicBool::new(false));
+    let (s, i, b) = (Arc::clone(&started), Arc::clone(&seen), Arc::clone(&bug));
+    let checker = std::thread::spawn(move || {
+        (0..3).for_each(|_| step());
+        let before = s.load(Ordering::Relaxed);
+        step();
+        if !before && i.load(Ordering::Relaxed) {
+            b.store(true, Ordering::Relaxed);
+        }
+        (0..10).for_each(|_| step());
+    });
+    let worker = std::thread::spawn(move || second(started, seen));
+    checker.join().unwrap();
+    worker.join().unwrap();
+    if bug.load(Ordering::Relaxed) { "BUG".into() } else { "fine".into() }
+}
+
+// --- speed ---
+
+const ROUNDS: u32 = 100_000;
+
+fn switches() -> String {
+    let (to, from_main) = std::sync::mpsc::channel::<()>();
+    let (back, at_main) = std::sync::mpsc::channel::<()>();
+    let echo = std::thread::spawn(move || from_main.iter().for_each(|()| back.send(()).unwrap()));
+    for _ in 0..ROUNDS {
+        to.send(()).unwrap();
+        at_main.recv().unwrap();
+    }
+    drop(to);
+    echo.join().unwrap();
+    String::new()
+}
+
+fn idle() -> String {
+    String::new()
+}
+
+fn switches_among_dead() -> String {
+    dead();
+    switches()
+}
+
+/// 2000 threads that have been killed.
+fn dead() -> String {
+    for p in 1..=20 {
+        drop(simos::spawn_in(Proc(p), || {
+            (0..99).for_each(|_| drop(std::thread::spawn(|| std::thread::park())));
+            std::thread::park();
+        }));
+        std::thread::sleep(Duration::from_millis(1));
+        simos::kill(Proc(p));
+    }
+    String::new()
+}
+
+fn calls() -> String {
+    (0..ROUNDS).for_each(|_| step());
+    String::new()
 }
