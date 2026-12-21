@@ -3,7 +3,7 @@
 mod stories;
 mod store;
 
-use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What};
+use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};
 use crate::plan::{Control, Io, NodeId, StepId, Vol};
 use std::time::Duration;
 
