@@ -2,19 +2,29 @@
 use super::cloud::Cloud;
 use crate::history::{Answer, Boot, PAGE, read_stamp, stamp};
 use crate::plan::{Io, StepId, Vol};
+use bytes::Bytes;
 use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
 use glidefs::metastore::{MetaStore, StoreCondDelete};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request};
 use object_store::ObjectStore;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 pub struct Node {
-    pub boot: Boot,
+    boot: Boot,
     runtime: tokio::runtime::Handle,
     router: Arc<ExportRouter>,
+}
+
+pub enum Reply {
+    Answered(u16, String),
+    Died,
+    TimedOut,
 }
 
 fn name(vol: Vol) -> String {
@@ -64,12 +74,22 @@ impl Node {
         rx.recv().expect("the node answers")
     }
 
-    pub fn create(&self, vol: Vol) -> Option<Answer> {
+    pub fn boot(&self) -> Option<Boot> {
+        Some(self.boot)
+    }
+
+    /// (The stub `sim-node` replaces.)
+    pub fn http(&self, method: Method, uri: String, body: Vec<u8>, within: Duration) -> Reply {
         let router = Arc::clone(&self.router);
-        let config = serde_json::from_value(serde_json::json!({ "name": name(vol), "size_gb": 0.01 })).expect("a definition");
-        Some(match self.call(async move { router.create_export(config, false, None, None).await }) {
-            Ok(_) => Answer::Ok,
-            Err(e) => Answer::Refused { status: 500, code: e.to_string() },
+        self.call(async move {
+            let request = Request::builder().method(method).uri(uri).body(Full::new(Bytes::from(body))).expect("a request");
+            let answered = async move {
+                let reply = glidefs::block::api::handle_request_for_test(router, request).await.expect("infallible");
+                let status = reply.status().as_u16();
+                let said = reply.into_body().collect().await.expect("a whole body").to_bytes();
+                Reply::Answered(status, String::from_utf8_lossy(&said).into_owned())
+            };
+            tokio::time::timeout(within, answered).await.unwrap_or(Reply::TimedOut)
         })
     }
 
