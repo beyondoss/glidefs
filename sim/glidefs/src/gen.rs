@@ -1,5 +1,7 @@
 //! A plan from a seed. (The skeleton: one node, one volume, no faults.)
+use crate::history::Event;
 use crate::plan::{Act, Control, Io, Plan, Step};
+use std::collections::BTreeMap;
 
 pub fn plan(seed: u64) -> Plan {
     let mut rng = simos::Rng::new(seed);
@@ -15,4 +17,9 @@ pub fn plan(seed: u64) -> Plan {
     }
     let steps = acts.into_iter().zip(1..).map(|(act, id)| Step { id, gap_ms: rng.below(20) as u32, act }).collect();
     Plan { seed, nodes: 1, steps }
+}
+
+/// How often each rare situation truly happened in a story. (A stub: none is named yet.)
+pub fn reach(_history: &[Event]) -> BTreeMap<&'static str, u32> {
+    BTreeMap::new()
 }
