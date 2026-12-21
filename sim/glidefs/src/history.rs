@@ -1,7 +1,7 @@
 //! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
 use crate::plan::{Control, Fault, Io, NodeId, StepId, Vol};
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const PAGE: usize = 4096;
@@ -96,13 +96,24 @@ pub enum Answer {
     TimedOut,
 }
 
+/// Told of each event as it is recorded, so the story of a process that dies is not lost with it.
+static TAP: OnceLock<fn(&Event)> = OnceLock::new();
+
+pub fn tap(f: fn(&Event)) {
+    TAP.set(f).expect("one listener");
+}
+
 #[derive(Default)]
 pub struct History(Mutex<Vec<Event>>);
 
 impl History {
     pub fn push(&self, what: What) {
         let at = simos::now();
-        self.0.lock().expect("no thread dies holding the history").push(Event { at, what });
+        let event = Event { at, what };
+        if let Some(tap) = TAP.get() {
+            tap(&event);
+        }
+        self.0.lock().expect("no thread dies holding the history").push(event);
     }
     pub fn events(&self) -> Vec<Event> {
         self.0.lock().expect("no thread dies holding the history").clone()
