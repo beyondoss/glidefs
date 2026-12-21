@@ -69,13 +69,8 @@ impl Cell {
             self.buried = Some(gone.1);
         }
         if publish {
-            cut(&mut self.store);
-            // What a crash took from the disk was never published: a publish of what is there leaves the store no other.
-            self.store.retain(|e| self.disk.contains(e));
-            if self.store.is_empty() {
-                // Only a broken store gets here.
-                self.store.extend(self.disk.last().copied());
-            }
+            // The store gets what the disk holds, and keeps nothing older than the cover.
+            self.store = self.disk.clone();
         }
     }
 }
@@ -297,7 +292,8 @@ impl Store {
                     c.disk = vec![(0, old)];
                 }
                 if torn && c.disk.len() > 1 && self.rng.below(8) == 0 {
-                    c.disk.push((c.mark(), Page::Garbage));
+                    // The newest write, which no flush covered, reached the disk in part.
+                    c.disk.last_mut().expect("never empty").1 = Page::Garbage;
                 }
             }
         }
