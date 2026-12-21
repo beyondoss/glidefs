@@ -7,6 +7,8 @@ description = "A deterministic Linux for one process: threads, time, entropy (an
 
 [dependencies]
 libc = "0.2"
+# `tempfile` and `fs4` (under GlideFS and foyer) rename and lock through `rustix`, whose default backend makes raw syscalls the disk cannot see.
+rustix = { version = "1", features = ["use-libc"] }
 
 [dev-dependencies]
 glidefs = { path = "../../glidefs", features = ["test-utils"] }
@@ -20,4 +22,8 @@ serde_json = "1"
 
 [[test]]
 name = "determinism"
+harness = false
+
+[[test]]
+name = "disk"
 harness = false
