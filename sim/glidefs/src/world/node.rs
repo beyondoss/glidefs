@@ -13,7 +13,6 @@
 //! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
 //! answer a slot the caller watches.
 use super::cloud::Link;
-use super::pending::{resume, stall};
 use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What, read_stamp, stamp};
 use crate::plan::{Io, NodeId, StepId, Vol};
 use bytes::Bytes;
@@ -25,7 +24,7 @@ use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
-use simos::Disk;
+use simos::{Disk, resume, stall};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;

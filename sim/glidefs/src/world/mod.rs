@@ -3,7 +3,6 @@ mod chaos;
 mod cloud;
 mod lanes;
 mod node;
-mod pending;
 
 use crate::history::{Answer, History, PAGE, Request, Token, What};
 use crate::plan::{Act, Control, Io, Plan, RECOVERY, Step, StepId, VOLUME_PAGES, Vol};
