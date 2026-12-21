@@ -33,7 +33,7 @@ pub enum What {
     /// Guest I/O was sent to the node the volume is attached to.
     Io { step: StepId, vol: Vol, on: Boot, io: Io },
     /// A control call was sent. A step may make several (a takeover: attach, rollback, attach), each with its own `call`.
-    Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, token: Token },
+    Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, request: Request, token: Token },
     /// The answer to the call. A call with none was cut off: its node died, and it may or may not have happened.
     Answer { step: StepId, call: u32, answer: Answer },
     /// The step's target did not exist.
@@ -45,6 +45,27 @@ pub enum What {
     GcPass { step: StepId, deleted: u64 },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
+}
+
+/// Which request of the API a call is. One step makes several and only some of them publish, so `op` alone does not say what an `Ok` means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// `PUT ?intent=create`: a blank volume or a fork.
+    Create,
+    /// `PUT ?intent=attach`: a placement, its re-assertion, or a resize.
+    Attach,
+    Get,
+    Drain,
+    Tag,
+    /// `DELETE` that keeps the volume's data.
+    Detach,
+    Purge,
+    Rollback,
+    Snapshot,
+    CloseOwner,
+    ListOwned,
+    DeleteSnapshot,
+    Promote,
 }
 
 /// The fence token of a placement: a newer one owns the volume.
