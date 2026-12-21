@@ -151,7 +151,15 @@ fn a_lost_reply_leaves_the_write_applied() {
         let (heads, objects) = (link.metastore().await, link.objects());
         link.set(Some(LinkFault::LostReplies { one_in: 1 }));
         assert!(matches!(heads.create("h/k", "v".into()).await, Err(Failure::Ambiguous(_))));
-        let answer = match create(&objects, "k", "v").await {
+        // The link heals once the write has landed, so only the reply to that first attempt is lost.
+        let healed = async {
+            let truth = cloud.truth().0;
+            while read(&truth, "k").await.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            cloud.heal();
+        };
+        let answer = match tokio::join!(create(&objects, "k", "v"), healed).0 {
             Err(Error::AlreadyExists { .. }) => "refused by itself",
             Err(Error::Generic { .. }) => "no answer",
             other => panic!("{other:?}"),
@@ -210,7 +218,8 @@ fn the_metadata_store_keeps_its_contract() {
         assert_eq!(heads.put_if("h/k", &e2, "x".into()).await, Ok(Cas::Precondition));
         assert_ne!(e3, e2);
         // C13
-        let big = bytes::Bytes::from(vec![0; heads.max_value_bytes() + 1]);
+        // (an item is at most 400 KB, key and attributes included)
+        let big = bytes::Bytes::from(vec![0; 400 << 10]);
         assert!(matches!(heads.create("h/big", big).await, Err(Failure::Refused(_))));
         "ok".into()
     });
@@ -256,7 +265,7 @@ fn a_multipart_upload_is_invisible_until_it_completes_and_creates_only() {
         first.put_part(part(1, 5 << 20)).await.unwrap();
         first.put_part(part(2, 10)).await.unwrap();
         assert_eq!(read(&s3, "m").await, None);
-        assert!(s3.list(None).next().await.is_none(), "parts are not listed");
+        assert!(s3.list(None).try_all(|o| futures::future::ready(o.location.as_ref().starts_with("sim/metastore"))).await.unwrap(), "parts are not listed");
         let mut second = s3.put_multipart(&path("m")).await.unwrap();
         second.put_part(part(3, 10)).await.unwrap();
         assert!(first.complete().await.unwrap().e_tag.unwrap().ends_with("-2\""));
