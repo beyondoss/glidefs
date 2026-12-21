@@ -4111,6 +4111,7 @@ dependencies = [
  "parking_lot",
  "rand 0.8.5",
  "rayon",
+ "rustix 1.1.4",
  "serde_json",
  "tempfile",
  "tokio",

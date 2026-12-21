@@ -164,6 +164,11 @@ impl Ctx {
         sim().now
     }
 
+    /// The process of the running thread.
+    pub fn proc(&self) -> Proc {
+        sim().threads[self.me].proc
+    }
+
     pub fn monotonic(&mut self) -> u64 {
         // Reading the clock takes time: a loop that waits for `Instant` to pass must end.
         sim().now += 40;
