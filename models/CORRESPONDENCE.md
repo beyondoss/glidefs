@@ -96,7 +96,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2456` |
 | `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2461` |
 | `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:753` |
-| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again | `glidefs/src/head.rs:774` |
+| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again; this attacher carries no writer mark, so it re-decides in full: the mark kept across a lost CAS is modelled by `HoAttCas` (`handoff.rs`) | `glidefs/src/head.rs:774` |
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:96` |
 | `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:495` |
 | `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:588` |
@@ -106,7 +106,12 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoPowerLoss` | environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs) | `glidefs/src/block/wal.rs:126` |
 | `HoDiskLoss` | environment: the node or its SSD is lost, with every process and every byte not published; the attach id the directory held goes with it (no production line: the cache directory is empty at the next open) | `glidefs/src/block/write_cache/flush.rs:494` |
 | `HoDrain` | a clean detach: the drain published every dirty block, so the head's writer mark is cleared (a later fresh attach proceeds) | `glidefs/src/block/write_cache/flush.rs:576` |
-| `HoColdOpen` | a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold) | `glidefs/src/block/wal.rs:108` |
+| `HoColdOpen` | a supervisor restart or a wake's create: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold); its attach is the `Att*` steps | `glidefs/src/block/wal.rs:108` |
+| `HoWakeRead` | the wake's route reads the head before the export is created (`admit_record_def`'s read, handed to the fence attach as `first`) | `glidefs/src/block/api.rs:688` |
+| `HoAttRead` | an attach reads the head: each try of `attach_marked` (the first try may use the read the caller made; a lost CAS is read again), and the fence reads again when the cache's handle has passed `first` | `glidefs/src/head.rs:747` |
+| `HoAttDecide` | the verdict and mark over that read and this directory's id (`attach_go`), the id persisted before the CAS (`persist_attach_id`); a `CacheLost` refuses | `glidefs/src/block/router.rs:1714` |
+| `HoAttCas` | the seize: `fence_kernel::attach_seize` (grant with no write, or write), `step_fresh` Seize, one CAS on the read's version; a lost CAS reads again and keeps the mark decided on the first read | `glidefs/src/head.rs:770` |
+| `HoForeign` | environment: another node's attach lands (a rollback cleared the mark, its seize set its own); no production line of this node's | `glidefs/src/head.rs:728` |
 | `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:125` |
 | `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:305` |
 | `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:404` |
