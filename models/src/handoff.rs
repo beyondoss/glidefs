@@ -206,7 +206,7 @@ pub struct Att {
     pub first: Option<Rd>,
     /// The read the decision and the CAS are on.
     pub rd: Rd,
-    /// The mark the decision carries (`AttachGo::mark`), kept across a lost CAS unless `Cfg::redecide`.
+    /// The mark the decision carries (`AttachGo::mark`), kept across a lost CAS only with `Cfg::keeps_first_verdict`.
     pub go: u8,
     /// A CAS was lost: the next read is a re-read of the same attach.
     pub kept: bool,
@@ -423,12 +423,9 @@ pub struct Cfg {
     /// Another node's attach (a rollback cleared the mark, then its seize set a foreign one at the same token) may land while no daemon here lives:
     /// in the window of a local attach between its read and its CAS.
     pub foreigns: u8,
-    /// `HeadRegister::attach_marked` after a lost CAS: `false` is production today (it re-reads and keeps the verdict and mark decided on the first
-    /// read, `glidefs/src/head.rs`), `true` is the redecide fix (it decides again over the re-read).
-    pub redecide: bool,
-    /// The fence attach decides on the route's read though the open's own seize moved the head: the router before #436 (glidefs `mut_fence_decides_on_stale_read`).
-    /// A control, never set by a protocol test (`order_h6_*`): the model is red with it.
-    pub fence_reuses_first_read: bool,
+    /// A control, never set by a protocol test (`order_h5_*`): `HeadRegister::attach_marked` keeps the verdict and mark decided on its first read across a
+    /// lost CAS (glidefs `mut_attach_verdict_on_first_read`, the code before #438). Production decides again over every re-read.
+    pub keeps_first_verdict: bool,
 }
 
 pub struct Handoff {
@@ -1021,15 +1018,15 @@ impl Model for Handoff {
             Act::AttRead => {
                 let a = s.att;
                 // The fence's `first` is the route's read, used while the cache's handle has not passed it: `enforce_attach_fence_on` reads again when
-                // the open's own seize moved the head (bug 31; `Cfg::fence_reuses_first_read` is the code before that).
-                let stale = a.first.filter(|f| a.fence && (self.cfg.fence_reuses_first_read || a.hv <= f.ver));
+                // the open's own seize moved the head (bug 31; the kernel's `mut_fence_decides_on_stale_read` is the code before that).
+                let stale = a.first.filter(|f| a.fence && fence_kernel::keep_first_read(u64::from(f.ver), Some(u64::from(a.hv))));
                 let rd = stale.unwrap_or(Rd { ver: s.hver, mark: s.hmark, tok: s.htok, hold: s.hhold });
                 if a.fence {
                     n.att.first = None;
                 }
                 n.att.rd = rd;
-                // A re-read after a lost CAS keeps the verdict decided on the first read (`attach_marked` today), or decides again.
-                n.att.ph = if a.kept && !self.cfg.redecide { Ph::Cas } else { Ph::Decide };
+                // A re-read after a lost CAS decides again over the fresh read (`attach_marked`, #438); the control keeps the first verdict.
+                n.att.ph = if a.kept && self.cfg.keeps_first_verdict { Ph::Cas } else { Ph::Decide };
             }
             Act::AttDecide => {
                 // The verdict over the read and this directory's id, and the id it persists before the CAS (`decide_attach`, `persist_attach_id`).

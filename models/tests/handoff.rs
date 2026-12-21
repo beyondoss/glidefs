@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false, wake: false, foreigns: 0, redecide: false, fence_reuses_first_read: false };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false, wake: false, foreigns: 0, keeps_first_verdict: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -217,57 +217,39 @@ fn h1_a_successor_takes_over_the_mark_with_the_directory() {
     check("handoff with the writer mark", Cfg { writes: 2, packs: 1, attempts: 1, restarts: 1, disk_loss: 1, drains: 1, ..NONE }, &[SUCCEEDS, REFUSED]);
 }
 
-/// The head's version, as production's: bug 31 and bug 32 live in the steps between a read and its CAS, so an attach is those steps (`Act::AttRead`,
-/// `AttDecide`, `AttCas`), each on the production fns, and a lost CAS reads again.
+/// Bug 31 and bug 32 live in the steps between a head read and its CAS, so an attach is those steps (`Act::AttRead`, `AttDecide`, `AttCas`), each on the
+/// production fns, and a lost CAS reads again and decides again (`HeadRegister::attach_marked`).
 ///
 /// Bug 31 (glidefs#436): a wake's open seizes the head (sets mark M), then the fence attach decides on the read the route took BEFORE the open (mark 0),
-/// mints a second id, and its CAS on that read's version is lost; the re-read shows M and the kept mark is refused `MarkHeld`.
-/// `order_h6_*` below is the code before #436 (glidefs `mut_fence_decides_on_stale_read`: `router.rs` reuses `first`): red.
+/// mints a second id, and its CAS on that read's version is lost; the re-read shows M and the kept mark is refused `MarkHeld`. The fence now reads again
+/// when the cache's handle has passed `first` (`fence_kernel::keep_first_read`, called by the router and by this model); `mut_fence_decides_on_stale_read`
+/// (kernel) is the code before #436 and turns this test red.
 #[test]
 fn h6_a_wake_attaches_twice_and_is_never_refused() {
-    check("wake, drained volume", Cfg { restarts: 1, drains: 1, wake: true, redecide: false, ..NONE }, &["a wake attaches twice and serves"]);
+    check("wake, drained volume", Cfg { restarts: 1, drains: 1, wake: true, ..NONE }, &["a wake attaches twice and serves"]);
 }
 
-/// Production's redecide choice: `HeadRegister::attach_marked` after a lost CAS re-reads but keeps the verdict and mark decided on the first read (`false`);
-/// the fix on branch `redecide` decides again over the re-read (`true`, set below when it lands).
-const PRODUCTION_REDECIDES: bool = false;
-
-/// Bug 32 (open, branch `redecide`): a replay (verdict `Replay`, mark 0) whose CAS is lost to another node's attach keeps mark 0 over the re-read, so it seizes
-/// over the foreign mark and the daemon serves with a directory that does not own the head's mark (H5). EXPECTED RED on main today: this test passes
-/// because the checker finds the counterexample. When `redecide` merges, set `PRODUCTION_REDECIDES` to true, delete this test and
-/// `h5_a_lost_cas_decides_again_over_a_foreign_mark` becomes the green protocol test (it already passes with `redecide: true`).
-#[test]
-fn expected_red_h5_a_lost_cas_keeping_the_verdict_adopts_over_a_foreign_mark() {
-    if PRODUCTION_REDECIDES {
-        return;
-    }
-    let cfg = Cfg { kills: 1, restarts: 1, foreigns: 1, wake: true, redecide: false, ..NONE };
-    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
-    let h5 = "H5 a writer's directory owns the head's mark: an attach set it, only a drain clears it";
-    println!("bug 32 on main: {} unique states, H5 counterexample: {}", c.unique_state_count(), c.discovery(h5).is_some());
-    assert!(c.discovery(h5).is_some(), "the model no longer adopts over a foreign mark with the verdict kept: is `attach_marked` re-deciding?");
-}
-
-/// The fix's side: with the verdict decided again over the re-read, a foreign attach in the window is never adopted over (H5) and nothing this node alone
-/// did is refused (H6).
+/// Bug 32 (glidefs#438): an attach that loses its CAS decides the verdict again over the fresh read. With a foreign attach landing in the window, the
+/// replay is refused (or re-marks) and is never adopted over the foreign mark (H5), and nothing this node alone did is refused (H6).
 #[test]
 fn h5_a_lost_cas_decides_again_over_a_foreign_mark() {
-    check("wake, foreign attach in the window, redecide", Cfg { kills: 1, restarts: 1, foreigns: 1, wake: true, redecide: true, ..NONE }, &["a lost CAS re-reads the head"]);
+    check("wake, foreign attach in the window", Cfg { kills: 1, restarts: 1, foreigns: 1, wake: true, ..NONE }, &["a lost CAS re-reads the head"]);
 }
 
 /// The window itself, and every other fault with the attach split: a drain, a lost directory, a wake, a foreign attach, a kill.
 #[test]
 fn every_fault_with_a_split_attach_keeps_the_properties() {
-    check("split attach, every fault", Cfg { writes: 1, kills: 1, restarts: 2, disk_loss: 1, drains: 1, wake: true, foreigns: 1, redecide: true, ..NONE }, &["a wake attaches twice and serves"]);
+    check("split attach, every fault", Cfg { writes: 1, kills: 1, restarts: 2, disk_loss: 1, drains: 1, wake: true, foreigns: 1, ..NONE }, &["a wake attaches twice and serves"]);
 }
 
-/// The control for the test above: the fence attach on the route's read, as before #436 (`Cfg::fence_reuses_first_read`, the model's twin of glidefs
-/// `mut_fence_decides_on_stale_read`). The wake is refused `MarkHeld`: H6 is red. (Passes when it finds the counterexample.)
+/// The control for the test above: an attach that keeps the verdict decided on its first read across a lost CAS (`Cfg::keeps_first_verdict`, the model's
+/// twin of glidefs `mut_attach_verdict_on_first_read`, the code before #438). A replay (mark 0) whose CAS another node's attach beat seizes over the foreign
+/// mark: H5 is red. (Passes when it finds the counterexample.)
 #[test]
-fn order_h6_a_fence_on_the_routes_stale_read_is_refused_mark_held() {
-    let cfg = Cfg { restarts: 1, drains: 1, wake: true, redecide: false, fence_reuses_first_read: true, ..NONE };
+fn order_h5_a_lost_cas_keeping_the_verdict_adopts_over_a_foreign_mark() {
+    let cfg = Cfg { kills: 1, restarts: 1, foreigns: 1, wake: true, keeps_first_verdict: true, ..NONE };
     let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
-    let h6 = "H6 an attach over a head only this node touched is never refused";
-    let path = c.discovery(h6).expect("the control found no refused wake: H6 is vacuous");
-    println!("wake on the stale read: {:?}", path.into_actions());
+    let h5 = "H5 a writer's directory owns the head's mark: an attach set it, only a drain clears it";
+    let path = c.discovery(h5).expect("the control found no adoption over a foreign mark: H5 is vacuous");
+    println!("keeps the first verdict: {:?}", path.into_actions());
 }
