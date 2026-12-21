@@ -493,6 +493,6 @@ mod tests {
         assert!(has("  ", "node0#1  vol-0   s2    write 3 pages at 12 [w2]") || has("* ", "s2    write 3 pages at 12 [w2]"), "{told}");
         assert!(has(">>", "-> 12-13 w2, 14 zero   (read 3 pages at 12)"), "{told}");
         assert!(has("  ", "-> no answer   (flush)"), "{told}");
-        assert!(told.contains("VIOLATION data/wrong_read: "), "{told}");
+        assert!(told.contains("VIOLATION data/stale_read: "), "{told}");
     }
 }

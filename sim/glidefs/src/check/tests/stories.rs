@@ -1,0 +1,596 @@
+//! Hand-written histories. Volume 0, page 0 unless said otherwise; node 0 holds it first, at generation 1.
+use super::H;
+use crate::check::judge;
+use crate::history::{Answer, DiskLeft, Page};
+use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+
+const ZERO: Page = Page::Zero;
+fn w(step: StepId) -> Page {
+    Page::Written(step)
+}
+const DETACH: Control = Control::Detach;
+const DRAIN: Control = Control::Drain;
+const SNAPSHOT: Control = Control::Snapshot;
+
+fn attach(node: NodeId) -> Control {
+    Control::Attach { on: node }
+}
+
+impl H {
+    fn new() -> H {
+        let mut h = H::default();
+        h.ctl(0, 0, Control::Create { on: 0 }, 1);
+        h
+    }
+    fn ctl(&mut self, node: NodeId, vol: Vol, op: Control, generation: u64) -> StepId {
+        let s = self.call(node, vol, op, generation);
+        self.answer(s, Answer::Ok);
+        s
+    }
+    fn refused(&mut self, node: NodeId, op: Control, generation: u64, code: &str) {
+        let s = self.call(node, 0, op, generation);
+        self.answer(s, Answer::Refused { status: 409, code: code.into() });
+    }
+    fn open(&mut self, node: NodeId) -> StepId {
+        self.send(node, 0, Io::Write { page: 0, pages: 1, fua: false })
+    }
+    fn write_at(&mut self, node: NodeId, vol: Vol) -> StepId {
+        let s = self.send(node, vol, Io::Write { page: 0, pages: 1, fua: false });
+        self.answer(s, Answer::Ok);
+        s
+    }
+    fn write(&mut self, node: NodeId) -> StepId {
+        self.write_at(node, 0)
+    }
+    fn zero(&mut self) {
+        let s = self.send(0, 0, Io::Zero { page: 0, pages: 1, trim: true });
+        self.answer(s, Answer::Ok);
+    }
+    fn flush(&mut self, node: NodeId) {
+        let s = self.send(node, 0, Io::Flush);
+        self.answer(s, Answer::Ok);
+    }
+    fn read_at(&mut self, node: NodeId, vol: Vol, found: Page) {
+        let s = self.send(node, vol, Io::Read { page: 0, pages: 1 });
+        self.answer(s, Answer::Pages(vec![found]));
+    }
+    fn read(&mut self, node: NodeId, found: Page) {
+        self.read_at(node, 0, found);
+    }
+    /// Node 0 is dead to the control plane: node 1 is refused, accepts the loss and attaches at generation 2.
+    fn takeover(&mut self) {
+        self.refused(1, attach(1), 2, "cache_lost");
+        self.rollback(1, 0, 2);
+        self.ctl(1, 0, attach(1), 2);
+    }
+    fn fork(&mut self, vol: Vol, from: Source) {
+        self.ctl(0, vol, Control::Fork { on: 0, from }, 1);
+    }
+    fn snapshot(&mut self) {
+        let s = self.call(0, 0, SNAPSHOT, 1);
+        self.answer(s, Answer::Snapshot(u64::from(s)));
+    }
+
+    fn legal(&self) {
+        if let Err(v) = judge(&self.events) {
+            panic!("legal, but {v:?}");
+        }
+    }
+    fn illegal(&self, kind: &str) {
+        match judge(&self.events) {
+            Ok(()) => panic!("{kind} passed"),
+            Err(v) => assert_eq!(v.kind, kind, "{}", v.text),
+        }
+    }
+}
+
+/// Run `body` on a new history.
+fn story(body: impl FnOnce(&mut H)) -> H {
+    let mut h = H::new();
+    body(&mut h);
+    h
+}
+
+#[test]
+fn racing_writes_either_wins_and_then_stays() {
+    for first in [true, false] {
+        let mut h = H::new();
+        let (a, b) = (h.open(0), h.open(0));
+        h.answer(a, Answer::Ok);
+        h.answer(b, Answer::Ok);
+        h.read(0, w(if first { a } else { b }));
+        h.read(0, w(if first { a } else { b }));
+        h.legal();
+        h.read(0, w(if first { b } else { a }));
+        h.illegal("stale_read");
+    }
+}
+
+#[test]
+fn a_read_beside_a_write_may_see_either_but_never_goes_back() {
+    let mut h = H::new();
+    let a = h.open(0);
+    h.read(0, ZERO);
+    h.read(0, w(a));
+    h.legal();
+    h.read(0, ZERO);
+    h.illegal("stale_read");
+}
+
+#[test]
+fn an_overwritten_value_is_stale() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.write(0);
+    h.read(0, w(a));
+    h.illegal("stale_read");
+}
+
+#[test]
+fn an_error_answer_may_have_happened_but_only_before_it() {
+    let mut h = H::new();
+    let a = h.write(0);
+    let e = h.open(0);
+    h.answer(e, Answer::IoError("EIO".into()));
+    h.read(0, w(e));
+    h.legal();
+    let mut h2 = H::new();
+    let a2 = h2.write(0);
+    let e2 = h2.open(0);
+    h2.answer(e2, Answer::IoError("EIO".into()));
+    h2.read(0, w(a2));
+    h2.legal();
+    h2.read(0, w(e2));
+    h2.illegal("stale_read");
+    h.read(0, w(a));
+    h.illegal("stale_read");
+}
+
+#[test]
+fn an_unanswered_or_timed_out_write_may_land_late() {
+    for timed_out in [true, false] {
+        let mut h = H::new();
+        let a = h.write(0);
+        let b = h.open(0);
+        if timed_out {
+            h.answer(b, Answer::TimedOut);
+        }
+        h.read(0, w(a));
+        h.read(0, w(b));
+        h.legal();
+    }
+}
+
+#[test]
+fn zeros_are_one_value_from_many_writes() {
+    // The trim may land either side of the write it races.
+    let mut h = H::new();
+    let a = h.open(0);
+    h.zero();
+    h.read(0, ZERO);
+    h.answer(a, Answer::Ok);
+    h.read(0, w(a));
+    h.legal();
+    // Two trims around a write: a read of zeros after it can only be the second's.
+    let h = story(|h| {
+        h.zero();
+        let a = h.write(0);
+        h.zero();
+        h.read(0, ZERO);
+        h.read(0, w(a));
+    });
+    h.illegal("stale_read");
+    story(|h| {
+        h.write(0);
+        h.zero();
+        h.read(0, ZERO);
+    })
+    .legal();
+}
+
+#[test]
+fn garbage_and_foreign_values_are_named() {
+    story(|h| h.read(0, Page::Garbage)).illegal("garbage");
+    story(|h| {
+        h.ctl(0, 1, Control::Create { on: 0 }, 1);
+        let other = h.write_at(0, 1);
+        h.read(0, w(other));
+    })
+    .illegal("future_or_foreign_write");
+    story(|h| h.read(0, w(99))).illegal("future_or_foreign_write");
+}
+
+#[test]
+fn a_crash_may_lose_what_no_flush_covered() {
+    for keeps in [false, true] {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.flush(0);
+        let b = h.write(0);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, w(if keeps { b } else { a }));
+        h.legal();
+    }
+}
+
+#[test]
+fn a_crash_keeps_what_a_flush_covered() {
+    let h = story(|h| {
+        h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+    });
+    h.illegal("lost_flushed_write");
+    let h = story(|h| {
+        let a = h.write(0);
+        h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, w(a));
+    });
+    h.illegal("lost_flushed_write");
+}
+
+#[test]
+fn a_flush_covers_only_what_was_answered_before_it_was_sent() {
+    let mut h = H::new();
+    let a = h.open(0);
+    let f = h.send(0, 0, Io::Flush);
+    h.answer(a, Answer::Ok);
+    h.answer(f, Answer::Ok);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, ZERO);
+    h.legal();
+    let h = story(|h| {
+        h.write(0);
+        let f = h.send(0, 0, Io::Flush);
+        h.answer(f, Answer::IoError("EIO".into()));
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+    });
+    h.legal();
+}
+
+#[test]
+fn fua_covers_itself_and_what_came_before() {
+    for lose_first in [false, true] {
+        let mut h = H::new();
+        let a = h.write(0);
+        let s = h.send(0, 0, Io::Write { page: 1, pages: 1, fua: true });
+        h.answer(s, Answer::Ok);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        if lose_first {
+            h.read(0, ZERO);
+            h.illegal("lost_flushed_write");
+        } else {
+            h.read(0, w(a));
+            h.legal();
+        }
+    }
+    let h = story(|h| {
+        let s = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: true });
+        h.answer(s, Answer::Ok);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+    });
+    h.illegal("lost_flushed_write");
+}
+
+#[test]
+fn the_first_read_after_a_crash_settles_the_page() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.flush(0);
+    let b = h.write(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(b));
+    h.read(0, w(a));
+    h.illegal("unsettled");
+}
+
+#[test]
+fn an_unread_page_stays_open_through_a_flush_and_is_then_covered() {
+    // Flushed after the crash and never read: whichever is there is there for good.
+    for found_a in [true, false] {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.flush(0);
+        let b = h.write(0);
+        h.down(0, DiskLeft::Whole);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, w(if found_a { a } else { b }));
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, w(if found_a { a } else { b }));
+        h.legal();
+    }
+    // Read, then flushed: the other one is gone.
+    let mut h = H::new();
+    let a = h.write(0);
+    h.flush(0);
+    let b = h.write(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(a));
+    h.flush(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(b));
+    h.illegal("unsettled");
+}
+
+#[test]
+fn a_second_crash_may_undo_an_uncovered_survivor() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.flush(0);
+    let b = h.write(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(b));
+    h.down(0, DiskLeft::SyncedAtLeast);
+    h.read(0, w(a));
+    h.legal();
+}
+
+#[test]
+fn only_power_loss_over_an_unflushed_write_may_tear() {
+    story(|h| {
+        h.write(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, Page::Garbage);
+    })
+    .legal();
+    story(|h| {
+        h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, Page::Garbage);
+    })
+    .illegal("garbage");
+    story(|h| {
+        h.write(0);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, Page::Garbage);
+    })
+    .illegal("garbage");
+}
+
+#[test]
+fn a_lost_disk_must_be_refused() {
+    let h = story(|h| {
+        h.down(0, DiskLeft::Nothing);
+        h.ctl(1, 0, attach(1), 2);
+    });
+    h.illegal("served_a_lost_cache");
+    // The same node with a new disk is another disk.
+    let h = story(|h| {
+        h.down(0, DiskLeft::Nothing);
+        h.ctl(0, 0, attach(0), 2);
+    });
+    h.illegal("served_a_lost_cache");
+    // And it must not go on serving without an attach.
+    let h = story(|h| {
+        h.down(0, DiskLeft::Nothing);
+        h.read(0, ZERO);
+    });
+    h.illegal("served_a_lost_cache");
+    // Bug 29: a drain does not clear the mark.
+    let h = story(|h| {
+        h.write(0);
+        h.ctl(0, 0, DRAIN, 1);
+        h.down(0, DiskLeft::Nothing);
+        h.ctl(1, 0, attach(1), 2);
+    });
+    h.illegal("served_a_lost_cache");
+    // Nor does a takeover of a node that only stalls.
+    story(|h| {
+        h.ctl(1, 0, attach(1), 2);
+    })
+    .illegal("served_a_lost_cache");
+}
+
+#[test]
+fn a_clean_detach_moves_everything() {
+    let mut h = H::new();
+    h.write(0);
+    let b = h.write(0);
+    h.ctl(0, 0, DETACH, 1);
+    h.ctl(1, 0, attach(1), 2);
+    h.read(1, w(b));
+    h.legal();
+    h.read(1, ZERO);
+    h.illegal("lost_flushed_write");
+    let h = story(|h| {
+        let a = h.write(0);
+        h.write(0);
+        h.ctl(0, 0, DETACH, 1);
+        h.ctl(1, 0, attach(1), 2);
+        h.read(1, w(a));
+    });
+    h.illegal("lost_flushed_write");
+}
+
+#[test]
+fn an_unanswered_detach_may_have_cleared_the_mark() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.call(0, 0, DETACH, 1);
+    h.ctl(1, 0, attach(1), 2);
+    // Nothing says the detach published.
+    h.read(1, ZERO);
+    h.legal();
+    let mut h = H::new();
+    let s = h.call(0, 0, DETACH, 1);
+    h.answer(s, Answer::Refused { status: 409, code: "detaching".into() });
+    h.ctl(1, 0, attach(1), 2);
+    h.illegal("served_a_lost_cache");
+    let _ = a;
+}
+
+#[test]
+fn a_rollback_goes_back_no_further_than_the_last_publish() {
+    for newer in [false, true] {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.ctl(0, 0, DRAIN, 1);
+        let b = h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::Nothing);
+        h.takeover();
+        // What was flushed but never published may be gone, or the background flush may have published it.
+        h.read(1, w(if newer { b } else { a }));
+        h.legal();
+        h.read(1, w(if newer { a } else { b }));
+        h.illegal("unsettled");
+    }
+    let h = story(|h| {
+        h.write(0);
+        h.ctl(0, 0, DRAIN, 1);
+        h.down(0, DiskLeft::Nothing);
+        h.takeover();
+        h.read(1, ZERO);
+    });
+    h.illegal("lost_flushed_write");
+}
+
+#[test]
+fn a_superseded_owner_may_answer_its_own_guest() {
+    let mut h = H::new();
+    let a = h.write(0);
+    let early = h.open(0);
+    h.takeover();
+    let b = h.write(0);
+    h.answer(early, Answer::Ok);
+    h.read(0, w(b));
+    h.read(0, w(a));
+    // What it was sent before the new attach may have been published.
+    h.read(1, w(early));
+    h.legal();
+}
+
+#[test]
+fn a_write_to_a_superseded_owner_never_reaches_the_new_one() {
+    let mut h = H::new();
+    h.takeover();
+    let late = h.write(0);
+    h.read(1, w(late));
+    h.illegal("future_or_foreign_write");
+}
+
+#[test]
+fn a_superseded_owner_must_not_say_it_published() {
+    for op in [DRAIN, DETACH, SNAPSHOT] {
+        let mut h = H::new();
+        h.takeover();
+        h.write(0);
+        h.ctl(0, 0, op, 1);
+        h.illegal("old_owner_published");
+        // With nothing owed it may.
+        let mut h = H::new();
+        h.write(0);
+        h.takeover();
+        h.ctl(0, 0, op, 1);
+        h.legal();
+        // And refused it may, owing.
+        let mut h = H::new();
+        h.takeover();
+        h.write(0);
+        h.refused(0, op, 1, "superseded");
+        h.legal();
+    }
+}
+
+#[test]
+fn a_snapshot_holds_one_moment_of_the_volume() {
+    let snap = Source::Snapshot(0, 0);
+    // A write racing the snapshot is in it or not, and every fork agrees.
+    for in_it in [true, false] {
+        let mut h = H::new();
+        let a = h.write(0);
+        let s = h.call(0, 0, SNAPSHOT, 1);
+        let b = h.open(0);
+        h.answer(s, Answer::Snapshot(1));
+        h.answer(b, Answer::Ok);
+        let c = h.write(0);
+        h.fork(1, snap);
+        h.fork(2, snap);
+        h.read_at(0, 1, w(if in_it { b } else { a }));
+        h.read_at(0, 2, w(if in_it { b } else { a }));
+        h.read(0, w(c));
+        h.legal();
+        h.fork(3, snap);
+        h.read_at(0, 3, w(if in_it { a } else { b }));
+        h.illegal("copy_changed");
+    }
+}
+
+#[test]
+fn a_snapshot_misses_nothing_answered_before_it() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.write(0);
+    h.snapshot();
+    h.fork(1, Source::Snapshot(0, 0));
+    h.read_at(0, 1, w(a));
+    h.illegal("copy_missed_write");
+    let h = story(|h| {
+        h.write(0);
+        h.fork(1, Source::Volume(0));
+        h.read_at(0, 1, ZERO);
+    });
+    h.illegal("copy_missed_write");
+}
+
+#[test]
+fn a_copy_never_sees_what_came_after() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.snapshot();
+    let base = Control::Promote { nth: 0, base: 7 };
+    h.ctl(0, 0, base, 1);
+    let b = h.write(0);
+    h.fork(1, Source::Base(7));
+    h.read_at(0, 1, w(a));
+    h.legal();
+    h.read_at(0, 1, w(b));
+    h.illegal("copy_changed");
+}
+
+#[test]
+fn a_fork_lives_its_own_life_and_is_forked_in_turn() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.fork(1, Source::Volume(0));
+    let own = h.write_at(0, 1);
+    h.read_at(0, 1, w(own));
+    h.read(0, w(a));
+    h.fork(2, Source::Volume(1));
+    h.read_at(0, 2, w(own));
+    h.legal();
+    h.read_at(0, 2, w(a));
+    h.illegal("copy_missed_write");
+}
+
+#[test]
+fn a_purged_name_starts_again_blank() {
+    let mut h = H::new();
+    h.write(0);
+    h.ctl(0, 0, Control::Purge, 1);
+    h.ctl(0, 0, Control::Create { on: 0 }, 2);
+    h.read(0, ZERO);
+    h.legal();
+}
+
+#[test]
+fn a_crash_of_the_disk_does_not_take_from_the_store() {
+    // `b` may have been published by the background flush before the crash put the disk back to the drained `a`.
+    let mut h = H::new();
+    let a = h.write(0);
+    h.ctl(0, 0, DRAIN, 1);
+    let b = h.write(0);
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(a));
+    h.down(0, DiskLeft::Nothing);
+    h.takeover();
+    h.read(1, w(b));
+    h.legal();
+}
