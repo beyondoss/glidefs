@@ -2805,6 +2805,28 @@ mod tests {
         assert!(!keys.iter().any(|k| k.ends_with("export.json")), "no export.json exists: {keys:?}");
     }
 
+    /// A wake re-attaches a parked volume at a higher lease: the create inside the attach seizes at the token the cache directory holds and sets this
+    /// attach's mark, then the attach fence seizes again at the caller's token. The fence decides on the head the create already moved, never on the
+    /// read the route made before it (bug 31: it decided over the stale clear mark, minted a second id and was refused `MarkHeld`; the sandbox wake
+    /// failed after every clean sleep). Red under `mut_fence_decides_on_stale_read`.
+    #[tokio::test]
+    async fn a_reattach_at_a_higher_lease_is_not_refused_its_own_mark() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_with_store(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        let resp = request(&router, Method::PUT, "/api/exports/wake1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let pool = router.get_export_info("wake1").await.expect("attached").pool;
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/wake1", None).await.status(), StatusCode::OK);
+        let q = attach_q(&router, "wake1", &pool).await;
+        let resp = request(&router, Method::PUT, &format!("/api/exports/wake1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 2}"#)).await;
+        assert!(resp.status().is_success(), "the wake's re-attach: {} {:?}", resp.status(), body_json(resp).await);
+        // And again: the directory's id is still the head's mark, so the next sleep and wake go the same way.
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/wake1", None).await.status(), StatusCode::OK);
+        let q = attach_q(&router, "wake1", &pool).await;
+        let resp = request(&router, Method::PUT, &format!("/api/exports/wake1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 3}"#)).await;
+        assert!(resp.status().is_success(), "the second wake's re-attach: {} {:?}", resp.status(), body_json(resp).await);
+    }
+
     /// A create PUT that finds its own head on another node (its reply was lost, or it is redelivered) adopts it: the same `{pool, inc}`, 200,
     /// and no second head (T4.2). A create of another definition under the name is `409 name_exists:`, never adopted
     /// (red under `mut_create_retry_adopts_other`).

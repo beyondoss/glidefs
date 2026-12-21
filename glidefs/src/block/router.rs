@@ -1700,6 +1700,13 @@ impl ExportRouter {
         // rollback and another node's attach since this writer's, then a higher lease here) refuses it `CacheLost`, and a head that holds none (a rollback
         // cleared it) takes this writer's own mark, so the writes this cache still holds stay covered. It never keeps a foreign mark.
         let heads = content_store.heads()?;
+        // `first` was read before the create that is attaching here (`create_or_attach_volume`): that create's own seize may have moved the head since
+        // (its token, its writer mark). A decision made on the older read would see a head with no mark where one is held, mint a second id over the
+        // directory's, and be refused `MarkHeld` (bug 31: every wake after a clean sleep). A read the cache's head has passed is read again.
+        let first = match (first, cache.head_handle()) {
+            (Some(r), Some(h)) if !cfg!(feature = "mut_fence_decides_on_stale_read") && h.current().await.0.ver > r.head().ver => None,
+            (f, _) => f,
+        };
         let read = match first {
             Some(r) => r,
             None => heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ManifestMissing(name.to_string()))?,

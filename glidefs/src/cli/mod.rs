@@ -12,7 +12,7 @@ pub mod server;
 
 #[derive(Parser)]
 #[command(name = "glidefs")]
-#[command(author, version, about = "High-performance S3-backed block storage", long_about = None)]
+#[command(author, version = env!("GLIDEFS_BUILD_VERSION"), about = "High-performance S3-backed block storage", long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    stamp_version();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let cpio_out = out_dir.join("glidefs-vm-initramfs.cpio");
     let init_c = Path::new("src/oci/sandbox/vm_init/init.c");
@@ -85,4 +86,21 @@ fn build_initramfs(init_c: &Path, out_dir: &Path, cpio_out: &Path) -> bool {
         && std::fs::metadata(cpio_out)
             .map(|m| m.len() > 0)
             .unwrap_or(false)
+}
+
+/// `glidefs --version` names the build, not just Cargo.toml's number (which does not move per release): the release tag (`git describe --tags --dirty`,
+/// `GLIDEFS_VERSION_TAG` when a build with no `.git` sets it) and the commit. A binary on a host is identified by this line.
+fn stamp_version() {
+    println!("cargo:rerun-if-env-changed=GLIDEFS_VERSION_TAG");
+    println!("cargo:rerun-if-env-changed=GLIDEFS_GIT_SHA");
+    println!("cargo:rerun-if-changed=../.git/HEAD");
+    println!("cargo:rerun-if-changed=../.git/refs");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (out.status.success() && !s.is_empty()).then_some(s)
+    };
+    let tag = std::env::var("GLIDEFS_VERSION_TAG").ok().filter(|v| !v.is_empty()).or_else(|| git(&["describe", "--tags", "--always", "--dirty"])).unwrap_or_else(|| "unknown".into());
+    let sha = std::env::var("GLIDEFS_GIT_SHA").ok().filter(|v| !v.is_empty()).or_else(|| git(&["rev-parse", "--short=12", "HEAD"])).unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=GLIDEFS_BUILD_VERSION={} {tag} ({sha})", std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
 }

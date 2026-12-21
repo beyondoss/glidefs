@@ -319,6 +319,8 @@ mut_claim_own_landed_refused = ["glidefs-kernels/mut_claim_own_landed_refused"]
 mut_pack_claim_plain_put = []
 # a fork's child manifest is PUT unstamped and the attach seizes it with a second PUT: glidefs `a_tokened_fork_puts_its_manifest_once`.
 mut_fork_unstamped_child = []
+# the attach fence decides on the head read before the create that is attaching, not the head the create left: glidefs `a_reattach_at_a_higher_lease_is_not_refused_its_own_mark`.
+mut_fence_decides_on_stale_read = []
 mut_orphan_purge_skips_pool = ["glidefs-kernels/mut_orphan_purge_skips_pool"]
 mut_sweep_ignores_manifest = ["glidefs-kernels/mut_sweep_ignores_manifest"]
 mut_sweep_deletes_unknown = ["glidefs-kernels/mut_sweep_deletes_unknown"]
