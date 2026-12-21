@@ -424,6 +424,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line("", vol, Some(*step), format!("skipped, nothing to act on: {what}"))
             }
             What::Fault { step, fault } => line("", None, Some(*step), format!("FAULT {}", fault_text(*fault, plan.nodes))),
+            What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {
                 let disk = match disk {

@@ -38,6 +38,8 @@ pub enum What {
     Answer { step: StepId, call: u32, answer: Answer },
     /// The step's target did not exist.
     Skipped { step: StepId },
+    /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.
+    NotSimulated { step: StepId },
     Fault { step: StepId, fault: Fault },
     Up(Boot),
     /// The process is gone. `disk` says what it left.
