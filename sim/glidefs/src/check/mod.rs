@@ -1,5 +1,6 @@
 //! The promises. A rule sees the history, event by event, and nothing else, so it cannot excuse what it was not told.
 mod data;
+mod progress;
 
 use crate::history::Event;
 use serde::{Deserialize, Serialize};
