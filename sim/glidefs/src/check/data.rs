@@ -170,7 +170,7 @@ impl Data {
             }
             Ok(false) => Ok(()),
             Err(bad) => {
-                let text = |kind: &str| {
+                let text = || {
                     let found = match got {
                         Page::Written(s) => match self.written.get(&s) {
                             Some((of, _)) => format!("the write of step {s} to volume {of}"),
@@ -178,7 +178,7 @@ impl Data {
                         },
                         other => format!("{other:?}"),
                     };
-                    format!("{kind}: step {step} read page {page} of volume {vol} and found {found}; it could hold {:?}; {}", bad.could, story(&self.volumes[&vol]))
+                    format!("step {step} read page {page} of volume {vol} and found {found}; it could hold {:?}; {}", bad.could, story(&self.volumes[&vol]))
                 };
                 // Of a fork: what it was not forked with, and did not write itself, is a fault of the copy.
                 if let (Some(origin), Some(cell)) = (origin, cell) {
@@ -187,10 +187,10 @@ impl Data {
                     if !own && got != Page::Garbage && !cell.values.contains(&got) {
                         let late = matches!(got, Page::Written(s) if self.written.get(&s).is_some_and(|(_, at)| *at > origin.answered));
                         let kind = if cell.cut.contains(&got) || late { "copy_changed" } else { "copy_missed_write" };
-                        return Err(broken("copies", kind, text(kind)));
+                        return Err(broken("copies", kind, text()));
                     }
                 }
-                Err(broken("data", bad.kind, text(bad.kind)))
+                Err(broken("data", bad.kind, text()))
             }
         }
     }
