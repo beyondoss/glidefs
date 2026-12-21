@@ -3,6 +3,7 @@
 //! These symbols are defined in the binary, so the static linker binds every Rust crate's call to them instead of libc's. A thread that is not
 //! simulated, and the simulator itself, go straight to the kernel. [`assert_linked`] fails the run if a call would still reach libc.
 #![allow(clippy::missing_safety_doc)]
+use crate::hooks_fs;
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{self, Wait, Woke, enter};
 use libc::{c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
@@ -210,6 +211,9 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
         // SAFETY: the caller's arguments, unchanged.
         return unsafe { getrandom(a as *mut c_void, b as size_t, c as libc::c_uint) } as c_long;
     }
+    if let Some(r) = hooks_fs::by_number(n, [a, b, c, d, e, f]) {
+        return c_long::from(r);
+    }
     // SAFETY: the caller's arguments, unchanged.
     errno_result(unsafe { raw::syscall(n, [a, b, c, d, e, f]) })
 }
@@ -264,6 +268,10 @@ unsafe extern "C" fn epoll_wait(ep: c_int, events: *mut epoll_event, max: c_int,
 /// Any write may be what a poller waits for (tokio wakes its driver through an eventfd), so every poller looks again.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t {
+    // SAFETY: the caller's arguments, unchanged.
+    if let Some(r) = unsafe { hooks_fs::write(fd, buf, len) } {
+        return errno_result(r) as ssize_t;
+    }
     // SAFETY: the caller's arguments, unchanged.
     let r = unsafe { raw::syscall(libc::SYS_write, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]) };
     if fd > 2 {
