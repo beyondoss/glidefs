@@ -426,6 +426,9 @@ pub struct Cfg {
     /// `HeadRegister::attach_marked` after a lost CAS: `false` is production today (it re-reads and keeps the verdict and mark decided on the first
     /// read, `glidefs/src/head.rs`), `true` is the redecide fix (it decides again over the re-read).
     pub redecide: bool,
+    /// The fence attach decides on the route's read though the open's own seize moved the head: the router before #436 (glidefs `mut_fence_decides_on_stale_read`).
+    /// A control, never set by a protocol test (`order_h6_*`): the model is red with it.
+    pub fence_reuses_first_read: bool,
 }
 
 pub struct Handoff {
@@ -1018,8 +1021,8 @@ impl Model for Handoff {
             Act::AttRead => {
                 let a = s.att;
                 // The fence's `first` is the route's read, used while the cache's handle has not passed it: `enforce_attach_fence_on` reads again when
-                // the open's own seize moved the head (bug 31; `mut_fence_decides_on_stale_read` is the code before that).
-                let stale = a.first.filter(|f| a.fence && (cfg!(feature = "mut_fence_decides_on_stale_read") || a.hv <= f.ver));
+                // the open's own seize moved the head (bug 31; `Cfg::fence_reuses_first_read` is the code before that).
+                let stale = a.first.filter(|f| a.fence && (self.cfg.fence_reuses_first_read || a.hv <= f.ver));
                 let rd = stale.unwrap_or(Rd { ver: s.hver, mark: s.hmark, tok: s.htok, hold: s.hhold });
                 if a.fence {
                     n.att.first = None;

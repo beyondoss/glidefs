@@ -6,7 +6,7 @@
 use glidefs_models::handoff::{Cfg, Handoff};
 use stateright::{Checker, Expectation, Model};
 
-const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false, wake: false, foreigns: 0, redecide: false };
+const NONE: Cfg = Cfg { writes: 0, packs: 0, kills: 0, power: 0, restarts: 0, attempts: 0, fetch_faults: false, lock_faults: false, recover_faults: false, no_alive_timeout: false, disk_loss: 0, drains: 0, commit_err_after_delivery: false, wake: false, foreigns: 0, redecide: false, fence_reuses_first_read: false };
 
 /// Run the checker; print the state count; every `always` property must hold (a counterexample is printed as its trace), every
 /// `sometimes` property listed in `reach` must be reached.
@@ -222,10 +222,10 @@ fn h1_a_successor_takes_over_the_mark_with_the_directory() {
 ///
 /// Bug 31 (glidefs#436): a wake's open seizes the head (sets mark M), then the fence attach decides on the read the route took BEFORE the open (mark 0),
 /// mints a second id, and its CAS on that read's version is lost; the re-read shows M and the kept mark is refused `MarkHeld`.
-/// `mut_fence_decides_on_stale_read` is the code before #436 (`router.rs` reuses `first`): red here.
+/// `order_h6_*` below is the code before #436 (glidefs `mut_fence_decides_on_stale_read`: `router.rs` reuses `first`): red.
 #[test]
 fn h6_a_wake_attaches_twice_and_is_never_refused() {
-    check("wake, drained volume", Cfg { restarts: 1, drains: 1, wake: true, redecide: true, ..NONE }, &["a wake attaches twice and serves"]);
+    check("wake, drained volume", Cfg { restarts: 1, drains: 1, wake: true, redecide: false, ..NONE }, &["a wake attaches twice and serves"]);
 }
 
 /// Production's redecide choice: `HeadRegister::attach_marked` after a lost CAS re-reads but keeps the verdict and mark decided on the first read (`false`);
@@ -259,4 +259,15 @@ fn h5_a_lost_cas_decides_again_over_a_foreign_mark() {
 #[test]
 fn every_fault_with_a_split_attach_keeps_the_properties() {
     check("split attach, every fault", Cfg { writes: 1, kills: 1, restarts: 2, disk_loss: 1, drains: 1, wake: true, foreigns: 1, redecide: true, ..NONE }, &["a wake attaches twice and serves"]);
+}
+
+/// The control for the test above: the fence attach on the route's read, as before #436 (`Cfg::fence_reuses_first_read`, the model's twin of glidefs
+/// `mut_fence_decides_on_stale_read`). The wake is refused `MarkHeld`: H6 is red. (Passes when it finds the counterexample.)
+#[test]
+fn order_h6_a_fence_on_the_routes_stale_read_is_refused_mark_held() {
+    let cfg = Cfg { restarts: 1, drains: 1, wake: true, redecide: false, fence_reuses_first_read: true, ..NONE };
+    let c = Handoff { cfg }.checker().threads(8).spawn_dfs().join();
+    let h6 = "H6 an attach over a head only this node touched is never refused";
+    let path = c.discovery(h6).expect("the control found no refused wake: H6 is vacuous");
+    println!("wake on the stale read: {:?}", path.into_actions());
 }
