@@ -2,15 +2,15 @@
 //! copy of it holds ([`super::copies`]). One rule, because a read is judged by all three.
 //!
 //! What the history must say for this to judge it, beyond the types:
-//! * A `Control` call's `op` names what the call does. `Create`, `Fork`, `Attach`, `Takeover` and `Resize` calls are attaches; `Detach` is the
-//!   delete of an attached export and `Drain` the drain, each recorded as itself even inside another step; `Rollback` is the rollback.
-//! * In a `Fork`'s source, a snapshot's ordinal counts the source's distinct `Answer::Snapshot` sequences from 0.
+//! * A `Control` call's `request` says what an `Ok` means; `op` says only which step made it (a fork's source, a promote's base).
+//! * In a `Fork`'s source, a snapshot's ordinal counts from 0 the source's distinct sequences answered to the `Snapshot` steps (a fork's own cut
+//!   is not one of them), as the control plane does.
 //! * `Down` precedes everything of the node's next boot, and says `Nothing` when that boot's disk is empty.
 use super::content::{Content, Time};
 use super::copies::Cut;
 use super::ownership::{Disk, Mark, Owner, Served};
 use super::{Rule, Violation};
-use crate::history::{Answer, Boot, DiskLeft, Event, Page, Token, What};
+use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What};
 use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -49,7 +49,7 @@ impl Volume {
 
 enum Call {
     Io { vol: Vol, on: Boot, io: Io, at: Time },
-    Control { vol: Vol, on: Boot, op: Control, token: Token, at: Time, before: Mark },
+    Control { vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, before: Mark },
 }
 
 #[derive(Default)]
@@ -58,7 +58,7 @@ pub struct Data {
     volumes: BTreeMap<Vol, Volume>,
     calls: BTreeMap<(StepId, u32), Call>,
     /// When each step first asked each kind of thing: a retry's answer may be the first try's work.
-    first: Vec<(StepId, Control, Time)>,
+    first: Vec<(StepId, Request, Time)>,
     bases: BTreeMap<u8, Rc<Cut>>,
     /// Every write sent, for what a foreign value was.
     written: BTreeMap<StepId, (Vol, Time)>,
@@ -78,10 +78,10 @@ impl Rule for Data {
         self.now += 1;
         match &event.what {
             What::Io { step, vol, on, io } => self.io(*step, *vol, *on, *io),
-            What::Control { step, call, vol, on, op, token } => self.control((*step, *call), *vol, *on, *op, *token),
+            What::Control { step, call, vol, on, op, request, token } => self.control((*step, *call), *vol, *on, *op, *request, *token),
             What::Answer { step, call, answer } => match self.calls.remove(&(*step, *call)) {
                 Some(Call::Io { vol, on, io, at }) => self.io_answered(*step, vol, on, io, at, answer)?,
-                Some(Call::Control { vol, on, op, token, at, before }) => self.control_answered(*step, vol, on, op, token, at, before, answer)?,
+                Some(Call::Control { vol, on, op, request, token, at, before }) => self.control_answered(*step, vol, on, op, request, token, at, before, answer)?,
                 None => {}
             },
             What::Down { boot, disk } => self.down(*boot, *disk),
@@ -197,17 +197,16 @@ impl Data {
         }
     }
 
-    fn control(&mut self, key: (StepId, u32), vol: Vol, on: Boot, op: Control, token: Token) {
+    fn control(&mut self, key: (StepId, u32), vol: Vol, on: Boot, op: Control, request: Request, token: Token) {
         let (now, disk) = (self.now, self.disk(on.node));
-        let same = |a: &Control, b: &Control| std::mem::discriminant(a) == std::mem::discriminant(b);
-        let at = match self.first.iter().find(|(step, o, _)| *step == key.0 && same(o, &op)) {
+        let at = match self.first.iter().find(|(step, r, _)| *step == key.0 && *r == request) {
             Some((_, _, at)) => *at,
             None => {
-                self.first.push((key.0, op, now));
+                self.first.push((key.0, request, now));
                 now
             }
         };
-        if matches!(op, Control::Create { .. } | Control::Fork { .. }) {
+        if request == Request::Create {
             let v = self.volumes.entry(vol).or_insert_with(|| Volume { owner: Owner::new(), ..Volume::default() });
             if let Control::Fork { from, .. } = op
                 && v.owner.holder.is_none()
@@ -215,27 +214,27 @@ impl Data {
                 v.forking.get_or_insert((from, now));
             }
         }
-        if let Control::Promote { nth, base } = op
+        if let (Request::Promote, Control::Promote { nth, base }) = (request, op)
             && let Some(copy) = self.volumes.get(&vol).and_then(|v| v.snapshots.get(usize::from(nth)))
         {
             // The first promote to a base wins (`BaseConflict` refuses another content).
             self.bases.entry(base).or_insert_with(|| Rc::clone(&copy.1));
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return };
-        let before = match op {
-            Control::Create { .. } | Control::Fork { .. } | Control::Attach { .. } | Control::Takeover { .. } | Control::Resize { .. } => v.owner.attaching(disk),
-            Control::Detach | Control::Purge => v.owner.releasing(Some(disk)),
-            Control::Rollback => v.owner.releasing(None),
+        let before = match request {
+            Request::Create | Request::Attach => v.owner.attaching(disk),
+            Request::Detach | Request::Purge => v.owner.releasing(Some(disk)),
+            Request::Rollback => v.owner.releasing(None),
             _ => v.owner.mark.clone(),
         };
-        self.calls.insert(key, Call::Control { vol, on, op, token, at, before });
+        self.calls.insert(key, Call::Control { vol, on, op, request, token, at, before });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn control_answered(&mut self, step: StepId, vol: Vol, on: Boot, op: Control, token: Token, at: Time, before: Mark, answer: &Answer) -> Result<(), Violation> {
+    fn control_answered(&mut self, step: StepId, vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, before: Mark, answer: &Answer) -> Result<(), Violation> {
         let (now, disk) = (self.now, self.disk(on.node));
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
-        v.story.push(format!("step {step} {op:?} on node {}: {answer:?}", on.node));
+        v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
         if !matches!(answer, Answer::Ok | Answer::Snapshot(_)) {
             // A refusal below 500 did nothing; anything else may have.
             match answer {
@@ -245,12 +244,12 @@ impl Data {
             }
             return Ok(());
         }
-        if matches!(op, Control::Detach | Control::Drain | Control::Snapshot) && v.owner.published_stale(on, at) {
-            let text = format!("step {step}: node {} answered {op:?} of volume {vol} Ok, owing a write acknowledged after it was superseded; {}", on.node, story(v));
+        if matches!(request, Request::Detach | Request::Drain | Request::Snapshot) && v.owner.published_stale(on, at) {
+            let text = format!("step {step}: node {} answered {request:?} of volume {vol} Ok, owing a write acknowledged after it was superseded; {}", on.node, story(v));
             return Err(broken("ownership", "old_owner_published", text));
         }
-        match op {
-            Control::Create { .. } | Control::Fork { .. } | Control::Attach { .. } | Control::Takeover { .. } | Control::Resize { .. } => {
+        match request {
+            Request::Create | Request::Attach => {
                 let Ok(served) = v.owner.attached(disk, token, &before, now) else {
                     let text = format!("step {step}: volume {vol} was opened on node {} while its writer's cache was elsewhere or lost; {}", on.node, story(v));
                     return Err(broken("ownership", "served_a_lost_cache", text));
@@ -261,26 +260,26 @@ impl Data {
                     self.volumes.get_mut(&vol).expect("it was here").origin = Some(origin);
                 }
             }
-            Control::Detach => {
+            Request::Detach => {
                 // The handler is closed before the last drain, so every write answered before this answer is published.
                 if v.owner.detached(disk, &before) {
                     v.cover(now, true);
                 }
             }
-            Control::Drain if v.owner.holds(on.node) => v.cover(at, true),
-            Control::Snapshot => {
+            Request::Drain if v.owner.holds(on.node) => v.cover(at, true),
+            Request::Snapshot => {
                 if v.owner.holds(on.node) {
                     v.cover(at, true);
                 }
-                if let Answer::Snapshot(seq) = answer
+                if let (Control::Snapshot, Answer::Snapshot(seq)) = (op, answer)
                     && !v.snapshots.iter().any(|(s, _)| s == seq)
                 {
                     let copy = Cut::of(&v.pages, v.origin.as_ref(), at, now);
                     v.snapshots.push((*seq, copy));
                 }
             }
-            Control::Rollback => v.owner.rolled_back(),
-            Control::Purge => drop(self.volumes.remove(&vol)),
+            Request::Rollback => v.owner.rolled_back(),
+            Request::Purge => drop(self.volumes.remove(&vol)),
             _ => {}
         }
         Ok(())

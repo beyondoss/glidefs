@@ -3,7 +3,7 @@
 mod stories;
 mod store;
 
-use crate::history::{Answer, Boot, DiskLeft, Event, Page, Token, What};
+use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What};
 use crate::plan::{Control, Io, NodeId, StepId, Vol};
 use std::time::Duration;
 
@@ -35,11 +35,31 @@ impl H {
         self.push(What::Answer { step, call: 0, answer });
     }
 
-    /// A call of a new step, with the token of `generation`.
+    /// A call of a new step, with the token of `generation`: the request its `op` is made of.
     fn call(&mut self, node: NodeId, vol: Vol, op: Control, generation: u64) -> StepId {
+        let request = match op {
+            Control::Create { .. } | Control::Fork { .. } => Request::Create,
+            Control::Attach { .. } | Control::Takeover { .. } | Control::Resize { .. } => Request::Attach,
+            Control::Detach => Request::Detach,
+            Control::Drain => Request::Drain,
+            Control::Snapshot => Request::Snapshot,
+            Control::DeleteSnapshot { .. } => Request::DeleteSnapshot,
+            Control::Promote { .. } => Request::Promote,
+            Control::Purge => Request::Purge,
+        };
+        self.request(node, vol, op, request, generation)
+    }
+
+    /// The rollback a takeover makes.
+    fn rollback(&mut self, node: NodeId, vol: Vol, generation: u64) {
+        let s = self.request(node, vol, Control::Takeover { to: node, accept_loss: true }, Request::Rollback, generation);
+        self.answer(s, Answer::Ok);
+    }
+
+    fn request(&mut self, node: NodeId, vol: Vol, op: Control, request: Request, generation: u64) -> StepId {
         self.step += 1;
         let on = self.boot(node);
-        self.push(What::Control { step: self.step, call: 0, vol, on, op, token: Token { generation, lease: 0 } });
+        self.push(What::Control { step: self.step, call: 0, vol, on, op, request, token: Token { generation, lease: 0 } });
         self.step
     }
 

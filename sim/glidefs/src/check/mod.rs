@@ -3,6 +3,7 @@ mod content;
 mod copies;
 mod data;
 mod ownership;
+mod progress;
 #[cfg(test)]
 mod tests;
 

@@ -366,7 +366,7 @@ impl Store {
         let attach = Control::Takeover { to, accept_loss: true };
         if self.bug != Bug::ServesLostCache {
             self.control(to, vol, attach, generation, Answer::Refused { status: 409, code: "cache_lost".into() });
-            self.control(to, vol, Control::Rollback, generation, Answer::Ok);
+            self.h.rollback(to, vol, generation);
         }
         let stale = (!lose_disk).then(|| (from, self.vols[&vol].pages.iter().map(Cell::now).collect(), false));
         self.reload(vol, to);
@@ -388,7 +388,7 @@ impl Store {
     fn takeover_lost(&mut self, vol: Vol, from: NodeId) {
         let to = (from + 1) % 3;
         let generation = self.vols[&vol].generation + 1;
-        self.control(to, vol, Control::Rollback, generation, Answer::Ok);
+        self.h.rollback(to, vol, generation);
         self.reload(vol, to);
         let epoch = self.epochs[usize::from(to)];
         let v = self.vols.get_mut(&vol).expect("a volume");

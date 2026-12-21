@@ -10,7 +10,6 @@ fn w(step: StepId) -> Page {
 }
 const DETACH: Control = Control::Detach;
 const DRAIN: Control = Control::Drain;
-const ROLLBACK: Control = Control::Rollback;
 const SNAPSHOT: Control = Control::Snapshot;
 
 fn attach(node: NodeId) -> Control {
@@ -61,7 +60,7 @@ impl H {
     /// Node 0 is dead to the control plane: node 1 is refused, accepts the loss and attaches at generation 2.
     fn takeover(&mut self) {
         self.refused(1, attach(1), 2, "cache_lost");
-        self.ctl(1, 0, ROLLBACK, 2);
+        self.rollback(1, 0, 2);
         self.ctl(1, 0, attach(1), 2);
     }
     fn fork(&mut self, vol: Vol, from: Source) {
