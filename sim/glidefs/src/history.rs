@@ -1,7 +1,7 @@
 //! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
 use crate::plan::{Control, Fault, Io, NodeId, StepId, Vol};
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const PAGE: usize = 4096;
@@ -33,7 +33,7 @@ pub enum What {
     /// Guest I/O was sent to the node the volume is attached to.
     Io { step: StepId, vol: Vol, on: Boot, io: Io },
     /// A control call was sent. A step may make several (a takeover: attach, rollback, attach), each with its own `call`.
-    Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, token: Token },
+    Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, request: Request, token: Token },
     /// The answer to the call. A call with none was cut off: its node died, and it may or may not have happened.
     Answer { step: StepId, call: u32, answer: Answer },
     /// The step's target did not exist.
@@ -47,6 +47,27 @@ pub enum What {
     Stored { settled: bool, findings: Vec<glidefs::fsck::Finding>, gc_error: Option<String> },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
+}
+
+/// Which request of the API a call is. One step makes several and only some of them publish, so `op` alone does not say what an `Ok` means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// `PUT ?intent=create`: a blank volume or a fork.
+    Create,
+    /// `PUT ?intent=attach`: a placement, its re-assertion, or a resize.
+    Attach,
+    Get,
+    Drain,
+    Tag,
+    /// `DELETE` that keeps the volume's data.
+    Detach,
+    Purge,
+    Rollback,
+    Snapshot,
+    CloseOwner,
+    ListOwned,
+    DeleteSnapshot,
+    Promote,
 }
 
 /// The fence token of a placement: a newer one owns the volume.
@@ -77,13 +98,24 @@ pub enum Answer {
     TimedOut,
 }
 
+/// Told of each event as it is recorded, so the story of a process that dies is not lost with it.
+static TAP: OnceLock<fn(&Event)> = OnceLock::new();
+
+pub fn tap(f: fn(&Event)) {
+    TAP.set(f).expect("one listener");
+}
+
 #[derive(Default)]
 pub struct History(Mutex<Vec<Event>>);
 
 impl History {
     pub fn push(&self, what: What) {
         let at = simos::now();
-        self.0.lock().expect("no thread dies holding the history").push(Event { at, what });
+        let event = Event { at, what };
+        if let Some(tap) = TAP.get() {
+            tap(&event);
+        }
+        self.0.lock().expect("no thread dies holding the history").push(event);
     }
     pub fn events(&self) -> Vec<Event> {
         self.0.lock().expect("no thread dies holding the history").clone()

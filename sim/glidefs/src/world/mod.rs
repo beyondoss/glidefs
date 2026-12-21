@@ -58,7 +58,7 @@ impl World {
                 self.node.io(*vol, s.id, *io)
             }
             Act::Control(vol, op @ Control::Create { .. }) => {
-                self.history.push(What::Control { step: s.id, call: 0, vol: *vol, on, op: *op, token: Token::default() });
+                self.history.push(What::Control { step: s.id, call: 0, vol: *vol, on, op: *op, request: crate::history::Request::Create, token: Token::default() });
                 self.node.create(*vol)
             }
             Act::Gc => Some(gc::pass(self, s.id)),
