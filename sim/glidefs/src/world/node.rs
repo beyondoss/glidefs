@@ -1,8 +1,24 @@
-//! One daemon process. (The skeleton: the router called directly, never killed.)
+//! A machine that runs the GlideFS daemon: processes that can die at any instant, a disk that outlives them and a link to the cloud.
+//!
+//! The daemon starts as `glidefs/src/cli/server.rs` starts it (`prepare_router` line 58, `build_router_only` line 209, the loops of
+//! `serve_with_router_inner` line 405), and requests go through the production handler. What a machine has and the simulator does not:
+//!
+//! * A kernel to make `/dev/nbdN`. A PUT takes the default transport, `nbd`; netlink refuses (the simulator runs unprivileged), and production
+//!   carries on without the device (`block/api.rs:880`). It then writes no `nbd_devices.json`, which is how a restart knows its volumes
+//!   (`block/router.rs:2234`), so [`Devices`] writes it where the daemon would.
+//! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
+//! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
+//! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
+//!
+//! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
+//! answer a slot the caller watches.
 use super::cloud::Cloud;
-use crate::history::{Answer, Boot, PAGE, read_stamp, stamp};
-use crate::plan::{Io, StepId, Vol};
+use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What, read_stamp, stamp};
+use crate::plan::{Io, NodeId, StepId, Vol};
 use bytes::Bytes;
+use futures::future::BoxFuture;
+use futures::stream::{self, StreamExt};
+use glidefs::block::api::handle_request_for_test;
 use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
@@ -10,94 +26,379 @@ use glidefs::metastore::{MetaStore, StoreCondDelete};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use object_store::ObjectStore;
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-pub struct Node {
-    boot: Boot,
-    runtime: tokio::runtime::Handle,
-    router: Arc<ExportRouter>,
-}
-
+/// What an HTTP call came to.
+#[derive(Debug)]
 pub enum Reply {
     Answered(u16, String),
+    /// The node died, or was down: the request may or may not have happened.
     Died,
     TimedOut,
 }
 
-fn name(vol: Vol) -> String {
+/// What guest I/O came to.
+#[derive(Debug)]
+pub enum IoReply {
+    Answered(Answer),
+    Died,
+    TimedOut,
+}
+
+pub fn name(vol: Vol) -> String {
     format!("vol-{vol}")
 }
 
-impl Node {
-    pub fn start(boot: Boot, cloud: &Cloud) -> Node {
-        let objects: Arc<dyn ObjectStore> = cloud.objects.clone();
-        let heads: Arc<dyn MetaStore> = cloud.heads.clone();
-        let cache_dir: PathBuf = std::env::temp_dir().join(format!("glidefs-sim-{}-node{}", std::process::id(), boot.node));
-        std::fs::create_dir_all(&cache_dir).expect("a cache directory");
-        let (up, ready) = mpsc::channel();
-        simos::spawn_in(simos::Proc(u32::from(boot.node) * 1000 + boot.boot), move || {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime");
-            rt.block_on(async move {
-                let config = RouterConfig {
-                    object_store: Arc::clone(&objects),
-                    db_path: "sim".into(),
-                    cache_dir,
-                    block_size: 128 * 1024,
-                    clean_cache: Arc::new(SimpleBlockCache::new(16 << 20)),
-                    pack_index_cache: None,
-                    max_s3_uploads: 0,
-                    max_s3_downloads: 0,
-                    default_flush_threshold: glidefs::block::pack::DEFAULT_FLUSH_THRESHOLD,
-                    ublk_nr_queues: 1,
-                    ublk_max_devices: None,
-                    nbd_dead_conn_timeout: 0,
-                    max_exports: 100,
-                    base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
-                    profile: None,
-                };
-                let router = ExportRouter::new(config).await.expect("a router").with_cond_delete(Some(Arc::new(StoreCondDelete(objects)))).with_metastore(heads);
-                up.send((tokio::runtime::Handle::current(), Arc::new(router))).expect("the world waits for the node");
-                std::future::pending::<()>().await;
-            });
+pub struct Node {
+    pub id: NodeId,
+    dir: PathBuf,
+    cloud: Arc<Cloud>,
+    history: Arc<History>,
+    machine: Mutex<Machine>,
+}
+
+#[derive(Default)]
+struct Machine {
+    boots: u32,
+    /// The processes that have not been killed, oldest first. Nothing of a killed one is ever dropped: its destructors never run.
+    procs: Vec<Arc<Process>>,
+}
+
+struct Process {
+    boot: Boot,
+    proc: simos::Proc,
+    jobs: mpsc::Sender<Job>,
+    bell: Arc<Bell>,
+    up: AtomicBool,
+}
+
+/// A request on its way into a daemon.
+type Job = Box<dyn FnOnce(Arc<Daemon>) -> BoxFuture<'static, ()> + Send>;
+
+/// What rings when a process answers or dies. Its lock is held around no hooked call, so a killed thread never holds it.
+#[derive(Default)]
+struct Bell {
+    dead: Mutex<bool>,
+    rang: Condvar,
+}
+
+enum Lost {
+    Died,
+    TimedOut,
+}
+
+impl Bell {
+    fn ring(&self) {
+        drop(self.dead.lock().expect("no thread dies holding the bell"));
+        self.rang.notify_all();
+    }
+
+    fn die(&self) {
+        *self.dead.lock().expect("no thread dies holding the bell") = true;
+        self.rang.notify_all();
+    }
+
+    /// Wait for `ready` to have something. An answer given before the death is an answer.
+    fn wait<T>(&self, within: Duration, mut ready: impl FnMut() -> Option<T>) -> Result<T, Lost> {
+        let until = Instant::now() + within;
+        let mut dead = self.dead.lock().expect("no thread dies holding the bell");
+        loop {
+            if let Some(v) = ready() {
+                return Ok(v);
+            }
+            if *dead {
+                return Err(Lost::Died);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Lost::TimedOut);
+            }
+            dead = self.rang.wait_timeout(dead, left).expect("no thread dies holding the bell").0;
+        }
+    }
+}
+
+/// One started daemon, as its own threads see it.
+struct Daemon {
+    router: Arc<ExportRouter>,
+    devices: Devices,
+}
+
+/// The kernel's NBD devices, as far as the daemon's disk remembers them.
+struct Devices {
+    map: PathBuf,
+    /// The exports this process has a device for, and its index.
+    held: tokio::sync::Mutex<BTreeMap<String, i32>>,
+}
+
+impl Devices {
+    /// Register what is served and has no device, one at a time, and forget what is served no more, writing the map after each change as the
+    /// device server does (`block/nbd/mod.rs:420`).
+    async fn sync(&self, router: &ExportRouter) {
+        let mut held = self.held.lock().await;
+        let mut served: Vec<String> = router
+            .list_exports()
+            .await
+            .into_iter()
+            .inspect(|e| assert!(e.device.is_none(), "a real kernel device: run the simulator unprivileged"))
+            .filter(|e| e.transport == "nbd")
+            .map(|e| e.name)
+            .collect();
+        served.sort();
+        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n)).cloned().collect();
+        for name in gone {
+            held.remove(&name);
+            self.write(&held).await;
+        }
+        for name in served {
+            if !held.contains_key(&name) {
+                let free = (0..).find(|i| !held.values().any(|h| h == i)).expect("an index");
+                held.insert(name, free);
+                self.write(&held).await;
+            }
+        }
+    }
+
+    /// Temporary file, fsync, rename, directory fsync, as `block::device_map::write_file`. A failure is the daemon's log line: the next change
+    /// writes the whole map again.
+    async fn write(&self, held: &BTreeMap<String, i32>) {
+        let (map, json) = (self.map.clone(), serde_json::to_vec(held).expect("a map is json"));
+        let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let tmp = map.with_extension("tmp");
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &map)?;
+            std::fs::File::open(map.parent().expect("in the cache directory"))?.sync_all()
         });
-        let (runtime, router) = ready.recv().expect("the node came up");
-        Node { boot, runtime, router }
+        drop(wrote.await);
+    }
+}
+
+impl Node {
+    pub fn new(id: NodeId, dir: PathBuf, cloud: Arc<Cloud>, history: Arc<History>) -> Arc<Node> {
+        std::fs::create_dir_all(&dir).expect("a cache directory");
+        Arc::new(Node { id, dir, cloud, history, machine: Mutex::default() })
     }
 
-    /// Run `f` on the node and wait for it.
-    fn call<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> T {
-        let (tx, rx) = mpsc::channel();
-        self.runtime.spawn(async move { drop(tx.send(f.await)) });
-        rx.recv().expect("the node answers")
+    fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
+        self.machine.lock().expect("no thread dies holding a machine")
     }
 
+    /// The process that takes requests: the newest one that is up.
+    fn serving(&self) -> Option<Arc<Process>> {
+        self.machine().procs.iter().rev().find(|p| p.up.load(Ordering::Relaxed)).cloned()
+    }
+
+    /// The boot that takes requests now; `None` while down. A call made next, with no hooked call between, reaches this boot.
     pub fn boot(&self) -> Option<Boot> {
-        Some(self.boot)
+        self.serving().map(|p| p.boot)
     }
 
-    /// (The stub `sim-node` replaces.)
+    /// Start a daemon unless one is running or starting.
+    pub fn start(self: &Arc<Self>) {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let process = {
+            let mut m = self.machine();
+            if !m.procs.is_empty() {
+                return;
+            }
+            m.boots += 1;
+            let boot = Boot { node: self.id, boot: m.boots };
+            let proc = simos::Proc(u32::from(self.id) * 1000 + m.boots);
+            let p = Arc::new(Process { boot, proc, jobs, bell: Arc::default(), up: AtomicBool::new(false) });
+            m.procs.push(Arc::clone(&p));
+            p
+        };
+        let (node, me) = (Arc::clone(self), Arc::clone(&process));
+        simos::spawn_in(process.proc, move || node.daemon(&me, inbox));
+    }
+
+    /// Wait until the node serves.
+    pub fn wait_up(&self, within: Duration) -> bool {
+        let Some(p) = self.machine().procs.last().cloned() else { return false };
+        p.bell.wait(within, || p.up.load(Ordering::Relaxed).then_some(())).is_ok()
+    }
+
+    /// Kill every process of the node, as `SIGKILL` does. `disk` says what the history should be told is left.
+    pub fn kill(&self, disk: DiskLeft) {
+        let procs = std::mem::take(&mut self.machine().procs);
+        for p in &procs {
+            simos::kill(p.proc);
+        }
+        for p in procs {
+            self.history.push(What::Down { boot: p.boot, disk });
+            p.bell.die();
+            std::mem::forget(p);
+        }
+    }
+
+    /// The daemon's life, on its own threads.
+    fn daemon(&self, me: &Process, inbox: mpsc::Receiver<Job>) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime");
+        let daemon = rt.block_on(async {
+            loop {
+                match self.open().await {
+                    Ok(d) => break d,
+                    // The process exits and systemd starts another (`deploy/systemd/glidefs.service`, `RestartSec=10`).
+                    Err(_) => tokio::time::sleep(Duration::from_secs(10)).await,
+                }
+            }
+        });
+        me.up.store(true, Ordering::Relaxed);
+        self.history.push(What::Up(me.boot));
+        me.bell.ring();
+        for job in inbox {
+            rt.spawn(job(Arc::clone(&daemon)));
+        }
+        // The world keeps the sender of every process it has not killed, so the inbox does not end.
+    }
+
+    /// Start up, in the order `server.rs` does.
+    async fn open(&self) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
+        // server.rs:65-80: the store and its conditional DELETE. :95 the cache directory exists.
+        let objects: Arc<dyn ObjectStore> = self.cloud.objects.clone();
+        let cond_delete = Arc::new(StoreCondDelete(Arc::clone(&objects)));
+        // server.rs:112-127: the metadata store, then its probe.
+        let heads: Arc<dyn MetaStore> = self.cloud.heads.clone();
+        glidefs::metastore::probe::startup(heads.as_ref(), ".glidefs_probe", Duration::from_secs(1), Duration::from_secs(30)).await?;
+        // server.rs:181: the router, with the production defaults.
+        let nbd: glidefs::config::NbdConfig = serde_json::from_str("{}")?;
+        let config = RouterConfig {
+            object_store: objects,
+            db_path: "sim".into(),
+            cache_dir: self.dir.clone(),
+            block_size: nbd.block_size(),
+            clean_cache: Arc::new(SimpleBlockCache::new(16 << 20)),
+            pack_index_cache: None,
+            max_s3_uploads: nbd.max_s3_uploads(),
+            max_s3_downloads: nbd.max_s3_downloads(),
+            default_flush_threshold: nbd.flush_threshold(),
+            ublk_nr_queues: 1,
+            ublk_max_devices: None,
+            nbd_dead_conn_timeout: nbd.nbd_dead_conn_timeout(),
+            max_exports: nbd.max_exports(),
+            base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
+            profile: None,
+        };
+        let router = Arc::new(ExportRouter::new(config).await?.with_cond_delete(Some(cond_delete)).with_metastore(heads));
+        recover(&router).await;
+        // server.rs:418: cleanups the store would not take.
+        let owed = Arc::clone(&router);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                owed.settle_owed().await;
+            }
+        });
+        // server.rs:440-505: a device for every export that serves.
+        let devices = Devices { map: self.dir.join("nbd_devices.json"), held: Default::default() };
+        devices.sync(&router).await;
+        Ok(Arc::new(Daemon { router, devices }))
+    }
+
+    /// Send `f` to the serving process and wait for what it returns. `None` from `f`: it gave no answer.
+    fn call<T, F>(&self, within: Duration, f: impl FnOnce(Arc<Daemon>) -> F + Send + 'static) -> Result<T, Lost>
+    where
+        T: Send + 'static,
+        F: Future<Output = Option<T>> + Send + 'static,
+    {
+        let p = self.serving().ok_or(Lost::Died)?;
+        let slot = Arc::new(Mutex::new(None));
+        let (theirs, bell) = (Arc::clone(&slot), Arc::clone(&p.bell));
+        let job: Job = Box::new(move |d| {
+            Box::pin(async move {
+                if let Some(v) = f(d).await {
+                    *theirs.lock().expect("no thread dies holding an answer") = Some(v);
+                    bell.ring();
+                }
+            })
+        });
+        p.jobs.send(job).map_err(|_| Lost::Died)?;
+        p.bell.wait(within, || slot.lock().expect("no thread dies holding an answer").take())
+    }
+
+    /// The production request handler.
     pub fn http(&self, method: Method, uri: String, body: Vec<u8>, within: Duration) -> Reply {
-        let router = Arc::clone(&self.router);
-        self.call(async move {
+        let answer = self.call(within, move |d| async move {
+            let changes = method != Method::GET && method != Method::HEAD;
             let request = Request::builder().method(method).uri(uri).body(Full::new(Bytes::from(body))).expect("a request");
-            let answered = async move {
-                let reply = glidefs::block::api::handle_request_for_test(router, request).await.expect("infallible");
-                let status = reply.status().as_u16();
-                let said = reply.into_body().collect().await.expect("a whole body").to_bytes();
-                Reply::Answered(status, String::from_utf8_lossy(&said).into_owned())
-            };
-            tokio::time::timeout(within, answered).await.unwrap_or(Reply::TimedOut)
-        })
+            // A caller that gives up closes its connection, and hyper drops the handler's future (`block/api.rs:1312`).
+            let response = tokio::time::timeout(within, handle_request_for_test(Arc::clone(&d.router), request)).await.ok()?;
+            let response = response.unwrap_or_else(|never| match never {});
+            let status = response.status().as_u16();
+            let body = response.into_body().collect().await.ok()?.to_bytes();
+            if changes {
+                d.devices.sync(&d.router).await;
+            }
+            Some((status, String::from_utf8_lossy(&body).into_owned()))
+        });
+        match answer {
+            Ok((status, body)) => Reply::Answered(status, body),
+            Err(Lost::Died) => Reply::Died,
+            Err(Lost::TimedOut) => Reply::TimedOut,
+        }
     }
 
-    /// `None`: the volume is not attached here.
-    pub fn io(&self, vol: Vol, step: StepId, io: Io) -> Option<Answer> {
-        let router = Arc::clone(&self.router);
-        self.call(async move { Some(guest(router.get_handler(&name(vol)).await?, step, io).await) })
+    /// Guest I/O, straight to the handler as ublk and NBD send it. `None`: the volume is not attached here.
+    pub fn io(&self, vol: Vol, step: StepId, io: Io, within: Duration) -> Option<IoReply> {
+        let answer = self.call(within, move |d| async move {
+            Some(match d.router.get_handler(&name(vol)).await {
+                Some(h) => Some(guest(h, step, io).await),
+                None => None,
+            })
+        });
+        match answer {
+            Ok(a) => a.map(IoReply::Answered),
+            Err(Lost::Died) => Some(IoReply::Died),
+            Err(Lost::TimedOut) => Some(IoReply::TimedOut),
+        }
     }
+
+    /// The size of the volume attached here, in pages: what a guest's device would report.
+    pub fn volume_pages(&self, vol: Vol, within: Duration) -> Option<u32> {
+        let size = self.call(within, move |d| async move { Some(d.router.get_handler(&name(vol)).await.map(|h| h.device_size())) });
+        size.ok().flatten().map(|bytes| (bytes / PAGE as u64) as u32)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch.
+async fn recover(router: &Arc<ExportRouter>) {
+    // server.rs:226-257. No static exports: the control plane creates every volume.
+    if let Ok(local) = router.discover_local_exports().await {
+        for (name, message) in local.load_failed {
+            router.withhold_unreadable(&name, message);
+        }
+        stream::iter(local.configs)
+            .map(|config| {
+                let router = Arc::clone(router);
+                async move { router.boot_recover(config).await }
+            })
+            .buffer_unordered(16)
+            .collect::<Vec<_>>()
+            .await;
+    }
+    // server.rs:289. The loop holds the export set steady while it retries (`export_set_changing`, private): only a handoff fences that set.
+    if router.withheld_count() > 0 {
+        let router = Arc::clone(router);
+        tokio::spawn(async move {
+            while router.withheld_count() > 0 {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                router.retry_withheld().await;
+            }
+        });
+    }
+    router.prefetch_chunk_metas().await;
 }
 
 async fn guest(h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {

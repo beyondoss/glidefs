@@ -24,9 +24,9 @@
 //! | Resize | the attach PUT with a larger `size_gb` | GlideFS's contract (`glidefs/src/block/api.rs`, "resize"); instd never sends it |
 //!
 //! Left out: the `fsync` itself (there is no page cache here), and `GET`s that only fill instd's caches.
-use super::World;
-use crate::history::{Answer, Boot, DiskLeft, Request, Token, What};
-use crate::plan::{self, NodeId, Source, StepId, Vol};
+use super::{Reply, World};
+use crate::history::{Answer, Boot, DiskLeft, PAGE, Request, Token, What};
+use crate::plan::{self, NodeId, Source, StepId, VOLUME_PAGES, Vol};
 use hyper::Method;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -37,9 +37,10 @@ use std::time::Duration;
 const COMMAND: Duration = Duration::from_secs(30);
 const SNAPSHOT: Duration = Duration::from_secs(900);
 
+/// The size of a new volume.
+const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
+
 pub struct Control {
-    /// The size of a new volume.
-    bytes: u64,
     /// Locked only to read or write it: never around a call.
     state: Mutex<State>,
     /// Requests whose next reply is lost after the node has handled them.
@@ -192,9 +193,8 @@ fn code(status: u16, reply: &str) -> String {
 }
 
 impl Control {
-    pub fn new(bytes: u64) -> Control {
+    pub fn new() -> Control {
         Control {
-            bytes,
             state: Mutex::default(),
             #[cfg(test)]
             lose: Mutex::default(),
@@ -274,7 +274,7 @@ impl Control {
         match op {
             Op::Create { on } if matches!(v.life, Life::Absent) && run.up(on).is_some() => {
                 let token = self.claim(run, on);
-                *v = Volume { bytes: self.bytes, home: on, ..Volume::default() };
+                *v = Volume { bytes: BYTES, home: on, ..Volume::default() };
                 self.make(run, v, Making { op, on, from: Origin::Blank, token });
             }
             Op::Fork { on, from } if matches!(v.life, Life::Absent) && run.up(on).is_some() => {
@@ -339,7 +339,7 @@ impl Control {
             }
             Op::Resize { grow_pages } => {
                 if let Some(on) = attached {
-                    let bytes = v.bytes + u64::from(grow_pages) * crate::history::PAGE as u64;
+                    let bytes = v.bytes + u64::from(grow_pages) * PAGE as u64;
                     self.reassert(run, v, on, bytes);
                 }
             }
@@ -399,9 +399,9 @@ impl Control {
         #[cfg(test)]
         let reply = self.lost(request, reply);
         let (answer, got) = match reply {
-            super::Reply::Died => return Got::Lost,
-            super::Reply::TimedOut => (Answer::TimedOut, Got::Lost),
-            super::Reply::Answered(status, said) if (200..300).contains(&status) => {
+            Reply::Died => return Got::Lost,
+            Reply::TimedOut => (Answer::TimedOut, Got::Lost),
+            Reply::Answered(status, said) if (200..300).contains(&status) => {
                 let v: Value = serde_json::from_str(&said).unwrap_or_default();
                 match request {
                     Request::Snapshot if v["snapshot_persisted"] == false => {
@@ -412,7 +412,7 @@ impl Control {
                     _ => (Answer::Ok, Got::Ok(v)),
                 }
             }
-            super::Reply::Answered(status, said) => {
+            Reply::Answered(status, said) => {
                 let code = code(status, &said);
                 (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code })
             }
@@ -422,12 +422,12 @@ impl Control {
     }
 
     #[cfg(test)]
-    fn lost(&self, request: Request, reply: super::Reply) -> super::Reply {
+    fn lost(&self, request: Request, reply: Reply) -> Reply {
         let mut lose = self.lose.lock().expect("a test's list");
         match lose.iter().position(|r| *r == request) {
             Some(i) => {
                 lose.remove(i);
-                super::Reply::TimedOut
+                Reply::TimedOut
             }
             None => reply,
         }

@@ -1,11 +1,15 @@
 //! The caller against real nodes: each act on a healthy world, each refusal produced by a second caller, and each lost answer.
 //! Each scenario runs in its own process, as there is one simulation per process.
 use super::*;
-use crate::history::{Event, Page};
+use crate::history::{DiskLeft, Event, Page};
 use crate::plan::{Control as Op, Io};
-use crate::world::{World, done};
+use crate::world::{IoReply, World, done};
 use std::cell::Cell;
 use std::process::Command;
+use std::time::Duration;
+
+/// Longer than any answer of a healthy node.
+const IO_WITHIN: Duration = Duration::from_secs(30);
 
 struct Stage {
     world: World,
@@ -45,7 +49,10 @@ impl Stage {
 
     fn io(&self, node: NodeId, vol: Vol, io: Io) -> Answer {
         self.step.set(self.step.get() + 1);
-        self.world.node(node).expect("a node").io(vol, self.step.get(), io).expect("attached")
+        match self.world.node(node).expect("a node").io(vol, self.step.get(), io, IO_WITHIN) {
+            Some(IoReply::Answered(a)) => a,
+            other => panic!("{io:?} of volume {vol} on node {node}: {other:?}"),
+        }
     }
 
     /// Write one page and flush it, and say what was written.
@@ -77,7 +84,7 @@ fn refused(calls: &Calls, request: Request, code: &str) -> bool {
 
 /// A second caller that knows what `of` knows, to do to GlideFS what `of` has not heard about.
 fn rival(of: &Control) -> Control {
-    Control { bytes: of.bytes, state: Mutex::new(of.state().clone()), lose: Mutex::default() }
+    Control { state: Mutex::new(of.state().clone()), lose: Mutex::default() }
 }
 
 fn lose(control: &Control, requests: &[Request]) {
@@ -89,7 +96,7 @@ fn in_sim(name: &str, scenario: fn(&Stage, &Control)) {
         let seed = std::env::var("SIM_SEED").expect("a seed").parse().expect("a number");
         let (passed, _) = simos::run(simos::Config { seed, preempt_one_in: 2 }, || {
             let stage = Stage { world: World::start(2), step: Cell::new(0) };
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&stage, &Control::new(16 << 20)))).is_ok()
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&stage, &Control::new()))).is_ok()
         });
         std::process::exit(i32::from(!passed));
     }
@@ -206,7 +213,7 @@ fn a_resize_of_a_placed_volume_fails_today() {
         assert!(refused(&calls, Request::Attach, "unnamed"), "{calls:?}");
         assert_eq!(c.attached(0), Some(0));
         s.step.set(s.step.get() + 1);
-        assert_eq!(s.world.node(0).expect("a node").io(0, s.step.get(), Io::Flush), None, "the export is gone");
+        assert!(s.world.node(0).expect("a node").io(0, s.step.get(), Io::Flush, IO_WITHIN).is_none(), "the export is gone");
         s.ok(c, 0, Op::Attach { on: 0 });
         assert_eq!(s.read(0, 0), wrote);
     });
@@ -229,6 +236,22 @@ fn what_another_caller_removed_is_refused() {
         let calls = s.run(c, 0, Op::Attach { on: 1 });
         assert!(refused(&calls, Request::Attach, "lineage_lost"), "{calls:?}");
         assert_eq!(c.attached(0), None);
+    });
+}
+
+#[test]
+fn a_restarted_node_is_given_its_volume_again() {
+    in_sim("a_restarted_node_is_given_its_volume_again", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        let wrote = s.write(0, 0);
+        let node = &s.world.nodes[0];
+        node.kill(DiskLeft::Whole);
+        assert!(s.run(c, 0, Op::Drain).is_empty(), "nothing is asked of a node that is down");
+        node.start();
+        assert!(node.wait_up(IO_WITHIN), "the node starts again");
+        assert_eq!(s.ok(c, 0, Op::Drain), [Attach, Drain]);
+        assert_eq!(s.read(0, 0), wrote);
     });
 }
 
