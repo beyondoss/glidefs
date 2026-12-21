@@ -910,6 +910,20 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 | `glidefs run -c glidefs.toml` | Start the block server (NBD + optional ublk) with HTTP management API |
 | `glidefs bless --image disk.raw --name ubuntu-22.04 --s3-prefix bases -c glidefs.toml` | Convert a raw disk image into a content-addressed base image in S3 |
 | `glidefs gc -c glidefs.toml --collector-id ID [--dry-run] [--grace-period 24h] [--max-deletes 100000] [--state-file gc-state.json] [--pool-drained POOL] [--quarantine KEY] [--metrics-file PATH]` | Delete orphaned packs in S3 (`p/` by the `gc_pass` pass, `chunks/` by the claim collector), and snapshot index entries whose manifest is gone |
+| `glidefs fsck -c glidefs.toml [--contents] [--json]` | Read-only check that every live name's data is there and intact, and a list of what nothing needs |
+
+### `glidefs fsck`
+
+`glidefs::fsck::check` reads the database and changes nothing. It starts from the on-store layout, not from the collector's liveness code (`gc_liveness`, `pack_liveness`, `cli/gc.rs`), so a mistake there cannot hide itself; it shares only the decoders and key builders of the formats (the module doc lists them). Roots: heads (and a spilled head's `m/`), snapshots neither tombed nor purged, snapshot-index entries, base and tag manifests, image-index entries (a base's inline manifest too), image descriptors and their layers, and OCI manifests. For each, every object it needs is there; every pack's index lies inside the pack; with `--contents`, every block and blob hashes to what names it, and every pack to its name.
+
+| Finding | Meaning | Exit |
+|---|---|---|
+| `Missing` | a root needs an object that is not there (the root is read again first: what went with its root is not damage) | 1 |
+| `Corrupt` | a needed object is not what names it | 1 |
+| `Unreadable` | the store did not give an object, or it is a format this release does not read: the check is incomplete | 1 |
+| `Unreachable` | no root needs it: garbage until the collector's grace passes, or a key the layout does not know (`family` = `unknown`) | 0 |
+
+One leftover reads as `Missing`: an index entry of a live volume whose snapshot is gone, which a snapshot delete leaves when it dies between its tomb and its index delete and the collector then removes the tombed object and the tomb. The entry still resolves `snapshot:<id>`; the retried delete removes it.
 
 ### Bless Pipeline
 
