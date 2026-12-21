@@ -59,7 +59,10 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
         }
         // A successor needs what `handoff` does not export: the flush cut before HELLO_ACK (`coordinator.rs:275`) and the export-set fence
         // (`router.rs:6036`).
-        Fault::Handoff { .. } => skipped(),
+        Fault::Handoff { node: id } => match node(id) {
+            Some(_) => world.history.push(What::NotSimulated { step }),
+            None => skipped(),
+        },
     }
 }
 

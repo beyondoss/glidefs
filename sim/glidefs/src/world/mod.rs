@@ -9,7 +9,7 @@ use crate::history::{Answer, History, PAGE, Request, Token, What};
 use crate::plan::{Act, Control, Io, Plan, RECOVERY, Step, StepId, VOLUME_PAGES, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -17,8 +17,9 @@ use std::time::Duration;
 
 /// How long a caller waits for any one answer.
 const DEADLINE: Duration = Duration::from_secs(120);
-/// How much of a volume one read of the final look asks for.
+/// How much of a volume one read of the final look asks for, and how much it writes first.
 const LOOK_PAGES: u32 = 256;
+const LOOK_WRITE: u32 = 4;
 
 pub struct World {
     pub history: Arc<History>,
@@ -60,8 +61,9 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
 impl World {
     fn step(self: &Arc<Self>, s: &Step) {
         match &s.act {
-            Act::Guest(vol, io) => self.guest(s.id, *vol, *io),
+            Act::Guest(vol, io) => self.guest(&self.nodes[0], s.id, *vol, *io),
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
+            Act::Gc => self.history.push(What::NotSimulated { step: s.id }),
             Act::Control(vol, op @ Control::Create { on }) => {
                 let Some(node) = self.nodes.get(usize::from(*on)) else { return self.history.push(What::Skipped { step: s.id }) };
                 let Some(boot) = node.boot() else { return self.history.push(What::Skipped { step: s.id }) };
@@ -79,8 +81,7 @@ impl World {
         }
     }
 
-    fn guest(&self, step: StepId, vol: Vol, io: Io) {
-        let node = &self.nodes[0];
+    fn guest(&self, node: &Node, step: StepId, vol: Vol, io: Io) {
         let Some(on) = node.boot() else { return self.history.push(What::Skipped { step }) };
         // No hooked call between the boot read above and the call, so the event names the boot that gets it.
         self.history.push(What::Io { step, vol, on, io });
@@ -93,7 +94,8 @@ impl World {
         self.history.push(What::Answer { step, call: 0, answer });
     }
 
-    /// Heal everything, let owed work finish, then read every volume that is attached in full, so the rules see the final state.
+    /// Heal everything and let owed work finish. Then each attached volume takes a write, a flush and a read of it, and is read in full, so
+    /// the rules see that it still works and what it ended up holding.
     fn settle(&self, cloud: &Cloud, plan: &Plan) {
         self.healed();
         cloud.heal();
@@ -105,15 +107,26 @@ impl World {
         }
         std::thread::sleep(RECOVERY);
         self.history.push(What::Settled);
-        let vols: BTreeSet<Vol> = plan.steps.iter().filter_map(|s| if let Act::Control(v, _) = s.act { Some(v) } else { None }).collect();
         let mut step = plan.steps.iter().map(|s| s.id).max().unwrap_or(0);
-        for vol in vols {
-            let size = self.nodes[0].volume_pages(vol, DEADLINE).unwrap_or(0);
-            for page in (0..size).step_by(LOOK_PAGES as usize) {
+        for (vol, node) in self.attached(plan) {
+            let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
+            let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false };
+            let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
+            ios.extend((0..size).step_by(LOOK_PAGES as usize).map(|page| Io::Read { page, pages: LOOK_PAGES.min(size - page) }));
+            for io in ios {
                 step += 1;
-                self.guest(step, vol, Io::Read { page, pages: LOOK_PAGES.min(size - page) });
+                self.guest(node, step, vol, io);
             }
         }
+    }
+
+    /// Where each volume is attached: the node its create named.
+    fn attached(&self, plan: &Plan) -> BTreeMap<Vol, &Node> {
+        let creates = plan.steps.iter().filter_map(|s| match s.act {
+            Act::Control(vol, Control::Create { on }) => Some((vol, &**self.nodes.get(usize::from(on))?)),
+            _ => None,
+        });
+        creates.collect()
     }
 }
 
