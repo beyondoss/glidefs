@@ -77,6 +77,8 @@ pub enum Control {
     Promote { nth: u8, base: u8 },
     Resize { grow_pages: u32 },
     Purge,
+    /// Accept a cache loss. No plan asks it: it is how the history names that call when another step (a takeover) makes it.
+    Rollback,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
