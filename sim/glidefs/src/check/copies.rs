@@ -1,0 +1,41 @@
+//! A snapshot, and a fork of a live volume, hold for each page a value the volume had at some moment between the request and its answer, and
+//! hold it for ever. A copy is therefore a set of values per page, fixed when it is answered, and shared by everything made from it: the first
+//! read through any fork settles the page for all of them.
+use super::content::{Content, Time};
+use crate::history::Page;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+#[derive(Debug)]
+pub struct Cell {
+    /// What the page may hold: one value once a fork has read it.
+    pub values: BTreeSet<Page>,
+    /// What it could hold when it was cut.
+    pub cut: BTreeSet<Page>,
+}
+
+#[derive(Debug)]
+pub struct Cut {
+    /// Nothing written after this can be in the copy.
+    pub answered: Time,
+    pages: BTreeMap<u32, Rc<RefCell<Cell>>>,
+    /// Where the pages the volume never touched come from.
+    origin: Option<Rc<Cut>>,
+}
+
+impl Cut {
+    /// Copy a volume with these `pages`, itself made from `origin`, for a request sent at `sent` and answered at `now`.
+    pub fn of(pages: &BTreeMap<u32, Content>, origin: Option<&Rc<Cut>>, sent: Time, now: Time) -> Rc<Cut> {
+        let cell = |c: &Content| {
+            let values = c.cut(sent);
+            Rc::new(RefCell::new(Cell { cut: values.clone(), values }))
+        };
+        Rc::new(Cut { answered: now, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), origin: origin.cloned() })
+    }
+
+    /// The page's cell; `None` for a page nobody ever wrote.
+    pub fn cell(&self, page: u32) -> Option<Rc<RefCell<Cell>>> {
+        self.pages.get(&page).cloned().or_else(|| self.origin.as_ref()?.cell(page))
+    }
+}
