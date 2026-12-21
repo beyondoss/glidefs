@@ -217,10 +217,20 @@ fn run_violation(kind: &str, text: String) -> Violation {
     Violation { rule: "run".into(), kind: kind.into(), text }
 }
 
+/// Two panics are one bug if they come from one line: `panicked at src/a/pack.rs:12:5: ...` is `panic-pack.rs-12`.
+fn panic_kind(text: &str) -> String {
+    let place = text.strip_prefix("panicked at ").and_then(|t| t.split_whitespace().next()).unwrap_or_default();
+    let mut parts = place.rsplit('/').next().unwrap_or_default().split(':');
+    match (parts.next(), parts.next()) {
+        (Some(file), Some(line)) => format!("panic-{file}-{line}"),
+        _ => "panic".into(),
+    }
+}
+
 /// What a child's end says. A panic is the cause of whatever followed it; then how the process died; then what the rules said.
 fn verdict(status: ExitStatus, timed_out: bool, panics: &[String], done: Option<&Done>, timeout: Duration) -> Option<Violation> {
     if let Some(p) = panics.first() {
-        return Some(run_violation("panic", p.clone()));
+        return Some(run_violation(&panic_kind(p), p.clone()));
     }
     if timed_out {
         return Some(run_violation("spin", format!("no end after {} s of real time", timeout.as_secs())));
@@ -397,5 +407,6 @@ mod tests {
         assert_eq!(signal.kind, "crash");
         let panicked = verdict(ExitStatus::from_raw(3 << 8), false, &["boom".into()], None, Duration::ZERO).expect("a violation");
         assert_eq!((panicked.kind.as_str(), panicked.text.as_str()), ("panic", "boom"));
+        assert_eq!(panic_kind("panicked at glidefs/src/block/pack.rs:12:5: index out of bounds"), "panic-pack.rs-12");
     }
 }

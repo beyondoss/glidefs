@@ -69,12 +69,12 @@ fn a_wrong_rule_is_saved_replayed_and_shrunk() {
 
 #[test]
 fn a_child_that_dies_or_hangs_is_reported_as_such() {
-    for (selftest, key) in [("panic", "run/panic"), ("abort", "run/crash"), ("hang", "run/spin"), ("unrepeatable", "run/not_repeatable")] {
+    for (selftest, key) in [("panic", "run/panic-main.rs-"), ("abort", "run/crash"), ("hang", "run/spin"), ("unrepeatable", "run/not_repeatable")] {
         let dir = scratch(selftest);
         let timeout = if selftest == "hang" { "5s" } else { "120s" };
         let args = ["run", "--seeds", "0..2", "--twice-one-in", "1", "--timeout", timeout];
         let out = run(&dir, Some(selftest), &args, 1);
-        assert!(out.contains(&format!("{key}: 2 stories")), "{selftest}: {out}");
+        assert!(out.lines().any(|l| l.trim_start().starts_with(key) && l.contains(": 2 stories")), "{selftest}: {out}");
         // The history up to the death is kept.
         let told = run(&dir, Some(selftest), &["replay", "0", "--timeout", timeout], i32::from(selftest != "unrepeatable"));
         assert!(told.contains("create on node0"), "{selftest}: {told}");
