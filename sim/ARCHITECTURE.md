@@ -77,6 +77,27 @@ Every 4 KiB page written carries its write's id, so the history holds ids and a 
 A rule must be shown to fail: each has a unit test over a hand-written history that breaks it, and the **exam** (`exam.rs`) switches fixed bugs back on
 (`mut_*` features) and requires the simulator to find each one, with no hint about where it is.
 
+## What a story must reach
+
+Code that never runs in a story is not checked, however green the run. Production decides this list, not convenience: each line is something production does
+that a small, polite story would not. `gen::reach` counts each one in every run, and a run in which one stays at zero says so.
+
+| Production does | So a story must | Part |
+|---|---|---|
+| Serves guests over ublk, writing straight to the cache file (`pre_write_sync`, `zc_promote_for_write_with`, `commit_after_zc_write_with`) | Draw per story whether guest writes take that path or `BlockHandler::write`, driving the steps in `block/ublk/device.rs`'s order | node |
+| Flushes at `DEFAULT_FLUSH_THRESHOLD` (1,024 blocks), compacts, sends packs over 5 MiB in parts | Draw a small flush threshold, and sometimes bytes that do not compress | generator, node |
+| Collects garbage while guests write | Draw the grace of each `Act::Gc`, from zero up. The collector can be killed in the middle | storage |
+| Stores equal content once | Write the same bytes twice, so an upload meets a deletion of the same content | generator, data rule |
+| Replaces a node whose guest is still running | Let the old holder's guest keep writing and flushing after a takeover, and the old node's calls overlap the new one's | control, ownership rule |
+| Restarts the daemon under running guests: upgrade (handoff), stop (SIGTERM), crash | Do all three, and re-attach only when Beyond's instd would | node, control |
+| Uses DynamoDB heads on AWS and S3 heads elsewhere | Draw the head store. S3 and DynamoDB fail separately | cloud |
+| Forks blessed bases | Bless a base and fork it | control |
+| Reads what disks and networks damage | Flip bits, fail reads, cut bodies short: the answer is an error, never wrong bytes | disk, cloud |
+| Keeps data for years | At settle, read every volume, snapshot and base on a node with an empty disk | node, copies rule |
+
+The measure is GlideFS's own history. For each past data-loss, fencing, collection and hang bug, either the exam finds it or this file names the test that
+does. A bug that needs the ublk driver, the NBD wire or an interleaving of bare atomics is not the simulator's.
+
 ## Layer 5: running it
 
 ```

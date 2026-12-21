@@ -2,6 +2,12 @@
 use serde::{Deserialize, Serialize};
 
 pub type StepId = u32;
+/// What a volume is created with: two 128 MiB chunks of 4 KiB pages, so a story can write across a chunk edge.
+pub const VOLUME_PAGES: u32 = 2 * 32 * 1024;
+/// How long after a fault of the store's link, a disk or a daemon ends before a healthy answer is owed: the store circuit breaker stays open 30 s
+/// (`block/router.rs`, `reset_timeout`) and a withheld export is retried every 30 s (`cli/server.rs`, `retry_withheld`). Settle waits this long
+/// before it records `Settled`.
+pub const RECOVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// Volumes, snapshots and bases are small numbers here; the world names them.
 pub type Vol = u8;
 pub type NodeId = u8;
