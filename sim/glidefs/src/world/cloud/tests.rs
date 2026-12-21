@@ -153,9 +153,9 @@ fn a_lost_reply_leaves_the_write_applied() {
         assert!(matches!(heads.create("h/k", "v".into()).await, Err(Failure::Ambiguous(_))));
         // The link heals once the write has landed, so only the reply to that first attempt is lost.
         let healed = async {
-            let truth = cloud.truth().0;
+            let (truth, by) = (cloud.truth().0, simos::now() + request_timeout());
             while read(&truth, "k").await.is_none() {
-                assert!(simos::now() < request_timeout(), "the write never landed");
+                assert!(simos::now() < by, "the write never landed");
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             cloud.heal();
