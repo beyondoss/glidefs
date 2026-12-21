@@ -8,8 +8,6 @@ pub const VOLUME_PAGES: u32 = 2 * 32 * 1024;
 /// (`block/router.rs`, `reset_timeout`) and a withheld export is retried every 30 s (`cli/server.rs`, `retry_withheld`). Settle waits this long
 /// before it records `Settled`.
 pub const RECOVERY: std::time::Duration = std::time::Duration::from_secs(60);
-/// What a guest waits for its I/O: the Linux block layer's default request timeout.
-pub const IO_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 /// Volumes, snapshots and bases are small numbers here; the world names them.
 pub type Vol = u8;
 pub type NodeId = u8;
@@ -85,14 +83,6 @@ pub enum Control {
     Promote { nth: u8, base: u8 },
     Resize { grow_pages: u32 },
     Purge,
-}
-
-impl Control {
-    /// How long the real caller waits for each call of this act: instd's `command_timeout_secs` (30) and, for a snapshot,
-    /// `snapshot_timeout_secs` (900), both in `compute/instd/src/config.rs`.
-    pub fn within(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(if matches!(self, Control::Snapshot) { 900 } else { 30 })
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

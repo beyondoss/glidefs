@@ -1,6 +1,6 @@
 //! How often each rare situation truly happened in a story. One that stays at zero over many seeds is a hole in the simulator, and says more
 //! than line coverage.
-use crate::history::{Answer, Boot, DiskLeft, Event, Token, What};
+use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};
 use crate::plan::{Control, Fault, Io, NodeId, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -34,7 +34,7 @@ struct Seen {
     counts: BTreeMap<&'static str, u32>,
     /// Writes and calls sent and not answered.
     ios: BTreeMap<StepId, (Boot, Vol, Io)>,
-    calls: BTreeMap<(StepId, u32), (Boot, Vol, Control, Token)>,
+    calls: BTreeMap<(StepId, u32), (Boot, Vol, Control, Request, Token)>,
     /// Volumes with acknowledged writes no flush covers, by the boot that took them.
     dirty: BTreeSet<(Boot, Vol)>,
     /// Where each volume was last attached, and at what token.
@@ -42,17 +42,11 @@ struct Seen {
     stalled: BTreeMap<NodeId, Duration>,
     handoff: BTreeSet<NodeId>,
     purged: BTreeSet<Vol>,
-    cache_lost: BTreeSet<StepId>,
 }
 
 impl Seen {
     fn hit(&mut self, what: &'static str) {
         *self.counts.get_mut(what).expect("a listed situation") += 1;
-    }
-
-    /// Whether a call of `op`'s kind is in flight on `vol`.
-    fn calling(&self, vol: Vol, is: fn(&Control) -> bool) -> bool {
-        self.calls.values().any(|(_, v, op, _)| *v == vol && is(op))
     }
 
     fn down(&mut self, boot: Boot, disk: DiskLeft) {
@@ -71,11 +65,11 @@ impl Seen {
         if ios.contains(&Io::Flush) {
             self.hit("crash during a flush");
         }
-        let calls: Vec<Control> = self.calls.values().filter(|c| c.0 == boot).map(|c| c.2).collect();
+        let calls: Vec<Request> = self.calls.values().filter(|c| c.0 == boot).map(|c| c.3).collect();
         if !calls.is_empty() {
             self.hit("crash during a call");
         }
-        if calls.iter().any(|op| matches!(op, Control::Attach { .. } | Control::Takeover { .. })) {
+        if calls.contains(&Request::Attach) {
             self.hit("crash during an attach");
         }
         self.ios.retain(|_, i| i.0 != boot);
@@ -88,38 +82,30 @@ impl Seen {
             self.hit("no answer in time");
         }
         let ok = matches!(answer, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_));
-        if let Some((boot, vol, op, token)) = self.calls.remove(&(step, call)) {
+        if let Some((boot, vol, _, request, token)) = self.calls.remove(&(step, call)) {
             match answer {
-                Answer::Refused { code, .. } if code == "cache_lost" => {
-                    self.hit("attach answered cache_lost");
-                    self.cache_lost.insert(step);
-                }
-                Answer::Refused { code, .. } if code == "superseded" || code.starts_with("attach rejected") || code.ends_with("(fenced)") => {
-                    self.hit("refused as superseded or fenced");
-                }
+                Answer::Refused { code, .. } if code == "cache_lost" => self.hit("attach answered cache_lost"),
+                Answer::Refused { code, .. } if code == "superseded" || code == "fenced" => self.hit("refused as superseded or fenced"),
                 _ => {}
             }
             if !ok {
                 return;
             }
-            if self.cache_lost.remove(&step) {
-                self.hit("loss accepted");
-                return;
-            }
-            if matches!(op, Control::Create { .. } | Control::Fork { .. }) && self.purged.remove(&vol) {
-                self.hit("purged name created again");
-            }
-            match op {
-                Control::Create { .. } | Control::Fork { .. } | Control::Attach { .. } | Control::Takeover { .. } => {
+            match request {
+                Request::Create | Request::Attach => {
+                    if request == Request::Create && self.purged.remove(&vol) {
+                        self.hit("purged name created again");
+                    }
                     self.owner.insert(vol, (boot, token));
                 }
-                Control::Detach | Control::Purge => {
+                Request::Detach | Request::Purge => {
                     self.owner.remove(&vol);
                     self.dirty.retain(|d| *d != (boot, vol));
-                    if op == Control::Purge {
+                    if request == Request::Purge {
                         self.purged.insert(vol);
                     }
                 }
+                Request::Rollback => self.hit("loss accepted"),
                 _ => {}
             }
         } else if let Some((boot, vol, io)) = self.ios.remove(&step).filter(|_| ok) {
@@ -144,7 +130,7 @@ impl Seen {
         match &e.what {
             What::Io { step, vol, on, io } => {
                 if matches!(io, Io::Write { .. } | Io::Zero { .. }) {
-                    if self.calling(*vol, |op| *op == Control::Snapshot) {
+                    if self.calls.values().any(|c| c.1 == *vol && c.3 == Request::Snapshot) {
                         self.hit("write racing a snapshot");
                     }
                     if self.calls.values().any(|c| matches!(c.2, Control::Fork { from: crate::plan::Source::Volume(s), .. } if s == *vol)) {
@@ -153,14 +139,14 @@ impl Seen {
                 }
                 self.ios.insert(*step, (*on, *vol, *io));
             }
-            What::Control { step, call, vol, on, op, token } => {
-                if let (Control::Takeover { .. }, Some(&(old, _))) = (op, self.owner.get(vol))
+            What::Control { step, call, vol, on, op, request, token } => {
+                if let (Control::Takeover { .. }, Request::Attach, Some(&(old, _))) = (op, request, self.owner.get(vol))
                     && old.node != on.node
                 {
                     let stalled = self.stalled.get(&old.node).is_some_and(|&until| e.at < until);
                     self.hit(if stalled { "takeover from a stalled owner" } else { "takeover from a live owner" });
                 }
-                self.calls.insert((*step, *call), (*on, *vol, *op, *token));
+                self.calls.insert((*step, *call), (*on, *vol, *op, *request, *token));
             }
             What::Answer { step, call, answer } => self.answered(*step, *call, answer),
             What::Skipped { step } => {
