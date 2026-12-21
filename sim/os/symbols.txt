@@ -1,0 +1,206 @@
+# Every libc function the simulator's binary imports or replaces, and every instruction in it that reaches past libc. `tests/symbols.rs` holds the
+# binary to this table: a dependency that sleeps, reads a clock or starts a thread by another door fails the build until it is answered for here.
+#
+#   <name> : hooked              ours: the simulation answers
+#   <name> : refused             ours: a simulated thread that calls it ends the run
+#   <name> : harmless <reason>   libc's: it neither blocks, nor takes time the code can see, nor answers two runs of a seed differently;
+#                                where it could, the reason says why that cannot matter here
+
+clock_gettime : hooked
+clock_nanosleep : hooked
+nanosleep : hooked
+getrandom : hooked
+pthread_create : hooked
+pthread_join : hooked
+pthread_setname_np : hooked
+prctl : hooked
+sched_yield : hooked
+sched_getaffinity : hooked
+gettid : hooked
+syscall : hooked
+epoll_wait : hooked
+write : hooked
+
+exit : refused
+_exit : refused
+fork : refused
+execvp : refused
+posix_spawnp : refused
+pidfd_spawnp : refused
+waitpid : refused
+waitid : refused
+pause : refused
+poll : refused
+socket : refused
+bind : refused
+send : refused
+recv : refused
+sendmsg : refused
+recvmsg : refused
+pipe2 : refused
+chdir : refused
+chroot : refused
+setuid : refused
+setgid : refused
+setgroups : refused
+setpgid : refused
+setsid : refused
+
+# the toolchain's and the loader's
+_Unwind_Backtrace : harmless walks this thread's stack
+_Unwind_DeleteException : harmless unwinding this thread
+_Unwind_FindEnclosingFunction : harmless unwinding this thread
+_Unwind_GetCFA : harmless unwinding this thread
+_Unwind_GetDataRelBase : harmless unwinding this thread
+_Unwind_GetIP : harmless unwinding this thread
+_Unwind_GetIPInfo : harmless unwinding this thread
+_Unwind_GetLanguageSpecificData : harmless unwinding this thread
+_Unwind_GetRegionStart : harmless unwinding this thread
+_Unwind_GetTextRelBase : harmless unwinding this thread
+_Unwind_RaiseException : harmless unwinding this thread
+_Unwind_Resume : harmless unwinding this thread
+_Unwind_SetGR : harmless unwinding this thread
+_Unwind_SetIP : harmless unwinding this thread
+_ITM_deregisterTMCloneTable : harmless weak, never defined
+_ITM_registerTMCloneTable : harmless weak, never defined
+__gmon_start__ : harmless weak, never defined
+ZSTD_trace_compress_begin : harmless weak, never defined
+ZSTD_trace_compress_end : harmless weak, never defined
+ZSTD_trace_decompress_begin : harmless weak, never defined
+ZSTD_trace_decompress_end : harmless weak, never defined
+__cxa_finalize : harmless runs at exit, after the simulation
+__cxa_thread_atexit_impl : harmless registers a destructor the thread runs while it still holds the baton
+__errno_location : harmless this thread's errno
+__libc_start_main : harmless before main
+__register_atfork : harmless registers for a fork that is refused
+__stack_chk_fail : harmless aborts
+__tls_get_addr : harmless this thread's storage
+__libc_current_sigrtmax : harmless a constant
+__xpg_strerror_r : harmless a table lookup
+abort : harmless ends the process, visibly
+dl_iterate_phdr : harmless the loaded objects, the same in every run
+dlsym : harmless how the hooks find libc's own functions; std looks up only functions it has no import for
+environ : harmless the same environment in every run
+getenv : harmless the same environment in every run
+getauxval : harmless facts about the machine
+gnu_get_libc_version : harmless a constant
+sysconf : harmless facts about the machine; a run repeats on the machine it ran on
+getpid : harmless differs from run to run; GlideFS puts it in temporary names only, and two simulations must not share those
+pthread_self : harmless an address, the same in every run
+pthread_attr_destroy : harmless a struct of the caller's
+pthread_attr_getguardsize : harmless a struct of the caller's
+pthread_attr_getstack : harmless a struct of the caller's
+pthread_attr_init : harmless a struct of the caller's
+pthread_attr_setstacksize : harmless a struct of the caller's
+pthread_getattr_np : harmless this thread's own stack
+pthread_detach : harmless does not wait
+pthread_key_create : harmless thread-local bookkeeping
+pthread_key_delete : harmless thread-local bookkeeping
+pthread_setspecific : harmless thread-local bookkeeping
+pthread_mutex_lock : harmless only getrandom's fallback for a kernel without the syscall takes it, and the hook never fails
+pthread_mutex_unlock : harmless as pthread_mutex_lock
+sched_setaffinity : harmless moves a thread between cores, of which the simulation uses one at a time
+sigaction : harmless installs a handler; nothing in a simulation sends a signal
+signal : harmless as sigaction
+sigaddset : harmless a struct of the caller's
+sigemptyset : harmless a struct of the caller's
+sigaltstack : harmless this thread's signal stack
+posix_spawn_file_actions_addchdir : harmless a struct of the caller's; spawning is refused
+posix_spawn_file_actions_addchdir_np : harmless a struct of the caller's; spawning is refused
+posix_spawn_file_actions_adddup2 : harmless a struct of the caller's; spawning is refused
+posix_spawn_file_actions_destroy : harmless a struct of the caller's; spawning is refused
+posix_spawn_file_actions_init : harmless a struct of the caller's; spawning is refused
+posix_spawnattr_destroy : harmless a struct of the caller's; spawning is refused
+posix_spawnattr_init : harmless a struct of the caller's; spawning is refused
+posix_spawnattr_setflags : harmless a struct of the caller's; spawning is refused
+posix_spawnattr_setpgroup : harmless a struct of the caller's; spawning is refused
+posix_spawnattr_setsigdefault : harmless a struct of the caller's; spawning is refused
+pidfd_getpid : harmless asks about a process that cannot have been spawned
+
+# memory
+malloc : harmless one thread runs at a time, so allocations happen in one order
+calloc : harmless as malloc
+realloc : harmless as malloc
+free : harmless as malloc
+posix_memalign : harmless as malloc
+mmap : harmless the address layout is fixed
+mmap64 : harmless as mmap
+munmap : harmless as mmap
+mprotect : harmless as mmap
+madvise : harmless advice about pages
+bcmp : harmless reads memory
+memcmp : harmless reads memory
+memcpy : harmless copies memory
+memmove : harmless copies memory
+memset : harmless writes memory
+strlen : harmless reads memory
+log2 : harmless arithmetic
+pow : harmless arithmetic
+
+# descriptors. None of these waits except on a blocking pipe or socket, which only a peer in the run could fill; the watchdog ends such a run.
+epoll_create1 : harmless does not wait
+epoll_ctl : harmless does not wait; only the runtime's own wakers are registered, and they become ready by `write`
+eventfd : harmless does not wait
+socketpair : harmless does not wait; `send` and `recv` on it are refused
+close : harmless does not wait
+dup : harmless does not wait
+dup2 : harmless does not wait
+fcntl : harmless GlideFS takes no waiting lock through it
+ioctl : harmless terminal and device queries; no device is simulated
+isatty : harmless the same in every run of one command
+read : harmless a regular file or a non-blocking descriptor
+writev : harmless files and standard streams; no waker is written this way
+
+# files: real ones, under the run's own directories. Their times, inode numbers and free space are the real machine's and differ from run to run;
+# the disk layer answers for what the code does with them.
+flock : harmless GlideFS locks with LOCK_NB only
+closedir : harmless a file operation
+dirfd : harmless a file operation
+fallocate : harmless a file operation
+fdatasync : harmless a file operation
+fdopendir : harmless a file operation
+fstat : harmless a file operation
+fstat64 : harmless a file operation
+fsync : harmless a file operation
+ftruncate : harmless a file operation
+ftruncate64 : harmless a file operation
+getcwd : harmless the same in every run of one command
+linkat : harmless a file operation
+lseek64 : harmless a file operation
+lstat64 : harmless a file operation
+mkdir : harmless a file operation
+open : harmless a file operation
+open64 : harmless a file operation
+openat64 : harmless a file operation
+opendir : harmless a file operation
+pread64 : harmless a file operation
+pwrite64 : harmless a file operation
+readdir64 : harmless a file operation
+readlink : harmless a file operation
+realpath : harmless a file operation
+rename : harmless a file operation
+stat64 : harmless a file operation
+statx : harmless a file operation
+unlink : harmless a file operation
+unlinkat : harmless a file operation
+
+# instructions that reach the kernel or the hardware without libc
+syscall in simos::raw::syscall : harmless the simulator's own way to the kernel
+syscall in rustix::backend::arch::asm::syscall2 : harmless rustix's file calls only (see the rustix modules below)
+syscall in rustix::backend::arch::asm::syscall3_readonly : harmless as syscall2
+syscall in rustix::backend::arch::asm::syscall4_readonly : harmless as syscall2
+syscall in rustix::backend::arch::asm::syscall5_readonly : harmless as syscall2
+rdtsc in core::core_arch::x86::rdtsc::_rdtsc : harmless see its callers below
+rdtsc call in fastant::tsc_now::tsc : harmless foyer's clock for disk throttling; no throttle is configured, so what it reads is never used
+rdtsc in fastant::tsc_now::tsc : harmless as its call
+rdtsc in OPENSSL_rdtsc : harmless OpenSSL seeds from getrandom, not from the cycle counter
+rdtsc in OPENSSL_instrument_bus : harmless as OPENSSL_rdtsc
+rdtsc in OPENSSL_instrument_bus2 : harmless as OPENSSL_rdtsc
+rdrand in OPENSSL_ia32_rdrand_bytes : harmless OpenSSL seeds from getrandom, not from the processor
+rdseed in OPENSSL_ia32_rdseed_bytes : harmless as rdrand
+
+# rustix reaches the kernel by itself: its modules in the binary, none of which may sleep, read a clock or start anything
+rustix backend : harmless the syscall layer under the others
+rustix path : harmless path arguments
+rustix fs : harmless file calls (foyer's free space, tempfile)
+rustix io : harmless error numbers

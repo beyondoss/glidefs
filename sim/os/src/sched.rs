@@ -3,11 +3,25 @@
 //! Every simulated thread is a real OS thread. It runs only while it holds the baton, and gives it up only inside a hook. So the state below needs no
 //! lock: whoever holds the baton owns it. Time moves a little at every hooked call and jumps to the next deadline when every thread is asleep, so an
 //! hour of backoff costs nothing.
+//!
+//! A run that cannot go on is a verdict, never a hang: the process prints what every thread waits on and exits with one of the codes below.
 use crate::raw;
 use crate::rng::{Rng, mix};
 use std::cell::{Cell, UnsafeCell};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::fmt::Write as _;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Exit status: every thread sleeps and nothing will wake one, or a thread waits for one that was killed.
+pub const EXIT_HANG: i32 = 3;
+/// Exit status: a thread ran [`STUCK_SECS`] real seconds without reaching a point where it could be descheduled.
+pub const EXIT_STUCK: i32 = 4;
+/// Exit status: virtual time passed [`Config::limit`].
+pub const EXIT_LIMIT: i32 = 5;
+
+const STUCK_SECS: u32 = 10;
 
 /// A simulated OS process: what is killed together, and what shares a wall clock. A thread belongs to its creator's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
@@ -21,8 +35,22 @@ impl Proc {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub seed: u64,
-    /// One in this many preemption points hands the baton to a random runnable thread. 1 = every one.
-    pub preempt_one_in: usize,
+    pub schedule: Schedule,
+    /// Write one line per event here: virtual nanoseconds, thread, its name, what it did.
+    pub trace: Option<PathBuf>,
+    /// The most virtual time a run may take.
+    pub limit: Duration,
+}
+
+/// Who runs next.
+#[derive(Clone, Copy, Debug)]
+pub enum Schedule {
+    /// One in `one_in` preemption points hands the baton to a random runnable thread. 1 = every one.
+    Random { one_in: usize },
+    /// Probabilistic concurrency testing (Burckhardt et al., ASPLOS 2010): the runnable thread of the highest priority runs, priorities are random,
+    /// and at `depth - 1` random steps the running thread drops below the rest. It finds a bug that needs `depth` ordering constraints with a
+    /// probability that does not fall off with the length of the run the way a random walk's does.
+    Pct { depth: u32 },
 }
 
 /// What a run did. Two runs of one seed must agree on all of it.
@@ -35,7 +63,7 @@ pub struct Report {
     pub virtual_time: Duration,
 }
 
-/// Why a thread is not running. `Ready` is the only state [`pick`] chooses from.
+/// Why a thread is not running. `Ready` is the only state [`Sim::pick`] chooses from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wait {
     Ready,
@@ -53,6 +81,14 @@ pub enum Woke {
     TimedOut,
 }
 
+/// A hooked call that can deschedule its caller.
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    FutexWake = 10,
+    Spawn = 11,
+    Write = 12,
+}
+
 struct Thread {
     baton: &'static AtomicU32,
     proc: Proc,
@@ -60,20 +96,95 @@ struct Thread {
     deadline: Option<u64>,
     woke: Woke,
     pthread: libc::pthread_t,
+    /// As `pthread_setname_np` keeps it: 15 bytes and a NUL.
+    name: [u8; 16],
+    /// When it began to wait: a futex wakes in this order.
+    arrived: u64,
+    priority: i64,
+    /// The step it was last chosen at.
+    ran: u64,
+    /// The process of the threads it creates, while it is inside [`with_proc`].
+    births_in: Option<Proc>,
+}
+
+impl Thread {
+    fn name(&self) -> &str {
+        let end = self.name.iter().position(|b| *b == 0).unwrap_or(self.name.len());
+        std::str::from_utf8(&self.name[..end]).unwrap_or("?")
+    }
+}
+
+enum Policy {
+    Random { one_in: usize },
+    Pct(Pct),
+}
+
+struct Pct {
+    depth: u32,
+    steps: u64,
+    /// The steps of the change points still to come, the next one last, each with the priority it gives.
+    changes: Vec<(u64, i64)>,
+    /// Below every priority given so far: where a thread that yields goes.
+    floor: i64,
+    /// Above every priority given so far: where a thread that has been passed over too long goes.
+    ceiling: i64,
+    /// The step at which the next such thread is raised.
+    fair_at: u64,
+}
+
+/// Every this many preemption points, the runnable thread that has not run for longest goes to the top. Linux runs every runnable thread; strict
+/// priorities do not, and a thread that wakes must not wait for ever behind one that spins, or behind a chain of threads each making the next.
+const FAIR: u64 = 10_000;
+
+impl Pct {
+    fn new(depth: u32, rng: &mut Rng) -> Self {
+        // PCT draws change points uniformly over the run's length, which nobody knows: a random power of two first covers any length.
+        let mut changes: Vec<_> = (1..depth).map(|i| {
+            let horizon = 1usize << (1 + rng.below(16));
+            (1 + rng.below(horizon) as u64, i64::from(depth - i))
+        }).collect();
+        changes.sort_unstable_by(|a, b| b.cmp(a));
+        Self { depth, steps: 0, changes, floor: 0, ceiling: 1 << 62, fair_at: FAIR }
+    }
+
+    /// A new thread's priority, above every change point's.
+    fn priority(&self, rng: &mut Rng) -> i64 {
+        i64::from(self.depth) + 1 + (rng.next() >> 3) as i64
+    }
+
+    fn demoted(&mut self) -> i64 {
+        self.floor -= 1;
+        self.floor
+    }
+}
+
+struct Trace {
+    file: std::fs::File,
+    /// Never grows: a traced run must allocate what an untraced one does.
+    line: String,
 }
 
 struct Sim {
+    /// Every thread there ever was; a thread's index is its identity.
     threads: Vec<Thread>,
+    /// The ones that can still run.
+    live: Vec<usize>,
     now: u64,
+    limit: u64,
     rng: Rng,
     /// Entropy handed to the code under test: its own stream, so a program that asks for one more byte does not reshuffle the schedule.
     entropy: Rng,
-    preempt_one_in: usize,
+    policy: Policy,
     fingerprint: u64,
     events: u64,
+    arrivals: u64,
     skew: Vec<(Proc, i64)>,
-    birth_proc: Option<Proc>,
+    stalled: Vec<Proc>,
     ready: Vec<usize>,
+    trace: Option<Trace>,
+    on_kill: Vec<fn(Proc)>,
+    /// A thread that has passed the baton on and is still exiting.
+    leaving: Option<i64>,
 }
 
 struct Baton(UnsafeCell<Option<Sim>>);
@@ -88,6 +199,11 @@ thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 const NONE: usize = usize::MAX;
+
+// What the watchdog reads: it is not simulated and may not look at `SIM`.
+static ARMED: AtomicBool = AtomicBool::new(false);
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
+static HOLDER: AtomicI64 = AtomicI64::new(0);
 
 /// Boot offset of the monotonic clock: code subtracts durations from `Instant::now()`.
 const MONOTONIC_BASE: u64 = 1_000_000 * 1_000_000_000;
@@ -105,6 +221,11 @@ pub fn enter<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
     Some(r)
 }
 
+/// Whether a libc call made now is the code under simulation's.
+pub fn simulated() -> bool {
+    ME.get() != NONE && !INSIDE.get()
+}
+
 /// The baton's holder, inside a hook.
 pub struct Ctx {
     pub me: usize,
@@ -120,42 +241,74 @@ impl Sim {
     fn note(&mut self, kind: u64, a: u64) {
         self.events += 1;
         self.fingerprint = mix(self.fingerprint ^ mix(kind.wrapping_mul(0x100_0000_01b3) ^ a) ^ self.now);
+        PROGRESS.store(self.events, Ordering::Relaxed);
     }
 
-    /// The next thread to run. Expired deadlines are ready; with nobody ready the clock jumps to the earliest one.
+    fn trace(&mut self, t: usize, what: std::fmt::Arguments) {
+        if let Some(trace) = &mut self.trace {
+            trace.line.clear();
+            let _ = writeln!(trace.line, "{} t{t} {} {what}", self.now, self.threads[t].name());
+            raw::write(trace.file.as_raw_fd(), trace.line.as_bytes());
+        }
+    }
+
+    /// Say why the run cannot go on, with what every thread is doing, and end it.
+    fn verdict(&self, code: i32, why: &str) -> ! {
+        raw::complain(&format!("simos: {why}, at {:?}\n", Duration::from_nanos(self.now)));
+        for &i in &self.live {
+            let t = &self.threads[i];
+            let stalled = if self.stalled.contains(&t.proc) { " (stalled)" } else { "" };
+            raw::complain(&format!("  thread {i} \"{}\" of {:?}: {:?}{stalled}\n", t.name(), t.proc, t.wait));
+        }
+        raw::exit(code)
+    }
+
+    fn check_limit(&self) {
+        if self.now > self.limit {
+            self.verdict(EXIT_LIMIT, "virtual time passed the limit");
+        }
+    }
+
+    /// The next thread to run. Expired deadlines are ready; with nobody to run the clock jumps to the earliest deadline.
     fn pick(&mut self) -> usize {
         loop {
             let now = self.now;
             self.ready.clear();
             let mut earliest = None;
-            for (i, t) in self.threads.iter_mut().enumerate() {
+            for &i in &self.live {
+                let t = &mut self.threads[i];
                 if t.deadline.is_some_and(|d| d <= now) {
                     (t.wait, t.woke, t.deadline) = (Wait::Ready, Woke::TimedOut, None);
                 }
                 match (t.wait, t.deadline) {
-                    (Wait::Ready, _) => self.ready.push(i),
+                    (Wait::Ready, _) if !self.stalled.contains(&t.proc) => self.ready.push(i),
                     (_, Some(d)) => earliest = Some(earliest.map_or(d, |e: u64| e.min(d))),
                     _ => {}
                 }
             }
             if !self.ready.is_empty() {
-                let n = self.ready[self.rng.below(self.ready.len())];
+                let n = match &mut self.policy {
+                    Policy::Random { .. } => self.ready[self.rng.below(self.ready.len())],
+                    Policy::Pct(p) => {
+                        if p.steps >= p.fair_at {
+                            let passed_over = self.ready.iter().copied().min_by_key(|&i| self.threads[i].ran).expect("not empty");
+                            self.threads[passed_over].priority = p.ceiling;
+                            (p.ceiling, p.fair_at) = (p.ceiling + 1, p.steps + FAIR);
+                        }
+                        let n = self.ready.iter().copied().max_by_key(|&i| self.threads[i].priority).expect("not empty");
+                        self.threads[n].ran = p.steps;
+                        n
+                    }
+                };
                 self.note(1, n as u64);
                 return n;
             }
             match earliest {
                 Some(d) => self.now = d,
-                None => self.deadlock(),
+                None => self.verdict(EXIT_HANG, "every thread is asleep or stalled and no deadline is pending"),
             }
+            self.check_limit();
         }
-    }
-
-    fn deadlock(&self) -> ! {
-        raw::complain(&format!("simos: every thread is asleep and no deadline is pending, at {:?}\n", Duration::from_nanos(self.now)));
-        for (i, t) in self.threads.iter().enumerate().filter(|(_, t)| !matches!(t.wait, Wait::Exited | Wait::Killed)) {
-            raw::complain(&format!("  thread {i} of {:?}: {:?}\n", t.proc, t.wait));
-        }
-        std::process::abort()
     }
 }
 
@@ -189,16 +342,43 @@ impl Ctx {
     }
 
     /// A call that took real time and at which the kernel could have run someone else.
-    pub fn preempt(&mut self, kind: u64, detail: u64) {
+    pub fn preempt(&mut self, event: Event, detail: u64) {
         let s = sim();
         s.now += 200 + s.rng.next() % 2_000;
-        s.note(kind, detail);
-        if s.rng.below(s.preempt_one_in) == 0 {
-            self.reschedule();
+        s.note(event as u64, detail);
+        s.trace(self.me, format_args!("{event:?} {detail}"));
+        s.check_limit();
+        match &mut s.policy {
+            Policy::Random { one_in } => {
+                if s.rng.below(*one_in) != 0 {
+                    return;
+                }
+            }
+            Policy::Pct(p) => {
+                p.steps += 1;
+                while let Some(&(_, priority)) = p.changes.last().filter(|(at, _)| *at <= p.steps) {
+                    s.threads[self.me].priority = priority;
+                    p.changes.pop();
+                }
+            }
         }
+        self.reschedule();
     }
 
-    pub fn reschedule(&mut self) {
+    /// `sched_yield`: the caller asks for someone else to run.
+    pub fn yield_now(&mut self) {
+        let s = sim();
+        s.now += 200;
+        s.note(3, self.me as u64);
+        s.check_limit();
+        if let Policy::Pct(p) = &mut s.policy {
+            // Or the highest thread, spinning on yield, would be picked again for ever.
+            s.threads[self.me].priority = p.demoted();
+        }
+        self.reschedule();
+    }
+
+    fn reschedule(&mut self) {
         let next = sim().pick();
         self.switch(next);
     }
@@ -207,16 +387,24 @@ impl Ctx {
     pub fn block(&mut self, wait: Wait, deadline: Option<u64>) -> Woke {
         let s = sim();
         s.now += 200;
+        s.arrivals += 1;
         let t = &mut s.threads[self.me];
-        (t.wait, t.deadline, t.woke) = (wait, deadline, Woke::Signaled);
+        (t.wait, t.deadline, t.woke, t.arrived) = (wait, deadline, Woke::Signaled, s.arrivals);
+        s.note(4, self.me as u64);
+        s.trace(self.me, format_args!("block {wait:?}"));
+        s.check_limit();
         self.reschedule();
         sim().threads[self.me].woke
     }
 
-    /// Wake up to `n` threads in `wait`, longest-registered thread first. How many woke.
+    /// Wake up to `n` threads in `wait`, the one that has waited longest first. How many woke.
     pub fn wake(&mut self, wait: Wait, n: usize) -> usize {
+        let s = sim();
         let mut woken = 0;
-        for t in sim().threads.iter_mut().filter(|t| t.wait == wait).take(n) {
+        while woken < n {
+            let first = s.live.iter().copied().filter(|&i| s.threads[i].wait == wait).min_by_key(|&i| s.threads[i].arrived);
+            let Some(i) = first else { break };
+            let t = &mut s.threads[i];
             (t.wait, t.woke, t.deadline) = (Wait::Ready, Woke::Signaled, None);
             woken += 1;
         }
@@ -227,22 +415,35 @@ impl Ctx {
         if next == self.me {
             return;
         }
-        let mine = sim().threads[self.me].baton;
-        pass(sim().threads[next].baton);
+        let s = sim();
+        s.trace(next, format_args!("run"));
+        let mine = s.threads[self.me].baton;
+        pass(s.threads[next].baton);
         take(mine);
     }
 
     /// Register a thread about to be created; it is ready once [`Self::born`] says it exists.
     pub fn conceive(&mut self) -> usize {
         let s = sim();
-        let proc = s.birth_proc.unwrap_or(s.threads[self.me].proc);
-        s.threads.push(Thread { baton: Box::leak(Box::new(AtomicU32::new(0))), proc, wait: Wait::Exited, deadline: None, woke: Woke::Signaled, pthread: 0 });
+        let parent = &s.threads[self.me];
+        let (proc, name) = (parent.births_in.unwrap_or(parent.proc), parent.name);
+        let priority = match &s.policy {
+            Policy::Random { .. } => 0,
+            Policy::Pct(p) => p.priority(&mut s.rng),
+        };
+        s.threads.push(Thread::new(proc, name, priority, Wait::Exited));
         s.threads.len() - 1
     }
 
     pub fn born(&mut self, t: usize, pthread: libc::pthread_t) {
-        let t = &mut sim().threads[t];
-        (t.wait, t.pthread) = (Wait::Ready, pthread);
+        let s = sim();
+        (s.threads[t].wait, s.threads[t].pthread) = (Wait::Ready, pthread);
+        s.live.push(t);
+    }
+
+    /// The creation failed: the thread [`Self::conceive`] registered never was.
+    pub fn miscarry(&mut self) {
+        sim().threads.pop();
     }
 
     pub fn thread_of(&self, pthread: libc::pthread_t) -> Option<usize> {
@@ -250,8 +451,29 @@ impl Ctx {
         sim().threads.iter().rposition(|t| t.pthread == pthread)
     }
 
-    pub fn exited(&self, t: usize) -> bool {
-        sim().threads[t].wait == Wait::Exited
+    /// Wait for thread `t` to exit.
+    pub fn join(&mut self, t: usize) {
+        loop {
+            match sim().threads[t].wait {
+                Wait::Exited => return,
+                Wait::Killed => sim().verdict(EXIT_HANG, &format!("thread {} joins killed thread {t}: a killed process is never reaped by another", self.me)),
+                _ => self.block(Wait::Join(t), None),
+            };
+        }
+    }
+
+    pub fn set_name(&mut self, t: usize, name: &[u8]) {
+        let mut n = [0; 16];
+        let len = name.len().min(15);
+        n[..len].copy_from_slice(&name[..len]);
+        sim().threads[t].name = n;
+    }
+}
+
+impl Thread {
+    fn new(proc: Proc, name: [u8; 16], priority: i64, wait: Wait) -> Self {
+        let baton = Box::leak(Box::new(AtomicU32::new(0)));
+        Self { baton, proc, wait, deadline: None, woke: Woke::Signaled, pthread: 0, name, arrived: 0, priority, ran: 0, births_in: None }
     }
 }
 
@@ -264,6 +486,14 @@ fn take(baton: &AtomicU32) {
     while baton.swap(0, Ordering::Acquire) == 0 {
         raw::futex_wait(baton, 0);
     }
+    // A thread that exited passed the baton before glibc took it apart. Let that finish while nothing else runs: it frees memory and returns its
+    // stack to a cache, and a run must not depend on how far it got.
+    if let Some(tid) = sim().leaving.take() {
+        while raw::alive(tid) {
+            raw::yield_cpu();
+        }
+    }
+    HOLDER.store(raw::tid(), Ordering::Relaxed);
 }
 
 /// A new thread's first act: become simulated thread `me` and wait for the baton. `baton` is read by the creator, before the thread runs.
@@ -284,10 +514,16 @@ pub fn dying() {
     }
     INSIDE.set(true);
     let mut c = Ctx { me };
-    sim().threads[me].wait = Wait::Exited;
+    let s = sim();
+    s.threads[me].wait = Wait::Exited;
+    s.live.retain(|&i| i != me);
+    s.trace(me, format_args!("exit"));
     c.wake(Wait::Join(me), usize::MAX);
     let next = sim().pick();
-    let baton = sim().threads[next].baton;
+    let s = sim();
+    s.leaving = Some(raw::tid());
+    s.trace(next, format_args!("run"));
+    let baton = s.threads[next].baton;
     ME.set(NONE);
     pass(baton);
 }
@@ -296,48 +532,158 @@ pub fn start(config: Config) {
     // SAFETY: no simulated thread exists yet.
     let slot = unsafe { &mut *SIM.0.get() };
     assert!(slot.is_none(), "one simulation per OS process");
+    let trace = config.trace.map(|path| {
+        let file = std::fs::File::create(&path).unwrap_or_else(|e| panic!("trace file {}: {e}", path.display()));
+        Trace { file, line: String::with_capacity(256) }
+    });
+    let mut rng = Rng::new(mix(config.seed));
+    let policy = match config.schedule {
+        Schedule::Random { one_in } => Policy::Random { one_in: one_in.max(1) },
+        Schedule::Pct { depth } => Policy::Pct(Pct::new(depth.max(1), &mut rng)),
+    };
+    let priority = match &policy {
+        Policy::Random { .. } => 0,
+        Policy::Pct(p) => p.priority(&mut rng),
+    };
+    let mut main = Thread::new(Proc::WORLD, *b"main\0\0\0\0\0\0\0\0\0\0\0\0", priority, Wait::Ready);
+    // SAFETY: always valid.
+    main.pthread = unsafe { libc::pthread_self() };
+    let mut threads = Vec::with_capacity(256);
+    threads.push(main);
+    let mut live = Vec::with_capacity(256);
+    live.push(0);
     *slot = Some(Sim {
-        threads: Vec::with_capacity(256),
+        threads,
+        live,
         now: 0,
-        rng: Rng::new(mix(config.seed)),
+        limit: u64::try_from(config.limit.as_nanos()).unwrap_or(u64::MAX),
+        rng,
         entropy: Rng::new(mix(config.seed ^ 0x656e_7472_6f70_79)),
-        preempt_one_in: config.preempt_one_in.max(1),
+        policy,
         fingerprint: config.seed,
         events: 0,
+        arrivals: 0,
         skew: Vec::new(),
-        birth_proc: None,
+        stalled: Vec::new(),
         ready: Vec::with_capacity(256),
+        trace,
+        on_kill: Vec::new(),
+        leaving: None,
     });
-    // SAFETY: always valid.
-    let pthread = unsafe { libc::pthread_self() };
-    sim().threads.push(Thread { baton: Box::leak(Box::new(AtomicU32::new(0))), proc: Proc::WORLD, wait: Wait::Ready, deadline: None, woke: Woke::Signaled, pthread });
+    HOLDER.store(raw::tid(), Ordering::Relaxed);
     ME.set(0);
+    ARMED.store(true, Ordering::Release);
 }
 
 /// The first thread leaves the simulation holding the baton, so no other simulated thread runs again.
 pub fn stop() -> Report {
+    ARMED.store(false, Ordering::Release);
     let s = sim();
     ME.set(NONE);
     Report { fingerprint: s.fingerprint, events: s.events, threads: s.threads.len(), virtual_time: Duration::from_nanos(s.now) }
 }
 
+/// Start the thread outside the simulation that ends a run no hook can end: the baton's holder blocked in the real kernel, or looping without
+/// reaching a preemption point. Returns once it is running, so that nothing of its start happens beside a simulated thread.
+pub fn watch() {
+    let up = std::sync::Arc::new(AtomicBool::new(false));
+    let started = std::sync::Arc::clone(&up);
+    std::thread::Builder::new()
+        .name("watchdog".into())
+        .spawn(move || {
+            started.store(true, Ordering::Release);
+            let (mut last, mut still) = (0, 0);
+            loop {
+                raw::sleep_secs(1);
+                let now = PROGRESS.load(Ordering::Relaxed);
+                still = if ARMED.load(Ordering::Acquire) && now == last { still + 1 } else { 0 };
+                last = now;
+                if still >= STUCK_SECS {
+                    let tid = HOLDER.load(Ordering::Relaxed);
+                    let name = std::fs::read_to_string(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
+                    raw::complain(&format!("simos: thread \"{}\" ran {STUCK_SECS} real seconds without reaching a preemption point\n", name.trim()));
+                    raw::exit(EXIT_STUCK);
+                }
+            }
+        })
+        .expect("the watchdog starts");
+    while !up.load(Ordering::Acquire) {
+        raw::yield_cpu();
+    }
+}
+
 pub fn with_proc<R>(proc: Proc, f: impl FnOnce() -> R) -> R {
-    enter(|_| sim().birth_proc = Some(proc)).expect("inside a simulation");
+    let set = |p| enter(|c| std::mem::replace(&mut sim().threads[c.me].births_in, p)).expect("inside a simulation");
+    let before = set(Some(proc));
     let r = f();
-    enter(|_| sim().birth_proc = None);
+    set(before);
     r
 }
 
 pub fn kill(proc: Proc) {
+    assert_ne!(proc, Proc::WORLD, "the world is not a process that can die");
     enter(|c| {
         let s = sim();
         s.note(2, u64::from(proc.0));
-        for t in s.threads.iter_mut().filter(|t| t.proc == proc && t.wait != Wait::Exited) {
-            (t.wait, t.deadline) = (Wait::Killed, None);
+        s.trace(c.me, format_args!("kill {proc:?}"));
+        for &i in &s.live {
+            let t = &mut s.threads[i];
+            if t.proc == proc {
+                (t.wait, t.deadline) = (Wait::Killed, None);
+            }
+        }
+        s.live.retain(|&i| s.threads[i].wait != Wait::Killed);
+        s.stalled.retain(|p| *p != proc);
+        let orphaned = s.live.iter().find(|&&i| matches!(s.threads[i].wait, Wait::Join(t) if s.threads[t].wait == Wait::Killed));
+        if let Some(&i) = orphaned {
+            s.verdict(EXIT_HANG, &format!("thread {i} joins a thread of killed {proc:?}: a killed process is never reaped by another"));
+        }
+        // Still inside: no thread runs between the death and what it releases, and the hooks' own calls go to the real kernel.
+        for i in 0..s.on_kill.len() {
+            (sim().on_kill[i])(proc);
+        }
+        if sim().threads[c.me].proc == proc {
+            c.reschedule();
+        }
+    })
+    .expect("inside a simulation");
+}
+
+pub fn on_kill(f: fn(Proc)) {
+    enter(|_| sim().on_kill.push(f)).expect("inside a simulation");
+}
+
+pub fn stall(proc: Proc) {
+    assert_ne!(proc, Proc::WORLD, "nothing could resume the world");
+    enter(|c| {
+        let s = sim();
+        if s.stalled.contains(&proc) {
+            return;
+        }
+        s.note(5, u64::from(proc.0));
+        s.trace(c.me, format_args!("stall {proc:?}"));
+        s.stalled.push(proc);
+        // A stop interrupts a futex wait, and the kernel restarts it on continue: meanwhile the thread is in no queue, so a wake cannot be spent on
+        // it. Here it returns as from a spurious wake, which every futex caller allows for.
+        for &i in &s.live {
+            let t = &mut s.threads[i];
+            if t.proc == proc && matches!(t.wait, Wait::Futex(_)) {
+                (t.wait, t.woke, t.deadline) = (Wait::Ready, Woke::Signaled, None);
+            }
         }
         if s.threads[c.me].proc == proc {
             c.reschedule();
         }
+    })
+    .expect("inside a simulation");
+}
+
+pub fn resume(proc: Proc) {
+    enter(|c| {
+        let s = sim();
+        s.note(6, u64::from(proc.0));
+        s.trace(c.me, format_args!("resume {proc:?}"));
+        s.stalled.retain(|p| *p != proc);
     })
     .expect("inside a simulation");
 }

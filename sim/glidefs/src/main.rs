@@ -7,6 +7,7 @@ mod world;
 
 use clap::{Parser, Subcommand};
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Parser)]
 struct Cli {
@@ -40,7 +41,7 @@ fn main() {
 
 fn run(seed: u64) -> bool {
     let me = std::env::current_exe().expect("this program");
-    let go = || Command::new("setarch").arg("-R").arg(&me).args(["one", &seed.to_string()]).output().expect("setarch runs");
+    let go = || Command::new(&me).args(["one", &seed.to_string()]).output().expect("this program runs");
     let (a, b) = (go(), go());
     let ok = a.status.success() && a.stdout == b.stdout;
     if !ok {
@@ -52,7 +53,8 @@ fn run(seed: u64) -> bool {
 
 fn one(seed: u64) {
     let plan = r#gen::plan(seed);
-    let (history, report) = simos::run(simos::Config { seed, preempt_one_in: 2 }, || world::execute(&plan));
+    let config = simos::Config { seed, schedule: simos::Schedule::Random { one_in: 2 }, trace: None, limit: Duration::from_secs(24 * 3600) };
+    let (history, report) = simos::run(config, || world::execute(&plan));
     let verdict = check::judge(&history);
     println!("{:?} {} events, {report:?}", verdict, history.len());
     std::process::exit(i32::from(verdict.is_err()));
