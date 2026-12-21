@@ -1711,8 +1711,8 @@ impl ExportRouter {
             Some(r) => r,
             None => heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ManifestMissing(name.to_string()))?,
         };
-        let (mark, _) = cache.decide_attach(read.head())?;
-        match heads.attach_marked(name, held, Some(read), who, mark).await {
+        // The verdict is decided on every read the seize is conditioned on: this one and each re-read after a lost CAS (`HeadRegister::attach_marked`).
+        match heads.attach_marked(name, held, Some(read), who, |h| cache.decide_attach(h)).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
@@ -1722,9 +1722,10 @@ impl ExportRouter {
                 Ok(Fence::Grant)
             }
             // A refusal installs nothing: the cache keeps the token it held.
-            Err(crate::head::Error::Fenced { .. }) => Ok(Fence::Reject),
-            Err(crate::head::Error::NotFound) => Err(RouterError::ManifestMissing(name.to_string())),
-            Err(e) => Err(RouterError::ContentStore(e.into())),
+            Err(crate::head::Decided::Head(crate::head::Error::Fenced { .. })) => Ok(Fence::Reject),
+            Err(crate::head::Decided::Head(crate::head::Error::NotFound)) => Err(RouterError::ManifestMissing(name.to_string())),
+            Err(crate::head::Decided::Head(e)) => Err(RouterError::ContentStore(e.into())),
+            Err(crate::head::Decided::Refused(e)) => Err(e.into()),
         }
     }
 
@@ -2968,11 +2969,11 @@ impl ExportRouter {
                 block_size,
             };
             // Bug 22: a head that carries a writer mark this directory does not own is a cache lost with acknowledged writes unpublished. Decided before
-            // anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`).
-            let attach_go = match &stored {
-                Some(read) => Some(WriteCache::attach_go_on(&name, &cache_config, read.head())?),
-                None => None,
-            };
+            // anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`). The go-ahead the seize takes is decided again on the read its CAS
+            // is conditioned on (`WriteCache::attach_head_marked`), so this one only refuses early and persists nothing.
+            if let Some(read) = &stored {
+                WriteCache::attach_go_on(&name, &cache_config, read.head())?;
+            }
             let cache = WriteCache::open(cache_config)?;
             info!("Recovering write cache for export '{}'...", name);
             let cache = cache.finish_recovery().await?;
@@ -2984,9 +2985,8 @@ impl ExportRouter {
                 Some(vm) => {
                     // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
-                    // `stored_vm` is `Some` only for a head that was read, so the go-ahead was decided on it above.
-                    let go = attach_go.ok_or_else(|| RouterError::Manifest(format!("no head was read for '{name}' to decide the attach on")))?;
-                    cache.attach_head_marked(&heads, stored.clone(), go).await?;
+                    // `stored_vm` is `Some` only for a head that was read, so the verdict was decided on it above.
+                    cache.attach_head_marked(&heads, stored.clone()).await?;
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)

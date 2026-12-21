@@ -692,6 +692,40 @@ async fn an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head() 
     assert_eq!((h.tok, h.holder, h.ver), (13, a.id, moved.ver + 1));
 }
 
+/// A seize that loses its CAS decides the cache-loss verdict again on the read it re-reads. This cache's id is M and the verdict on its first read was
+/// `Replay` (the head's mark is M, the seize carries mark `0`, which the head kernel admits over any mark). Before the CAS the drain clears M and another
+/// cache attaches under a token below ours and sets its mark Z: the re-read holds Z, a mark this cache does not own, so the attach is refused `CacheLost`
+/// and writes nothing, never a mark-`0` seize over Z's unpublished writes. Red under `mut_attach_verdict_on_first_read`.
+#[tokio::test]
+async fn an_attach_that_loses_its_cas_decides_the_verdict_again_on_the_fresh_read() {
+    use glidefs_kernels::cache_loss::{Local, attach_go};
+    let (r, _) = reg();
+    let (m, z) = (7u128, 9u128);
+    created(&r, "vol", 10).await;
+    // This cache attaches and sets its mark M (the head was clear: `Proceed`).
+    let own = r.attach_marked("vol", 10, None, None, |h| attach_go(h.mark, Local::Absent, m).ok_or(())).await.unwrap();
+    let stale = r.read("vol").await.unwrap().unwrap();
+    assert_eq!(stale.head().mark, m);
+    // The verdict on that read is `Replay`: the mark is this directory's own.
+    assert_eq!(attach_go(stale.head().mark, Local::Attached(m), 1).unwrap().mark(), 0);
+    // Before the CAS: M is drained and cleared, and another cache attaches at a token below ours and sets Z.
+    own.clear_mark(10).await.unwrap();
+    r.attach_marked("vol", 11, None, None, |h| attach_go(h.mark, Local::Absent, z).ok_or(())).await.unwrap();
+    let moved = *r.read("vol").await.unwrap().unwrap().head();
+    assert_eq!((moved.mark, moved.tok), (z, 11));
+    // Our attach at token 12 decided on the stale read: its CAS is refused, the re-read holds Z, and the verdict is decided on it.
+    let mut decided_on = Vec::new();
+    let out = r
+        .attach_marked("vol", 12, Some(stale), None, |h| {
+            decided_on.push(h.mark);
+            attach_go(h.mark, Local::Attached(m), 1).ok_or(())
+        })
+        .await;
+    assert!(matches!(out, Err(Decided::Refused(()))), "a mark this cache does not own refuses the attach, whatever the first read said");
+    assert_eq!(decided_on, [m, z], "the verdict is decided on the first read and again on the re-read");
+    assert_eq!(*r.read("vol").await.unwrap().unwrap().head(), moved, "the refused attach wrote nothing");
+}
+
 // ---- the spill: a DynamoDB manifest over 8 KB is an `m/` object (row 1.22), and an `m/` that answers 404 is `after_404` (row 5.9) ----
 
 mod spill {
