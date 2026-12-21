@@ -1,5 +1,10 @@
 //! The promises. A rule sees the history, event by event, and nothing else, so it cannot excuse what it was not told.
+mod content;
+mod copies;
 mod data;
+mod ownership;
+#[cfg(test)]
+mod tests;
 
 use crate::history::Event;
 use serde::{Deserialize, Serialize};
