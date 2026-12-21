@@ -1,5 +1,6 @@
 //! The world a plan runs in: nodes, their disks, the cloud and the control plane. It does what the plan says and writes down what happened.
 mod cloud;
+mod gc;
 mod node;
 
 use crate::history::{Answer, Boot, History, Token, What};
@@ -9,15 +10,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The database prefix every node and the collector share.
+const DB: &str = "sim";
+
 pub struct World {
     pub history: History,
+    cloud: Arc<cloud::Cloud>,
+    collector: gc::Collector,
     node: Node,
 }
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
     let cloud = Arc::new(cloud::Cloud::default());
-    let world = Arc::new(World { history: History::default(), node: Node::start(Boot { node: 0, boot: 1 }, &cloud) });
+    let node = Node::start(Boot { node: 0, boot: 1 }, &cloud);
+    let world = Arc::new(World { history: History::default(), cloud, collector: gc::Collector::new(), node });
     let mut lanes: BTreeMap<Lane, Vec<Step>> = BTreeMap::new();
     for s in &plan.steps {
         lanes.entry(s.act.lane()).or_default().push(s.clone());
@@ -37,6 +44,7 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
     for lane in running {
         lane.join().expect("a lane does not panic");
     }
+    gc::until_quiet(&world);
     world.history.push(What::Settled);
     world.history.events()
 }
@@ -53,6 +61,7 @@ impl World {
                 self.history.push(What::Control { step: s.id, call: 0, vol: *vol, on, op: *op, token: Token::default() });
                 self.node.create(*vol)
             }
+            Act::Gc => Some(gc::pass(self, s.id)),
             _ => None,
         };
         self.history.push(match answer {
