@@ -1765,6 +1765,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "glidefs-sim"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "futures",
+ "glidefs",
+ "http-body-util",
+ "hyper",
+ "libc",
+ "object_store",
+ "serde",
+ "serde_json",
+ "simos",
+ "tokio",
+]
+
+[[package]]
 name = "glob"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4078,6 +4098,21 @@ name = "simd-adler32"
 version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e320a6c5ad31d271ad523dcf3ad13e2767ad8b1cb8f047f75a8aeaf8da139da2"
+
+[[package]]
+name = "simos"
+version = "0.0.0"
+dependencies = [
+ "glidefs",
+ "libc",
+ "object_store",
+ "parking_lot",
+ "rand 0.8.5",
+ "rayon",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "slab"
