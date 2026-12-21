@@ -101,8 +101,12 @@ fn stamp_version() {
     // In a worktree `.git` is a file, so `../.git/HEAD` names nothing: ask git where HEAD (per worktree) and the refs (shared) live.
     for what in ["HEAD", "refs", "packed-refs"] {
         if let Some(p) = git(&["rev-parse", "--git-path", what]) {
-            // Relative to the build script's cwd (the package root), which is what `rerun-if-changed` reads too.
-            println!("cargo:rerun-if-changed={p}");
+            // Relative to the build script's cwd (the package root), which is what `rerun-if-changed` reads too. Only a path that exists: cargo
+            // treats a missing one as always changed, so a checkout with no `packed-refs` rebuilt the package on every `cargo` invocation
+            // (the Kernel Devices job's per-step builds took 3-30x longer from v0.11.4 and hit its 60 minute limit).
+            if Path::new(&p).exists() {
+                println!("cargo:rerun-if-changed={p}");
+            }
         }
     }
     let tag = std::env::var("GLIDEFS_VERSION_TAG").ok().filter(|v| !v.is_empty()).or_else(|| git(&["describe", "--tags", "--always", "--dirty"])).unwrap_or_else(|| "unknown".into());
