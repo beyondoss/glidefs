@@ -43,6 +43,8 @@ pub enum What {
     /// The process is gone. `disk` says what it left.
     Down { boot: Boot, disk: DiskLeft },
     GcPass { step: StepId, deleted: u64 },
+    /// What `glidefs::fsck` says of the store, after a collector run and at settle (`settled`: what stays). `gc_error`: a settle's run failed.
+    Stored { settled: bool, findings: Vec<glidefs::fsck::Finding>, gc_error: Option<String> },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
     Settled,
 }
