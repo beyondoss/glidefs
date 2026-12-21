@@ -321,6 +321,8 @@ mut_pack_claim_plain_put = []
 mut_fork_unstamped_child = []
 # the attach fence decides on the head read before the create that is attaching, not the head the create left: glidefs `a_reattach_at_a_higher_lease_is_not_refused_its_own_mark`.
 mut_fence_decides_on_stale_read = []
+# an attach that loses its seize CAS keeps the verdict (and its mark) decided on its first read: glidefs `an_attach_that_loses_its_cas_decides_the_verdict_again_on_the_fresh_read`.
+mut_attach_verdict_on_first_read = []
 mut_orphan_purge_skips_pool = ["glidefs-kernels/mut_orphan_purge_skips_pool"]
 mut_sweep_ignores_manifest = ["glidefs-kernels/mut_sweep_ignores_manifest"]
 mut_sweep_deletes_unknown = ["glidefs-kernels/mut_sweep_deletes_unknown"]

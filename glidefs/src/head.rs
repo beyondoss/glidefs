@@ -77,6 +77,37 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Why a seize that decides its own go-ahead ([`HeadRegister::attach_marked`]) did not land: the head store's [`Error`], or the refusal the caller's decider
+/// gave (`E`, the cache-loss verdict's `CacheLost`).
+#[derive(Debug)]
+pub enum Decided<E> {
+    Head(Error),
+    Refused(E),
+}
+
+impl<E> From<Error> for Decided<E> {
+    fn from(e: Error) -> Self {
+        Decided::Head(e)
+    }
+}
+
+impl<E> From<Failure> for Decided<E> {
+    fn from(e: Failure) -> Self {
+        Decided::Head(Error::Store(e))
+    }
+}
+
+impl Decided<std::convert::Infallible> {
+    /// A decider that cannot refuse (a test fixture's) leaves only the head's own error.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn head(self) -> Error {
+        match self {
+            Decided::Head(e) => e,
+            Decided::Refused(never) => match never {},
+        }
+    }
+}
+
 /// What a head carries besides the kernel's scalars: the definition (`ExportConfig` bytes) and the GLVM manifest (inline, or named by `spill`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Body {
@@ -721,8 +752,7 @@ impl HeadRegister {
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn attach_on(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>) -> Result<HeadHandle> {
         // Test-only: this fn and the constructor exist only with `test-utils`, so no production build mints a go-ahead by literal.
-        let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
-        self.attach_marked(name, held, first, who, go).await
+        self.attach_marked(name, held, first, who, |_| Ok::<_, std::convert::Infallible>(glidefs_kernels::cache_loss::attach_go_keeping_the_mark())).await.map_err(Decided::head)
     }
 
     /// Attach/seize. `held` is the caller's composite fence token. A token below the stored one is [`Error::Fenced`]; above it, the head is stamped
@@ -732,17 +762,27 @@ impl HeadRegister {
     /// the CAS is written iff `fence_kernel::attach_seize` says so, which is when the token rose or the stored holder is not `who` (every holder change
     /// moves `ver`); with no `who` (a recovery or a collector attach) the stored holder and class are kept.
     ///
-    /// `go` is the cache-loss verdict's go-ahead (bug 26, `cache_loss::attach_go`: decided over the head's mark and the cache's id, and `CacheLost` mints none), the only way into a
-    /// seize, so no attach path can skip the verdict. It carries the writer mark (the attach id, `0` = leave the head's) the seize's own CAS sets
+    /// `decide` is the cache-loss verdict (bug 26, `cache_loss::attach_go`: decided over the head's mark and the cache's id, and `CacheLost` mints none). It is
+    /// called on EVERY read this fn seizes over, the caller's `first` and each re-read after a lost CAS, and returns the go-ahead, the only way into a seize,
+    /// so no attach path can skip the verdict and no seize carries a verdict decided over a head other than the one its CAS is conditioned on (a verdict
+    /// of `Replay` carries mark `0`, which the head kernel admits over any mark: kept past a lost CAS it would seize over a foreign writer's unpublished
+    /// writes). It carries the writer mark (the attach id, `0` = leave the head's) the seize's own CAS sets
     /// (bug 22, `cache_loss::mark_to_set`): the attach writes whenever it carries a mark the head does not hold, so a writer that sets its mark costs no
     /// CAS beyond the seize it would have made, and one more when the token and holder were unchanged.
-    pub async fn attach_marked(&self, name: &str, held: u128, first: Option<Read>, who: Option<Holder>, go: glidefs_kernels::cache_loss::AttachGo) -> Result<HeadHandle> {
-        check_name(name)?;
-        let mark = go.mark();
+    pub async fn attach_marked<E>(
+        &self,
+        name: &str,
+        held: u128,
+        first: Option<Read>,
+        who: Option<Holder>,
+        mut decide: impl FnMut(&KernelHead) -> std::result::Result<glidefs_kernels::cache_loss::AttachGo, E>,
+    ) -> std::result::Result<HeadHandle, Decided<E>> {
+        check_name(name).map_err(Decided::Head)?;
         let key = key_of(name);
         let mut tries = 0u32;
         let mut first = first;
         let decided = first.is_some();
+        let mut kept: Option<u128> = None;
         loop {
             // CE-D1: a grant of an existing head is made against the paired table only (DynamoDB re-validates its TableId; S3: nothing).
             self.store.before_grant().await?;
@@ -750,7 +790,7 @@ impl HeadRegister {
                 Some(r) => (r.fresh.clone(), r),
                 None => {
                     let io = Io::new(&*self.store, &key, vec![], Body::default());
-                    let Some(f) = io.read().await? else { return Err(Error::NotFound) }; // attach_on: the read the fence decides on
+                    let Some(f) = io.read().await? else { return Err(Error::NotFound.into()) }; // attach_on: the read the fence decides on
                     let r = io.last_read(&f)?;
                     (f, r)
                 }
@@ -758,22 +798,29 @@ impl HeadRegister {
             // The handle holds the manifest bytes (`current`): a spilled one is read now, as a wake on another node reads it (s9.6).
             let r = self.spills.resolve(&key, r).await?;
             let stored = *f.head();
+            // The verdict over THIS read, every time round: the seize below is conditioned on this read's version, so the mark it carries is decided on this read's mark.
+            // `mut_attach_verdict_on_first_read`: the first read's go-ahead is kept past a lost CAS (the hole this closes).
+            let mark = match kept {
+                Some(m) if cfg!(feature = "mut_attach_verdict_on_first_read") => m,
+                _ => decide(&stored).map_err(Decided::Refused)?.mark(),
+            };
+            kept = Some(mark);
             // The whole decision is the fence kernel's: reject, grant without a stamp (an equal token from the same holder writes nothing), or grant and seize.
             let me = who.map_or(stored.holder, |w| w.id);
             let a = attach_seize((stored.tok >> 64) as u64, stored.tok as u64, stored.holder, (held >> 64) as u64, held as u64, me, true);
             if a.fence == Fence::Reject {
-                return Err(Error::Fenced { stored: stored.tok });
+                return Err(Error::Fenced { stored: stored.tok }.into());
             }
             if !a.write && (mark == 0 || mark == stored.mark) {
                 return Ok(self.handle(key, adopt(&f).await, adopt(&f).await, r.etag, r.body));
             }
-            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class), mark }).map_err(Error::Refused)?;
+            let c = hk::step_fresh(&f, &FreshEvent::Seize { inc: stored.inc, tok: held, holder: me, class: who.map_or(stored.class, |w| w.class), mark }).map_err(|r| Decided::Head(Error::Refused(r)))?;
             // `mut_attach_first_cas_on_fresh`: a decision made on the caller's earlier read is stamped with a CAS on the version the head holds NOW.
             let etag = if cfg!(feature = "mut_attach_first_cas_on_fresh") && decided { self.store.get(&key).await?.map_or_else(|| r.etag.clone(), |v| v.etag) } else { r.etag.clone() };
             let io = Io::new(&*self.store, &key, vec![(stored.ver, etag)], r.body.clone());
             match hk::write(&io, &c).await? { // attach_on: the seize is one CAS on the read's version
                 Written::Landed(o) => {
-                    let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied seize left no etag" })?;
+                    let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied seize left no etag" }).map_err(Decided::Head)?;
                     let v_a = adopt(&fresh_of(o.head())).await;
                     return Ok(self.handle(key, o, v_a, etag, r.body));
                 }
@@ -781,7 +828,7 @@ impl HeadRegister {
                 Written::Refused(_) => {
                     tries += 1;
                     if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
-                        return Err(Error::Raced);
+                        return Err(Error::Raced.into());
                     }
                 }
             }

@@ -93,13 +93,18 @@ fn build_initramfs(init_c: &Path, out_dir: &Path, cpio_out: &Path) -> bool {
 fn stamp_version() {
     println!("cargo:rerun-if-env-changed=GLIDEFS_VERSION_TAG");
     println!("cargo:rerun-if-env-changed=GLIDEFS_GIT_SHA");
-    println!("cargo:rerun-if-changed=../.git/HEAD");
-    println!("cargo:rerun-if-changed=../.git/refs");
     let git = |args: &[&str]| -> Option<String> {
         let out = Command::new("git").args(args).output().ok()?;
         let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
         (out.status.success() && !s.is_empty()).then_some(s)
     };
+    // In a worktree `.git` is a file, so `../.git/HEAD` names nothing: ask git where HEAD (per worktree) and the refs (shared) live.
+    for what in ["HEAD", "refs", "packed-refs"] {
+        if let Some(p) = git(&["rev-parse", "--git-path", what]) {
+            // Relative to the build script's cwd (the package root), which is what `rerun-if-changed` reads too.
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
     let tag = std::env::var("GLIDEFS_VERSION_TAG").ok().filter(|v| !v.is_empty()).or_else(|| git(&["describe", "--tags", "--always", "--dirty"])).unwrap_or_else(|| "unknown".into());
     let sha = std::env::var("GLIDEFS_GIT_SHA").ok().filter(|v| !v.is_empty()).or_else(|| git(&["rev-parse", "--short=12", "HEAD"])).unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=GLIDEFS_BUILD_VERSION={} {tag} ({sha})", std::env::var("CARGO_PKG_VERSION").unwrap_or_default());
