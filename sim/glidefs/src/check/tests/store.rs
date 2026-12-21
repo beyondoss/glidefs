@@ -106,7 +106,7 @@ struct Store {
 
 impl Store {
     fn below(&mut self, n: usize) -> usize {
-        self.rng.below(n as u64) as usize
+        self.rng.below(n)
     }
     fn chance(&mut self, one_in: usize) -> bool {
         self.below(one_in) == 0
@@ -283,7 +283,7 @@ impl Store {
             }
             for c in &mut v.pages {
                 c.fork_of_crash = c.disk.iter().map(|x| x.1).collect();
-                let keep = self.rng.below(c.disk.len() as u64) as usize;
+                let keep = self.rng.below(c.disk.len());
                 c.disk.truncate(keep + 1);
                 if bug == Bug::DropsFlushed
                     && let Some(old) = c.buried
@@ -302,7 +302,7 @@ impl Store {
         let bug = self.bug;
         let v = self.vols.get_mut(&vol).expect("a volume");
         for c in &mut v.pages {
-            let at = self.rng.below(c.store.len() as u64) as usize;
+            let at = self.rng.below(c.store.len());
             let value = match c.buried {
                 Some(old) if bug == Bug::RollbackTooFar => old,
                 _ => c.store[at].1,
