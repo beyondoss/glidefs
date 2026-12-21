@@ -34,8 +34,9 @@
 //! the WAL is a prefix of numbered entries (`wal`), the store's head a number (`head`); a pipelined write is one in-flight counter; the
 //! socket is a set of latched messages and "closed" is the peer's life; a process's every `Err` return is `SExit`.
 use crate::correspondence::Site;
-use glidefs_kernels::cache_loss::{self, Local, Verdict};
+use glidefs_kernels::cache_loss::{self, Local};
 use glidefs_kernels::durability::{Freeze, freeze_verdict};
+use glidefs_kernels::fence_kernel::{self, Fence};
 use glidefs_kernels::head_kernel as hk;
 use glidefs_kernels::handoff_phase as hp;
 use glidefs_kernels::handoff_phase::{Abort, Ended, Failed, Fetch, Gate, Phase, Takeover};
@@ -175,6 +176,53 @@ const PD: u8 = 16;
 const ALIVE: u8 = 32;
 const COMMIT: u8 = 64;
 
+/// A head read as the attach sees it: the store's version, the writer mark, the fence token and the holder.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct Rd {
+    ver: u8,
+    mark: u8,
+    tok: u8,
+    hold: u8,
+}
+
+/// Where an attach is: read the head, decide over that read, or the CAS on the read's version.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Ph {
+    Idle,
+    Read,
+    Decide,
+    Cas,
+}
+
+/// The local attach in flight (`HeadRegister::attach_marked`): a read, the verdict and mark decided over it (`cache_loss::attach_go`, the id persisted),
+/// a CAS conditioned on the read's version, and after a lost CAS a read again. A cold open's attach (`who` is the daemon it creates) is followed, in a
+/// wake, by `enforce_attach_fence_on`'s (`fence`), which decides on `first`, the read the route made before the open, unless the handle has passed it.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct Att {
+    pub ph: Ph,
+    pub who: u8,
+    pub fence: bool,
+    /// The route's read, taken before the open (`WakeRead`); `None` once an attach consumed it.
+    pub first: Option<Rd>,
+    /// The read the decision and the CAS are on.
+    pub rd: Rd,
+    /// The mark the decision carries (`AttachGo::mark`), kept across a lost CAS only with `Cfg::keeps_first_verdict`.
+    pub go: u8,
+    /// A CAS was lost: the next read is a re-read of the same attach.
+    pub kept: bool,
+    /// The fence token this wake's attaches hold; the version the cache's handle holds after the open's seize.
+    pub tok: u8,
+    pub hv: u8,
+}
+impl Att {
+    const IDLE: Att = Att { ph: Ph::Idle, who: NONE, fence: false, first: None, rd: Rd { ver: 0, mark: 0, tok: 0, hold: 0 }, go: 0, kept: false, tok: 0, hv: 0 };
+}
+
+/// The holder every attach on this node is (`Holder::id`); another node's is [`FOREIGN_HOLD`], its mark [`FOREIGN_MARK`].
+const ME: u8 = 1;
+const FOREIGN_HOLD: u8 = 2;
+const FOREIGN_MARK: u8 = 9;
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct State {
     pub d: [Dm; N],
@@ -223,10 +271,27 @@ pub struct State {
     pub lost: u8,
     pub drains: u8,
     pub refused: u8,
+    /// The head as the store holds it besides the mark: its version (every write moves it), token and holder.
+    pub hver: u8,
+    pub htok: u8,
+    pub hhold: u8,
+    pub att: Att,
+    /// Foreign attaches landed, and sticky: an attach this node's own history never justified refusing was refused (`MarkHeld`, `CacheLost`).
+    pub foreign: u8,
+    /// Wakes whose fence attach completed (a grant).
+    pub wakes: u8,
+    pub wrongly_refused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Act {
+    /// The route's read of the head before a wake (`first`).
+    WakeRead,
+    AttRead,
+    AttDecide,
+    AttCas,
+    /// Another node's attach lands.
+    Foreign,
     WriteBegin(u8),
     WriteEnd(u8),
     Flush(u8),
@@ -278,6 +343,11 @@ impl Act {
     /// The production line this step stands for (`models/CORRESPONDENCE.md`).
     pub fn site(&self) -> Site {
         match self {
+            Act::WakeRead => Site::HoWakeRead,
+            Act::AttRead => Site::HoAttRead,
+            Act::AttDecide => Site::HoAttDecide,
+            Act::AttCas => Site::HoAttCas,
+            Act::Foreign => Site::HoForeign,
             Act::WriteBegin(_) => Site::HoWriteEnter,
             Act::WriteEnd(_) => Site::HoWalAppend,
             Act::Flush(_) => Site::HoGuestFlush,
@@ -347,6 +417,15 @@ pub struct Cfg {
     /// Directories that may be lost (bug 22), and clean drains of the serving daemon.
     pub disk_loss: u8,
     pub drains: u8,
+    /// A cold open is a wake: the route reads the head (`WakeRead`), the open seizes it at a raised token, and `enforce_attach_fence_on` attaches again
+    /// on the read taken before the open (`first`).
+    pub wake: bool,
+    /// Another node's attach (a rollback cleared the mark, then its seize set a foreign one at the same token) may land while no daemon here lives:
+    /// in the window of a local attach between its read and its CAS.
+    pub foreigns: u8,
+    /// A control, never set by a protocol test (`order_h5_*`): `HeadRegister::attach_marked` keeps the verdict and mark decided on its first read across a
+    /// lost CAS (glidefs `mut_attach_verdict_on_first_read`, the code before #438). Production decides again over every re-read.
+    pub keeps_first_verdict: bool,
 }
 
 pub struct Handoff {
@@ -380,18 +459,41 @@ fn head_with(mark: u8) -> hk::Fresh {
 /// An attach over the head's mark `hmark` and the directory's `disk`, minting `id` for a `Proceed`: the head's mark and the directory's id after it, and
 /// whether `id` was used. `None`: the verdict is `CacheLost` (nothing opens). The directory persists the id before the seize's CAS sets it in the head.
 fn attach(hmark: u8, disk: u8, id: u8) -> Option<(u8, u8, bool)> {
-    let local = if disk == 0 { Local::Absent } else { Local::Attached(u128::from(disk)) };
-    let verdict = cache_loss::attach_verdict(u128::from(hmark), local);
-    if verdict == Verdict::CacheLost {
-        return None;
-    }
-    let mark = cache_loss::mark_to_set(verdict, u128::from(id));
+    let mark = cache_loss::attach_go(u128::from(hmark), local_of(disk), u128::from(id))?.mark();
     if mark == 0 {
         return Some((hmark, disk, false));
     }
     let seize = hk::FreshEvent::Seize { inc: 1, tok: 1, holder: 0, class: hk::Class::Instance, mark };
     let c = hk::step_fresh(&head_with(hmark), &seize).expect("a seize over a head with no mark is admitted");
     Some((c.head().mark as u8, mark as u8, true))
+}
+
+fn local_of(disk: u8) -> Local {
+    if disk == 0 { Local::Absent } else { Local::Attached(u128::from(disk)) }
+}
+
+/// The head a read shows, as the kernel decodes it.
+fn head_at(rd: Rd) -> hk::Fresh {
+    let w = hk::Wire {
+        fmt: hk::FMT,
+        vol: 1,
+        inc: 1,
+        ver: u64::from(rd.ver),
+        tok: u128::from(rd.tok) << 64,
+        life_tag: 1,
+        def: 0,
+        published: 1,
+        cut_hw: 0,
+        indexed_tag: 0,
+        man_tag: 0,
+        man: 0,
+        holder: u128::from(rd.hold),
+        class_tag: 0,
+        mark: u128::from(rd.mark),
+        mark_since: u64::from(rd.mark != 0),
+        rollbacks: 0,
+    };
+    hk::decode(&w, hk::WIRE_LEN, true).expect("a valid head decodes")
 }
 
 /// The first session of a volume (bug 23): a head is BORN carrying the writer mark (`head_kernel::create`), the id the directory persisted before the
@@ -476,6 +578,24 @@ impl State {
         }
         if self.ap == i as u8 && self.pp != Pp::Idle {
             self.pp = Pp::Idle;
+        }
+        // The attach a daemon was making dies with it (a cold open's has no daemon yet: only a power loss or a disk loss ends it).
+        if self.att.who == i as u8 && self.att.fence {
+            self.att = Att { first: None, ..Att::IDLE };
+        }
+    }
+    /// An attach refused: the open fails loudly (a cold open creates no daemon, a fence attach's daemon dies). Counted, and sticky when this node's own
+    /// history (no foreign attach, no lost directory) never justified it.
+    fn refuse(&mut self) {
+        self.refused += 1;
+        self.loud = true;
+        if self.foreign == 0 && self.lost == 0 {
+            self.wrongly_refused = true;
+        }
+        let who = self.att.who;
+        self.att = Att { first: None, ..Att::IDLE };
+        if who != NONE && self.alive(who as usize) {
+            self.die(who as usize);
         }
     }
     /// Both gates of the predecessor are cut: the cut loop's `cut_done`.
@@ -562,6 +682,13 @@ impl Model for Handoff {
             lost: 0,
             drains: 0,
             refused: 0,
+            hver: 1,
+            htok: 1,
+            hhold: ME,
+            att: Att::IDLE,
+            foreign: 0,
+            wakes: 0,
+            wrongly_refused: false,
         }]
     }
 
@@ -572,6 +699,13 @@ impl Model for Handoff {
             let d = &s.d[i];
             let u = i as u8;
             if d.lf != Life::Alive {
+                continue;
+            }
+            // A wake's fence attach runs before the export serves I/O (`enforce_attach_fence_on`, "before serving I/O"): the daemon only fails or finishes.
+            if s.att.ph != Ph::Idle && s.att.who == u {
+                if s.kills < c.kills {
+                    out.push(Act::Kill(u));
+                }
                 continue;
             }
             // the guest
@@ -620,7 +754,23 @@ impl Model for Handoff {
         if s.lost < c.disk_loss {
             out.push(Act::DiskLoss);
         }
-        if s.restarts < c.restarts {
+        // The attach in flight takes its steps in order: read, decide over that read, CAS on its version (a lost CAS reads again).
+        match s.att.ph {
+            Ph::Idle => {}
+            Ph::Read => out.push(Act::AttRead),
+            Ph::Decide => out.push(Act::AttDecide),
+            Ph::Cas => out.push(Act::AttCas),
+        }
+        // Another node's attach lands while nothing here lives (a live writer here would be fenced: the model has one volume and no second token).
+        // In an attach's window only one that outranks it: an equal token written by another holder is a no-write grant here, and that writer's
+        // next commit is refused on the version (`step_owned`), which the model does not take as a step.
+        if s.foreign < c.foreigns && !(0..N).any(|i| s.alive(i)) && (s.att.ph == Ph::Idle || s.att.tok > s.htok) {
+            out.push(Act::Foreign);
+        }
+        if c.wake && s.att.ph == Ph::Idle && s.att.first.is_none() && s.first_unborn().is_some() && !(0..N).any(|i| s.alive(i)) {
+            out.push(Act::WakeRead);
+        }
+        if s.restarts < c.restarts && s.att.ph == Ph::Idle {
             if s.first_unborn().is_some() {
                 // The supervisor starts a cold daemon; the lockfiles it opens may be foreign (`lock_faults`). Whether it is admitted is
                 // `wal_lock::claim`'s answer, in `next_state`: a refused start is a step (the process exits, a restart is spent).
@@ -633,7 +783,7 @@ impl Model for Handoff {
         // socket), held for the whole `dispatch_handoff` and dropped after it; `can_hand_off` is the serve loop itself (it runs only in a daemon
         // that serves: `Cold`/`Serving`, listeners up; a `NotServed` or `Succeeded` outcome breaks the loop, `server.rs:694`/`:708`). `attempts` and
         // `first_unborn` are the model's resource bounds, not guards of production.
-        if s.pp == Pp::Idle && s.attempts < c.attempts && s.first_unborn().is_some() {
+        if s.pp == Pp::Idle && s.att.ph == Ph::Idle && s.attempts < c.attempts && s.first_unborn().is_some() {
             // The operator (SIGHUP, `glidefs handoff`) reaches any daemon that serves; which one is the environment's choice.
             for i in 0..N {
                 if s.can_hand_off(i) {
@@ -809,6 +959,7 @@ impl Model for Handoff {
                 // `glidefs/src/head.rs:384`), which returns `Cas::Precondition` (`Refused`) and decides nothing in any kernel; the model's store takes
                 // the same step. A stale holder commits nothing.
                 if commit_cond(s.d[i].man) == u64::from(s.head) + 1 {
+                    n.hver += 1;
                     n.head = s.d[i].app;
                     n.d[i].man = s.d[i].app;
                 }
@@ -825,6 +976,7 @@ impl Model for Handoff {
                         n.die(i);
                     }
                 }
+                n.att = Att::IDLE;
                 n.wal = s.synced;
                 n.acked = s.durable;
                 n.pp = Pp::Idle;
@@ -836,6 +988,7 @@ impl Model for Handoff {
                         n.die(i);
                     }
                 }
+                n.att = Att::IDLE;
                 // The directory and its WAL are gone: only the published head survives. The guest's acknowledgements stand, owed by nobody now.
                 n.disk = 0;
                 n.wal = s.head;
@@ -845,6 +998,7 @@ impl Model for Handoff {
             Act::Drain(i) => {
                 n.drains += 1;
                 n.hmark = clear(s.hmark);
+                n.hver += 1;
                 n.die(i as usize);
             }
             Act::ColdStart(f) => {
@@ -855,24 +1009,94 @@ impl Model for Handoff {
                     // refused: the open fails, the process exits, the supervisor will try again (a restart is spent)
                     return Some(n);
                 }
-                // The cold open decides through the verdict before it opens anything (`WriteCache::attach_go_on`): a refusal opens no daemon and is loud.
-                match attach(s.hmark, s.disk, s.ids + 1) {
-                    Some((hmark, disk, minted)) => {
-                        n.hmark = hmark;
-                        n.disk = disk;
-                        n.ids += u8::from(minted);
-                    }
-                    None => {
-                        n.refused += 1;
-                        n.loud = true;
-                        return Some(n);
+                // The cold open attaches before it opens anything (`WriteCache::attach_go_on`, `HeadRegister::attach_marked`): a read, a decision over that
+                // read, a CAS on its version. A refusal opens no daemon and is loud. A wake raises the token (the API's new lease).
+                let tok = if s.att.first.is_some() { s.htok + 1 } else { s.htok };
+                n.att = Att { ph: Ph::Read, who: c as u8, fence: false, tok, ..Att { first: s.att.first, ..Att::IDLE } };
+            }
+            Act::WakeRead => n.att.first = Some(Rd { ver: s.hver, mark: s.hmark, tok: s.htok, hold: s.hhold }),
+            Act::AttRead => {
+                let a = s.att;
+                // The fence's `first` is the route's read, used while the cache's handle has not passed it: `enforce_attach_fence_on` reads again when
+                // the open's own seize moved the head (bug 31; the kernel's `mut_fence_decides_on_stale_read` is the code before that).
+                let stale = a.first.filter(|f| a.fence && fence_kernel::keep_first_read(u64::from(f.ver), Some(u64::from(a.hv))));
+                let rd = stale.unwrap_or(Rd { ver: s.hver, mark: s.hmark, tok: s.htok, hold: s.hhold });
+                if a.fence {
+                    n.att.first = None;
+                }
+                n.att.rd = rd;
+                // A re-read after a lost CAS decides again over the fresh read (`attach_marked`, #438); the control keeps the first verdict.
+                n.att.ph = if a.kept && self.cfg.keeps_first_verdict { Ph::Cas } else { Ph::Decide };
+            }
+            Act::AttDecide => {
+                // The verdict over the read and this directory's id, and the id it persists before the CAS (`decide_attach`, `persist_attach_id`).
+                let Some(go) = cache_loss::attach_go(u128::from(s.att.rd.mark), local_of(s.disk), u128::from(s.ids + 1)) else {
+                    n.refuse();
+                    return Some(n);
+                };
+                let mark = go.mark() as u8;
+                if mark != 0 {
+                    n.disk = mark;
+                    n.ids += 1;
+                }
+                n.att.go = mark;
+                n.att.ph = Ph::Cas;
+            }
+            Act::AttCas => {
+                let a = s.att;
+                let held = u64::from(a.tok);
+                // The fence's verdict and whether the grant stamps (`fence_kernel::attach_seize`): nothing to write when the token is held by this holder.
+                let f = fence_kernel::attach_seize(u64::from(a.rd.tok), 0, u128::from(a.rd.hold), held, 0, u128::from(ME), true);
+                if f.fence == Fence::Reject {
+                    n.refuse();
+                    return Some(n);
+                }
+                let mut landed = true;
+                if f.write || (a.go != 0 && a.go != a.rd.mark) {
+                    let seize = hk::FreshEvent::Seize { inc: 1, tok: u128::from(a.tok) << 64, holder: u128::from(ME), class: hk::Class::Instance, mark: u128::from(a.go) };
+                    match hk::step_fresh(&head_at(a.rd), &seize) {
+                        // `MarkHeld`: a decision made over a head that no longer shows the mark it was decided on (the kernel's own refusal).
+                        Err(_) => {
+                            n.refuse();
+                            return Some(n);
+                        }
+                        // The store's compare on the read's version: a head that moved is a lost CAS.
+                        Ok(c) if a.rd.ver == s.hver => {
+                            n.hmark = c.head().mark as u8;
+                            n.htok = a.tok;
+                            n.hhold = ME;
+                            n.hver += 1;
+                        }
+                        Ok(_) => landed = false,
                     }
                 }
-                n.slot[0] = c as u8;
-                n.d[c] = Dm { lf: Life::Alive, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: s.wal, man: s.head, lis: true };
-                if s.dev == NONE {
-                    n.dev = c as u8;
+                if !landed {
+                    n.att.kept = true;
+                    n.att.ph = Ph::Read;
+                } else if a.fence {
+                    n.wakes += 1;
+                    n.att = Att { first: None, ..Att::IDLE };
+                } else {
+                    // The open's seize landed: the daemon exists, the cache's handle holds the version it wrote.
+                    let c = a.who as usize;
+                    n.slot[0] = c as u8;
+                    n.d[c] = Dm { lf: Life::Alive, ss: Ss::Cold, par: NONE, gp: G::OPEN, gf: G::OPEN, app: s.wal, man: s.head, lis: true };
+                    if s.dev == NONE {
+                        n.dev = c as u8;
+                    }
+                    n.att = if a.first.is_some() { Att { ph: Ph::Read, who: a.who, fence: true, first: a.first, tok: a.tok, hv: n.hver, ..Att::IDLE } } else { Att::IDLE };
                 }
+            }
+            Act::Foreign => {
+                // Another node's rollback cleared the mark and its attach set its own, at the token the head holds (a lower one than a wake's): the head
+                // is written by `step_fresh` over the cleared head.
+                let rd = Rd { ver: s.hver, mark: 0, tok: s.htok, hold: s.hhold };
+                let seize = hk::FreshEvent::Seize { inc: 1, tok: u128::from(s.htok) << 64, holder: u128::from(FOREIGN_HOLD), class: hk::Class::Instance, mark: u128::from(FOREIGN_MARK) };
+                let c = hk::step_fresh(&head_at(rd), &seize).ok()?;
+                n.hmark = c.head().mark as u8;
+                n.hhold = FOREIGN_HOLD;
+                n.hver += 1;
+                n.foreign += 1;
             }
             Act::PSpawn(pr) => {
                 let pr = pr as usize;
@@ -1094,6 +1318,7 @@ impl Model for Handoff {
                             n.hmark = hmark;
                             n.disk = disk;
                             n.ids += u8::from(minted);
+                            n.hver += u8::from(minted);
                             Fetch::Fetched
                         }
                         None => {
@@ -1189,6 +1414,13 @@ impl Model for Handoff {
             Property::always("H5 a writer's directory owns the head's mark: an attach set it, only a drain clears it", |_, s: &State| {
                 s.hmark == 0 || (0..N).filter(|&i| s.writer(i)).all(|_| s.hmark == s.disk)
             }),
+            // The verdict is decided over the head's mark and this directory's id, and the kernel then refuses a seize over a mark it did not decide on
+            // (`MarkHeld`): an attach whose history holds no foreign attach and no lost directory is never refused. A refusal there is a decision made on
+            // a read the head has passed (bug 31, the fence on the route's read; the attach that keeps its verdict across a lost CAS).
+            Property::always("H6 an attach over a head only this node touched is never refused", |_, s: &State| !s.wrongly_refused),
+            Property::sometimes("a wake attaches twice and serves", |_, s: &State| s.wakes >= 1),
+            Property::sometimes("a lost CAS re-reads the head", |_, s: &State| s.att.kept),
+            Property::sometimes("a foreign attach lands in an attach's window and the attach is refused", |_, s: &State| s.foreign >= 1 && s.refused >= 1 && s.loud),
             Property::always("H3b a gate reopens after a cutover only with the device back", |_, s: &State| {
                 !(s.dropped && s.ap != NONE && s.alive(s.ap as usize) && s.d[s.ap as usize].gp.serving())
             }),

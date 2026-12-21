@@ -17,7 +17,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1433` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1118` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1122` |
-| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:5185` |
+| `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:5186` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
 | `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2227` |
 | `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2236` |
@@ -46,14 +46,14 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `WrBlessPut` | bless: PUT the base If-Match the claim it holds (promote_base::Put::IfMatchClaim); the store refuses it once the claim is deleted | `glidefs/src/block/content_store.rs:996` |
 | `WrMarkerConfirm` | writer: the markers go once the manifest naming the pack is published | `glidefs/src/block/content_store.rs:2862` |
 | `WrFlushLock` | writer: the manifest commit runs under the volume's flush lock | `glidefs/src/block/write_cache/flush.rs:2493` |
-| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2831` |
-| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2796` |
-| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2842` |
-| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2360` |
+| `ForkSourceGet` | fork: GET the source manifest or snapshot, remembering its version | `glidefs/src/block/router.rs:2832` |
+| `ForkChildPut` | fork: PUT the child manifest (create-only), naming the source's packs | `glidefs/src/block/router.rs:2797` |
+| `ForkRecheck` | fork: read the source again (HEAD; model: GET) | `glidefs/src/block/router.rs:2843` |
+| `ForkRollback` | fork: delete the child it PUT | `glidefs/src/block/router.rs:2361` |
 | `CutSourceGet` | cut: read the manifest the snapshot copies (model: the stored head) | `glidefs/src/block/content_store.rs:1228` |
 | `CutSnapshotPut` | cut: PUT the snapshot manifest, create-only; no collector claim is consulted | `glidefs/src/block/content_store.rs:1311` |
 | `CutFlushLock` | cut: the cut holds its head's flush lock from its read to the landing of its root | `glidefs/src/block/write_cache/flush.rs:2639` |
-| `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1907` |
+| `PurgeManifest` | purge: DELETE the volume's manifest (v5.1: its head), first | `glidefs/src/block/router.rs:1908` |
 | `V51RecordPut` | v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`) | `kernels/src/gc_pass.rs:931` |
 | `V51List` | v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`) | `kernels/src/gc_pass.rs:774` |
 | `V51Get` | v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`) | `kernels/src/gc_pass.rs:782` |
@@ -73,16 +73,16 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51CutTomb` | v5.1 cut: the tomb of a refused recheck's snapshot, or of a snapshot PUT given up on (`cut_plan::Phase::Abandon`) | `kernels/src/cut_plan.rs:438` |
 | `V51RetrySnapshotHead` | v5.1 owned cut retry: HEAD the snapshot at the owner's marker's slot, under the flush lock | `glidefs/src/block/write_cache/flush.rs:2892` |
 | `V51RetryTombHead` | v5.1 owned cut retry: HEAD the tomb of that snapshot; a tombed one is not answered | `glidefs/src/block/write_cache/flush.rs:2893` |
-| `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:4420` |
-| `V51DeleteSnapIx` | v5.1 snapshot delete: DELETE the snapshot's index entry D/ix/{vol}/{inc}/{seq} (a missing entry is success), second, only after the tomb landed | `glidefs/src/block/router.rs:4454` |
+| `V51DeleteTomb` | v5.1 snapshot delete: PUT the snapshot's tomb, create-only, first (the object is never deleted: the collector removes it) | `glidefs/src/block/router.rs:4421` |
+| `V51DeleteSnapIx` | v5.1 snapshot delete: DELETE the snapshot's index entry D/ix/{vol}/{inc}/{seq} (a missing entry is success), second, only after the tomb landed | `glidefs/src/block/router.rs:4455` |
 | `V51TagGet` | tag: read the image-index entry of the tag's name (registry::index_image_entry: `promote_plan::index_plan` decides what the write is) | `glidefs/src/block/registry.rs:286` |
 | `V51TagPut` | tag: the entry write `index_plan` named: create-only, or a conditional replace of a tag entry (a tag never replaces a base) | `glidefs/src/block/registry.rs:295` |
-| `V51PromoteRead` | promote: the source read, first and recheck: the snapshot, its tomb, the head, the incarnation tomb (`promote_plan::step` Ev::Source / Ev::Recheck) | `glidefs/src/block/router.rs:3658` |
-| `V51PromoteBasePut` | promote: PUT the base, create-only, its trailer naming `promote_plan::trailer_source` of the snapshot read | `glidefs/src/block/router.rs:3667` |
-| `V51PromoteBaseGet` | promote: GET the base at the name after a refused or ambiguous PUT | `glidefs/src/block/router.rs:3682` |
-| `V51PromoteIxGet` | promote: read the entry of the base's name (the found base's index state, the index write's `index_plan`, the read after an ambiguous write) | `glidefs/src/block/router.rs:3716` |
-| `V51PromoteIxPut` | promote: the base's image-index entry, create-only, after the recheck | `glidefs/src/block/router.rs:3703` |
-| `V51PromoteBaseDelete` | promote: delete the base this attempt wrote, if it is still the version of its PUT | `glidefs/src/block/router.rs:3717` |
+| `V51PromoteRead` | promote: the source read, first and recheck: the snapshot, its tomb, the head, the incarnation tomb (`promote_plan::step` Ev::Source / Ev::Recheck) | `glidefs/src/block/router.rs:3659` |
+| `V51PromoteBasePut` | promote: PUT the base, create-only, its trailer naming `promote_plan::trailer_source` of the snapshot read | `glidefs/src/block/router.rs:3668` |
+| `V51PromoteBaseGet` | promote: GET the base at the name after a refused or ambiguous PUT | `glidefs/src/block/router.rs:3683` |
+| `V51PromoteIxGet` | promote: read the entry of the base's name (the found base's index state, the index write's `index_plan`, the read after an ambiguous write) | `glidefs/src/block/router.rs:3717` |
+| `V51PromoteIxPut` | promote: the base's image-index entry, create-only, after the recheck | `glidefs/src/block/router.rs:3704` |
+| `V51PromoteBaseDelete` | promote: delete the base this attempt wrote, if it is still the version of its PUT | `glidefs/src/block/router.rs:3718` |
 | `V51ForkSnapshotGet` | v5.1 fork: the source snapshot, first read and recheck (version compared) | `kernels/src/copy_verdict.rs:258` |
 | `V51ForkTombGet` | v5.1 fork: the source snapshot's tomb, first read and recheck | `kernels/src/copy_verdict.rs:77` |
 | `V51ForkHeadGet` | v5.1 fork: the source volume's head, then its incarnation tomb when absent | `kernels/src/copy_verdict.rs:69` |
@@ -96,7 +96,7 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2456` |
 | `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2461` |
 | `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:793` |
-| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again | `glidefs/src/head.rs:821` |
+| `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again; this attacher carries no writer mark; the cache-loss verdict over each re-read is modelled by `HoAttDecide` (`handoff.rs`) | `glidefs/src/head.rs:821` |
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:96` |
 | `HoWalAppend` | the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit) | `glidefs/src/block/wal.rs:495` |
 | `HoGuestFlush` | guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable | `glidefs/src/block/wal.rs:588` |
@@ -106,7 +106,12 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `HoPowerLoss` | environment: a power loss drops every byte not fsynced and every process (no production line: the WAL open recovery runs) | `glidefs/src/block/wal.rs:126` |
 | `HoDiskLoss` | environment: the node or its SSD is lost, with every process and every byte not published; the attach id the directory held goes with it (no production line: the cache directory is empty at the next open) | `glidefs/src/block/write_cache/flush.rs:498` |
 | `HoDrain` | a clean detach: the drain published every dirty block, so the head's writer mark is cleared (a later fresh attach proceeds) | `glidefs/src/block/write_cache/flush.rs:595` |
-| `HoColdOpen` | a supervisor restart: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold) | `glidefs/src/block/wal.rs:108` |
+| `HoColdOpen` | a supervisor restart or a wake's create: a cold open needs both lock slots free (wal_lock::claim, Mode::Cold); its attach is the `Att*` steps | `glidefs/src/block/wal.rs:108` |
+| `HoWakeRead` | the wake's route reads the head before the export is created (`admit_record_def`'s read, handed to the fence attach as `first`) | `glidefs/src/block/api.rs:688` |
+| `HoAttRead` | an attach reads the head: each try of `attach_marked` (the first try may use the read the caller made; a lost CAS is read again), and the fence reads again when the cache's handle has passed `first` (`fence_kernel::keep_first_read`) | `glidefs/src/head.rs:787` |
+| `HoAttDecide` | the verdict and mark over each read the seize is conditioned on (`attach_go`, called on the first read and every re-read), the id persisted before the CAS (`persist_attach_id`); a `CacheLost` refuses | `glidefs/src/block/router.rs:1716` |
+| `HoAttCas` | the seize: `fence_kernel::attach_seize` (grant with no write, or write), `step_fresh` Seize, one CAS on the read's version; a lost CAS reads again and decides again over the fresh read | `glidefs/src/head.rs:817` |
+| `HoForeign` | environment: another node's attach lands (a rollback cleared the mark, its seize set its own); no production line of this node's | `glidefs/src/head.rs:758` |
 | `HoSpawn` | the predecessor spawns the successor | `glidefs/src/handoff/predecessor.rs:125` |
 | `HoRecvHello` | P receives HELLO, fences the export set, snapshots its exports (last_wal_seq) and sends HELLO_ACK | `glidefs/src/handoff/predecessor.rs:305` |
 | `HoRecvReady` | P receives READY and starts freeze_all: every handler and flush gate freezes (handoff_phase::freeze) | `glidefs/src/handoff/predecessor.rs:404` |
