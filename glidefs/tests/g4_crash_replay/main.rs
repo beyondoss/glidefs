@@ -365,8 +365,7 @@ async fn with_mark_cleared(state: &Arc<dyn ObjectStore>) -> Result<(), String> {
     let r = heads.read(VOL).await.map_err(|e| format!("read the head: {e}"))?.ok_or("the head vanished between the check and the clear")?;
     let tok = r.head().tok;
     // A seize that sets no mark: `Replay`'s go-ahead carries mark 0 (`cache_loss::mark_to_set`), the shape a detach's re-attach takes.
-    let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
-    let handle = heads.attach_marked(VOL, tok, Some(r), None, go).await.map_err(|e| format!("attach to clear the mark: {e}"))?;
+    let handle = heads.attach_on(VOL, tok, Some(r), None).await.map_err(|e| format!("attach to clear the mark: {e}"))?;
     handle.clear_mark(tok).await.map_err(|e| format!("clear the mark: {e}"))
 }
 

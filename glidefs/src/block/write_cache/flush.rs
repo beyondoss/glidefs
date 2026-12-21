@@ -465,8 +465,8 @@ impl WriteCache<Active> {
     pub async fn attach_head(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), crate::head::Error> {
         let (g, l) = self.held_token();
         // Test-only: `attach_go_keeping_the_mark` exists only with the kernels' `test-utils` feature, so a production build cannot mint by literal.
-        let go = glidefs_kernels::cache_loss::attach_go_keeping_the_mark();
-        self.attach_head_with(heads, read, go, crate::block::fence::compose_token(g, l)).await
+        let decide = |_: &crate::head::KernelHead| Ok::<_, std::convert::Infallible>(glidefs_kernels::cache_loss::attach_go_keeping_the_mark());
+        self.attach_head_with(heads, read, crate::block::fence::compose_token(g, l), decide).await.map_err(crate::head::Decided::head)
     }
 
     /// The go-ahead to seize over `head` (`cache_loss::attach_go`, which decides `attach_verdict` over the head's mark and this directory's own id: the
@@ -490,11 +490,13 @@ impl WriteCache<Active> {
     /// file, synced, renamed over the old one, the directory synced, as the held token is) BEFORE the seize's CAS sets it in the head: a head that holds
     /// the mark always has a directory that can own it; a crash between the two leaves an id the head never held, which no verdict reads. A failure
     /// persists nothing and the attach fails visibly.
-    /// Returns the mark and the composite fence token the seize holds it under.
-    fn persist_attach_id(&self, go: glidefs_kernels::cache_loss::AttachGo) -> Result<(glidefs_kernels::cache_loss::AttachGo, u128), CacheError> {
+    ///
+    /// The order is the write-ahead order, not a choice: persisted AFTER the CAS, a crash between the two leaves a head holding a mark its directory does
+    /// not own, and every later attach is refused `CacheLost` over writes that never existed. Persisted before, the worst a lost CAS or a crash leaves is a
+    /// directory id the head never held, which no verdict reads against a clear head (`mut_attach_dir_ahead_refused`) and a foreign mark refuses either way.
+    /// An attach that re-reads after a lost CAS decides again (`HeadRegister::attach_marked`), so it persists again over the id the lost attempt left.
+    fn persist_attach_id(&self, go: glidefs_kernels::cache_loss::AttachGo) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
         use std::io::Write;
-        let (g, l) = self.held_token();
-        let held = crate::block::fence::compose_token(g, l);
         let mark = go.mark();
         // `mut_attach_mark_not_persisted`: the seize sets the mark but the directory keeps the id it held, so a later attach finds a mark it does not own.
         if mark != 0 && !cfg!(feature = "mut_attach_mark_not_persisted") {
@@ -506,7 +508,7 @@ impl WriteCache<Active> {
             std::fs::rename(&tmp, &path)?;
             std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
         }
-        Ok((go, held))
+        Ok(go)
     }
 
     /// The writer mark a create is BORN with (bug 23): a head with no mark would let a cache lost in the volume's first session attach unrefused. The
@@ -519,16 +521,23 @@ impl WriteCache<Active> {
             // A head that does not exist yet holds no mark: the go-ahead is decided over mark `0` and an absent directory (a `Proceed`).
             Local::Absent => {
                 let go = attach_go(0, Local::Absent, rand::random::<u128>() | 1).ok_or(CacheError::CacheLost { attach_id: 0, since_version: 0 })?;
-                Ok(self.persist_attach_id(go)?.0.mark())
+                Ok(self.persist_attach_id(go)?.mark())
             }
         }
     }
 
-    /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`), with the token this cache holds: what every
-    /// writer attach decides before its CAS. A `CacheLost` is refused here (counted, typed) and persists nothing.
-    pub fn decide_attach(&self, head: &crate::head::KernelHead) -> Result<(glidefs_kernels::cache_loss::AttachGo, u128), CacheError> {
+    /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`): what every writer attach decides before its CAS,
+    /// on every read the seize is conditioned on (`HeadRegister::attach_marked` calls it again after a lost CAS). A `CacheLost` is refused here (counted,
+    /// typed) and persists nothing.
+    pub fn decide_attach(&self, head: &crate::head::KernelHead) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
         let go = Self::attach_go_on(&self.inner.export_name, &self.inner.config, head)?;
         self.persist_attach_id(go)
+    }
+
+    /// The composite fence token this cache holds.
+    pub fn held_composite(&self) -> u128 {
+        let (g, l) = self.held_token();
+        crate::block::fence::compose_token(g, l)
     }
 
     /// Decide an attach over `read` (`Self::attach_go_on`) and seize the head at the token this cache holds with the mark `cache_loss::mark_to_set`
@@ -536,27 +545,37 @@ impl WriteCache<Active> {
     /// from a failure (a create retry, an in-place fork, a handoff successor) sets it. Every writer attach that is not the router's open goes through
     /// here, so none seizes a head over a mark its directory does not own.
     pub async fn seize_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read, at: Option<u128>, who: Option<crate::head::Holder>) -> Result<crate::head::HeadHandle, CacheError> {
-        let (go, own) = self.decide_attach(read.head())?;
         // `at`: the token of an attempt that stamps its own (a create retry); `None`: the one this cache holds. `who`: the holder an API attach stamps (a create retry); `None` keeps the stored one.
-        let held = at.unwrap_or(own);
-        heads.attach_marked(&self.inner.export_name, held, Some(read), who, go).await.map_err(|e| CacheError::ContentStore(e.into()))
+        let held = at.unwrap_or_else(|| self.held_composite());
+        heads.attach_marked(&self.inner.export_name, held, Some(read), who, |h| self.decide_attach(h)).await.map_err(|e| match e {
+            crate::head::Decided::Head(e) => CacheError::ContentStore(e.into()),
+            crate::head::Decided::Refused(e) => e,
+        })
     }
 
     /// [`Self::attach_head`] that sets this attach's writer mark, as `cache_loss::mark_to_set` decides (`id` when the verdict is `Proceed`, `0`: leave the
     /// head's). A fenced seize latches the cache (reads serve, writes are refused) instead of failing.
-    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, go: glidefs_kernels::cache_loss::AttachGo) -> Result<(), CacheError> {
-        // The seize below is conditioned on the head version the verdict was decided on, under the token the cache holds (the fence).
-        let (go, held) = self.persist_attach_id(go)?;
-        self.attach_head_with(heads, read, go, held).await.map_err(|e| CacheError::ContentStore(e.into()))
+    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), CacheError> {
+        // The verdict is decided on every read the seize is conditioned on, under the token the cache holds (the fence).
+        self.attach_head_with(heads, read, self.held_composite(), |h| self.decide_attach(h)).await.map_err(|e| match e {
+            crate::head::Decided::Head(e) => CacheError::ContentStore(e.into()),
+            crate::head::Decided::Refused(e) => e,
+        })
     }
 
-    async fn attach_head_with(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>, go: glidefs_kernels::cache_loss::AttachGo, held: u128) -> Result<(), crate::head::Error> {
-        match heads.attach_marked(&self.inner.export_name, held, read, None, go).await {
+    async fn attach_head_with<E>(
+        &self,
+        heads: &crate::head::HeadRegister,
+        read: Option<crate::head::Read>,
+        held: u128,
+        decide: impl FnMut(&crate::head::KernelHead) -> Result<glidefs_kernels::cache_loss::AttachGo, E>,
+    ) -> Result<(), crate::head::Decided<E>> {
+        match heads.attach_marked(&self.inner.export_name, held, read, None, decide).await {
             Ok(handle) => {
                 self.set_head(Arc::new(handle)).await;
                 Ok(())
             }
-            Err(crate::head::Error::Fenced { stored }) => {
+            Err(crate::head::Decided::Head(crate::head::Error::Fenced { stored })) => {
                 warn!(export = %self.inner.export_name, held, stored, "the head is held by a newer token: this writer is fenced");
                 self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
