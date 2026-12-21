@@ -146,6 +146,10 @@ impl World {
     fn cover(&mut self, before: Time, publish: bool, fua: Option<StepId>) {
         self.covered = Some(publish || self.covered == Some(true));
         let sole = !self.chosen() && self.clusters.iter().filter(|c| c.place == Place::Initial).count() == 1;
+        // A publish carries to the store whatever the disk holds, a torn page included.
+        if publish {
+            self.clusters.iter_mut().filter(|c| matches!(c.place, Place::Initial | Place::Chosen) && c.on_disk).for_each(|c| c.in_store = true);
+        }
         for i in 0..self.clusters.len() {
             let c = self.clusters[i];
             let there = c.place == Place::Chosen || (sole && c.place == Place::Initial);
