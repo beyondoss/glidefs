@@ -162,6 +162,12 @@ async fn populated() -> Pool {
     let cut = router.snapshot_export("v2", None).await.unwrap();
     router.promote_snapshot_to_base("v2", cut.sequence, "golden", None).await.unwrap();
     router.purge_export("v2", 0, 0).await.unwrap();
+    // The same with nothing forked from it: the base alone keeps that pack.
+    router.create_export(def("v3", "p"), false, None, None).await.unwrap();
+    write(&router, "v3", 0, 43).await;
+    let cut = router.snapshot_export("v3", None).await.unwrap();
+    router.promote_snapshot_to_base("v3", cut.sequence, "lonely", None).await.unwrap();
+    router.purge_export("v3", 0, 0).await.unwrap();
     router.create_export(def("fork", "p"), false, Some("bases/golden"), None).await.unwrap();
     write(&router, "fork", 1, 42).await;
     router.drain_export("fork").await.unwrap();
