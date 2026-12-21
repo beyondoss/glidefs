@@ -384,7 +384,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
         let step = l.step.map(|s| format!("s{s}")).unwrap_or_default();
         format!("{mark:2} {time:>11}  {:8} {:7} {step:5} {}\n", l.at, l.vol, l.text).trim_end().to_owned() + "\n"
     };
-    out += &row("", "seconds".into(), Line { at: "where".into(), vol: "volume".into(), step: None, text: String::new() });
+    out += &format!("{:2} {:>11}  {:8} {:7} step\n", "", "seconds", "where", "volume");
     for (i, e) in outcome.history.iter().enumerate() {
         let l = match &e.what {
             What::Io { step, vol, on, io } => {
@@ -448,7 +448,10 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
         Some(v) => {
             out += &format!("VIOLATION {}/{}: {}\n", v.rule, v.kind, v.text);
             if broke.is_some() {
-                out += ">> the event that broke it; * the other events of the steps it names\n";
+                out += ">> the event that broke it\n";
+            }
+            if !marked.is_empty() {
+                out += "*  events of the steps it names\n";
             }
             for l in &outcome.stderr {
                 out += &format!("  | {l}\n");
