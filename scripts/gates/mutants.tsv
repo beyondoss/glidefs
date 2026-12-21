@@ -237,7 +237,7 @@ mut_head_deleted_before_inc_tomb	y	kernels	-
 mut_head_deleted_first	y	kernels	-
 mut_head_token_gen_only	y	kernels	head_kernel
 mut_head_trailing_bytes_accepted	y	kernels	head_kernel
-mut_head_write_unbounded	-	glidefs:a_head_write_is_bounded_at_ten_seconds	P6b
+mut_head_write_unbounded	-	glidefs:a_head_write_is_bounded_at_ten_seconds+glidefs:an_unanswered_dynamodb_head_request_is_ambiguous_at_ten_seconds	P6b
 mut_heads_in_object_store	-	glidefs:heads_land_in_the_metastore_and_never_in_the_object_store	-
 mut_held_version_dropped	y	kernels	-
 mut_higher_tok_reads_dead	y	kernels	head_kernel

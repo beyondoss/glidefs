@@ -11,7 +11,7 @@
 //! * Pairing (D21 DIS-1, D22 CE-H/CE-I) and the grant gate (CE-D1): [`DdbMetaStore::connect`] reads both sentinel copies and the table's TableId and
 //!   refuses to serve unless the kernel says `Paired`; [`MetaStore::before_grant`] re-validates the TableId before every grant of an existing head,
 //!   single-flight, so a same-name restore is seen by a process that was running across it.
-use super::{Cas, Created, Failure, MetaStore, Result, Versioned, ambiguous};
+use super::{Cas, Created, Failure, MetaStore, Result, Versioned, ambiguous, head_write_timeout};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -45,10 +45,13 @@ impl HttpApi {
         });
         let region = region.or_else(|| std::env::var("AWS_REGION").ok()).unwrap_or_else(|| "us-west-2".into());
         b = b.with_region(&region);
-        let http = reqwest::Client::builder()
-            .connect_timeout(connect_timeout.unwrap_or(std::time::Duration::from_secs(10)))
-            .timeout(request_timeout.unwrap_or(std::time::Duration::from_secs(10)))
-            .build()?;
+        let mut http = reqwest::Client::builder().connect_timeout(connect_timeout.unwrap_or(std::time::Duration::from_secs(10)));
+        // Every request of this client is a head's or the table's, the reads too: there is one attempt per call, so a longer bound only holds
+        // the caller (an attach, a flush, a drain) that much longer before the same `Ambiguous`.
+        if let Some(t) = head_write_timeout(request_timeout) {
+            http = http.timeout(t);
+        }
+        let http = http.build()?;
         let url = format!("https://dynamodb.{region}.amazonaws.com/");
         Ok(Self { http, creds: b.build()?, region, url })
     }
