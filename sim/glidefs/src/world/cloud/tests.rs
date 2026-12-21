@@ -155,6 +155,7 @@ fn a_lost_reply_leaves_the_write_applied() {
         let healed = async {
             let truth = cloud.truth().0;
             while read(&truth, "k").await.is_none() {
+                assert!(simos::now() < request_timeout(), "the write never landed");
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             cloud.heal();
