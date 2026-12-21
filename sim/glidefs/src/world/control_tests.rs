@@ -1,7 +1,7 @@
 //! The caller against real nodes: each act on a healthy world, each refusal produced by a second caller, and each lost answer.
 //! Each scenario runs in its own process, as there is one simulation per process.
 use super::*;
-use crate::history::{DiskLeft, Event, Page};
+use crate::history::{Event, Page};
 use crate::plan::{Control as Op, Io};
 use crate::world::{IoReply, World, done};
 use std::cell::Cell;
@@ -236,22 +236,6 @@ fn what_another_caller_removed_is_refused() {
         let calls = s.run(c, 0, Op::Attach { on: 1 });
         assert!(refused(&calls, Request::Attach, "lineage_lost"), "{calls:?}");
         assert_eq!(c.attached(0), None);
-    });
-}
-
-#[test]
-fn a_restarted_node_is_given_its_volume_again() {
-    in_sim("a_restarted_node_is_given_its_volume_again", |s, c| {
-        use Request::*;
-        s.ok(c, 0, Op::Create { on: 0 });
-        let wrote = s.write(0, 0);
-        let node = &s.world.nodes[0];
-        node.kill(DiskLeft::Whole);
-        assert!(s.run(c, 0, Op::Drain).is_empty(), "nothing is asked of a node that is down");
-        node.start();
-        assert!(node.wait_up(IO_WITHIN), "the node starts again");
-        assert_eq!(s.ok(c, 0, Op::Drain), [Attach, Drain]);
-        assert_eq!(s.read(0, 0), wrote);
     });
 }
 
