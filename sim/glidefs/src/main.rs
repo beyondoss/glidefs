@@ -395,7 +395,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 asked.insert((*step, 0), (boot(*on), *vol, io_text(*step, *io), first));
                 line(boot(*on), Some(*vol), Some(*step), io_text(*step, *io))
             }
-            What::Control { step, call, vol, on, op, token } => {
+            What::Control { step, call, vol, on, op, token, .. } => {
                 let text = control_text(*op);
                 asked.insert((*step, *call), (boot(*on), *vol, text.clone(), 0));
                 let call = if *call > 0 { format!(", call {}", call + 1) } else { String::new() };
@@ -473,7 +473,7 @@ mod tests {
     fn a_story_is_told_one_event_to_a_line_with_the_broken_promise_marked() {
         let on = Boot { node: 0, boot: 1 };
         let history: Vec<Event> = [
-            What::Control { step: 1, call: 0, vol: 0, on, op: Control::Create { on: 0 }, token: Token::default() },
+            What::Control { step: 1, call: 0, vol: 0, on, op: Control::Create { on: 0 }, request: history::Request::Create, token: Token::default() },
             What::Answer { step: 1, call: 0, answer: Answer::Ok },
             What::Io { step: 2, vol: 0, on, io: Io::Write { page: 12, pages: 3, fua: false } },
             What::Answer { step: 2, call: 0, answer: Answer::Ok },
