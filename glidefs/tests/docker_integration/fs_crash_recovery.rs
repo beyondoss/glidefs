@@ -793,7 +793,7 @@ async fn test_fs_crash_during_flush_to_s3_nbd_kernel() {
     mount.unmount();
 
     // Start drain but crash before it completes (drop server)
-    let _drain = tokio::spawn({
+    let drain = tokio::spawn({
         let router = Arc::clone(&server.router);
         async move {
             let _ = router.drain_all().await;
@@ -809,6 +809,12 @@ async fn test_fs_crash_during_flush_to_s3_nbd_kernel() {
     // drain — dirty blocks stay on SSD for WAL recovery, matching a real
     // crash where the process dies without flushing.
     server.router.stop_flush_schedulers().await;
+    // A crash ends the drain with the process. Here the drain task holds a router
+    // and the export's cache (and so the WAL's flock) until it stops, so it is
+    // stopped and joined before the "restart": left running, it may still hold
+    // `vol1.wal` when the second server opens it (`Cache(Locked)`).
+    drain.abort();
+    let _ = drain.await;
     server.shutdown.cancel();
     drop(server);
 
