@@ -1,0 +1,110 @@
+//! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
+use crate::plan::{Control, Fault, Io, NodeId, StepId, Vol};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub const PAGE: usize = 4096;
+
+/// A node's process, counted from 1: a restart is the same node with a new boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Boot {
+    pub node: NodeId,
+    pub boot: u32,
+}
+
+/// What one page holds. A write's id is its step's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Page {
+    Zero,
+    Written(StepId),
+    /// Neither zeros nor one whole page of one write at its own place.
+    Garbage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub at: Duration,
+    pub what: What,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum What {
+    /// Guest I/O was sent to the node the volume is attached to.
+    Io { step: StepId, vol: Vol, on: Boot, io: Io },
+    /// A control call was sent. A step may make several (a takeover: attach, rollback, attach), each with its own `call`.
+    Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, token: Token },
+    /// The answer to the call. A call with none was cut off: its node died, and it may or may not have happened.
+    Answer { step: StepId, call: u32, answer: Answer },
+    /// The step's target did not exist.
+    Skipped { step: StepId },
+    Fault { step: StepId, fault: Fault },
+    Up(Boot),
+    /// The process is gone. `disk` says what it left.
+    Down { boot: Boot, disk: DiskLeft },
+    GcPass { step: StepId, deleted: u64 },
+    /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".
+    Settled,
+}
+
+/// The fence token of a placement: a newer one owns the volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Token {
+    pub generation: u64,
+    pub lease: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DiskLeft {
+    Whole,
+    SyncedAtLeast,
+    Nothing,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Answer {
+    Ok,
+    Pages(Vec<Page>),
+    /// The snapshot's sequence.
+    Snapshot(u64),
+    /// A refusal with its status and the stable code before the colon (`cache_lost`, `superseded`, ...).
+    Refused { status: u16, code: String },
+    /// The device answered EIO, ENOSPC or another I/O error.
+    IoError(String),
+    /// No answer by the call's deadline, from a node that is up.
+    TimedOut,
+}
+
+#[derive(Default)]
+pub struct History(Mutex<Vec<Event>>);
+
+impl History {
+    pub fn push(&self, what: What) {
+        let at = simos::now();
+        self.0.lock().expect("no thread dies holding the history").push(Event { at, what });
+    }
+    pub fn events(&self) -> Vec<Event> {
+        self.0.lock().expect("no thread dies holding the history").clone()
+    }
+}
+
+/// The bytes of page `page` of write `step`.
+pub fn stamp(step: StepId, page: u32) -> [u8; PAGE] {
+    let mut b = [0; PAGE];
+    for c in b.chunks_exact_mut(16) {
+        c[..4].copy_from_slice(b"SIMW");
+        c[4..8].copy_from_slice(&step.to_le_bytes());
+        c[8..12].copy_from_slice(&page.to_le_bytes());
+        c[12..].copy_from_slice(&(step ^ page).to_le_bytes());
+    }
+    b
+}
+
+/// What `bytes`, read at `page`, hold.
+pub fn read_stamp(bytes: &[u8], page: u32) -> Page {
+    if bytes.iter().all(|b| *b == 0) {
+        return Page::Zero;
+    }
+    let step = StepId::from_le_bytes(bytes[4..8].try_into().expect("a page"));
+    if bytes == stamp(step, page) { Page::Written(step) } else { Page::Garbage }
+}

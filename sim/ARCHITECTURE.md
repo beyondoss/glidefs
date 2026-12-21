@@ -1,0 +1,91 @@
+# The GlideFS simulator
+
+Runs the production GlideFS code for several nodes, a fake S3 and a fake DynamoDB in one OS process, decides everything around them from a seed, and
+looks for a story that breaks a promise. A failing story replays exactly, and is cut down to its shortest form.
+
+It covers what no other test does: the real code (not a model), across nodes, with timing and failures chosen on purpose. Kernels are proven and
+protocols are modelled elsewhere (`kernels/`, `models/`); the bugs left live in the code between two proven decisions (#436, #438, bugs 23, 26, 31).
+
+## Layers
+
+Each layer knows only the one below it. A dependency upward is a bug in the design, not a convenience.
+
+```
+  5  run      seeds, processes, shrink, exam          sim/glidefs/src/{main,shrink,exam}.rs
+  4  check    promises, judged from the history       sim/glidefs/src/check/      + glidefs::fsck (stored data)
+  3  plan     what to try, as plain data              sim/glidefs/src/{plan,gen}.rs
+  2  world    nodes, cloud, control plane; executes   sim/glidefs/src/world/      -> history.rs
+  1  simos    a deterministic Linux                   sim/os/                     knows nothing of GlideFS
+  -----------------------------------------------------------------------------------------------
+  0  GlideFS  the production code, unmodified         glidefs/, kernels/
+```
+
+| Data | Made by | Read by | Rule |
+|---|---|---|---|
+| `Plan` | `gen` (from a seed), `shrink`, a file | `world` | Pure data. Removing any step leaves a valid plan: a step whose target does not exist is skipped, never an error |
+| `History` | `world` | `check` | Append-only facts: what was asked, what was answered, what failed, when. No verdicts |
+| `Violation` | `check` | `run` | Names the promise, the events and the step. Its `key` (promise + kind) is what `shrink` preserves |
+
+`check` never sees a `Plan`, a `Node` or the cloud's internals, only the history and a listing of what is stored. So a checker cannot excuse a bug because
+it knows what the world meant to do.
+
+## Layer 1: the seam is libc
+
+The code under test calls libc. In the simulator's binary, libc's thread, futex, clock, entropy, poll and file functions are ours (`sim/os/src/hooks*.rs`),
+bound by the static linker. **GlideFS is not changed for the simulator, and has no `cfg(sim)`**: what is tested is what ships.
+
+*Why not a facade in GlideFS (a `trait Clock`, a `trait Fs`, a scheduler of our own)?* It would touch the write path, hold only as long as every new call
+remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) outside. Under libc they are all inside, including the next one added.
+
+* **Threads.** Every simulated thread is a real OS thread; exactly one holds the baton and runs. It gives the baton up only inside a hook, and the seed picks
+  who is next. Tokio runs its normal multi-threaded runtime on top.
+* **Time** is virtual: it creeps at each hooked call and jumps to the next deadline when every thread sleeps. Hours of leases and backoff cost milliseconds.
+* **Entropy** is the seed's: `HashMap` order and `rand` repeat.
+* **A `Proc`** is what a crash kills together, with its own wall-clock skew. `kill` never schedules its threads again: no destructor runs, like `SIGKILL`.
+* **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded
+  subset of the unsynced ones (torn at 512 bytes), and a directory entry only if its directory was synced or the seed says it survived.
+
+Not explored: two threads interleaving between hooked calls (bare atomics are loom's job), the kernel block device, io_uring, a real network.
+One simulation per OS process, because killed threads and their memory are left behind.
+
+**Rule for shared state.** A node can be killed at any hooked call. State shared by nodes (the cloud, the history) is locked only around code that makes no
+hooked call (no file, sleep, log line or channel send); otherwise a killed node dies holding the lock and the world hangs.
+
+## Layer 2: the world
+
+* **Cloud** (`world/cloud.rs`): one store and one table, strongly consistent, conditional writes as S3's and DynamoDB's. Each node reaches it through its own `Link`,
+  where requests wait, fail, or land and lose their reply. The production `DdbMetaStore` talks to the fake table through its transport trait (`DdbApi`).
+* **Node** (`world/node.rs`): one `Proc` running the production `ExportRouter` behind the production request handler (`block::api`), and one disk that
+  outlives it. Guest I/O goes to `BlockHandler`, which is what ublk and NBD call.
+* **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
+  orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug.
+* **Lanes.** A plan's steps run in lanes: one per volume for guest I/O, one for control, one for GC, one for chaos. Steps in a lane run in order; lanes race.
+* **Settle.** After the plan, every fault heals, dead nodes restart, writes stop, GC runs past its grace. Then promises about "eventually" are judged.
+
+## Layer 4: the promises
+
+| Rule | File | Promise |
+|---|---|---|
+| Data | `check/data.rs` | A read returns the newest write, or one racing it. After a crash each page holds its last flushed write or a later one, and once read it is settled. If the disk was lost, the volume refuses (`cache_lost`) until the loss is accepted; then it holds what was published |
+| Ownership | `check/ownership.rs` | Once a newer owner has attached, nothing an older owner does afterwards is ever read or published |
+| Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes |
+| Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always. Everything else is gone after settle. Judged by `glidefs::fsck`, which shares no code with GC |
+| Progress | `check/progress.rs` | Every operation answers by its deadline; after settle every volume attaches, writes and reads. Every refusal is one the contract names |
+
+Every 4 KiB page written carries its write's id, so the history holds ids and a read says exactly which write it saw.
+
+A rule must be shown to fail: each has a unit test over a hand-written history that breaks it, and the **exam** (`exam.rs`) switches fixed bugs back on
+(`mut_*` features) and requires the simulator to find each one, with no hint about where it is.
+
+## Layer 5: running it
+
+```
+glidefs-sim run --seeds 0..1000 [--jobs N]   # each seed in its own process; prints failures, writes them to failures/
+glidefs-sim replay <file|seed>               # same story, readable
+glidefs-sim shrink <file>                    # the shortest plan with the same violation key
+glidefs-sim exam                             # every reintroduced bug must be found
+```
+
+A failure file is the plan, the seed and the violation. A seed alone replays only on the same build; the plan is what a regression test keeps.
+Every failure is one of three things, and the triage says which: a GlideFS bug (fix it, keep the shrunk plan as a test), a simulator bug (fix the layer that
+lied), or a promise GlideFS never made (correct the rule here and in `ARCHITECTURE.md`, with the contract's text). Never a retry, never an ignore list.

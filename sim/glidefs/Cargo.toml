@@ -1,0 +1,22 @@
+[package]
+name = "glidefs-sim"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Finds stories that break GlideFS's promises: see ../ARCHITECTURE.md"
+
+[dependencies]
+simos = { path = "../os" }
+glidefs = { path = "../../glidefs", features = ["test-utils"] }
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1.10"
+futures = "0.3"
+http-body-util = "0.1"
+hyper = "1.6"
+libc = "0.2"
+object_store = "0.12.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.49", features = ["full"] }
+clap = { version = "4.5", features = ["derive"] }

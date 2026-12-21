@@ -1,0 +1,23 @@
+[package]
+name = "simos"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "A deterministic Linux for one process: threads, time, entropy (and disk) decided by a seed, under unmodified code"
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+glidefs = { path = "../../glidefs", features = ["test-utils"] }
+tokio = { version = "1.49", features = ["full"] }
+parking_lot = "0.12"
+object_store = "0.12.4"
+rayon = "1.11"
+rand = "0.8"
+tempfile = "3.21"
+serde_json = "1"
+
+[[test]]
+name = "determinism"
+harness = false
