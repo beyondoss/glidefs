@@ -12,7 +12,8 @@
 //!
 //! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
 //! answer a slot the caller watches.
-use super::cloud::Cloud;
+use super::cloud::Link;
+use super::pending::{Disk, resume, stall};
 use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What, read_stamp, stamp};
 use crate::plan::{Io, NodeId, StepId, Vol};
 use bytes::Bytes;
@@ -22,14 +23,12 @@ use glidefs::block::api::handle_request_for_test;
 use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
-use glidefs::metastore::{MetaStore, StoreCondDelete};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
-use object_store::ObjectStore;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -58,14 +57,21 @@ pub fn name(vol: Vol) -> String {
 pub struct Node {
     pub id: NodeId,
     dir: PathBuf,
-    cloud: Arc<Cloud>,
+    link: Link,
     history: Arc<History>,
     machine: Mutex<Machine>,
+    disk: Disk,
 }
 
 #[derive(Default)]
 struct Machine {
     boots: u32,
+    /// How many faults are holding the machine off, stopped or full. Each ends by itself, and the last to end heals.
+    off: u32,
+    stopped: u32,
+    full: u32,
+    /// How far this machine's wall clock is off, in milliseconds. A new process reads the same clock.
+    skew_ms: i32,
     /// The processes that have not been killed, oldest first. Nothing of a killed one is ever dropped: its destructors never run.
     procs: Vec<Arc<Process>>,
 }
@@ -182,9 +188,10 @@ impl Devices {
 }
 
 impl Node {
-    pub fn new(id: NodeId, dir: PathBuf, cloud: Arc<Cloud>, history: Arc<History>) -> Arc<Node> {
+    pub fn new(id: NodeId, dir: PathBuf, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
-        Arc::new(Node { id, dir, cloud, history, machine: Mutex::default() })
+        let disk = Disk::mount(&dir);
+        Arc::new(Node { id, dir, link, history, machine: Mutex::default(), disk })
     }
 
     fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
@@ -201,12 +208,12 @@ impl Node {
         self.serving().map(|p| p.boot)
     }
 
-    /// Start a daemon unless one is running or starting.
+    /// Start a daemon unless the machine is off or one is running or starting.
     pub fn start(self: &Arc<Self>) {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let process = {
             let mut m = self.machine();
-            if !m.procs.is_empty() {
+            if m.off > 0 || !m.procs.is_empty() {
                 return;
             }
             m.boots += 1;
@@ -218,6 +225,11 @@ impl Node {
         };
         let (node, me) = (Arc::clone(self), Arc::clone(&process));
         simos::spawn_in(process.proc, move || node.daemon(&me, inbox));
+        let m = self.machine();
+        set_skew(process.proc, m.skew_ms);
+        if m.stopped > 0 {
+            stall(process.proc);
+        }
     }
 
     /// Wait until the node serves.
@@ -226,17 +238,80 @@ impl Node {
         p.bell.wait(within, || p.up.load(Ordering::Relaxed).then_some(())).is_ok()
     }
 
-    /// Kill every process of the node, as `SIGKILL` does. `disk` says what the history should be told is left.
-    pub fn kill(&self, disk: DiskLeft) {
-        let procs = std::mem::take(&mut self.machine().procs);
+    /// The machine goes off: every process dies as by `SIGKILL`, and the disk is left as `disk` says. Until [`Self::power_on`] nothing starts.
+    pub fn power_off(&self, disk: DiskLeft) {
+        let (procs, last) = {
+            let mut m = self.machine();
+            m.off += 1;
+            (std::mem::take(&mut m.procs), Boot { node: self.id, boot: m.boots })
+        };
         for p in &procs {
             simos::kill(p.proc);
+        }
+        // Each request it had in flight may or may not have left, and one that has may still land.
+        if !procs.is_empty() {
+            self.link.proc_died();
+        }
+        match disk {
+            DiskLeft::Whole => {}
+            DiskLeft::SyncedAtLeast => self.disk.power_loss(),
+            DiskLeft::Nothing => self.disk.wipe(),
+        }
+        // A machine that was already off can still lose what its disk had not synced, or the disk itself.
+        if procs.is_empty() && disk != DiskLeft::Whole {
+            self.history.push(What::Down { boot: last, disk });
         }
         for p in procs {
             self.history.push(What::Down { boot: p.boot, disk });
             p.bell.die();
+            // Its channel and bell stay: a dropped sender would wake threads that are dead.
             std::mem::forget(p);
         }
+    }
+
+    /// One reason to be off has passed; with none left, the daemon starts.
+    pub fn power_on(self: &Arc<Self>) {
+        self.machine().off -= 1;
+        self.start();
+    }
+
+    /// Every thread of the machine stops where it is.
+    pub fn pause(&self) {
+        let mut m = self.machine();
+        m.stopped += 1;
+        m.procs.iter().for_each(|p| stall(p.proc));
+    }
+
+    pub fn unpause(&self) {
+        let mut m = self.machine();
+        m.stopped -= 1;
+        if m.stopped == 0 {
+            m.procs.iter().for_each(|p| resume(p.proc));
+        }
+    }
+
+    pub fn fill_disk(&self) {
+        self.machine().full += 1;
+        self.disk.set_full(true);
+    }
+
+    pub fn free_disk(&self) {
+        let full = {
+            let mut m = self.machine();
+            m.full -= 1;
+            m.full
+        };
+        self.disk.set_full(full > 0);
+    }
+
+    pub fn fail_syncs(&self, n: u32) {
+        self.disk.fail_syncs(n);
+    }
+
+    pub fn skew_clock(&self, ms: i32) {
+        let mut m = self.machine();
+        m.skew_ms = ms;
+        m.procs.iter().for_each(|p| set_skew(p.proc, ms));
     }
 
     /// The daemon's life, on its own threads.
@@ -262,12 +337,8 @@ impl Node {
 
     /// Start up, in the order `server.rs` does.
     async fn open(&self) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
-        // server.rs:65-80: the store and its conditional DELETE. :95 the cache directory exists.
-        let objects: Arc<dyn ObjectStore> = self.cloud.objects.clone();
-        let cond_delete = Arc::new(StoreCondDelete(Arc::clone(&objects)));
-        // server.rs:112-127: the metadata store, then its probe.
-        let heads: Arc<dyn MetaStore> = self.cloud.heads.clone();
-        glidefs::metastore::probe::startup(heads.as_ref(), ".glidefs_probe", Duration::from_secs(1), Duration::from_secs(30)).await?;
+        // server.rs:65-80: the store and its conditional DELETE. :112-127: the metadata store, connected, paired and probed.
+        let (objects, cond_delete, heads) = (self.link.objects(), self.link.cond_delete(), self.link.metastore().await);
         // server.rs:181: the router, with the production defaults.
         let nbd: glidefs::config::NbdConfig = serde_json::from_str("{}")?;
         let config = RouterConfig {
@@ -366,10 +437,6 @@ impl Node {
         let size = self.call(within, move |d| async move { Some(d.router.get_handler(&name(vol)).await.map(|h| h.device_size())) });
         size.ok().flatten().map(|bytes| (bytes / PAGE as u64) as u32)
     }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
 }
 
 /// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch.
@@ -399,6 +466,10 @@ async fn recover(router: &Arc<ExportRouter>) {
         });
     }
     router.prefetch_chunk_metas().await;
+}
+
+fn set_skew(proc: simos::Proc, ms: i32) {
+    simos::set_wall_skew(proc, Duration::from_millis(u64::from(ms.unsigned_abs())), ms > 0);
 }
 
 async fn guest(h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {
