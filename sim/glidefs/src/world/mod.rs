@@ -16,8 +16,8 @@ pub struct World {
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
-    let cloud = Arc::new(cloud::Cloud::default());
-    let world = Arc::new(World { history: History::default(), node: Node::start(Boot { node: 0, boot: 1 }, &cloud) });
+    let cloud = cloud::Cloud::new(plan.seed);
+    let world = Arc::new(World { history: History::default(), node: Node::start(Boot { node: 0, boot: 1 }, cloud.link(0)) });
     let mut lanes: BTreeMap<Lane, Vec<Step>> = BTreeMap::new();
     for s in &plan.steps {
         lanes.entry(s.act.lane()).or_default().push(s.clone());
