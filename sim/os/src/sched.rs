@@ -438,7 +438,12 @@ impl Ctx {
             Policy::Random { .. } => 0,
             Policy::Pct(p) => p.priority(&mut s.rng),
         };
-        s.threads.push(Thread::new(proc, name, priority, Wait::Exited));
+        let mut thread = Thread::new(proc, name, priority, Wait::Exited);
+        // Not passed over yet: it has only just come to be.
+        if let Policy::Pct(p) = &s.policy {
+            thread.ran = p.steps;
+        }
+        s.threads.push(thread);
         s.threads.len() - 1
     }
 

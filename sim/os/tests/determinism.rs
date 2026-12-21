@@ -26,7 +26,7 @@ macro_rules! scenarios {
 const SCENARIOS: &[Scenario] = scenarios![
     threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
-    detached: true, failed_create: false, yield_spin: true, silent_spin: false, many_threads: false, parked_memory: false, glidefs_router: false,
+    detached: true, failed_create: false, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -98,7 +98,12 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
         .find(|(n, _)| *n == name)
         .expect("a scenario")
         .1;
-    let limit = Duration::from_secs(if name == "too_long" { 60 } else { 24 * 3600 });
+    // A schedule that starves a thread shows as virtual time running out, so the scenarios that could be starved get little of it.
+    let limit = Duration::from_secs(match name {
+        "too_long" => 60,
+        "yield_spin" | "silent_spin" | "behind_a_chain" | "kill_every_wait" => 10,
+        _ => 24 * 3600,
+    });
     let trace = (trace != "-").then(|| trace.into());
     let (out, report) = simos::run(Config { seed, schedule, trace, limit }, f);
     println!("{out} {report:?}");
@@ -208,7 +213,10 @@ fn fixes_its_layout() -> Result<String, String> {
         let mut command = Command::new(me);
         command.args(["--child", "addresses", "0", "random:2", "-"]);
         // SAFETY: `personality` is async-signal-safe.
-        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || Ok(drop(libc::personality(0)))) };
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::personality(0);
+            Ok(())
+        }) };
         let o = command.output().expect("spawn");
         if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(describe(&o)) }
     };
@@ -668,7 +676,9 @@ fn yield_spin() -> String {
     });
     setter.join().unwrap();
     spinner.join().unwrap();
-    format!("{}", turns.load(Ordering::Relaxed))
+    let turns = turns.load(Ordering::Relaxed);
+    assert!(turns < 5_000, "the spinner kept the processor for {turns} yields");
+    format!("{turns}")
 }
 
 /// A thread that polls through hooked calls that are not yields.
@@ -688,6 +698,23 @@ fn silent_spin() -> String {
     setter.join().unwrap();
     spinner.join().unwrap();
     "done".into()
+}
+
+/// A chain of threads, each made and waited for by one that never stops, does not keep a sleeper from running once it wakes.
+fn behind_a_chain() -> String {
+    let flag = Arc::new(AtomicBool::new(false));
+    let f = Arc::clone(&flag);
+    let chain = std::thread::spawn(move || {
+        let mut made = 0u32;
+        while !f.load(Ordering::Relaxed) {
+            std::thread::spawn(step).join().unwrap();
+            made += 1;
+        }
+        made
+    });
+    std::thread::sleep(Duration::from_millis(1));
+    flag.store(true, Ordering::Relaxed);
+    format!("{}", chain.join().unwrap())
 }
 
 fn many_threads() -> String {
