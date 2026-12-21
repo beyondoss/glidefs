@@ -20,9 +20,43 @@ gettid : hooked
 syscall : hooked
 epoll_wait : hooked
 write : hooked
+# the file calls (`hooks_fs`)
+open : hooked
+open64 : hooked
+openat : hooked
+openat64 : hooked
+close : hooked
+closedir : hooked
+dup : hooked
+dup2 : hooked
+fcntl : hooked
+flock : hooked
+ioctl : hooked
+mmap : hooked
+mmap64 : hooked
+pwrite64 : hooked
+writev : hooked
+ftruncate : hooked
+ftruncate64 : hooked
+fallocate : hooked
+fsync : hooked
+fdatasync : hooked
+statvfs : hooked
+statvfs64 : hooked
+rename : hooked
+renameat : hooked
+renameat2 : hooked
+link : hooked
+linkat : hooked
+unlink : hooked
+unlinkat : hooked
+rmdir : hooked
+mkdir : hooked
+mkdirat : hooked
 
 exit : refused
 _exit : refused
+kill : refused
 fork : refused
 execvp : refused
 posix_spawnp : refused
@@ -80,6 +114,7 @@ __xpg_strerror_r : harmless a table lookup
 abort : harmless ends the process, visibly
 dl_iterate_phdr : harmless the loaded objects, the same in every run
 dlsym : harmless how the hooks find libc's own functions; std looks up only functions it has no import for
+personality : harmless how a run fixes its address layout, before it starts
 environ : harmless the same environment in every run
 getenv : harmless the same environment in every run
 getauxval : harmless facts about the machine
@@ -123,8 +158,6 @@ calloc : harmless as malloc
 realloc : harmless as malloc
 free : harmless as malloc
 posix_memalign : harmless as malloc
-mmap : harmless the address layout is fixed
-mmap64 : harmless as mmap
 munmap : harmless as mmap
 mprotect : harmless as mmap
 madvise : harmless advice about pages
@@ -142,54 +175,27 @@ epoll_create1 : harmless does not wait
 epoll_ctl : harmless does not wait; only the runtime's own wakers are registered, and they become ready by `write`
 eventfd : harmless does not wait
 socketpair : harmless does not wait; `send` and `recv` on it are refused
-close : harmless does not wait
-dup : harmless does not wait
-dup2 : harmless does not wait
-fcntl : harmless GlideFS takes no waiting lock through it
-ioctl : harmless terminal and device queries; no device is simulated
 isatty : harmless the same in every run of one command
 read : harmless a regular file or a non-blocking descriptor
-writev : harmless files and standard streams; no waker is written this way
 
-# files: real ones, under the run's own directories. Their times, inode numbers and free space are the real machine's and differ from run to run;
-# the disk layer answers for what the code does with them.
-flock : harmless GlideFS locks with LOCK_NB only
-closedir : harmless a file operation
+# files that only read: they change nothing a disk must record. Times and inode numbers are the real machine's and differ from run to run.
 dirfd : harmless a file operation
-fallocate : harmless a file operation
-fdatasync : harmless a file operation
 fdopendir : harmless a file operation
 fstat : harmless a file operation
 fstat64 : harmless a file operation
-fsync : harmless a file operation
-ftruncate : harmless a file operation
-ftruncate64 : harmless a file operation
 getcwd : harmless the same in every run of one command
-linkat : harmless a file operation
 lseek64 : harmless a file operation
 lstat64 : harmless a file operation
-mkdir : harmless a file operation
-open : harmless a file operation
-open64 : harmless a file operation
-openat64 : harmless a file operation
 opendir : harmless a file operation
 pread64 : harmless a file operation
-pwrite64 : harmless a file operation
 readdir64 : harmless a file operation
 readlink : harmless a file operation
 realpath : harmless a file operation
-rename : harmless a file operation
 stat64 : harmless a file operation
 statx : harmless a file operation
-unlink : harmless a file operation
-unlinkat : harmless a file operation
 
 # instructions that reach the kernel or the hardware without libc
 syscall in simos::raw::syscall : harmless the simulator's own way to the kernel
-syscall in rustix::backend::arch::asm::syscall2 : harmless rustix's file calls only (see the rustix modules below)
-syscall in rustix::backend::arch::asm::syscall3_readonly : harmless as syscall2
-syscall in rustix::backend::arch::asm::syscall4_readonly : harmless as syscall2
-syscall in rustix::backend::arch::asm::syscall5_readonly : harmless as syscall2
 rdtsc in core::core_arch::x86::rdtsc::_rdtsc : harmless see its callers below
 rdtsc call in fastant::tsc_now::tsc : harmless foyer's clock for disk throttling; no throttle is configured, so what it reads is never used
 rdtsc in fastant::tsc_now::tsc : harmless as its call
@@ -199,8 +205,9 @@ rdtsc in OPENSSL_instrument_bus2 : harmless as OPENSSL_rdtsc
 rdrand in OPENSSL_ia32_rdrand_bytes : harmless OpenSSL seeds from getrandom, not from the processor
 rdseed in OPENSSL_ia32_rdseed_bytes : harmless as rdrand
 
-# rustix reaches the kernel by itself: its modules in the binary, none of which may sleep, read a clock or start anything
-rustix backend : harmless the syscall layer under the others
+# rustix, built with `use-libc`, goes through libc; its modules in the binary, none of which may sleep, read a clock or start anything
+rustix backend : harmless the layer over libc under the others
+rustix weak : harmless looks up optional libc functions
 rustix path : harmless path arguments
 rustix fs : harmless file calls (foyer's free space, tempfile)
 rustix io : harmless error numbers

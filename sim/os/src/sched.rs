@@ -87,6 +87,11 @@ pub enum Event {
     FutexWake = 10,
     Spawn = 11,
     Write = 12,
+    Open = 20,
+    Data = 21,
+    Name = 22,
+    Sync = 23,
+    Lock = 24,
 }
 
 struct Thread {
@@ -139,10 +144,8 @@ const FAIR: u64 = 10_000;
 impl Pct {
     fn new(depth: u32, rng: &mut Rng) -> Self {
         // PCT draws change points uniformly over the run's length, which nobody knows: a random power of two first covers any length.
-        let mut changes: Vec<_> = (1..depth).map(|i| {
-            let horizon = 1usize << (1 + rng.below(16));
-            (1 + rng.below(horizon) as u64, i64::from(depth - i))
-        }).collect();
+        let horizon = 1usize << (1 + rng.below(16));
+        let mut changes: Vec<_> = (1..depth).map(|i| (1 + rng.below(horizon) as u64, i64::from(depth - i))).collect();
         changes.sort_unstable_by(|a, b| b.cmp(a));
         Self { depth, steps: 0, changes, floor: 0, ceiling: 1 << 62, fair_at: FAIR }
     }
@@ -182,7 +185,6 @@ struct Sim {
     stalled: Vec<Proc>,
     ready: Vec<usize>,
     trace: Option<Trace>,
-    on_kill: Vec<fn(Proc)>,
     /// A thread that has passed the baton on and is still exiting.
     leaving: Option<i64>,
 }
@@ -315,6 +317,11 @@ impl Sim {
 impl Ctx {
     pub fn now(&self) -> u64 {
         sim().now
+    }
+
+    /// The process of the running thread.
+    pub fn proc(&self) -> Proc {
+        sim().threads[self.me].proc
     }
 
     pub fn monotonic(&mut self) -> u64 {
@@ -567,7 +574,6 @@ pub fn start(config: Config) {
         stalled: Vec::new(),
         ready: Vec::with_capacity(256),
         trace,
-        on_kill: Vec::new(),
         leaving: None,
     });
     HOLDER.store(raw::tid(), Ordering::Relaxed);
@@ -638,19 +644,11 @@ pub fn kill(proc: Proc) {
         if let Some(&i) = orphaned {
             s.verdict(EXIT_HANG, &format!("thread {i} joins a thread of killed {proc:?}: a killed process is never reaped by another"));
         }
-        // Still inside: no thread runs between the death and what it releases, and the hooks' own calls go to the real kernel.
-        for i in 0..s.on_kill.len() {
-            (sim().on_kill[i])(proc);
-        }
-        if sim().threads[c.me].proc == proc {
+        if s.threads[c.me].proc == proc {
             c.reschedule();
         }
     })
     .expect("inside a simulation");
-}
-
-pub fn on_kill(f: fn(Proc)) {
-    enter(|_| sim().on_kill.push(f)).expect("inside a simulation");
 }
 
 pub fn stall(proc: Proc) {

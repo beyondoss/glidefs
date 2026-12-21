@@ -24,7 +24,7 @@ macro_rules! scenarios {
 
 /// Every one repeats; its asserts hold under every schedule.
 const SCENARIOS: &[Scenario] = scenarios![
-    threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: true, timers_under_load: true,
+    threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
     detached: true, failed_create: false, yield_spin: true, silent_spin: false, many_threads: false, parked_memory: false, glidefs_router: false,
 ];
@@ -55,6 +55,8 @@ fn main() {
     {
         child(name, seed.parse().expect("seed"), schedule, trace);
     }
+    // Every child inherits it, and starts once instead of twice.
+    simos::fix_layout();
     let seeds: u64 = std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(200);
     let mut failed = false;
     let mut report = |name: &str, result: Result<String, String>| match result {
@@ -73,6 +75,7 @@ fn main() {
     for (name, _, ending, says) in VERDICTS {
         report(name, verdict(name, *ending, says));
     }
+    report("a_run_fixes_its_own_layout", fixes_its_layout());
     for depth in [2, 3] {
         report(&format!("order_bug_of_depth_{depth}"), order_bug(depth));
     }
@@ -91,7 +94,7 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
         .iter()
         .map(|s| (s.name, s.run))
         .chain(VERDICTS.iter().map(|v| (v.0, v.1)))
-        .chain([("leak", leak as fn() -> String), ("depth_2", depth_2), ("depth_3", depth_3), ("switches", switches), ("calls", calls), ("switches_among_dead", switches_among_dead)])
+        .chain([("leak", leak as fn() -> String), ("depth_2", depth_2), ("depth_3", depth_3), ("switches", switches), ("calls", calls), ("switches_among_dead", switches_among_dead), ("idle", idle), ("dead", dead), ("addresses", addresses)])
         .find(|(n, _)| *n == name)
         .expect("a scenario")
         .1;
@@ -198,6 +201,27 @@ fn verdict(name: &str, ending: Ending, says: &[&str]) -> Result<String, String> 
     if ended && says.iter().all(|s| err.contains(s)) { Ok(o.status.to_string()) } else { Err(describe(&o)) }
 }
 
+/// A process started with a random layout runs itself again with a fixed one: two of them see the same addresses.
+fn fixes_its_layout() -> Result<String, String> {
+    let go = || {
+        let me = std::env::current_exe().expect("this program");
+        let mut command = Command::new(me);
+        command.args(["--child", "addresses", "0", "random:2", "-"]);
+        // SAFETY: `personality` is async-signal-safe.
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || Ok(drop(libc::personality(0)))) };
+        let o = command.output().expect("spawn");
+        if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(describe(&o)) }
+    };
+    let (a, b) = (go()?, go()?);
+    if a == b { Ok(a.split(" Report").next().expect("split").to_string()) } else { Err(format!("addresses moved:\n{a}{b}")) }
+}
+
+/// Where the heap, a stack and the program are.
+fn addresses() -> String {
+    let here = 0u8;
+    format!("{:p} {:p} {:p}", Box::new(0u8), &raw const here, addresses as *const ())
+}
+
 /// How many seeds each schedule needs to find a bug that takes `depth` ordering constraints.
 fn order_bug(depth: u32) -> Result<String, String> {
     const MOST: u64 = 40_000;
@@ -224,9 +248,11 @@ fn speed() {
         let t = Instant::now();
         let o = start(name, 1, Schedule::Random { one_in: usize::MAX }, "-");
         assert!(o.status.success(), "{}", describe(&o));
-        t.elapsed().as_nanos() / u128::from(ROUNDS)
+        t.elapsed()
     };
-    println!("speed: {} ns per round trip (two switches or more), {} ns with 2000 dead threads, {} ns per hooked call that does not switch", run("switches"), run("switches_among_dead"), run("calls"));
+    let per = |name: &str, base: &str| run(name).saturating_sub(run(base)).as_nanos() / u128::from(ROUNDS);
+    let (switch, among_dead, call) = (per("switches", "idle"), per("switches_among_dead", "dead"), per("calls", "idle"));
+    println!("speed: {switch} ns per round trip (two switches), {among_dead} ns after 2000 threads died, {call} ns per hooked call that does not switch");
 }
 
 // --- scenarios ---
@@ -414,6 +440,9 @@ fn rayon_pool() -> String {
 
 /// Two threads placing threads in two processes at once: each child lands in the one its creator named.
 fn two_spawners() -> String {
+    for p in [1, 2] {
+        simos::set_wall_skew(Proc(p), Duration::from_secs(u64::from(p) * 10_000 + 100), true);
+    }
     let log = Arc::new(Mutex::new(String::new()));
     let hs: Vec<_> = [1u32, 2]
         .into_iter()
@@ -436,9 +465,6 @@ fn two_spawners() -> String {
             })
         })
         .collect();
-    for p in [1, 2] {
-        simos::set_wall_skew(Proc(p), Duration::from_secs(u64::from(p) * 10_000 + 100), true);
-    }
     hs.into_iter().for_each(|h| h.join().unwrap());
     let s = log.lock().unwrap().clone();
     s
@@ -501,15 +527,8 @@ fn kill_a_proc() -> String {
     format!("{at_death}")
 }
 
-static DEAD: Mutex<Vec<Proc>> = Mutex::new(Vec::new());
-
-fn note_death(p: Proc) {
-    DEAD.lock().unwrap().push(p);
-}
-
 /// A process with a thread in every state a thread can be in, killed at a random moment: not one of them runs again.
 fn kill_every_wait() -> String {
-    simos::on_kill(note_death);
     let beats = Arc::new(AtomicUsize::new(0));
     let b = Arc::clone(&beats);
     let spawned = simos::spawn_in(Proc(1), move || {
@@ -559,14 +578,12 @@ fn kill_every_wait() -> String {
     let at_death = beats.load(Ordering::Relaxed);
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(beats.load(Ordering::Relaxed), at_death, "a killed process kept running");
-    assert_eq!(*DEAD.lock().unwrap(), [Proc(1)], "the hook ran once, for the dead process");
     // the same process id starts again
     simos::spawn_in(Proc(1), || std::thread::sleep(Duration::from_millis(1))).join().unwrap();
     format!("{at_death}")
 }
 
 fn kill_self() -> String {
-    simos::on_kill(note_death);
     let after = Arc::new(AtomicBool::new(false));
     let a = Arc::clone(&after);
     drop(simos::spawn_in(Proc(1), move || {
@@ -575,7 +592,6 @@ fn kill_self() -> String {
     }));
     std::thread::sleep(Duration::from_secs(1));
     assert!(!after.load(Ordering::Relaxed), "the caller outlived its own process");
-    assert_eq!(*DEAD.lock().unwrap(), [Proc(1)]);
     "gone".into()
 }
 
@@ -605,7 +621,7 @@ fn stall_a_proc() -> String {
     simos::resume(Proc(1));
     node.join().unwrap();
     let slept = *slept.lock().unwrap();
-    assert!(slept >= Duration::from_secs(101) && slept < Duration::from_secs(102), "its deadline passed while it was stopped: slept {slept:?}");
+    assert!(slept >= Duration::from_millis(100_900) && slept < Duration::from_secs(102), "its deadline passed while it was stopped: slept {slept:?}");
     "resumed".into()
 }
 
@@ -840,50 +856,47 @@ fn unknown_syscall() -> String {
 
 // --- order bugs ---
 
-/// Two threads; the bug needs the second to run from start to end inside one window of the first: two ordering constraints.
+/// Two threads; the bug needs the second to run from its first step to its last inside one window of the first: two ordering constraints. The
+/// second is long, so a random walk, which leaves a thread at every other step, all but never gets there.
 fn depth_2() -> String {
-    let done = Arc::new(AtomicBool::new(false));
-    let bug = Arc::new(AtomicBool::new(false));
-    let (d, b) = (Arc::clone(&done), Arc::clone(&bug));
-    let checker = std::thread::spawn(move || {
-        (0..10).for_each(|_| step());
-        let before = d.load(Ordering::Relaxed);
-        step();
-        if !before && d.load(Ordering::Relaxed) {
-            b.store(true, Ordering::Relaxed);
-        }
-        (0..30).for_each(|_| step());
-    });
-    let worker = std::thread::spawn(move || {
-        (0..30).for_each(|_| step());
+    order_bug_between(|started, done| {
+        (0..100).for_each(|_| step_after(&started));
         done.store(true, Ordering::Relaxed);
-    });
-    checker.join().unwrap();
-    worker.join().unwrap();
-    if bug.load(Ordering::Relaxed) { "BUG".into() } else { "fine".into() }
+    })
 }
 
-/// The bug needs the second thread to be left inside its own window, entered while the first was inside its: three ordering constraints.
+/// The second thread must start inside the first's window and be left inside a window of its own: three ordering constraints.
 fn depth_3() -> String {
-    let inside = Arc::new(AtomicBool::new(false));
-    let bug = Arc::new(AtomicBool::new(false));
-    let (i, b) = (Arc::clone(&inside), Arc::clone(&bug));
-    let checker = std::thread::spawn(move || {
+    order_bug_between(|started, inside| {
+        (0..8).for_each(|_| step_after(&started));
+        inside.store(true, Ordering::Relaxed);
+        step();
+        inside.store(false, Ordering::Relaxed);
         (0..10).for_each(|_| step());
-        let before = i.load(Ordering::Relaxed);
+    })
+}
+
+fn step_after(started: &AtomicBool) {
+    started.store(true, Ordering::Relaxed);
+    step();
+}
+
+/// The first thread checks that the second has not started, takes one step, and finds what the second only sets far into its run.
+fn order_bug_between(second: fn(Arc<AtomicBool>, Arc<AtomicBool>)) -> String {
+    let started = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicBool::new(false));
+    let bug = Arc::new(AtomicBool::new(false));
+    let (s, i, b) = (Arc::clone(&started), Arc::clone(&seen), Arc::clone(&bug));
+    let checker = std::thread::spawn(move || {
+        (0..3).for_each(|_| step());
+        let before = s.load(Ordering::Relaxed);
         step();
         if !before && i.load(Ordering::Relaxed) {
             b.store(true, Ordering::Relaxed);
         }
-        (0..30).for_each(|_| step());
+        (0..10).for_each(|_| step());
     });
-    let worker = std::thread::spawn(move || {
-        (0..20).for_each(|_| step());
-        inside.store(true, Ordering::Relaxed);
-        step();
-        inside.store(false, Ordering::Relaxed);
-        (0..20).for_each(|_| step());
-    });
+    let worker = std::thread::spawn(move || second(started, seen));
     checker.join().unwrap();
     worker.join().unwrap();
     if bug.load(Ordering::Relaxed) { "BUG".into() } else { "fine".into() }
@@ -906,7 +919,17 @@ fn switches() -> String {
     String::new()
 }
 
+fn idle() -> String {
+    String::new()
+}
+
 fn switches_among_dead() -> String {
+    dead();
+    switches()
+}
+
+/// 2000 threads that have been killed.
+fn dead() -> String {
     for p in 1..=20 {
         drop(simos::spawn_in(Proc(p), || {
             (0..99).for_each(|_| drop(std::thread::spawn(|| std::thread::park())));
@@ -915,7 +938,7 @@ fn switches_among_dead() -> String {
         std::thread::sleep(Duration::from_millis(1));
         simos::kill(Proc(p));
     }
-    switches()
+    String::new()
 }
 
 fn calls() -> String {

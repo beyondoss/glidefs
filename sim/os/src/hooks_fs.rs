@@ -1,0 +1,650 @@
+//! libc's file calls: each is passed to the kernel and, on a mounted [`Disk`](crate::Disk), recorded.
+//!
+//! A change and a sync are preemption points before they take effect, so a kill can land between any two. A call here returns the kernel's answer
+//! (negative errno included), or `None` when no disk is concerned and the caller makes the call itself. A call on a tracked file that is not modelled
+//! aborts by name.
+//!
+//! These are the file symbols the binary imports (`nm -D`). `rustix` is built with `use-libc` so that `tempfile`'s renames and `fs4`'s locks are
+//! among them and not raw syscalls.
+#![allow(clippy::missing_safety_doc)]
+use crate::disk::{At, Change, DirChange, state};
+use crate::raw::{self, errno_result};
+use crate::sched::{Ctx, Event, Wait, enter};
+use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
+use std::ffi::{CStr, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+
+fn sys(n: i64, a: [i64; 6]) -> i64 {
+    // SAFETY: every caller passes on the arguments of the libc call it stands for, or its own live buffers.
+    unsafe { raw::syscall(n, a) }
+}
+
+fn refuse(what: &str) -> ! {
+    raw::complain(&format!("simos: {what} on a file of a simulated disk is not modelled\n"));
+    std::process::abort()
+}
+
+fn stat(dirfd: c_int, path: &CStr, flags: c_int) -> Option<libc::stat> {
+    // SAFETY: zero is a valid `stat`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let r = sys(libc::SYS_newfstatat, [i64::from(dirfd), path.as_ptr() as i64, &raw mut st as i64, i64::from(flags), 0, 0]);
+    (r == 0).then_some(st)
+}
+
+fn fstat(fd: c_int) -> libc::stat {
+    stat(fd, c"", libc::AT_EMPTY_PATH).expect("an open file has a status")
+}
+
+fn lseek(fd: c_int, off: u64, whence: c_int) -> i64 {
+    sys(libc::SYS_lseek, [i64::from(fd), off as i64, i64::from(whence), 0, 0, 0])
+}
+
+fn status_flags(fd: c_int) -> c_int {
+    sys(libc::SYS_fcntl, [i64::from(fd), i64::from(libc::F_GETFL), 0, 0, 0, 0]) as c_int
+}
+
+/// The last component of a path and the directory of a disk that holds it, if one does.
+fn parent<'a>(dirfd: c_int, path: &'a CStr) -> Option<(At, &'a OsStr)> {
+    let mut bytes = path.to_bytes();
+    while let [rest @ .., b'/'] = bytes {
+        bytes = rest;
+    }
+    let cut = bytes.iter().rposition(|b| *b == b'/').map_or(0, |i| i + 1);
+    let (dir, name) = bytes.split_at(cut);
+    if matches!(name, b"" | b"." | b"..") || state().dirs.is_empty() {
+        return None;
+    }
+    let dir = CString::new(if dir.is_empty() { b".".as_slice() } else { dir }).expect("a path holds no nul");
+    let st = stat(dirfd, &dir, 0)?;
+    let at = *state().dirs.get(&(st.st_dev, st.st_ino))?;
+    Some((at, OsStr::from_bytes(name)))
+}
+
+/// The tracked file or directory behind `fd`.
+fn tracked(fd: c_int) -> Option<At> {
+    state().fds.get(&fd).map(|o| o.at)
+}
+
+/// Run `f` if this thread is simulated and `fd` is on a disk.
+fn on_fd(fd: c_int, f: impl FnOnce(&mut Ctx, At) -> i64) -> Option<i64> {
+    enter(|c| Some(f(c, tracked(fd)?))).flatten()
+}
+
+fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    let open = || sys(libc::SYS_openat, [i64::from(dirfd), path as i64, i64::from(flags), i64::from(mode), 0, 0]);
+    // SAFETY: the caller's C string, as libc's contract.
+    let name = unsafe { CStr::from_ptr(path) };
+    let r = enter(|c| {
+        if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 && parent(dirfd, name).is_some() {
+            c.preempt(Event::Open, flags as u64);
+        }
+        // An `O_TMPFILE` file has no name to survive with, and naming it later is refused: nothing to record.
+        let entry = parent(dirfd, name).filter(|_| flags & libc::O_TMPFILE != libc::O_TMPFILE);
+        if entry.is_some() && flags & libc::O_DSYNC != 0 {
+            refuse("open with O_SYNC or O_DSYNC");
+        }
+        let fd = open();
+        if fd < 0 || state().dirs.is_empty() {
+            return fd;
+        }
+        let st = fstat(fd as c_int);
+        let mut s = state();
+        s.fds.remove(&(fd as c_int));
+        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            if let Some(&at) = s.dirs.get(&(st.st_dev, st.st_ino)) {
+                s.open(fd as c_int, at);
+            }
+        } else if let Some((dir, name)) = entry {
+            let at = match s.lookup(dir, name) {
+                Some(at) => {
+                    if flags & libc::O_TRUNC != 0 {
+                        s.file_change(at, Change::Resize(0));
+                    }
+                    at
+                }
+                None => {
+                    let node = s.new_file(dir.disk);
+                    s.dir_change(dir.disk, DirChange::Set { dir: dir.node, name: name.to_owned(), node });
+                    At { disk: dir.disk, node }
+                }
+            };
+            s.open(fd as c_int, at);
+        }
+        fd
+    });
+    errno_result(r.unwrap_or_else(open)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_at(libc::AT_FDCWD, path, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn open64(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_at(libc::AT_FDCWD, path, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn openat(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_at(dirfd, path, flags, mode)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn openat64(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    open_at(dirfd, path, flags, mode)
+}
+
+// --- descriptors ---
+
+/// libc's own function, for the two calls that are not one syscall.
+fn next(name: &CStr) -> *mut c_void {
+    // SAFETY: a C string.
+    let p = unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) };
+    assert!(!p.is_null(), "libc has no {name:?}");
+    p
+}
+
+fn forget(fd: c_int) {
+    enter(|_| state().close(fd));
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn close(fd: c_int) -> c_int {
+    forget(fd);
+    errno_result(sys(libc::SYS_close, [i64::from(fd), 0, 0, 0, 0, 0])) as c_int
+}
+
+/// glibc closes a directory stream's descriptor without calling `close`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn closedir(dir: *mut libc::DIR) -> c_int {
+    type Closedir = unsafe extern "C" fn(*mut libc::DIR) -> c_int;
+    static REAL: std::sync::OnceLock<Closedir> = std::sync::OnceLock::new();
+    let real = REAL.get_or_init(|| {
+        // SAFETY: libc exports the name with this signature.
+        unsafe { std::mem::transmute::<*mut c_void, Closedir>(next(c"closedir")) }
+    });
+    // SAFETY: the caller's stream, as libc's contract.
+    unsafe {
+        forget(libc::dirfd(dir));
+        real(dir)
+    }
+}
+
+fn duplicated(old: c_int, new: i64) -> i64 {
+    if new >= 0 {
+        enter(|_| state().duplicate(old, new as c_int));
+    }
+    new
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dup(fd: c_int) -> c_int {
+    errno_result(duplicated(fd, sys(libc::SYS_dup, [i64::from(fd), 0, 0, 0, 0, 0]))) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn dup2(old: c_int, new: c_int) -> c_int {
+    let r = sys(libc::SYS_dup2, [i64::from(old), i64::from(new), 0, 0, 0, 0]);
+    errno_result(if old == new { r } else { duplicated(old, r) }) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: i64) -> c_int {
+    let locks = [libc::F_SETLK, libc::F_SETLKW, libc::F_GETLK, libc::F_OFD_SETLK, libc::F_OFD_SETLKW, libc::F_OFD_GETLK];
+    if locks.contains(&cmd) && enter(|_| tracked(fd)).flatten().is_some() {
+        refuse("an fcntl lock");
+    }
+    let mut r = sys(libc::SYS_fcntl, [i64::from(fd), i64::from(cmd), arg, 0, 0, 0]);
+    if matches!(cmd, libc::F_DUPFD | libc::F_DUPFD_CLOEXEC) {
+        r = duplicated(fd, r);
+    }
+    errno_result(r) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
+    let r = enter(|c| {
+        tracked(fd)?;
+        c.preempt(Event::Lock, op as u64);
+        let proc = c.proc();
+        let lock = match op & !libc::LOCK_NB {
+            libc::LOCK_SH => Some(false),
+            libc::LOCK_EX => Some(true),
+            _ => None,
+        };
+        let mut s = state();
+        let o = *s.fds.get(&fd)?;
+        Some(match s.flock(o, lock, proc) {
+            true => 0,
+            false if op & libc::LOCK_NB != 0 => i64::from(-libc::EWOULDBLOCK),
+            false => refuse("a blocking flock that must wait"),
+        })
+    })
+    .flatten();
+    errno_result(r.unwrap_or_else(|| sys(libc::SYS_flock, [i64::from(fd), i64::from(op), 0, 0, 0, 0]))) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ioctl(fd: c_int, request: libc::c_ulong, arg: i64) -> c_int {
+    if !matches!(request, libc::FIOCLEX | libc::FIONCLEX | libc::FIONBIO) && enter(|_| tracked(fd)).flatten().is_some() {
+        refuse("an ioctl");
+    }
+    errno_result(sys(libc::SYS_ioctl, [i64::from(fd), request as i64, arg, 0, 0, 0])) as c_int
+}
+
+/// A shared writable mapping changes a file with no call to see.
+unsafe fn map(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: off_t) -> *mut c_void {
+    let shared = fd >= 0 && flags & libc::MAP_SHARED != 0;
+    if shared && enter(|_| tracked(fd)).flatten().is_some() && status_flags(fd) & libc::O_ACCMODE != libc::O_RDONLY {
+        refuse("a shared mapping of a writable descriptor");
+    }
+    errno_result(sys(libc::SYS_mmap, [addr as i64, len as i64, i64::from(prot), i64::from(flags), i64::from(fd), off])) as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mmap(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: off_t) -> *mut c_void {
+    // SAFETY: the caller's arguments, unchanged.
+    unsafe { map(addr, len, prot, flags, fd, off) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mmap64(addr: *mut c_void, len: size_t, prot: c_int, flags: c_int, fd: c_int, off: off_t) -> *mut c_void {
+    // SAFETY: the caller's arguments, unchanged.
+    unsafe { map(addr, len, prot, flags, fd, off) }
+}
+
+// --- data ---
+
+/// Whether writing `from..to` needs a block the file does not have.
+fn allocates(fd: c_int, from: u64, to: u64) -> bool {
+    let was = lseek(fd, 0, libc::SEEK_CUR);
+    let hole = lseek(fd, from, libc::SEEK_HOLE);
+    lseek(fd, was as u64, libc::SEEK_SET);
+    // `ENXIO`: `from` is at or past the end.
+    hole < 0 || (hole as u64) < to
+}
+
+/// # Safety
+/// `at` holds `len` live bytes, unless `len` is 0.
+unsafe fn bytes<'a>(at: *const c_void, len: size_t) -> &'a [u8] {
+    // SAFETY: the caller's.
+    if len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(at.cast(), len) } }
+}
+
+/// A write of `parts`, at `off` or at the descriptor's position.
+fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce() -> i64) -> Option<i64> {
+    on_fd(fd, |c, at| {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        c.preempt(Event::Data, len as u64);
+        // `pwrite(2)`, BUGS: on a descriptor opened with O_APPEND, Linux appends whatever the offset.
+        let append = status_flags(fd) & libc::O_APPEND != 0;
+        if state().is_full(at.disk) {
+            let from = match off {
+                _ if append => fstat(fd).st_size as u64,
+                Some(off) => off,
+                None => lseek(fd, 0, libc::SEEK_CUR) as u64,
+            };
+            if len > 0 && allocates(fd, from, from + len as u64) {
+                return i64::from(-libc::ENOSPC);
+            }
+        }
+        let n = call();
+        if n > 0 {
+            let start = match off {
+                _ if append => fstat(fd).st_size as u64 - n as u64,
+                Some(off) => off,
+                None => lseek(fd, 0, libc::SEEK_CUR) as u64 - n as u64,
+            };
+            let mut data = Vec::with_capacity(n as usize);
+            for p in parts {
+                data.extend_from_slice(&p[..p.len().min(n as usize - data.len())]);
+            }
+            state().file_change(at, Change::Write { off: start, data: data.into_boxed_slice() });
+        }
+        n
+    })
+}
+
+/// `write(2)` on a tracked file; the hook itself is in [`crate::hooks`], which wakes pollers for every other descriptor.
+pub(crate) unsafe fn write(fd: c_int, buf: *const c_void, len: size_t) -> Option<i64> {
+    // SAFETY: the caller's buffer, as libc's contract.
+    let part = unsafe { bytes(buf, len) };
+    write_parts(fd, &[part], None, || sys(libc::SYS_write, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, len: size_t, off: off_t) -> ssize_t {
+    let call = || sys(libc::SYS_pwrite64, [i64::from(fd), buf as i64, len as i64, off, 0, 0]);
+    // SAFETY: the caller's buffer, as libc's contract.
+    let part = unsafe { bytes(buf, len) };
+    errno_result(write_parts(fd, &[part], Some(off as u64), call).unwrap_or_else(call)) as ssize_t
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
+    let call = || sys(libc::SYS_writev, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]);
+    // SAFETY: the caller's `n` vectors, each a live buffer, as libc's contract.
+    let parts: Vec<&[u8]> = unsafe { std::slice::from_raw_parts(iov, n as usize).iter().map(|v| bytes(v.iov_base, v.iov_len)).collect() };
+    errno_result(write_parts(fd, &parts, None, call).unwrap_or_else(call)) as ssize_t
+}
+
+fn truncate_fd(fd: c_int, len: off_t) -> c_int {
+    let call = || sys(libc::SYS_ftruncate, [i64::from(fd), len, 0, 0, 0, 0]);
+    let r = on_fd(fd, |c, at| {
+        c.preempt(Event::Data, len as u64);
+        let r = call();
+        if r == 0 {
+            state().file_change(at, Change::Resize(len as u64));
+        }
+        r
+    });
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ftruncate(fd: c_int, len: off_t) -> c_int {
+    truncate_fd(fd, len)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ftruncate64(fd: c_int, len: off_t) -> c_int {
+    truncate_fd(fd, len)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, off: off_t, len: off_t) -> c_int {
+    let call = || sys(libc::SYS_fallocate, [i64::from(fd), i64::from(mode), off, len, 0, 0]);
+    let r = on_fd(fd, |c, at| {
+        c.preempt(Event::Data, len as u64);
+        let punch = mode == libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+        let zero = mode & !libc::FALLOC_FL_KEEP_SIZE == libc::FALLOC_FL_ZERO_RANGE;
+        if !(punch || zero || mode & !libc::FALLOC_FL_KEEP_SIZE == 0) {
+            refuse("this fallocate mode");
+        }
+        let (from, to) = (off as u64, (off + len) as u64);
+        if !punch && state().is_full(at.disk) && allocates(fd, from, to) {
+            return i64::from(-libc::ENOSPC);
+        }
+        let r = call();
+        if r == 0 {
+            let grow = mode & libc::FALLOC_FL_KEEP_SIZE == 0;
+            if punch || zero {
+                state().file_change(at, Change::Zero { off: from, len: to - from, grow });
+            } else if grow {
+                state().file_change(at, Change::Extend(to));
+            }
+        }
+        r
+    });
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+// --- syncs ---
+
+fn sync(n: i64, fd: c_int) -> c_int {
+    let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
+    let r = on_fd(fd, |c, at| {
+        c.preempt(Event::Sync, n as u64);
+        let (covers, takes, fails) = state().sync_begins(at.disk);
+        let until = c.now() + takes;
+        c.block(Wait::Sleep, Some(until));
+        state().sync_ends(at, covers, fails);
+        if fails { i64::from(-libc::EIO) } else { 0 }
+    });
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fsync(fd: c_int) -> c_int {
+    sync(libc::SYS_fsync, fd)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
+    sync(libc::SYS_fdatasync, fd)
+}
+
+/// The space of a disk, not of the machine underneath: all free, or none.
+unsafe fn space(path: *const c_char, out: *mut libc::statvfs) -> c_int {
+    // SAFETY: the caller's C string, as libc's contract.
+    let name = unsafe { CStr::from_ptr(path) };
+    let full = enter(|_| {
+        let st = stat(libc::AT_FDCWD, name, 0)?;
+        let s = state();
+        let at = s.dirs.get(&(st.st_dev, st.st_ino))?;
+        Some(s.is_full(at.disk))
+    })
+    .flatten();
+    static REAL: std::sync::OnceLock<Statvfs> = std::sync::OnceLock::new();
+    let real = REAL.get_or_init(|| {
+        // SAFETY: libc exports the name with this signature.
+        unsafe { std::mem::transmute::<*mut c_void, Statvfs>(next(c"statvfs64")) }
+    });
+    // SAFETY: the caller's arguments, unchanged.
+    let r = unsafe { real(path, out) };
+    if r == 0
+        && let Some(full) = full
+    {
+        // SAFETY: filled by the successful call.
+        let out = unsafe { &mut *out };
+        let free = if full { 0 } else { BLOCKS };
+        (out.f_bsize, out.f_frsize, out.f_blocks, out.f_bfree, out.f_bavail) = (4096, 4096, BLOCKS, free, free);
+        (out.f_files, out.f_ffree, out.f_favail) = (BLOCKS, free, free);
+    }
+    r
+}
+
+/// 128 GiB of 4 KiB blocks.
+const BLOCKS: u64 = 1 << 25;
+type Statvfs = unsafe extern "C" fn(*const c_char, *mut libc::statvfs) -> c_int;
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn statvfs(path: *const c_char, out: *mut libc::statvfs) -> c_int {
+    // SAFETY: the caller's arguments, unchanged.
+    unsafe { space(path, out) }
+}
+
+/// The same struct as `statvfs` on x86_64.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn statvfs64(path: *const c_char, out: *mut libc::statvfs) -> c_int {
+    // SAFETY: the caller's arguments, unchanged.
+    unsafe { space(path, out) }
+}
+
+// --- names ---
+
+fn rename_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int {
+    let call = || sys(libc::SYS_renameat2, [i64::from(from_dir), from as i64, i64::from(to_dir), to as i64, i64::from(flags), 0]);
+    // SAFETY: the caller's C strings, as libc's contract.
+    let (from_path, to_path) = unsafe { (CStr::from_ptr(from), CStr::from_ptr(to)) };
+    let r = enter(|c| {
+        if parent(from_dir, from_path).is_none() && parent(to_dir, to_path).is_none() {
+            return None;
+        }
+        c.preempt(Event::Name, u64::from(flags));
+        let (Some((a, a_name)), Some((b, b_name))) = (parent(from_dir, from_path), parent(to_dir, to_path)) else {
+            refuse("a rename into or out of the disk")
+        };
+        if a.disk != b.disk || flags & !libc::RENAME_NOREPLACE != 0 {
+            refuse("a rename between disks or an exchange");
+        }
+        let replaced = stat(to_dir, to_path, libc::AT_SYMLINK_NOFOLLOW);
+        let r = call();
+        if r == 0 {
+            let mut s = state();
+            let (moved, there) = (s.lookup(a, a_name), s.lookup(b, b_name));
+            // `rename(2)`: two names of one file are both left as they are.
+            if moved != there {
+                if let Some(old) = replaced.filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR) {
+                    s.dirs.remove(&(old.st_dev, old.st_ino));
+                }
+                s.dir_change(a.disk, DirChange::Move { dir: a.node, name: a_name.to_owned(), to: b.node, to_name: b_name.to_owned() });
+            }
+        }
+        Some(r)
+    })
+    .flatten();
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+    rename_at(libc::AT_FDCWD, from, libc::AT_FDCWD, to, 0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn renameat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char) -> c_int {
+    rename_at(from_dir, from, to_dir, to, 0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn renameat2(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int {
+    rename_at(from_dir, from, to_dir, to, flags)
+}
+
+fn link_at(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int {
+    let call = || sys(libc::SYS_linkat, [i64::from(from_dir), from as i64, i64::from(to_dir), to as i64, i64::from(flags), 0]);
+    // SAFETY: the caller's C strings, as libc's contract.
+    let (from_path, to_path) = unsafe { (CStr::from_ptr(from), CStr::from_ptr(to)) };
+    let r = enter(|c| {
+        if parent(from_dir, from_path).is_none() && parent(to_dir, to_path).is_none() {
+            return None;
+        }
+        c.preempt(Event::Name, flags as u64);
+        let (Some((a, a_name)), Some((b, b_name))) = (parent(from_dir, from_path), parent(to_dir, to_path)) else {
+            refuse("a link into or out of the disk")
+        };
+        if a.disk != b.disk || flags != 0 {
+            refuse("a link between disks or through a symlink");
+        }
+        let r = call();
+        if r == 0 {
+            let mut s = state();
+            let node = s.lookup(a, a_name).expect("what was linked exists").node;
+            s.dir_change(b.disk, DirChange::Set { dir: b.node, name: b_name.to_owned(), node });
+        }
+        Some(r)
+    })
+    .flatten();
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn link(from: *const c_char, to: *const c_char) -> c_int {
+    link_at(libc::AT_FDCWD, from, libc::AT_FDCWD, to, 0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int {
+    link_at(from_dir, from, to_dir, to, flags)
+}
+
+fn unlink_at(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    let call = || sys(libc::SYS_unlinkat, [i64::from(dirfd), path as i64, i64::from(flags), 0, 0, 0]);
+    // SAFETY: the caller's C string, as libc's contract.
+    let name = unsafe { CStr::from_ptr(path) };
+    let r = enter(|c| {
+        if parent(dirfd, name).is_some() {
+            c.preempt(Event::Name, flags as u64);
+        }
+        let entry = parent(dirfd, name);
+        let dir = (flags & libc::AT_REMOVEDIR != 0).then(|| stat(dirfd, name, libc::AT_SYMLINK_NOFOLLOW)).flatten();
+        let r = call();
+        if r == 0 {
+            let mut s = state();
+            // A removed directory's inode may be reused: a disk's root included.
+            if let Some(st) = dir {
+                s.dirs.remove(&(st.st_dev, st.st_ino));
+            }
+            if let Some((at, name)) = entry {
+                s.dir_change(at.disk, DirChange::Remove { dir: at.node, name: name.to_owned() });
+            }
+        }
+        r
+    });
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+    unlink_at(libc::AT_FDCWD, path, 0)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    unlink_at(dirfd, path, flags)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+    unlink_at(libc::AT_FDCWD, path, libc::AT_REMOVEDIR)
+}
+
+fn mkdir_at(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    let call = || sys(libc::SYS_mkdirat, [i64::from(dirfd), path as i64, i64::from(mode), 0, 0, 0]);
+    // SAFETY: the caller's C string, as libc's contract.
+    let name = unsafe { CStr::from_ptr(path) };
+    let r = enter(|c| {
+        parent(dirfd, name)?;
+        c.preempt(Event::Name, u64::from(mode));
+        let entry = parent(dirfd, name);
+        let r = call();
+        if r == 0
+            && let Some((at, entry_name)) = entry
+        {
+            let st = stat(dirfd, name, 0).expect("the directory just made");
+            let mut s = state();
+            let node = s.new_dir(at.disk);
+            s.dirs.insert((st.st_dev, st.st_ino), At { disk: at.disk, node });
+            s.dir_change(at.disk, DirChange::Set { dir: at.node, name: entry_name.to_owned(), node });
+        }
+        Some(r)
+    })
+    .flatten();
+    errno_result(r.unwrap_or_else(call)) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
+    mkdir_at(libc::AT_FDCWD, path, mode)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn mkdirat(dirfd: c_int, path: *const c_char, mode: mode_t) -> c_int {
+    mkdir_at(dirfd, path, mode)
+}
+
+/// What `std` and `rustix` reach through `syscall(2)`; `None` leaves the call to [`crate::hooks`].
+pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
+    let written = match n {
+        libc::SYS_renameat2 => return Some(rename_at(a[0] as c_int, a[1] as *const c_char, a[2] as c_int, a[3] as *const c_char, a[4] as c_uint)),
+        libc::SYS_copy_file_range | libc::SYS_splice => a[2],
+        libc::SYS_sendfile => a[0],
+        _ => return None,
+    };
+    if enter(|_| tracked(written as c_int)).flatten().is_some() {
+        refuse("copy_file_range, splice or sendfile");
+    }
+    None
+}
+
+pub(crate) fn assert_linked() {
+    let ours: [(usize, usize, &str); 12] = [
+        (open64 as *const () as usize, libc::open64 as *const () as usize, "open64"),
+        (close as *const () as usize, libc::close as *const () as usize, "close"),
+        (flock as *const () as usize, libc::flock as *const () as usize, "flock"),
+        (pwrite64 as *const () as usize, libc::pwrite64 as *const () as usize, "pwrite64"),
+        (ftruncate64 as *const () as usize, libc::ftruncate64 as *const () as usize, "ftruncate64"),
+        (fallocate as *const () as usize, libc::fallocate as *const () as usize, "fallocate"),
+        (fsync as *const () as usize, libc::fsync as *const () as usize, "fsync"),
+        (fdatasync as *const () as usize, libc::fdatasync as *const () as usize, "fdatasync"),
+        (rename as *const () as usize, libc::rename as *const () as usize, "rename"),
+        (unlinkat as *const () as usize, libc::unlinkat as *const () as usize, "unlinkat"),
+        (mkdir as *const () as usize, libc::mkdir as *const () as usize, "mkdir"),
+        (statvfs64 as *const () as usize, libc::statvfs64 as *const () as usize, "statvfs64"),
+    ];
+    for (here, there, name) in ours {
+        assert_eq!(here, there, "{name} still reaches libc: the disk would not see it");
+    }
+}

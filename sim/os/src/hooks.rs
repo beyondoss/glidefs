@@ -3,6 +3,7 @@
 //! These symbols are defined in the binary, so the static linker binds every Rust crate's call to them instead of libc's. A thread that is not
 //! simulated, and the simulator itself, go straight to the kernel. [`assert_linked`] fails the run if a call would still reach libc.
 #![allow(clippy::missing_safety_doc)]
+use crate::hooks_fs;
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{self, Event, Wait, Woke, enter, simulated};
 use libc::{c_char, c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
@@ -238,8 +239,9 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     if n == libc::SYS_gettid {
         return c_long::from(gettid());
     }
-    // `statx` reads a file's attributes and returns: std asks for it this way.
-    if simulated() && ![libc::SYS_futex, libc::SYS_getrandom, libc::SYS_statx].contains(&n) {
+    // The file calls std and rustix make this way: `statx` only reads attributes, the rest are [`hooks_fs::by_number`]'s.
+    let files = [libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
+    if simulated() && ![libc::SYS_futex, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
         unsimulated(format_args!("syscall number {n}"));
     }
     if n == libc::SYS_futex {
@@ -251,6 +253,9 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     if n == libc::SYS_getrandom {
         // SAFETY: the caller's arguments, unchanged.
         return unsafe { getrandom(a as *mut c_void, b as size_t, c as libc::c_uint) } as c_long;
+    }
+    if let Some(r) = hooks_fs::by_number(n, [a, b, c, d, e, f]) {
+        return c_long::from(r);
     }
     // SAFETY: the caller's arguments, unchanged.
     errno_result(unsafe { raw::syscall(n, [a, b, c, d, e, f]) })
@@ -311,6 +316,10 @@ unsafe extern "C" fn epoll_wait(ep: c_int, events: *mut epoll_event, max: c_int,
 #[unsafe(no_mangle)]
 unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_t {
     // SAFETY: the caller's arguments, unchanged.
+    if let Some(r) = unsafe { hooks_fs::write(fd, buf, len) } {
+        return errno_result(r) as ssize_t;
+    }
+    // SAFETY: the caller's arguments, unchanged.
     let r = unsafe { raw::syscall(libc::SYS_write, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]) };
     if fd > 2 {
         enter(|c| {
@@ -347,7 +356,7 @@ macro_rules! refused {
     };
 }
 
-refused!(exit _exit fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll socket bind send recv sendmsg recvmsg pipe2 chdir chroot
+refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll socket bind send recv sendmsg recvmsg pipe2 chdir chroot
     setuid setgid setgroups setpgid setsid);
 
 fn unsimulated(what: std::fmt::Arguments) -> ! {
