@@ -762,7 +762,9 @@ impl Model for Handoff {
             Ph::Cas => out.push(Act::AttCas),
         }
         // Another node's attach lands while nothing here lives (a live writer here would be fenced: the model has one volume and no second token).
-        if s.foreign < c.foreigns && !(0..N).any(|i| s.alive(i)) {
+        // In an attach's window only one that outranks it: an equal token written by another holder is a no-write grant here, and that writer's
+        // next commit is refused on the version (`step_owned`), which the model does not take as a step.
+        if s.foreign < c.foreigns && !(0..N).any(|i| s.alive(i)) && (s.att.ph == Ph::Idle || s.att.tok > s.htok) {
             out.push(Act::Foreign);
         }
         if c.wake && s.att.ph == Ph::Idle && s.att.first.is_none() && s.first_unborn().is_some() && !(0..N).any(|i| s.alive(i)) {
