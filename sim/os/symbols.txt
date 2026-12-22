@@ -241,6 +241,8 @@ gmtime_r : harmless reads or writes the caller's memory
 gai_strerror : harmless reads or writes the caller's memory
 
 # stdio. It reaches the kernel past the hooks: vendored C reads its configuration through it, and a write to a simulated disk would be caught at power loss
+fprintf : harmless buffered files and the standard streams
+vfprintf : harmless buffered files and the standard streams
 __fprintf_chk : harmless buffered files and the standard streams
 __vfprintf_chk : harmless buffered files and the standard streams
 fclose : harmless buffered files and the standard streams
@@ -298,7 +300,10 @@ setsockopt : harmless does not wait
 shutdown : harmless does not wait
 
 # stacks within one thread, which keeps the baton
+_setjmp : harmless switches stacks, not threads
+_longjmp : harmless switches stacks, not threads
 getcontext : harmless switches stacks, not threads
+setcontext : harmless switches stacks, not threads
 makecontext : harmless switches stacks, not threads
 swapcontext : harmless switches stacks, not threads
 
