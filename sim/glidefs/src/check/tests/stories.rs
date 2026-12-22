@@ -427,6 +427,53 @@ fn an_unanswered_detach_may_have_cleared_the_mark() {
 }
 
 #[test]
+fn a_resize_that_fails_may_have_detached() {
+    let grow = Control::Resize { grow_pages: 32 };
+    let failed = |status| {
+        let mut h = H::new();
+        let s = h.call(0, 0, grow, 1);
+        h.answer(s, Answer::Refused { status, code: "io".into() });
+        h
+    };
+    let mut h = failed(500);
+    h.ctl(1, 0, attach(1), 2);
+    h.legal();
+    // The one that is refused did nothing, and one of a node that never held the volume cannot clear its holder's mark.
+    let mut h = failed(400);
+    h.ctl(1, 0, attach(1), 2);
+    h.illegal("served_a_lost_cache");
+    let mut h = H::new();
+    let s = h.call(1, 0, grow, 2);
+    h.answer(s, Answer::Refused { status: 500, code: "io".into() });
+    h.ctl(1, 0, attach(1), 2);
+    h.illegal("served_a_lost_cache");
+}
+
+#[test]
+fn a_refused_fork_leaves_nothing_to_the_next_create() {
+    let forked = |statuses: &[u16]| {
+        let mut h = H::new();
+        let a = h.write(0);
+        for &status in statuses {
+            let s = h.call(0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, 1);
+            h.answer(s, Answer::Refused { status, code: "x".into() });
+        }
+        h.ctl(0, 1, Control::Create { on: 0 }, 1);
+        (h, a)
+    };
+    let (mut h, _) = forked(&[409, 409]);
+    h.read_at(0, 1, ZERO);
+    h.legal();
+    let (mut h, a) = forked(&[409]);
+    h.read_at(0, 1, w(a));
+    h.illegal("future_or_foreign_write");
+    // One that failed may have made it.
+    let (mut h, a) = forked(&[500, 409]);
+    h.read_at(0, 1, w(a));
+    h.legal();
+}
+
+#[test]
 fn a_rollback_goes_back_no_further_than_the_last_publish() {
     for newer in [false, true] {
         let mut h = H::new();

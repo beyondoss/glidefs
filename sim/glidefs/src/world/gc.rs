@@ -29,7 +29,7 @@ pub struct Collector {
 
 impl Collector {
     pub fn new(link: Link) -> Collector {
-        let dir = std::env::temp_dir().join(format!("glidefs-sim-{}-gc", std::process::id()));
+        let dir = std::env::temp_dir().join("gc");
         std::fs::create_dir_all(&dir).expect("a state directory");
         Collector { link, state_file: dir.join("gc-state.json") }
     }

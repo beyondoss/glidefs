@@ -20,11 +20,19 @@ struct Volume {
     owner: Owner,
     pages: BTreeMap<u32, Content>,
     origin: Option<Rc<Cut>>,
-    /// Made by a fork not yet answered: the source, and when it was first asked.
-    forking: Option<(Source, Time)>,
+    /// The fork that may have made it, while none is answered Ok.
+    forking: Option<Forking>,
     snapshots: Vec<(u64, Rc<Cut>)>,
     /// What happened to the volume besides guest I/O, for a violation's text.
     story: Vec<String>,
+}
+
+struct Forking {
+    from: Source,
+    /// When it was first asked.
+    sent: Time,
+    /// The calls no refusal says did nothing. At zero there was no fork.
+    open: u32,
 }
 
 impl Volume {
@@ -209,7 +217,7 @@ impl Data {
             if let Control::Fork { from, .. } = op
                 && v.owner.holder.is_none()
             {
-                v.forking.get_or_insert((from, now));
+                v.forking.get_or_insert(Forking { from, sent: now, open: 0 }).open += 1;
             }
         }
         if let (Request::Promote, Control::Promote { nth, base }) = (request, op)
@@ -220,6 +228,12 @@ impl Data {
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return };
         let before = match request {
+            // A resize drains, detaches and opens again (`block/router.rs`, `resize_export`): one that fails may have cleared the mark.
+            Request::Attach if matches!(op, Control::Resize { .. }) => {
+                let before = v.owner.attaching(disk);
+                v.owner.releasing(Some(disk));
+                before
+            }
             Request::Create | Request::Attach => v.owner.attaching(disk),
             Request::Detach | Request::Purge => v.owner.releasing(Some(disk)),
             Request::Rollback => v.owner.releasing(None),
@@ -235,6 +249,12 @@ impl Data {
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
         if !matches!(answer, Answer::Ok | Answer::Snapshot(_)) {
             // A refusal below 500 did nothing; anything else may have.
+            if let (Request::Create, Control::Fork { .. }, Answer::Refused { status: ..500, .. }, Some(f)) = (request, op, answer, &mut v.forking) {
+                f.open = f.open.saturating_sub(1);
+                if f.open == 0 {
+                    v.forking = None;
+                }
+            }
             match answer {
                 Answer::Refused { code, .. } if code == "cache_lost" => v.owner.refused_lost(disk, before),
                 Answer::Refused { status, .. } if *status < 500 => v.owner.mark = before,
@@ -253,7 +273,7 @@ impl Data {
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
                 v.serve(served, now);
-                if let Some((from, sent)) = v.forking.take() {
+                if let Some(Forking { from, sent, .. }) = v.forking.take() {
                     let origin = self.source(from, sent);
                     self.volumes.get_mut(&vol).expect("it was here").origin = Some(origin);
                 }

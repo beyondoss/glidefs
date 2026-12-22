@@ -41,8 +41,42 @@ pub fn futex_wake(word: &AtomicU32) {
     unsafe { syscall(libc::SYS_futex, [std::ptr::from_ref(word) as i64, i64::from(libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG), 1, 0, 0, 0]) };
 }
 
-/// Write to stderr with no lock and no allocation of ours in the way.
-pub fn complain(s: &str) {
+pub fn tid() -> i64 {
+    // SAFETY: no arguments.
+    unsafe { syscall(libc::SYS_gettid, [0; 6]) }
+}
+
+/// Whether thread `tid` of this process has not finished exiting.
+pub fn alive(tid: i64) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { syscall(libc::SYS_tgkill, [syscall(libc::SYS_getpid, [0; 6]), tid, 0, 0, 0, 0]) == 0 }
+}
+
+pub fn yield_cpu() {
+    // SAFETY: no arguments.
+    unsafe { syscall(libc::SYS_sched_yield, [0; 6]) };
+}
+
+pub fn sleep_secs(secs: i64) {
+    let t = libc::timespec { tv_sec: secs, tv_nsec: 0 };
+    // SAFETY: a live timespec.
+    unsafe { syscall(libc::SYS_nanosleep, [std::ptr::from_ref(&t) as i64, 0, 0, 0, 0, 0]) };
+}
+
+/// Write to `fd` with no lock and no allocation of ours in the way.
+pub fn write(fd: i32, s: &[u8]) {
     // SAFETY: a live buffer.
-    unsafe { syscall(libc::SYS_write, [2, s.as_ptr() as i64, s.len() as i64, 0, 0, 0]) };
+    unsafe { syscall(libc::SYS_write, [i64::from(fd), s.as_ptr() as i64, s.len() as i64, 0, 0, 0]) };
+}
+
+pub fn complain(s: &str) {
+    write(2, s.as_bytes());
+}
+
+/// End the process at once: no destructor, no `atexit`, nothing that could wait on a parked thread.
+pub fn exit(code: i32) -> ! {
+    loop {
+        // SAFETY: does not return.
+        unsafe { syscall(libc::SYS_exit_group, [i64::from(code), 0, 0, 0, 0, 0]) };
+    }
 }

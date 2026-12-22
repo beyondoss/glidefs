@@ -12,7 +12,7 @@ const SEEDS: Range<u64> = 0..24;
 fn story<F: Future<Output = String>>(test: &str, seeds: Range<u64>, f: impl FnOnce(Arc<Cloud>) -> F) -> Vec<String> {
     if let Ok(seed) = std::env::var("SIM_STORY_SEED") {
         let seed = seed.parse().expect("a seed");
-        let (out, _) = simos::run(simos::Config { seed, preempt_one_in: 2 }, || {
+        let (out, _) = simos::run(simos::Config { seed, schedule: simos::Schedule::Random { one_in: 2 }, trace: None, limit: Duration::from_secs(24 * 3600) }, || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
             rt.block_on(f(Cloud::new(seed)))
         });

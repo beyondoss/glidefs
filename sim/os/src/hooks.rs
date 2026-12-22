@@ -5,15 +5,11 @@
 #![allow(clippy::missing_safety_doc)]
 use crate::hooks_fs;
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{self, Wait, Woke, enter};
-use libc::{c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
+use crate::sched::{self, Event, Wait, Woke, enter, simulated};
+use libc::{c_char, c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
+use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
-
-// What a call is, in the fingerprint.
-const FUTEX_WAKE: u64 = 10;
-const SPAWN: u64 = 11;
-const WRITE: u64 = 12;
 
 fn ns(t: &timespec) -> u64 {
     (t.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec as u64)
@@ -43,6 +39,9 @@ unsafe extern "C" fn clock_gettime(clock: clockid_t, out: *mut timespec) -> c_in
 #[unsafe(no_mangle)]
 unsafe extern "C" fn clock_nanosleep(clock: clockid_t, flags: c_int, req: *const timespec, rem: *mut timespec) -> c_int {
     let slept = enter(|c| {
+        if clock == libc::CLOCK_REALTIME && flags & libc::TIMER_ABSTIME != 0 {
+            unsimulated(format_args!("a sleep until a wall-clock time"));
+        }
         // SAFETY: the caller's pointer, as libc's contract.
         let t = ns(unsafe { &*req });
         let deadline = if flags & libc::TIMER_ABSTIME != 0 { c.from_monotonic(t) } else { c.now().saturating_add(t) };
@@ -85,11 +84,22 @@ type Start = extern "C" fn(*mut c_void) -> *mut c_void;
 type PthreadCreate = unsafe extern "C" fn(*mut pthread_t, *const pthread_attr_t, Start, *mut c_void) -> c_int;
 type PthreadJoin = unsafe extern "C" fn(pthread_t, *mut *mut c_void) -> c_int;
 
+type PthreadSetname = unsafe extern "C" fn(pthread_t, *const c_char) -> c_int;
+
 struct Libc {
     create: PthreadCreate,
     join: PthreadJoin,
+    setname: PthreadSetname,
     /// Its destructor runs after the thread's Rust thread-locals are gone (glibc runs `__cxa_thread_atexit` destructors first).
     exit_key: libc::pthread_key_t,
+}
+
+/// The function `name` as libc defines it, past ours.
+fn next(name: &CStr) -> *mut c_void {
+    // SAFETY: a C string.
+    let p = unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) };
+    assert!(!p.is_null(), "libc has no {name:?}");
+    p
 }
 
 fn real() -> &'static Libc {
@@ -98,18 +108,14 @@ fn real() -> &'static Libc {
         extern "C" fn at_exit(_: *mut c_void) {
             sched::dying();
         }
-        // SAFETY: libc exports both names with these signatures.
+        // SAFETY: libc exports these names with these signatures.
         unsafe {
-            let sym = |name: &std::ffi::CStr| {
-                let p = libc::dlsym(libc::RTLD_NEXT, name.as_ptr());
-                assert!(!p.is_null(), "libc has no {name:?}");
-                p
-            };
             let mut exit_key = 0;
             assert_eq!(libc::pthread_key_create(&raw mut exit_key, Some(std::mem::transmute::<extern "C" fn(*mut c_void), unsafe extern "C" fn(*mut c_void)>(at_exit))), 0);
             Libc {
-                create: std::mem::transmute::<*mut c_void, PthreadCreate>(sym(c"pthread_create")),
-                join: std::mem::transmute::<*mut c_void, PthreadJoin>(sym(c"pthread_join")),
+                create: std::mem::transmute::<*mut c_void, PthreadCreate>(next(c"pthread_create")),
+                join: std::mem::transmute::<*mut c_void, PthreadJoin>(next(c"pthread_join")),
+                setname: std::mem::transmute::<*mut c_void, PthreadSetname>(next(c"pthread_setname_np")),
                 exit_key,
             }
         }
@@ -144,11 +150,12 @@ unsafe extern "C" fn pthread_create(out: *mut pthread_t, attr: *const pthread_at
         if e != 0 {
             // SAFETY: the thread that would have taken the box does not exist.
             drop(unsafe { Box::from_raw(b) });
+            c.miscarry();
             return e;
         }
         // SAFETY: written by a successful create.
         c.born(me, unsafe { *out });
-        c.preempt(SPAWN, me as u64);
+        c.preempt(Event::Spawn, me as u64);
         0
     })
     // SAFETY: the caller's arguments, unchanged.
@@ -160,22 +167,49 @@ unsafe extern "C" fn pthread_join(t: pthread_t, out: *mut *mut c_void) -> c_int 
     let real = real();
     enter(|c| {
         if let Some(i) = c.thread_of(t) {
-            while !c.exited(i) {
-                c.block(Wait::Join(i), None);
-            }
+            c.join(i);
         }
     });
     // SAFETY: the caller's arguments, unchanged. A simulated thread that has exited is past its last hook, so this returns at once.
     unsafe { (real.join)(t, out) }
 }
 
+/// The name a verdict and a trace print for a thread.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_setname_np(t: pthread_t, name: *const c_char) -> c_int {
+    let real = real();
+    enter(|c| {
+        if let Some(i) = c.thread_of(t) {
+            // SAFETY: the caller's C string, as libc's contract.
+            c.set_name(i, unsafe { CStr::from_ptr(name) }.to_bytes());
+        }
+    });
+    // SAFETY: the caller's arguments, unchanged.
+    unsafe { (real.setname)(t, name) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn prctl(option: c_int, a: c_long, b: c_long, c: c_long, d: c_long) -> c_int {
+    if option == libc::PR_SET_NAME {
+        // SAFETY: `PR_SET_NAME`'s argument is a C string.
+        enter(|ctx| ctx.set_name(ctx.me, unsafe { CStr::from_ptr(a as *const c_char) }.to_bytes()));
+    }
+    // SAFETY: the caller's arguments, unchanged.
+    errno_result(unsafe { raw::syscall(libc::SYS_prctl, [i64::from(option), a, b, c, d, 0]) }) as c_int
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn sched_yield() -> c_int {
-    if enter(|c| c.reschedule()).is_none() {
-        // SAFETY: no arguments.
-        unsafe { raw::syscall(libc::SYS_sched_yield, [0; 6]) };
+    if enter(|c| c.yield_now()).is_none() {
+        raw::yield_cpu();
     }
     0
+}
+
+/// A thread's number in the simulation: the kernel's differs from run to run.
+#[unsafe(no_mangle)]
+extern "C" fn gettid() -> libc::pid_t {
+    enter(|c| 1000 + c.me as libc::pid_t).unwrap_or_else(|| raw::tid() as libc::pid_t)
 }
 
 /// A fixed machine: what a program sizes its pools by.
@@ -199,11 +233,20 @@ unsafe extern "C" fn sched_getaffinity(pid: libc::pid_t, size: size_t, set: *mut
 // --- sleeping and waking ---
 
 /// `syscall(2)` is variadic; every argument here is an integer register, so a fixed list reads the same call (an argument not passed is never used).
+/// A simulated thread may make only the calls named here: any other number is a door the simulation does not watch.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_long, e: c_long, f: c_long) -> c_long {
+    if n == libc::SYS_gettid {
+        return c_long::from(gettid());
+    }
+    // The file calls std and rustix make this way: `statx` only reads attributes, the rest are [`hooks_fs::by_number`]'s.
+    let files = [libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
+    if simulated() && ![libc::SYS_futex, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
+        unsimulated(format_args!("syscall number {n}"));
+    }
     if n == libc::SYS_futex {
         // SAFETY: the futex contract the caller follows.
-        if let Some(r) = enter(|ctx| unsafe { futex(ctx, a, b as c_int, c as u32, d as *const timespec) }) {
+        if let Some(r) = enter(|ctx| unsafe { futex(ctx, a, b as c_int, c as u32, d as *const timespec, f as u32) }) {
             return errno_result(r);
         }
     }
@@ -219,8 +262,15 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
 }
 
 /// The kernel's answer, negative errno included.
-unsafe fn futex(ctx: &mut sched::Ctx, addr: c_long, op: c_int, val: u32, timeout: *const timespec) -> i64 {
+unsafe fn futex(ctx: &mut sched::Ctx, addr: c_long, op: c_int, val: u32, timeout: *const timespec, bits: u32) -> i64 {
     let key = Wait::Futex(addr as usize);
+    let bitset = matches!(op & libc::FUTEX_CMD_MASK, libc::FUTEX_WAIT_BITSET | libc::FUTEX_WAKE_BITSET);
+    if bitset && bits != u32::MAX {
+        unsimulated(format_args!("a futex with a bitset"));
+    }
+    if op & libc::FUTEX_CLOCK_REALTIME != 0 && !timeout.is_null() {
+        unsimulated(format_args!("a futex with a wall-clock deadline"));
+    }
     match op & !(libc::FUTEX_PRIVATE_FLAG | libc::FUTEX_CLOCK_REALTIME) {
         cmd @ (libc::FUTEX_WAIT | libc::FUTEX_WAIT_BITSET) => {
             // SAFETY: a live, aligned word, as the futex contract. Nobody else runs, so the check and the sleep are one step, as in the kernel.
@@ -239,13 +289,10 @@ unsafe fn futex(ctx: &mut sched::Ctx, addr: c_long, op: c_int, val: u32, timeout
         }
         libc::FUTEX_WAKE | libc::FUTEX_WAKE_BITSET => {
             let woken = ctx.wake(key, val as usize);
-            ctx.preempt(FUTEX_WAKE, woken as u64);
+            ctx.preempt(Event::FutexWake, woken as u64);
             woken as i64
         }
-        other => {
-            raw::complain(&format!("simos: futex op {other} is not simulated\n"));
-            std::process::abort()
-        }
+        other => unsimulated(format_args!("futex op {other}")),
     }
 }
 
@@ -277,20 +324,101 @@ unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_
     if fd > 2 {
         enter(|c| {
             c.wake(Wait::Epoll, usize::MAX);
-            c.preempt(WRITE, len as u64);
+            c.preempt(Event::Write, len as u64);
         });
     }
     errno_result(r) as ssize_t
 }
 
+// --- sockets ---
+//
+// The only sockets a simulated thread can have are socket pairs, whose bytes stay in the run, so `send` and `recv` are `write` and `read`. A
+// daemon makes one for each NBD device and then asks netlink for the device: netlink is the kernel's, and answers as to a daemon without the
+// privilege.
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
+    if simulated() {
+        if domain != libc::AF_NETLINK {
+            unsimulated(format_args!("socket of domain {domain}"));
+        }
+        return errno_result(i64::from(-libc::EPERM)) as c_int;
+    }
+    // SAFETY: the caller's arguments, unchanged.
+    errno_result(unsafe { raw::syscall(libc::SYS_socket, [i64::from(domain), i64::from(kind), i64::from(protocol), 0, 0, 0]) }) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t {
+    // SAFETY: the caller's arguments, with no address.
+    let r = unsafe { raw::syscall(libc::SYS_sendto, [i64::from(fd), buf as i64, len as i64, i64::from(flags), 0, 0]) };
+    enter(|c| {
+        c.wake(Wait::Epoll, usize::MAX);
+        c.preempt(Event::Write, len as u64);
+    });
+    errno_result(r) as ssize_t
+}
+
+/// A socket is ready the moment it is registered, with no `write` to say so: pollers look again.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn epoll_ctl(ep: c_int, op: c_int, fd: c_int, event: *mut epoll_event) -> c_int {
+    // SAFETY: the caller's arguments, unchanged.
+    let r = unsafe { raw::syscall(libc::SYS_epoll_ctl, [i64::from(ep), i64::from(op), i64::from(fd), event as i64, 0, 0]) };
+    enter(|c| c.wake(Wait::Epoll, usize::MAX));
+    errno_result(r) as c_int
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
+    // SAFETY: the caller's arguments, with no address.
+    errno_result(unsafe { raw::syscall(libc::SYS_recvfrom, [i64::from(fd), buf as i64, len as i64, i64::from(flags), 0, 0]) }) as ssize_t
+}
+
+// --- refused ---
+
+/// Calls that would let the code under simulation leave it: another process, a real network, a wait the scheduler cannot see. A simulated thread
+/// that makes one ends the run, naming it; anyone else gets libc's.
+macro_rules! refused {
+    ($($name:ident)*) => {
+        $(
+            /// Every argument of these calls is an integer register or unused, so passing six registers on passes the call on.
+            #[unsafe(no_mangle)]
+            unsafe extern "C" fn $name(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> usize {
+                if simulated() {
+                    unsimulated(format_args!(stringify!($name)));
+                }
+                static REAL: OnceLock<usize> = OnceLock::new();
+                let real = *REAL.get_or_init(|| next(&CString::new(stringify!($name)).expect("a name")) as usize);
+                // SAFETY: libc's function of this name, with the caller's arguments.
+                unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize>(real)(a, b, c, d, e, f) }
+            }
+        )*
+        /// Referring to them puts them in every binary that simulates.
+        fn link_refused() {
+            std::hint::black_box([$($name as *const ()),*, socket as *const (), send as *const (), recv as *const (), epoll_ctl as *const ()]);
+        }
+    };
+}
+
+refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll bind sendmsg recvmsg pipe2 chdir chroot
+    setuid setgid setgroups setpgid setsid);
+
+fn unsimulated(what: std::fmt::Arguments) -> ! {
+    raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));
+    std::process::abort()
+}
+
 pub fn assert_linked() {
-    let ours: [(usize, usize, &str); 9] = [
+    let ours: [(usize, usize, &str); 12] = [
         (clock_gettime as *const () as usize, libc::clock_gettime as *const () as usize, "clock_gettime"),
         (clock_nanosleep as *const () as usize, libc::clock_nanosleep as *const () as usize, "clock_nanosleep"),
         (getrandom as *const () as usize, libc::getrandom as *const () as usize, "getrandom"),
         (pthread_create as *const () as usize, libc::pthread_create as *const () as usize, "pthread_create"),
         (pthread_join as *const () as usize, libc::pthread_join as *const () as usize, "pthread_join"),
+        (pthread_setname_np as *const () as usize, libc::pthread_setname_np as *const () as usize, "pthread_setname_np"),
+        (prctl as *const () as usize, libc::prctl as *const () as usize, "prctl"),
         (sched_yield as *const () as usize, libc::sched_yield as *const () as usize, "sched_yield"),
+        (gettid as *const () as usize, libc::gettid as *const () as usize, "gettid"),
         (syscall as *const () as usize, libc::syscall as *const () as usize, "syscall"),
         (epoll_wait as *const () as usize, libc::epoll_wait as *const () as usize, "epoll_wait"),
         (write as *const () as usize, libc::write as *const () as usize, "write"),
@@ -298,5 +426,7 @@ pub fn assert_linked() {
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the simulation would not be one");
     }
+    std::hint::black_box(sched_getaffinity as *const ());
+    link_refused();
     real();
 }

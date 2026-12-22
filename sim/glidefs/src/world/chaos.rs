@@ -1,0 +1,88 @@
+//! Faults. Each takes effect when its step runs and heals by itself on a thread of its own, so that they overlap: the node counts what holds it
+//! off, stopped or full, and the last to end heals.
+use super::World;
+use crate::history::{DiskLeft, What};
+use crate::plan::{Fault, NodeId, StepId};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
+    let skipped = || world.history.push(What::Skipped { step });
+    let record = || world.history.push(What::Fault { step, fault });
+    let node = |id: NodeId| world.nodes.get(usize::from(id)).map(Arc::clone);
+    match fault {
+        Fault::Kill { node: id, down_ms } | Fault::PowerLoss { node: id, down_ms } | Fault::LoseDisk { node: id, down_ms } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.power_off(match fault {
+                Fault::PowerLoss { .. } => DiskLeft::SyncedAtLeast,
+                Fault::LoseDisk { .. } => DiskLeft::Nothing,
+                _ => DiskLeft::Whole,
+            });
+            world.later(down_ms, move |_| n.power_on());
+        }
+        Fault::Stall { node: id, for_ms } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.pause();
+            world.later(for_ms, move |_| n.unpause());
+        }
+        Fault::DiskFull { node: id, for_ms } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.fill_disk();
+            world.later(for_ms, move |_| n.free_disk());
+        }
+        Fault::FailSyncs { node: id, n } => {
+            let Some(node) = node(id) else { return skipped() };
+            record();
+            node.fail_syncs(u32::from(n));
+        }
+        Fault::ClockSkew { node: id, ms } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.skew_clock(ms);
+        }
+        // The newest fault on a link is the one it has; an older one's end does not heal it.
+        Fault::Link { node: id, what, for_ms } => {
+            let Some(line) = world.lines.get(usize::from(id)) else { return skipped() };
+            record();
+            let mine = line.newest.fetch_add(1, Ordering::Relaxed) + 1;
+            line.link.set(Some(what));
+            world.later(for_ms, move |w| {
+                let line = &w.lines[usize::from(id)];
+                if line.newest.load(Ordering::Relaxed) == mine {
+                    line.link.set(None);
+                }
+            });
+        }
+        // A successor needs what `handoff` does not export: the flush cut before HELLO_ACK (`coordinator.rs:275`) and the export-set fence
+        // (`router.rs:6036`).
+        Fault::Handoff { node: id } => match node(id) {
+            Some(_) => world.history.push(What::NotSimulated { step }),
+            None => skipped(),
+        },
+    }
+}
+
+impl World {
+    /// Run `end` after `ms`, on a thread of the world's.
+    fn later(self: &Arc<Self>, ms: u32, end: impl FnOnce(&World) + Send + 'static) {
+        let world = Arc::clone(self);
+        let healer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(u64::from(ms)));
+            end(&world);
+        });
+        self.healers.lock().expect("the world's threads do not die").push(healer);
+    }
+
+    /// Wait until every fault has run its time.
+    pub fn healed(&self) {
+        loop {
+            let next = self.healers.lock().expect("the world's threads do not die").pop();
+            let Some(healer) = next else { break };
+            healer.join().expect("a fault ends");
+        }
+    }
+}

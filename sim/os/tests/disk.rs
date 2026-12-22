@@ -53,12 +53,13 @@ fn main() {
     {
         let all = STORIES.iter().copied().chain(FATAL.iter().map(|&(n, f, _)| (n, f)));
         let f = all.into_iter().find(|(n, _)| n == name).expect("a story").1;
-        let (out, report) = simos::run(Config { seed: seed.parse().expect("seed"), preempt_one_in: 2 }, f);
+        let schedule = simos::Schedule::Random { one_in: 2 };
+        let (out, report) = simos::run(Config { seed: seed.parse().expect("seed"), schedule, trace: None, limit: Duration::from_secs(24 * 3600) }, f);
         println!("{out} {report:?}");
         std::process::exit(0);
     }
     let run = |name: &str, seed: u64| {
-        Command::new("setarch").arg("-R").arg(&args[0]).args(["--child", name, &seed.to_string()]).output().expect("spawn")
+        Command::new(&args[0]).args(["--child", name, &seed.to_string()]).output().expect("spawn")
     };
     let mut failed = false;
     let mut verdict = |name: &str, ok: bool, why: String| {
