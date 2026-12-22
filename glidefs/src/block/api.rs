@@ -30,8 +30,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-/// Stable body prefix of the 409 a drain answers when a newer fence token owns
-/// the volume. Callers match this prefix, never the free-form remainder.
+/// Stable body prefix of the 409 a drain, snapshot or close-owner answers when a newer fence token owns
+/// the volume, or it was purged. Callers match this prefix, never the free-form remainder.
 pub const SUPERSEDED_PREFIX: &str = "superseded:";
 
 /// Stable body prefix of the 404 `PUT /api/exports/{name}` answers when the manifest or the source it needs is not in the store:
@@ -342,6 +342,11 @@ fn retry_later_response(message: &str) -> Response<BoxBody> {
     resp
 }
 
+/// 503 `retry_later`: a resize holds the name, or left its detach owed; the request repeated is answered once that ends.
+fn resize_retry_response(e: &RouterError) -> Response<BoxBody> {
+    retry_later_response(&format!("retry_later: {e}"))
+}
+
 fn empty_response(status: StatusCode) -> Response<BoxBody> {
     Response::builder()
         .status(status)
@@ -498,6 +503,20 @@ fn source_error(e: RouterError) -> Response<BoxBody> {
     }
 }
 
+/// The answer for a drain, snapshot or close-owner that failed. A writer whose publish is abandoned (`Ending::Abandon`: a newer token owns the
+/// volume, or its manifest was purged) can never succeed here, so it is the stable `409 superseded:` its caller releases the export on; anything
+/// else may pass and is a 500.
+fn cut_error(name: &str, e: RouterError) -> Response<BoxBody> {
+    use glidefs_kernels::manifest_publish::Ending;
+    match e {
+        RouterError::Cache(e) if e.publish_ending() == Some(Ending::Abandon) => error_response(
+            StatusCode::CONFLICT,
+            &format!("{SUPERSEDED_PREFIX} volume '{name}' is owned by a newer fence token or was purged ({e})"),
+        ),
+        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// The answer for a record the router refused (`ExportRouter::admit_record`).
 fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
     match e {
@@ -616,6 +635,15 @@ async fn create_or_attach_volume(
     let my_gen = req.generation.unwrap_or(0);
     let my_lease = req.lease_revision.unwrap_or(0);
 
+    // A resize holds the name: every other PUT of it waits (a second resize included). A resize that left its detach owed is finished first, so
+    // the same request repeated attaches at the new size.
+    if router.is_resizing(name) {
+        return resize_retry_response(&RouterError::Resizing(name.to_string()));
+    }
+    if let Err(e) = router.finish_resize_detach(name).await {
+        return resize_retry_response(&e);
+    }
+
     // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
     let mut looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
@@ -666,6 +694,7 @@ async fn create_or_attach_volume(
                 Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => return record_error(name, e),
                 // No head of a resident export: answered as an attach of a volume with none, and nothing of the export is touched.
                 Err(e @ RouterError::HeadAbsent(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: {e}")),
+                Err(e @ RouterError::Resizing(_)) => return resize_retry_response(&e),
                 Err(e) => {
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -701,6 +730,9 @@ async fn create_or_attach_volume(
                         ),
                     }
                 }
+                Err(e @ RouterError::Resizing(_)) => resize_retry_response(&e),
+                // A newer holder owns the volume: refused before anything changed.
+                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             };
         }
@@ -992,6 +1024,8 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::SourceNotFound(_)) => source_error(e),
         // 409: a head of another definition stands at the name (T4.2): a different volume under the same id.
         Err(e @ RouterError::NameExists(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
+        // 503: a resize of the name began since this request looked.
+        Err(e @ RouterError::Resizing(_)) => resize_retry_response(&e),
         // 503: the name's own head is claimed by a purge that ends within its retry (T4.2).
         Err(e @ RouterError::RetryLater(_)) => retry_later_response(&e.to_string()),
         // 503: the head was written under the attach (`cache_loss::map_still_current`); the retry reads it afresh.
@@ -1475,17 +1509,7 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}'", name),
                 ),
-                // A newer fence token owns the volume: this export has nothing
-                // left to drain and must not write. Stable typed signal (body
-                // prefix `superseded:`) for callers that release the export
-                // without data movement; the volume's S3 state is untouched.
-                Err(RouterError::Cache(e @ CacheError::Fenced { .. })) => error_response(
-                    StatusCode::CONFLICT,
-                    &format!(
-                        "{SUPERSEDED_PREFIX} volume '{name}' is owned by a newer fence token ({e})"
-                    ),
-                ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => cut_error(name, e),
             }
         }
 
@@ -1541,7 +1565,7 @@ where
                     &format!("Invalid export name '{}'", name),
                 ),
                 Err(RouterError::Cache(e @ CacheError::OwnerClosed(_))) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => cut_error(name, e),
             }
         }
 
@@ -1558,7 +1582,7 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}' or owner '{}'", name, owner),
                 ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => cut_error(name, e),
             }
         }
 
@@ -2160,6 +2184,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_local_file_remove_failures_total Exports whose local cache, WAL or metadata file could not be removed by a failed-create unwind or a handoff forget: the file stays until the name is purged (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_local_file_remove_failures_total counter");
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
+                let _ = writeln!(output, "# HELP glidefs_store_requests_given_up_total Object store requests not answered within the bound for their size");
+                let _ = writeln!(output, "# TYPE glidefs_store_requests_given_up_total counter");
+                let _ = writeln!(output, "glidefs_store_requests_given_up_total {}", crate::block::bounded_store::given_up());
                 let _ = writeln!(output, "# HELP glidefs_superseded_dropped_blocks_total Unpublished blocks dropped with exports another node's attach superseded: they could never be published");
                 let _ = writeln!(output, "# TYPE glidefs_superseded_dropped_blocks_total counter");
                 let _ = writeln!(output, "glidefs_superseded_dropped_blocks_total {}", router.superseded_dropped_blocks());
@@ -2690,6 +2717,346 @@ mod tests {
     }
 
     // =========================================================================
+    // Resize of an attached volume, as instd attaches every one: with a token
+    // =========================================================================
+
+    const SMALL: &str = r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#;
+    const BIG: &str = r#"{"size_gb": 0.02, "generation": 1, "lease_revision": 1}"#;
+    const BIG_BYTES: u64 = (0.02 * 1_073_741_824.0) as u64;
+    /// Past the 0.01 GiB the volume was created with.
+    const PAST_SMALL: u64 = 16 * 1024 * 1024;
+
+    async fn attached(temp: &TempDir, store: Arc<dyn object_store::ObjectStore>) -> Arc<ExportRouter> {
+        let router = create_test_router_with_store(temp, store).await;
+        let created = request(&router, Method::PUT, "/api/exports/vol1", Some(SMALL)).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        write_block(&router, 0, 0x11).await;
+        router
+    }
+
+    async fn write_block(router: &Arc<ExportRouter>, offset: u64, byte: u8) {
+        let handler = router.get_handler("vol1").await.expect("attached");
+        handler.write(offset, &[byte; 4096], false).await.unwrap();
+        // A FLUSH, so a death keeps it.
+        handler.flush().unwrap();
+    }
+
+    async fn assert_block(router: &Arc<ExportRouter>, offset: u64, byte: u8) {
+        let got = router.get_handler("vol1").await.expect("attached").read(offset, 4096).await.unwrap();
+        assert!(got.iter().all(|b| *b == byte), "offset {offset}: want {byte:#x}, got {:#x}", got[0]);
+    }
+
+    async fn resize(router: &Arc<ExportRouter>, body: &str) -> (StatusCode, String) {
+        let q = attach_q(router, "vol1", "vol1").await;
+        let resp = request_raw(router, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(body)).await;
+        let status = resp.status();
+        let text = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8_lossy(&text).into_owned())
+    }
+
+    /// The export is served at the new size, holds its token, keeps its data and takes writes past the old size.
+    async fn assert_resized(router: &Arc<ExportRouter>) {
+        let info = router.get_export_info("vol1").await.expect("attached");
+        assert_eq!(info.size, BIG_BYTES);
+        assert_eq!((info.generation, info.lease_revision), (1, 1), "the resize keeps the holder's token");
+        assert_block(router, 0, 0x11).await;
+        write_block(router, PAST_SMALL, 0x22).await;
+        assert_block(router, PAST_SMALL, 0x22).await;
+        router.drain_export("vol1").await.expect("the holder still publishes");
+    }
+
+    /// Red on the base: the reopen dropped the token, was refused `ManifestFenced`, answered 500 and left the volume detached. Red under
+    /// `mut_resize_drops_the_token`.
+    #[tokio::test]
+    async fn a_token_attached_volume_is_resized() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_resized(&router).await;
+        // The same request repeated changes nothing.
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_holders_resize_is_refused_before_it_changes_anything() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (temp_a, temp_b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let node_a = attached(&temp_a, Arc::clone(&shared)).await;
+        node_a.drain_export("vol1").await.unwrap();
+        // The record node A holds, then node B takes the volume at a higher lease.
+        let q = attach_q(&node_a, "vol1", "vol1").await;
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        // Node A is lost to the control plane: its cache is written off (`rollback`), and node B attaches.
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
+        let taken = request_raw(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 2}"#)).await;
+        assert!(taken.status().is_success(), "{}", taken.status());
+        let key = object_store::path::Path::from(format!("test/exports/vol1/{}", crate::head::key_of("vol1")));
+        let before = shared.get(&key).await.unwrap().bytes().await.unwrap();
+
+        let resp = request_raw(&node_a, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(BIG)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(shared.get(&key).await.unwrap().bytes().await.unwrap(), before, "the head is untouched");
+        assert_eq!(node_a.get_export_info("vol1").await.expect("untouched").size, (0.01 * 1_073_741_824.0) as u64);
+    }
+
+    /// A store outage at the resize's first write: it fails, the export is served as before, and the request repeated finishes it.
+    #[tokio::test]
+    async fn a_resize_that_cannot_record_the_size_leaves_the_volume_served() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(&temp, store.clone()).await;
+        router.drain_export("vol1").await.unwrap();
+        let q = attach_q(&router, "vol1", "vol1").await;
+
+        store.set_fail(true);
+        let resp = request_raw(&router, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(BIG)).await;
+        assert!(!resp.status().is_success());
+        assert_eq!(router.get_export_info("vol1").await.expect("still served").size, (0.01 * 1_073_741_824.0) as u64);
+        assert_block(&router, 0, 0x11).await;
+        store.set_fail(false);
+
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_resized(&router).await;
+    }
+
+    /// The process dies at each step of a resize (its own runtime goes, every task with it); a new one over the same disk takes the same request
+    /// and finishes it.
+    #[test]
+    fn a_resize_killed_at_any_step_is_finished_by_the_same_request() {
+        let process = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        for step in 1..=3 {
+            let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let temp = TempDir::new().unwrap();
+
+            let first = process();
+            let (router, uri) = first.block_on(async {
+                let router = attached(&temp, Arc::clone(&shared)).await;
+                let q = attach_q(&router, "vol1", "vol1").await;
+                let uri = format!("/api/exports/vol1?{q}");
+                let gate = router.hold_resize_at(step);
+                let (r, u) = (Arc::clone(&router), uri.clone());
+                tokio::spawn(async move { request_raw(&r, Method::PUT, &u, Some(BIG)).await.status() });
+                gate.reached.notified().await;
+                (router, uri)
+            });
+            drop(first);
+            drop(router);
+
+            process().block_on(async {
+                eprintln!("step {step}");
+                let router = create_test_router_with_store(&temp, Arc::clone(&shared)).await;
+                let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+                let status = resp.status();
+                let text = resp.into_body().collect().await.unwrap().to_bytes();
+                assert!(status.is_success(), "killed at step {step}: {status} {}", String::from_utf8_lossy(&text));
+                assert_resized(&router).await;
+            });
+        }
+    }
+
+    /// A detach that cannot finish (something still holds the cache) fails the resize loudly; the request repeated finishes both.
+    #[tokio::test]
+    async fn a_resize_whose_detach_is_owed_is_finished_by_the_same_request() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let held = router.get_handler("vol1").await.unwrap();
+        let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+        assert!(!resp.status().is_success(), "the cache is held: {}", resp.status());
+        drop(held);
+
+        let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_resized(&router).await;
+    }
+
+    const UNFLUSHED: u64 = 1 << 20;
+
+    /// A write acknowledged and covered by no FLUSH.
+    async fn write_unflushed(router: &Arc<ExportRouter>, offset: u64, byte: u8) {
+        let handler = router.get_handler("vol1").await.expect("attached");
+        handler.write(offset, &[byte; 4096], false).await.unwrap();
+    }
+
+    fn fail_next_data_sync(router: &ExportRouter) {
+        router.exports_map().get("vol1").unwrap().cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+    }
+
+    /// The guest's FLUSH answers an I/O error: the cache is latched.
+    async fn fail_a_flush(router: &Arc<ExportRouter>) {
+        fail_next_data_sync(router);
+        assert!(router.get_handler("vol1").await.expect("attached").flush().is_err());
+    }
+
+    /// No crash happened: every acknowledged write reads back after the resize, and the next FLUSH is Ok.
+    async fn assert_kept_every_write(router: &Arc<ExportRouter>) {
+        assert_block(router, UNFLUSHED, 0x33).await;
+        router.get_handler("vol1").await.expect("attached").flush().unwrap();
+        assert_resized(router).await;
+        assert_block(router, UNFLUSHED, 0x33).await;
+    }
+
+    /// Red on the first form of this fix (the simulator's seed 4220) and under `mut_reopen_discards_unsynced`: the close saved no block map for a
+    /// cache whose sync had failed, and the open after it dropped every write no FLUSH covered.
+    #[tokio::test]
+    async fn a_resize_after_a_failed_sync_keeps_every_acknowledged_write() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        fail_a_flush(&router).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_kept_every_write(&router).await;
+    }
+
+    /// The sync that fails is the close's own.
+    #[tokio::test]
+    async fn a_sync_that_fails_in_the_close_of_a_resize_loses_nothing() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let gate = router.hold_resize_at(2);
+        let resizing = {
+            let (router, uri) = (Arc::clone(&router), uri.clone());
+            tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+        };
+        gate.reached.notified().await;
+        fail_next_data_sync(&router);
+        gate.release.notify_one();
+        assert_eq!(resizing.await.unwrap(), StatusCode::OK);
+        assert_kept_every_write(&router).await;
+    }
+
+    /// The only way to save a failed cache is an upload: while the store refuses it the resize fails, and the export is still served with every
+    /// write. The upload that failed was the cache's one pass (**A failed sync**), so only a restart of the daemon finishes it from there.
+    // Paused: a drain against a store that is down backs off for minutes.
+    #[tokio::test(start_paused = true)]
+    async fn a_resize_of_a_failed_cache_with_the_store_down_leaves_it_served() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(&temp, store.clone()).await;
+        fail_a_flush(&router).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let gate = router.hold_resize_at(2);
+        let resizing = {
+            let (router, uri) = (Arc::clone(&router), uri.clone());
+            tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+        };
+        gate.reached.notified().await;
+        store.set_fail(true);
+        gate.release.notify_one();
+        assert!(!resizing.await.unwrap().is_success());
+        assert_block(&router, 0, 0x11).await;
+        assert_block(&router, UNFLUSHED, 0x33).await;
+        store.set_fail(false);
+        assert!(!request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status().is_success());
+        assert_block(&router, UNFLUSHED, 0x33).await;
+    }
+
+    /// The close's own sync fails and the store is down: the device is gone already, so the cache is kept, and nothing is reported done.
+    #[tokio::test(start_paused = true)]
+    async fn a_sync_that_fails_in_the_close_with_the_store_down_keeps_the_cache() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(&temp, store.clone()).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+
+        let gate = router.hold_resize_at(2);
+        let resizing = {
+            let (router, uri) = (Arc::clone(&router), uri.clone());
+            tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+        };
+        gate.reached.notified().await;
+        fail_next_data_sync(&router);
+        store.set_fail(true);
+        gate.release.notify_one();
+        assert!(!resizing.await.unwrap().is_success());
+        assert!(!request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status().is_success());
+        assert_eq!(router.loc_of("vol1"), glidefs_kernels::detach_handoff::Loc::Stranded);
+    }
+
+    /// While one resize runs, another of the same volume is told to retry, never 500.
+    #[tokio::test]
+    async fn two_resizes_at_once() {
+        for step in 1..=3 {
+            let temp = TempDir::new().unwrap();
+            let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+            let q = attach_q(&router, "vol1", "vol1").await;
+            let uri = format!("/api/exports/vol1?{q}");
+
+            let gate = router.hold_resize_at(step);
+            let first = {
+                let (router, uri) = (Arc::clone(&router), uri.clone());
+                tokio::spawn(async move { request_raw(&router, Method::PUT, &uri, Some(BIG)).await.status() })
+            };
+            gate.reached.notified().await;
+            let second = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+            assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE, "step {step}");
+            gate.release.notify_one();
+            assert_eq!(first.await.unwrap(), StatusCode::OK, "step {step}");
+            assert_resized(&router).await;
+        }
+    }
+
+    /// Every write the guest was told succeeded is read back after the resize.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_resize_while_the_guest_writes_keeps_every_acknowledged_write() {
+        let temp = TempDir::new().unwrap();
+        let router = attached(&temp, Arc::new(object_store::memory::InMemory::new())).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guest = {
+            let (router, stop) = (Arc::clone(&router), Arc::clone(&stop));
+            tokio::spawn(async move {
+                let mut acked = Vec::new();
+                let mut n = 1u64;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    // The handler is looked up per write and dropped with it, as a device that reconnects does.
+                    if let Some(h) = router.get_handler("vol1").await {
+                        let offset = (n % 2000) * 4096 + 4096;
+                        if h.write(offset, &[(n % 251) as u8; 4096], false).await.is_ok() {
+                            acked.push((offset, (n % 251) as u8));
+                        }
+                        n += 1;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                acked
+            })
+        };
+        // The writer never pauses: the resize does not wait for it. A request still in flight through a handler holds the cache for a moment.
+        let (status, body) = resize(&router, BIG).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let acked = guest.await.unwrap();
+        assert!(!acked.is_empty());
+        let last: std::collections::BTreeMap<u64, u8> = acked.into_iter().collect();
+        for (offset, byte) in last {
+            assert_block(&router, offset, byte).await;
+        }
+        assert_resized_size_and_token(&router).await;
+    }
+
+    async fn assert_resized_size_and_token(router: &Arc<ExportRouter>) {
+        let info = router.get_export_info("vol1").await.expect("attached");
+        assert_eq!((info.size, info.generation, info.lease_revision), (BIG_BYTES, 1, 1));
+    }
+
+    // =========================================================================
     // is_valid_export_name tests
     // =========================================================================
 
@@ -3062,6 +3429,44 @@ mod tests {
         assert_eq!(owner_after, owner_before);
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
+    }
+
+    /// A superseded writer's snapshot and close-owner, and the drain of a volume purged under its writer, are permanent: each answers the
+    /// stable `409 superseded:`, never a 500 that reads as a failure that may pass. The message names the lease, not only the generation.
+    #[tokio::test]
+    async fn a_cut_that_can_never_succeed_answers_409_superseded() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        for vol in ["vol1", "gone"] {
+            let resp = request(&node_a, Method::PUT, &format!("/api/exports/{vol}"), Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            node_a.get_handler(vol).await.unwrap().write(0, &[0xEE; 4096], false).await.unwrap();
+        }
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
+        let q = attach_q(&node_b, "vol1", "vol1").await.replace("holder=1:1", "holder=2:1");
+        let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert!(resp.status().is_success(), "node B attaches: {}", resp.status());
+        // The head of `gone` is removed, as a purge elsewhere leaves it.
+        let heads: Vec<_> = futures::TryStreamExt::try_collect(shared.list(None)).await.unwrap();
+        for m in heads.iter().filter(|m: &&object_store::ObjectMeta| m.location.as_ref().contains("/h/") && m.location.as_ref().ends_with("/gone")) {
+            shared.delete(&m.location).await.unwrap();
+        }
+
+        let superseded = |resp: Response<BoxBody>| async move {
+            let status = resp.status();
+            let body = body_json(resp).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let error = body["error"].as_str().unwrap().to_string();
+            assert!(error.starts_with(SUPERSEDED_PREFIX), "{error}");
+            error
+        };
+        let why = superseded(request(&node_a, Method::POST, "/api/exports/vol1/snapshot", None).await).await;
+        assert!(why.contains("generation 6 lease 0"), "{why}");
+        superseded(request(&node_a, Method::POST, "/api/exports/gone/drain", None).await).await;
+        superseded(request(&node_a, Method::POST, "/api/exports/gone/snapshot", None).await).await;
     }
 
     /// T7.2 (L6): a CLEAN superseded export owes nothing, so its drain commits nothing and cannot learn it was fenced: 200, twice, writing nothing

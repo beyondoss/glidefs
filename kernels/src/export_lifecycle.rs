@@ -14,8 +14,10 @@
 //!   catches up or the read succeeds ([`lemma_a_refused_mutation_is_admitted_once_its_token_catches_up`]).
 //! * Detach tail, [`owed_after_close`] (`Router::teardown_export`): a detach whose cache did not close is never reported
 //!   ([`thm_a_reported_detach_closed_its_cache`]).
-//! * Lineage, [`lineage_record`] (snapshot entries, resize): a durable record carries the lineage the store holds; a read that failed
+//! * Lineage, [`lineage_record`] (snapshot entries): a durable record carries the lineage the store holds; a read that failed
 //!   refuses, never records "no lineage" ([`thm_a_record_never_states_less_lineage_than_the_store_holds`]).
+//! * R, [`resize_plan`] (`Router::resize_export`): a resize writes only for a holder that was not replaced, with the token it holds, and only
+//!   to grow ([`thm_a_resize_runs_under_the_holders_token`]; liveness: [`lemma_the_holders_resize_is_admitted`]; `mut_resize_drops_the_token`).
 //! * Boot, [`boot_fate`] (`cli/server.rs`): an export serves only after it was recovered with its definition saved; a withheld export answers a typed
 //!   error and is retried while the others serve ([`thm_an_export_serves_only_after_it_was_recovered`]).
 //! * Purge claim ([`thm_no_attach_after_a_purge_claim`]): a purge stamps the Purging record with a conditional PUT before it deletes.
@@ -879,6 +881,102 @@ pub proof fn lemma_a_recovering_attempt_lowers_the_withheld_count(n: Node, rec: 
 {
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// R: a resize runs under the token its export holds
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// What a close that opens again (a resize's) does with the cache it holds alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    /// The block map is saved: the next open serves every write from the cache's files.
+    Close,
+    /// It is not: the next open would drop what only this cache has, so the cache is kept and drained as a detach drains it.
+    Keep,
+}
+
+pub open spec fn reopen_close_spec(sync_failed: bool, map_saved: bool) -> Reopen {
+    if cfg!(feature = "mut_reopen_discards_unsynced") || (!sync_failed && map_saved) { Reopen::Close } else { Reopen::Keep }
+}
+
+/// `sync_failed`: a sync of the cache's files has failed since it was opened. `map_saved`: its block map was saved just now.
+pub fn reopen_close(sync_failed: bool, map_saved: bool) -> (r: Reopen)
+    ensures
+        r == reopen_close_spec(sync_failed, map_saved),
+{
+    if cfg!(feature = "mut_reopen_discards_unsynced") || (!sync_failed && map_saved) { Reopen::Close } else { Reopen::Keep }
+}
+
+/// A close that opens again never discards a block the store lacks: it closes only over a saved block map.
+pub proof fn thm_a_reopen_closes_only_over_a_saved_map(sync_failed: bool, map_saved: bool)
+    ensures
+        reopen_close_spec(sync_failed, map_saved) == Reopen::Close <==> !sync_failed && map_saved,
+{
+}
+
+/// What `Router::resize_export` does, decided once before it changes anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resize {
+    /// A newer holder owns the volume: refused.
+    Fenced,
+    /// Smaller than the device: refused.
+    Shrink,
+    /// The size the device has.
+    Noop,
+    /// Record the new size on the head with `token`, then open the export again.
+    Grow { token: u128 },
+}
+
+/// `stored` is the head's token read now, `held` the token the export's cache holds. A holder below the stored token was replaced (the attach's
+/// fence, `fence_kernel::attach_fence`). A grown size is written with the holder's own token, never another.
+pub open spec fn resize_plan_spec(stored: u128, held: u128, current: u64, requested: u64) -> Resize {
+    if held < stored {
+        Resize::Fenced
+    } else if requested < current {
+        Resize::Shrink
+    } else if requested == current {
+        Resize::Noop
+    } else if cfg!(feature = "mut_resize_drops_the_token") {
+        Resize::Grow { token: 0 }
+    } else {
+        Resize::Grow { token: held }
+    }
+}
+
+pub fn resize_plan(stored: u128, held: u128, current: u64, requested: u64) -> (r: Resize)
+    ensures
+        r == resize_plan_spec(stored, held, current, requested),
+{
+    if let Fence::Reject = fence_kernel::attach_fence(stored, held) {
+        Resize::Fenced
+    } else if requested < current {
+        Resize::Shrink
+    } else if requested == current {
+        Resize::Noop
+    } else if cfg!(feature = "mut_resize_drops_the_token") {
+        Resize::Grow { token: 0 }
+    } else {
+        Resize::Grow { token: held }
+    }
+}
+
+/// R: a resize writes only for a holder that was not replaced, with the token it holds, and only to grow.
+pub proof fn thm_a_resize_runs_under_the_holders_token(stored: u128, held: u128, current: u64, requested: u64)
+    ensures
+        resize_plan_spec(stored, held, current, requested) matches Resize::Grow { token } ==> token == held && held >= stored && requested > current,
+        held < stored ==> resize_plan_spec(stored, held, current, requested) == Resize::Fenced,
+{
+}
+
+/// Liveness: the holder's own request to grow is never refused.
+pub proof fn lemma_the_holders_resize_is_admitted(stored: u128, held: u128, current: u64, requested: u64)
+    requires
+        held >= stored,
+        requested > current,
+    ensures
+        resize_plan_spec(stored, held, current, requested) is Grow,
+{
+}
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // N4: a resize is one lifecycle state of the name

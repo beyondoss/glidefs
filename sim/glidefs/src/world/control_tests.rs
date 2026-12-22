@@ -209,19 +209,13 @@ fn a_caller_that_was_overtaken_lets_go() {
     });
 }
 
-/// A finding, not a promise: GlideFS recreates a resized export without its token, is fenced by its own manifest, and the export is left
-/// attached nowhere. When that is fixed this test fails, and the resize belongs in the healthy run.
 #[test]
-fn a_resize_of_a_placed_volume_fails_today() {
-    in_sim("a_resize_of_a_placed_volume_fails_today", |s, c| {
+fn a_resize_of_a_placed_volume_grows_it() {
+    in_sim("a_resize_of_a_placed_volume_grows_it", |s, c| {
         s.ok(c, 0, Op::Create { on: 0 });
         let wrote = s.write(0, 0);
-        let calls = s.run(c, 0, Op::Resize { grow_pages: 64 });
-        assert!(refused(&calls, Request::Attach, "unnamed"), "{calls:?}");
+        s.ok(c, 0, Op::Resize { grow_pages: 64 });
         assert_eq!(c.attached(0), Some(0));
-        s.step.set(s.step.get() + 1);
-        assert!(s.world.node(0).expect("a node").io(0, s.step.get(), Io::Flush, IO_WITHIN).is_none(), "the export is gone");
-        s.ok(c, 0, Op::Attach { on: 0 });
         assert_eq!(s.read(0, 0), wrote);
     });
 }

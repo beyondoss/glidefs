@@ -29,6 +29,10 @@ mut_attempts_retries_permanent = []
 mut_backoff_uncapped = []
 # mut_alreadyexists_is_present: see kernels/src/pack_put.rs
 mut_alreadyexists_is_present = []
+# mut_request_unbounded, mut_request_bound_never_grows, mut_request_any_success_relaxes: see kernels/src/request_bound.rs
+mut_request_unbounded = []
+mut_request_bound_never_grows = []
+mut_request_any_success_relaxes = []
 # mut_absent_after_conflict_is_ok: see kernels/src/pack_put.rs
 mut_absent_after_conflict_is_ok = []
 # mut_marker_released_unnamed: see kernels/src/marker_release.rs
@@ -107,6 +111,8 @@ mut_new7_today = []
 mut_new8_today = []
 # resize_claim: every operation is admitted while a resize holds the name (the window between remove and recreate): glidefs `router::tests::test_no_operation_runs_inside_a_resize`.
 mut_n4_today = []
+mut_resize_drops_the_token = []
+mut_reopen_discards_unsynced = []
 mut_unwind_keeps_manifest = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.

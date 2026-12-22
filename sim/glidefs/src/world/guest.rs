@@ -118,7 +118,12 @@ impl Device {
     /// One ublk request, on a thread that stands for the ublk worker and the kernel under it.
     async fn request<T: Send + 'static>(&self, f: impl FnOnce(&Device) -> T + Send + 'static) -> T {
         let device = self.clone();
-        tokio::task::spawn_blocking(move || f(&device)).await.expect("a request does not panic")
+        match tokio::task::spawn_blocking(move || f(&device)).await {
+            Ok(answer) => answer,
+            // The daemon's runtime went before the request ran: the guest hears nothing of it.
+            Err(e) if e.is_cancelled() => std::future::pending().await,
+            Err(e) => std::panic::resume_unwind(e.into_panic()),
+        }
     }
 
     /// A deferred arm: the work runs as a task, and its result comes back to the worker. A task that dies answers EIO (`SubmitGuard`).

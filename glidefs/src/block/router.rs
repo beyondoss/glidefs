@@ -57,6 +57,18 @@ mod quiesce {
 }
 use quiesce::{Quiesced, quiesce};
 
+/// What a teardown does with the blocks the store lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseFor {
+    /// A detach or a shutdown: drain them.
+    Detach,
+    /// A purge, or a close of state that is dropped with them: no drain.
+    Discard,
+    /// A close that opens again (a resize): they stay in the cache's files, so no drain, and the cache is consumed only over a saved block map
+    /// (`export_lifecycle::reopen_close`).
+    Reopen,
+}
+
 /// The detach teardown's decision to clear the writer mark (`cache_loss::clear_go`), asked only with proof the export is quiesced.
 fn clear_go(_q: &Quiesced, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> Option<glidefs_kernels::cache_loss::ClearGo> {
     glidefs_kernels::cache_loss::clear_go(true, remaining, skip_drain, fenced_out, drained, manifest_ahead)
@@ -617,9 +629,9 @@ enum Creating {
 /// Pause a lifecycle operation after it claimed the export name.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
-struct LifecycleGate {
-    reached: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+pub(crate) struct LifecycleGate {
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
 }
 
 /// A PUT held between its read of the map and its read of the going-live hold, for tests that interleave a create with it.
@@ -818,6 +830,11 @@ pub struct ExportRouter {
 
     /// Names a resize holds (`export_lifecycle::lifecycle_gate`): every other lifecycle operation on one is refused until the resize's claim guard drops.
     resizing: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Names whose resize left its detach owed: the request repeated finishes it (`finish_resize_detach`).
+    resize_owes: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// Test-only: the step a resize stops at (`hold_resize_at`).
+    #[cfg(test)]
+    resize_gate: parking_lot::Mutex<Option<(u8, Arc<LifecycleGate>)>>,
 
     /// Names whose export left `exports` but whose cache is not closed (`detach_handoff`): `Closing` while a teardown runs, `Stranded` when it
     /// ended with something owed (a holder of the cache, blocks the store lacks) and the retry resumes it.
@@ -1307,9 +1324,13 @@ impl ExportRouter {
             exports: DashMap::new(),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             resizing: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            resize_owes: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            #[cfg(test)]
+            resize_gate: parking_lot::Mutex::new(None),
             detaching: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             max_exports: config.max_exports,
-            object_store: config.object_store,
+            // Every request of every export is waited for by the bytes it carries (`bounded_store`): uploads run under a `flush_lock` an attach takes.
+            object_store: Arc::new(crate::block::bounded_store::BoundedStore::new(config.object_store)),
             db_path: config.db_path,
             cache_dir: config.cache_dir,
             block_size: config.block_size,
@@ -1570,10 +1591,24 @@ impl ExportRouter {
         Ok(Some((config, read.head().inc)))
     }
 
-    /// The source the volume's definition names, for a durable record of its lineage (a snapshot entry's parent, the definition a resize
-    /// rewrites). A read that failed is refused with its own error, never recorded as "no lineage" (`export_lifecycle::lineage_record`).
+    /// The source the volume's definition names, for a durable record of its lineage (a snapshot entry's parent). A read that failed is refused
+    /// with its own error, never recorded as "no lineage" (`export_lifecycle::lineage_record`).
     async fn recorded_source(&self, name: &str, pool: &str) -> Result<Option<String>, RouterError> {
-        Ok(self.recorded_lineage(name, pool).await?.0)
+        use glidefs_kernels::export_lifecycle::{DefRead, Lineage, lineage_record};
+        let read = self.read_def(name, pool).await.map(|r| r.map(|(c, _)| c));
+        let seen = match &read {
+            Ok(Some(c)) if c.source.is_some() => DefRead::Source,
+            Ok(Some(_)) => DefRead::NoSource,
+            Ok(None) => DefRead::Missing,
+            Err(_) => DefRead::Failed,
+        };
+        match lineage_record(seen) {
+            Lineage::WithSource | Lineage::WithoutSource => Ok(read.ok().flatten().and_then(|c| c.source)),
+            Lineage::Refuse => Err(match read {
+                Err(e) => e,
+                Ok(_) => RouterError::Manifest(format!("the lineage of '{name}' is unknown")),
+            }),
+        }
     }
 
     /// [`Self::recorded_source`] for a volume this node holds: the writer holds the head it last wrote (`HeadHandle::current`), and its definition is the
@@ -1585,26 +1620,6 @@ impl ExportRouter {
                 Ok(serde_json::from_slice::<ExportConfig>(&body.def)?.source)
             }
             None => self.recorded_source(name, pool).await,
-        }
-    }
-
-    /// [`Self::recorded_source`] and the kind the definition records ([`ExportConfig::kind`]), from the one read: a call that rewrites the
-    /// definition (a resize) carries both.
-    async fn recorded_lineage(&self, name: &str, pool: &str) -> Result<(Option<String>, Option<crate::config::ExportKind>), RouterError> {
-        use glidefs_kernels::export_lifecycle::{DefRead, Lineage, lineage_record};
-        let read = self.read_def(name, pool).await.map(|r| r.map(|(c, _)| c));
-        let seen = match &read {
-            Ok(Some(c)) if c.source.is_some() => DefRead::Source,
-            Ok(Some(_)) => DefRead::NoSource,
-            Ok(None) => DefRead::Missing,
-            Err(_) => DefRead::Failed,
-        };
-        match lineage_record(seen) {
-            Lineage::WithSource | Lineage::WithoutSource => Ok(read.ok().flatten().map_or((None, None), |c| (c.source, c.kind))),
-            Lineage::Refuse => Err(match read {
-                Err(e) => e,
-                Ok(_) => RouterError::Manifest(format!("the lineage of '{name}' is unknown")),
-            }),
         }
     }
 
@@ -1750,12 +1765,12 @@ impl ExportRouter {
             Claim::Live(state, _) => {
                 let (dropped, counted) = (owed(&state.cache), counted(&state.cache));
                 let mark = self.closing_mark(name);
-                (dropped, counted, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, true, false, true).await) }))
+                (dropped, counted, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, CloseFor::Discard, true, false, true).await) }))
             }
             Claim::Strand(strand) => {
                 let (dropped, counted) = (owed(&strand.cache), counted(&strand.cache));
                 let mark = self.closing_mark(name);
-                (dropped, counted, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, true, false, true).await) }))
+                (dropped, counted, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, CloseFor::Discard, false, true).await) }))
             }
         };
         // The name stays `Closing` (`_held`) until its files are gone.
@@ -3120,7 +3135,7 @@ impl ExportRouter {
                 // `Live` moves neither `inc`, `published` nor `tok`, which is all `set_head` reads, so a deferred head is set before it.
                 cache.set_head(handle).await;
             } else {
-                // A fork into the source's own name (a parked volume reconstituted, a resize) rewrites the head it holds with a copy that names the
+                // A fork into the source's own name (a parked volume reconstituted) rewrites the head it holds with a copy that names the
                 // same packs: the writer attaches at its own token and commits the copy (the size it grew to) as its next commit.
                 let (g, l) = cache.held_token();
                 let held = crate::block::fence::compose_token(g, l);
@@ -5755,7 +5770,7 @@ impl ExportRouter {
     }
 
     /// Where the export named `name` lives (`detach_handoff::Loc`).
-    fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
+    pub(crate) fn loc_of(&self, name: &str) -> glidefs_kernels::detach_handoff::Loc {
         self.loc_in(&self.detaching.lock(), name)
     }
 
@@ -5872,84 +5887,151 @@ impl ExportRouter {
     }
 
     async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
+        use glidefs_kernels::export_lifecycle::{Resize, resize_plan};
         validate_export_name(name)?;
-        // Get current export info from the per-shard guard.
-        let (current_size, readonly, block_size, orig_pool, transport, compaction_cooldown, ublk_queues) = {
-            let entry = self
-                .exports
-                .get(name)
-                .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-            let state = entry.value();
+        let (current_size, readonly, cache, content_store, volume_manifest, transport, compaction_cooldown, ublk_queues) = {
+            let entry = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
+            let s = entry.value();
             (
-                state.handler.device_size(),
-                state.readonly,
-                state.cache.block_size(),
-                state.pool.clone(),
-                state.transport.clone(),
-                state.compaction_cooldown,
-                state.ublk_queues,
+                s.handler.device_size(),
+                s.readonly,
+                Arc::clone(&s.cache),
+                Arc::clone(&s.content_store),
+                Arc::clone(&s.volume_manifest),
+                s.transport.clone(),
+                s.compaction_cooldown,
+                s.ublk_queues,
             )
         };
 
-        #[allow(clippy::cast_sign_loss)]
-        let new_size_bytes = (new_size_gb * 1_073_741_824.0) as u64; // new_size_gb >= 0, result always positive
-        let current_size_gb = current_size as f64 / 1_073_741_824.0;
-
-        // Validate: grow only
-        if new_size_bytes < current_size {
-            return Err(RouterError::CannotShrink {
-                name: name.to_string(),
-                current_gb: current_size_gb,
-                requested_gb: new_size_gb,
-            });
+        // A resize is the holder's own operation: it runs under the token the export holds, decided against the head as it is now, before
+        // anything changes (`export_lifecycle::resize_plan`, theorem R).
+        let (g, l) = cache.held_token();
+        let fenced = || RouterError::Fenced { name: name.to_string(), op: "resize", generation: g, lease_revision: l };
+        let gone = || RouterError::ContentStore(crate::head::Error::Gone.into());
+        let handle = cache.head_handle().ok_or_else(fenced)?;
+        let read = handle.read_stored().await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(gone)?;
+        if read.head().inc != handle.current().await.0.inc {
+            return Err(gone());
         }
+        // The definition is the head's (T4.1): only the size and what the export runs with now change.
+        let mut config: ExportConfig = serde_json::from_slice(&read.body.def)?;
+        config.size_gb = new_size_gb;
+        config.block_size = Some(cache.block_size());
+        config.transport = Some(transport);
+        config.compaction_cooldown = (compaction_cooldown != 0).then_some(compaction_cooldown);
+        config.ublk_queues = ublk_queues;
+        let new_size_bytes = config.size_bytes();
 
-        // Idempotent: if already at or above requested size, nothing to do
-        if new_size_bytes <= current_size {
-            info!(
-                "Export '{}' already at size {}GB (requested {}GB), nothing to do",
-                name, current_size_gb, new_size_gb
-            );
-            return Ok(());
-        }
-
-        info!(
-            "Resizing export '{}': {}GB -> {}GB",
-            name, current_size_gb, new_size_gb
-        );
-
-        // Drain dirty blocks before resize
-        self.drain_export(name).await?;
-
-        // Remove export (preserves cache files)
-        self.detach_export(name).await?;
-
-        // Preserve lineage across resize: remove_export(purge=false) left
-        // the head in S3, so recover its definition's `source` ref before recreating.
-        let (prior_source, prior_kind) = self.recorded_lineage(name, &orig_pool).await?;
-
-        // Recreate with new size, loading from the manifest we just drained.
-        // This preserves access to pre-resize data via the block_map.
-        let config = ExportConfig {
-            name: name.to_string(),
-            size_gb: new_size_gb,
-            s3_prefix: (orig_pool != name).then_some(orig_pool),
-            block_size: Some(block_size),
-            flush_threshold: None,
-            flush_mode: None,
-            transport: Some(transport),
-            // Preserve the cooldown knob across resize (0 if it was disabled).
-            compaction_cooldown: (compaction_cooldown != 0).then_some(compaction_cooldown),
-            source: prior_source,
-            kind: prior_kind,
-            ublk_queues,
+        let token = match resize_plan(read.head().tok, crate::block::fence::compose_token(g, l), current_size, new_size_bytes) {
+            Resize::Fenced => return Err(fenced()),
+            Resize::Shrink => {
+                return Err(RouterError::CannotShrink { name: name.to_string(), current_gb: current_size as f64 / 1_073_741_824.0, requested_gb: new_size_gb });
+            }
+            Resize::Noop => return Ok(()),
+            Resize::Grow { token } => token,
         };
+        info!(export = %name, from_bytes = current_size, to_bytes = new_size_bytes, "resizing export");
 
-        self.create_export(config.clone(), readonly, Some(name), None)
-            .await?;
+        // The size is durable on the head first, while the export is still served: a failure here leaves it served as it was, and from here on
+        // every open of the volume (the one below, a re-PUT, a restart) takes the new size. The manifest's size is the one an open enforces; the
+        // definition names it.
+        {
+            let _flush = cache.flush_lock().lock().await;
+            volume_manifest.write().size = new_size_bytes;
+            cache.publish_live(&content_store, &volume_manifest).await?;
+            self.resize_step(1).await;
+            handle.resize(token, def_bytes(&config)).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        }
 
+        // Open it again at that size, as a restart does (`close_for_reopen`): the local cache files and the token stay. A close that cannot finish
+        // leaves the export served, or keeps its cache for the retry (`finish_resize_detach`).
+        self.resize_step(2).await;
+        drop((cache, content_store, volume_manifest, handle));
+        if let Err(e) = self.close_for_reopen(name).await {
+            if self.loc_of(name) != glidefs_kernels::detach_handoff::Loc::Serving {
+                self.resize_owes.lock().insert(name.to_string());
+            }
+            return Err(e);
+        }
+        self.resize_step(3).await;
+        self.create_export(config, readonly, None, None).await?;
         info!("Export '{}' resized to {}GB", name, new_size_gb);
         Ok(())
+    }
+
+    /// Stop the next resize at `step`: 1 the size is committed and the definition is not, 2 the head is recorded and the export still served,
+    /// 3 the export is detached and not yet open again.
+    #[cfg(test)]
+    pub(crate) fn hold_resize_at(&self, step: u8) -> Arc<LifecycleGate> {
+        let gate = Arc::new(LifecycleGate::default());
+        *self.resize_gate.lock() = Some((step, Arc::clone(&gate)));
+        gate
+    }
+
+    #[cfg(test)]
+    async fn resize_step(&self, step: u8) {
+        let gate = self.resize_gate.lock().take_if(|(at, _)| *at == step);
+        if let Some((_, g)) = gate {
+            g.reached.notify_one();
+            g.release.notified().await;
+        }
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    async fn resize_step(&self, _step: u8) {}
+
+    /// Close `name` for `resize_export` to open again: a restart of one export. The device goes, the flush cycle that runs ends, the handler
+    /// closes and the cache is closed with everything on disk. Nothing is drained, so a guest that writes all the while, or a store that is down,
+    /// does not hold it up, and the head keeps this writer's mark: the blocks still dirty are replayed by the open.
+    async fn close_for_reopen(&self, name: &str) -> Result<(), RouterError> {
+        use glidefs_kernels::detach_handoff::Op;
+        use glidefs_kernels::export_lifecycle::{Reopen, reopen_close};
+        self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Detach)?;
+        // A cache known to be unable to save its block map is detached from the start: the drain runs while the export is served, and one that
+        // cannot finish leaves it so. A sync that fails later is caught where the cache would be consumed (`close_export`).
+        if self.exports.get(name).is_some_and(|e| reopen_close(e.value().cache.local_sync_failed(), true) == Reopen::Keep) {
+            return self.detach_export(name).await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let transport = self.exports.get(name).map(|e| e.value().transport.clone());
+            // The export leaves the map only once its device is gone (`device_teardown::leaves_after_device`): a failure leaves it served.
+            if let Some(transport) = transport {
+                self.remove_device(name, &transport).await?;
+            }
+        }
+        let Claim::Live(state, _) = self.claim_export(Op::Detach, name) else { return Err(RouterError::Detaching(name.to_string())) };
+        let mark = self.closing_mark(name);
+        let task_name = name.to_string();
+        let (owed, _) = tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, CloseFor::Reopen, false, false, true).await) })
+            .await
+            .map_err(|e| RouterError::Io(std::io::Error::other(format!("teardown of '{name}' did not finish: {e}"))))?;
+        if !crate::block::detach::detach_reported(owed) {
+            // A cache that was kept is finished as a detach: drained, then its files removed. A failure keeps it, and the request repeated
+            // finishes it.
+            if self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Stranded {
+                return self.detach_export(name).await;
+            }
+            return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining: owed, iterations: 0 });
+        }
+        Ok(())
+    }
+
+    /// Finish the detach a resize of `name` left owed, so the request repeated can open the volume again. Nothing to do for any other name.
+    pub async fn finish_resize_detach(&self, name: &str) -> Result<(), RouterError> {
+        if !self.resize_owes.lock().contains(name) {
+            return Ok(());
+        }
+        self.detach_export(name).await?;
+        self.resize_owes.lock().remove(name);
+        Ok(())
+    }
+
+    /// Whether a resize holds `name` now.
+    pub fn is_resizing(&self, name: &str) -> bool {
+        self.resizing.lock().contains(name)
     }
 
     /// Tear down in-memory state for an export whose `save_export` failed
@@ -6003,7 +6085,7 @@ impl ExportRouter {
         }
 
         let retain = false;
-        let torn = Self::teardown_export(name, state, true, false, retain).await;
+        let torn = Self::teardown_export(name, state, CloseFor::Discard, true, false, retain).await;
         if torn.owed > 0 {
             self.fail_cleanup(name, &format!("the teardown owes {} blocks", torn.owed));
         }
@@ -6658,7 +6740,7 @@ impl ExportRouter {
                 let handle = tokio::spawn(async move {
                     // A purge skips draining, but it too must retain a cache
                     // whose last external holder has not released it yet.
-                    let t = Self::teardown_export(&task_name, *state, purge, pre_drained, true).await;
+                    let t = Self::teardown_export(&task_name, *state, if purge { CloseFor::Discard } else { CloseFor::Detach }, purge, pre_drained, true).await;
                     mark.finish(t)
                 });
                 (snapshot_cs, sweep_held, handle)
@@ -6668,7 +6750,7 @@ impl ExportRouter {
                 let mark = self.closing_mark(name);
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
-                    let t = Self::close_export(&task_name, None, strand, false, false, true).await;
+                    let t = Self::close_export(&task_name, None, strand, CloseFor::Detach, false, true).await;
                     mark.finish(t)
                 });
                 (None, None, handle)
@@ -6762,7 +6844,7 @@ impl ExportRouter {
                 info!("Shutting down export '{}'...", name);
                 // A process shutdown closes whatever it holds: nothing is retained for a retry that cannot come.
                 let retain = false;
-                let remaining = Self::teardown_export(&name, state, false, false, retain).await.owed;
+                let remaining = Self::teardown_export(&name, state, CloseFor::Detach, false, false, retain).await.owed;
                 (name, remaining)
             })
             .buffer_unordered(16)
@@ -6907,7 +6989,7 @@ impl ExportRouter {
     /// draining is wasted work.
     ///
     /// Returns the number of dirty blocks remaining (0 = fully drained or skipped).
-    async fn teardown_export(name: &str, state: ExportState, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
+    async fn teardown_export(name: &str, state: ExportState, close_for: CloseFor, abort_flush: bool, pre_drained: bool, retain: bool) -> Teardown {
         let ExportState {
             handler,
             cache,
@@ -6959,7 +7041,7 @@ impl ExportRouter {
         // SYNCING blocks' data instead of flushing them. Waiting for the
         // scheduler's current cycle to finish ensures the `.flushing`
         // file is cleaned up before drain runs.
-        if skip_drain {
+        if abort_flush {
             flush_handle.abort();
         }
         match flush_handle.await {
@@ -6975,19 +7057,19 @@ impl ExportRouter {
             }
         }
 
-        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, skip_drain, pre_drained, retain).await
+        Self::close_export(name, Some(handler), Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics }, close_for, pre_drained, retain).await
     }
 
     /// The rest of a teardown, once the scheduler is gone: drain, close the handler, close the cache. A detach (`retain`) that owes keeps the cache
     /// (`detach_handoff::teardown_end`) so its retry runs this again with `handler: None`; a process shutdown closes whatever it holds.
-    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, skip_drain: bool, pre_drained: bool, retain: bool) -> Teardown {
+    async fn close_export(name: &str, handler: Option<Arc<BlockHandler>>, parts: Stranded, close_for: CloseFor, pre_drained: bool, retain: bool) -> Teardown {
         let Stranded { cache, content_store, pack_index_cache, volume_manifest, metrics } = parts;
         // A writer superseded by a newer token left the volume to it, mark included: it clears nothing.
         let mut fenced_out = false;
+        let skip_drain = close_for != CloseFor::Detach;
         let remaining = if skip_drain {
-            // Purge path: skip drain entirely — dirty blocks are discarded.
-            // No manifest sync needed since S3 data will be deleted.
-            info!("Skipping drain for '{}' (purge)", name);
+            // Purge, or a resize's close: nothing is drained. A purge discards the dirty blocks; a resize keeps them on disk for its open.
+            info!("Skipping drain for '{}' (purge, or a close to open again)", name);
             0
         } else if pre_drained && glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()) && !cache.manifest_ahead(&volume_manifest) {
             // A detach drains once (T7.2): `remove_export` drained and synced before the device went, and nothing is dirty, syncing or unpublished
@@ -7071,6 +7153,20 @@ impl ExportRouter {
         let mut waited = 0u32;
         let (metadata_saved, refs_left, kept) = loop {
             match Arc::try_unwrap(cache) {
+                // A close that opens again saves the block map while it holds the cache alone, so no sync runs beside it; a cache that cannot
+                // save one is kept, and `close_for_reopen` drains it.
+                Ok(owned) if close_for == CloseFor::Reopen => {
+                    let map_saved = !owned.local_sync_failed()
+                        && owned.save_metadata().inspect_err(|e| warn!("Saving the block map of export '{}' failed: {}", name, e)).is_ok();
+                    match glidefs_kernels::export_lifecycle::reopen_close(owned.local_sync_failed(), map_saved) {
+                        glidefs_kernels::export_lifecycle::Reopen::Close => break (true, 0u64, None),
+                        glidefs_kernels::export_lifecycle::Reopen::Keep => {
+                            let owed = (owned.dirty_block_count() + owned.syncing_block_count()).max(1);
+                            warn!("Export '{}' keeps its cache: it cannot be opened again from its files, {} blocks are drained first", name, owed);
+                            return Self::teardown_outcome(owed, false, false, 0, retain, Some(Arc::new(owned)), content_store, pack_index_cache, volume_manifest, metrics);
+                        }
+                    }
+                }
                 Ok(owned) => match owned.shutdown().await {
                     Ok(draining) => {
                         draining.finish();
@@ -7552,6 +7648,144 @@ mod tests {
         })
         .await
         .expect("failed to create test router")
+    }
+
+    // ---- a lost reply holds no attach up (`request_bound`) ------------------------------------------------------------------------------------------------
+
+    /// An in-memory store whose PUTs or GETs of keys containing `needle` stall: the first `times` of them, for `for_secs` (`None`: never answered).
+    #[derive(Debug, Default)]
+    struct StallStore {
+        inner: object_store::memory::InMemory,
+        stall: parking_lot::Mutex<Option<Stall>>,
+        stalled: tokio::sync::Notify,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Stall {
+        verb: &'static str,
+        needle: &'static str,
+        times: u32,
+        for_secs: Option<u64>,
+    }
+
+    impl StallStore {
+        async fn gate(&self, verb: &'static str, key: &object_store::path::Path) {
+            let hit = {
+                let mut stall = self.stall.lock();
+                match stall.as_mut() {
+                    Some(s) if s.verb == verb && s.times > 0 && key.as_ref().contains(s.needle) => {
+                        s.times -= 1;
+                        Some(s.for_secs)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(for_secs) = hit {
+                self.stalled.notify_one();
+                match for_secs {
+                    Some(n) => tokio::time::sleep(std::time::Duration::from_secs(n)).await,
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    }
+
+    impl std::fmt::Display for StallStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("StallStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for StallStore {
+        async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.gate("put", l).await;
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.gate("get", l).await;
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// A router holding `src` with one dirty block, over a store that stalls as `stall` says from here on.
+    async fn stalling_setup(temp: &TempDir, stall: Stall) -> (Arc<ExportRouter>, Arc<StallStore>) {
+        let store = Arc::new(StallStore::default());
+        let router = Arc::new(create_test_router_on(temp, store.clone()).await);
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        *store.stall.lock() = Some(stall);
+        (router, store)
+    }
+
+    /// The reply to a pack PUT made under the flush lock never comes. An attach, which takes that lock, is answered inside the 30 s its caller
+    /// waits; the flush fails visibly and the next one publishes the block.
+    #[tokio::test]
+    async fn an_attach_is_answered_while_a_pack_put_is_never_answered() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: 1, for_secs: None }).await;
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move { router.drain_export("src").await }
+        });
+        store.stalled.notified().await;
+        tokio::time::pause();
+        let attach = tokio::time::timeout(std::time::Duration::from_secs(30), router.enforce_attach_fence("src", 1, 1, None)).await;
+        assert_eq!(attach.expect("the attach waited past its caller").unwrap(), crate::block::fence::Fence::Grant);
+        assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
+        router.drain_export("src").await.expect("the next flush publishes the block");
+        assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
+    }
+
+    /// A link on which a pack PUT takes 25 s, past the bound of its first try: the tries that follow wait longer, and one lands.
+    #[tokio::test]
+    async fn an_upload_slower_than_its_bound_lands_on_a_later_try() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: u32::MAX, for_secs: Some(25) }).await;
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move {
+                let mut failed = 0;
+                while router.drain_export("src").await.is_err() {
+                    failed += 1;
+                    assert!(failed < 4, "the upload never lands");
+                }
+                failed
+            }
+        });
+        store.stalled.notified().await;
+        tokio::time::pause();
+        let failed = drain.await.unwrap();
+        assert!(failed >= 1, "the first try is given up before 25 s");
+        assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
+    }
+
+    /// The reply to the head read an attach makes never comes: the read is sent again, and the attach is answered.
+    #[tokio::test]
+    async fn an_attach_whose_head_read_is_never_answered_reads_again() {
+        let temp = TempDir::new().unwrap();
+        let (router, _store) = stalling_setup(&temp, Stall { verb: "get", needle: "/h/", times: 1, for_secs: None }).await;
+        tokio::time::pause();
+        let attach = tokio::time::timeout(std::time::Duration::from_secs(30), router.enforce_attach_fence("src", 1, 1, None)).await;
+        assert_eq!(attach.expect("the attach waited past its caller").unwrap(), crate::block::fence::Fence::Grant);
     }
 
     fn test_export_config(name: &str) -> ExportConfig {
