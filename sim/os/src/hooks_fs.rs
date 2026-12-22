@@ -82,6 +82,8 @@ pub(crate) fn in_memory(said: &str) -> i64 {
     fd
 }
 
+const FS_IOC_GETVERSION: libc::c_ulong = 0x8008_7601;
+
 // --- the machine's own files ---
 
 /// Whether this is the code under simulation asking about `/proc`, `/sys` or a device. What they hold is the machine's: its load, its memory, its
@@ -95,6 +97,24 @@ pub(crate) unsafe fn of_the_machine(path: *const c_char) -> bool {
     let path = unsafe { CStr::from_ptr(path) }.to_bytes();
     let under = |root: &[u8]| path.strip_prefix(root).is_some_and(|rest| matches!(rest.first(), None | Some(b'/')));
     simulated() && !matches!(path, b"/dev/zero" | b"/dev/null") && [b"/proc".as_slice(), b"/sys", b"/dev"].iter().any(|root| under(root))
+}
+
+/// A path of `/proc` or `/sys` is not there, as for every other call (RocksDB asks of a device's). Any other real path is refused: it would
+/// tell the run's directory.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn realpath(path: *const c_char, out: *mut c_char) -> *mut c_char {
+    // SAFETY: the caller's C string, as libc's contract.
+    if unsafe { of_the_machine(path) } {
+        set_errno(libc::ENOENT);
+        return std::ptr::null_mut();
+    }
+    if simulated() {
+        refuse_call("realpath");
+    }
+    static REAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let real = *REAL.get_or_init(|| next(c"realpath") as usize);
+    // SAFETY: libc's function of this name, with the caller's arguments.
+    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char>(real)(path, out) }
 }
 
 // --- where a thread is ---
@@ -403,7 +423,7 @@ fn next(name: &CStr) -> *mut c_void {
 
 fn forget(fd: c_int) {
     hooks_net::close(fd);
-    enter(|_| state().close(fd));
+    enter(|c| state().close(fd, c.proc()));
 }
 
 #[unsafe(no_mangle)]
@@ -433,7 +453,7 @@ fn duplicated(old: c_int, new: i64) -> i64 {
     hooks_net::refuse_socket(old, "dup");
     hooks_net::refuse_socket(new as c_int, "dup");
     if new >= 0 {
-        enter(|_| state().duplicate(old, new as c_int));
+        enter(|c| state().duplicate(old, new as c_int, c.proc()));
     }
     new
 }
@@ -449,11 +469,33 @@ unsafe extern "C" fn dup2(old: c_int, new: c_int) -> c_int {
     errno_result(if old == new { r } else { duplicated(old, r) }) as c_int
 }
 
+/// `fcntl(2)`'s record lock of a whole file, which RocksDB takes.
+fn record_lock(c: &mut Ctx, at: At, fd: c_int, lock: &libc::flock) -> i64 {
+    if (i32::from(lock.l_whence), lock.l_start, lock.l_len) != (libc::SEEK_SET, 0, 0) {
+        refuse("an fcntl lock of part of a file");
+    }
+    c.preempt(Event::Lock, lock.l_type as u64);
+    let exclusive = match i32::from(lock.l_type) {
+        libc::F_RDLCK => Some(false),
+        libc::F_WRLCK => Some(true),
+        _ => None,
+    };
+    let st = real_fstat(fd);
+    let file = (st.st_dev, number(st.st_dev, st.st_ino));
+    if state().record_lock(at, file, exclusive, c.proc()) { 0 } else { i64::from(-libc::EAGAIN) }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, arg: i64) -> c_int {
-    let locks = [libc::F_SETLK, libc::F_SETLKW, libc::F_GETLK, libc::F_OFD_SETLK, libc::F_OFD_SETLKW, libc::F_OFD_GETLK];
+    let locks = [libc::F_SETLKW, libc::F_GETLK, libc::F_OFD_SETLK, libc::F_OFD_SETLKW, libc::F_OFD_GETLK];
     if locks.contains(&cmd) && enter(|_| tracked(fd)).flatten().is_some() {
-        refuse("an fcntl lock");
+        refuse("this fcntl lock");
+    }
+    if cmd == libc::F_SETLK
+        // SAFETY: `F_SETLK`'s argument is the caller's live `flock`.
+        && let Some(r) = on_fd(fd, |c, at| record_lock(c, at, fd, unsafe { &*(arg as *const libc::flock) }))
+    {
+        return errno_result(r) as c_int;
     }
     let mut r = sys(libc::SYS_fcntl, [i64::from(fd), i64::from(cmd), arg, 0, 0, 0]);
     if matches!(cmd, libc::F_DUPFD | libc::F_DUPFD_CLOEXEC) {
@@ -490,6 +532,11 @@ unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ioctl(fd: c_int, request: libc::c_ulong, arg: i64) -> c_int {
+    // A file's generation number is the machine's: a simulated filesystem has none, as tmpfs.
+    if request == FS_IOC_GETVERSION && simulated() {
+        set_errno(libc::ENOTTY);
+        return -1;
+    }
     if !matches!(request, libc::FIOCLEX | libc::FIONCLEX | libc::FIONBIO) && enter(|_| tracked(fd)).flatten().is_some() {
         refuse("an ioctl");
     }
@@ -635,6 +682,13 @@ unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, len: size_t, off: o
     // SAFETY: the caller's buffer, as libc's contract.
     let part = unsafe { bytes(buf, len) };
     errno_result(write_parts(fd, &[part], Some(off as u64), call).unwrap_or_else(call)) as ssize_t
+}
+
+/// The same call by its other name, which C++ uses.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, len: size_t, off: off_t) -> ssize_t {
+    // SAFETY: the caller's arguments, unchanged; `off_t` has 64 bits here.
+    unsafe { pread64(fd, buf, len, off) }
 }
 
 /// The ublk device's cold reads call it by this name (`block/ublk/device.rs`, `build_read_chunks_in_file`).
@@ -989,7 +1043,7 @@ pub(crate) fn assert_linked() {
         (stat64 as *const () as usize, libc::stat64 as *const () as usize, "stat64"),
         (readdir64 as *const () as usize, libc::readdir64 as *const () as usize, "readdir64"),
     ];
-    std::hint::black_box([stat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const ()]);
+    std::hint::black_box([stat as *const (), pread as *const (), realpath as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const ()]);
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the disk would not see it");
     }

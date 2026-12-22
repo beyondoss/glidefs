@@ -217,9 +217,12 @@ pub(crate) struct Open {
 }
 
 struct Lock {
+    /// `fcntl`'s, which its process holds; else `flock`'s, which an open file description does. The two do not see each other.
+    record: bool,
     at: At,
     /// The device and inode `/proc/locks` names it by.
     file: (u64, u64),
+    /// Of a `flock`'s lock.
     description: u64,
     exclusive: bool,
     proc: Proc,
@@ -697,35 +700,52 @@ impl State {
     }
 
     /// `new` now names what `old` does (or nothing tracked).
-    pub fn duplicate(&mut self, old: i32, new: i32) {
-        self.close(new);
+    pub fn duplicate(&mut self, old: i32, new: i32, proc: Proc) {
+        self.close(new, proc);
         if let Some(&o) = self.fds.get(&old) {
             self.fds.insert(new, o);
         }
     }
 
-    pub fn close(&mut self, fd: i32) {
+    pub fn close(&mut self, fd: i32, proc: Proc) {
         let Some(o) = self.fds.remove(&fd) else { return };
+        // A record lock goes when its process closes any descriptor of the file (`fcntl(2)`).
+        self.locks.retain(|l| !(l.record && l.proc == proc && l.at == o.at));
         if !self.fds.values().any(|other| other.description == o.description) {
-            self.locks.retain(|l| l.description != o.description);
+            self.locks.retain(|l| l.record || l.description != o.description);
             self.told.remove(&o.description);
         }
     }
 
     /// `flock(2)`: locks belong to the open file description, and converting one drops it first. Whether it was granted.
     pub fn flock(&mut self, o: Open, file: (u64, u64), lock: Option<bool>, proc: Proc) -> bool {
-        self.locks.retain(|l| l.description != o.description);
+        self.locks.retain(|l| l.record || l.description != o.description);
         let Some(exclusive) = lock else { return true };
-        if self.locks.iter().any(|l| l.at == o.at && (exclusive || l.exclusive)) {
+        if self.locks.iter().any(|l| !l.record && l.at == o.at && (exclusive || l.exclusive)) {
             return false;
         }
-        self.locks.push(Lock { at: o.at, file, description: o.description, exclusive, proc });
+        self.locks.push(Lock { record: false, at: o.at, file, description: o.description, exclusive, proc });
         true
     }
 
-    /// Every lock held: whose, whether it is exclusive, and of which device and inode.
-    pub fn locks(&self) -> impl Iterator<Item = (Proc, bool, (u64, u64))> {
-        self.locks.iter().map(|l| (l.proc, l.exclusive, l.file))
+    /// `fcntl(2)`: a process's lock of a file, converted or dropped in one step. Whether it was granted.
+    pub fn record_lock(&mut self, at: At, file: (u64, u64), lock: Option<bool>, proc: Proc) -> bool {
+        let held = |l: &Lock| l.record && l.at == at;
+        if let Some(exclusive) = lock
+            && self.locks.iter().any(|l| held(l) && l.proc != proc && (exclusive || l.exclusive))
+        {
+            return false;
+        }
+        self.locks.retain(|l| !(held(l) && l.proc == proc));
+        if let Some(exclusive) = lock {
+            self.locks.push(Lock { record: true, at, file, description: 0, exclusive, proc });
+        }
+        true
+    }
+
+    /// Every lock held: whether it is a record lock, whose, whether it is exclusive, and of which device and inode.
+    pub fn locks(&self) -> impl Iterator<Item = (bool, Proc, bool, (u64, u64))> {
+        self.locks.iter().map(|l| (l.record, l.proc, l.exclusive, l.file))
     }
 
     pub fn is_full(&self, disk: usize) -> bool {

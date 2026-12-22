@@ -1,6 +1,6 @@
 //! What `/proc` says of the simulated processes. A WAL lock is believed to be the parent's only when `/proc/self/status` names a parent and
 //! `/proc/locks` shows that parent holding the file (`block/wal.rs`, `parent_holds`), so both are answered from what is known here: who started
-//! whom, and the `flock`s of [`crate::disk`]. No other file under `/proc` is there.
+//! whom, and the locks of [`crate::disk`]. No other file under `/proc` is there.
 use crate::disk::state;
 use crate::sched::Proc;
 use std::collections::BTreeMap;
@@ -38,10 +38,11 @@ pub(crate) fn read(path: &[u8], me: Proc) -> Option<String> {
         }
         b"/proc/locks" => {
             let mut out = String::new();
-            for (n, (proc, exclusive, (dev, ino))) in state().locks().enumerate() {
+            for (n, (record, proc, exclusive, (dev, ino))) in state().locks().enumerate() {
+                let api = if record { "POSIX" } else { "FLOCK" };
                 let kind = if exclusive { "WRITE" } else { "READ " };
                 let (major, minor) = (libc::major(dev), libc::minor(dev));
-                let _ = writeln!(out, "{}: FLOCK  ADVISORY  {kind} {} {major:02x}:{minor:02x}:{ino} 0 EOF", n + 1, proc.0);
+                let _ = writeln!(out, "{}: {api}  ADVISORY  {kind} {} {major:02x}:{minor:02x}:{ino} 0 EOF", n + 1, proc.0);
             }
             Some(out)
         }

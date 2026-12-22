@@ -1,7 +1,7 @@
 //! A deterministic Linux for one process.
 //!
 //! Code under simulation is the production code, unmodified: it calls libc, and in a binary that links this crate libc's thread, futex, clock,
-//! entropy, file and stream socket (loopback TCP, Unix) functions are ours ([`hooks`], [`hooks_fs`], [`hooks_net`]). One thread runs at a time and a seed decides which ([`sched`]), so a run is a function of its seed.
+//! entropy, file and stream socket (loopback TCP, Unix) functions are ours ([`hooks`], [`hooks_fs`], [`hooks_net`], [`hooks_sync`]). One thread runs at a time and a seed decides which ([`sched`]), so a run is a function of its seed.
 //!
 //! What a seed explores: every order of threads at the points where they can be descheduled here (a hooked call). What it cannot: two threads
 //! interleaving between hooked calls (a race on bare atomics; loom's job).
@@ -15,6 +15,7 @@ mod disk;
 mod hooks;
 mod hooks_fs;
 mod hooks_net;
+mod hooks_sync;
 mod pids;
 mod proc;
 mod raw;
@@ -30,11 +31,14 @@ pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedul
 /// Run `f` as the simulation's first thread, in [`Proc::WORLD`]. Call once per OS process, from its main thread.
 ///
 /// Calls [`fix_layout`] first.
+///
+/// Unfinished threads stay parked, so a program that linked C++ ends with `_exit`: its static destructors may join them.
 pub fn run<R>(config: Config, f: impl FnOnce() -> R) -> (R, Report) {
     fix_layout();
     hooks::assert_linked();
     hooks_fs::assert_linked();
     hooks_net::assert_linked();
+    hooks_sync::assert_linked();
     sched::watch();
     sched::start(config);
     let r = f();
