@@ -601,6 +601,8 @@ mut_zc4_slot_wait_ignores_deadline = ["glidefs-kernels/mut_zc4_slot_wait_ignores
 mut_zc5_clean_wait_ignores_deadline = ["glidefs-kernels/mut_zc5_clean_wait_ignores_deadline"]
 mut_zc6_clean_wait_proceeds_at_deadline = ["glidefs-kernels/mut_zc6_clean_wait_proceeds_at_deadline"]
 mut_zc7_evict_refusal_spins = ["glidefs-kernels/mut_zc7_evict_refusal_spins"]
+# `backfill_kernel::fill_verdict` lets a writer go on over another writer's unfilled CLEAN block: `a_zero_waits_for_a_siblings_unfilled_block` red.
+mut_fill1_unfilled_lands = ["glidefs-kernels/mut_fill1_unfilled_lands"]
 mut_x2_commit_before_data = ["glidefs-kernels/mut_x2_commit_before_data"]
 mut_x9_fetch_before_claim = ["glidefs-kernels/mut_x9_fetch_before_claim"]
 mut_a_taken_id_is_fatal = ["glidefs-kernels/mut_a_taken_id_is_fatal"]

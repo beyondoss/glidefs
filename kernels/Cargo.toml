@@ -764,6 +764,8 @@ mut_zc5_clean_wait_ignores_deadline = []
 mut_zc6_clean_wait_proceeds_at_deadline = []
 # A refusal with no slot held goes straight round again (no pause): Verus red on `attempts::zc_evict_pause_ms`.
 mut_zc7_evict_refusal_spins = []
+# fill_verdict lets a writer go on over another writer's unfilled CLEAN block.
+mut_fill1_unfilled_lands = []
 
 # copy_verdict (K6): `kernels/tests/copy_verdict.rs` and Verus red under each.
 # A fork commits without re-reading its source.

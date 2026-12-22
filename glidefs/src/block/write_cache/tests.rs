@@ -4861,7 +4861,7 @@ async fn promote_claimed_late_does_not_clobber_sibling_write() {
     }
 }
 
-/// A plain writer (`require_promotion=false`: `write`, `zero_range`) that waits
+/// A plain writer (`require_promotion=false`: `write`) that waits
 /// on a promoter's claim must wait for it, however long the holder's disk
 /// takes: failing the I/O (EIO) can turn the guest filesystem read-only, and
 /// proceeding unpromoted loses the rest of the block. The holder here is a
@@ -4880,7 +4880,7 @@ async fn promote_waits_past_five_seconds_for_a_slow_holder() {
     assert!(h.cache.inner.promote_claim.try_claim(0));
     let cache = &h.cache;
     let res = std::thread::scope(|s| {
-        let w = s.spawn(|| cache.zero_range(4096, 4096));
+        let w = s.spawn(|| cache.write(4096, &[0; 4096]));
         // Past the old 5 s deadline.
         std::thread::sleep(std::time::Duration::from_secs(6));
         cache.inner.promote_claim.release(0);
@@ -4890,7 +4890,7 @@ async fn promote_waits_past_five_seconds_for_a_slow_holder() {
     let got = h.cache.read_local_only(0, 4096).unwrap();
     assert!(got.iter().all(|&b| b == 0xAA), "page 0 lost: {:#04x}", got[0]);
     let got = h.cache.read_local_only(4096, 4096).unwrap();
-    assert!(got.iter().all(|&b| b == 0), "page 1 not zeroed");
+    assert!(got.iter().all(|&b| b == 0), "page 1 not written");
 }
 
 /// A materialization holds the block's promote claim across its S3 fetch and

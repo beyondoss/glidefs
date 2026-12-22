@@ -316,6 +316,10 @@ impl WriteCache<Active> {
     /// This is much faster for large ranges.
     ///
     /// On other platforms, falls back to writing a static zero buffer.
+    ///
+    /// A range that covers a block only in part keeps the block's other bytes, so it lands only on a block that holds them: an evicted
+    /// one returns `CacheError::BlockEvicted` and the caller fills it again (as [`write_with_eviction_check`](Self::write_with_eviction_check)
+    /// and the zero-copy promote do).
     pub fn zero_range(&self, offset: u64, len: u64) -> Result<(), CacheError> {
         let Some(end) = self.admit_write(offset, len)? else {
             return Ok(());
@@ -331,7 +335,8 @@ impl WriteCache<Active> {
 
         // Promote SYNCING blocks from flushing → active before zeroing.
         // Also recovers NOT_PRESENT blocks if flushing file is still available.
-        let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, false)?;
+        let fully_covers = offset % block_size == 0 && len % block_size == 0;
+        let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, !fully_covers)?;
 
         // Mark blocks present AFTER promote but BEFORE zero write.
         // Same invariant as write() — prevents prefetch race where prefetch
