@@ -31,7 +31,8 @@
 //!
 //! A guest I/O error is legal on an unhealthy node, on a superseded one, past the volume's size, while a call that moves the volume runs, or
 //! while a claim or an unfinished purge is left. After `Settled` every fault is healed, and every live volume must have been written, flushed
-//! and read.
+//! and read. Not one whose purge was refused `fenced` and that nothing attached since: instd drops its record then (`world/control.rs`,
+//! `Life::Retired`), and whether the refusal was right is judged by the table.
 //!
 //! **Every excuse ends with its cause.** A call whose node died is over; only what it may have left in the store or on a disk is kept.
 //! "May have happened" is an answer that is not a 4xx, or none because the node died.
@@ -171,6 +172,8 @@ struct State {
     refused_after_settle: bool,
     /// Purges sent, over every life of the name.
     purges: u32,
+    /// Its purge was refused `fenced` and nothing has attached it since: the caller's record is gone and it asks for the volume no more.
+    given_up: bool,
     wrote: bool,
     flushed: bool,
     read: bool,
@@ -399,6 +402,11 @@ impl Progress {
         }
         let v = self.vols.entry(c.vol).or_default();
         v.moves += u32::from(moves(c.request));
+        if c.request == Request::Purge && matches!(answer, Answer::Refused { code, .. } if code == "fenced") {
+            v.given_up = true;
+        } else if attaches(c.request) && done(answer) {
+            v.given_up = false;
+        }
         if matches!(answer, Answer::Refused { status: ..500, .. }) {
             return;
         }
@@ -731,7 +739,7 @@ impl Rule for Progress {
         for (vol, v) in &self.vols {
             let latched = self.latched.iter().any(|&(node, of)| of == *vol && v.may_hold.contains(&node));
             let rotten = self.damaged.iter().any(|&(node, of)| of == *vol && (v.may_hold.contains(&node) || v.mark.contains(&node)));
-            if self.settled && v.live && !v.refused_after_settle && !rotten && !(v.wrote && (v.flushed || latched) && v.read) {
+            if self.settled && v.live && !v.given_up && !v.refused_after_settle && !rotten && !(v.wrote && (v.flushed || latched) && v.read) {
                 let text = format!("volume {vol} after settle: written {}, flushed {}, read {}", v.wrote, v.flushed, v.read);
                 return broken("stuck_after_settle", text);
             }
@@ -875,6 +883,20 @@ mod tests {
         };
         assert_eq!(fork(true), None);
         assert_eq!(fork(false).as_deref(), Some("wrong_refusal"), "the source is the one it was");
+    }
+
+    #[test]
+    fn a_volume_whose_purge_was_refused_fenced_is_asked_for_no_more() {
+        let after = |request| {
+            let mut h = made();
+            h.fault(Fault::FailSyncs { node: 1, n: 1 });
+            h.call(N1, 0, Control::Attach { on: 1 }, Request::Attach, 2).answer(0, server_error("unnamed"));
+            h.call(N0, 0, Control::Purge, request, 1).refused(409, "fenced");
+            h.push(What::Settled);
+            h.judge()
+        };
+        assert_eq!(after(Request::Purge), None);
+        assert_eq!(after(Request::Drain).as_deref(), Some("stuck_after_settle"), "only a purge gives the volume up");
     }
 
     #[test]
