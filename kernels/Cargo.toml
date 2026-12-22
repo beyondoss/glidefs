@@ -769,6 +769,10 @@ mut_f1_never_rotates = []
 # `socket_path`: the server removes whatever file is at its Unix socket path, a regular file or a live peer's socket: Verus red on `socket_path::thm_a_path_is_removed_only_when_it_is_a_stale_socket`; `kernels/tests/socket_path.rs`.
 mut_socket_removes_anything = []
 
+# `layer_blob` (area O, OCI-12): a pulled layer blob is used whatever was read of it (the digest was checked only if the decoder read the stream to
+# its end, today): Verus red on `layer_blob::blob_verdict`; `kernels/tests/layer_blob.rs`.
+mut_oci12_today = []
+
 # `oci_layer` (area O). Each is red in Verus on the named fn and in the named test calling the real kernel.
 # A whiteout's path is joined to the scratch root as the tar entry gave it (`..`, absolute, empty and `.` names pass): Verus red on `oci_layer::layer_entry`; `kernels/tests/oci_layer.rs`.
 mut_oci6_today = []
