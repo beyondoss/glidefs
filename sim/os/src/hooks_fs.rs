@@ -209,11 +209,11 @@ pub(crate) fn reboot(node: u32) {
 }
 
 /// The kernel's boot id is the machine's, not this host's: it survives a killed process and changes with a power loss.
-fn boot_id(node: u32) -> c_int {
+fn boot_id(node: u32) -> i64 {
     let boots = BOOTS.lock().expect("no thread dies holding the boot counts").get(&node).copied().unwrap_or(0);
     let id = format!("{node:08}-0000-0000-0000-{boots:012}\n");
-    let fd = sys(libc::SYS_memfd_create, [c"boot_id".as_ptr() as i64, 0, 0, 0, 0, 0]) as c_int;
-    let n = sys(libc::SYS_pwrite64, [i64::from(fd), id.as_ptr() as i64, id.len() as i64, 0, 0, 0]);
+    let fd = sys(libc::SYS_memfd_create, [c"boot_id".as_ptr() as i64, 0, 0, 0, 0, 0]);
+    let n = sys(libc::SYS_pwrite64, [fd, id.as_ptr() as i64, id.len() as i64, 0, 0, 0]);
     assert!(fd >= 0 && n == id.len() as i64, "a memfd holds the boot id");
     fd
 }
