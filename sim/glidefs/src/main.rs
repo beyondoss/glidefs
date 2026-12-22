@@ -258,6 +258,7 @@ fn one() -> ! {
         virtual_time: report.virtual_time,
         panics: glidefs::task::panic_count(),
         reach: r#gen::reach(&history).into_iter().map(|(k, n)| (k.to_owned(), n)).collect(),
+        unbuilt: r#gen::unbuilt(&plan, &history).into_iter().map(str::to_owned).collect(),
     }));
     std::process::exit(0)
 }
@@ -457,6 +458,9 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 };
                 line(boot(*b), None, None, format!("down; its disk {disk}"))
             }
+            What::Built(setup) => line("", None, None, format!("built with {setup:?}")),
+            What::GcBegan { step, grace_ms } => line("gc", None, Some(*step), format!("collector run, grace {grace_ms} ms")),
+            What::Multipart { uploads } => line("", None, None, format!("{uploads} uploads in parts")),
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),
             What::Stored { findings, gc_error, .. } => line("gc", None, None, format!("fsck: {} findings {findings:?}, collector error {gc_error:?}", findings.len())),
             What::Settled => line("", None, None, "---- settled: faults healed, nodes up, writers quiet ----".into()),

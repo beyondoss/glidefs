@@ -154,6 +154,11 @@ impl Cloud {
         lock(&self.net).lines.values_mut().for_each(|l| (l.faults, l.denied) = ([None; 2], [false; 2]));
     }
 
+    /// How many uploads the bucket has put together from parts.
+    pub fn multipart_uploads(&self) -> u64 {
+        lock(&self.bucket).multipart
+    }
+
     /// What is stored, with no latency and no faults: for fsck and settle only.
     pub fn truth(self: &Arc<Self>) -> (Arc<dyn ObjectStore>, Arc<dyn MetaStore>) {
         let link = Link { cloud: Arc::clone(self), who: None };
@@ -162,11 +167,6 @@ impl Cloud {
             Heads::Dynamo => Arc::new(link.ddb()),
         };
         (link.objects(), heads)
-    }
-
-    /// Whether `key` was ever stored, deleted since or not.
-    pub fn was_written(&self, key: &str) -> bool {
-        lock(&self.bucket).was_written(key)
     }
 
     fn line(&self, who: LinkId) -> Line {

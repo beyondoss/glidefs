@@ -280,14 +280,15 @@ fn a_rotten_wal_record_that_a_sync_covered_is_refused() {
 }
 
 /// The daemon dies between the tomb and the index delete of the cut it forked from. The collector takes the snapshot and the tomb, which leaves an
-/// index entry naming nothing: the leftover `ARCHITECTURE.md` documents, not lost data.
+/// index entry naming nothing: the leftover `ARCHITECTURE.md` documents, not lost data. Red when `check/storage.rs` excuses no leftover.
 #[test]
 fn an_index_entry_left_by_a_delete_that_died_is_not_lost_data() {
     let fork = json!([12_000, {"Control": [1, {"Fork": {"on": 0, "from": {"Volume": 0}}}]}]);
     let kill = json!({"Kill": {"node": 0, "down_ms": 1000}});
     let h = collects("gc-leftover", 1, &[create(), write(10_000), fork, chaos(12_570, kill)]);
     let settled = h.iter().rev().find_map(|e| e["what"]["Stored"]["findings"].as_array()).expect("a last look");
-    assert!(settled.iter().any(|f| f["family"] == "snapshot-index"), "the kill no longer lands between the two: {settled:?}");
+    let dangling = |f: &Value| f["via"].as_str().is_some_and(|v| v.starts_with("snapshot-index:"));
+    assert!(settled.iter().any(dangling), "the kill no longer lands between the two: {settled:?}");
 }
 
 /// Every fault at once on a busy volume, over 500 seeds, each run twice.
