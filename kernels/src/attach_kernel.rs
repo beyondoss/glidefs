@@ -20,11 +20,16 @@
 //!   [`lemma_an_unwind_of_a_new_unsaved_volume_deletes`] is its liveness partner; a state the unwind cannot read is `Retry` (the manifest
 //!   stays for the purge of the name), never a delete and never a drop.
 //!
+//! * [`attach_admit`]: one attach of a volume name at a time on a daemon (the router's `AttachHold`). Over two attaches of one name, in every
+//!   interleaving with each other and with a detach, the unwind of one never removes the export the other installed
+//!   ([`thm_an_unwind_removes_only_what_its_attach_installed`]). [`lemma_a_name_no_attach_holds_is_admitted`] is the liveness partner, under
+//!   FA-attach-ends: an admitted attach ends (every wait of it is a request with a bound), and ending releases the name.
+//!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_keeps_manifest` (an unwind never deletes the store state),
 //! `mut_attach_answers_before_live` (success is answered before the head's `Creating -> Live` PUT is acknowledged),
 //! `mut_attach_keeps_deviceless` (an export whose definition is saved
 //! is kept whether or not its device is registered), `mut_drop_counts_inflight_registration` (a registration still running counts as registered
-//! when the guard decides).
+//! when the guard decides), `mut_attach_no_hold` (a second attach of a name is admitted while the first is in progress).
 
 use vstd::prelude::*;
 
@@ -307,6 +312,147 @@ pub proof fn thm_a_pending_unwind_always_runs(needs_device: bool, a: Attach)
 {
 }
 
+
+// ---- One attach of a name at a time ----
+
+/// What a request to attach a name is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admit {
+    /// It takes the name's hold and runs.
+    Admit,
+    /// Another attach of the name is in progress: answered `retry_later`, nothing read or written.
+    Retry,
+}
+
+#[cfg(not(feature = "mut_attach_no_hold"))]
+pub open spec fn admit_spec(held: bool) -> Admit {
+    if held { Admit::Retry } else { Admit::Admit }
+}
+
+/// Mutation: there is no hold.
+#[cfg(feature = "mut_attach_no_hold")]
+pub open spec fn admit_spec(held: bool) -> Admit {
+    Admit::Admit
+}
+
+#[cfg(not(feature = "mut_attach_no_hold"))]
+pub fn attach_admit(held: bool) -> (a: Admit)
+    ensures
+        a == admit_spec(held),
+{
+    if held { Admit::Retry } else { Admit::Admit }
+}
+
+#[cfg(feature = "mut_attach_no_hold")]
+pub fn attach_admit(held: bool) -> (a: Admit)
+    ensures
+        a == admit_spec(held),
+{
+    Admit::Admit
+}
+
+/// Two attaches of one name (`false` and `true` say which) and the export map's entry for it. `installed_by` is who installed the export there
+/// now; `missed` is an attach that found no export when it looked, so it is on the create path, the only one that unwinds.
+pub struct Name {
+    pub holds_a: bool,
+    pub holds_b: bool,
+    pub missed_a: bool,
+    pub missed_b: bool,
+    pub installed_by: Option<bool>,
+}
+
+pub enum NEvent {
+    /// A request takes the name (if admitted) and, in the same step, looks it up.
+    Arrive { b: bool },
+    /// Its create installs the export; a create that finds one installs nothing.
+    Install { b: bool },
+    /// It failed and unwinds: the export under the name is removed, and the hold released.
+    Unwind { b: bool },
+    /// It ended without unwinding.
+    End { b: bool },
+    /// A detach or purge removes the export. It installs nothing, so it takes no hold.
+    Detach,
+}
+
+pub open spec fn holds(n: Name, b: bool) -> bool {
+    if b { n.holds_b } else { n.holds_a }
+}
+
+pub open spec fn missed(n: Name, b: bool) -> bool {
+    if b { n.missed_b } else { n.missed_a }
+}
+
+pub open spec fn set(n: Name, b: bool, h: bool, m: bool) -> Name {
+    if b { Name { holds_b: h, missed_b: m, ..n } } else { Name { holds_a: h, missed_a: m, ..n } }
+}
+
+pub open spec fn nenabled(n: Name, e: NEvent) -> bool {
+    match e {
+        NEvent::Arrive { b } => !holds(n, b) && admit_spec(holds(n, !b)) == Admit::Admit,
+        NEvent::Install { b } | NEvent::Unwind { b } => holds(n, b) && missed(n, b),
+        NEvent::End { b } => holds(n, b),
+        NEvent::Detach => true,
+    }
+}
+
+pub open spec fn nstep(n: Name, e: NEvent) -> Name {
+    match e {
+        NEvent::Arrive { b } => set(n, b, true, n.installed_by is None),
+        NEvent::Install { b } => if n.installed_by is None { Name { installed_by: Some(b), ..n } } else { n },
+        NEvent::Unwind { b } => Name { installed_by: None, ..set(n, b, false, false) },
+        NEvent::End { b } => set(n, b, false, false),
+        NEvent::Detach => Name { installed_by: None, ..n },
+    }
+}
+
+pub open spec fn nstart() -> Name {
+    Name { holds_a: false, holds_b: false, missed_a: false, missed_b: false, installed_by: None }
+}
+
+/// At most one attach holds the name, and while one that missed holds it, the export there is its own or none.
+pub open spec fn ninv(n: Name) -> bool {
+    &&& !(n.holds_a && n.holds_b)
+    &&& (n.holds_a && n.missed_a) ==> n.installed_by != Some(true)
+    &&& (n.holds_b && n.missed_b) ==> n.installed_by != Some(false)
+}
+
+pub proof fn lemma_the_start_is_in_the_name_invariant()
+    ensures
+        ninv(nstart()),
+{
+}
+
+pub proof fn lemma_every_name_event_keeps_the_invariant(n: Name, e: NEvent)
+    requires
+        ninv(n),
+        nenabled(n, e),
+    ensures
+        ninv(nstep(n, e)),
+{
+}
+
+/// P.volume.a-failed-attach-removes-only-the-export-it-installed: in every reachable state, an unwind that can run finds under the name the export
+/// its own attach installed, or none; never the one another attach installed.
+pub proof fn thm_an_unwind_removes_only_what_its_attach_installed(n: Name, b: bool)
+    requires
+        ninv(n),
+        nenabled(n, NEvent::Unwind { b }),
+    ensures
+        n.installed_by != Some(!b),
+{
+}
+
+/// Liveness partner of the refusal: a name no attach holds is admitted, and every way an attach ends (FA-attach-ends) leaves it unheld.
+pub proof fn lemma_a_name_no_attach_holds_is_admitted(n: Name, b: bool, c: bool)
+    requires
+        ninv(n),
+        nenabled(n, NEvent::End { b }),
+    ensures
+        admit_spec(false) == Admit::Admit,
+        nenabled(nstep(n, NEvent::End { b }), NEvent::Arrive { b: c }),
+        nenabled(n, NEvent::Unwind { b }) ==> nenabled(nstep(n, NEvent::Unwind { b }), NEvent::Arrive { b: c }),
+{
+}
 
 // ---- A registration still running when the attach is dropped ----
 
