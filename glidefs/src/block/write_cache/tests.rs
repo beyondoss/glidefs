@@ -5503,11 +5503,11 @@ async fn test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands() {
     assert!(!config.flushing_path().exists(), "every eviction is in the .meta: the flushing file went");
 }
 
-/// Red under `mut_rotated_closed_while_kept`: the disk is full when the checkpoint after an upload writes its `.meta`, so nothing has synced
-/// the rotated file, which stays on disk as the way back for the evicted blocks. The next FLUSH must sync it: recovery copies from it, and a
-/// power cut would otherwise leave zeros where acknowledged, flushed writes were.
+/// Red under `mut_rotated_closed_while_kept`: the disk is full when the checkpoint after an upload writes its `.meta`, so the rotated file
+/// stays on disk as the way back for the evicted blocks. It was synced before the publish (no checkpoint needed for that), and its handle stays:
+/// a FLUSH reaches the file through it.
 #[tokio::test]
-async fn test_flush_syncs_the_rotated_file_a_failed_checkpoint_kept() {
+async fn test_a_rotated_file_a_failed_checkpoint_kept_is_synced_and_held() {
     let dir = TempDir::new().unwrap();
     let (cache, p) = lifecycle_cache(dir.path(), 3).await;
     let config = bottomless_config(dir.path());
@@ -5515,10 +5515,9 @@ async fn test_flush_syncs_the_rotated_file_a_failed_checkpoint_kept() {
     let (stats, _) = cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.unwrap();
     assert!(stats.packs_uploaded > 0);
     assert!(config.flushing_path().exists(), "the checkpoint failed: the rotated file stays");
-    assert!(!cache.inner.rotated_synced.load(Ordering::Acquire), "and nothing has synced it");
-
+    assert!(cache.inner.rotated_synced.load(Ordering::Acquire), "synced before the publish, though the checkpoint failed");
+    assert!(cache.inner.flushing_file.lock().is_some(), "a file that is kept keeps its handle");
     cache.flush().unwrap();
-    assert!(cache.inner.rotated_synced.load(Ordering::Acquire), "an acknowledged FLUSH covers every file recovery reads");
 
     cache.inner.meta_write_fails.store(false, Ordering::Release);
     cache.write(0, &vec![0x77; 4096]).unwrap();
@@ -6409,6 +6408,50 @@ async fn a_failed_sync_of_the_rotated_file_fails_every_later_flush() {
     cache.fail_next_sync(SyncOf::Rotated);
     assert!(cache.flush().is_err());
     assert!(cache.flush().is_err());
+}
+
+/// Red under `mut_publish_before_sync` (origin/main): until a checkpoint lands, recovery after a power loss puts the rotated file's bytes back
+/// over the store's, so the store is given them only once that file is durable.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn a_flush_syncs_the_rotated_file_before_it_publishes() {
+    use super::inner::{FlushStep, FlushSyncPoints};
+    let h = Arc::new(V2Harness::new().await);
+    h.cache.write(0, &[0x5A; 4096]).unwrap();
+    let (sp, mut events, proceed) = FlushSyncPoints::new();
+    *h.cache.inner.flush_sync.lock() = Some(Arc::new(sp));
+    let hc = Arc::clone(&h);
+    let task = tokio::spawn(async move { hc.cache.flush_packs(&hc.content_store, &hc.pack_index_cache, &hc.volume_manifest, None).await });
+    loop {
+        let step = events.recv().await.expect("the flush reached the gate").step;
+        // Staged, not yet PUT.
+        if step == FlushStep::AfterCompute {
+            assert!(h.cache.inner.rotated_synced.load(Ordering::Acquire), "the manifest is about to name bytes only the page cache has");
+        }
+        proceed.send(()).unwrap();
+        if step == FlushStep::AfterEvict {
+            break;
+        }
+    }
+    task.await.unwrap().unwrap();
+}
+
+/// Seed 68131. Red under `mut_latched_cut_reported` (origin/main): a sync fails during a snapshot's flush, which publishes all the same. The
+/// local bytes may then be older than what was published, so no snapshot is reported. The one that fails after the publish (the checkpoint's)
+/// finds the rotated file already durable.
+#[tokio::test]
+async fn a_snapshot_whose_flush_lost_a_sync_is_not_reported() {
+    for of in [SyncOf::Data, SyncOf::Rotated] {
+        let h = V2Harness::new().await;
+        h.cache.write(0, &[0x5A; 4096]).unwrap();
+        h.cache.fail_next_sync(of);
+        let cut = h.cache.snapshot(&h.content_store, &h.pack_index_cache, &h.volume_manifest).await;
+        assert!(cut.is_err(), "{of:?}: {cut:?}");
+        assert_eq!(h.cache.inner.rotated_synced.load(Ordering::Acquire), of == SyncOf::Data, "{of:?}");
+        // The data is saved all the same.
+        assert_eq!(h.cache.dirty_block_count() + h.cache.syncing_block_count(), 0, "{of:?}: the flush published it");
+        assert_eq!(h.read(0, 4096).await.as_ref(), &[0x5A; 4096][..], "{of:?}");
+    }
 }
 
 // A block that is not present has no bytes in the cache file (`glidefs_kernels::cache_slot`).
