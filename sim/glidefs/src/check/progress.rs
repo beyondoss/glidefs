@@ -464,7 +464,8 @@ impl Progress {
             // A detach that drained clears the mark; a superseded node's clears nothing.
             (Request::Detach, _) => {
                 v.may_hold.remove(&c.on.node);
-                if !v.superseded(c.on.node) {
+                // `c.superseded`: the node may have been sent a newer attach since, which this answer is not about.
+                if !c.superseded && !v.superseded(c.on.node) {
                     v.mark.clear();
                     v.lost = false;
                 }
@@ -1058,6 +1059,20 @@ mod tests {
         let mut h = made();
         h.fault(LINK_DOWN).call(N0, 0, DETACH.0, DETACH.1, 1).answer(0, Answer::TimedOut);
         assert_eq!(attach(h, N1), None, "a detach that did not finish may have left it");
+    }
+
+    #[test]
+    fn a_replaced_holders_detach_clears_no_mark() {
+        let mut h = made();
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok();
+        h.call(N0, 0, DETACH.0, DETACH.1, 1);
+        let detach = h.step;
+        h.call(N0, 0, attach_on(0).0, Request::Attach, 3);
+        let attach = h.step;
+        h.late(detach, Answer::Ok);
+        h.step = attach;
+        h.refused(409, "cache_lost");
+        assert_eq!(h.judge(), None, "the mark is still node 1's, whatever node 0 has been sent since");
     }
 
     #[test]
