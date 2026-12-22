@@ -869,6 +869,11 @@ impl BlockHandler {
                             Err(e) => return Err(e.into()),
                         }
                     }
+                    // `mut_clean_taken_as_present` (#61): a sibling's claim is taken for data and written over.
+                    _ if state.is_clean() && cfg!(feature = "mut_clean_taken_as_present") => {
+                        self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
+                        break 'block_retry;
+                    }
                     _ if state.is_clean() => {
                         // Another writer claimed this block but hasn't written
                         // the merged data yet. Wait for completion.
@@ -1505,7 +1510,8 @@ impl BlockHandler {
             // for blktests block/042). Fall back to the deferred path
             // whose `backfill_blocks_in_range` has the bounded
             // CLEAN-wait that correctly serializes this.
-            if self.cache.block_state(idx).is_clean() {
+            // `mut_clean_taken_as_present` (#61): a sibling's claim is taken for data.
+            if self.cache.block_state(idx).is_clean() && !cfg!(feature = "mut_clean_taken_as_present") {
                 return None;
             }
             if self.cache.is_block_present(idx) {
