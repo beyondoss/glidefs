@@ -133,8 +133,11 @@ fn the_same_node_coming_back_is_not_superseded() {
 /// `mut_absent_head_makes_blank`: a directory that has served may hold the only copy of acknowledged writes.
 #[test]
 fn no_head_is_made_over_a_directory_that_served() {
-    assert!(!may_make_head(true));
-    assert!(may_make_head(false));
+    for owed in [None, Some(0), Some(3)] {
+        assert!(!may_make_head(true, false, owed), "a boot, a retry or an attach over a directory that has served");
+        assert!(may_make_head(false, false, owed) && may_make_head(false, true, owed));
+    }
+    assert!(may_make_head(true, true, Some(0)), "an explicit create over a directory that owes nothing");
 }
 
 /// `mut_reread_not_judged`: the head a lost CAS reads again is not seized over when it was written since the map was read.
@@ -146,4 +149,11 @@ fn a_head_written_since_the_map_was_read_is_not_current() {
     assert!(!map_still_current(&basis, &head(10, 1, 0)), "another incarnation");
     assert!(!map_still_current(&basis, &Head { published: basis.published + 1, ..basis }), "a commit");
     assert!(!map_still_current(&basis, &Head { tok: basis.tok + 1, ..basis }), "a rollback");
+}
+
+/// `mut_create_ignores_what_is_owed`: writes that exist only in this directory are not an explicit create's to remove.
+#[test]
+fn a_create_over_a_directory_that_owes_is_refused() {
+    assert!(!may_make_head(true, true, Some(1)));
+    assert!(!may_make_head(true, true, None));
 }

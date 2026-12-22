@@ -2847,6 +2847,26 @@ impl ExportRouter {
         let mut t_manifest_fetch_ms: u128 = 0;
         let mut t_cache_init_ms: u128 = 0;
 
+        // An explicit create (`stamp`) of a name this node served: with no head, what the directory owes decides (`cache_loss::may_make_head`).
+        // Nothing owed: the leftovers go and the create goes on as on a node that never had the volume. A read that fails is not an absent head.
+        if stamp.is_some() && manifest_name != Some(name.as_str()) && self.local_pool(&name)?.is_some() {
+            let head = content_store.heads()?.read_raw(&name).await.map_err(|e| RouterError::Manifest(format!("failed to load head for '{name}': {e}")))?;
+            if head.is_none() {
+                let owed = match WriteCache::<crate::block::state::Initializing>::owed_blocks(&self.cache_dir, &name) {
+                    Ok(n) => Some(n),
+                    Err(e) => {
+                        error!(export = %name, error = %e, "the directory of a volume with no head cannot be read: it may hold the only copy of writes");
+                        None
+                    }
+                };
+                if !glidefs_kernels::cache_loss::may_make_head(true, true, owed) {
+                    return Err(RouterError::HeadAbsent(name.clone()));
+                }
+                info!(export = %name, "removing the files of a volume that is gone and owes nothing");
+                self.remove_local_files(&name)?;
+            }
+        }
+
         let mut seen_inc: Option<u128> = None;
         // A fork of a live volume into a new name is a cut and a fork of that snapshot (CT 3.5): from here it is a snapshot fork.
         let snapshot_sequence = match manifest_name {
@@ -3126,7 +3146,7 @@ impl ExportRouter {
                 if let Some(source) = &config.source {
                     return Err(RouterError::LineageLost { name: name.clone(), source_ref: source.clone() });
                 }
-                if !glidefs_kernels::cache_loss::may_make_head(self.local_pool(&name)?.is_some()) {
+                if !glidefs_kernels::cache_loss::may_make_head(self.local_pool(&name)?.is_some(), stamp.is_some(), None) {
                     return Err(RouterError::HeadAbsent(name.clone()));
                 }
             }
