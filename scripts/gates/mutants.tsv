@@ -351,6 +351,8 @@ mut_n10_ignores_replay_seq	claimed	kernels	GATES-1
 mut_n10_keeps_copy_on_fetch_error	-	kernels+models:h2_a_failed_manifest_read_is_never_adopted	-
 mut_n3_install_before_cas	claimed	kernels	GATES-1
 mut_n4_today	-	glidefs:test_no_operation_runs_inside_a_resize	-
+mut_resize_drops_the_token	-	glidefs:a_token_attached_volume_is_resized	-
+mut_reopen_discards_unsynced	-	glidefs:a_resize_after_a_failed_sync_keeps_every_acknowledged_write	-
 mut_n9_flush_ungated	claimed	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	GATES-1
 mut_named_block_reads_zero	-	kernels	-
 mut_nbd_corrupt_map_ignored	-	glidefs:a_corrupt_nbd_map_is_set_aside_not_ignored	-
@@ -617,3 +619,6 @@ mut_zc7_evict_refusal_spins	y	kernels+glidefs:an_evicted_zc_write_pauses_between
 mut_zc_ring_failure_permanent	-	glidefs:a_worker_whose_ring_setup_failed_once_serves_the_next_add	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
+mut_request_any_success_relaxes	y	kernels+glidefs:a_small_success_does_not_shorten_a_slow_upload	-
+mut_request_bound_never_grows	y	kernels+glidefs:an_upload_slower_than_its_bound_lands_on_a_later_try	-
+mut_request_unbounded	y	kernels+glidefs:an_attach_is_answered_while_a_pack_put_is_never_answered	-

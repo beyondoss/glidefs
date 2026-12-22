@@ -63,6 +63,7 @@ pub mod purge_index;
 pub mod purge_plan;
 pub mod purge_tally;
 pub mod read_locate;
+pub mod request_bound;
 pub mod seq_counter;
 pub mod snapshot_objects;
 pub mod snapshot_owner;
