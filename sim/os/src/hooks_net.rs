@@ -9,10 +9,10 @@
 //!
 //! What is on the way arrives when somebody looks: every call here and every `epoll_wait` first delivers what is due, and a poller sleeps no
 //! longer than until the next arrival.
-use crate::hooks::{PID_BASE, digest, unsimulated};
+use crate::hooks::{digest, unsimulated};
 use crate::hooks_fs;
 use crate::raw::{self, errno_result};
-use crate::sched::{Ctx, Event, Proc, Wait, door_of, enter, simulated};
+use crate::sched::{Ctx, Event, PID_BASE, Proc, Wait, door_of, enter, simulated};
 use libc::{c_int, c_void, size_t, sockaddr, sockaddr_in, sockaddr_un, socklen_t, ssize_t};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};

@@ -4,7 +4,7 @@
 use simos::{Config, Proc, Schedule};
 use std::io::{ErrorKind, IoSlice, IoSliceMut, Write};
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -35,6 +35,7 @@ const SCENARIOS: &[Scenario] = scenarios![
     machine_facts: false,
     tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true, tcp_rebind: false,
     unix_echo: true, unix_names: false,
+    process_table: false, process_ends: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -757,7 +758,7 @@ fn machine_facts() -> String {
     // SAFETY: no pointers.
     let (pid, cpus, free_pages) = unsafe { (libc::getpid(), libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_AVPHYS_PAGES)) };
     assert_eq!((std::process::id(), pid, cpus, free_pages), (100_000, 100_000, 4, 1 << 22));
-    for path in ["/proc/meminfo", "/sys/fs/cgroup/cpu.max", "/dev/urandom", "/dev/shm"] {
+    for path in ["/proc/cpuinfo", "/sys/fs/cgroup/cpu.max", "/dev/urandom", "/dev/shm"] {
         // Opened and not read: a device can be read without end.
         let error = std::fs::File::open(path).expect_err(path);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path}");
@@ -792,7 +793,9 @@ fn machine_facts() -> String {
     assert_eq!(space, (1 << 25, 1 << 25, 1 << 25, 0), "no disk was mounted here, and the machine's space is still not told");
     std::fs::remove_file(&a).unwrap();
     std::fs::remove_file(&b).unwrap();
-    // The two files of `/proc` a simulated machine has say what the simulation knows. Read last: a file read is a file numbered.
+    let memory = std::fs::read_to_string("/proc/meminfo").unwrap();
+    assert!(memory.starts_with("MemTotal:       16777216 kB\n") && memory.contains("\nMemAvailable:   16777216 kB\n"), "{memory}");
+    // The files of the machine's `/proc` a simulated machine has say what the simulation knows. Read last: a file read is a file numbered.
     assert_eq!(std::fs::read_to_string("/proc/self/status").unwrap(), "Pid:\t0\nPPid:\t1\n");
     assert_eq!(std::fs::read_to_string("/proc/locks").unwrap(), "", "nothing is locked");
     assert!(std::fs::read("/dev/null").expect("the same everywhere").is_empty());
@@ -1020,6 +1023,105 @@ fn too_long() -> String {
     loop {
         std::thread::sleep(Duration::from_secs(7));
     }
+}
+
+const VMM: [&str; 3] = ["/opt/fc/firecracker-v1", "--api-sock", "a.sock"];
+
+fn pids() -> Vec<u32> {
+    std::fs::read_dir("/proc").unwrap().map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap()).collect()
+}
+
+fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
+    // SAFETY: no pointers.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
+}
+
+fn sigkill(pidfd: &OwnedFd) -> Result<(), i32> {
+    // SAFETY: no memory is accessed.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_send_signal, pidfd.as_raw_fd(), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0 as libc::c_uint) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap()) }
+}
+
+fn exited(pidfd: &OwnedFd) -> bool {
+    let mut p = libc::pollfd { fd: pidfd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    unsafe { libc::poll(&mut p, 1, 0) > 0 && p.revents & libc::POLLIN != 0 }
+}
+
+/// Run `f` in a new process and wait for it.
+fn in_proc(proc: u32, f: impl FnOnce() + Send + 'static) {
+    simos::spawn_in(Proc(proc), f).join().unwrap();
+}
+
+/// A process is found through `/proc` from its own machine only, by another that dies and a later one, and killed through a pidfd.
+fn process_table() -> String {
+    simos::spawn_in(Proc(1001), || {
+        std::thread::Builder::new().name("vcpu".into()).spawn(|| std::thread::sleep(Duration::from_secs(3600))).unwrap();
+        std::thread::sleep(Duration::from_secs(3600));
+    });
+    std::thread::sleep(Duration::from_secs(1));
+    let pid = simos::exec(Proc(1001), &VMM);
+    assert_eq!(pid, 101_001);
+    let opened = Arc::new(AtomicBool::new(false));
+    let o = Arc::clone(&opened);
+    simos::spawn_in(Proc(1002), move || {
+        assert_eq!(pids(), [pid]);
+        let _held = pidfd_open(pid).unwrap();
+        o.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(3600));
+    });
+    while !opened.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    simos::kill(Proc(1002));
+    in_proc(2001, move || {
+        assert_eq!(pids(), [0u32; 0], "another machine");
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(pidfd_open(pid).unwrap_err().raw_os_error(), Some(libc::ESRCH));
+    });
+    in_proc(1003, move || {
+        assert_eq!(pids(), [pid]);
+        let dir = format!("/proc/{pid}");
+        assert!(std::path::Path::new(&dir).exists());
+        assert_eq!(std::fs::read(format!("{dir}/cmdline")).unwrap(), b"/opt/fc/firecracker-v1\0--api-sock\0a.sock\0");
+        let stat = std::fs::read_to_string(format!("{dir}/stat")).unwrap();
+        assert!(stat.starts_with(&format!("{pid} (firecracker-v1) S 1 ")) && stat.split_whitespace().count() == 52, "{stat}");
+        let threads: Vec<String> = std::fs::read_dir(format!("{dir}/task"))
+            .unwrap()
+            .map(|t| std::fs::read_to_string(t.unwrap().path().join("stat")).unwrap())
+            .collect();
+        assert!(threads.len() == 2 && threads[1].contains(" (vcpu) S "), "{threads:?}");
+        let pidfd = pidfd_open(pid).unwrap();
+        let again = pidfd.try_clone().unwrap();
+        assert!(!exited(&pidfd));
+        assert_eq!(sigkill(&pidfd), Ok(()));
+        assert!(exited(&again), "seen through a clone held across the death");
+        assert_eq!(sigkill(&again), Err(libc::ESRCH));
+        assert_eq!(std::fs::read_to_string(format!("{dir}/stat")).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!((pids(), std::path::Path::new(&dir).exists()), (Vec::new(), false));
+        assert_eq!(pidfd_open(pid).unwrap_err().raw_os_error(), Some(libc::ESRCH));
+    });
+    format!("{pid}")
+}
+
+/// A process whose last thread returns has ended too, and a task waiting on its pidfd hears of it.
+fn process_ends() -> String {
+    simos::spawn_in(Proc(1001), || std::thread::sleep(Duration::from_millis(50)));
+    let pid = simos::exec(Proc(1001), &VMM);
+    in_proc(1002, move || {
+        let pidfd = pidfd_open(pid).unwrap();
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let pidfd = tokio::io::unix::AsyncFd::with_interest(pidfd, tokio::io::Interest::READABLE).unwrap();
+            drop(pidfd.readable().await.unwrap());
+            assert!(exited(pidfd.get_ref()) && pids().is_empty());
+        });
+    });
+    format!("{pid}")
 }
 
 fn refused_poll() -> String {

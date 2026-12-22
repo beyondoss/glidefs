@@ -40,6 +40,8 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 * **Threads.** Every simulated thread is a real OS thread; exactly one holds the baton and runs. It gives the baton up only inside a hook, and the seed picks
   who is next. Tokio runs its normal multi-threaded runtime on top.
 * **Time** is virtual: it creeps at each hooked call and jumps to the next deadline when every thread sleeps. Hours of leases and backoff cost milliseconds.
+* **Processes.** `exec` gives a `Proc` a program: its machine's `/proc` lists it, and `pidfd_open` names it, until it is killed or its last thread
+  returns. `poll` answers only "has this pidfd's process ended".
 * **Entropy** is the seed's: `HashMap` order and `rand` repeat.
 * **Stream sockets** (`hooks_net.rs`), loopback TCP and Unix, never reach the kernel's network. A socket is an eventfd, so epoll is the kernel's own; the
   seed says when a TCP connection is made, how long bytes are on the way and how much one call moves. A Unix socket's name is a real socket node, so
@@ -53,7 +55,7 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 
 **What a run may learn from the machine is simulated, constant or refused.** A leak here shows as two plays of one seed that differ, and only when the
 machine differs between them: the kernel's process number goes into a lockfile, so stories differed when the numbers gained a digit. So: a process
-number is its `Proc`'s; processors and memory are a fixed machine's; `/proc` and `/sys` are not there; file times are the run's first moment and
+number is its `Proc`'s; processors and memory are a fixed machine's (`/proc/meminfo` too); `/sys` is not there, and of `/proc` only what the simulation knows; file times are the run's first moment and
 inode numbers count from 1 in the order seen (and a file the run makes is numbered anew, though the filesystem may hand it a deleted one's); free space is a disk's (all or none), and a full real filesystem ends the run; a story works in its own
 directory, which `getcwd` calls `.`, with an environment of its own and one malloc arena. Devices are not there either, and a real path cannot be
 asked for (`realpath`, `readlink`).

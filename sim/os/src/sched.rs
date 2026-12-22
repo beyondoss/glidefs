@@ -24,6 +24,17 @@ pub const EXIT_LIMIT: i32 = 5;
 
 const STUCK_SECS: u32 = 10;
 
+/// A simulated process's number is this and its [`Proc`]'s, the same in every run. The kernel's differs, and so does its length in digits,
+/// which a lockfile that holds it shows.
+pub const PID_BASE: libc::pid_t = 100_000;
+
+/// A thread of a process, as `/proc` shows it: `R`, `S` asleep, `T` stalled.
+pub struct Task {
+    pub tid: u32,
+    pub name: String,
+    pub state: char,
+}
+
 /// A simulated OS process: what is killed together, and what shares a wall clock. A thread belongs to its creator's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub struct Proc(pub u32);
@@ -94,6 +105,7 @@ pub enum Event {
     Name = 22,
     Sync = 23,
     Lock = 24,
+    Process = 25,
 }
 
 struct Thread {
@@ -428,6 +440,22 @@ impl Ctx {
         self.switch(next);
     }
 
+    /// The threads of `proc` that have not exited, the first one first.
+    pub fn threads_of(&self, proc: Proc) -> Vec<Task> {
+        let s = sim();
+        let stalled = s.stalled.contains(&proc);
+        let task = |&i: &usize| {
+            let t = &s.threads[i];
+            let state = match t.wait {
+                _ if stalled => 'T',
+                Wait::Ready => 'R',
+                _ => 'S',
+            };
+            Task { tid: 1000 + i as u32, name: t.name().to_string(), state }
+        };
+        s.live.iter().filter(|&&i| s.threads[i].proc == proc).map(task).collect()
+    }
+
     /// Sleep until another thread makes this one ready or `deadline` (virtual ns) passes.
     pub fn block(&mut self, wait: Wait, deadline: Option<u64>) -> Woke {
         let s = sim();
@@ -604,6 +632,11 @@ pub fn dying() {
     s.live.retain(|&i| i != me);
     s.trace(me, format_args!("exit"));
     c.wake(Wait::Join(me), usize::MAX);
+    let s = sim();
+    let proc = s.threads[me].proc;
+    if !s.live.iter().any(|&i| s.threads[i].proc == proc) {
+        crate::pids::ended(&mut c, proc);
+    }
     let next = sim().pick();
     let s = sim();
     s.leaving = Some(my_tid());

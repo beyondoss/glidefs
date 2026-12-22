@@ -87,7 +87,7 @@ pidfd_spawnp : refused
 waitpid : refused
 waitid : refused
 pause : refused
-poll : refused
+poll : hooked
 socket : hooked
 listen : hooked
 accept4 : hooked
