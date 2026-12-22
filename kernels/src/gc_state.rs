@@ -64,7 +64,8 @@ pub fn listed_plan(pool_found: bool) -> (w: Write)
         w == Write::Remove <==> !pool_found,
         w == Write::Nothing <==> pool_found,
 {
-    if pool_found { Write::Nothing } else { Write::Remove }
+    // Mutation `mut_gc_live_state_removed`: every listed state is removed, so no pool keeps what a run saw.
+    if pool_found && !cfg!(feature = "mut_gc_live_state_removed") { Write::Nothing } else { Write::Remove }
 }
 
 /// What a stored dead mark says of the object under its key now: whether it is a mark of it, and whether it has aged the grace period.

@@ -14,6 +14,7 @@ gc_one_pass = []
 # `mut_gc_new_without_margin`: `Gc::new` has the margin off, so production gets the one-pass rule (red: `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`).
 mut_gc_coverage_unchecked = []
 mut_gc_limit_unreported = []
+mut_gc_live_state_removed = []
 mut_gc_mark_ignores_object = []
 mut_gc_state_empty_kept = []
 mut_gc_new_without_margin = ["gc_one_pass"]
