@@ -105,22 +105,14 @@ where
     }
 }
 
+/// Not through `Builder`, which would name it for tokio-console: that returns an error while the runtime shuts down, where this answers a
+/// cancelled handle, and work asked for during a stop is no reason to panic.
 pub fn spawn_blocking_named<T, F>(_name: &str, f: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    #[cfg(tokio_unstable)]
-    {
-        tokio::task::Builder::new()
-            .name(_name)
-            .spawn_blocking(f)
-            .expect("failed to spawn blocking task")
-    }
-    #[cfg(not(tokio_unstable))]
-    {
-        tokio::task::spawn_blocking(f)
-    }
+    tokio::task::spawn_blocking(f)
 }
 
 /// Spawn an async task with panic isolation.
@@ -194,6 +186,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Blocking work asked for while the runtime shuts down is cancelled, and nothing panics.
+    #[test]
+    fn blocking_work_during_a_shutdown_is_cancelled() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+        let handle = rt.handle().clone();
+        rt.shutdown_background();
+        let _in = handle.enter();
+        drop(spawn_blocking_named("late", || ()));
+    }
 
     #[tokio::test]
     async fn spawn_supervised_returns_value() {
