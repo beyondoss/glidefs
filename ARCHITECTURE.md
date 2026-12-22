@@ -948,7 +948,7 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 | `Missing` | a root needs an object that is not there (the root is read again first: what went with its root is not damage) | 1 |
 | `Corrupt` | a needed object is not what names it | 1 |
 | `Unreadable` | the store did not give an object, or it is a format this release does not read: the check is incomplete | 1 |
-| `Unreachable` | no root needs it: garbage until the collector's grace passes, or a key the layout does not know (`family` = `unknown`) | 0 |
+| `Unreachable` | no root needs it: garbage until the collector's grace passes, or a key the layout does not know (`family` = `unknown`). Two families are not garbage: `pending-pack` / `pending-spill`, which the volume's writer may still name (the slot rule), and `creating-head`, a head whose create has not finished (a head, so also a root) | 0 |
 
 One leftover reads as `Missing`: an index entry of a live volume whose snapshot is gone, which a snapshot delete leaves when it dies between its tomb and its index delete and the collector then removes the tombed object and the tomb. The entry still resolves `snapshot:<id>`; the retried delete removes it.
 

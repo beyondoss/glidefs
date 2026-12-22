@@ -11,7 +11,24 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
     let skipped = || world.history.push(What::Skipped { step });
     let record = || world.history.push(What::Fault { step, fault });
     let node = |id: NodeId| world.nodes.get(usize::from(id)).map(Arc::clone);
+    let collector = |id: NodeId| usize::from(id) == world.nodes.len();
     match fault {
+        // A run is one process that cron starts again, so a kill has no `down_ms` to wait out.
+        Fault::Kill { node: id, .. } if collector(id) => {
+            if world.collector.kill() {
+                record();
+            } else {
+                skipped();
+            }
+        }
+        Fault::Stall { node: id, for_ms } if collector(id) => {
+            let procs = world.collector.stall();
+            if procs.is_empty() {
+                return skipped();
+            }
+            record();
+            world.later(for_ms, move |_| super::gc::Collector::resume(&procs));
+        }
         Fault::Kill { node: id, down_ms } | Fault::PowerLoss { node: id, down_ms } | Fault::LoseDisk { node: id, down_ms } => {
             let Some(n) = node(id) else { return skipped() };
             record();
