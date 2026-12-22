@@ -145,5 +145,3 @@ failloud	glidefs/src/block/router.rs	await_restamps	log_only	1	ok	-	visible: met
 failloud	glidefs/src/block/write_cache/flush.rs	attach_head_with	log_only	1	ok	-	visible: error a seize a newer token refuses warns and latches the writer fenced (latch_fenced_by_newer_owner): reads serve and every write is refused to its caller
 failloud	glidefs/src/cli/gc.rs	gc_orchestrate	log_only	2	ok	-	visible: error a db-wide sweep that fails is logged at error and counted (sweeps_unfinished): the run is not complete and exits non-zero
 failloud	glidefs/src/cli/gc/state.rs	save	log_only	1	ok	-	visible: error every state save or removal that fails is logged at error and counted (state_failures): the run exits non-zero
-effect	glidefs/src/block/router.rs	forget_attach_id	fs_remove	1	ok	-	the id goes only on local_debt::step Done (no block, no mark of this directory's), read under the name's attach hold or before the API serves
-effect	glidefs/src/block/write_cache/flush.rs	forget_attach_id	fs_remove	1	ok	-	its one caller (close_export) runs it after an acknowledged clear_writer_mark of a drained cache; the error keeps the detach owed

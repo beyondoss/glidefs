@@ -3,7 +3,7 @@
 
 use glidefs_kernels::cache_loss::Local;
 use glidefs_kernels::head_kernel::{Class, Life, Manifest, create};
-use glidefs_kernels::local_debt::{Debt, HeadSeen, Open, Step, debt, may_rollback, needs_head, open_step, step};
+use glidefs_kernels::local_debt::{ClearAnswer, Debt, HeadSeen, Open, Step, debt, id_cleared, id_done, may_rollback, needs_head, open_step, step};
 
 const ME: Option<u128> = Some(7);
 const ID: Local = Local::Attached(9);
@@ -64,4 +64,13 @@ fn nothing_owed_needs_no_head() {
     assert!(!needs_head(Some(0), Some(Local::Absent)));
     assert!(needs_head(Some(0), Some(ID)));
     assert_eq!(debt(Some(0), Some(Local::Absent), HeadSeen::NotRead, None, None, 0), Debt::Nothing);
+}
+
+/// `mut_id_gone_unacked`: the id stays until the clear is acknowledged, and goes for a directory that owes nothing.
+#[test]
+fn the_id_goes_only_after_an_acknowledged_clear() {
+    assert!(id_cleared(ClearAnswer::Acked).is_some());
+    assert!(id_cleared(ClearAnswer::Failed).is_none());
+    assert!(id_done(Debt::Nothing).is_some());
+    assert!(id_done(Debt::Owed).is_none() && id_done(Debt::Unknown).is_none());
 }

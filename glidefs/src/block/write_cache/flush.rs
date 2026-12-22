@@ -664,7 +664,7 @@ impl WriteCache<Active> {
     }
 
     /// Remove the directory's attach id (`{name}.attach`), once its mark is cleared. A file already gone is done.
-    pub(crate) fn forget_attach_id(&self) -> std::io::Result<()> {
+    pub(crate) fn forget_attach_id(&self, _gone: glidefs_kernels::local_debt::IdGone) -> std::io::Result<()> {
         match std::fs::remove_file(self.inner.config.attach_path()) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),

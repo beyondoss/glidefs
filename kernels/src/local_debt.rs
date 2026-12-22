@@ -25,7 +25,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` red, and `kernels/tests/local_debt.rs` red): `mut_debt_forgets_disk` (what the node no
 //! longer holds in memory owes nothing), `mut_debt_ignores_mark` (a standing mark with no block owes nothing), `mut_debt_unknown_is_nothing`,
-//! `mut_debt_never_taken_up` (liveness: an owed detach is refused), `mut_dir_opens_as_any_volume`, `mut_rollback_over_owed`.
+//! `mut_debt_never_taken_up` (liveness: an owed detach is refused), `mut_dir_opens_as_any_volume`, `mut_rollback_over_owed`, `mut_id_gone_unacked`.
 
 use vstd::prelude::*;
 
@@ -180,6 +180,53 @@ pub fn step(d: Debt) -> (s: Step)
         Debt::Owed => if cfg!(feature = "mut_debt_never_taken_up") { Step::Refuse } else { Step::TakeUp },
         Debt::Unknown => Step::Refuse,
     }
+}
+
+/// The go-ahead to remove a directory's attach id: built only by [`id_done`] and [`id_cleared`].
+#[derive(Debug)]
+pub struct IdGone {
+    #[allow(dead_code)] // the private field is what seals the type: only this module builds one
+    sealed: (),
+}
+
+/// What the store answered to the teardown's clear of the writer mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearAnswer {
+    Acked,
+    Failed,
+}
+
+/// The id of a directory found to owe nothing goes: nothing later asks the store about it.
+pub fn id_done(d: Debt) -> (r: Option<IdGone>)
+    ensures
+        r is Some <==> step_spec(d) == Step::Done,
+{
+    match step(d) {
+        Step::Done => Some(IdGone { sealed: () }),
+        _ => None,
+    }
+}
+
+pub open spec fn id_may_go_after(a: ClearAnswer) -> bool {
+    a == ClearAnswer::Acked || cfg!(feature = "mut_id_gone_unacked")
+}
+
+/// The id of a teardown goes only once its clear is acknowledged: until then the mark may still stand.
+pub fn id_cleared(a: ClearAnswer) -> (r: Option<IdGone>)
+    ensures
+        r is Some <==> id_may_go_after(a),
+{
+    match a {
+        ClearAnswer::Acked => Some(IdGone { sealed: () }),
+        ClearAnswer::Failed => if cfg!(feature = "mut_id_gone_unacked") { Some(IdGone { sealed: () }) } else { None },
+    }
+}
+
+/// Safety: the id is never removed on an unanswered or refused clear.
+pub proof fn thm_the_id_goes_only_after_an_acknowledged_clear()
+    ensures
+        !id_may_go_after(ClearAnswer::Failed),
+{
 }
 
 /// `same_pool`: the pool the directory records is the attach's (another incarnation in one pool is `superseded`'s, at the open).

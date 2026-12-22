@@ -2760,7 +2760,7 @@ impl ExportRouter {
             let finished = match unmapped {
                 Ok(true) => match self.node_debt(name, None).await {
                     Ok((owed, blocks)) => match glidefs_kernels::local_debt::step(owed) {
-                        Step::Done => self.forget_attach_id(name).map(|()| true),
+                        Step::Done => self.forget_done(name, owed).map(|()| true),
                         Step::Discard => self.discard_superseded(name, blocks).map(|()| true),
                         Step::TakeUp | Step::Refuse => Ok(false),
                     },
@@ -2923,10 +2923,18 @@ impl ExportRouter {
     }
 
     /// Drop the attach id of a directory that owes nothing: nothing later asks the store about it.
-    fn forget_attach_id(&self, name: &str) -> Result<(), RouterError> {
+    fn forget_attach_id(&self, name: &str, _gone: glidefs_kernels::local_debt::IdGone) -> Result<(), RouterError> {
         match std::fs::remove_file(self.cache_dir.join(format!("{name}.attach"))) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
+        }
+    }
+
+    /// [`Self::forget_attach_id`] for a directory found to owe nothing (`local_debt::id_done`).
+    fn forget_done(&self, name: &str, owed: Debt) -> Result<(), RouterError> {
+        match glidefs_kernels::local_debt::id_done(owed) {
+            Some(gone) => self.forget_attach_id(name, gone),
+            None => Ok(()),
         }
     }
 
@@ -2943,7 +2951,7 @@ impl ExportRouter {
         let (owed, blocks) = self.node_debt(name, pool).await?;
         match glidefs_kernels::local_debt::step(owed) {
             Step::Done => {
-                self.forget_attach_id(name)?;
+                self.forget_done(name, owed)?;
                 Ok(None)
             }
             Step::Discard => {
@@ -3054,7 +3062,7 @@ impl ExportRouter {
             let Some(_hold) = self.hold_attach(&name) else { continue };
             let judged = match self.node_debt(&name, None).await {
                 Ok((owed, blocks)) => match glidefs_kernels::local_debt::step(owed) {
-                    Step::Done => self.forget_attach_id(&name),
+                    Step::Done => self.forget_done(&name, owed),
                     Step::Discard => self.discard_superseded(&name, blocks),
                     Step::TakeUp => {
                         info!(export = %name, unpublished = blocks, "no device names it and this node still owes it: recovering it");
@@ -8184,10 +8192,15 @@ impl ExportRouter {
             let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state().map_err(CacheError::Io) } else { Ok(()) };
             let cleared = match discarded {
                 // The id goes only once the clear is acknowledged: from then on no later process asks the store about this directory.
-                Ok(()) => match cache.clear_writer_mark(go).await {
-                    Ok(()) => cache.forget_attach_id().map_err(CacheError::Io),
-                    Err(e) => Err(e),
-                },
+                Ok(()) => {
+                    use glidefs_kernels::local_debt::{ClearAnswer, id_cleared};
+                    let answer = cache.clear_writer_mark(go).await;
+                    let seen = if answer.is_ok() { ClearAnswer::Acked } else { ClearAnswer::Failed };
+                    match (id_cleared(seen), answer) {
+                        (Some(gone), Ok(())) => cache.forget_attach_id(gone).map_err(CacheError::Io),
+                        (_, answer) => answer,
+                    }
+                }
                 Err(e) => Err(e),
             };
             match cleared {
