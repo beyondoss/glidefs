@@ -6,7 +6,7 @@
 ## Running it
 
     ~/.cache/tmp/gfs-e2b.sh --worktree <tree> --name exam -- "sim/exam.sh bug22 bug23 362"   # some bugs
-    SEEDS=1000 sim/exam.sh                                                                  # all 44
+    SEEDS=1000 sim/exam.sh                                                                  # all 42 it scores
 
 A script, not a subcommand: a bug is a cargo feature, so each is another binary, and the binary cannot build itself.
 
@@ -23,7 +23,13 @@ nothing in the compiler stops a person passing `--features glidefs/mut_x` to a r
 
 ## Scoreboard
 
-8 of 44 put-back bugs found.
+Baseline: 16 of 36 scored bugs found. Scoring, corrected (not an improvement of the simulator):
+
+* rollback-mark is found under `data/` too: the refused new node never takes the head, and the old one serves its cache over the rollback.
+* bug29 is out: its code is dead, as production passes a constant.
+* bug28 is unscored until a story can bless and abandon.
+
+The table below is an earlier run of 44 rows: 8 of 44 found.
 
 The control, the build with no bug put back, fails 20 of 1000 seeds (129 s on 4 cores):
 1 copies/copy_missed_write 7 data/future_or_foreign_write 4
@@ -42,7 +48,7 @@ data/lost_flushed_write 1 data/unsettled 4 storage/leak_pack 3 storage/missing_s
 | 362 | #362: GC could not read a promoted base's manifest | GC fails on the pool; storage is never reclaimed | `mut_gc_manifest_unsplit` | **Found**: `storage/gc_failed`, 20 seeds | `test_gc_collects_with_a_promoted_base_present` |
 | 379 | #379: a rotation did not sync the directory first | power loss drops flushed writes | `mut_f1_today` | Missed. `restart`: power loss inside the window of a second rotation; other keys it saw are the control's | `test_a_rotation_waits_for_an_unsynced_directory_change` |
 | 213 | #213: a GC pass took a lease on every prefix | a deleted volume's prefix comes back and stays | `mut_lease_always` | Missed. `gc`. It was found after 130 seeds on 1f078ec6; on this head its one failing seed also fails the build without it under another schedule | `test_a_prefix_with_nothing_to_claim_gets_no_lease` |
-| bug28 | bug 28 (#408): a corrupt GC lease read as free | GC deletes under a live pass | `mut_corrupt_lease_reads_free` | Missed. `cloud` with `gc`: needs a damaged lease object | `bug_repro_abandon_refuses_a_corrupt_lease` |
+| bug28 | bug 28 (#408): a corrupt GC lease read as free | GC deletes under a live pass | `mut_corrupt_lease_reads_free` | Unscored until a story can bless and abandon | `bug_repro_abandon_refuses_a_corrupt_lease` |
 | bug30 | bug 30: abandon skipped the blob and layer leases | an operator abandon deletes under a running collector | `mut_abandon_skips_blob_and_layer_leases` | Missed. None: `abandon` is an operator command no plan has | `bug_repro_abandon_refuses_while_a_layer_or_blob_collector_lease_stands` |
 | bug31 | bug 31 (#425): layer and blob passes deleted past their lease | blobs another pass needs are deleted | `mut_layer_blob_unfenced` | Missed. None: no story has OCI layers or blobs | `bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry` |
 | bug31b | bug 31b (#425): abandon did not read the bless lease | an abandon deletes under a running bless | `mut_abandon_skips_bless_lease` | Missed. None: no `abandon` and no bless in any plan | `bug_repro_abandon_refuses_while_the_bless_lease_stands` |
@@ -57,7 +63,7 @@ data/lost_flushed_write 1 data/unsettled 4 storage/leak_pack 3 storage/missing_s
 | 141 | #141: a closed snapshot tag still took a late cut | a deleted owner's snapshot comes back | `mut_closed_tag_still_cuts` | Missed. `stale` if it closes owner tags; no plan does today | `test_a_closed_owner_refuses_a_late_cut` |
 | 77 | #77: a zero-copy sub-block write kept an evicted block's gap | the rest of the block is corrupted | `mut_zc_partial_ignores_eviction` | Missed. `guest` (zero-copy path) | `zc_promote_rejects_subblock_write_to_evicted_block` |
 | 61 | #61: a claimed (CLEAN) block was taken as present | a write merged into data not there yet: corruption | `mut_clean_taken_as_present` | **Found**: `data/stale_read`, 89 seeds | `a_write_behind_a_hung_clean_claim_fails_eio` |
-| bug29 | bug 29 (#417): a drain alone cleared the writer mark | a later cache loss goes unseen | `mut_drain_alone_clears_mark` | Missed. `gen`/`stale`: drain, keep writing, lose the cache, attach elsewhere | kernels tests |
+| bug29 | bug 29 (#417): a drain alone cleared the writer mark | a later cache loss goes unseen | `mut_drain_alone_clears_mark` | Not in the exam: dead code, production passes a constant | kernels tests |
 | rollback-mark | #393: a rollback must clear the writer mark | the volume stays refused after the operator's rollback | `mut_rollback_keeps_mark` | Missed. None yet: needs `progress.rs` registered; its other key is the stale-resident bug under a shifted schedule | kernels tests |
 | c2-detach | #184: a detach owed during a handoff was reported done | writes lost with the dropped cache | `mut_c2_today` | Missed. `restart` (handoff) | kernels tests |
 | ddb-head-bound | #442 (found by this simulator): a DynamoDB head write had no bound | an operation hangs forever | `mut_head_write_unbounded` | Missed. None on DynamoDB: the fake replaces the HTTP client and states the bound itself. S3 heads: `cloud` with `look` | `a_head_write_is_bounded_at_ten_seconds` |
