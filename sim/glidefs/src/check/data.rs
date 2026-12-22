@@ -114,6 +114,8 @@ pub struct Data {
     stale: BTreeSet<StepId>,
     /// The calls the network delivers late or twice.
     late: BTreeSet<(StepId, u32)>,
+    /// The attaches and creates answered Ok, by the process that answered and the token.
+    opened: BTreeSet<(Boot, Vol, Token)>,
     /// When a purge of each name was last answered Ok, until a create is sent again.
     purged: BTreeMap<Vol, Time>,
     /// Attaches delivered after that: there is nothing to attach (`ARCHITECTURE.md`, an attach never creates).
@@ -499,6 +501,11 @@ impl Data {
         let here = v.owner.holds(on.node) && v.owner.reign == reign;
         match request {
             Request::Create | Request::Attach => {
+                // A process that serves the volume answers the same attach again from what it holds, reading nothing from the store (`ARCHITECTURE.md`,
+                // "Restamp"), so a repeat claims nothing: the holder is whoever it was.
+                if !self.opened.insert((on, vol, token)) && late {
+                    return Ok(());
+                }
                 // The fence: a token older than the one a newer attach was answered with is refused (`ARCHITECTURE.md`, "Fork from Snapshot" and
                 // the head's `attach`: seizes above, adopts equal, refuses below).
                 if v.owner.below_the_fence(token, at) {

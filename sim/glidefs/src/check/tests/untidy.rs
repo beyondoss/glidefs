@@ -85,11 +85,22 @@ fn an_attach_delivered_after_a_newer_token_is_refused() {
     for (answer, ok) in [(Answer::Refused { status: 409, code: "fenced".into() }, true), (Answer::Ok, false)] {
         let mut h = H::default();
         done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
-        let old = done(&mut h, ATTACH, Request::Attach, 1, Answer::Ok);
-        done(&mut h, ATTACH, Request::Attach, 2, Answer::Ok);
-        again(&mut h, old, 9, ATTACH, Request::Attach, 1, answer);
+        let old = done(&mut h, ATTACH, Request::Attach, 2, Answer::TimedOut);
+        done(&mut h, ATTACH, Request::Attach, 3, Answer::Ok);
+        again(&mut h, old, 9, ATTACH, Request::Attach, 2, answer);
         if ok { legal(&h) } else { broken(&h, "ownership", "attached_below_the_fence") }
     }
+}
+
+/// One already answered Ok: the process that serves the volume says so again from what it holds.
+#[test]
+fn an_attach_answered_again_claims_nothing() {
+    let mut h = H::default();
+    done(&mut h, CREATE, Request::Create, 1, Answer::Ok);
+    let old = done(&mut h, ATTACH, Request::Attach, 1, Answer::Ok);
+    done(&mut h, ATTACH, Request::Attach, 2, Answer::Ok);
+    again(&mut h, old, 9, ATTACH, Request::Attach, 1, Answer::Ok);
+    legal(&h);
 }
 
 #[test]
