@@ -222,7 +222,7 @@ async fn bless_layered(
         let stored = ensure_layer_stored(object_store, db_path, &layer.digest, tmp, glidefs::block::content_store::test_cond_delete(object_store))
             .await
             .unwrap();
-        digests.push(layer.digest.clone());
+        digests.push(stored.id.clone());
         sizes.push(layer.size as u64);
         results.push(stored);
     }
@@ -427,9 +427,9 @@ async fn layered_oci_bless_dedups_shared_layers_e2e() {
     assert!(r3[0].already_present, "third image reuses the base layer");
     assert!(!r1[1].already_present && !r2[1].already_present && !r3[1].already_present,
         "each upper layer is unique and stored fresh");
-    assert_eq!(r1[0].digest, r2[0].digest, "base layer digest is identical across images");
-    assert_eq!(r2[0].digest, r3[0].digest);
-    let base_digest = r1[0].digest.clone();
+    assert_eq!(r1[0].id, r2[0].id, "base layer digest is identical across images");
+    assert_eq!(r2[0].id, r3[0].id);
+    let base_digest = r1[0].id.clone();
     assert!(
         count_objects(&store, &layer_base_path(db, &base_digest)).await >= 2,
         "base layer artifact (manifest + ≥1 pack) exists once",
