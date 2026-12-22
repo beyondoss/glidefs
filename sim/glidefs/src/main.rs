@@ -474,6 +474,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line("", None, None, format!("flipped a bit of {file}{at} on node{node}"))
             }
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
+            What::Said { step, text, .. } => line("", None, Some(*step), format!("said: {text}")),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {

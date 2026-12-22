@@ -1,6 +1,6 @@
 //! Hand-written histories. Volume 0, page 0 unless said otherwise; node 0 holds it first, at generation 1.
 use super::H;
-use crate::check::judge;
+use super::judge;
 use crate::history::{Answer, Boot, DiskLeft, Page, Request, What};
 use crate::plan::{Control, Fault, Fill, Io, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
