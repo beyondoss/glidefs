@@ -258,7 +258,6 @@ lseek : harmless a file operation; SEEK_DATA and SEEK_HOLE follow what the progr
 pread64 : hooked
 pread : hooked
 readv : hooked
-readlink : refused
 
 # memory and strings, and the checked forms of them
 __memcpy_chk : harmless reads or writes the caller's memory
@@ -325,7 +324,6 @@ pthread_cond_destroy : harmless does not wait: no simulated thread is among glib
 pthread_mutexattr_init : harmless a struct of the caller's
 pthread_mutexattr_destroy : harmless a struct of the caller's
 pthread_mutexattr_settype : harmless a struct of the caller's
-access : harmless whether a file is there, as the run made it
 fstatfs : harmless RocksDB reads the filesystem's kind, the same in every run on one machine, and not the space
 fdopen : harmless buffered files and the standard streams
 clearerr : harmless buffered files and the standard streams
@@ -386,15 +384,8 @@ makecontext : harmless switches stacks, not threads
 swapcontext : harmless switches stacks, not threads
 
 # file attributes the disk does not model and nothing in a run reads back
-chmod : harmless permissions, owners and times
-fchmod : harmless permissions, owners and times
-fchown : harmless permissions, owners and times
-lchown : harmless permissions, owners and times
+ffchown : harmless permissions, owners and times
 futimes : harmless permissions, owners and times
-lutimes : harmless permissions, owners and times
-utimes : harmless permissions, owners and times
-utimensat : harmless permissions, owners and times
-
 # instructions that reach the kernel or the hardware without libc
 syscall in simos::raw::syscall : harmless the simulator's own way to the kernel
 rdtsc in core::core_arch::x86::rdtsc::_rdtsc : harmless see its callers below
@@ -412,3 +403,65 @@ rustix weak : harmless looks up optional libc functions
 rustix path : harmless path arguments
 rustix fs : harmless file calls through libc (foyer's free space, tempfile)
 rustix io : harmless error numbers
+
+# paths (`paths`): resolved under a node's root
+lstat : hooked
+fstatat : hooked
+access : hooked
+chmod : hooked
+chown : hooked
+lchown : hooked
+fchownat : hooked
+utimensat : hooked
+mknod : hooked
+mknodat : hooked
+readlink : hooked
+# the other calls that take a path: libc's, except to a node with a root, whose run they end
+faccessat : refused
+eaccess : refused
+euidaccess : refused
+fchmodat : refused
+readlinkat : refused
+symlinkat : refused
+truncate : refused
+truncate64 : refused
+creat : refused
+creat64 : refused
+mkfifo : refused
+mkfifoat : refused
+utime : refused
+utimes : refused
+lutimes : refused
+futimesat : refused
+statfs : refused
+statfs64 : refused
+getxattr : refused
+lgetxattr : refused
+listxattr : refused
+llistxattr : refused
+removexattr : refused
+lremovexattr : refused
+scandir : refused
+scandir64 : refused
+ftw : refused
+nftw : refused
+mkstemp : refused
+mkstemp64 : refused
+mkostemp : refused
+mkostemps : refused
+mkstemps : refused
+mkdtemp : refused
+freopen : refused
+freopen64 : refused
+remove : refused
+pathconf : refused
+inotify_add_watch : refused
+canonicalize_file_name : refused
+__open_2 : refused
+__open64_2 : refused
+__openat_2 : refused
+__openat64_2 : refused
+__realpath_chk : refused
+__readlink_chk : refused
+name_to_handle_at : refused
+acct : refused

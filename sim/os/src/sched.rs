@@ -440,6 +440,11 @@ impl Ctx {
         self.switch(next);
     }
 
+    /// Whether a thread of machine `node` ever ran.
+    pub fn ran_on(&self, node: u32) -> bool {
+        sim().threads.iter().any(|t| t.proc.0 / 1000 == node)
+    }
+
     /// The threads of `proc` that have not exited, the first one first.
     pub fn threads_of(&self, proc: Proc) -> Vec<Task> {
         let s = sim();

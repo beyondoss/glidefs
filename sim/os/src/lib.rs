@@ -16,6 +16,7 @@ mod hooks;
 mod hooks_fs;
 mod hooks_net;
 mod hooks_sync;
+mod paths;
 mod pids;
 mod proc;
 mod raw;
@@ -39,6 +40,7 @@ pub fn run<R>(config: Config, f: impl FnOnce() -> R) -> (R, Report) {
     hooks_fs::assert_linked();
     hooks_net::assert_linked();
     hooks_sync::assert_linked();
+    paths::assert_linked();
     sched::watch();
     sched::start(config);
     let r = f();
@@ -98,6 +100,12 @@ pub fn set_wall_skew(proc: Proc, skew: std::time::Duration, ahead: bool) {
 /// The machine `node` (the processes `node * 1000 ..`) lost power: from now its processes read another boot id.
 pub fn reboot(node: u32) {
     hooks_fs::reboot(node);
+}
+
+/// Give machine `node` a root directory, as `chroot(2)` gives a process: the paths its threads name lead under `dir` from now, and `/` is their
+/// working directory. Once, before the node's first process runs; a node without one shares the run's files. It outlives [`reboot`].
+pub fn set_root(node: u32, dir: &std::path::Path) {
+    paths::set_root(node, dir);
 }
 
 /// A number from the run's seed.

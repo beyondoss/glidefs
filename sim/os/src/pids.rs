@@ -5,6 +5,7 @@
 //! kernel's, a duplicate or a clone needs no hook, and the pipe's inode says which process a descriptor names: never a later one.
 use crate::hooks::unsimulated;
 use crate::hooks_fs::{in_memory, of_the_machine};
+use crate::paths::{How, seen_or};
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{Ctx, Event, PID_BASE, Proc, Wait, enter, simulated};
 use libc::{c_char, c_int, c_long};
@@ -16,6 +17,7 @@ struct Process {
     proc: Proc,
     cmdline: String,
     comm: String,
+    uid: u32,
     ended: bool,
     /// The pipe's two ends, and the device and inode that name it. The write end closes when the process ends.
     read: c_int,
@@ -46,9 +48,9 @@ fn pipe_of(fd: c_int) -> Option<(u64, u64)> {
     (r == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some((st.st_dev, st.st_ino))
 }
 
-/// The running process `proc` is the program `argv`: its machine's `/proc` lists it until it ends, under the pid returned, which is what its
-/// `getpid` says. A `Proc` is given one program in a run, so a pid never names a second process.
-pub fn exec(proc: Proc, argv: &[impl AsRef<str>]) -> u32 {
+/// The running process `proc` is the program `argv`, run as `uid`: its machine's `/proc` lists it until it ends, under the pid returned, which is
+/// what its `getpid` says. A `Proc` is given one program in a run, so a pid never names a second process.
+pub fn exec(proc: Proc, argv: &[impl AsRef<str>], uid: u32) -> u32 {
     enter(|c| {
         assert!(proc != Proc::WORLD && !c.threads_of(proc).is_empty(), "{proc:?} is not a running process");
         let program = argv.first().expect("a program").as_ref();
@@ -65,6 +67,7 @@ pub fn exec(proc: Proc, argv: &[impl AsRef<str>]) -> u32 {
                 (*len <= 15).then_some(c)
             })
             .collect(),
+            uid,
             ended: false,
             read: ends[0],
             write: ends[1],
@@ -92,9 +95,14 @@ pub(crate) fn ended(c: &mut Ctx, proc: Proc) {
 
 // --- /proc ---
 
+/// The user `proc` runs as, if [`exec`] gave it one.
+pub(crate) fn uid_of(proc: Proc) -> Option<u32> {
+    table().iter().find(|p| p.proc == proc).map(|p| p.uid)
+}
+
 enum Found {
-    /// Names, and whether each is a directory.
-    Dir(Vec<(String, u8)>),
+    /// Names, and whether each is a directory; and who owns it.
+    Dir(Vec<(String, u8)>, u32),
     File(String),
     Gone,
 }
@@ -120,7 +128,7 @@ fn at(c: &Ctx, path: &[u8]) -> Option<Found> {
         [""] => {
             let mut pids: Vec<u32> = table().iter().filter(|p| !p.ended && p.proc.0 / 1000 == node).map(|p| pid_of(p.proc)).collect();
             pids.sort_unstable();
-            Found::Dir(pids.iter().map(|p| (p.to_string(), libc::DT_DIR)).collect())
+            Found::Dir(pids.iter().map(|p| (p.to_string(), libc::DT_DIR)).collect(), 0)
         }
         ["", "meminfo"] => Found::File(MEMINFO.into()),
         ["", pid, tail @ ..] => {
@@ -132,11 +140,15 @@ fn at(c: &Ctx, path: &[u8]) -> Option<Found> {
             let threads = c.threads_of(p.proc);
             let thread = |tid: &str| threads.iter().find(|t| number(tid) == Some(t.tid));
             match tail {
-                [] => Found::Dir(vec![("cmdline".into(), libc::DT_REG), ("stat".into(), libc::DT_REG), ("task".into(), libc::DT_DIR)]),
+                [] => {
+                    let files = [("cmdline", libc::DT_REG), ("comm", libc::DT_REG), ("stat", libc::DT_REG), ("task", libc::DT_DIR)];
+                    Found::Dir(files.map(|(name, kind)| (name.into(), kind)).into(), p.uid)
+                }
                 ["cmdline"] => Found::File(p.cmdline.clone()),
+                ["comm"] => Found::File(format!("{}\n", p.comm)),
                 ["stat"] => threads.first().map_or(Found::Gone, |t| Found::File(stat_line(pid, &p.comm, t.state))),
-                ["task"] => Found::Dir(threads.iter().map(|t| (t.tid.to_string(), libc::DT_DIR)).collect()),
-                ["task", tid] if thread(tid).is_some() => Found::Dir(vec![("stat".into(), libc::DT_REG)]),
+                ["task"] => Found::Dir(threads.iter().map(|t| (t.tid.to_string(), libc::DT_DIR)).collect(), p.uid),
+                ["task", tid] if thread(tid).is_some() => Found::Dir(vec![("stat".into(), libc::DT_REG)], p.uid),
                 ["task", tid, "stat"] => thread(tid).map_or(Found::Gone, |t| Found::File(stat_line(t.tid, &t.name, t.state))),
                 _ => Found::Gone,
             }
@@ -159,7 +171,7 @@ pub(crate) unsafe fn open(path: *const c_char, flags: c_int) -> Option<c_int> {
         Some(match at(c, path)? {
             Found::File(said) => in_memory(&said),
             Found::Gone => i64::from(-libc::ENOENT),
-            Found::Dir(_) => unsimulated(format_args!("an open of a directory of /proc")),
+            Found::Dir(..) => unsimulated(format_args!("an open of a directory of /proc")),
         })
     })
     .flatten()?;
@@ -167,22 +179,22 @@ pub(crate) unsafe fn open(path: *const c_char, flags: c_int) -> Option<c_int> {
 }
 
 /// The path `stat` is to ask the kernel about in place of `path`: a real directory or file of the same kind for what [`at`] has, `path` itself
-/// if it is not the machine's, and `None` if a simulated machine does not have it.
+/// if it is not the machine's, and `None` if a simulated machine does not have it. With it, who owns a directory of `/proc`.
 ///
 /// # Safety
 /// `path` is null or a C string.
-pub(crate) unsafe fn seen_as(path: *const c_char) -> Option<*const c_char> {
+pub(crate) unsafe fn seen_as(path: *const c_char) -> Option<(*const c_char, Option<u32>)> {
     if path.is_null() {
-        return Some(path);
+        return Some((path, None));
     }
     // SAFETY: the caller's.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     match enter(|c| at(c, bytes)).flatten() {
-        Some(Found::Dir(_)) => Some(c"/".as_ptr()),
-        Some(Found::File(_)) => Some(c"/proc/version".as_ptr()),
+        Some(Found::Dir(_, uid)) => Some((c"/".as_ptr(), Some(uid))),
+        Some(Found::File(_)) => Some((c"/proc/version".as_ptr(), None)),
         Some(Found::Gone) => None,
         // SAFETY: the caller's.
-        None => (!unsafe { of_the_machine(path) }).then_some(path),
+        None => (!unsafe { of_the_machine(path) }).then_some((path, None)),
     }
 }
 
@@ -207,6 +219,8 @@ unsafe extern "C" fn opendir(path: *const c_char) -> *mut libc::DIR {
     let real = *REAL.get_or_init(|| crate::hooks::next(c"opendir") as usize);
     // SAFETY: libc exports the name with this signature.
     let real = unsafe { std::mem::transmute::<usize, Opendir>(real) };
+    let seen = seen_or!(libc::AT_FDCWD, path, How::read(true), std::ptr::null_mut());
+    let path = seen.ptr();
     // SAFETY: the caller's C string, as libc's contract.
     let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
     let found = enter(|c| {
@@ -216,7 +230,7 @@ unsafe extern "C" fn opendir(path: *const c_char) -> *mut libc::DIR {
     })
     .flatten();
     match found {
-        Some(Found::Dir(entries)) => {
+        Some(Found::Dir(entries, _)) => {
             // SAFETY: a C string.
             let dir = unsafe { real(c"/".as_ptr()) };
             assert!(!dir.is_null(), "the root directory opens");

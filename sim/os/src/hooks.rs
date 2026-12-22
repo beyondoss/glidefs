@@ -526,7 +526,7 @@ macro_rules! refused {
 
 refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause select accept getaddrinfo pipe2
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
-    dlopen mlock munlock readlink pthread_cond_clockwait pthread_condattr_setclock pthread_mutex_timedlock pthread_mutex_clocklock
+    dlopen mlock munlock pthread_cond_clockwait pthread_condattr_setclock pthread_mutex_timedlock pthread_mutex_clocklock
     pthread_rwlock_timedrdlock pthread_rwlock_timedwrlock);
 
 pub(crate) fn unsimulated(what: std::fmt::Arguments) -> ! {

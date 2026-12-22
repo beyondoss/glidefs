@@ -6,7 +6,8 @@ use std::cell::UnsafeCell;
 use std::io::{ErrorKind, IoSlice, IoSliceMut, Write};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -36,7 +37,7 @@ const SCENARIOS: &[Scenario] = scenarios![
     machine_facts: false,
     tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true, tcp_rebind: false,
     unix_echo: true, unix_names: false,
-    process_table: false, process_ends: false,
+    process_table: false, process_ends: false, own_roots: false, proc_self_fd: false,
     c_condvar: true, c_timedwait: false, rocks: false,
 ];
 
@@ -54,6 +55,7 @@ const VERDICTS: &[(&str, fn() -> String, Ending, &[&str])] = &[
     ("refused_realpath", refused_realpath, Ending::Abort, &["made realpath,"]),
     ("refused_readlink", refused_readlink, Ending::Abort, &["made readlink,"]),
     ("refused_address", refused_address, Ending::Abort, &["made connect of family 2 address 10.0.0.1,"]),
+    ("refused_under_a_root", refused_under_a_root, Ending::Abort, &["made truncate on a node with a root,"]),
 ];
 
 #[derive(Clone, Copy)]
@@ -122,6 +124,11 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
         _ => 24 * 3600,
     });
     let trace = (trace != "-").then(|| trace.into());
+    // Nothing simulated makes a symlink.
+    if name == "own_roots" {
+        std::fs::create_dir("node1").expect("a root");
+        std::os::unix::fs::symlink("/run/app", "node1/link").expect("an absolute symlink");
+    }
     let (out, report) = simos::run(Config { seed, schedule, trace, limit }, f);
     println!("{out} {report:?}");
     // RocksDB's static destructors join its threads, which are parked for ever (see `simos::run`).
@@ -1176,6 +1183,7 @@ fn too_long() -> String {
 }
 
 const VMM: [&str; 3] = ["/opt/fc/firecracker-v1", "--api-sock", "a.sock"];
+const VMM_UID: u32 = 4242;
 
 fn pids() -> Vec<u32> {
     std::fs::read_dir("/proc").unwrap().map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap()).collect()
@@ -1215,7 +1223,7 @@ fn process_table() -> String {
         std::thread::sleep(Duration::from_secs(3600));
     });
     std::thread::sleep(Duration::from_secs(1));
-    let pid = simos::exec(Proc(1001), &VMM);
+    let pid = simos::exec(Proc(1001), &VMM, VMM_UID);
     assert_eq!(pid, 101_001);
     let opened = Arc::new(AtomicBool::new(false));
     let o = Arc::clone(&opened);
@@ -1237,7 +1245,8 @@ fn process_table() -> String {
     in_proc(1003, move || {
         assert_eq!(pids(), [pid]);
         let dir = format!("/proc/{pid}");
-        assert!(std::path::Path::new(&dir).exists());
+        assert_eq!(std::fs::metadata(&dir).unwrap().uid(), VMM_UID);
+        assert_eq!(std::fs::read_to_string(format!("{dir}/comm")).unwrap(), "firecracker-v1\n");
         assert_eq!(std::fs::read(format!("{dir}/cmdline")).unwrap(), b"/opt/fc/firecracker-v1\0--api-sock\0a.sock\0");
         let stat = std::fs::read_to_string(format!("{dir}/stat")).unwrap();
         assert!(stat.starts_with(&format!("{pid} (firecracker-v1) S 1 ")) && stat.split_whitespace().count() == 52, "{stat}");
@@ -1262,7 +1271,7 @@ fn process_table() -> String {
 /// A process whose last thread returns has ended too, and a task waiting on its pidfd hears of it.
 fn process_ends() -> String {
     simos::spawn_in(Proc(1001), || std::thread::sleep(Duration::from_millis(50)));
-    let pid = simos::exec(Proc(1001), &VMM);
+    let pid = simos::exec(Proc(1001), &VMM, VMM_UID);
     in_proc(1002, move || {
         let pidfd = pidfd_open(pid).unwrap();
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -1606,6 +1615,93 @@ fn unix_names() -> String {
     })
     .join();
     "names".into()
+}
+
+// --- a root per node ---
+
+/// Two nodes make, write and bind the same absolute paths, and each sees its own. No path of theirs leads out of their root.
+fn own_roots() -> String {
+    let nodes = [1u32, 2].map(|n| {
+        let dir = format!("node{n}");
+        std::fs::create_dir_all(&dir).unwrap();
+        simos::set_root(n, Path::new(&dir));
+        node(n * 1000, move || async move {
+            let who = format!("node {n}");
+            std::fs::create_dir_all("/run/app").unwrap();
+            let listener = UnixListener::bind("/run/app/sock").unwrap();
+            std::fs::write("/run/app/who.new", &who).unwrap();
+            std::fs::rename("/run/app/who.new", "/run/app/who").unwrap();
+            // Meanwhile the other node does the same.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for path in ["/run/app/who", "run/app/who", "/../../run/app/../app/who"] {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), who, "{path}");
+            }
+            let mut client = UnixStream::connect("/run/app/sock").await.unwrap();
+            assert_eq!(client.peer_addr().unwrap().as_pathname(), Some(Path::new("/run/app/sock")));
+            let (mut server, _) = listener.accept().await.unwrap();
+            server.write_all(who.as_bytes()).await.unwrap();
+            let mut heard = vec![0; who.len()];
+            client.read_exact(&mut heard).await.unwrap();
+            assert_eq!(heard, who.as_bytes());
+            assert_eq!(std::env::current_dir().unwrap(), Path::new("/"));
+            assert_eq!(std::fs::canonicalize("run/./app/who").unwrap(), Path::new("/run/app/who"));
+            assert!(Path::new("/proc/meminfo").exists(), "the simulation's, not the root's");
+            if n == 1 {
+                assert_eq!(std::fs::read_link("/link").unwrap(), Path::new("/run/app"));
+                assert_eq!(std::fs::read_to_string("/link/who").unwrap(), who);
+                assert_eq!(std::fs::canonicalize("/link/who").unwrap(), Path::new("/run/app/who"));
+            }
+            std::fs::create_dir("/run/gone").unwrap();
+            std::fs::write("/run/gone/f", b"").unwrap();
+            std::fs::remove_dir_all("/run/gone").unwrap();
+            assert!(!Path::new("/run/gone").exists());
+        })
+    });
+    nodes.map(Node::join);
+    for n in [1, 2] {
+        assert_eq!(std::fs::read_to_string(format!("node{n}/run/app/who")).unwrap(), format!("node {n}"));
+    }
+    "apart".into()
+}
+
+/// A directory and a socket named through the process's own descriptors, as a path and as the start of one.
+fn proc_self_fd() -> String {
+    std::fs::create_dir("root").unwrap();
+    simos::set_root(1, Path::new("root"));
+    node(1000, || async {
+        simos::exec(Proc(1000), &["server"], VMM_UID);
+        std::fs::create_dir_all("/run/jail").unwrap();
+        let opened = |path: &str| std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(path).unwrap();
+        let dir = opened("/run/jail");
+        let by_fd = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        assert!(std::fs::metadata(&by_fd).unwrap().is_dir());
+        assert_eq!(std::fs::read_link(&by_fd).unwrap(), Path::new("/run/jail"));
+        std::fs::write(format!("{by_fd}/f"), b"through").unwrap();
+        assert_eq!(std::fs::read("/run/jail/f").unwrap(), b"through");
+        let file = opened("/run/jail/f");
+        assert_eq!(std::fs::read(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap(), b"through");
+        let listener = UnixListener::bind(format!("{by_fd}/api.sock")).unwrap();
+        let socket = opened("/run/jail/api.sock");
+        for path in [format!("{by_fd}/api.sock"), format!("/proc/self/fd/{}", socket.as_raw_fd())] {
+            let mut client = UnixStream::connect(&path).await.unwrap();
+            assert_eq!(client.peer_cred().unwrap().uid(), VMM_UID);
+            let (mut server, _) = listener.accept().await.unwrap();
+            server.write_all(b"x").await.unwrap();
+            let mut heard = [0];
+            client.read_exact(&mut heard).await.unwrap();
+        }
+    })
+    .join();
+    "dialled".into()
+}
+
+fn refused_under_a_root() -> String {
+    simos::set_root(1, Path::new("."));
+    in_proc(1000, || {
+        // SAFETY: a C string.
+        unsafe { libc::truncate(c"/x".as_ptr(), 0) };
+    });
+    String::new()
 }
 
 // --- order bugs ---

@@ -11,6 +11,8 @@
 //! longer than until the next arrival.
 use crate::hooks::{digest, unsimulated};
 use crate::hooks_fs;
+use crate::paths::{self, How};
+use crate::pids;
 use crate::raw::{self, errno_result};
 use crate::sched::{Ctx, Event, PID_BASE, Proc, Wait, door_of, enter, simulated};
 use libc::{c_int, c_void, size_t, sockaddr, sockaddr_in, sockaddr_un, socklen_t, ssize_t};
@@ -339,6 +341,15 @@ impl Net {
         if !matches!(self.socks[id].role, Role::Idle) || self.socks[id].local != Addr::Unix(Vec::new()) {
             return i64::from(-libc::EINVAL);
         }
+        // SAFETY: a C string.
+        let seen = match unsafe { paths::on(machine(self.socks[id].proc), libc::AT_FDCWD, path.as_ptr(), How::change(false)) } {
+            Ok(seen) => seen,
+            Err(e) => return i64::from(-e),
+        };
+        // What the socket calls itself stays the path it was given.
+        let name = path.to_bytes();
+        // SAFETY: a C string, the one given or the one it resolves to.
+        let path = unsafe { CStr::from_ptr(seen.ptr()) };
         if hooks_fs::parent(libc::AT_FDCWD, path).is_some() {
             unsimulated(format_args!("bind of a Unix socket on a simulated disk"));
         }
@@ -351,7 +362,7 @@ impl Net {
         let file = Some((node.st_dev, node.st_ino));
         // The file system gave a freed inode out again: whoever was bound at it has lost its name.
         self.socks.iter_mut().filter(|s| s.file == file).for_each(|s| s.file = None);
-        (self.socks[id].local, self.socks[id].file) = (Addr::Unix(path.to_bytes().to_vec()), file);
+        (self.socks[id].local, self.socks[id].file) = (Addr::Unix(name.to_vec()), file);
         0
     }
 
@@ -390,6 +401,13 @@ impl Net {
         }
         // SAFETY: zero is a valid `stat`.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: a C string.
+        let seen = match unsafe { paths::on(machine(self.socks[id].proc), libc::AT_FDCWD, path.as_ptr(), How::read(true)) } {
+            Ok(seen) => seen,
+            Err(e) => return i64::from(-e),
+        };
+        // SAFETY: a C string, the one given or the one it resolves to.
+        let path = unsafe { CStr::from_ptr(seen.ptr()) };
         let r = sys(libc::SYS_newfstatat, [i64::from(libc::AT_FDCWD), path.as_ptr() as i64, &raw mut st as i64, 0, 0, 0]);
         if r != 0 {
             return r;
@@ -790,10 +808,11 @@ unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mu
             }
             (libc::SOL_SOCKET, libc::SO_PEERCRED) if net.is_unix(id) && room >= size_of::<libc::ucred>() => {
                 let Some(peer) = net.stream(id).and_then(|s| s.peer) else { unsimulated(format_args!("SO_PEERCRED of a socket with no peer")) };
-                // Every simulated process runs as this one does.
+                // A process [`pids::exec`] gave no user runs as this one does.
+                let proc = net.socks[peer].proc;
                 let cred = libc::ucred {
-                    pid: PID_BASE + net.socks[peer].proc.0 as libc::pid_t,
-                    uid: sys(libc::SYS_geteuid, [0; 6]) as libc::uid_t,
+                    pid: PID_BASE + proc.0 as libc::pid_t,
+                    uid: pids::uid_of(proc).unwrap_or_else(|| sys(libc::SYS_geteuid, [0; 6]) as libc::uid_t),
                     gid: sys(libc::SYS_getegid, [0; 6]) as libc::gid_t,
                 };
                 // SAFETY: room for a `ucred`, as checked.

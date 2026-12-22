@@ -48,11 +48,14 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 * **Entropy** is the seed's: `HashMap` order and `rand` repeat.
 * **Stream sockets** (`hooks_net.rs`), loopback TCP and Unix, never reach the kernel's network. A socket is an eventfd, so epoll is the kernel's own; the
   seed says when a TCP connection is made, how long bytes are on the way and how much one call moves. A Unix socket's name is a real socket node, so
-  `stat`, `unlink`, `rename` and path resolution are the kernel's, and it is reached only from its own machine; all machines still share one file system,
+  `stat`, `unlink`, `rename` and path resolution are the kernel's, and it is reached only from its own machine; machines without a root share one file system,
   so two that bind one path collide. `kill` closes a process's sockets as the kernel would; the path stays. Another address, an abstract or datagram
   socket, fd passing, a name lookup, a blocking call that must wait, a Unix socket on a simulated disk, and any call or option not needed yet end the run
   by name. Cutting or slowing a link is the world's job, not this layer's.
 * **A `Proc`** is what a crash kills together, with its own wall-clock skew. `kill` never schedules its threads again: no destructor runs, like `SIGKILL`.
+* **A root per node** (`paths.rs`). `set_root` gives a node a directory of its own, so daemons with fixed absolute paths do not collide. Paths resolve
+  under it as under `chroot`, in our code: the kernel is asked about `/proc/self/fd/<root>/<resolved>`. `/proc`, `/sys` and `/dev` stay the
+  simulation's, and a call with a path that no hook resolves ends a rooted node's run. `reboot` keeps the files; nothing is a tmpfs.
 * **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded
   subset of the unsynced ones (torn at 512 bytes, in order within a sector), and a directory entry only if its directory was synced or the seed says it survived.
 
