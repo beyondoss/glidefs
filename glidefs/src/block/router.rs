@@ -287,6 +287,11 @@ pub enum RouterError {
     #[error("Manifest error: {0}")]
     Manifest(String),
 
+    /// A promote stopped with the snapshot standing (a damaged or ambiguous reply, the volume moved under it): the request repeated can
+    /// succeed (503).
+    #[error("retry_later: {0}")]
+    PromoteGaveUp(String),
+
     /// A forked export's volume manifest is missing, so its lineage (the
     /// base chain its unwritten blocks resolve through) cannot be restored.
     /// Serving it would present an empty disk, so the export is refused.
@@ -1308,7 +1313,7 @@ impl Drop for PurgeHold {
 }
 
 fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> RouterError {
-    RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: {why}"))
+    RouterError::PromoteGaveUp(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: {why}"))
 }
 /// The longest a server swap waits for running ublk registers to commit before it fails loudly.
 #[cfg(all(target_os = "linux", feature = "ublk"))]
@@ -4203,11 +4208,7 @@ impl ExportRouter {
             .get_snapshot_versioned(name, read_inc, sequence)
             .await
             .map_err(RouterError::ContentStore)?
-            .ok_or_else(|| {
-                RouterError::Manifest(format!(
-                    "snapshot {sequence} of '{name}' not found — snapshot before promoting"
-                ))
-            })?;
+            .ok_or_else(|| RouterError::SnapshotNotFound(name.to_string(), sequence))?;
         // The decisions are `promote_plan::step` (read, PUT, recheck, index, rollback); this loop performs the action it names and feeds back the reply.
         use glidefs_kernels::promote_plan::{Act, Ev, Found, Idx, IxOut, Nonce, Outcome, PutOut, owner_of, pick_nonce, start, step};
         let idx_of = |entry: Option<ImageEntry>| match entry {
@@ -4244,7 +4245,7 @@ impl ExportRouter {
                     // The trailer names the snapshot read, or the PUT does not happen: an export re-created since the read has another incarnation, and the
                     // manifest in hand is the old one's (CT 3.11).
                     let source = glidefs_kernels::promote_plan::trailer_source(glidefs_kernels::promote_plan::SnapId { inc: read_inc, seq: sequence }, self.export_inc(name)?)
-                        .ok_or_else(|| RouterError::Manifest(format!("export '{name}' changed incarnation while snapshot {sequence} was being promoted; retry")))?;
+                        .ok_or_else(|| promote_gave_up(name, sequence, base_name, "the export changed incarnation while the snapshot was being promoted; retry"))?;
                     match content_store.create_base(&manifest_name, &snapshot_manifest, &nonce, &crate::block::base_trailer::Source { vol: name.to_string(), inc: source.inc, seq: source.seq }).await.map_err(RouterError::ContentStore)? {
                         BaseCreate::Landed(etag) => {
                             base_etag = etag;
@@ -4336,7 +4337,19 @@ impl ExportRouter {
                 }
                 Err(promote_gave_up(name, sequence, base_name, "the store kept answering ambiguously or with nothing"))
             }
-            Outcome::SourceRefused(why) => Err(RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))),
+            Outcome::SourceRefused(why) => {
+                use glidefs_kernels::copy_verdict::Why;
+                warn!(export = %name, sequence, base = %base_name, ?why, "promote: the source refused");
+                Err(match why {
+                    Why::SourceGone | Why::SourceTombed => RouterError::SnapshotNotFound(name.to_string(), sequence),
+                    Why::HeadPurging | Why::IncTombed => RouterError::PurgeRunning(name.to_string()),
+                    Why::HeadOfAnotherInc => RouterError::StaleRecord(name.to_string()),
+                    Why::SourceChanged => promote_gave_up(name, sequence, base_name, "the snapshot changed while it was being promoted; retry"),
+                    Why::HeadAbsent | Why::CutHeadGone | Why::CutHeadMoved => {
+                        RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' refused: {why:?}"))
+                    }
+                })
+            }
         }
     }
 
@@ -11306,7 +11319,7 @@ mod tests {
 
         *store.damage.lock() = Some("/s/".to_string());
         let failed = router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await;
-        assert!(matches!(&failed, Err(RouterError::Manifest(why)) if why.contains("damaged")), "{failed:?}");
+        assert!(matches!(&failed, Err(RouterError::PromoteGaveUp(why)) if why.contains("damaged")), "{failed:?}");
         assert_eq!(store.puts().len(), before, "nothing was written: {:?}", store.puts());
 
         *store.damage.lock() = None;
@@ -11317,7 +11330,7 @@ mod tests {
 
         *store.damage.lock() = Some("manifests/bases/img".to_string());
         let again = router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await;
-        assert!(matches!(&again, Err(RouterError::Manifest(why)) if why.contains("damaged")), "a damaged read is no conflict: {again:?}");
+        assert!(matches!(&again, Err(RouterError::PromoteGaveUp(why)) if why.contains("damaged")), "a damaged read is no conflict: {again:?}");
         *store.damage.lock() = None;
         assert!(!router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await.unwrap());
     }
@@ -11337,8 +11350,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, RouterError::Manifest(_)),
-            "expected Manifest error for missing snapshot, got {err:?}"
+            matches!(err, RouterError::SnapshotNotFound(..)),
+            "expected SnapshotNotFound for missing snapshot, got {err:?}"
         );
         assert!(
             !router

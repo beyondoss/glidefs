@@ -1695,9 +1695,6 @@ where
                     StatusCode::BAD_REQUEST,
                     "Invalid export or base name",
                 ),
-                Err(RouterError::Manifest(m)) => {
-                    error_response(StatusCode::NOT_FOUND, &m)
-                }
                 Err(e) => refusal(name, e),
             }
         }
@@ -5301,6 +5298,32 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A read that failed in passing (a damaged reply: the object is flipped and put back) is not "no such snapshot": 503 `retry_later`, and
+    /// the repeat promotes.
+    #[tokio::test]
+    async fn a_promote_that_gave_up_is_answered_retryable() {
+        use futures::TryStreamExt;
+        let temp = TempDir::new().unwrap();
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_with_store(&temp, Arc::clone(&store)).await;
+        request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await;
+        let snap: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let body = format!(r#"{{"base_name": "b", "sequence": {}}}"#, snap["sequence"]);
+        let all: Vec<object_store::ObjectMeta> = store.list(None).try_collect().await.unwrap();
+        let key = all.into_iter().map(|m| m.location).find(|k| k.as_ref().contains("/s/")).expect("the snapshot's object");
+        let good = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut bad = good.to_vec();
+        bad[24] ^= 1;
+        store.put(&key, bytes::Bytes::from(bad).into()).await.unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote-base", Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("Retry-After"));
+        store.put(&key, good.into()).await.unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote-base", Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

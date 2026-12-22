@@ -1121,7 +1121,7 @@ HTTP REST API for orchestrators (scale-to-zero, live migration). (`api.rs`)
 | `/health/ready` | `GET` | Readiness probe (200 if all exports healthy; 503 while stopping) |
 | `/api/version` | `GET` | `{"layout": "v5.2", "release": <crate version>}`: the store layout this build implements; instd checks it at start (`require_layout`) and refuses to run against another |
 
-**Which answer an error gets** is decided once, by `api/refusal.rs`, for every route: its matches over `RouterError`, `CacheError` and `ContentStoreError` have no `_` arm, so a new variant does not compile until it has an answer. A route that answers one differently says so in its own arm: a `PUT` answers a resize 503 `retry_later` (other routes 500: instd reads the text `is being resized`), an attach answers a head it cannot find 404 `lineage_lost:`, `promote-base` answers a manifest error 404.
+**Which answer an error gets** is decided once, by `api/refusal.rs`, for every route: its matches over `RouterError`, `CacheError` and `ContentStoreError` have no `_` arm, so a new variant does not compile until it has an answer. A route that answers one differently says so in its own arm: a `PUT` answers a resize 503 `retry_later` (other routes 500: instd reads the text `is being resized`), an attach answers a head it cannot find 404 `lineage_lost:`, `promote-base` chooses none of its own: a promote that gave up with the snapshot standing (`PromoteGaveUp`: a damaged or ambiguous reply, the volume moved under it) is 503 `retry_later:`, a snapshot that is gone 404.
 
 | Error | Answer |
 |---|---|
