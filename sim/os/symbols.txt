@@ -53,6 +53,7 @@ ioctl : hooked
 mmap : hooked
 mmap64 : hooked
 pwrite64 : hooked
+pwrite : hooked
 writev : hooked
 ftruncate : hooked
 ftruncate64 : hooked
@@ -76,7 +77,6 @@ mkdirat : hooked
 mlock : refused
 munlock : refused
 pread : refused
-pwrite : refused
 exit : refused
 _exit : refused
 kill : refused

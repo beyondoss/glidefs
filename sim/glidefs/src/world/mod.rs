@@ -60,8 +60,7 @@ impl World {
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
         let cloud = Cloud::new(seed, setup.heads);
         let history = Arc::new(History::default());
-        // Only what this world honours: a story must not claim a configuration it did not run.
-        history.push(What::Built(Setup { heads: setup.heads, ..Setup::default() }));
+        history.push(What::Built(setup));
         let dir = std::env::temp_dir().join("nodes");
         let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: Default::default() }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());
@@ -70,7 +69,7 @@ impl World {
         let nodes: Vec<_> = (0..nodes)
             .map(|n| Node::new(n, dir.join(format!("node{n}")), setup, lines[usize::from(n)].link.clone(), Arc::clone(&history)))
             .collect();
-        let spare = Node::new(spare_id, dir.join("spare"), cloud.link(spare_id), Arc::clone(&history));
+        let spare = Node::new(spare_id, dir.join("spare"), setup, cloud.link(spare_id), Arc::clone(&history));
         for n in &nodes {
             n.start();
             assert!(n.wait_up(DEADLINE), "a healthy node starts");
