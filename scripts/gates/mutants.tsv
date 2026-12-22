@@ -7,6 +7,7 @@ mut_absent_after_conflict_is_ok	y	kernels+glidefs:an_already_exists_pack_that_is
 mut_absent_block_reads_local	-	kernels	-
 mut_absent_head_reads_pending	y	kernels	-
 mut_absent_head_refuses_fork	y	kernels	-
+mut_add_replaces_unnamed	y	kernels	-
 mut_admit_ignores_need	-	kernels	-
 mut_adopt_foreign	-	kernels	-
 mut_alreadyexists_is_present	y	kernels+glidefs:an_already_exists_pack_that_is_absent_is_not_reported_stored	-
@@ -21,6 +22,7 @@ mut_attach_dir_ahead_refused	-	glidefs:a_directory_ahead_of_the_head_recovers_an
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_attach_keeps_deviceless	y	kernels	-
 mut_discard_before_accept	y	kernels+glidefs:a_refused_purge_discards_nothing	-
+mut_failed_recover_deletes	y	kernels	-
 mut_gc_coverage_unchecked	y	glidefs:a_pool_with_an_unreadable_root_makes_the_run_incomplete	-
 mut_gc_dropped_pool_stays_paused	-	glidefs:a_pool_dropped_while_it_waits_for_room_is_counted_no_more	-
 mut_gc_limit_unreported	y	glidefs:the_summary_line_is_what_the_alarms_match	-
@@ -39,6 +41,7 @@ mut_attach_keeps_superseded_cache	y	kernels+glidefs:a_node_taken_back_does_not_s
 mut_damaged_dir_dropped_under_mark	y	kernels+glidefs:a_flipped_token_over_an_undrained_volume_is_a_lost_cache_not_fenced	-
 mut_damaged_record_accepted	y	kernels+glidefs:a_flipped_token_over_an_undrained_volume_is_a_lost_cache_not_fenced+glidefs:a_corrupt_device_map_fails_the_load_not_taken_for_empty	-
 mut_damaged_slot_unwritten	y	kernels+glidefs:a_flipped_boot_record_is_refused	-
+mut_scan_reclaims_unnamed	y	kernels	-
 mut_unwritten_flush_unasked	y	kernels+glidefs:a_superseded_writer_whose_blocks_need_no_commit_is_refused+glidefs:a_superseded_drain_with_nothing_to_commit_answers_superseded	-
 mut_wal_fragment_is_a_record	y	kernels+glidefs:a_write_acknowledged_after_a_short_append_survives_a_restart	-
 mut_wal_resume_needs_intact	y	kernels+glidefs:two_short_appends_in_a_row_lose_and_refuse_nothing	-
