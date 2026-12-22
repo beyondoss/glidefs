@@ -4,12 +4,13 @@
 #[path = "../../tests/store_contract/mem_ddb.rs"]
 pub(crate) mod mem_ddb;
 
-use super::dynamo::{DdbApi, DdbMetaStore};
-use super::{Created, MetaStore};
+use super::dynamo::{DdbApi, DdbMetaStore, HttpApi, etag_of};
+use super::{Created, Failure, MetaStore};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mem_ddb::MemDdb;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The S3 side of the sentinel: not reached by these tests.
 struct NoS3;
@@ -79,4 +80,39 @@ async fn a_dynamodb_list_follows_every_page() {
     assert_eq!(st.list("").await.unwrap().len(), 11);
     // whole-segment prefix: `h/v1` is not a prefix of `h/v10`
     assert!(st.list("h/v1").await.unwrap().is_empty());
+}
+
+/// Every head request (the writes, the get, the scan) to an endpoint that takes it and never answers is `Ambiguous` at 10 s, under the
+/// daemon's 300 s upload bound. Red under `mut_head_write_unbounded`.
+#[tokio::test]
+async fn an_unanswered_dynamodb_head_request_is_ambiguous_at_ten_seconds() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((c, _)) = listener.accept().await {
+            held.push(c);
+        }
+    });
+    let keys = [("aws_access_key_id", "k"), ("aws_secret_access_key", "s")].map(|(k, v)| (k.to_string(), v.to_string()));
+    let api = HttpApi::new(keys.into(), Some("us-east-1".into()), None, Some(Duration::from_secs(300))).unwrap().at(url);
+    let st = DdbMetaStore::with_api(Arc::new(api), "t", "pool", Arc::new(NoS3));
+    let etag = etag_of(1, 1);
+    let start = std::time::Instant::now();
+    let calls = async {
+        tokio::join!(
+            st.create("h/a", Bytes::from_static(b"1")),
+            st.put_if("h/a", &etag, Bytes::from_static(b"2")),
+            st.delete_if("h/a", &etag),
+            st.get("h/a"),
+            st.list("h"),
+        )
+    };
+    let (create, put_if, delete_if, get, list) = tokio::time::timeout(Duration::from_secs(20), calls).await.expect("a head request outlived its bound by 10 s");
+    assert!(start.elapsed() >= Duration::from_secs(9), "the calls ended before the bound: {:?}", start.elapsed());
+    assert!(matches!(create, Err(Failure::Ambiguous(_))), "create: {create:?}");
+    assert!(matches!(put_if, Err(Failure::Ambiguous(_))), "put_if: {put_if:?}");
+    assert!(matches!(delete_if, Err(Failure::Ambiguous(_))), "delete_if: {delete_if:?}");
+    assert!(matches!(get, Err(Failure::Ambiguous(_))), "get: {get:?}");
+    assert!(matches!(list, Err(Failure::Ambiguous(_))), "list: {list:?}");
 }
