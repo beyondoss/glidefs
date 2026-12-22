@@ -2403,7 +2403,7 @@ impl ExportRouter {
         };
         let mut run = PurgeRun { claim, read, held_handle, conditional, plan: admitted.0, next: admitted.1, rounds: 0, last_err: None, image_etag: None, image_raced: false };
         loop {
-            if let Some(go) = accepted(&run.next, local == Some(run.plan.req.inc)) {
+            if let Some(go) = accepted(&run.next, local, run.plan.req.inc) {
                 return Ok(Some((run, go)));
             }
             if matches!(run.next, glidefs_kernels::purge_plan::Next::AnothersHead) {
@@ -7840,7 +7840,7 @@ impl ExportRouter {
         if !attempt {
             let refs_left = (Arc::strong_count(&cache) as u64).saturating_sub(1);
             warn!("Export '{}' keeps its cache: {} blocks owed, the detach is retried against it", name, remaining);
-            return Self::teardown_outcome(remaining, attempt, false, refs_left, retain, Some(cache), gate, content_store, pack_index_cache, volume_manifest, metrics);
+            return Self::teardown_outcome(remaining, attempt, false, refs_left, retain, Some(cache), gate, inc, content_store, pack_index_cache, volume_manifest, metrics);
         }
 
         // 5. Wait for the last other reference to the cache to drop, unwrap the Arc and transition through Draining state. A holder that outlives
@@ -7861,7 +7861,7 @@ impl ExportRouter {
                         glidefs_kernels::export_lifecycle::Reopen::Keep => {
                             let owed = (owned.dirty_block_count() + owned.syncing_block_count()).max(1);
                             warn!("Export '{}' keeps its cache: it cannot be opened again from its files, {} blocks are drained first", name, owed);
-                            return Self::teardown_outcome(owed, false, false, 0, retain, Some(Arc::new(owned)), gate, content_store, pack_index_cache, volume_manifest, metrics);
+                            return Self::teardown_outcome(owed, false, false, 0, retain, Some(Arc::new(owned)), gate, inc, content_store, pack_index_cache, volume_manifest, metrics);
                         }
                     }
                 }
@@ -7889,7 +7889,7 @@ impl ExportRouter {
             }
         };
 
-        Self::teardown_outcome(remaining, attempt, metadata_saved, refs_left, retain, kept, gate, content_store, pack_index_cache, volume_manifest, metrics)
+        Self::teardown_outcome(remaining, attempt, metadata_saved, refs_left, retain, kept, gate, inc, content_store, pack_index_cache, volume_manifest, metrics)
     }
 
     /// What a teardown owes and keeps (`detach_handoff::teardown_end`).
@@ -7902,6 +7902,7 @@ impl ExportRouter {
         retain: bool,
         kept: Option<Arc<WriteCache<Active>>>,
         gate: Arc<WriteGate>,
+        inc: u128,
         content_store: Arc<ContentStore>,
         pack_index_cache: Arc<PackIndexCache>,
         volume_manifest: Arc<parking_lot::RwLock<VolumeManifest>>,

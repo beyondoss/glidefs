@@ -964,10 +964,11 @@ pub struct Accepted {
 }
 
 /// Whether the local files go: the plan asks for `next` only once the head has accepted the purge (everything past the claim or the fast
-/// delete), and over another incarnation's head only when the files are the purged incarnation's (`ours`), never the successor's.
-pub open spec fn accepts_spec(next: Next, ours: bool) -> bool {
+/// delete), and over another incarnation's head only when the files (of incarnation `local`, `None`: unknown) are the purged one's (`inc`),
+/// never the successor's.
+pub open spec fn accepts_spec(next: Next, local: Option<u128>, inc: u128) -> bool {
     match next {
-        Next::AnothersHead => ours || cfg!(feature = "mut_discard_anothers_files"),
+        Next::AnothersHead => local == Some(inc) || cfg!(feature = "mut_discard_anothers_files"),
         Next::PutIncTomb { .. } | Next::DeleteIx { .. } | Next::DeleteIxRange { .. } | Next::DeleteSo { .. } | Next::ReadImage
         | Next::DeleteImageIf { .. } | Next::Done | Next::AlreadyGone => true,
         Next::Claim { .. } | Next::DeleteHead { .. } => cfg!(feature = "mut_discard_before_accept"),
@@ -975,12 +976,12 @@ pub open spec fn accepts_spec(next: Next, ours: bool) -> bool {
     }
 }
 
-pub fn accepted(next: &Next, ours: bool) -> (r: Option<Accepted>)
+pub fn accepted(next: &Next, local: Option<u128>, inc: u128) -> (r: Option<Accepted>)
     ensures
-        r is Some <==> accepts_spec(*next, ours),
+        r is Some <==> accepts_spec(*next, local, inc),
 {
     let yes = match next {
-        Next::AnothersHead => ours || cfg!(feature = "mut_discard_anothers_files"),
+        Next::AnothersHead => matches!(local, Some(l) if l == inc) || cfg!(feature = "mut_discard_anothers_files"),
         Next::PutIncTomb { .. } | Next::DeleteIx { .. } | Next::DeleteIxRange { .. } | Next::DeleteSo { .. } | Next::ReadImage
         | Next::DeleteImageIf { .. } | Next::Done | Next::AlreadyGone => true,
         Next::Claim { .. } | Next::DeleteHead { .. } => cfg!(feature = "mut_discard_before_accept"),
@@ -990,9 +991,9 @@ pub fn accepted(next: &Next, ours: bool) -> (r: Option<Accepted>)
 }
 
 /// What the head has to have said, for each phase that comes before the acceptance.
-pub open spec fn head_accepted(p: Plan, o: Obs, ours: bool) -> bool {
+pub open spec fn head_accepted(p: Plan, o: Obs, local: Option<u128>) -> bool {
     match p.phase {
-        Phase::Admit => o matches Obs::Head(h) && (h matches Some(r) ==> if r.inc != p.req.inc { ours } else { r.tok == PURGING }),
+        Phase::Admit => o matches Obs::Head(h) && (h matches Some(r) ==> if r.inc != p.req.inc { local == Some(p.req.inc) } else { r.tok == PURGING }),
         Phase::Claim => o is Applied,
         _ => o is Ok,
     }
@@ -1000,11 +1001,11 @@ pub open spec fn head_accepted(p: Plan, o: Obs, ours: bool) -> bool {
 
 /// Both directions: nothing is accepted that the head did not accept (safety), and everything it did accept is (the refusal's liveness partner: a
 /// landed claim or delete, an absent head, a `Purging` one, all let the discard run).
-pub proof fn thm_local_files_go_only_after_the_head_accepted(p: Plan, o: Obs, ours: bool)
+pub proof fn thm_local_files_go_only_after_the_head_accepted(p: Plan, o: Obs, local: Option<u128>)
     requires
         p.phase == Phase::Admit || p.phase == Phase::Claim || p.phase == Phase::DeleteFast,
     ensures
-        accepts_spec(step_spec(p, o).1, ours) <==> head_accepted(p, o, ours),
+        accepts_spec(step_spec(p, o).1, local, p.req.inc) <==> head_accepted(p, o, local),
 {
 }
 

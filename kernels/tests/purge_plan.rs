@@ -270,16 +270,16 @@ fn a_discard_waits_for_the_heads_answer() {
     let req = Req { inc: INC, token: 5 };
     for h in [head(5, 0), head(5, 3)] {
         let (plan, next) = admit_from(req, Source::Read(Some(h)));
-        assert!(accepted(&next, false).is_none(), "{next:?} is still to be answered");
+        assert!(accepted(&next, None, INC).is_none(), "{next:?} is still to be answered");
         for refused in [Obs::Moved, Obs::Err] {
-            assert!(accepted(&step(plan, refused).1, false).is_none(), "{next:?} answered {refused:?}");
+            assert!(accepted(&step(plan, refused).1, None, INC).is_none(), "{next:?} answered {refused:?}");
         }
         let granted = if h.cut_hw == 0 { Obs::Ok } else { Obs::Applied(2) };
-        assert!(accepted(&step(plan, granted).1, false).is_some(), "{next:?} landed");
+        assert!(accepted(&step(plan, granted).1, None, INC).is_some(), "{next:?} landed");
     }
-    assert!(accepted(&admit_from(req, Source::Read(Some(head(6, 0)))).1, false).is_none(), "a newer token");
-    assert!(accepted(&admit_from(req, Source::Read(Some(head(PURGING, 3)))).1, false).is_some(), "already claimed");
-    assert!(accepted(&admit_from(req, Source::Read(None)).1, false).is_some(), "no head");
+    assert!(accepted(&admit_from(req, Source::Read(Some(head(6, 0)))).1, None, INC).is_none(), "a newer token");
+    assert!(accepted(&admit_from(req, Source::Read(Some(head(PURGING, 3)))).1, None, INC).is_some(), "already claimed");
+    assert!(accepted(&admit_from(req, Source::Read(None)).1, None, INC).is_some(), "no head");
 }
 
 /// Another incarnation's head lets only the purged incarnation's own files go. Red under `mut_discard_anothers_files`, `mut_purge_reaches_any_inc`.
@@ -287,8 +287,8 @@ fn a_discard_waits_for_the_heads_answer() {
 fn a_purge_takes_nothing_of_another_incarnation() {
     let other = HeadRead { inc: INC + 1, ..head(5, 0, false) };
     let (_, next) = admit_from(req(), Source::Read(Some(other)));
-    assert!(accepted(&next, false).is_none(), "the files may be the successor's");
-    assert!(accepted(&next, true).is_some(), "the purged incarnation's own");
+    assert!(accepted(&next, None, INC).is_none(), "the files may be the successor's");
+    assert!(accepted(&next, Some(INC), INC).is_some(), "the purged incarnation's own");
     assert!(!purge_reaches(Some(INC + 1), Some(INC)));
     assert!(purge_reaches(Some(INC), Some(INC)) && purge_reaches(None, Some(INC)) && purge_reaches(Some(INC), None));
 }
