@@ -5,17 +5,19 @@
 //! layer lands at different block offsets per image and never dedups), each OCI
 //! layer is converted independently to a deterministic, overlay-preserving ext4
 //! and stored once under a global, content-addressed namespace keyed by the
-//! layer digest:
+//! layer digest and the converter's version ([`layer_id`]):
 //!
 //! ```text
-//! {db_path}/layers/{sha256-hex}/manifests/layer   ← VolumeManifest
-//! {db_path}/layers/{sha256-hex}/chunks/****/*.pack ← content-addressed packs
+//! {db_path}/layers/{sha256-hex}.c{N}/manifests/layer   ← VolumeManifest
+//! {db_path}/layers/{sha256-hex}.c{N}/chunks/****/*.pack ← content-addressed packs
 //! {db_path}/images/{name}                          ← ImageDescriptor (layer list)
 //! ```
 //!
 //! Two images that share a layer write to the *same* `layers/{digest}` path, so
 //! the packs are identical and stored exactly once. Storing is idempotent: a
-//! layer already present (manifest HEAD hit) is skipped.
+//! layer already present (manifest HEAD hit) is skipped. A layer an older
+//! converter stored has another id, so it is never reused; once no descriptor
+//! names it, `glidefs gc` deletes it like any other unreferenced layer.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -41,12 +43,22 @@ fn digest_hex(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
-/// Global content-addressed base path for a layer: `{db_path}/layers/{hex}`.
+/// The version of the layer conversion. Raise it whenever the converter writes other bytes for the same tar
+/// (`the_layer_conversion_is_the_one_its_version_names` fails until you do).
+const LAYER_CONVERSION: u32 = 2;
+
+/// The name a layer is stored, claimed, marked and described under: `{digest}.c{N}`. [`hold_layer_for_publish`], [`release_layers`]
+/// and [`ensure_layer_stored`] take the OCI digest and apply it; an [`ImageDescriptor`] and every `*_key` / path function hold ids.
+pub fn layer_id(digest: &str) -> String {
+    format!("{digest}.c{LAYER_CONVERSION}")
+}
+
+/// Global content-addressed base path of the stored layer `id`: `{db_path}/layers/{hex}.c{N}`.
 ///
 /// Deliberately *not* under any per-image `exports/{prefix}` namespace — the
 /// shared location is what lets the same layer dedup across different images.
-pub fn layer_base_path(db_path: &str, digest: &str) -> String {
-    format!("{}/layers/{}", db_path, digest_hex(digest))
+pub fn layer_base_path(db_path: &str, id: &str) -> String {
+    format!("{}/layers/{}", db_path, digest_hex(id))
 }
 
 /// S3 key for an image descriptor: `{db_path}/images/{name}`.
@@ -80,10 +92,11 @@ pub fn layer_claim_key(db_path: &str, digest: &str, token: u64) -> String {
 /// Mark the layer for `image` (idempotent), then read the collector's claim: claimed, the marker is removed and the bless fails to be
 /// retried (the collector deletes the layer; the retry stores it afresh). `gc_liveness::upload_verdict` decides.
 pub async fn hold_layer_for_publish(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str, owner: Owner) -> Result<Release> {
+    let id = layer_id(digest);
     #[cfg(feature = "mut_g14_today")]
     return origin_reuse_without_a_look(owner).await;
     #[cfg(not(feature = "mut_g14_today"))]
-    hold_layer_checked(object_store, db_path, digest, image, owner).await
+    hold_layer_checked(object_store, db_path, &id, image, owner).await
 }
 
 /// Origin's layered bless (`mut_g14_today`): a layer is reused with no marker PUT and no look at a claim. The `Marked` comes from a no-op
@@ -104,12 +117,12 @@ async fn origin_reuse_without_a_look(owner: Owner) -> Result<Release> {
     Ok(release)
 }
 
-async fn hold_layer_checked(object_store: &Arc<dyn ObjectStore>, db_path: &str, digest: &str, image: &str, owner: Owner) -> Result<Release> {
+async fn hold_layer_checked(object_store: &Arc<dyn ObjectStore>, db_path: &str, id: &str, image: &str, owner: Owner) -> Result<Release> {
     use futures::StreamExt;
     use glidefs_kernels::gc_liveness::{Held, Marked, Slot};
-    let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, owner));
+    let marker = ObjectPath::from(layer_marker_key(db_path, id, image, owner));
     let marked = Marked::put(&StoreMarkers(object_store), owner, marker.as_ref()).await.context("put layer marker")?;
-    let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(digest)));
+    let claims_prefix = ObjectPath::from(format!("{}/layer-claims/{}", db_path.trim_end_matches('/'), digest_hex(id)));
     let claim = match object_store.list(Some(&claims_prefix)).next().await {
         Some(Ok(_)) => Slot::Claimed,
         None => Slot::Free,
@@ -125,7 +138,7 @@ async fn hold_layer_checked(object_store: &Arc<dyn ObjectStore>, db_path: &str, 
         Held::Proceed(release) => Ok(release),
         Held::Retry(r) | Held::GiveUp(r) => {
             retract_layer_marker(object_store, &marker, r).await?;
-            anyhow::bail!("layer {digest} is claimed by a collector: retry the bless once it is gone")
+            anyhow::bail!("layer {id} is claimed by a collector: retry the bless once it is gone")
         }
     }
 }
@@ -143,7 +156,7 @@ async fn retract_layer_marker(object_store: &Arc<dyn ObjectStore>, marker: &Obje
 /// marker of the same image name stands).
 pub async fn release_layers(object_store: &Arc<dyn ObjectStore>, db_path: &str, held: &[(String, Release)], image: &str) {
     for (digest, release) in held {
-        let marker = ObjectPath::from(layer_marker_key(db_path, digest, image, release.owner()));
+        let marker = ObjectPath::from(layer_marker_key(db_path, &layer_id(digest), image, release.owner()));
         if let Err(e) = crate::failloud::gone(object_store.delete(&marker).await) {
             crate::failloud::record(crate::failloud::Leak::OciMarker, marker.as_ref(), &e);
         }
@@ -164,7 +177,8 @@ pub async fn settle_layers<T>(object_store: &Arc<dyn ObjectStore>, db_path: &str
 /// Outcome of storing one layer.
 #[derive(Debug, Clone)]
 pub struct StoredLayer {
-    pub digest: String,
+    /// The stored layer's [`layer_id`]: what an [`ImageDescriptor`] names.
+    pub id: String,
     /// True if the layer was already present (idempotent skip).
     pub already_present: bool,
     /// Bytes uploaded for this layer (0 when skipped).
@@ -179,7 +193,7 @@ pub struct ImageDescriptor {
     pub image_ref: String,
     /// OCI config digest (`sha256:...`).
     pub config_digest: String,
-    /// Layer digests, bottom-to-top (`sha256:...`).
+    /// Stored layers' ids ([`layer_id`]), bottom-to-top.
     pub layers: Vec<String>,
     /// Compressed size of each layer blob, parallel to `layers`.
     pub layer_sizes: Vec<u64>,
@@ -207,6 +221,22 @@ fn layer_device_size(tar_len: u64) -> u64 {
     (tar_len.saturating_mul(3).max(64 * 1024 * 1024)).next_power_of_two()
 }
 
+/// How layer `id` is converted. The UUID is derived from the id, so the output is byte-identical across images — the property
+/// that makes the packs dedup.
+fn layer_options(id: &str, device_size: u64) -> ConvertOptions {
+    ConvertOptions {
+        convert_backslash: false,
+        writer_options: vec![
+            WriterOption::MaximumDiskSize(device_size as i64),
+            WriterOption::Uuid(deterministic_uuid(id)),
+            WriterOption::Journal(1024), // 4 MiB journal — same as bless
+            // Align large file payloads to the dedup block grid (the volume's
+            // 128 KiB block size) so the same file dedups across layers/images.
+            WriterOption::AlignData { align: BLOCK_SIZE, min_size: BLOCK_SIZE },
+        ],
+    }
+}
+
 /// Ensure a single OCI layer is stored as a content-addressed ext4 artifact.
 ///
 /// `decompressed_tar` is the layer's *decompressed* tar stream (seekable).
@@ -219,7 +249,8 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     mut decompressed_tar: R,
     cond_delete: Arc<dyn crate::metastore::CondDelete>,
 ) -> Result<StoredLayer> {
-    let base = layer_base_path(db_path, digest);
+    let id = layer_id(digest);
+    let base = layer_base_path(db_path, &id);
     let content_store = Arc::new(ContentStore::new(Arc::clone(object_store), &base, cond_delete));
 
     // Idempotent skip: the layer is content-addressed, so an existing manifest
@@ -230,7 +261,7 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
         .context("HEAD layer manifest")?
     {
         return Ok(StoredLayer {
-            digest: digest.to_string(),
+            id,
             already_present: true,
             stored_bytes: 0,
         });
@@ -241,26 +272,14 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
     decompressed_tar.seek(SeekFrom::Start(0))?;
     let device_size = layer_device_size(tar_len);
 
-    // Convert the layer to an overlay-preserving, deterministic ext4. The UUID
-    // is derived from the layer digest so the output is byte-identical across
-    // images — the property that makes the packs dedup.
-    let opts = ConvertOptions {
-        convert_backslash: false,
-        writer_options: vec![
-            WriterOption::MaximumDiskSize(device_size as i64),
-            WriterOption::Uuid(deterministic_uuid(digest)),
-            WriterOption::Journal(1024), // 4 MiB journal — same as bless
-            // Align large file payloads to the dedup block grid (the volume's
-            // 128 KiB block size) so the same file dedups across layers/images.
-            WriterOption::AlignData { align: BLOCK_SIZE, min_size: BLOCK_SIZE },
-        ],
-    };
+    // Convert the layer to an overlay-preserving, deterministic ext4.
+    let opts = layer_options(&id, device_size);
     let mut ext4_tmp = tempfile::tempfile().context("layer ext4 tempfile")?;
     convert_layer_to_ext4(&mut decompressed_tar, &mut ext4_tmp, &opts)
         .context("convert layer to ext4")?;
     ext4_tmp.seek(SeekFrom::Start(0))?;
 
-    // Stream the ext4 into content-addressed packs + manifest under layers/{digest}.
+    // Stream the ext4 into content-addressed packs + manifest under layers/{id}.
     let (volume_manifest, stats) =
         store_ext4_stream(&content_store, ext4_tmp, device_size, crate::block::block_map::COMPRESSION_BLESS, &crate::block::content_store::PublishOwner::new(LAYER_MANIFEST_NAME, 0, 0)).await?;
     content_store
@@ -269,7 +288,7 @@ pub async fn ensure_layer_stored<R: Read + Seek>(
         .context("put layer manifest")?;
 
     Ok(StoredLayer {
-        digest: digest.to_string(),
+        id,
         already_present: false,
         stored_bytes: stats.bytes_uploaded,
     })
@@ -377,7 +396,7 @@ mod tests {
             .unwrap();
         assert!(!r1.already_present);
         assert!(r1.stored_bytes > 0);
-        let n1 = count_objects(&store, &layer_base_path(db, digest)).await;
+        let n1 = count_objects(&store, &layer_base_path(db, &r1.id)).await;
         assert!(n1 >= 2, "expected manifest + ≥1 pack, got {n1}");
 
         // Re-store the same digest → idempotent skip, no new objects.
@@ -386,8 +405,56 @@ mod tests {
             .unwrap();
         assert!(r2.already_present);
         assert_eq!(r2.stored_bytes, 0);
-        let n2 = count_objects(&store, &layer_base_path(db, digest)).await;
+        let n2 = count_objects(&store, &layer_base_path(db, &r2.id)).await;
         assert_eq!(n1, n2, "no new objects on idempotent re-store");
+    }
+
+    /// The bytes a layer converts to are pinned to [`LAYER_CONVERSION`]: a converter change that keeps the version would leave
+    /// layers stored by the old one in use. Changed bytes: raise the version, then record the new hash.
+    #[test]
+    fn the_layer_conversion_is_the_one_its_version_names() {
+        let long = "n".repeat(120);
+        let mut b = tar::Builder::new(Vec::new());
+        let entries = [
+            (tar::EntryType::Directory, "d/", ""),
+            (tar::EntryType::Regular, "d/f", "content"),
+            (tar::EntryType::Regular, long.as_str(), "long"),
+            (tar::EntryType::Symlink, "s", "d/f"),
+            (tar::EntryType::Link, "h", "d/f"),
+            (tar::EntryType::Regular, ".wh.gone", ""),
+            (tar::EntryType::Regular, "o/.wh..wh..opq", ""),
+        ];
+        for (kind, path, arg) in entries {
+            let data: &[u8] = if kind == tar::EntryType::Regular { arg.as_bytes() } else { b"" };
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            if matches!(kind, tar::EntryType::Link | tar::EntryType::Symlink) {
+                h.set_link_name_literal(arg).unwrap();
+            }
+            b.append_data(&mut h, path, data).unwrap();
+        }
+        let tar = std::io::Cursor::new(b.into_inner().unwrap());
+        let image = convert_layer_to_ext4(tar, std::io::Cursor::new(Vec::new()), &layer_options("pinned", 64 * 1024 * 1024)).unwrap();
+        assert_eq!(
+            (LAYER_CONVERSION, blake3::hash(&image.into_inner()).to_hex().to_string()),
+            (2, "48d8a5878d545ba7c59489099198df096279271f5df1c442dd750370c4e6c00f".to_string()),
+        );
+    }
+
+    /// A layer an older converter stored (at the digest alone, names over 100 bytes truncated) is not reused: it is converted again.
+    #[tokio::test]
+    async fn a_layer_an_older_conversion_stored_is_converted_again() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let digest = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+        let old = ObjectPath::from(format!("{}/manifests/{LAYER_MANIFEST_NAME}", layer_base_path("db", digest)));
+        store.put(&old, PutPayload::from_static(b"truncated names")).await.unwrap();
+        let tar = tar_with(&[("a", b"x")]);
+        let r = ensure_layer_stored(&store, "db", digest, std::io::Cursor::new(tar), crate::block::content_store::test_cond_delete(&store))
+            .await
+            .unwrap();
+        assert!(!r.already_present, "the old conversion's layer was reused");
     }
 
     #[tokio::test]
@@ -457,7 +524,7 @@ mod tests {
         let fail = Arc::new(DeleteFailing::new("layer-pending"));
         let store: Arc<dyn ObjectStore> = Arc::clone(&fail) as Arc<dyn ObjectStore>;
         let digest = "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-        store.put(&ObjectPath::from(layer_claim_key("db", digest, 9)), PutPayload::from_static(b"")).await.unwrap();
+        store.put(&ObjectPath::from(layer_claim_key("db", &layer_id(digest), 9)), PutPayload::from_static(b"")).await.unwrap();
         let before = count(Leak::OciMarker);
         let owner = crate::oci::blob_pool::fresh_owner();
         let r = hold_layer_for_publish(&store, "db", digest, "img", owner).await;
@@ -465,7 +532,7 @@ mod tests {
         let after_hold = count(Leak::OciMarker);
         assert!(after_hold > before, "a stranded marker under a claim is counted");
         // The claim goes (a delete of the claim is not under `layer-pending`), the hold now proceeds over the stranded marker, and its release cannot remove it.
-        store.delete(&ObjectPath::from(layer_claim_key("db", digest, 9))).await.unwrap();
+        store.delete(&ObjectPath::from(layer_claim_key("db", &layer_id(digest), 9))).await.unwrap();
         let release = hold_layer_for_publish(&store, "db", digest, "img", owner).await.unwrap();
         release_layers(&store, "db", &[(digest.to_string(), release)], "img").await;
         assert!(count(Leak::OciMarker) > after_hold, "a release that cannot remove a marker is counted");
@@ -478,7 +545,7 @@ mod tests {
         let digest = "sha256:aa";
         let owner = crate::oci::blob_pool::fresh_owner();
         let release = hold_layer_for_publish(&store, "db", digest, "img", owner).await.unwrap();
-        let marker = ObjectPath::from(layer_marker_key("db", digest, "img", owner));
+        let marker = ObjectPath::from(layer_marker_key("db", &layer_id(digest), "img", owner));
         store.head(&marker).await.expect("marker stands while the bless runs");
         let r: Result<()> = settle_layers(&store, "db", &[(digest.to_string(), release)], "img", Err(anyhow::anyhow!("pull failed"))).await;
         assert!(r.is_err(), "the failure passes through");
@@ -496,8 +563,8 @@ mod tests {
         let rb = hold_layer_for_publish(&store, "db", digest, "img", b).await.unwrap();
         let r: Result<()> = settle_layers(&store, "db", &[(digest.to_string(), ra)], "img", Err(anyhow::anyhow!("a failed"))).await;
         assert!(r.is_err());
-        store.head(&ObjectPath::from(layer_marker_key("db", digest, "img", b))).await.expect("the surviving bless's marker stands: the collector keeps its layer");
-        let prefix = ObjectPath::from(format!("db/layer-pending/{}", digest_hex(digest)));
+        store.head(&ObjectPath::from(layer_marker_key("db", &layer_id(digest), "img", b))).await.expect("the surviving bless's marker stands: the collector keeps its layer");
+        let prefix = ObjectPath::from(format!("db/layer-pending/{}", digest_hex(&layer_id(digest))));
         assert!(futures::StreamExt::next(&mut store.list(Some(&prefix))).await.is_some(), "a marker under the layer blocks the collector's delete");
         settle_layers(&store, "db", &[(digest.to_string(), rb)], "img", Ok(())).await.unwrap();
         assert!(futures::StreamExt::next(&mut store.list(Some(&prefix))).await.is_none(), "both released: nothing pins the layer");
