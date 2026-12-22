@@ -75,7 +75,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::LineageLost { .. } => With(StatusCode::GONE, format!("lineage_lost: {e}")),
         R::PurgeRunning(_) => With(StatusCode::GONE, format!("lineage_lost: a purge of '{name}' is running")),
         R::RetryLater(_) => RetryLater(e.to_string()),
-        R::SourceNotLive(_) | R::HolderUnreadable { .. } => With(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        R::SourceNotLive(_) | R::HolderUnreadable { .. } | R::Withheld(_) => With(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
         // `refusal` answers it from the error itself (507 `ublk_capacity`).
         R::DeviceCapacity { .. } => With(StatusCode::INSUFFICIENT_STORAGE, format!("ublk_capacity: {e}")),
         // May pass: the request repeated can succeed. `Resizing` and `Detaching` are read by their text (instd `is_teardown_in_progress`); a

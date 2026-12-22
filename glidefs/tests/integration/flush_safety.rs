@@ -453,9 +453,9 @@ async fn test_drain_all_returns_errors_on_s3_failure() {
 async fn test_resize_export_preserves_data() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let router = ExportRouter::new(create_router_config(Arc::clone(&s3), &dir))
+    let router = std::sync::Arc::new(ExportRouter::new(create_router_config(Arc::clone(&s3), &dir))
         .await
-        .unwrap();
+        .unwrap());
 
     // Create a 10MB export and write data
     router
@@ -505,9 +505,9 @@ async fn test_resize_export_preserves_data() {
 async fn test_resize_export_rejects_shrink() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let router = ExportRouter::new(create_router_config(Arc::clone(&s3), &dir))
+    let router = std::sync::Arc::new(ExportRouter::new(create_router_config(Arc::clone(&s3), &dir))
         .await
-        .unwrap();
+        .unwrap());
 
     router
         .create_export(test_export_config("vm1"), false, None, None)
@@ -524,9 +524,9 @@ async fn test_resize_export_rejects_shrink() {
 async fn test_resize_export_idempotent_same_size() {
     let s3: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = TempDir::new().unwrap();
-    let router = ExportRouter::new(create_router_config(Arc::clone(&s3), &dir))
+    let router = std::sync::Arc::new(ExportRouter::new(create_router_config(Arc::clone(&s3), &dir))
         .await
-        .unwrap();
+        .unwrap());
 
     router
         .create_export(test_export_config("vm1"), false, None, None)
