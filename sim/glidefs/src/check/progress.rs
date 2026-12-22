@@ -39,6 +39,7 @@
 //! |---|---|---|
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
+//! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | its node's `Down`; an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
 //! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
 //! | damage: the same, and `cache_lost`, for a volume ever sent to that disk (and its forks) | `FlipBits` | the disk replaced, never otherwise |
@@ -54,9 +55,10 @@
 //! | a newer token | a newer attach sent | an Ok create after a purge |
 //! | refused `cache_lost` after settle | that refusal | an Ok attach or rollback |
 //!
-//! `FailSyncs` poisons nothing in GlideFS: every FLUSH the failed one covered gets the error, and the next runs afresh
-//! (`block/write_cache/flush.rs`, `WriteCache::flush`; blocks a failed sync stranded are retried by the next pack flush). A sync may be any
-//! volume's or a background one, so the excuse covers the node's disk, and never a timeout.
+//! A failed sync latches the open cache it hit (`../ARCHITECTURE.md`, `durability::SyncLatch`): no FLUSH, FUA write or checkpoint of it succeeds
+//! again, since the kernel reports a write-back error once and marks the pages clean. Reads and unflushed writes go on. Only opening the cache anew
+//! clears it, so the excuse outlives `Settled`, as GlideFS asks for an operator's restart. A sync may be any volume's or a background one, so it
+//! covers every volume open on the disk, and never a timeout.
 //!
 //! A damaged or unreadable disk excuses an error, never silence: the deadlines stand. A flipped bit in bytes nobody else has is a loss that lasts,
 //! so its excuse outlives `Settled`: such a volume may be refused for good on that disk. It is not excused anywhere else.
@@ -88,6 +90,8 @@ pub struct Progress {
     sick: Spans,
     /// When a node's disk may still have a sync to fail. An open span ends at `Duration::MAX` until an event closes it.
     failing: Spans,
+    /// The volumes whose cache on a node may have taken a failed sync.
+    latched: BTreeSet<(NodeId, Vol)>,
     /// When a node's disk may fail a read.
     unreadable: Spans,
     /// The volumes whose files on a node's disk may have a flipped bit, until that disk is replaced.
@@ -231,7 +235,12 @@ impl Progress {
             }
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
             Fault::Handoff { node } | Fault::Stop { node } => (node, RECOVERY),
-            Fault::FailSyncs { node, .. } => return self.failing.entry(node).or_default().push((at, Duration::MAX)),
+            Fault::FailSyncs { node, .. } => {
+                let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| vol);
+                let opening = self.calls.values().filter(|c| c.on.node == node && attaches(c.request)).map(|c| c.vol);
+                self.latched.extend(open.chain(opening).map(|vol| (node, vol)));
+                return self.failing.entry(node).or_default().push((at, Duration::MAX));
+            }
             Fault::FailReads { node, .. } => return self.unreadable.entry(node).or_default().push((at, at + READS_FAIL + RECOVERY)),
             Fault::FlipBits { node, .. } => {
                 let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&node));
@@ -247,6 +256,11 @@ impl Progress {
         for (_, to) in self.failing.entry(node).or_default().iter_mut().filter(|(from, to)| *from < before && *to == Duration::MAX) {
             *to = at;
         }
+    }
+
+    /// Whether a sync may yet fail on the node's disk.
+    fn may_fail(&self, node: NodeId) -> bool {
+        self.failing.get(&node).is_some_and(|s| s.iter().any(|&(_, to)| to == Duration::MAX))
     }
 
     /// A start under failing syncs may withhold a volume, which the daemon tries again (`cli/server.rs`, `retry_withheld`).
@@ -268,6 +282,8 @@ impl Progress {
         if disk == DiskLeft::Nothing {
             self.damaged.retain(|&(node, _)| node != boot.node);
         }
+        // A new process opens every cache anew.
+        self.latched.retain(|&(node, _)| node != boot.node);
         self.ios.retain(|_, g| g.on != boot);
         for c in self.calls.values().filter(|c| c.on == boot) {
             self.vols.entry(c.vol).or_default().may_have(c);
@@ -294,6 +310,9 @@ impl Progress {
             && self.damaged.contains(&(c.on.node, s))
         {
             self.damaged.insert((c.on.node, c.vol));
+        }
+        if attaches(c.request) && self.may_fail(c.on.node) {
+            self.latched.insert((c.on.node, c.vol));
         }
         let v = self.vols.entry(c.vol).or_default();
         if attaches(c.request) {
@@ -340,6 +359,10 @@ impl Progress {
                 v.resizing.insert(c.on.node);
             }
             return;
+        }
+        // Either closes the export, and with it the cache.
+        if matches!(c.request, Request::Detach | Request::Purge) {
+            self.latched.remove(&(c.on.node, c.vol));
         }
         if claims(c.request) {
             v.held.remove(&c.on.node);
@@ -493,6 +516,7 @@ impl Progress {
             _ => None,
         };
         let rotten = self.rotten(c.on.node, c.at, at, [Some(c.vol), source].into_iter().flatten());
+        let latched = syncs(c.request) && [Some(c.vol), source].into_iter().flatten().any(|vol| self.latched.contains(&(c.on.node, vol)));
         let well = |syncs| !rotten && self.well(c.on.node, c.at, at, syncs);
         match answer {
             Answer::Refused { code, .. } if code == "cache_lost" && self.damaged.contains(&(c.on.node, c.vol)) => Ok(()),
@@ -500,7 +524,7 @@ impl Progress {
                 // A volume a start could not recover answers this to any request.
                 let healthy = well(syncs(c.request) || code == "recovery_failed");
                 match status {
-                    500 if healthy => broken("unexplained_error", format!("{what}: 500 {code} on a healthy node")),
+                    500 if healthy && !latched => broken("unexplained_error", format!("{what}: 500 {code} on a healthy node")),
                     500 => Ok(()),
                     503 if !healthy => Ok(()),
                     _ => broken("wrong_refusal", format!("{what}: {status} {code}, and nothing before it allows that")),
@@ -529,7 +553,8 @@ impl Progress {
             Io::Flush => false,
         };
         let synced = matches!(g.io, Io::Flush | Io::Write { fua: true, .. });
-        if superseded || moved || past_end || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
+        let latched = synced && self.latched.contains(&(node, g.vol));
+        if superseded || moved || past_end || latched || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
             return Ok(());
         }
         broken("unexplained_error", format!("{what}: {e} on a healthy node"))
@@ -539,6 +564,10 @@ impl Progress {
     fn works(&mut self, at: Duration, g: Guest) {
         if matches!(g.io, Io::Flush | Io::Write { fua: true, .. }) {
             self.synced(g.on.node, g.at, at);
+            // A latched cache answers no flush Ok, and with no sync left to fail none latches it.
+            if !self.may_fail(g.on.node) {
+                self.latched.remove(&(g.on.node, g.vol));
+            }
         }
         if !self.settled {
             return;
@@ -631,8 +660,9 @@ impl Rule for Progress {
             }
         }
         for (vol, v) in &self.vols {
+            let latched = self.latched.iter().any(|&(node, of)| of == *vol && v.may_hold.contains(&node));
             let rotten = self.damaged.iter().any(|&(node, of)| of == *vol && (v.may_hold.contains(&node) || v.mark.contains(&node)));
-            if self.settled && v.live && !v.refused_after_settle && !rotten && !(v.wrote && v.flushed && v.read) {
+            if self.settled && v.live && !v.refused_after_settle && !rotten && !(v.wrote && (v.flushed || latched) && v.read) {
                 let text = format!("volume {vol} after settle: written {}, flushed {}, read {}", v.wrote, v.flushed, v.read);
                 return broken("stuck_after_settle", text);
             }
@@ -688,8 +718,11 @@ mod tests {
             self.answer(0, Answer::Refused { status, code: code.into() })
         }
         fn io(&mut self, on: Boot, io: Io, answer: Answer) -> &mut Self {
+            self.io_of(0, on, io, answer)
+        }
+        fn io_of(&mut self, vol: Vol, on: Boot, io: Io, answer: Answer) -> &mut Self {
             self.step += 1;
-            self.push(What::Io { step: self.step, vol: 0, on, io });
+            self.push(What::Io { step: self.step, vol, on, io });
             self.answer(0, answer)
         }
         fn fault(&mut self, fault: Fault) -> &mut Self {
@@ -899,9 +932,9 @@ mod tests {
         h.call(N0, 0, PURGE.0, PURGE.1, 1).ok().push(What::Settled);
         assert_eq!(h.judge(), None, "purged");
         let mut h = made();
-        h.fault(Fault::FailSyncs { node: 0, n: 1 }).push(What::Settled);
+        h.fault(Fault::FailSyncs { node: 1, n: 1 }).push(What::Settled);
         h.io(N0, W, Answer::Ok).io(N0, Io::Flush, Answer::IoError("Io".into()));
-        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "nothing is excused after settle");
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "another node's sync excuses nothing after settle");
         let mut h = made();
         h.push(What::Settled).call(N1, 0, attach_on(1).0, Request::Attach, 2).refused(409, "cache_lost");
         assert_eq!(h.judge(), None, "a loss nobody accepted stays refused");
@@ -977,6 +1010,30 @@ mod tests {
         let mut h2 = H { events: h.events.clone(), now: h.now, step: h.step };
         h2.call(N0, 0, DETACH.0, DETACH.1, 1).refused(500, "resizing");
         assert_eq!(h2.judge().as_deref(), Some("unexplained_error"), "nothing runs on after settle");
+    }
+
+    #[test]
+    fn a_latched_cache_fails_its_flushes_until_it_is_opened_anew() {
+        let eio = || Answer::IoError("Io".into());
+        let latched = || {
+            let mut h = made();
+            h.fault(Fault::FailSyncs { node: 0, n: 1 }).io(N0, Io::Flush, eio()).wait(3600).push(What::Settled);
+            h
+        };
+        let mut h = latched();
+        h.io(N0, Io::Flush, eio()).call(N0, 0, DRAIN.0, DRAIN.1, 1).refused(500, "unnamed");
+        h.io(N0, W, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+        assert_eq!(h.judge(), None, "for good, and no flush to show after settle");
+        let mut h = latched();
+        h.io(N0, R, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "reads go on");
+        let mut h = latched();
+        h.call(N0, 0, Control::Detach, Request::Detach, 1).ok().call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).ok();
+        h.io(N0, Io::Flush, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "opened anew");
+        let mut h = latched();
+        h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).ok().io_of(1, N0, Io::Flush, Answer::Ok).io_of(1, N0, Io::Flush, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "another volume, which has flushed since");
     }
 
     #[test]
