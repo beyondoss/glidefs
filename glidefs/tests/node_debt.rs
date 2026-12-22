@@ -167,14 +167,18 @@ async fn a_rollback_on_the_node_that_owes_is_refused() {
     assert_eq!(reads_elsewhere(&s3, "pa").await, 0xA4);
 }
 
-/// F2. The directory of pool A's `vol` is not opened, replayed or removed by an attach of pool B's `vol` while it owes.
+/// F2. The directory of pool A's `vol` is not opened, replayed or removed by an attach of pool B's `vol` while it owes. Pool B's volume was
+/// last held elsewhere, so its head would call these files superseded.
 #[tokio::test]
 async fn a_directory_that_owes_is_not_opened_as_another_volume() {
-    let (s3, dir) = (bucket(), TempDir::new().unwrap());
+    let (s3, dir, other) = (bucket(), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let b = router(&other, &s3).await;
+    b.create_export(volume("pb"), false, None, None).await.unwrap();
+    b.detach_export("vol").await.unwrap();
     died_owing(&dir, &s3, "pa", 0xA5).await;
     let node = router(&dir, &s3).await;
-    let other = node.create_export(volume("pb"), false, None, None).await;
-    assert!(other.is_err(), "pool B's volume over pool A's unpublished writes: {other:?}");
+    let attached = node.create_export(volume("pb"), false, None, None).await;
+    assert!(attached.is_err(), "pool B's volume over pool A's unpublished writes: {attached:?}");
     node.detach_export("vol").await.unwrap();
     assert_eq!(reads_elsewhere(&s3, "pa").await, 0xA5);
 }
