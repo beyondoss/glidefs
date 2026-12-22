@@ -756,8 +756,9 @@ pub fn plan(seed: u64) -> Plan {
     let mut rng = Rng::new(seed ^ 0x706c_616e);
     let nodes = [1, 1, 2, 2, 2, 3][rng.below(6)];
     let vols = 1 + rng.below(4);
-    // Short stories are common: they are cheap and shrink well.
-    let len = 20 + rng.below(131).min(rng.below(131));
+    // Three stories in four are short: a second of CPU finds more planted bugs in them, and they shrink well. The rest run long, for what takes long.
+    let longest = if rng.below(4) == 0 { 131 } else { 31 };
+    let len = 20 + rng.below(longest);
     let profile = profile(&mut rng);
     let setup = setup(&mut rng);
     let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: false };
