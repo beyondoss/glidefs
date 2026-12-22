@@ -184,6 +184,7 @@ pub enum Site {
     WpCovered,
     WpEvict,
     WpRequeue,
+    WpRequeueLog,
     WpCkSnapshot,
     WpCkData,
     WpCkRename,
@@ -363,7 +364,8 @@ pub fn info(s: Site) -> SiteInfo {
         WpNeedsPut => s!("flush cycle: the manifest is PUT when the flush staged a pack (manifest_cover::needs_put)", "glidefs/src/block/write_cache/flush.rs", "let needs_put = glidefs_kernels::manifest_cover::needs_put("),
         WpCovered => s!("flush cycle: blocks are evicted only when no PUT was needed or it landed (manifest_cover::covered)", "glidefs/src/block/write_cache/flush.rs", "let manifest_covers = glidefs_kernels::manifest_cover::covered(needs_put, put_landed);"),
         WpEvict => s!("flush cycle: SYNCING to NOT_PRESENT only when the manifest names the packs (flush_kernel::step Evict)", "glidefs/src/block/write_cache/flush.rs", "if !self.inner.evict_synced(&drained, chunk_index, manifest_covers) {"),
-        WpRequeue => s!("failed flush: the blocks still SYNCING are copied back to the active file and given back (flush_kernel::step Requeue)", "glidefs/src/block/write_cache/flush.rs", "let (recovered, stranded) = self.requeue_claimed(&give_back);"),
+        WpRequeue => s!("failed flush: the blocks still SYNCING are copied back to the active file and given back (flush_kernel::step Requeue)", "glidefs/src/block/write_cache/flush.rs", "let stranded = self.requeue_claimed(&give_back);"),
+        WpRequeueLog => s!("a block given back from the flushing file is logged (flushing_file::handback_records)", "glidefs/src/block/write_cache/inner.rs", "let records = handback_records("),
         WpCkSnapshot => s!("checkpoint: the sequence and the eviction count are read before the state map is", "glidefs/src/block/write_cache/inner.rs", "let covered_seq = self.sequence.current();"),
         WpCkData => s!("checkpoint: the data a snapshot names DIRTY is synced first (durability::checkpoint_data_plan)", "glidefs/src/block/write_cache/inner.rs", "let plan = glidefs_kernels::durability::checkpoint_data_plan("),
         WpCkRename => s!("checkpoint: the `.meta` is renamed into place (a directory change)", "glidefs/src/block/write_cache/inner.rs", "crate::block::local_tmp::commit(&self.config.cache_dir, tmp, path)?;"),
@@ -409,7 +411,7 @@ pub const ALL: &[Site] = &{
         V51PromoteBaseDelete, V51ForkSnapshotGet, V51ForkTombGet, V51ForkHeadGet, V51ForkChildPut, V51ForkLive, V51ForkRollback,
         V51PurgeGet, V51PurgeClaim, V51PurgeIncTomb, V51PurgeHead, V51ReapGet, V51ReapDelete, V51AttachGet, V51AttachSeize,
         HoWriteEnter, HoWalAppend, HoGuestFlush, HoPackEnter, HoPackCommit, HoProcessDies, HoPowerLoss, HoDiskLoss, HoDrain, HoColdOpen, HoWakeRead, HoAttRead, HoAttDecide, HoAttCas, HoForeign, HoSpawn, HoRecvHello, HoRecvReady, HoEarlyAbort, HoCut, HoCutTimeout, HoFlushSync, HoFreezeVerdict, HoSendCutover, HoCutoverStep, HoSendPd, HoRecvAlive, HoAliveFail, HoSendCommit, HoReap, HoRevive, HoFinishReap, HoEnd, HoExit, HoSendHello, HoWalClaim, HoSendReady, HoRecvCutover, HoRecvPd, HoReplayTail, HoTakeoverVerdict, HoRecoverDevices, HoSendAlive, HoRecvCommit, HoNoCommit, HoSuccessorErr,
-        WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
+        WpDecodeIo, WpAdmit, WpReadVerdict, WpRecheck, WpPromote, WpLand, WpMark, WpAppendNeeded, WpAppend, WpSettle, WpArrive, WpVerdict, WpStart, WpEnd, WpFlushPlan, WpSyncActive, WpSyncRotated, WpMarker, WpWalSync, WpDirSync, WpOwedAck, WpGetHead, WpRotVerdict, WpRotSync, WpRotMarker, WpRename, WpClaim, WpRotDir, WpNeedsPut, WpCovered, WpEvict, WpRequeue, WpRequeueLog, WpCkSnapshot, WpCkData, WpCkRename, WpCkDir, WpCkEpoch, WpCkTruncate, WpRetire, WpRetireSync, WpUnlink, WpFloor, WpReplay, WpRecordVerdict, WpReplayAction, WpRecoverPlan, WpWalMark, WpRewrite, WpRecopy, WpFinishSync, WpFinishDir, WpFinishUnlink, WpCrash,
     ]
 };
 
