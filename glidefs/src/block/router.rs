@@ -7876,6 +7876,102 @@ mod tests {
         }
     }
 
+    // ---- a cleared writer mark says the store has everything: nothing is acknowledged after it ----------------------------------------------------------------
+
+    /// A stop drains and clears the writer mark while a ublk queue still holds the handler and keeps delivering the guest's writes. A write after
+    /// the clear is not acknowledged; a fresh cache elsewhere attaches and reads exactly what was.
+    #[tokio::test]
+    async fn bug_repro_a_stop_acknowledges_no_write_after_it_cleared_the_mark() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-stop"), false, None, None).await.unwrap();
+        let guest = a.get_handler("vol-stop").await.unwrap();
+        guest.write(0, &[0xA0; 4096], false).await.unwrap();
+        // Owed only for the reference the guest's queue still holds, as under ublk.
+        let _ = a.shutdown().await;
+        assert_eq!(head_of(&a, "vol-stop").await.mark, 0, "the stop drained and cleared the mark");
+
+        let late = tokio::time::timeout(Duration::from_secs(2), guest.write(0, &[0xB1; 4096], true)).await;
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        b.create_export(test_export_config("vol-stop"), false, None, None).await.unwrap();
+        let read = b.get_handler("vol-stop").await.unwrap().read(0, 4096).await.unwrap()[0];
+        assert!(!matches!(late, Ok(Ok(()))), "0xb1 was acknowledged after the mark was cleared; another node attached and reads {read:#x}");
+        assert_eq!(read, 0xA0);
+    }
+
+    /// Writes racing the teardown: every one that was acknowledged is in the store when the mark is gone. A stop and a detach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bug_repro_a_write_racing_the_teardown_is_in_the_store_or_unacknowledged() {
+        for stop in [true, false] {
+            let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+            let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+            let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+            a.create_export(test_export_config("vol-race"), false, None, None).await.unwrap();
+            let guest = a.get_handler("vol-race").await.unwrap();
+            guest.write(0, &1u64.to_le_bytes().repeat(512), false).await.unwrap();
+            let acked = Arc::new(AtomicU64::new(1));
+            let writer = tokio::spawn({
+                let (guest, acked) = (Arc::clone(&guest), Arc::clone(&acked));
+                async move {
+                    let mut n = 1u64;
+                    loop {
+                        n += 1;
+                        if guest.write(0, &n.to_le_bytes().repeat(512), false).await.is_err() {
+                            break;
+                        }
+                        acked.store(n, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                    }
+                }
+            });
+            if stop {
+                let _ = a.shutdown().await;
+            } else {
+                let _ = a.detach_export("vol-race").await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            writer.abort();
+            let _ = writer.await;
+            assert_eq!(head_of(&a, "vol-race").await.mark, 0, "stop={stop}: drained and cleared");
+            let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+            b.create_export(test_export_config("vol-race"), false, None, None).await.unwrap();
+            let read = b.get_handler("vol-race").await.unwrap().read(0, 8).await.unwrap();
+            let stored = u64::from_le_bytes(read[..8].try_into().unwrap());
+            let acked = acked.load(Ordering::SeqCst);
+            assert!(stored >= acked, "stop={stop}: write {acked} was acknowledged, a fresh attach reads write {stored}");
+        }
+    }
+
+    /// Liveness: a write that never ends (its backfill's GET is never answered) holds the stop for a bounded time, and the mark stays, so a
+    /// fresh cache is refused rather than served without what the stop could not account for.
+    #[tokio::test]
+    async fn a_stop_with_a_write_that_never_ends_finishes_and_keeps_the_mark() {
+        let store = Arc::new(StallStore::default());
+        let (da, db, dc) = (TempDir::new().unwrap(), TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, store.clone()).await;
+        a.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap();
+        a.get_handler("vol-hung").await.unwrap().write(0, &[0xA0; 128 * 1024], false).await.unwrap();
+        a.detach_export("vol-hung").await.unwrap();
+        let b = create_test_router_on(&db, store.clone()).await;
+        b.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap();
+        let marked = head_of(&b, "vol-hung").await.mark;
+        assert_ne!(marked, 0);
+        let guest = b.get_handler("vol-hung").await.unwrap();
+        *store.stall.lock() = Some(Stall { verb: "get", needle: "/p/", times: u32::MAX, for_secs: None });
+        let hung = tokio::spawn(async move { guest.write(0, &[0xB1; 512], false).await });
+        store.stalled.notified().await;
+
+        tokio::time::pause();
+        let stopped = tokio::time::timeout(Duration::from_secs(25), b.shutdown()).await.expect("the stop is bounded");
+        assert!(stopped.is_err(), "the stop says what it could not finish");
+        assert!(!hung.is_finished() || hung.await.unwrap().is_err(), "the write that never ended is not acknowledged");
+        assert_eq!(head_of(&b, "vol-hung").await.mark, marked, "the mark stays");
+        let c = create_test_router_on(&dc, store.clone()).await;
+        let err = c.create_export(test_export_config("vol-hung"), false, None, None).await.unwrap_err();
+        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { .. })), "{err}");
+    }
+
     // ---- bug 22: a lost cache is refused, never silently rolled back --------------------------------------------------------------------------------------
 
     /// The writer mark the store's head of `name` holds (pool = name).
