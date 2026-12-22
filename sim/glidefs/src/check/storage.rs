@@ -1,10 +1,77 @@
 //! Everything a live name needs exists and is intact, at every moment; after settle nothing else is left. The judge is `glidefs::fsck`.
+//!
+//! One leftover is documented (`ARCHITECTURE.md`, `glidefs fsck`): a snapshot delete that dies between its tomb and its index delete leaves an
+//! index entry of a snapshot the collector then removes, `Missing` until the delete is retried. Only a delete the caller asked for and was never
+//! answered Ok can have left it; one refused below 500 did nothing.
 use super::{Rule, Violation};
-use crate::history::{Event, What};
+use crate::history::{Answer, Event, Request, What};
+use crate::plan::{Control, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
-pub struct Storage;
+struct Snapshots {
+    /// The distinct sequences answered to `Snapshot` steps, in order: what `DeleteSnapshot`'s ordinal counts.
+    cut: Vec<u64>,
+    deleted: BTreeSet<u64>,
+    /// Sequences a delete of which may have half happened.
+    unanswered: BTreeMap<(StepId, u32), u64>,
+}
+
+#[derive(Default)]
+pub struct Storage {
+    vols: BTreeMap<Vol, Snapshots>,
+    /// The `Snapshot` and `DeleteSnapshot` calls in flight.
+    calls: BTreeMap<(StepId, u32), Vol>,
+    stale: BTreeSet<StepId>,
+}
+
+impl Storage {
+    fn saw(&mut self, what: &What) {
+        match what {
+            What::Stale { step } => {
+                self.stale.insert(*step);
+            }
+            What::Control { step, call, vol, op, request, .. } => match (*request, *op) {
+                // A new name, or a new life of one: its sequences start again.
+                (Request::Create, _) => drop(self.vols.remove(vol)),
+                (Request::Snapshot, Control::Snapshot) => drop(self.calls.insert((*step, *call), *vol)),
+                (Request::DeleteSnapshot, Control::DeleteSnapshot { nth }) => {
+                    let v = self.vols.entry(*vol).or_default();
+                    if let Some(&seq) = v.cut.get(usize::from(nth)) {
+                        v.unanswered.insert((*step, *call), seq);
+                        self.calls.insert((*step, *call), *vol);
+                    }
+                }
+                _ => {}
+            },
+            What::Answer { step, call, answer } => {
+                let key = (*step, *call);
+                let Some(vol) = self.calls.remove(&key) else { return };
+                let v = self.vols.entry(vol).or_default();
+                match answer {
+                    Answer::Snapshot(seq) if !self.stale.contains(step) && !v.cut.contains(seq) => v.cut.push(*seq),
+                    Answer::Ok => v.deleted.extend(v.unanswered.remove(&key)),
+                    Answer::Refused { status: ..500, .. } => drop(v.unanswered.remove(&key)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `f` is the documented leftover of a snapshot delete that was never answered Ok.
+    fn leftover(&self, f: &Finding) -> bool {
+        if f.severity != Severity::Missing || f.family != "snapshot" || !f.via.starts_with("snapshot-index:") {
+            return false;
+        }
+        // `snapshot:{pool}/{volume}@{incarnation}@{sequence}`
+        let mut id = f.name.rsplit('/').next().unwrap_or_default().split('@');
+        let (vol, seq) = (id.next().and_then(|v| v.strip_prefix("vol-")?.parse::<Vol>().ok()), id.nth(1).and_then(|s| s.parse::<u64>().ok()));
+        let (Some(vol), Some(seq)) = (vol, seq) else { return false };
+        self.vols.get(&vol).is_some_and(|v| !v.deleted.contains(&seq) && v.unanswered.values().any(|s| *s == seq))
+    }
+}
 
 impl Rule for Storage {
     fn name(&self) -> &'static str {
@@ -12,11 +79,14 @@ impl Rule for Storage {
     }
 
     fn see(&mut self, event: &Event) -> Result<(), Violation> {
-        let What::Stored { settled, findings, gc_error } = &event.what else { return Ok(()) };
+        let What::Stored { settled, findings, gc_error } = &event.what else {
+            self.saw(&event.what);
+            return Ok(());
+        };
         if let Some(e) = gc_error {
             return Err(violation("gc_failed".into(), format!("a collector run of a healed world failed: {e}")));
         }
-        match findings.iter().find(|f| broken(f, *settled)) {
+        match findings.iter().find(|f| broken(f, *settled) && !self.leftover(f)) {
             None => Ok(()),
             Some(Finding { severity, family, key, name, via }) => {
                 let word = match severity {
@@ -50,7 +120,7 @@ mod tests {
     fn judge(severity: Severity, family: &str, settled: bool) -> Option<String> {
         let finding = Finding { severity, family: family.into(), key: "k".into(), name: "volume:p/v".into(), via: String::new() };
         let what = What::Stored { settled, findings: vec![finding], gc_error: None };
-        Storage.see(&Event { at: Default::default(), what }).err().map(|v| v.kind)
+        Storage::default().see(&Event { at: Default::default(), what }).err().map(|v| v.kind)
     }
 
     #[test]
@@ -72,6 +142,6 @@ mod tests {
     #[test]
     fn a_settle_whose_collector_failed_is_not_quiet() {
         let what = What::Stored { settled: true, findings: vec![], gc_error: Some("x".into()) };
-        assert_eq!(Storage.see(&Event { at: Default::default(), what }).err().map(|v| v.kind).as_deref(), Some("gc_failed"));
+        assert_eq!(Storage::default().see(&Event { at: Default::default(), what }).err().map(|v| v.kind).as_deref(), Some("gc_failed"));
     }
 }

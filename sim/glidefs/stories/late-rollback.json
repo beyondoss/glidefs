@@ -1,0 +1,11 @@
+{
+  "seed": 1417,
+  "nodes": 3,
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":11,"gap_ms":711,"act":{"Chaos":{"Stall":{"node":2,"for_ms":75754}}}},
+    {"id":18,"gap_ms":628,"act":{"Control":[0,{"Takeover":{"to":2,"accept_loss":true}}]}},
+    {"id":34,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":false}}]}},
+    {"id":72,"gap_ms":29249,"act":{"Control":[0,{"Attach":{"on":1}}]}}
+  ]
+}
