@@ -172,6 +172,8 @@ mut_attach_keeps_deviceless = []
 mut_attach_answers_before_live = []
 # A registration still running when the attach is dropped counts as registered at the guard's decision: Verus red on `attach_kernel::lemma_every_registration_event_keeps_the_invariant`.
 mut_drop_counts_inflight_registration = []
+# A second attach of a name is admitted while the first is in progress: Verus red on `attach_kernel::lemma_every_name_event_keeps_the_invariant`.
+mut_attach_no_hold = []
 
 # A named pack past its grace period is reclaimed; only snapshots name a pack: Verus red on `pack_liveness::pack_verdict`.
 mut_gc_reclaims_named = []
