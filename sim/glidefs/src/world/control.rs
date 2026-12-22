@@ -131,7 +131,8 @@ pub(super) enum Origin {
 /// What the caller knows after a request.
 pub(super) enum Got {
     Ok(Value),
-    Refused { status: u16, code: String },
+    /// `named`: the writer attach a `cache_lost` answer reports, as the query a rollback sends back.
+    Refused { status: u16, code: String, named: Option<String> },
     /// No answer: it may or may not have happened.
     Lost,
 }
@@ -499,7 +500,7 @@ impl Control {
                 match request {
                     Request::Snapshot if v["snapshot_persisted"] == false => {
                         let code = "unpersisted".to_string();
-                        (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code })
+                        (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named: None })
                     }
                     Request::Snapshot => (Answer::Snapshot(v["sequence"].as_u64().expect("a snapshot has a sequence")), Got::Ok(v)),
                     Request::Detach => (v["dropped_blocks"].as_u64().map_or(Answer::Ok, Answer::Dropped), Got::Ok(v)),
@@ -508,7 +509,9 @@ impl Control {
             }
             Reply::Answered(status, said) => {
                 let code = code(status, &said);
-                (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code })
+                let v: Value = serde_json::from_str(&said).unwrap_or_default();
+                let named = v["mark"].as_str().zip(v["since"].as_u64()).map(|(mark, since)| format!("&mark={mark}&since={since}"));
+                (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named })
             }
         };
         run.world.history.push(What::Answer { step, call, answer });
@@ -651,8 +654,11 @@ impl Control {
             self.state().former.insert(run.vol, Former { on, volume: v.clone(), guest, since });
         }
         let mut got = self.attach(run, v, to, token, v.bytes);
-        if got.is("cache_lost") && accept_loss {
-            let uri = run.named("/rollback", v);
+        if let Got::Refused { code, named: Some(named), .. } = &got
+            && code == "cache_lost"
+            && accept_loss
+        {
+            let uri = format!("{}{named}", run.named("/rollback", v));
             if self.put(run, to, Request::Rollback, token, uri, vec![]).ok() {
                 got = self.attach(run, v, to, token, v.bytes);
             }

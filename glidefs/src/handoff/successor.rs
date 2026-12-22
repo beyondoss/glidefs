@@ -140,15 +140,11 @@ async fn take_over(
 
     // Only now is the final set fenced. Each cache starts passive, so
     // the successor cannot truncate a WAL the predecessor still appends.
-    let missing = coord.adopt_snapshot(&exports).await;
-    if !missing.is_empty() {
-        send_one(
-            &sock,
-            &HandoffMessage::Abort(AbortReason::ExportMismatch { missing: missing.clone() }),
-        )
-        .await
-        .ok();
-        return Err(anyhow!("successor router missing exports: {missing:?}"));
+    let refused = coord.adopt_snapshot(&exports).await;
+    if !refused.is_empty() {
+        let reason = AbortReason::export_mismatch(&refused);
+        send_one(&sock, &HandoffMessage::Abort(reason.clone())).await.ok();
+        return Err(anyhow!("successor cannot adopt {} of the listed exports: {reason:?}", refused.len()));
     }
 
     // Warm the final set while the predecessor still serves I/O.
