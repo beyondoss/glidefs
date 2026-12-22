@@ -22,6 +22,7 @@ const STORIES: &[(&str, Story)] = &[
     ("size_without_data", size_without_data),
     ("directory_order", directory_order),
     ("failed_sync", failed_sync),
+    ("failed_sync_is_told_to_every_open_file", failed_sync_is_told_to_every_open_file),
     ("write_during_sync", write_during_sync),
     ("zeroed_ranges", zeroed_ranges),
     ("full", full),
@@ -297,6 +298,27 @@ fn failed_sync() -> String {
         dir.join("f").exists()
     });
     assert_eq!(seen, BTreeSet::from([false, true]), "a failed directory sync commits nothing");
+    String::new()
+}
+
+/// Two descriptions were open when it failed: both hear of it, once. A duplicate is the same description; a later one hears nothing.
+fn failed_sync_is_told_to_every_open_file() -> String {
+    let (dir, disk) = disk();
+    let path = dir.path().join("f");
+    let a = durable(&path, &[1; 512]);
+    let b = create(&path);
+    let dup = b.try_clone().expect("a duplicate");
+    a.write_all_at(&[2; 512], 0).expect("writes");
+    disk.fail_syncs(1);
+    assert_eq!(a.sync_data().expect_err("its own").raw_os_error(), Some(libc::EIO));
+    let later = create(&path);
+    later.sync_data().expect("opened after the error was told");
+    assert_eq!(b.sync_data().expect_err("open when it happened").raw_os_error(), Some(libc::EIO));
+    dup.sync_data().expect("the same description was told");
+    a.sync_data().expect("told once");
+    b.sync_data().expect("told once");
+    disk.power_loss();
+    assert_eq!(read(&path).expect("there"), [1; 512], "a later success does not write what failed");
     String::new()
 }
 

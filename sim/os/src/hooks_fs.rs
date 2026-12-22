@@ -589,11 +589,13 @@ fn sync(n: i64, fd: c_int) -> c_int {
     let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
         c.preempt(Event::Sync, n as u64);
-        let (covers, takes, fails) = state().sync_begins(at.disk);
+        let (o, (covers, takes, fails)) = {
+            let mut s = state();
+            (s.fds[&fd], s.sync_begins(at.disk))
+        };
         let until = c.now() + takes;
         c.block(Wait::Sleep, Some(until));
-        state().sync_ends(at, covers, fails);
-        if fails { i64::from(-libc::EIO) } else { 0 }
+        if state().sync_ends(o, covers, fails) { i64::from(-libc::EIO) } else { 0 }
     });
     errno_result(r.unwrap_or_else(call)) as c_int
 }
