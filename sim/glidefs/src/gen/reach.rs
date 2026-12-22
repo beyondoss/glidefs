@@ -125,9 +125,42 @@ pub fn unbuilt(plan: &Plan, history: &[Event]) -> BTreeSet<&'static str> {
     parts
 }
 
+/// What an event is about. Neither: the whole story (the collector, the setup).
+type Who = (Option<Vol>, Option<NodeId>);
+
+/// The volumes and nodes a situation has been met on so far, a bit each.
+#[derive(Clone, Copy, Default)]
+struct Met {
+    vols: u64,
+    nodes: u64,
+    whole: bool,
+}
+
+impl Met {
+    fn add(&mut self, (vol, node): Who) {
+        self.vols |= vol.map_or(0, |v| 1 << (v % 64));
+        self.nodes |= node.map_or(0, |n| 1 << (n % 64));
+        self.whole |= vol.is_none() && node.is_none();
+    }
+
+    /// Whether something about `who` comes after this on the same volume or node. The whole story is every volume and node.
+    fn meets(self, (vol, node): Who) -> bool {
+        self.whole
+            || (vol.is_none() && node.is_none() && (self.vols | self.nodes) != 0)
+            || vol.is_some_and(|v| self.vols & 1 << (v % 64) != 0)
+            || node.is_some_and(|n| self.nodes & 1 << (n % 64) != 0)
+    }
+}
+
 #[derive(Default)]
 struct Seen {
     counts: BTreeMap<&'static str, u32>,
+    /// What the event being looked at is about.
+    about: Who,
+    /// By situation.
+    met: Vec<Met>,
+    /// `(a, b)`: `b` happened on a volume or node after `a` had.
+    pairs: BTreeSet<(usize, usize)>,
     built: Setup,
     nodes: NodeId,
     /// Writes and calls sent and not answered.
@@ -158,6 +191,23 @@ const BLOCK_PAGES: u32 = 32;
 impl Seen {
     fn hit(&mut self, what: &'static str) {
         *self.counts.get_mut(what).expect("a listed situation") += 1;
+        let b = SITUATIONS.iter().position(|s| s.0 == what).expect("a listed situation");
+        let about = self.about;
+        self.pairs.extend(self.met.iter().enumerate().filter(|(_, a)| a.meets(about)).map(|(a, _)| (a, b)));
+        self.met[b].add(about);
+    }
+
+    fn about(&self, what: &What) -> Who {
+        match what {
+            What::Io { vol, on, .. } | What::Control { vol, on, .. } => (Some(*vol), Some(on.node)),
+            What::Answer { step, call, .. } => {
+                let call = self.calls.get(&(*step, *call)).map(|c| (Some(c.1), Some(c.0.node)));
+                call.or_else(|| self.ios.get(step).map(|i| (Some(i.1), Some(i.0.node)))).unwrap_or_default()
+            }
+            What::Up(boot) | What::Down { boot, .. } => (None, Some(boot.node)),
+            What::Fault { fault, .. } => (None, Some(faulted(*fault))),
+            _ => (None, None),
+        }
     }
 
     fn down(&mut self, boot: Boot, disk: DiskLeft) {
@@ -374,6 +424,7 @@ impl Seen {
     }
 
     fn see(&mut self, e: &Event) {
+        self.about = self.about(&e.what);
         match &e.what {
             What::Built(setup) => {
                 self.built = *setup;
@@ -447,10 +498,52 @@ impl Seen {
     }
 }
 
-pub fn reach(history: &[Event]) -> BTreeMap<&'static str, u32> {
-    let mut seen = Seen { counts: SITUATIONS.iter().map(|s| (s.0, 0)).collect(), ..Seen::default() };
+fn faulted(fault: Fault) -> NodeId {
+    match fault {
+        Fault::Kill { node, .. }
+        | Fault::PowerLoss { node, .. }
+        | Fault::LoseDisk { node, .. }
+        | Fault::Stall { node, .. }
+        | Fault::Handoff { node }
+        | Fault::KillSuccessor { node }
+        | Fault::Stop { node }
+        | Fault::DiskFull { node, .. }
+        | Fault::FailSyncs { node, .. }
+        | Fault::FailReads { node, .. }
+        | Fault::FlipBits { node, .. }
+        | Fault::ClockSkew { node, .. }
+        | Fault::Link { node, .. } => node,
+    }
+}
+
+fn seen(history: &[Event]) -> Seen {
+    let met = vec![Met::default(); SITUATIONS.len()];
+    let mut seen = Seen { counts: SITUATIONS.iter().map(|s| (s.0, 0)).collect(), met, ..Seen::default() };
     history.iter().for_each(|e| seen.see(e));
-    seen.counts
+    seen
+}
+
+pub fn reach(history: &[Event]) -> BTreeMap<&'static str, u32> {
+    seen(history).counts
+}
+
+/// One thing a story showed. A situation so many times over (1, 2, 3-4, 5-8, ...), or one situation after another on a volume or node.
+pub type Feature = u32;
+const PAIR: Feature = 1 << 16;
+
+/// What a story reached, from its history alone: what `explore` tells stories apart by. In order, each once.
+pub fn signal(history: &[Event]) -> Vec<Feature> {
+    let seen = seen(history);
+    let index = |what: &str| SITUATIONS.iter().position(|s| s.0 == what).expect("a listed situation") as Feature;
+    let mut all: Vec<Feature> = seen.counts.iter().filter(|(_, n)| **n > 0).map(|(what, &n)| index(what) * 64 + bucket(n)).collect();
+    all.extend(seen.pairs.iter().map(|&(a, b)| PAIR + (a * SITUATIONS.len() + b) as Feature));
+    all.sort_unstable();
+    all
+}
+
+/// 1, 2, 3-4, 5-8, ... are 0, 1, 2, 3, ...
+fn bucket(n: u32) -> u32 {
+    u32::BITS - (n - 1).leading_zeros()
 }
 
 #[cfg(test)]
@@ -469,6 +562,25 @@ mod tests {
 
     const N0: Boot = Boot { node: 0, boot: 1 };
     const WRITE: Io = Io::Write { page: 0, pages: 1, fua: false, fill: Fill::Own };
+
+    #[test]
+    fn a_signal_is_how_often_and_what_came_after_what_on_one_volume_or_node() {
+        assert_eq!([1, 2, 3, 4, 5, 8, 9].map(bucket), [0, 1, 2, 2, 3, 3, 4]);
+        let (one, two) = (N0, Boot { node: 1, boot: 1 });
+        let wrote = |step, vol, on| {
+            let io = Io::Write { page: 0, pages: 1, fua: false, fill: Fill::Noise };
+            [What::Io { step, vol, on, io }, What::Answer { step, call: 0, answer: Answer::Ok }]
+        };
+        let history = |apart: bool| {
+            let mut whats = vec![What::Fault { step: 1, fault: Fault::FailSyncs { node: 0, n: 1 } }];
+            whats.extend(wrote(2, 0, if apart { two } else { one }));
+            signal(&told(whats))
+        };
+        let pairs = |signal: Vec<Feature>| signal.into_iter().filter(|f| *f >= PAIR).count();
+        // On one node the write comes after the failed syncs; on two it does not. Noise comes after the handler's write either way.
+        assert!(pairs(history(false)) > pairs(history(true)));
+        assert_eq!(history(false).len() - pairs(history(false)), 3);
+    }
 
     #[test]
     fn a_crash_is_counted_by_what_it_cut() {

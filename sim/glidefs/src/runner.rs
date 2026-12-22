@@ -408,7 +408,7 @@ struct Group {
 }
 
 #[derive(Default)]
-struct Tally {
+pub struct Tally {
     stories: u64,
     simulated: Duration,
     groups: BTreeMap<(String, String), Group>,
@@ -417,7 +417,8 @@ struct Tally {
 }
 
 impl Tally {
-    fn add(&mut self, dir: &Path, plan: &Plan, outcome: Outcome) {
+    /// Count one story. A failure is saved under `id`: its seed, or its place in a campaign.
+    pub fn add(&mut self, dir: &Path, id: u64, plan: &Plan, outcome: Outcome) {
         self.stories += 1;
         if let Some(done) = &outcome.done {
             self.simulated += done.virtual_time;
@@ -428,11 +429,11 @@ impl Tally {
         }
         let Some(v) = outcome.violation else { return };
         std::fs::create_dir_all(dir).expect("a directory for failures");
-        let file = dir.join(format!("{}-{}-{}.json", v.rule, v.kind, plan.seed));
+        let file = dir.join(format!("{}-{}-{id}.json", v.rule, v.kind));
         save_failure(&file, plan, &v).expect("a failure is saved");
         let key = (v.rule.clone(), v.kind.clone());
         if !self.groups.contains_key(&key) {
-            println!("FAIL {}/{} seed {} ({} steps) {}\n  {}", v.rule, v.kind, plan.seed, plan.steps.len(), file.display(), v.text);
+            println!("FAIL {}/{} seed {id} ({} steps) {}\n  {}", v.rule, v.kind, plan.steps.len(), file.display(), v.text);
             for line in &outcome.stderr {
                 println!("  | {line}");
             }
@@ -440,12 +441,13 @@ impl Tally {
         let group = self.groups.entry(key).or_insert(Group { count: 0, steps: usize::MAX, seed: 0, file: PathBuf::new() });
         group.count += 1;
         // Ties go to the lower seed, whichever finished first.
-        if (plan.steps.len(), plan.seed) < (group.steps, group.seed) {
-            (group.steps, group.seed, group.file) = (plan.steps.len(), plan.seed, file);
+        if (plan.steps.len(), id) < (group.steps, group.seed) {
+            (group.steps, group.seed, group.file) = (plan.steps.len(), id, file);
         }
     }
 
-    fn print(&self, took: Duration) {
+    /// Whether no story failed.
+    pub fn print(&self, took: Duration) -> bool {
         let failed: u64 = self.groups.values().map(|g| g.count).sum();
         let rate = self.stories as f64 / took.as_secs_f64();
         println!("{} stories in {:.1} s ({rate:.1}/s), {:.1} s simulated, {failed} failed", self.stories, took.as_secs_f64(), self.simulated.as_secs_f64());
@@ -461,6 +463,7 @@ impl Tally {
         for (what, n) in self.reach.iter().filter(|(_, n)| **n > 0) {
             println!("  reached {what}: {n}");
         }
+        self.groups.is_empty()
     }
 }
 
@@ -489,11 +492,10 @@ pub fn run(runner: &Runner, run: &Run) -> bool {
         }
         drop(results);
         for (plan, outcome) in result {
-            tally.add(&run.failures, &plan, outcome);
+            tally.add(&run.failures, plan.seed, &plan, outcome);
         }
     });
-    tally.print(began.elapsed());
-    tally.groups.is_empty()
+    tally.print(began.elapsed())
 }
 
 #[cfg(test)]

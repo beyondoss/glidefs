@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # sim/exam.sh [bug ...]: puts each old bug back, one build each, and asks random stories to find it. All bugs by default. See EXAM.md.
 #   SEEDS=1000   the budget of each bug, in stories          CHUNK=200   how often it looks, and stops
+#   CONTROL=file the failures without any bug, from an earlier run of the same tree (saves that run)
+#   SEED=0       which stories: seeds from SEED million on, or with EXPLORE the campaign of that seed
+#   EXPLORE=1    the stories are `explore`'s, which learn from each other, in place of `run`'s: the whole budget at once, no control run, and
+#                a failing plan must itself break nothing in the build without the bug
 # A bug is found by a seed that breaks one of its promises and that breaks nothing without the bug, and whose plan, under 20 other schedules,
 # the build without the bug does not break that way either: a mutant reorders a story, so one seed alone can land on a bug both builds have.
 # Exits 0 only if every bug asked for is found.
 # A script and not a subcommand: a bug is a cargo feature, so each one is another binary, and the binary cannot build itself.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SEEDS=${SEEDS:-1000} CHUNK=${CHUNK:-200}
+SEEDS=${SEEDS:-1000} CHUNK=${CHUNK:-200} EXPLORE=${EXPLORE:-}
+# A failure's number: its seed, or its place in the campaign.
+FIRST=$((${SEED:-0} * 1000000))
+[[ -z $EXPLORE ]] || CHUNK=$SEEDS FIRST=0
 OUT=$(realpath -m "${CARGO_TARGET_DIR:-target}")/exam
 
 # bug | mutant features | the rule/kind that counts (an extended regular expression)
@@ -73,7 +80,11 @@ build() { # features, into $2
 
 stories() { # binary, directory, first seed, end
   local status=0
-  (cd "$2" && "$1" run --seeds "$3..$4" --twice-one-in 0 >>run.log 2>&1) || status=$?
+  if [[ -n $EXPLORE ]]; then
+    (cd "$2" && "$1" explore --seed "${SEED:-0}" --stories "$SEEDS" --log stories.log >>run.log 2>&1) || status=$?
+  else
+    (cd "$2" && "$1" run --seeds "$((FIRST + $3))..$((FIRST + $4))" --twice-one-in 0 >>run.log 2>&1) || status=$?
+  fi
   # 1 is "a story failed", which is what is asked; anything else means no story was judged.
   ((status <= 1)) || { tail -5 "$2/run.log" >&2; exit 2; }
 }
@@ -86,9 +97,23 @@ failed() { # directory: "seed rule/kind" of every saved failure, lowest seed fir
 rm -rf "$OUT" && mkdir -p "$OUT/control"
 build "" "$OUT/sim-control" || { cat "$OUT/build.log"; exit 2; }
 SECONDS=0
-stories "$OUT/sim-control" "$OUT/control" 0 "$SEEDS"
-failed "$OUT/control" >"$OUT/control.failed"
-echo "control: $(wc -l <"$OUT/control.failed") of $SEEDS seeds fail without any bug, in $SECONDS s on $(nproc) cores: $(cut -d' ' -f2 "$OUT/control.failed" | sort | uniq -c | xargs)"
+if [[ -n $EXPLORE ]]; then # another build's campaign is other stories: each failure is judged by its own replay (`quiet`)
+  : >"$OUT/control.failed"
+elif [[ -n ${CONTROL:-} ]]; then # an earlier run's answer for the same tree and SEEDS: "seed rule/kind", one a line
+  cp "$CONTROL" "$OUT/control.failed"
+else
+  stories "$OUT/sim-control" "$OUT/control" 0 "$SEEDS"
+  failed "$OUT/control" >"$OUT/control.failed"
+fi
+[[ -n $EXPLORE ]] || echo "control: $(wc -l <"$OUT/control.failed") of $SEEDS seeds fail without any bug, in $SECONDS s on $(nproc) cores: $(cut -d' ' -f2 "$OUT/control.failed" | sort | uniq -c | xargs)"
+
+# Whether the build without the bug breaks nothing in this very story; only `explore` needs to ask, the control run having answered for `run`.
+quiet() { # failure file
+  [[ -n $EXPLORE ]] || return 0
+  local said
+  said=$("$OUT/sim-control" replay "$1") || true
+  ! grep -q '^VIOLATION' <<<"$said"
+}
 
 # Whether the build without the bug keeps those promises through this failure's plan, whatever the schedule.
 kept() { # failure file, keys
@@ -113,24 +138,27 @@ while IFS='|' read -r name features keys; do
   for ((from = 0; from < SEEDS; from += CHUNK)); do
     to=$((from + CHUNK < SEEDS ? from + CHUNK : SEEDS))
     stories "$dir/sim" "$dir" "$from" "$to"
+    echo "$name: $to stories at $SECONDS s, $(failed "$dir" | wc -l) failed" >&2
     # Failures at seeds the control passes are the bug's doing.
-    new=$(failed "$dir" | awk 'NR == FNR { control[$1]; next } !($1 in control)' "$OUT/control.failed" -)
+    new=$(failed "$dir" | awk 'FILENAME != "-" { control[$1]; next } !($1 in control)' "$OUT/control.failed" -)
     while read -r seed key; do
-      [[ -n $seed ]] && ((seed >= from)) || continue
-      if kept "$dir/failures/${key/\//-}-$seed.json" "$keys"; then
+      [[ -n $seed ]] && ((seed >= FIRST + from)) || continue
+      if quiet "$dir/failures/${key/\//-}-$seed.json" && kept "$dir/failures/${key/\//-}-$seed.json" "$keys"; then
         found="$seed $key"
         break
       fi
       shared=$((shared + 1))
+      echo "$name: seed $seed $key set aside at $SECONDS s: the build without the bug fails its plan too" >&2
     done < <(awk -v keys="^($keys)" '$2 ~ keys' <<<"$new")
     [[ -n $found ]] && break
   done
   other=$(awk -v keys="^($keys)" 'NF && $2 !~ keys { n[$2]++; if (!($2 in s)) s[$2] = $1 } END { for (k in n) printf "%s x%d (seed %d); ", k, n[k], s[k] }' <<<"$new")
+  hits=$(awk -v keys="^($keys)" '$2 ~ keys' <<<"$new" | grep -c . || true)
   ((shared == 0)) || other+="$shared failing seeds set aside: the build without the bug fails their plan too"
   if [[ -n $found ]]; then
-    echo "$name	found	after $((${found%% *} + 1)) seeds, $SECONDS s	${found#* }	${other:+also: $other}"
+    echo "$name	found	after $((${found%% *} - FIRST + 1)) seeds, $SECONDS s	${found#* }	of $hits failures under its keys	${other:+also: $other}"
   else
-    echo "$name	MISSED	in $SEEDS seeds, $SECONDS s	${other:+other keys: $other}"
+    echo "$name	MISSED	in $SEEDS seeds, $SECONDS s	of $hits failures under its keys	${other:+other keys: $other}"
     missed=1
   fi
 done <<<"$BUGS"

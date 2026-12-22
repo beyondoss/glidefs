@@ -7,8 +7,10 @@
 //! The generator keeps its own guess of where each volume is, so most steps find their target. Nothing relies on the guess: a wrong one is a step
 //! the world skips.
 mod reach;
+mod vary;
 
-pub use reach::{needs, reach, unbuilt};
+pub use reach::{Feature, needs, reach, signal, unbuilt};
+pub use vary::vary;
 
 use crate::plan::{
     Act, Control, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, StepId, Store, VOLUME_PAGES, Vol,

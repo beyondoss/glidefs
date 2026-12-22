@@ -1,5 +1,6 @@
 //! See `../ARCHITECTURE.md`, "Layer 5".
 mod check;
+mod explore;
 mod r#gen;
 mod history;
 mod plan;
@@ -37,6 +38,22 @@ enum Sub {
         /// One seed in this many also runs twice and must repeat; 0 for none. A failing story always does.
         #[arg(long, default_value_t = 20)]
         twice_one_in: u64,
+        #[command(flatten)]
+        how: How,
+    },
+    /// Run stories that learn from each other: plans that reached something new are varied; save and group what fails.
+    Explore {
+        /// The campaign: with the number of stories and the build it decides every story.
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        #[arg(long, default_value_t = 1000)]
+        stories: u64,
+        /// Learn nothing: every plan fresh from the generator.
+        #[arg(long)]
+        fresh: bool,
+        /// Write a line for every story: its place, how its plan was made, what it showed.
+        #[arg(long)]
+        log: Option<PathBuf>,
         #[command(flatten)]
         how: How,
     },
@@ -144,6 +161,11 @@ fn command(what: Sub) -> Result<ExitCode, String> {
             let run = runner::Run { seeds, jobs: how.jobs(), twice_one_in, for_time, failures: "failures".into() };
             Ok(ExitCode::from(u8::from(!runner::run(&how.runner()?, &run))))
         }
+        Sub::Explore { seed, stories, fresh, log, how } => {
+            runner::catch_interrupts();
+            let campaign = explore::Campaign { seed, stories, jobs: how.jobs(), fresh };
+            explore_and_tell(&how.runner()?, &campaign, log).map(|clean| ExitCode::from(u8::from(!clean)))
+        }
         Sub::Replay { target, events, how } => {
             let (plan, _) = runner::load(&target)?;
             let outcome = how.runner()?.story(&plan).ok_or("interrupted")?;
@@ -186,6 +208,34 @@ fn command(what: Sub) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// A campaign's stories, its failures saved by their place in it. Whether none failed.
+fn explore_and_tell(runner: &Runner, campaign: &explore::Campaign, log: Option<PathBuf>) -> Result<bool, String> {
+    let mut log = log.map(|p| std::fs::File::create(&p).map_err(|e| format!("{}: {e}", p.display()))).transpose()?;
+    let began = Instant::now();
+    let (mut tally, mut seen, mut failed) = (runner::Tally::default(), 0, Ok(()));
+    let play = |plan: &Plan| {
+        let outcome = runner.judged(plan, false)?;
+        // A story that did not end was cut off by the clock or its own death: where is not the plan's doing, so it teaches nothing.
+        Some((outcome.done.is_some().then(|| r#gen::signal(&outcome.history)), outcome))
+    };
+    explore::campaign(campaign, play, |t| {
+        seen = t.seen;
+        if let Some(log) = &mut log {
+            let from = t.from.map_or_else(|| "fresh".to_owned(), |f| format!("from {f}"));
+            let verdict = t.result.violation.as_ref().map_or_else(|| "ok".to_owned(), |v| format!("{}/{}", v.rule, v.kind));
+            let done = t.result.done.as_ref().map_or(0, |d| d.fingerprint);
+            let signal = t.signal.unwrap_or(0);
+            let line = format!("{} {from}, {verdict}, new {}, seen {}, signal {signal:016x}, story {done:016x}", t.index, t.new, t.seen);
+            failed = std::mem::replace(&mut failed, Ok(())).and(writeln!(log, "{line}"));
+        }
+        tally.add("failures".as_ref(), t.index, &t.plan, t.result);
+    });
+    failed.map_err(|e| format!("the log: {e}"))?;
+    let clean = tally.print(began.elapsed());
+    println!("{seen} distinct things shown");
+    Ok(clean)
 }
 
 // --- the child ---
