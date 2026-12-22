@@ -6470,10 +6470,10 @@ impl ExportRouter {
         let now = Instant::now();
         let due: Vec<crate::block::owed::Cleanup> = self.owed.lock().values().filter(|e| e.next_at <= now).map(|e| e.cleanup.clone()).collect();
         for c in due {
-            // An unwind is replayed under the name's attach hold, so no create adopts the head while it is being deleted; a name an attach holds
-            // waits for a later pass. An attach answered since the entry was listed has ended it (`end_owed_unwinds`).
-            let hold = if c.purge { None } else { self.hold_attach(&c.name) };
-            if !c.purge && (hold.is_none() || !self.owed.lock().contains_key(&c.key())) {
+            // A replay runs under the name's attach hold, as a DELETE does, so no attach installs or adopts what it is deleting; a name an attach
+            // holds waits for a later pass. An entry ended since it was listed (`take_over_owed_head`) is not replayed.
+            let Some(_hold) = self.hold_attach(&c.name) else { continue };
+            if !self.owed.lock().contains_key(&c.key()) {
                 continue;
             }
             let live = self.exports.contains_key(&c.name);
@@ -6509,14 +6509,41 @@ impl ExportRouter {
         }
     }
 
-    /// An attach of `name` was answered: the volume is somebody's now, so an unwind an earlier failed create of the name still owes is over
-    /// (`object_owner::owed_fate`, the live verdict). The head keeps the earlier nonce until the adopter publishes, so a later replay would delete it.
-    pub fn end_owed_unwinds(&self, name: &str) {
+    fn owed_unwinds(&self, name: &str) -> Vec<crate::block::owed::Cleanup> {
+        self.owed.lock().values().filter(|e| !e.cleanup.purge && e.cleanup.name == name).map(|e| e.cleanup.clone()).collect()
+    }
+
+    /// Whether a failed create of `name` still owes its unwind.
+    pub(crate) fn owes_unwind(&self, name: &str) -> bool {
+        !self.owed_unwinds(name).is_empty()
+    }
+
+    /// Make the head of the attached export `name` one that no owed unwind of the name can delete, then end those unwinds
+    /// (`object_owner::owed_fate`, the live verdict). The replay claims only a manifest carrying its create's writer nonce, so the manifest is
+    /// committed under another: this attempt's (`stamp_writer`), or a new one for an attach that has none. An adoption may write nothing else
+    /// (an equal token, holder and mark), and the journal entry may survive its removal; neither matters once this commit is acknowledged.
+    pub(crate) async fn take_over_owed_head(&self, name: &str) -> Result<(), RouterError> {
         use glidefs_kernels::object_owner::{Owed, owed_fate};
-        let owed: Vec<_> = self.owed.lock().values().filter(|e| !e.cleanup.purge && e.cleanup.name == name).map(|e| e.cleanup.clone()).collect();
+        let owed = self.owed_unwinds(name);
+        let (cache, content_store, volume_manifest) = {
+            let e = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
+            let s = e.value();
+            (Arc::clone(&s.cache), Arc::clone(&s.content_store), Arc::clone(&s.volume_manifest))
+        };
+        {
+            let _flush = cache.flush_lock().lock().await;
+            {
+                let mut vm = volume_manifest.write();
+                if owed.iter().any(|c| c.nonce == vm.writer) {
+                    vm.writer = rand::random::<u128>().max(1);
+                }
+            }
+            cache.publish_live(&content_store, &volume_manifest).await?;
+        }
         for c in owed {
             self.retire_owed(&c, owed_fate(Owed::Live));
         }
+        Ok(())
     }
 
     /// The class of a failed purge's error, for the log and `glidefs_owed_purge_failures_total{kind}`.
