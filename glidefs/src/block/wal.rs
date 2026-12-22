@@ -596,8 +596,10 @@ impl Wal {
         // lifetime; fdatasync/fsync only operate on kernel state for that fd
         // and take no userspace buffer, so they are safe to call concurrently.
         door.sync(SyncOf::Wal, || {
+            // SAFETY: as above.
             #[cfg(target_os = "linux")]
             let ret = unsafe { libc::fdatasync(self.fd()) };
+            // SAFETY: as above.
             #[cfg(not(target_os = "linux"))]
             let ret = unsafe { libc::fsync(self.fd()) };
             if ret != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -622,6 +624,7 @@ impl Wal {
     pub fn len(&self) -> io::Result<u64> {
         // SAFETY: `self.fd` is a valid open descriptor owned by `Wal`; `st` is a zeroed out-parameter fstat fills.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
         if unsafe { libc::fstat(self.fd(), &mut st) } != 0 {
             return Err(io::Error::last_os_error());
         }
