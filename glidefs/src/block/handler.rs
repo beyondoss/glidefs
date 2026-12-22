@@ -9,11 +9,11 @@
 //! - `BlockHandler`: Thin handler that uses WriteCache for all I/O
 //! - `BlockDevice`: Device descriptor used during transmission phase
 
+use super::block_map::phase_of_raw;
 use super::cache::BlockCache;
 use super::content_store::ContentStore;
 use super::error::{CommandError, CommandResult};
 use crate::task;
-#[cfg(all(target_os = "linux", feature = "ublk"))]
 use super::write_cache::CacheError;
 use super::metrics::ExportMetrics;
 use super::pack_index_cache::PackIndexCache;
@@ -593,157 +593,163 @@ impl BlockHandler {
         }
     }
 
-    /// Backfill NOT_PRESENT blocks in a range without writing guest data.
+    /// Another writer holds the slot of a `NOT_PRESENT` block this write needs (a fetch whose block was taken from it, or a promoter): pause
+    /// before observing the block again, up to the write's one deadline (`backfill_kernel::slot_wait`).
+    async fn pause_on_lost_claim(&self, idx: usize, started: Instant) -> CommandResult<()> {
+        use glidefs_kernels::backfill_kernel::{slot_wait, SlotWait};
+        let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match slot_wait(true, waited_ms, self.zc_slot_wait_deadline_ms) {
+            SlotWait::TimedOut => {
+                self.metrics.record_zc_slot_wait_timeout();
+                tracing::error!(block = idx, waited_ms, "write: a sibling's claim slot was still held at the write's deadline; failing the write");
+                Err(CommandError::IoError)
+            }
+            SlotWait::Go | SlotWait::Again => {
+                tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// Bring every block of a range to where the range's write may land, without writing guest data. Used by trim, write_zeroes and the
+    /// zero-copy preparation. On return each block is DIRTY or SYNCING, or CLEAN and held by `claims` (`backfill_kernel::fill_verdict` is the
+    /// only way past a block): one the range covers in part holds its other bytes, filled from foyer/S3 or zeros because the store has none.
     ///
-    /// Used by trim/write_zeroes: fetch complete blocks from foyer/S3 so
-    /// the zero operation only destroys data in the zeroed sub-range, not
-    /// in the rest of the block.
+    /// A CLEAN block of another writer is waited out to the write's deadline (`backfill_kernel::clean_wait`), and a claim lost on a
+    /// NOT_PRESENT block is never a reason to go on: the block is observed again.
     async fn backfill_blocks_in_range(&self, offset: u64, len: u64, claims: &mut ClaimSet, started: Instant) -> CommandResult<()> {
-        let block_size = self.cache.block_size();
-        let block_size_u64 = block_size as u64;
+        use glidefs_kernels::backfill_kernel::{fill_verdict, Fill};
+        let block_size_u64 = self.cache.block_size() as u64;
         let start_block = offset / block_size_u64;
         let end_block = (offset + len - 1) / block_size_u64;
 
         'block_loop: for block in start_block..=end_block {
             let idx = block as usize;
-            // Wait for any in-flight backfill claim on this block to finish
-            // its data pwrite (state transitions CLEAN→DIRTY). Without this
-            // wait, our caller's subsequent kernel WRITE_FIXED for the same
-            // block can race the winner's S3 pwrite: WRITE_FIXED lands the
-            // guest bytes, then the winner's full-block pwrite clobbers them
-            // with stale S3 data. Same shape as `backfill_and_write`'s
-            // CLEAN-wait branch — only the gate location differs.
-            //
-            // Deadline (`backfill_kernel::clean_wait`): the write never goes on past a CLEAN
-            // block; it waits for the claimant to commit or release, and fails EIO (counted) at
-            // `ZC_SLOT_WAIT_DEADLINE_MS` rather than for as long as the claimant's store fetch hangs.
-            //
-            // A LIVE (merely slow) winner is also ordered by the data_file
-            // WRITE lock: its commit (`write_materialized`) takes it, and our
-            // data lands under the rotation READ gate held from before
-            // WRITE_FIXED through the DIRTY commit, so the two are never
-            // interleaved: the winner either lands its merged block before ours
-            // (our bytes go on top) or finds the block DIRTY and aborts. And if
-            // the block is meanwhile evicted and RE-claimed, `pre_write`'s
-            // `set_present` invalidates the winner's claim token, so its stale
-            // pre-image aborts there too. See `MaterializationClaim::is_valid`.
+            let block_start = block * block_size_u64;
+            let whole = backfill_kernel::covers_whole(offset, len, block_start, block_size_u64);
             loop {
-                self.wait_out_clean_block(idx, started).await?;
-                if self.cache.is_block_present(idx) {
-                    continue 'block_loop;
+                let state = self.cache.block_state(idx);
+                match fill_verdict(phase_of_raw(state.raw()), state.is_clean() && claims.owns(idx)) {
+                    Fill::Ready => continue 'block_loop,
+                    Fill::Wait => {
+                        self.wait_out_clean_block(idx, started).await?;
+                        continue;
+                    }
+                    Fill::Claim => {}
                 }
-                // Check if the write covers the full block — no backfill
-                // data needed, but the block claim must still be WON: a
-                // concurrent sub-block backfill that holds the claim is
-                // about to pwrite the (stale) S3 pre-image as a FULL block,
-                // and nothing else orders that pwrite against our caller's
-                // upcoming full-block data write. Owning the claim (CLEAN)
-                // parks the sibling's backfill until our commit transitions
-                // the block CLEAN→DIRTY — its present-check then skips the
-                // stale pwrite entirely. Losing the claim sends us back to
-                // the CLEAN-wait. (A full-block writer racing a claim-first
-                // sub-block backfill rolled the block back to the stale S3 image;
-                // `preimage::thm_x_a_stale_preimage_never_lands` holds it now.)
-                let block_start = block * block_size_u64;
-                let zero_start = offset.max(block_start);
-                let zero_end = (offset + len).min(block_start + block_size_u64);
-                if zero_end - zero_start >= block_size_u64 {
+                // A block the write covers whole needs no fill, only the CLEAN: it parks a sibling's sub-block backfill, which would otherwise
+                // land the store's older image over this write's data (`preimage::thm_x_a_stale_preimage_never_lands`).
+                if whole {
                     if claims.claim(idx) {
                         continue 'block_loop;
                     }
-                    // Another writer claimed between our present-check and
-                    // the CAS — re-enter the CLEAN-wait.
+                    self.pause_on_lost_claim(idx, started).await?;
                     continue;
                 }
-                break;
-            }
-            let block_start = block * block_size_u64;
-            // Check if this block has S3 data before doing the expensive resolve.
-            let has_s3_data = self.block_needs_backfill(block).await;
-            if !has_s3_data {
-                continue;
-            }
-            // Claim-gated backfill, CLAIM FIRST: only one caller fetches and
-            // writes the S3 block to the cache file. The materialization
-            // claim does two jobs: the state claim (CLEAN) pins the block
-            // across the async fetch — flush never touches CLEAN and
-            // sibling pre_writes park on the CLEAN-wait — closing the
-            // fetch-before-claim ABA where a sibling's newer write could be
-            // uploaded + evicted during our fetch and then overwritten with
-            // the stale prior; AND the held PROMOTE claim marks the
-            // materialization as in-flight, so a guest-write promote that
-            // observes CLEAN parks instead of slicing into unmaterialized
-            // bytes (`preimage::thm_x_a_stale_preimage_never_lands`). Losers
-            // skip: their caller's promote/CLEAN-wait orders them behind
-            // this materialization.
-            let Some(claim) = self.cache.claim_block_for_materialization(idx, claims) else {
-                continue;
-            };
-            // Fetch prior data from S3 while holding the claim.
-            let fetched = self.fetch_within(started, idx, self.cache.resolve_block_for_backfill(
-                &claim,
-                self.clean_cache.as_ref(),
-                &self.pack_index_cache,
-                &self.volume_manifest,
-                &self.content_store,
-                Some(&self.metrics),
-            )).await;
-            let block_data = match fetched {
-                Ok(Ok(data)) => data,
-                Err(e) => {
-                    claim.unclaim();
-                    return Err(e);
+                // CLAIM FIRST, then ask the store: the state claim (CLEAN) pins the block across the awaits (flush never touches CLEAN and
+                // sibling writers wait on it), and the held promote claim marks the materialization as in flight, so a guest-write promote
+                // that observes CLEAN refuses instead of landing on unfilled bytes. A lost claim observes the block again.
+                let Some(claim) = self.cache.claim_block_for_materialization(idx, claims) else {
+                    self.pause_on_lost_claim(idx, started).await?;
+                    continue;
+                };
+                // No data in the store: the block's bytes are the zeros the cache file holds. It stays CLEAN, held by `claims`.
+                match self.fetch_within(started, idx, self.block_needs_backfill(block)).await {
+                    Ok(true) => {}
+                    Ok(false) => continue 'block_loop,
+                    Err(e) => {
+                        claim.unclaim();
+                        return Err(e);
+                    }
                 }
-                Ok(Err(e)) => {
-                    // Revert the state claim — a dangling CLEAN block parks
-                    // every sibling writer on the CLEAN-wait. Claim-checked:
-                    // if the block was re-claimed underneath us, the CLEAN is
-                    // a later writer's and must not be knocked back to
-                    // NOT_PRESENT. (The promote claim releases when `claim`
-                    // drops.)
-                    claim.unclaim();
-                    return Err(e.into());
+                let fetched = self.fetch_within(started, idx, self.cache.resolve_block_for_backfill(
+                    &claim,
+                    self.clean_cache.as_ref(),
+                    &self.pack_index_cache,
+                    &self.volume_manifest,
+                    &self.content_store,
+                    Some(&self.metrics),
+                )).await;
+                let block_data = match fetched {
+                    Ok(Ok(data)) => data,
+                    Err(e) => {
+                        claim.unclaim();
+                        return Err(e);
+                    }
+                    Ok(Err(e)) => {
+                        // Revert the state claim — a dangling CLEAN block parks
+                        // every sibling writer on the CLEAN-wait. Claim-checked:
+                        // if the block was re-claimed underneath us, the CLEAN is
+                        // a later writer's and must not be knocked back to
+                        // NOT_PRESENT. (The promote claim releases when `claim`
+                        // drops.)
+                        claim.unclaim();
+                        return Err(e.into());
+                    }
+                };
+                // Skip the pwrite if the resolved data is all zeros — the data
+                // file already has zeros (sparse or set_len). Writing zeros
+                // would create unnecessary dirty blocks and WAL entries, and on
+                // ublk could trigger a flush rotation that invalidates the
+                // io_uring registered fd. The block stays CLEAN, held by
+                // `claims`, which gives it back if the caller's write fails.
+                // Dropping `claim` frees the promote claim: CLEAN + free claim
+                // = zeros are the block's legitimate content.
+                if block_data.iter().all(|&b| b == 0) {
+                    continue 'block_loop;
                 }
-            };
-            // Skip the pwrite if the resolved data is all zeros — the data
-            // file already has zeros (sparse or set_len). Writing zeros
-            // would create unnecessary dirty blocks and WAL entries, and on
-            // ublk could trigger a flush rotation that invalidates the
-            // io_uring registered fd. The block stays CLEAN (claimed) —
-            // `cache.pre_write` would set_present it anyway, and the
-            // caller's WRITE_FIXED → commit transitions it DIRTY. Dropping
-            // `claim` frees the promote claim: CLEAN + free claim = zeros
-            // are the block's legitimate content.
-            if block_data.iter().all(|&b| b == 0) {
-                // The block stays CLEAN for the caller's write: `claims` holds it and gives it back if that write fails.
-                drop(claim);
-                continue;
-            }
-            // Materialized write: under the data_file WRITE lock with a
-            // CLEAN re-check — aborts if a straggler guest write stole the
-            // claim (committed newer data) while we fetched. On a steal the
-            // block is DIRTY with the guest's bytes; our stale pre-image
-            // must NOT land. The caller's own WRITE_FIXED still follows.
-            match self.cache.write_materialized(block_start, &block_data, &claim) {
-                Ok(true) => {}
-                Ok(false) => {
-                    tracing::debug!(
-                        block = idx,
-                        "backfill: claim stolen or re-claimed by a concurrent guest write; skipping stale pre-image"
-                    );
-                }
-                Err(e) => {
-                    claim.unclaim();
-                    return Err(e.into());
+                // Materialized write: under the data_file WRITE lock with a
+                // CLEAN re-check — it lands nothing if the claim was taken while
+                // we fetched, and the block is observed again.
+                match self.cache.write_materialized(block_start, &block_data, &claim) {
+                    // The data write is complete (block DIRTY): only now is the promote claim released (`claim` drops).
+                    Ok(true) => continue 'block_loop,
+                    Ok(false) => {
+                        tracing::debug!(
+                            block = idx,
+                            "backfill: claim stolen or re-claimed by a concurrent guest write; observing the block again"
+                        );
+                    }
+                    Err(e) => {
+                        claim.unclaim();
+                        return Err(e.into());
+                    }
                 }
             }
-            // Data write complete (block DIRTY) — NOW release the promote
-            // claim so guest-write promotes that bailed re-check and see
-            // DIRTY.
-            drop(claim);
         }
 
         Ok(())
+    }
+
+    /// The body of trim and write_zeroes: fill the range's blocks, then zero it. A flush can upload and evict a block this write filled while
+    /// it still waits on a later one; the cache then refuses the zero (`BlockEvicted`) and the range is filled again, within the write's
+    /// one deadline.
+    async fn zero_filled(&self, offset: u64, length: u64) -> CommandResult<()> {
+        let started = Instant::now();
+        let mut evicted = 0u32;
+        loop {
+            let mut claims = self.cache.claim_set();
+            self.backfill_blocks_in_range(offset, length, &mut claims, started).await?;
+            match self.cache.zero_range(offset, length) {
+                Ok(()) => {
+                    claims.settle(0);
+                    return Ok(());
+                }
+                Err(CacheError::BlockEvicted) => {
+                    drop(claims);
+                    let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if glidefs_kernels::attempts::zc_refused_next(waited_ms, self.zc_slot_wait_deadline_ms) == glidefs_kernels::attempts::Next::GiveUp {
+                        tracing::error!(offset, length, waited_ms, "zero: a block was still evicted under the write at its deadline; failing it");
+                        return Err(CommandError::IoError);
+                    }
+                    // Nothing to wake on: a bounded, ramped pause, never past the deadline, as the zero-copy path's.
+                    evicted += 1;
+                    let pause = glidefs_kernels::attempts::zc_evict_pause_ms(evicted, waited_ms, self.zc_slot_wait_deadline_ms);
+                    tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Backfill NOT_PRESENT blocks and write guest data in one operation.
@@ -771,6 +777,7 @@ impl BlockHandler {
     /// block transitions to DIRTY (winner's `cache.write` completed),
     /// then write their sub-range on top.
     async fn backfill_and_write(&self, offset: u64, data: &[u8], started: Instant) -> CommandResult<()> {
+        use glidefs_kernels::backfill_kernel::{fill_verdict, Fill};
         let block_size = self.cache.block_size();
         let block_size_u64 = block_size as u64;
         let start_block = offset / block_size_u64;
@@ -857,8 +864,8 @@ impl BlockHandler {
 
                 _backfill_gate!(BackfillStep::StateChecked, idx, state.raw());
 
-                match () {
-                    _ if state.has_local_data() => {
+                match fill_verdict(phase_of_raw(state.raw()), false) {
+                    Fill::Ready => {
                         // Block has data locally. cache.write handles SYNCING
                         // via promote_syncing_blocks (copies from flushing file).
                         // Use eviction check: if flush evicted the block between
@@ -870,11 +877,11 @@ impl BlockHandler {
                         }
                     }
                     // `mut_clean_taken_as_present` (#61): a sibling's claim is taken for data and written over.
-                    _ if state.is_clean() && cfg!(feature = "mut_clean_taken_as_present") => {
+                    Fill::Wait if cfg!(feature = "mut_clean_taken_as_present") => {
                         self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
                         break 'block_retry;
                     }
-                    _ if state.is_clean() => {
+                    Fill::Wait => {
                         // Another writer claimed this block but hasn't written
                         // the merged data yet. Wait for completion.
                         self.wait_out_clean_block(idx, started).await?;
@@ -883,14 +890,14 @@ impl BlockHandler {
                         // if flush evicted it).
                         continue 'block_retry;
                     }
-                    _ => {
+                    Fill::Claim => {
                         // NOT_PRESENT — needs backfill. Fall through.
                     }
                 }
 
                 // === NOT_PRESENT: backfill from S3 ===
 
-                if write_len >= block_size {
+                if backfill_kernel::covers_whole(offset, data.len() as u64, block_start, block_size_u64) {
                     // Full block overwrite — no prior data to preserve, but
                     // the block claim must be WON first: a concurrent
                     // sub-block backfill holding the claim is about to
@@ -903,6 +910,7 @@ impl BlockHandler {
                     // it is DIRTY and the release is a no-op.
                     let mut claims = self.cache.claim_set();
                     if !claims.claim(idx) {
+                        self.pause_on_lost_claim(idx, started).await?;
                         continue 'block_retry;
                     }
                     self.cache.write(write_start, &data[data_offset..data_offset + write_len])?;
@@ -940,6 +948,7 @@ impl BlockHandler {
                 let Some(claim) = self.cache.claim_block_for_materialization(idx, &mut claims) else {
                     // Another writer/materializer owns it. Re-enter outer
                     // match to wait for their write to complete.
+                    self.pause_on_lost_claim(idx, started).await?;
                     continue 'block_retry;
                 };
 
@@ -1308,10 +1317,7 @@ impl BlockHandler {
             return Ok(());
         };
 
-        let mut claims = self.cache.claim_set();
-        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims, Instant::now()).await?;
-        self.cache.zero_range(offset, u64::from(length))?;
-        claims.settle(0);
+        self.zero_filled(offset, u64::from(length)).await?;
 
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(offset, u64::from(length), super::write_trace::TraceOp::Trim);
@@ -1341,10 +1347,7 @@ impl BlockHandler {
             return Ok(());
         };
 
-        let mut claims = self.cache.claim_set();
-        self.backfill_blocks_in_range(offset, u64::from(length), &mut claims, Instant::now()).await?;
-        self.cache.zero_range(offset, u64::from(length))?;
-        claims.settle(0);
+        self.zero_filled(offset, u64::from(length)).await?;
 
         if let Some(ref tracer) = self.write_tracer {
             tracer.record(
@@ -1518,9 +1521,7 @@ impl BlockHandler {
                 continue;
             }
             let block_start = block * block_size;
-            let write_start = offset.max(block_start);
-            let write_end = (offset + length).min(block_start + block_size);
-            if write_end - write_start < block_size {
+            if !backfill_kernel::covers_whole(offset, length, block_start, block_size) {
                 // Partial write to NOT_PRESENT block — needs backfill.
                 return None;
             }
@@ -1573,84 +1574,13 @@ impl BlockHandler {
             return Ok(claims);
         }
 
-        // Backfill NOT_PRESENT blocks before the io_uring pwrite lands.
-        // Phase 2 (pwrite_and_commit) is synchronous and can't fetch from S3.
+        // One fill, over the write's own range. A flush that evicts a filled block after it is not re-checked here: nothing below makes a
+        // part-covered block present again (`WriteCache::pre_write`), so the promote under the rotation gate refuses it (`BlockEvicted`) and
+        // `zc_prepare_write` fills the range again.
         self.backfill_blocks_in_range(offset, length, &mut claims, started).await?;
         self.cache.pre_write(offset, length, &mut claims)?;
 
-        // Guard against a flush completing between backfill and
-        // pwrite_and_commit. If any block was SYNCING during backfill
-        // (skipped as "present"), the flush may have evicted it
-        // (SYNCING→NOT_PRESENT) and taken the flushing file by now.
-        // pwrite_and_commit can't recover from this (sync, no S3 access).
-        // Re-backfill any blocks that were evicted during the gap.
-        {
-            let block_size = self.cache.block_size() as u64;
-            let start_block = offset / block_size;
-            let end_block = (offset + length - 1) / block_size;
-            for block in start_block..=end_block {
-                let idx = block as usize;
-                let state = self.cache.block_state(idx);
-                if state.is_syncing() || state.is_not_present() {
-                    // Block was evicted or is still being flushed.
-                    // Re-backfill to ensure it's present before pwrite.
-                    self.backfill_blocks_in_range(
-                        block * block_size,
-                        block_size,
-                        &mut claims,
-                        started,
-                    )
-                    .await?;
-                    self.cache.pre_write(block * block_size, block_size, &mut claims)?;
-                }
-            }
-        }
-
         Ok(claims)
-    }
-
-    /// Phase 2 of ublk zero-copy write: pwrite data + commit metadata atomically.
-    ///
-    /// Holds the data_file read lock across both pwrite and dirty marking to
-    /// prevent rotate_and_snapshot() from interleaving. Without this, rotation
-    /// can snapshot dirty blocks between pwrite and transition_to_dirty, leaving
-    /// the block's data stranded in the flushing file (deleted after flush).
-    #[cfg(all(target_os = "linux", feature = "ublk"))]
-    pub fn pwrite_and_commit(
-        &self,
-        offset: u64,
-        data: &[u8],
-        fua: bool,
-    ) -> CommandResult<()> {
-        let length = data.len() as u64;
-        if length == 0 {
-            return Ok(());
-        }
-
-        let start = Instant::now();
-
-        self.metrics.record_guest_write(length);
-        self.cache
-            .pwrite_and_commit(offset, data)
-            .map_err(|e| match e {
-                CacheError::BlockEvicted => CommandError::BlockEvicted,
-                other => {
-                    tracing::warn!(error = %other, "pwrite_and_commit failed");
-                    CommandError::IoError
-                }
-            })?;
-
-        if let Some(ref tracer) = self.write_tracer {
-            tracer.record(offset, length, super::write_trace::TraceOp::Write);
-        }
-        self.check_flush_threshold();
-
-        if fua {
-            self.flush()?;
-        }
-
-        self.metrics.record_write_latency(start.elapsed());
-        Ok(())
     }
 
     /// A zero-copy write that failed: see `WriteCache::discard_failed_write`.
@@ -1816,13 +1746,13 @@ impl BlockHandler {
     /// The kernel has already drained the bio into the data file via
     /// `IORING_OP_WRITE_FIXED` by the time this is called. We promote any
     /// SYNCING blocks back to the active file and append + mark dirty under
-    /// the data_file read lock — same invariants as `pwrite_and_commit`,
+    /// the data_file read lock — same invariants as `WriteCache::write`,
     /// minus the pwrite (kernel did it) and the per-page CRC capture (no
     /// userspace data to hash).
     ///
     /// # Integrity contract (ZC writes vs USER_COPY)
     ///
-    /// `pwrite_and_commit` (the USER_COPY path) records a per-page CRC32C
+    /// `write` (the USER_COPY path) records a per-page CRC32C
     /// from the guest's write buffer at the moment of pwrite, via
     /// `write_cache/inner.rs::capture_page_crcs`. The flush path
     /// (`write_cache/flush.rs::flush_block`, the `stored_crc == 0` branch
@@ -2433,6 +2363,182 @@ pub(crate) mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         (handler, cache, sibling, temp_dir)
+    }
+
+    /// A node whose blocks 0..4 hold `0xAA` in the store and nowhere else (4 KiB blocks).
+    async fn cold_blocks() -> (Arc<BlockHandler>, Arc<WriteCache<crate::block::state::Active>>, Arc<ContentStore>, Arc<PackIndexCache>, Arc<parking_lot::RwLock<VolumeManifest>>, TempDir) {
+        let temp_dir = TempDir::new().unwrap();
+        let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let config = WriteCacheConfig { cache_dir: temp_dir.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+        let content_store = Arc::new(ContentStore::new_for_test(s3, "test"));
+        let pack_index_cache = Arc::new(PackIndexCache::open(temp_dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test());
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
+        let handler = Arc::new(BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            1024 * 1024,
+            false,
+            Arc::new(ExportMetrics::new()),
+            Arc::new(AtomicU64::new(0f64.to_bits())),
+            Arc::new(Notify::const_new()),
+            DEFAULT_FLUSH_THRESHOLD,
+            None,
+        ));
+        handler.write(0, &[0xAAu8; 4 * 4096], false).await.unwrap();
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert!((0..4).all(|b| !cache.is_block_present(b)), "the blocks must live only in the store");
+        (handler, cache, content_store, pack_index_cache, volume_manifest, temp_dir)
+    }
+
+    /// The simulator's story: a 512-byte write and a 512-byte WRITE_ZEROES (or TRIM) sent together to one block, on a node that holds nothing
+    /// of the volume yet. The rest of the block still holds the uploaded bytes.
+    #[tokio::test]
+    async fn a_zero_beside_a_cold_write_keeps_the_rest_of_the_block() {
+        for (trim, zero_first) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (_, _, content_store, _, volume_manifest, _t) = cold_blocks().await;
+            let node = TempDir::new().unwrap();
+            let config = WriteCacheConfig { cache_dir: node.path().to_path_buf(), device_name: "test".to_string(), device_size: 1024 * 1024, block_size: 4096 };
+            let handler = BlockHandler::new(
+                Arc::new(WriteCache::open(config).unwrap().skip_recovery_for_test()),
+                content_store,
+                Arc::new(SimpleBlockCache::new(64 * 1024 * 1024)) as Arc<dyn BlockCache>,
+                Arc::new(PackIndexCache::open(node.path()).await.unwrap()),
+                volume_manifest,
+                1024 * 1024,
+                false,
+                Arc::new(ExportMetrics::new()),
+                Arc::new(AtomicU64::new(0f64.to_bits())),
+                Arc::new(Notify::const_new()),
+                DEFAULT_FLUSH_THRESHOLD,
+                None,
+            );
+            let zero = async {
+                if trim { handler.trim(2048, 512, false).await } else { handler.write_zeroes(2048, 512, false).await }
+            };
+            let write = handler.write(0, &[0xBBu8; 512], false);
+            let (w, z) = if zero_first {
+                let (z, w) = tokio::join!(biased; zero, write);
+                (w, z)
+            } else {
+                tokio::join!(biased; write, zero)
+            };
+            w.unwrap();
+            z.unwrap();
+            let got = handler.read(0, 4096).await.unwrap();
+            let mut want = [0xAAu8; 4096];
+            want[..512].fill(0xBB);
+            want[2048..2560].fill(0);
+            assert!(got.as_ref() == want, "trim={trim} zero_first={zero_first}: {} bytes differ, first at {:?}", got.iter().zip(want).filter(|(a, b)| *a != b).count(), got.iter().zip(want).position(|(a, b)| *a != b));
+        }
+    }
+
+    /// A zero that loses the block's claim to a sibling does not land until the block holds its other bytes.
+    #[tokio::test]
+    async fn a_zero_that_loses_the_claim_waits_for_the_block() {
+        let (handler, cache, .., _t) = cold_blocks().await;
+        let slot = cache.hold_promote_slot_for_test(0).expect("block 0's slot is free");
+        let zero = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.write_zeroes(2048, 512, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!zero.is_finished(), "the zero landed on a block it could not claim");
+        drop(slot);
+        zero.await.unwrap().unwrap();
+        let got = handler.read(0, 4096).await.unwrap();
+        assert!(got[..2048].iter().chain(&got[2560..]).all(|&b| b == 0xAA), "the rest of the block is lost");
+        assert!(got[2048..2560].iter().all(|&b| b == 0));
+    }
+
+    /// A sibling's CLEAN is a block whose other bytes are not there yet: a zero over part of it waits for the sibling to commit or give it back.
+    #[tokio::test]
+    async fn a_zero_waits_for_a_siblings_unfilled_block() {
+        let (handler, cache, .., _t) = cold_blocks().await;
+        let mut sibling = cache.claim_set();
+        assert!(sibling.claim(0), "block 0 is claimable");
+        let zero = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.write_zeroes(2048, 512, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!zero.is_finished(), "the zero landed on a sibling's unfilled block");
+        drop(sibling);
+        zero.await.unwrap().unwrap();
+        let got = handler.read(0, 4096).await.unwrap();
+        assert!(got[..2048].iter().chain(&got[2560..]).all(|&b| b == 0xAA), "the rest of the block is lost");
+        assert!(got[2048..2560].iter().all(|&b| b == 0));
+    }
+
+    /// A flush evicts the zero-copy write's first block between the fill and the commit: the write is refused and filled again, and its
+    /// commit keeps the rest of the block. (`zc_prepare_write` pins its range; this is the eviction that beats the pin.)
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test]
+    async fn a_zero_copy_write_over_a_block_evicted_under_it_refills_it() {
+        let (handler, cache, content_store, pack_index_cache, volume_manifest, _t) = cold_blocks().await;
+        let mut sibling = cache.claim_set();
+        assert!(sibling.claim(1), "block 1 is claimable");
+        let mut first = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.pre_write(2048, 4096, false, Instant::now()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!first.is_finished(), "block 1 is held");
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert!(!cache.is_block_present(0), "the flush evicted block 0, which the fill had landed");
+        drop(sibling);
+        let mut claims = (&mut first).await.unwrap().unwrap();
+        // The rest of `zc_prepare_write` and the kernel's `WRITE_FIXED`, by hand: promote under the gate, land, commit.
+        for attempt in 0.. {
+            assert!(attempt < 3, "still refused");
+            let gate = handler.zc_inflight_enter();
+            match handler.zc_promote_for_write_with(&gate, 2048, 4096) {
+                Ok(promoted) => {
+                    cache.inner().pwrite_data_file(&[0xEE; 4096], 2048).unwrap();
+                    handler.commit_after_zc_write_with(&gate, promoted.kernel_landed(), 2048, 4096, false).unwrap();
+                    break;
+                }
+                Err(CommandError::BlockEvicted) => {
+                    drop(gate);
+                    drop(claims);
+                    claims = handler.pre_write(2048, 4096, false, Instant::now()).await.unwrap();
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        claims.settle(0);
+        let got = handler.read(0, 2 * 4096).await.unwrap();
+        let mut want = [0xAAu8; 2 * 4096];
+        want[2048..2048 + 4096].fill(0xEE);
+        assert!(got.as_ref() == want, "{} bytes differ, first at {:?}", got.iter().zip(want).filter(|(a, b)| *a != b).count(), got.iter().zip(want).position(|(a, b)| *a != b));
+    }
+
+    /// A flush evicts the zero's first block while it waits on its second: the zero refills the first before it lands.
+    #[tokio::test]
+    async fn a_zero_over_a_block_evicted_under_it_refills_it() {
+        let (handler, cache, content_store, pack_index_cache, volume_manifest, _t) = cold_blocks().await;
+        handler.write(0, &[0xCCu8; 512], false).await.unwrap(); // block 0 is local and DIRTY
+        let mut sibling = cache.claim_set();
+        assert!(sibling.claim(1), "block 1 is claimable");
+        let zero = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move { handler.write_zeroes(2048, 4096, false).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!zero.is_finished(), "block 1 is held");
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert!(!cache.is_block_present(0), "the flush evicted block 0");
+        drop(sibling);
+        zero.await.unwrap().unwrap();
+        let got = handler.read(0, 2 * 4096).await.unwrap();
+        let mut want = [0xAAu8; 2 * 4096];
+        want[..512].fill(0xCC);
+        want[2048..2048 + 4096].fill(0);
+        assert!(got.as_ref() == want, "{} bytes differ, first at {:?}", got.iter().zip(want).filter(|(a, b)| *a != b).count(), got.iter().zip(want).position(|(a, b)| *a != b));
     }
 
     /// A zero-copy write on a block whose claimant is hung in a store fetch fails with EIO within the write's one deadline (well before the store's
