@@ -172,7 +172,7 @@ pow : harmless arithmetic
 
 # descriptors. None of these waits except on a blocking pipe or socket, which only a peer in the run could fill; the watchdog ends such a run.
 epoll_create1 : harmless does not wait
-epoll_ctl : harmless does not wait; only the runtime's own wakers are registered, and they become ready by `write`
+epoll_ctl : hooked
 eventfd : harmless does not wait
 socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command

@@ -359,6 +359,15 @@ unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_i
     errno_result(r) as ssize_t
 }
 
+/// A socket is ready the moment it is registered, with no `write` to say so: pollers look again.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn epoll_ctl(ep: c_int, op: c_int, fd: c_int, event: *mut epoll_event) -> c_int {
+    // SAFETY: the caller's arguments, unchanged.
+    let r = unsafe { raw::syscall(libc::SYS_epoll_ctl, [i64::from(ep), i64::from(op), i64::from(fd), event as i64, 0, 0]) };
+    enter(|c| c.wake(Wait::Epoll, usize::MAX));
+    errno_result(r) as c_int
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
     // SAFETY: the caller's arguments, with no address.
@@ -386,7 +395,7 @@ macro_rules! refused {
         )*
         /// Referring to them puts them in every binary that simulates.
         fn link_refused() {
-            std::hint::black_box([$($name as *const ()),*, socket as *const (), send as *const (), recv as *const ()]);
+            std::hint::black_box([$($name as *const ()),*, socket as *const (), send as *const (), recv as *const (), epoll_ctl as *const ()]);
         }
     };
 }
