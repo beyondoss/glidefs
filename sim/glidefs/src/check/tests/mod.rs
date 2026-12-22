@@ -6,6 +6,17 @@ mod store;
 use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};
 use crate::plan::{Control, Io, NodeId, StepId, Vol};
 use std::time::Duration;
+use super::Violation;
+
+/// The first broken promise of those these histories are written for. They are not whole stories, so `progress`, which holds its own, is left out.
+fn judge(events: &[Event]) -> Result<(), Violation> {
+    let mut rules = super::rules();
+    rules.retain(|r| r.name() != "progress");
+    for e in events {
+        rules.iter_mut().try_for_each(|r| r.see(e))?;
+    }
+    rules.iter_mut().try_for_each(|r| r.end())
+}
 
 /// Builds a history, one fact at a time.
 #[derive(Default)]
