@@ -667,3 +667,9 @@ mut_stop_passes_empty_success	y	kernels	-
 mut_teardown_leaves_gate_open	y	kernels+glidefs:bug_repro_a_stop_acknowledges_no_write_after_it_cleared_the_mark	-
 mut_writes_ended_ignores_inflight	y	kernels+glidefs:a_stop_with_a_write_that_never_ends_finishes_and_keeps_the_mark	-
 mut_closed_gate_reopens	y	kernels+glidefs:a_closed_gate_is_never_reopened	-
+mut_debt_forgets_disk	y	kernels+glidefs:a_detach_after_a_restart_publishes_what_the_node_owes	-
+mut_debt_ignores_mark	y	kernels	-
+mut_debt_unknown_is_nothing	y	kernels	-
+mut_debt_never_taken_up	y	kernels+glidefs:a_detach_after_a_restart_publishes_what_the_node_owes	-
+mut_dir_opens_as_any_volume	y	kernels+glidefs:a_directory_that_owes_is_not_opened_as_another_volume	-
+mut_rollback_over_owed	y	kernels+glidefs:a_rollback_on_the_node_that_owes_is_refused	-

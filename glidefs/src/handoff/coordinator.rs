@@ -349,10 +349,14 @@ impl HandoffCoordinator {
     }
 
     /// The successor's caches reopen (its flush gates, so a checkpoint may truncate the WAL and a PUT may go out) once COMMIT arrived: only
-    /// with the go-ahead [`Self::release_gates`] returns.
+    /// with the go-ahead [`Self::release_gates`] returns. Then, the WALs being this process's alone, it takes up what the predecessor did not
+    /// list (`ExportRouter::take_up_unlisted`).
     pub async fn reopen_caches_after_commit(&self, _go: &CommitGoAhead) {
         self.reopen_all_caches().await;
         self.successor_gates_held.store(false, std::sync::atomic::Ordering::Release);
+        // Caches opened from now on are born Idle, or they never flush.
+        crate::block::write_cache::set_successor_passive(false);
+        self.router.take_up_unlisted().await;
     }
 
     async fn reopen_all_caches(&self) {

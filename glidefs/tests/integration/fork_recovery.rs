@@ -134,8 +134,8 @@ async fn fork_recovers_with_base_lineage_and_dirty_data_after_crash() {
 
     let r = router(crashed.path(), s3).await;
     let results = boot_recover(&r, crashed.path(), &["fork1"]).await;
-    let (name, res) = &results[0];
-    assert_eq!(name, "fork1");
+    // `base` was attached too, so the node takes it up as well as what the device map names.
+    let (_, res) = results.iter().find(|(n, _)| n == "fork1").expect("fork1 is discovered");
     res.as_ref().unwrap_or_else(|e| panic!("fork must recover, or be refused with a clear error: {e}"));
 
     let h = r.get_handler("fork1").await.expect("recovered export has a handler");
@@ -171,7 +171,7 @@ async fn fork_with_lost_manifest_is_refused_not_recovered_empty() {
     // DynamoDB store can arrange and an S3 one cannot: the spill's own test is in `head.rs`.)
     let r = router(crashed.path(), s3).await;
     let results = boot_recover(&r, crashed.path(), &["fork1"]).await;
-    assert!(results.is_empty(), "a fork with no head must not come up: {:?}", results.iter().map(|(n, _)| n).collect::<Vec<_>>());
+    assert!(!results.iter().any(|(n, _)| n == "fork1"), "a fork with no head must not come up");
     assert!(r.get_handler("fork1").await.is_none(), "an unrecovered export must not serve I/O");
 }
 

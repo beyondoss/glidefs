@@ -1745,7 +1745,7 @@ where
             let removed = if purge {
                 router.purge_releasing(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
             } else {
-                router.release_export(name).await
+                router.release_export(name, record.as_ref().map(|r| r.0.as_str())).await
             };
             match removed {
                 Ok(0) => json_response(

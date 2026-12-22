@@ -695,6 +695,13 @@ mut_c2_close_owed = []
 mut_c2_resume_done = []
 # A detach that arrives during another's teardown reports: the same theorem.
 mut_c2_closing_done = []
+# `local_debt`: what a node owes, read from disk and head. Each is red in Verus and in `kernels/tests/local_debt.rs`.
+mut_debt_forgets_disk = []
+mut_debt_ignores_mark = []
+mut_debt_unknown_is_nothing = []
+mut_debt_never_taken_up = []
+mut_dir_opens_as_any_volume = []
+mut_rollback_over_owed = []
 # A create or attach is admitted over a cache that is still open: the same theorem.
 mut_c2_create_over_strand = []
 # A purge of a stranded export leaves the record: the same theorem.
