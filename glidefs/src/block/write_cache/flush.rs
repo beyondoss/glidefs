@@ -262,6 +262,9 @@ const PUBLISH_FLUSH_PASSES: usize = 3;
 /// Mutant `mut_hop_snapshot_before_head`: set while a cut flushes, so the flush commits no head.
 static DEFER_HEAD_COMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Restamps in flight at once on a node.
+static RESTAMP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
     /// `block_map::COMPRESSION_LZ4` selects legacy LZ4; any other value selects
@@ -669,6 +672,37 @@ impl WriteCache<Active> {
     }
 
     /// The head this writer holds, if any.
+    /// This open found the head naming its own writer `(mark, since)` and wrote nothing: the name is owed a replacement ([`Self::restamp`]).
+    pub(crate) fn owe_restamp(&self, mark: u128, since: u64) {
+        self.inner.restamp.send_replace(Some((mark, since)));
+    }
+
+    /// Whether a restamp is still owed: while it is, a rollback that names this writer as it was before the open is accepted.
+    pub fn restamp_owed(&self) -> bool {
+        self.inner.restamp.borrow().is_some()
+    }
+
+    /// Resolves once nothing is owed.
+    pub(crate) async fn restamp_settled(&self) {
+        let mut owed = self.inner.restamp.subscribe();
+        owed.wait_for(Option::is_none).await.expect("the sender lives in this cache, so the channel is open");
+    }
+
+    /// One attempt at the owed restamp (`HeadHandle::restamp`). `Ok`: nothing is owed any more (it landed, or the head says there is nothing to
+    /// replace). `Err`: the store did not answer, and it stays owed. At most [`RESTAMP_SLOTS`] attempts run at once, so a node's restart does not
+    /// send every volume's write together. Under `flush_lock`, so no commit of this writer and no attach's handle swap interleaves.
+    pub(crate) async fn restamp(&self) -> Result<(), CacheError> {
+        let _slot = RESTAMP_SLOTS.acquire().await;
+        let _flush = self.flush_lock().lock().await;
+        let owed = *self.inner.restamp.borrow();
+        let Some((mark, since)) = owed else { return Ok(()) };
+        if let Some(handle) = self.head_handle() {
+            handle.restamp(self.held_composite(), mark, since).await.map_err(|e| CacheError::ContentStore(e.into()))?;
+        }
+        self.inner.restamp.send_replace(None);
+        Ok(())
+    }
+
     pub fn head_handle(&self) -> Option<Arc<crate::head::HeadHandle>> {
         self.inner.head.lock().clone()
     }
@@ -2805,7 +2839,10 @@ impl WriteCache<Active> {
                 Next::PutMarker { slot } => {
                     // `owner` is set: the plan emits a marker only for an owned cut.
                     let put = match owner {
-                        Some(owner) => self.put_cut_marker(&hold, content_store, owner, slot).await,
+                        Some(owner) => match glidefs_kernels::purge_plan::markers_swept(cut.hw) {
+                            Some(swept) => self.put_cut_marker(&hold, swept, content_store, owner, slot).await,
+                            None => Err(CacheError::CutPlanProtocol),
+                        },
                         None => Err(CacheError::CutPlanProtocol),
                     };
                     match put {
@@ -2935,10 +2972,32 @@ impl WriteCache<Active> {
     /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
     /// refused: once this returns the tag's listing only shrinks (`snapshot_owner::a_closed_tags_listing_is_final`). Idempotent. Also
     /// removes the export's closed markers older than the request bound.
-    pub async fn close_owner(&self, content_store: &ContentStore, owner: &str) -> Result<(), CacheError> {
+    ///
+    /// A volume that was never cut takes one W-cut first: the purge of a head with no cut is one DELETE of the head, which would leave the
+    /// marker (`purge_plan::markers_swept`). Once the head has a cut, a close commits nothing.
+    pub async fn close_owner(
+        &self,
+        content_store: &ContentStore,
+        volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
+        owner: &str,
+    ) -> Result<(), CacheError> {
+        use glidefs_kernels::purge_plan::markers_swept;
+        // The W-cut publishes, so the close holds the flush gate as a cut does.
+        let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         let _flush_guard = self.inner.flush_lock.lock().await;
         let hold = _flush_guard.hold();
-        content_store.put_owner_closed(&hold, &self.inner.export_name, self.snap_inc()?, owner).await?;
+        let held_hw = match self.head_handle() {
+            Some(handle) => handle.current().await.0.cut_hw,
+            None => 0,
+        };
+        let swept = match markers_swept(held_hw) {
+            Some(swept) => swept,
+            None => {
+                let (_, cut_hw) = self.commit_cut(&hold, content_store, volume_manifest).await?;
+                markers_swept(cut_hw).ok_or(CacheError::CutNotCommitted)?
+            }
+        };
+        content_store.put_owner_closed(&hold, swept, &self.inner.export_name, self.snap_inc()?, owner).await?;
         // `mut_closed_gc_outside_lock`: the sweep runs after the lock is gone, under a hold of a lock nobody else takes (a lie the mutation tells).
         let swept = if cfg!(feature = "mut_closed_gc_outside_lock") {
             drop(_flush_guard);
@@ -3022,11 +3081,12 @@ impl WriteCache<Active> {
     async fn put_cut_marker(
         &self,
         _hold: &crate::block::cut_hold::CutHold<'_>,
+        swept: glidefs_kernels::purge_plan::MarkersSwept,
         content_store: &ContentStore,
         owner: &str,
         sequence: u64,
     ) -> Result<(), CacheError> {
-        content_store.put_snapshot_owner(_hold, &self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
+        content_store.put_snapshot_owner(_hold, swept, &self.inner.export_name, self.snap_inc()?, owner, sequence).await?;
         Ok(())
     }
 
