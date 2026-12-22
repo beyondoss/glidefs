@@ -1035,6 +1035,10 @@ impl UblkServer {
 
     /// The scan for `name`'s device alone, while others are being added: recovers it onto `handler`, or reclaims it when there is none.
     pub(crate) async fn recover_quiesced_devices_of(&mut self, name: &str, handler: Option<Arc<BlockHandler>>) -> Recovered {
+        if self.halted.contains_key(name) {
+            let why = "a failed recovery still holds its parked device".to_string();
+            return Recovered { recovered: 0, parked: vec![(name.to_string(), why)] };
+        }
         self.scan_devices(Some(name), |_| handler.clone(), |_| false).await
     }
 
