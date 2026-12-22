@@ -338,6 +338,25 @@ fn writes_go_on_through_a_handoff() {
     }
 }
 
+/// The kernel holds what a guest asked and was not answered, and gives it to the successor (`UBLK_F_USER_RECOVERY_REISSUE`): a guest writing
+/// through a handoff is told of no failure.
+#[test]
+fn a_request_in_flight_over_a_handoff_is_answered_by_the_successor() {
+    for seed in 1..=8 {
+        let mut steps = vec![create()];
+        for k in 0..400u32 {
+            steps.push(
+                json!([if k == 0 { 10_000 } else { 5 }, {"Guest": [0, {"Write": {"page": 32 * k, "pages": PAGES, "fua": false, "fill": "Own"}}]}]),
+            );
+        }
+        steps.push(chaos(11_000, handoff()));
+        let h = history("handoff-reissue", seed, &steps).0;
+        assert_eq!(boots(&h), vec![1, 2], "seed {seed}: {h:?}");
+        let lost = (2..402u64).filter(|&w| answer(&h, w).is_none_or(|a| a.0 != "Ok")).count();
+        assert_eq!(lost, 0, "seed {seed}: {h:?}");
+    }
+}
+
 #[test]
 fn a_successor_that_dies_leaves_the_daemon_serving() {
     let mut cut = 0;

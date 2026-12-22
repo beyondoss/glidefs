@@ -140,6 +140,17 @@ pub enum Control {
     Promote { nth: u8, base: u8 },
     Resize { grow_pages: u32 },
     Purge,
+    /// instd dies for good, or its row is deleted: what it has unanswered on the volume (a create, a cut, a detach, a purge) is never asked again.
+    GiveUp,
+    /// The network keeps the `nth` request (0: the next) sent about the volume from here on: its caller hears nothing of it.
+    Hold {
+        nth: u8,
+    },
+    /// The network delivers the oldest request it keeps about the volume, late; with none kept, the one sent `back` requests before the newest,
+    /// a second time.
+    Deliver {
+        back: u8,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

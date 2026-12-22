@@ -43,7 +43,10 @@ impl Stage {
     /// Run a step whose every call succeeds.
     fn ok(&self, control: &Control, vol: Vol, op: Op) -> Vec<Request> {
         let calls = self.run(control, vol, op);
-        assert!(!calls.is_empty() && calls.iter().all(|(_, a)| a.as_ref().is_some_and(done)), "{op:?}: {calls:?}");
+        assert!(
+            !calls.is_empty() && calls.iter().all(|(_, a)| a.as_ref().is_some_and(|a| done(a) || matches!(a, Answer::Listed(_)))),
+            "{op:?}: {calls:?}"
+        );
         calls.into_iter().map(|c| c.0).collect()
     }
 
@@ -284,5 +287,107 @@ fn a_lost_answer_converges() {
         let calls = s.run(c, 0, Op::Takeover { to: 1, accept_loss: true });
         assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Attach, Rollback, Rollback, Attach]);
         assert_eq!(c.attached(0), Some(1));
+    });
+}
+
+/// Every request the step put on the wire, its own or one the network delivered for it, with its answer.
+fn delivered(s: &Stage, c: &Control, vol: Vol, op: Op) -> Calls {
+    let from = s.world.history.events().len();
+    s.run(c, vol, op);
+    let events = s.world.history.events().split_off(from);
+    let answer = |key| {
+        events.iter().find_map(|e| match &e.what {
+            What::Answer { step, call, answer } if (*step, *call) == key => Some(answer.clone()),
+            _ => None,
+        })
+    };
+    let calls = events.iter().filter_map(|e| match &e.what {
+        What::Control { step, call, request, .. } => Some((*request, answer((*step, *call)))),
+        _ => None,
+    });
+    calls.collect()
+}
+
+#[test]
+fn a_cut_the_network_kept_arrives_after_its_tag_closed() {
+    in_sim("a_cut_the_network_kept_arrives_after_its_tag_closed", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        s.run(c, 0, Op::Hold { nth: 0 });
+        s.parity(true);
+        let calls = s.run(c, 0, Op::Snapshot);
+        assert_eq!(calls, [(Snapshot, Some(Answer::TimedOut))]);
+        // The caller pays what it owes, then the cut arrives.
+        assert_eq!(s.ok(c, 0, Op::Drain), [CloseOwner, ListOwned, ListOwned, Drain]);
+        let calls = delivered(s, c, 0, Op::Deliver { back: 0 });
+        assert!(calls.len() == 1 && refused(&calls, Snapshot, "owner_closed"), "{calls:?}");
+        crate::check::judge(&s.world.history.events()).expect("no promise is broken");
+    });
+}
+
+#[test]
+fn a_request_arrives_a_second_time_and_after_later_ones() {
+    in_sim("a_request_arrives_a_second_time_and_after_later_ones", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        s.ok(c, 0, Op::Detach);
+        s.ok(c, 0, Op::Attach { on: 0 });
+        // The attach again, at once: the same placement.
+        let calls = delivered(s, c, 0, Op::Deliver { back: 0 });
+        assert_eq!(calls, [(Attach, Some(Answer::Ok))]);
+        // And again after the volume moved on: the fence refuses it.
+        s.ok(c, 0, Op::Detach);
+        s.ok(c, 0, Op::Attach { on: 1 });
+        // Behind: that attach, then the detach's drain, tag and delete.
+        let calls = delivered(s, c, 0, Op::Deliver { back: 4 });
+        // The writer mark is looked at before the token (`block/router.rs`, `attach_go_on`), so it names that.
+        assert!(refused(&calls, Attach, "cache_lost") || refused(&calls, Attach, "fenced"), "{calls:?}");
+        assert!(delivered(s, c, 1, Op::Deliver { back: 0 }).is_empty(), "nothing was ever sent of it");
+        crate::check::judge(&s.world.history.events()).expect("no promise is broken");
+    });
+}
+
+#[test]
+fn a_caller_that_is_gone_finishes_nothing() {
+    in_sim("a_caller_that_is_gone_finishes_nothing", |s, c| {
+        use Request::*;
+        lose(c, &[Create, Create]);
+        s.run(c, 0, Op::Create { on: 0 });
+        s.run(c, 0, Op::GiveUp);
+        assert!(c.live().is_empty());
+        assert!(s.run(c, 0, Op::Drain).is_empty() && s.run(c, 0, Op::Create { on: 0 }).is_empty(), "nothing is asked of it again");
+        // A cut it owes, and a detach that failed.
+        s.ok(c, 1, Op::Create { on: 0 });
+        s.parity(true);
+        lose(c, &[Snapshot]);
+        s.run(c, 1, Op::Snapshot);
+        s.run(c, 1, Op::GiveUp);
+        assert_eq!(s.ok(c, 1, Op::Drain), [Drain]);
+        lose(c, &[Detach]);
+        s.run(c, 1, Op::Detach);
+        s.run(c, 1, Op::GiveUp);
+        assert!(s.run(c, 1, Op::Detach).is_empty());
+        assert!(s.run(c, 2, Op::GiveUp).is_empty(), "nothing is unfinished");
+    });
+}
+
+#[test]
+fn a_restarted_instd_finishes_a_failed_detach_and_a_failed_abort_is_asked_again() {
+    in_sim("a_restarted_instd_finishes_a_failed_detach_and_a_failed_abort_is_asked_again", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        lose(c, &[Detach]);
+        s.run(c, 0, Op::Detach);
+        let node = s.world.node(0).expect("a node");
+        node.power_off(crate::history::DiskLeft::SyncedAtLeast);
+        std::sync::Arc::clone(&s.world.nodes[0]).power_on();
+        assert!(node.wait_up(IO_WITHIN));
+        let calls = s.run(c, 0, Op::Drain);
+        assert_eq!(calls.last().map(|c| c.0), Some(Detach), "{calls:?}");
+
+        // A create whose tag and purge both go unanswered: the purge is asked until it is answered, and the create never again.
+        lose(c, &[Snapshot, Purge]);
+        s.run(c, 2, Op::Create { on: 0 });
+        assert_eq!(s.ok(c, 2, Op::Drain), [Purge]);
     });
 }

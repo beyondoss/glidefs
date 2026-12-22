@@ -618,6 +618,12 @@ impl Rule for Progress {
             }
             What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
             What::Rotted { node, vol, .. } => self.rotted(*node, *vol),
+            What::Reissued { step, on } => {
+                if let Some(io) = self.ios.get_mut(step) {
+                    io.on = *on;
+                }
+            }
+            What::Late { .. } | What::Owner { .. } | What::GaveUp { .. } => {}
         }
         Ok(())
     }

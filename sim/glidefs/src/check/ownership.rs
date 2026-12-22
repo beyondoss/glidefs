@@ -265,6 +265,11 @@ impl Owner {
         served
     }
 
+    /// Whether a request sent at `sent` with `token` had to be refused: a newer token's attach was answered before it left.
+    pub fn below_the_fence(&self, token: Token, sent: Time) -> bool {
+        token < self.token && sent > self.token_at
+    }
+
     /// The detach was answered Ok. Says whether it was the holder's, and so published.
     pub fn detached(&mut self, call: Call, disk: Disk) -> bool {
         self.mark.answer(call, |ran| ran == Some(Ran::Did));

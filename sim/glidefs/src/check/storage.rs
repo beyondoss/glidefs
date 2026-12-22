@@ -25,6 +25,8 @@ pub struct Storage {
     /// The `Snapshot` and `DeleteSnapshot` calls in flight.
     calls: BTreeMap<(StepId, u32), Vol>,
     stale: BTreeSet<StepId>,
+    /// The calls the network delivers late or twice: no caller counts what they answer.
+    late: BTreeSet<(StepId, u32)>,
     /// The forks of a live volume that may have stopped half way, with their source.
     forks: BTreeMap<(StepId, u32), Vol>,
 }
@@ -35,10 +37,15 @@ impl Storage {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
+            What::Late { step, call } => {
+                self.late.insert((*step, *call));
+            }
             What::Control { step, call, vol, op, request, .. } => match (*request, *op) {
                 // A new name, or a new life of one: its sequences start again.
                 (Request::Create, _) => {
-                    self.vols.remove(vol);
+                    if !self.late.contains(&(*step, *call)) {
+                        self.vols.remove(vol);
+                    }
                     if let Control::Fork { from: Source::Volume(source), .. } = *op {
                         self.forks.insert((*step, *call), source);
                     }
@@ -61,7 +68,7 @@ impl Storage {
                 let Some(vol) = self.calls.remove(&key) else { return };
                 let v = self.vols.entry(vol).or_default();
                 match answer {
-                    Answer::Snapshot(seq) if !self.stale.contains(step) && !v.cut.contains(seq) => v.cut.push(*seq),
+                    Answer::Snapshot(seq) if !self.stale.contains(step) && !self.late.contains(&key) && !v.cut.contains(seq) => v.cut.push(*seq),
                     Answer::Ok => v.deleted.extend(v.unanswered.remove(&key)),
                     Answer::Refused { status: ..500, .. } => drop(v.unanswered.remove(&key)),
                     _ => {}

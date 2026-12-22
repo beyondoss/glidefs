@@ -328,6 +328,9 @@ fn control_text(op: Control) -> String {
         Control::Promote { nth, base } => format!("promote snapshot {nth} to base {base}"),
         Control::Resize { grow_pages } => format!("grow by {grow_pages} pages"),
         Control::Purge => "purge".into(),
+        Control::GiveUp => "the caller gives up".into(),
+        Control::Hold { nth } => format!("the network keeps a request ({nth} go first)"),
+        Control::Deliver { back } => format!("the network delivers a request again ({back} back)"),
     }
 }
 
@@ -453,6 +456,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                     Answer::Refused { status, code } => format!("refused {status} {code}"),
                     Answer::IoError(e) => format!("I/O error: {e}"),
                     Answer::TimedOut => "no answer by the deadline".into(),
+                    Answer::Listed(seqs) => format!("ok, listing sequences {seqs:?}"),
                 };
                 line(on, vol, Some(*step), format!("  -> {answer}   ({what})"))
             }
@@ -475,6 +479,10 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             }
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
+            What::Late { step, call } => line("", None, Some(*step), format!("call {call}: the network delivers it late or again")),
+            What::Owner { step, call, cut } => line("", None, Some(*step), format!("call {call}: the owner tag of step {cut}'s cut")),
+            What::GaveUp { step, vol } => line("", Some(*vol), Some(*step), "the caller gives up on what is unfinished".into()),
+            What::Reissued { step, on } => line("", None, Some(*step), format!("the device gives it to {on:?}")),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {
                 let disk = match disk {

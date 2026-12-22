@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 52] = [
+const SITUATIONS: [(&str, &str); 55] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -70,6 +70,10 @@ const SITUATIONS: [(&str, &str); 52] = [
     ("clock skewed", ""),
     ("store link failed", ""),
     ("no answer in time", ""),
+    // An untidy caller and guest.
+    ("request delivered late or twice", ""),
+    ("caller gave up", ""),
+    ("guest request given to a successor", "handoff"),
 ];
 
 /// The part a situation that never happened may be waiting for.
@@ -442,7 +446,15 @@ impl Seen {
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
             What::Settled => self.settled = true,
-            What::NotSimulated { .. } | What::Stale { .. } | What::Stored { .. } => {}
+            What::Late { .. } => self.hit("request delivered late or twice"),
+            What::GaveUp { .. } => self.hit("caller gave up"),
+            What::Reissued { step, on } => {
+                if let Some(io) = self.ios.get_mut(step) {
+                    io.0 = *on;
+                    self.hit("guest request given to a successor");
+                }
+            }
+            What::NotSimulated { .. } | What::Stale { .. } | What::Owner { .. } | What::Stored { .. } => {}
         }
     }
 }

@@ -2,6 +2,7 @@
 //! store whose histories must pass and whose broken variants must not.
 mod stories;
 mod store;
+mod untidy;
 
 use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};
 use crate::plan::{Control, Io, NodeId, StepId, Vol};
@@ -47,6 +48,7 @@ impl H {
             Control::Promote { .. } => Request::Promote,
             Control::Purge => Request::Purge,
             Control::RollbackLate => Request::Rollback,
+            Control::GiveUp | Control::Hold { .. } | Control::Deliver { .. } => unreachable!("no request of their own"),
         };
         self.request(node, vol, op, request, generation)
     }

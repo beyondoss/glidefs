@@ -40,6 +40,14 @@ pub enum What {
     Answer { step: StepId, call: u32, answer: Answer },
     /// What follows of this step is a replaced holder's doing ([`crate::plan::Act::Stale`]): the caller does not learn how it ends.
     Stale { step: StepId },
+    /// The call that follows is one the network delivers late, or a second time: no caller waits for its answer or acts on it.
+    Late { step: StepId, call: u32 },
+    /// The call names the owner tag of the capture's cut that step `cut` made.
+    Owner { step: StepId, call: u32, cut: StepId },
+    /// The caller will never finish what it has unanswered on the volume.
+    GaveUp { step: StepId, vol: Vol },
+    /// A handoff: the device keeps the guest's unanswered request of `step` and gives it to `on`, the successor.
+    Reissued { step: StepId, on: Boot },
     /// The step's target did not exist.
     Skipped { step: StepId },
     /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.
@@ -105,6 +113,8 @@ pub enum Answer {
     Pages(Vec<Page>),
     /// The snapshot's sequence.
     Snapshot(u64),
+    /// The sequences listed under an owner tag.
+    Listed(Vec<u64>),
     /// A detach that let go of a superseded export and says how many unpublished blocks went with it: done, and published nothing.
     Dropped(u64),
     /// A refusal with its status and the stable code before the colon (`cache_lost`, `superseded`, ...).

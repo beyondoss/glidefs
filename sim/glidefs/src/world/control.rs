@@ -7,7 +7,7 @@
 //!
 //! | Action | Requests | What an answer makes the caller do |
 //! |---|---|---|
-//! | Create, fork of a base (`G:2173`) | `PUT ?intent=create&who` `{size_gb, kind, ublk_queues, from?, tok}`; `POST /snapshot {tag: name}` | PUT 4xx: nothing was made. PUT 5xx or none: the record stays `Creating` and the same PUT is sent again (`volume/recovery.rs:138`). Tag refused: purge with no token (`volume/recovery.rs:336`), which GlideFS refuses of a stamped volume, so the create is sent again |
+//! | Create, fork of a base (`G:2173`) | `PUT ?intent=create&who` `{size_gb, kind, ublk_queues, from?, tok}`; `POST /snapshot {tag: name}` | PUT 4xx: nothing was made. PUT 5xx or none: the record stays `Creating` and the same PUT is sent again (`volume/recovery.rs:138`). Tag refused or unanswered: purge at the record's token (`volume/recovery.rs:353`, `abort_failed_fork`); until it is answered the record is `Aborting` |
 //! | Fork of a snapshot (`G:2552`, `M:1233`) | `PUT` with `from: snapshot:v@inc@seq`, no token; `POST /snapshot {tag}`; `DELETE ?ref`; then an attach | As above |
 //! | Fork of a volume (`G:1841`) | on the source's node: `PUT ?intent=create&from_pool&from_inc` with `from: volume:v`, class `instance`, no token; then an attach | As above |
 //! | `503 retry_later` on any PUT (`G:947`) | the same PUT, six times at most, after 1 s or more | Spent: a refused call |
@@ -27,6 +27,16 @@
 //! `volume/manager.rs:453`, and `:1075` for a device's new number). A daemon that restarts alone, by a crash, a stop or a handoff, is sent
 //! nothing: instd's units only start after it (`ansible/roles/compute/templates/instd.service.j2:17`), and its recovery leaves an `Attached`
 //! volume as it is (`volume/recovery.rs`, the last arm). The volume must be served from the daemon's own recovery.
+//!
+//! What instd and the network do when something goes unanswered, each a plan's step (`Hold`, `Deliver`, `GiveUp`):
+//!
+//! * A request arrives after its caller stopped waiting (instd's client has a timeout, `G:642`, and GlideFS a queue), or after later requests of
+//!   the volume were answered, and one already answered arrives a second time (instd replays a create, a detach or a purge it did not record).
+//! * instd dies for good, or the row is deleted: an unfinished create, cut, detach or purge is never asked again.
+//! * A failed detach is asked again later: by the next detach (`volume/manager.rs`, `detach`), or by a restarted instd's recovery.
+//!
+//! Left out, as neither does it: a request that changed on the way, one sent to another node than instd sent it to, and a request that was
+//! never sent.
 //!
 //! Left out: the `fsync` itself (there is no page cache here), and `GET`s that only fill instd's caches.
 use super::{Reply, World};
@@ -69,6 +79,30 @@ struct State {
     former: BTreeMap<Vol, Former>,
     /// The writer each volume's last `cache_lost` refusal named, as a rollback sends it back.
     refused: BTreeMap<Vol, String>,
+    /// The requests sent about each volume that the network can still deliver, oldest first, and no more than [`REMEMBERED`].
+    sent: BTreeMap<Vol, Vec<Sent>>,
+    /// How many more requests about a volume leave before the one the network keeps.
+    holding: BTreeMap<Vol, u8>,
+}
+
+/// More than any `Deliver` of a generated plan reaches back.
+const REMEMBERED: usize = 16;
+
+/// A request as it left the caller.
+#[derive(Clone)]
+struct Sent {
+    node: NodeId,
+    step: StepId,
+    call: u32,
+    op: plan::Control,
+    request: Request,
+    token: Token,
+    method: Method,
+    uri: String,
+    body: Vec<u8>,
+    within: Duration,
+    /// The network keeps it: it has not reached its node yet.
+    held: bool,
 }
 
 /// The holder a takeover replaced, with what it knew then.
@@ -95,6 +129,15 @@ pub(super) struct Volume {
     snapshots: Vec<Option<(u64, u64)>>,
     /// The owner tag of a capture's cut whose answer never came.
     owed: Option<String>,
+    /// How often `home`'s machine had restarted when the last detach began.
+    detached_after: u32,
+}
+
+impl Volume {
+    /// Whether the caller still has it, or means to.
+    fn exists(&self) -> bool {
+        !matches!(self.life, Life::Absent | Life::Purging | Life::Aborting { .. } | Life::Abandoned | Life::Retired)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -109,6 +152,13 @@ pub(super) enum Life {
     /// A detach is running or failed (`Detaching`, `Failed`): no guest, and the export may still be there.
     Detaching,
     Purging,
+    /// A create that failed whose child is still to be purged (`Aborting`).
+    Aborting {
+        on: NodeId,
+        token: Token,
+    },
+    /// The caller is gone, or its record: nothing is ever asked about the volume again.
+    Abandoned,
     /// instd after a fenced purge: the record is gone, but `export_refs` still names `{pool, inc}`.
     Retired,
 }
@@ -281,19 +331,26 @@ impl Control {
 
     /// The volumes that exist, as far as the caller knows.
     pub fn live(&self) -> Vec<Vol> {
-        self.state().vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging | Life::Retired)).map(|(vol, _)| *vol).collect()
+        self.state().vols.iter().filter(|(_, v)| v.exists()).map(|(vol, _)| *vol).collect()
     }
 
     /// Every snapshot not deleted and every base: what a fork can be made of besides a volume.
     pub fn copies(&self) -> Vec<Source> {
         let state = self.state();
-        let kept = state.vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging | Life::Retired));
+        let kept = state.vols.iter().filter(|(_, v)| v.exists());
         let snapshots = kept.flat_map(|(vol, v)| (0u8..).zip(&v.snapshots).filter(|(_, s)| s.is_some()).map(|(nth, _)| Source::Snapshot(*vol, nth)));
         snapshots.chain(state.bases.keys().map(|b| Source::Base(*b))).collect()
     }
 
     pub fn step(&self, world: &World, step: &plan::Step, vol: Vol, op: plan::Control) {
         let mut run = Run { world, step: step.id, vol, op, calls: 0 };
+        // The network's and the caller's own end: nothing of instd's sweep comes first.
+        match op {
+            plan::Control::Hold { nth } => return drop(self.state().holding.insert(vol, nth)),
+            plan::Control::Deliver { back } => return self.deliver(&mut run, back),
+            plan::Control::GiveUp => return self.give_up(&mut run),
+            _ => {}
+        }
         let mut v = self.volume(vol);
         self.resume(&mut run, &mut v);
         run.op = op;
@@ -302,6 +359,46 @@ impl Control {
         if run.calls == 0 {
             world.history.push(What::Skipped { step: step.id });
         }
+    }
+
+    /// instd dies for good, or the volume's row goes: every unfinished thing stays as it is.
+    fn give_up(&self, run: &mut Run) {
+        let mut v = self.volume(run.vol);
+        match v.life {
+            Life::Making(_) | Life::Aborting { .. } | Life::Purging | Life::Detaching => v.life = Life::Abandoned,
+            Life::Attached { .. } if v.owed.is_some() => v.owed = None,
+            _ => return run.world.history.push(What::Skipped { step: run.step }),
+        }
+        self.save(run.vol, &v);
+        run.world.history.push(What::GaveUp { step: run.step, vol: run.vol });
+    }
+
+    /// The network delivers a request again, or one it kept, on a connection of its own: a daemon that is up takes it, whatever became of the
+    /// caller. Nobody acts on the answer. The history names it by the step that sent it, so that the rules know what it was.
+    fn deliver(&self, run: &mut Run, back: u8) {
+        let found = {
+            let state = self.state();
+            let sent = state.sent.get(&run.vol).map_or(&[][..], Vec::as_slice);
+            let i = sent.iter().position(|s| s.held).or_else(|| sent.len().checked_sub(1 + usize::from(back)));
+            i.map(|i| (i, sent[i].clone()))
+        };
+        let Some((i, sent)) = found.filter(|(_, s)| run.up(s.node).is_some()) else {
+            return run.world.history.push(What::Skipped { step: run.step });
+        };
+        if let Some(s) = self.state().sent.get_mut(&run.vol).and_then(|all| all.get_mut(i)) {
+            s.held = false;
+        }
+        // No other call of that step has this number: a plan's step ids are its own.
+        let call = 1000 + run.step;
+        run.world.history.push(What::Late { step: sent.step, call });
+        self.send(run, &Sent { call, ..sent });
+    }
+
+    /// Nothing is kept back any more: what the network still holds is never delivered.
+    pub fn network_heals(&self) {
+        let mut state = self.state();
+        state.holding.clear();
+        state.sent.clear();
     }
 
     /// What instd's sweep does when nobody asks for anything: what [`Self::resume`] owes each volume, until it owes nothing or has tried enough.
@@ -338,6 +435,14 @@ impl Control {
             Life::Purging if run.up(v.home).is_some() => {
                 run.op = plan::Control::Purge;
                 self.purge(run, v);
+            }
+            Life::Aborting { on, token } if run.up(on).is_some() => self.abort(run, v, on, token),
+            // A restarted instd finishes a detach that failed (`volume/recovery.rs`, `DetachExport`).
+            Life::Detaching
+                if !matches!(run.op, plan::Control::Takeover { .. }) && run.up(v.home).is_some() && run.restarts(v.home) != v.detached_after =>
+            {
+                run.op = plan::Control::Detach;
+                self.detach(run, v, true);
             }
             // A takeover declares the node dead: nothing is asked of it first.
             Life::Attached { on, restarts } if !matches!(run.op, plan::Control::Takeover { .. }) && run.up(on).is_some() && run.restarts(on) != restarts => {
@@ -490,14 +595,61 @@ impl Control {
         lease
     }
 
-    /// Send one request and write down both ends of it.
+    /// Send one request and write down both ends of it, unless the network keeps it.
     #[allow(clippy::too_many_arguments)]
-    fn call(&self, run: &mut Run, node: NodeId, request: Request, token: Token, method: Method, uri: String, sent: Vec<u8>, within: Duration) -> Got {
-        let Some(on) = run.up(node) else { return Got::Lost };
-        let (step, call, vol, op) = (run.step, run.calls, run.vol, run.op);
+    fn call(&self, run: &mut Run, node: NodeId, request: Request, token: Token, method: Method, uri: String, body: Vec<u8>, within: Duration) -> Got {
+        if run.up(node).is_none() {
+            return Got::Lost;
+        }
+        let (step, call, op) = (run.step, run.calls, run.op);
         run.calls += 1;
-        run.world.history.push(What::Control { step, call, vol, on, op, request, token });
-        let reply = run.world.node(node).expect("it was up").http(method, uri, sent, within);
+        let held = {
+            let mut state = self.state();
+            match state.holding.get(&run.vol).copied() {
+                Some(0) => state.holding.remove(&run.vol).is_some(),
+                Some(n) => {
+                    state.holding.insert(run.vol, n - 1);
+                    false
+                }
+                None => false,
+            }
+        };
+        let sent = Sent { node, step, call, op, request, token, method, uri, body, within, held };
+        // Delivering a read again changes nothing.
+        if !matches!(request, Request::Get | Request::ListOwned) {
+            let mut state = self.state();
+            let all = state.sent.entry(run.vol).or_default();
+            all.push(sent.clone());
+            if all.len() > REMEMBERED {
+                all.remove(0);
+            }
+        }
+        if held {
+            self.record(run, &sent);
+            // The caller gives up.
+            std::thread::sleep(within.min(COMMAND));
+            run.world.history.push(What::Answer { step, call, answer: Answer::TimedOut });
+            return Got::Lost;
+        }
+        self.send(run, &sent)
+    }
+
+    fn record(&self, run: &Run, sent: &Sent) {
+        let Some(on) = run.up(sent.node) else { return };
+        let Sent { step, call, op, request, token, .. } = *sent;
+        run.world.history.push(What::Control { step, call, vol: run.vol, on, op, request, token });
+        // A capture's cut names its step in its tag (`Self::snapshot`).
+        let tag = |text: &str| text.split_once("cut-").and_then(|(_, t)| StepId::from_str_radix(t.get(..16)?, 16).ok());
+        if let Some(cut) = tag(&sent.uri).or_else(|| tag(&String::from_utf8_lossy(&sent.body))) {
+            run.world.history.push(What::Owner { step, call, cut });
+        }
+    }
+
+    /// Give a request to its node, which is up, and write down both ends of it.
+    fn send(&self, run: &Run, sent: &Sent) -> Got {
+        let Sent { node, step, call, request, .. } = *sent;
+        self.record(run, sent);
+        let reply = run.world.node(node).expect("it was up").http(sent.method.clone(), sent.uri.clone(), sent.body.clone(), sent.within);
         #[cfg(test)]
         let reply = self.lost(request, reply);
         let (answer, got) = match reply {
@@ -511,6 +663,7 @@ impl Control {
                         (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named: None })
                     }
                     Request::Snapshot => (Answer::Snapshot(v["sequence"].as_u64().expect("a snapshot has a sequence")), Got::Ok(v)),
+                    Request::ListOwned => (Answer::Listed(v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect()), Got::Ok(v)),
                     Request::Detach => (v["dropped_blocks"].as_u64().map_or(Answer::Ok, Answer::Dropped), Got::Ok(v)),
                     _ => (Answer::Ok, Got::Ok(v)),
                 }
@@ -604,16 +757,25 @@ impl Control {
                 _ => true,
             };
         if !done {
-            // `abort_failed_fork`: a purge with no token.
-            let uri = format!("{}&purge=true&generation=0&lease_revision=0", run.named("", v));
-            if self.call(run, on, Request::Purge, Token::default(), Method::DELETE, uri, vec![], COMMAND).ok() {
-                *v = Volume::default();
-            }
+            self.abort(run, v, on, token);
         } else if matches!(m.from, Origin::Snapshot(_)) {
             v.life = Life::Detached;
             self.place(run, v, on);
         } else {
             (v.life, v.token) = (Life::Attached { on, restarts }, token);
+        }
+    }
+
+    /// `abort_failed_fork`: a purge at the token the record holds, the one the create stamped. Unanswered, the record stays `Aborting` and the sweep
+    /// asks again; `(fenced)` is another holder's volume, and nothing of ours is left to remove.
+    fn abort(&self, run: &mut Run, v: &mut Volume, on: NodeId, token: Token) {
+        v.life = Life::Aborting { on, token };
+        let uri = format!("{}&purge=true&generation={}&lease_revision={}", run.named("", v), token.generation, token.lease);
+        let got = self.call(run, on, Request::Purge, token, Method::DELETE, uri, vec![], COMMAND);
+        if got.ok() {
+            *v = Volume::default();
+        } else if got.is("fenced") {
+            v.life = Life::Retired;
         }
     }
 
@@ -705,7 +867,7 @@ impl Control {
             _ => v.home,
         };
         // The VM is gone before the first request, and a detach that fails leaves the volume here.
-        (v.life, v.home) = (Life::Detaching, on);
+        (v.life, v.home, v.detached_after) = (Life::Detaching, on, run.restarts(on));
         self.save(run.vol, v);
         if self.release(run, v, on, keep) {
             v.life = Life::Detached;
