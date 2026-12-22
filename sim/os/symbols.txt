@@ -23,6 +23,21 @@ write : hooked
 time : hooked
 gettimeofday : hooked
 getentropy : hooked
+# facts of the machine: a run learns a simulated one's
+getpid : hooked
+sysconf : hooked
+fstat : hooked
+fstat64 : hooked
+fstatat64 : hooked
+lstat64 : hooked
+stat : hooked
+stat64 : hooked
+statx : hooked
+readdir : hooked
+readdir64 : hooked
+opendir : hooked
+fopen : hooked
+fopen64 : hooked
 # the file calls (`hooks_fs`)
 open : hooked
 open64 : hooked
@@ -139,8 +154,6 @@ environ : harmless the same environment in every run
 getenv : harmless the same environment in every run
 getauxval : harmless facts about the machine
 gnu_get_libc_version : harmless a constant
-sysconf : harmless facts about the machine; a run repeats on the machine it ran on
-getpid : harmless differs from run to run; GlideFS puts it in temporary names only, and two simulations must not share those
 pthread_self : harmless an address, the same in every run
 pthread_attr_destroy : harmless a struct of the caller's
 pthread_attr_getguardsize : harmless a struct of the caller's
@@ -198,21 +211,14 @@ socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command
 read : harmless a regular file or a non-blocking descriptor
 
-# files that only read: they change nothing a disk must record. Times and inode numbers are the real machine's and differ from run to run.
+# files that only read: they change nothing a disk must record, and name nothing of the machine's
 dirfd : harmless a file operation
 fdopendir : harmless a file operation
-fstat : harmless a file operation
-fstat64 : harmless a file operation
 getcwd : harmless the same in every run of one command
 lseek64 : harmless a file operation
-lstat64 : harmless a file operation
-opendir : harmless a file operation
 pread64 : harmless a file operation
-readdir64 : harmless a file operation
 readlink : harmless a file operation
 realpath : harmless a file operation
-stat64 : harmless a file operation
-statx : harmless a file operation
 
 # memory and strings, and the checked forms of them
 __memcpy_chk : harmless reads or writes the caller's memory
@@ -240,7 +246,7 @@ __fdelt_chk : harmless reads or writes the caller's memory
 gmtime_r : harmless reads or writes the caller's memory
 gai_strerror : harmless reads or writes the caller's memory
 
-# stdio. It reaches the kernel past the hooks: vendored C reads its configuration through it, and a write to a simulated disk would be caught at power loss
+# stdio, opened through `fopen` above. It reaches the kernel past the hooks: vendored C reads its configuration through it, and a write to a simulated disk would be caught at power loss
 __fprintf_chk : harmless buffered files and the standard streams
 __vfprintf_chk : harmless buffered files and the standard streams
 fclose : harmless buffered files and the standard streams
@@ -249,8 +255,6 @@ ferror : harmless buffered files and the standard streams
 fflush : harmless buffered files and the standard streams
 fgets : harmless buffered files and the standard streams
 fileno : harmless buffered files and the standard streams
-fopen : harmless buffered files and the standard streams
-fopen64 : harmless buffered files and the standard streams
 fputc : harmless buffered files and the standard streams
 fputs : harmless buffered files and the standard streams
 fread : harmless buffered files and the standard streams
@@ -303,9 +307,6 @@ makecontext : harmless switches stacks, not threads
 swapcontext : harmless switches stacks, not threads
 
 # files
-fstatat64 : harmless reads a file or its attributes
-stat : harmless reads a file or its attributes
-readdir : harmless reads a file or its attributes
 readv : harmless reads a file or its attributes
 
 # file attributes the disk does not model and nothing in a run reads back
@@ -333,5 +334,5 @@ rdseed in OPENSSL_ia32_rdseed_bytes : harmless as rdrand
 rustix backend : harmless the layer over libc under the others
 rustix weak : harmless looks up optional libc functions
 rustix path : harmless path arguments
-rustix fs : harmless file calls (foyer's free space, tempfile)
+rustix fs : harmless file calls through libc (foyer's free space, tempfile)
 rustix io : harmless error numbers

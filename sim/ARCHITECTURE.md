@@ -45,6 +45,13 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 * **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded
   subset of the unsynced ones (torn at 512 bytes), and a directory entry only if its directory was synced or the seed says it survived.
 
+**What a run may learn from the machine is simulated, constant or refused.** A leak here shows as two plays of one seed that differ, and only when the
+machine differs between them: the kernel's process number goes into a lockfile, so stories differed when the numbers gained a digit. So: a process
+number is its `Proc`'s; processors and memory are a fixed machine's; `/proc` and `/sys` are not there; file times are the run's first moment and
+inode numbers count from 1 in the order seen; free space is a disk's (all or none), and a full real filesystem ends the run; a story works in its own
+directory and calls it `.`, with an environment of its own. A new door is a new symbol, which `symbols.txt` must answer for: "harmless" means the
+same answer in every play, not merely that nothing blocks.
+
 Not explored: two threads interleaving between hooked calls (bare atomics are loom's job), the kernel block device, io_uring, a real network.
 One simulation per OS process, because killed threads and their memory are left behind.
 
