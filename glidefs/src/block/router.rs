@@ -12987,12 +12987,12 @@ mod tests {
         // margin later, reads that record and reaps it (`a_creating_head_first_seen_by_one_run_is_reaped_by_a_later_one` runs it through the file).
         let now = crate::cli::gc::now_ms();
         let mut state = crate::cli::gc::GcState::default();
-        let (reaped, failed, seen) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, now).await;
+        let (reaped, failed, seen) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, now, None).await;
         assert_eq!((reaped, failed), (0, 0), "a Creating head inside the margin may be a create still running");
         state.apply_delta(seen);
         assert!(store.keys().await.contains(&child_head_key()));
         let stale = now + glidefs_kernels::gc_liveness::CREATING_REAP_MS;
-        let (reaped, failed, _) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, stale).await;
+        let (reaped, failed, _) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, stale, None).await;
         assert_eq!((reaped, failed), (1, 0));
         assert_eq!(store.keys().await, before, "the stale child head is reclaimed");
     }

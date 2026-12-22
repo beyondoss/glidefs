@@ -242,7 +242,7 @@ pub fn info(s: Site) -> SiteInfo {
     match s {
         GcListChunks => s!("collector: LIST chunks/ (packs and markers, one listing), pages", GC, "let mut stream = content_store.object_store().list(Some(&chunks_prefix));"),
         GcScanAfter => s!("collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests)", GC, "while let Some(class) = scan_after(prev) {"),
-        GcListHeads => s!("collector: LIST the heads (the head register), the first class of a scan", GC, "let names = match heads.names().await {"),
+        GcListHeads => s!("collector: LIST the heads (the head register), the first class of a scan", GC, "let names = match names_of(&heads, known).await {"),
         GcGetHead => s!("collector: GET one listed head (a Creating child head is a root)", GC, "heads.read(&name).await.map_err(|e| anyhow::anyhow!(\"failed to read head {name}: {e}\"))?"),
         GcListSnapshots => s!("collector: LIST snapshots/, pages", GC, ".list(Some(&snap_prefix))"),
         GcGetSnapshot => s!("collector: GET one listed snapshot (16 wide, any order)", GC, "failed to fetch snapshot manifest {}"),

@@ -299,6 +299,12 @@ mut_creating_reaped_early = []
 mut_creating_seen_forgotten = []
 # The collector visits only the pools the object store lists: a pool whose heads are its only trace is never collected.
 mut_gc_pools_object_listing_only = []
+# A head listing waits for every pool, however long one works.
+mut_gc_listing_waits_for_every_pool = []
+# A head listing begun before a pool asked answers it.
+mut_gc_listing_reused = []
+mut_gc_pools_admitted_without_bound = []
+mut_gc_listing_grows_without_bound = []
 mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []

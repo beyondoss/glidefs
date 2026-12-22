@@ -89,6 +89,108 @@ pub fn scan_after(prev: Option<Class>) -> (r: Option<Class>)
     }
 }
 
+/// How long a pool waits for the pools still working before the head listing it asked for starts without them (ms): a third of the collector
+/// lease its claims stand under.
+pub const LISTING_WAIT_MS: u64 = 5 * 60 * 1000;
+
+/// Whether the `listing`th head listing of a run (from 1) may answer a pool that asked when `begun` had begun: only one that began after. An
+/// earlier one lacks the volumes created since the pool listed its packs and claimed, which would read as purged and lose their packs. Red under
+/// `mut_gc_listing_reused`.
+pub open spec fn listing_answers_spec(begun: u64, listing: u64) -> bool {
+    listing > begun || cfg!(feature = "mut_gc_listing_reused")
+}
+
+pub fn listing_answers(begun: u64, listing: u64) -> (r: bool)
+    ensures
+        r == listing_answers_spec(begun, listing),
+{
+    listing > begun || cfg!(feature = "mut_gc_listing_reused")
+}
+
+/// Safety: a listing answers only a pool that asked before it began. Liveness partner: the next listing to begin answers it.
+pub proof fn thm_a_listing_answers_only_a_pool_that_asked_before_it(begun: u64, listing: u64)
+    ensures
+        listing <= begun ==> !listing_answers_spec(begun, listing),
+        listing > begun ==> listing_answers_spec(begun, listing),
+{
+}
+
+/// Whether a run starts another pool: the listed keys its pools hold in memory are under its budget. A pool keeps what it listed while it waits
+/// for a head listing, so without a bound a run holds every pool's pack listing at once. Red under `mut_gc_pools_admitted_without_bound`.
+pub open spec fn admits_spec(held: usize, budget: usize) -> bool {
+    held < budget || cfg!(feature = "mut_gc_pools_admitted_without_bound")
+}
+
+pub fn admits(held: usize, budget: usize) -> (r: bool)
+    ensures
+        r == admits_spec(held, budget),
+{
+    held < budget || cfg!(feature = "mut_gc_pools_admitted_without_bound")
+}
+
+/// Bound: no pool starts at or over the budget. Liveness partner: a run that holds nothing starts one.
+pub proof fn thm_a_pool_starts_only_under_the_budget(held: usize, budget: usize)
+    ensures
+        held >= budget ==> !admits_spec(held, budget),
+        held == 0 && budget > 0 ==> admits_spec(held, budget),
+{
+}
+
+/// Whether a started pool may hold more listed keys: under the budget, or as the one pool let past it (`over_is_free`: no other pool has that
+/// place). So a pool larger than the budget is still collected, alone over it, and every other stops listing until room returns. Red under
+/// `mut_gc_listing_grows_without_bound`.
+pub open spec fn may_hold_spec(held: usize, budget: usize, is_over: bool, over_is_free: bool) -> bool {
+    held < budget || is_over || over_is_free || cfg!(feature = "mut_gc_listing_grows_without_bound")
+}
+
+pub fn may_hold(held: usize, budget: usize, is_over: bool, over_is_free: bool) -> (r: bool)
+    ensures
+        r == may_hold_spec(held, budget, is_over, over_is_free),
+{
+    held < budget || is_over || over_is_free || cfg!(feature = "mut_gc_listing_grows_without_bound")
+}
+
+/// Bound: at or over the budget only the one pool in that place grows. Liveness partner: that place is taken by whoever asks while it is free,
+/// so some pool can always finish.
+pub proof fn thm_only_one_pool_grows_past_the_budget(held: usize, budget: usize, is_over: bool, over_is_free: bool)
+    ensures
+        held >= budget && !is_over && !over_is_free ==> !may_hold_spec(held, budget, is_over, over_is_free),
+        over_is_free || is_over ==> may_hold_spec(held, budget, is_over, over_is_free),
+{
+}
+
+/// Whether the next head listing starts: a pool waits for it, and either every pool still running does and no other is about to start
+/// (`admitting`: one listing serves them all), or one has waited [`LISTING_WAIT_MS`]. Red under `mut_gc_listing_waits_for_every_pool` (a slow
+/// pool holds the others' claims past their lease).
+pub open spec fn listing_due_spec(live: usize, waiting: usize, waited_ms: u64, admitting: bool) -> bool {
+    waiting > 0 && ((waiting >= live && !admitting) || (waited_ms >= LISTING_WAIT_MS && !cfg!(feature = "mut_gc_listing_waits_for_every_pool")))
+}
+
+pub fn listing_due(live: usize, waiting: usize, waited_ms: u64, admitting: bool) -> (r: bool)
+    ensures
+        r == listing_due_spec(live, waiting, waited_ms, admitting),
+{
+    waiting > 0 && ((waiting >= live && !admitting) || (waited_ms >= LISTING_WAIT_MS && !cfg!(feature = "mut_gc_listing_waits_for_every_pool")))
+}
+
+/// Liveness (axiom: the runtime wakes a waiting pool at its bound): a waiting pool's listing starts once every pool waits and none is about to
+/// start, or at the bound.
+pub proof fn lemma_a_waiting_pool_is_listed_for(live: usize, waiting: usize, waited_ms: u64, admitting: bool)
+    requires
+        waiting > 0,
+        (waiting >= live && !admitting) || waited_ms >= LISTING_WAIT_MS,
+    ensures
+        listing_due_spec(live, waiting, waited_ms, admitting),
+{
+}
+
+/// No listing starts that another pool, about to ask, would need again before the bound; none starts with no pool waiting.
+pub proof fn thm_pools_still_working_are_waited_for(live: usize, waiting: usize, waited_ms: u64, admitting: bool)
+    ensures
+        waiting == 0 || ((waiting < live || admitting) && waited_ms < LISTING_WAIT_MS) ==> !listing_due_spec(live, waiting, waited_ms, admitting),
+{
+}
+
 /// The world of one pack and one pass. See the module doc for what each count is.
 pub struct St {
     pub started: bool,
