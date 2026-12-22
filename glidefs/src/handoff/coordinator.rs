@@ -282,7 +282,7 @@ impl HandoffCoordinator {
             Seed::Adopt => cache.seed_held_token(snap.generation, snap.lease_revision).map_err(|e| format!("its token could not be persisted: {e}")),
             Seed::Fenced => {
                 warn!(export = %snap.name, "handoff: a newer holder owns this volume; it is served fenced (writes refused)");
-                cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                cache.latch_fenced_by_newer_owner();
                 Ok(())
             }
             Seed::Refuse => Err(format!("its head's token {token} is below the predecessor's")),
@@ -604,14 +604,14 @@ impl HandoffCoordinator {
                     // Superseded before the handoff (another node attached since this node held it): nothing of it is reloaded or seized. It stays
                     // fenced until a re-attach or a detach closes it, and the takeover goes on for the rest.
                     Ok(Some(read)) if self.router.successor_superseded(&cache, *read.head())? => {
-                        cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                        cache.latch_fenced_by_newer_owner();
                         self.router.report_stranded(&snap.name, &cache);
                         continue;
                     }
                     // A newer holder took the volume since it was adopted: nothing is seized. The store's manifest is loaded and the export is served
                     // fenced, as a restart of a superseded node serves it; the takeover goes on for the rest.
                     Ok(Some(read)) if adopt_seed(read.head().tok, snap.generation, snap.lease_revision) == Seed::Fenced => {
-                        cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                        cache.latch_fenced_by_newer_owner();
                         self.router.report_stranded(&snap.name, &cache);
                         match crate::block::volume_manifest::VolumeManifest::deserialize(&read.body.manifest) {
                             Ok(new_vm) => (Fetch::Fetched, Some((new_vm, None))),
