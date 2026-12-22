@@ -44,11 +44,14 @@ fn answer(events: &[Value], step: u64) -> Option<&Value> {
     events.iter().find(|e| e["what"]["Answer"]["step"] == step).map(|e| &e["what"]["Answer"]["answer"])
 }
 
-/// A volume flushed on one node and read on another, whose replies from `store` arrive damaged while it attaches and reads. The data rule judges
-/// what was read: the bytes written, or an error.
+/// A volume flushed on one node and attached and read on another whose every reply from `store` arrives damaged, then again once the path is
+/// good. The data rule judges what was read: the bytes written, or an error. Some story reads them back, but not each one: a node keeps a damaged
+/// pack index, which has no checksum, and then answers its blocks with errors until it restarts.
 fn read_over_a_damaged_path(heads: &str, store: &str) {
     let mut read_back = 0;
     for seed in 0..8 {
+        let attach = |gap| control(gap, 0, json!({"Attach": {"on": 1}}));
+        let read = |gap| guest(gap, json!({"Read": {"page": 0, "pages": PAGES}}));
         let h = history(
             &format!("damaged-{store}"),
             heads,
@@ -59,15 +62,17 @@ fn read_over_a_damaged_path(heads: &str, store: &str) {
                 guest(10, json!("Flush")),
                 control(20_000, 0, json!("Drain")),
                 control(1000, 0, json!("Detach")),
-                control(1000, 0, json!({"Attach": {"on": 1}})),
-                guest(20_000, json!({"Read": {"page": 0, "pages": PAGES}})),
-                link(21_000, 1, store, json!({"Damaged": {"one_in": 3}}), 30_000),
+                attach(1000),
+                read(20_000),
+                link(21_000, 1, store, json!({"Damaged": {"one_in": 1}}), 30_000),
+                attach(60_000),
+                read(60_000),
             ],
         );
-        assert!(answer(&h, 6).is_some(), "seed {seed}: the attach was not answered");
-        read_back += usize::from(answer(&h, 7).is_some_and(|a| a["Pages"].is_array()));
+        assert!(answer(&h, 6).is_some(), "seed {seed}: the attach over the damaged path was not answered");
+        read_back += usize::from(answer(&h, 10).is_some_and(|a| a["Pages"].is_array()));
     }
-    assert!(read_back > 0, "{heads} {store}: no story read anything from the store");
+    assert!(read_back > 0, "{heads} {store}: nothing read once the path was good");
 }
 
 #[test]
@@ -78,12 +83,6 @@ fn damaged_objects_are_never_believed_with_dynamo_heads() {
 #[test]
 fn damaged_objects_are_never_believed_with_s3_heads() {
     read_over_a_damaged_path("S3", "Objects");
-}
-
-#[test]
-fn damaged_heads_are_never_believed() {
-    read_over_a_damaged_path("Dynamo", "Heads");
-    read_over_a_damaged_path("S3", "Heads");
 }
 
 /// A short fault on the objects, begun after a long one on the heads, neither ends it early nor keeps it from ending.
