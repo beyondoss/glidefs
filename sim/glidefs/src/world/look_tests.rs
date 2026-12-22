@@ -50,7 +50,7 @@ impl Stage {
     /// Lose `lost`, then judge the look's two halves by what they read, without fsck.
     fn look_without(&self, lost: &BTreeSet<String>) {
         assert!(!lost.is_empty(), "the story flushed a pack");
-        self.world.quiet();
+        let free = self.world.quiet(&self.plan);
         let store = self.world.cloud.truth().0;
         for key in lost {
             block_on(store.delete(&object_store::path::Path::from(key.as_str()))).expect("the true store answers");
@@ -63,7 +63,7 @@ impl Stage {
             read.iter().try_for_each(|e| progress.see(e))?;
             progress.end()
         };
-        let mut look = Look::new(&self.world, &self.plan);
+        let mut look = Look::new(&self.world, &self.plan, free);
         let worked = look.where_it_is();
         assert_eq!(judged(), Ok(()), "the node that wrote it still reads it");
         look.as_stored(&worked);
@@ -153,8 +153,8 @@ fn a_copy_the_look_makes_is_judged_as_one() {
         let own = s.write(1, 64);
         s.run(Act::Control(1, Op::Snapshot));
         let later = s.write(1, 8);
-        s.world.quiet();
-        s.world.look(&s.plan);
+        let free = s.world.quiet(&s.plan);
+        s.world.look(&s.plan, free);
         let mut history = s.world.history.events();
         assert_eq!(check::judge(&history), Ok(()));
         // The look's forks are numbered from the top. Its reads of the fork's snapshot are those that show the fork's own write.

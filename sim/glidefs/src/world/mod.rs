@@ -108,12 +108,12 @@ impl World {
 
     /// Make the world quiet, then look at what there is ([`look`]).
     fn settle(&self, plan: &Plan) {
-        self.quiet();
-        self.look(plan);
+        let step = self.quiet(plan);
+        self.look(plan, step);
     }
 
-    /// Heal everything, let owed work finish and collect the garbage.
-    fn quiet(&self) {
+    /// Heal everything, let owed work finish and collect the garbage. Returns the first step id still free.
+    fn quiet(&self, plan: &Plan) -> StepId {
         self.healed();
         self.cloud.heal();
         for n in &self.nodes {
@@ -123,8 +123,10 @@ impl World {
             n.wait_up(DEADLINE);
         }
         std::thread::sleep(RECOVERY);
+        let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
         gc::until_quiet(self, 0);
         self.history.push(What::Settled);
+        step
     }
 }
 

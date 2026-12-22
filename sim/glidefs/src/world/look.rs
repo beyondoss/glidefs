@@ -17,9 +17,9 @@ const LOOK_WRITE: u32 = 4;
 const BLOCK_PAGES: u32 = (NbdConfig::DEFAULT_BLOCK_SIZE / PAGE) as u32;
 
 impl World {
-    pub(super) fn look(&self, plan: &Plan) {
-        let mut look = Look::new(self, plan);
-        look.finish_creates();
+    /// `free`: the first step id the settle has not used.
+    pub(super) fn look(&self, plan: &Plan, free: StepId) {
+        let mut look = Look::new(self, plan, free);
         let worked = look.where_it_is();
         look.as_stored(&worked);
     }
@@ -32,8 +32,8 @@ struct Look<'a> {
 }
 
 impl<'a> Look<'a> {
-    fn new(world: &'a World, plan: &'a Plan) -> Look<'a> {
-        Look { world, plan, step: plan.steps.iter().map(|s| s.id).max().unwrap_or(0) }
+    fn new(world: &'a World, plan: &'a Plan, free: StepId) -> Look<'a> {
+        Look { world, plan, step: free - 1 }
     }
 
     /// What the store holds: every volume, snapshot and base is read on the spare. Then only the bases are left.
@@ -62,13 +62,6 @@ impl<'a> Look<'a> {
         if let Some(node) = self.world.node(node) {
             self.step += 1;
             self.world.guest(node, self.step, vol, io);
-        }
-    }
-
-    /// The caller finishes what it began before anything is taken down: an unfinished fork of a volume needs its source where it was.
-    fn finish_creates(&mut self) {
-        for vol in self.world.control.live() {
-            self.control(vol, Control::Drain);
         }
     }
 
