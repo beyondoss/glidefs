@@ -155,6 +155,7 @@ mut_store_config_unchecked = []
 mut_absent_block_reads_local = []
 # A block the pack index names, not in the clean cache, reads as zeros.
 mut_named_block_reads_zero = []
+mut_missing_index_passed_over = []
 
 # A delete leaves the markers of its sequence: `ContentStore::delete_snapshot` (router `test_deleting_a_snapshot_drops_its_owner_markers`).
 mut_delete_keeps_markers = []
