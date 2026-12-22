@@ -57,6 +57,16 @@ pub fn save_plan(prior: Prior, dry_run: bool, changed: bool, empty: bool) -> (w:
     }
 }
 
+/// A pool state object found by listing them: removed only if the run found no such pool (`If-Match` on the version listed, so one written since
+/// is left).
+pub fn listed_plan(pool_found: bool) -> (w: Write)
+    ensures
+        w == Write::Remove <==> !pool_found,
+        w == Write::Nothing <==> pool_found,
+{
+    if pool_found { Write::Nothing } else { Write::Remove }
+}
+
 /// What a stored dead mark says of the object under its key now: whether it is a mark of it, and whether it has aged the grace period.
 /// `of_this_object`: the mark was made of the object that stands there (its write time matches). A mark of an earlier object under the same key
 /// marks nothing and has no age.

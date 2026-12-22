@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::StreamExt;
-use glidefs_kernels::gc_state::{Prior, Write, save_plan};
+use glidefs_kernels::gc_state::{self, Prior, Write};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use tracing::{error, warn};
@@ -80,13 +80,18 @@ pub(super) async fn load(store: &Arc<dyn ObjectStore>, key: ObjectPath, stats: &
 /// Write what the run changed. A refused condition means another run saved first: this one's state is dropped, and the run says so.
 pub(super) async fn save(store: &Arc<dyn ObjectStore>, cond_delete: &Arc<dyn CondDelete>, held: Held, dry_run: bool, stats: &mut GcStats) {
     let Held { key, state, read, prior, e_tag } = held;
-    let plan = save_plan(prior, dry_run, state != read, state.is_empty());
+    let plan = gc_state::save_plan(prior, dry_run, state != read, state.is_empty());
     // Mutation `mut_gc_state_not_saved`: the state is not written back, so the next run starts with no memory of this one.
     if cfg!(feature = "mut_gc_state_not_saved") || plan == Write::Nothing {
         return;
     }
     if plan == Write::Remove {
-        match remove(cond_delete, &key, e_tag.as_deref()).await {
+        // `If-Match` on the version read; a store that gave none cannot be asked.
+        let removed = match e_tag.as_deref() {
+            Some(e_tag) => cond_delete.delete_if_match(&key, e_tag).await,
+            None => Err("the store gave no version".to_string()),
+        };
+        match removed {
             Ok(true) => {}
             Ok(false) => superseded(&key, stats),
             Err(e) => {
@@ -125,11 +130,6 @@ fn superseded(key: &ObjectPath, stats: &mut GcStats) {
     warn!(key = %key, "another run saved this state first: this run's is dropped");
 }
 
-async fn remove(cond_delete: &Arc<dyn CondDelete>, key: &ObjectPath, e_tag: Option<&str>) -> Result<bool, String> {
-    let e_tag = e_tag.ok_or_else(|| "the store gave no version".to_string())?;
-    cond_delete.delete_if_match(key, e_tag).await
-}
-
 /// Remove the state of the pools that are gone: those with a state object and not among `pools`, which must be every pool of the database.
 pub(super) async fn remove_gone_pools(
     store: &Arc<dyn ObjectStore>,
@@ -150,11 +150,16 @@ pub(super) async fn remove_gone_pools(
                 return;
             }
         };
-        if meta.location.filename().is_some_and(|pool| found.contains(pool)) {
+        let pool_found = meta.location.filename().is_some_and(|pool| found.contains(pool));
+        if gc_state::listed_plan(pool_found) != Write::Remove {
             continue;
         }
         // `false`: written since the listing (a run that found the pool again): left.
-        if let Err(e) = remove(cond_delete, &meta.location, meta.e_tag.as_deref()).await {
+        let removed = match meta.e_tag.as_deref() {
+            Some(e_tag) => cond_delete.delete_if_match(&meta.location, e_tag).await,
+            None => Err("the store gave no version".to_string()),
+        };
+        if let Err(e) = removed {
             stats.state_failures += 1;
             error!(key = %meta.location, error = %e, "the state of a pool that is gone could not be removed");
         }
