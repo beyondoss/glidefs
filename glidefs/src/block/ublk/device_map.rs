@@ -17,7 +17,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, watch};
 
 use glidefs_kernels::attempts::{Next, Site, next_try};
-use glidefs_kernels::device_map_kernel::{Load, SetAside, load_verdict, needs_write, written_after};
+use glidefs_kernels::device_map_kernel::{needs_write, written_after};
 
 /// Devices that could not be taken down after their map write failed at registration (`glidefs_ublk_unregister_failures_total`): each is leaked.
 pub static UNREGISTER_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -25,45 +25,14 @@ pub static UNREGISTER_FAILURES: AtomicU64 = AtomicU64::new(0);
 pub static GIVE_UPS: AtomicU64 = AtomicU64::new(0);
 /// Writes of the map that failed (each is retried with backoff; `glidefs_ublk_device_map_write_failures_total`).
 pub static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
-/// Startup files that existed and could not be used, set aside (`glidefs_ublk_device_map_quarantined_total`).
-pub static QUARANTINED: AtomicU64 = AtomicU64::new(0);
 /// Stray temporary files of a crashed run that could not be removed at startup (`glidefs_ublk_device_map_stray_tmp_failures_total`): each stays on disk.
 pub static STRAY_TMP_FAILURES: AtomicU64 = AtomicU64::new(0);
 
-/// The previous run's `{export → device id}`, read once at startup. An absent file is a first start. A file that exists and cannot be read
-/// or parsed is set aside as `<name>.corrupt` (so the next write cannot destroy the evidence), counted and logged at error, and the ids are
-/// re-derived: the map only states a preferred id, and the kernel assigns one when it is absent or taken, so the exports come up with new
-/// `/dev/ublkbN` numbers and nothing else is lost.
+/// The previous run's `{export → device id}`, read once at startup, after the sweep of a crashed write's temporaries
+/// (`local_record::read_device_map`: no file is an empty map, a damaged one is an error and stays).
 pub(crate) fn load(path: &Path) -> std::io::Result<HashMap<String, i32>> {
     remove_stray_tmps(path, &STRAY_TMP_FAILURES);
-    let (absent, parsed) = match std::fs::read_to_string(path) {
-        Ok(data) => (false, serde_json::from_str::<HashMap<String, i32>>(&data).map_err(|e| e.to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, Err(e.to_string())),
-        Err(e) => (false, Err(e.to_string())),
-    };
-    let verdict = load_verdict(absent, parsed.is_ok());
-    match verdict {
-        Load::Quarantine(aside) => {
-            QUARANTINED.fetch_add(1, Ordering::Relaxed);
-            set_aside(path, aside, &parsed.err().unwrap_or_default())?;
-            Ok(HashMap::new())
-        }
-        Load::Use => Ok(parsed.unwrap_or_default()),
-        // `Fresh`: no file.
-        Load::Fresh => Ok(HashMap::new()),
-    }
-}
-
-/// Performs the kernel's `Load::Quarantine` verdict: the unusable file is renamed to `<name>.corrupt`. Takes the go-ahead (`SetAside`, the payload of `Load::Quarantine`, built only inside `load_verdict`) as a parameter
-/// (a listed performer type), so only a caller the kernel sent here can rename; any other verdict leaves the file alone.
-fn set_aside(path: &Path, _go: SetAside, why: &str) -> std::io::Result<()> {
-    let aside = path.with_file_name(format!("{}.corrupt", file_name(path)));
-    // The evidence must survive: when it cannot be set aside the startup fails (the next write would destroy it).
-    std::fs::rename(path, &aside).inspect_err(|e| {
-        tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, rename_error = %e, "ublk device map unusable and could not be set aside: refusing to start over it");
-    })?;
-    tracing::error!(path = %path.display(), aside = %aside.display(), error = %why, "ublk device map unusable: set aside; exports take new device ids");
-    Ok(())
+    crate::block::local_record::read_device_map(path).map_err(std::io::Error::other)
 }
 
 fn file_name(path: &Path) -> &str {
@@ -294,7 +263,7 @@ pub(crate) fn note_failure(path: &Path, e: &std::io::Error) {
 /// data fsynced, renamed over the map, and the directory fsynced so the rename itself survives a crash. `Ok` only when all of it happened.
 pub(crate) fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<()> {
     let map: HashMap<&str, i32> = ids.iter().map(|(n, d)| (n.as_str(), *d)).collect();
-    let json = serde_json::to_vec(&map).map_err(std::io::Error::other)?;
+    let record = crate::block::local_record::seal(&serde_json::to_vec(&map).map_err(std::io::Error::other)?);
     static NONCE: AtomicU64 = AtomicU64::new(0);
     // Unique per writer and per write, so two writers on one cache dir never share a temporary file.
     // The kernel names it in the one shape the startup sweep reads (`tmp_class`), so a crash leaves a file the sweep removes.
@@ -304,7 +273,7 @@ pub(crate) fn write_file(path: &Path, ids: &[(String, i32)]) -> std::io::Result<
     let _held = InFlight(tmp.clone());
     let put = || -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&json)?;
+        f.write_all(&record)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
@@ -414,7 +383,7 @@ mod tests {
         assert!(waited.is_err(), "the flush resolved before its change was written");
         go.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), map.flush().wait()).await.expect("the flush resolves").expect("the write landed");
-        let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written = load(&path).unwrap();
         assert_eq!(written.len(), 3);
     }
 
@@ -441,7 +410,7 @@ mod tests {
         })
         .await
         .expect("every flush resolves");
-        let on_disk: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let on_disk = load(&path).unwrap();
         assert_eq!(on_disk.len(), 7, "the second write holds the newest snapshot");
         assert_eq!(started.load(Ordering::SeqCst), 2, "one write for the change in flight, one for everything that arrived meanwhile");
     }
@@ -459,7 +428,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), flush.wait()).await.expect("resolves").expect("the retry landed it");
         assert_eq!(calls.load(Ordering::SeqCst), 4, "three failures, then the write");
         assert!(WRITE_FAILURES.load(Ordering::Relaxed) >= before + 3, "failed writes are counted");
-        let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written = load(&path).unwrap();
         assert_eq!(written.len(), 3);
     }
 
@@ -485,7 +454,7 @@ mod tests {
         assert!(map.flush().wait().await.is_err());
         let c = map.record(ids(4));
         tokio::time::timeout(Duration::from_secs(10), c.wait()).await.expect("resolves").expect("the new change landed");
-        let written: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written = load(&path).unwrap();
         assert_eq!(written.len(), 4);
     }
 
@@ -517,33 +486,24 @@ mod tests {
         assert_eq!(tmps, 0, "no temporary file is left behind");
     }
 
-    /// `device_map_kernel::load_verdict`: an absent file is a first start; a map is used; a file that does not parse is set aside and
-    /// counted, never silently taken for an empty map (red under `mut_corrupt_is_fresh`: nothing is set aside or counted).
+    /// `device_map_kernel::load_verdict`: an absent file is a first start; a map is used; a file that does not check or parse fails the load and
+    /// stays, never taken for an empty map (red under `mut_corrupt_is_fresh` and `mut_damaged_record_accepted`).
     #[test]
-    fn a_corrupt_device_map_is_quarantined_not_taken_for_empty() {
+    fn a_corrupt_device_map_fails_the_load_not_taken_for_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ublk_devices.json");
         assert!(load(&path).unwrap().is_empty());
-        std::fs::write(&path, r#"{"a":1,"b":2}"#).unwrap();
+        write_file(&path, &[("a".to_string(), 1), ("b".to_string(), 2)]).unwrap();
         assert_eq!(load(&path).unwrap().len(), 2);
-        let q0 = QUARANTINED.load(Ordering::Relaxed);
-        std::fs::write(&path, r#"{"a":1,"b"#).unwrap(); // torn
-        assert!(load(&path).unwrap().is_empty());
-        assert!(QUARANTINED.load(Ordering::Relaxed) > q0, "a torn file is counted");
-        assert!(!path.exists(), "and set aside");
-        assert_eq!(std::fs::read_to_string(dir.path().join("ublk_devices.json.corrupt")).unwrap(), r#"{"a":1,"b"#);
-    }
-
-    /// The evidence is never destroyed: when the unusable file cannot be set aside, startup fails and the file stays.
-    #[test]
-    fn an_unusable_map_that_cannot_be_set_aside_fails_the_load_and_stays() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ublk_devices.json");
-        std::fs::write(&path, "torn{").unwrap();
-        std::fs::create_dir(dir.path().join("ublk_devices.json.corrupt")).unwrap();
-        std::fs::write(dir.path().join("ublk_devices.json.corrupt/x"), "y").unwrap();
-        assert!(load(&path).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "torn{");
+        let good = std::fs::read(&path).unwrap();
+        let mut flipped = good.clone();
+        flipped[2] ^= 1; // a name's first letter: still parses
+        for bad in [flipped, good[..good.len() - 1].to_vec(), Vec::new()] {
+            std::fs::write(&path, &bad).unwrap();
+            let e = load(&path).expect_err("refused");
+            assert!(e.to_string().contains("local_file_damaged:"), "{e}");
+            assert_eq!(std::fs::read(&path).unwrap(), bad, "the file stays as it is");
+        }
     }
 
     /// `mut_stray_tmp_failure_silent`: a stray temporary file that cannot be removed is counted, not left on disk unnoticed.

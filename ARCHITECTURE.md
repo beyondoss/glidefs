@@ -473,7 +473,7 @@ With ublk user recovery the guest is not reset when glidefs dies: it believes ev
 | in another boot, or the record or the boot id is absent or unreadable | what a durable marker covers | over what it kept | clear |
 | in this boot (or by a live handoff predecessor), and a sync failed in it | every intact record | none: the WAL is not rewritten, no marker, no `.meta` | set |
 
-The `.boot` file holds two boot ids (`/proc/sys/kernel/random/boot_id`, 36 bytes each): the boot the cache was last opened in, written after recovery (not synced: a power cut that takes it changes the boot too), and the boot a sync last failed in, written and synced by `LocalSync` before the failure is returned; if that write or sync fails the file is removed, so the next open is the second row, and nothing writes it again while the latch is set (`durability::record_is_dropped`, `record_open_due`). After a failed sync a WAL record that does not read back cannot be told from one the disk never got, so the open refuses (`Recover::Refuse`) until the machine restarts. The WAL holds no checksum of a block's data, so nothing can be verified or made durable again after a failed sync: a restart keeps the latch rather than guess.
+The `.boot` file holds two boot ids (`/proc/sys/kernel/random/boot_id`, 36 bytes each, each sealed with a CRC32C): the boot the cache was last opened in, written after recovery (not synced: a power cut that takes it changes the boot too), and the boot a sync last failed in, written and synced by `LocalSync` before the failure is returned; if that write or sync fails the file is removed, so the next open is the second row, and nothing writes it again while the latch is set (`durability::record_is_dropped`, `record_open_due`). After a failed sync a WAL record that does not read back cannot be told from one the disk never got, so the open refuses (`Recover::Refuse`) until the machine restarts. The WAL holds no checksum of a block's data, so nothing can be verified or made durable again after a failed sync: a restart keeps the latch rather than guess.
 
 The ordering the first row rests on: every write path (copy, zero-copy, zeroes, pre-image promotion) lands the data in the data file, then appends the record with one `write(2)`, then acknowledges (`write_order`, the `Landed` token). A kill between data and record, or inside an append, leaves a write that was never acknowledged (a short record is a torn tail).
 
@@ -834,9 +834,9 @@ Append-only on local SSD. Metadata only — block data lives in the cache file.
 [magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]   (36 bytes per record, CRC over the first 32)
 ```
 
-A WAL file has a version in its header (`GLWAL\0v2`, written when the file is created and kept by every truncate, which cuts to the header): `durability::wal_format` decides from the file's length and header. A file without it and with at least one byte is the previous release's (V1: 20-byte records `[block_index:u64][sequence:u64][crc32:u32]`, no header): it is read with that release's decoder and verdict, unchanged (a bad record is skipped, nothing counted), and rewritten as V2 by the first append (temp file, synced, renamed, descriptor swapped) or by the next truncate, or by recovery's own rewrite on a cold boot; a handoff successor replaying the previous release's predecessor therefore recovers too. A header that cannot be READ (an I/O error) fails the open (`Wal::probe_header_with`); it is never read as the previous release's format, whose rewrite would drop every record of a V2 file (`mut_wal_header_read_error_is_v1`). The rows below are stated for V2 records.
+A WAL file starts with the 8-byte header `GLWAL\0v2`, written when the file is created and kept by every truncate, which cuts to the header. A header that is not that one is refused and the file is left as it is; there is no older format (see **Local files say when they are damaged**). A header that cannot be READ (an I/O error) fails the open (`mut_wal_header_read_error_is_unwritten`).
 
-V2 records are 36 bytes: `[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]` (CRC over the first 32). `syncs_started` and `syncs_done` are the WAL syncs begun and completed when the record was appended (`Wal::append_batch` samples them under its read guard; `Wal::sync` counts itself as begun under the write guard, so no sync begins between a record's sample and its append), and `session` names the `Wal` open that appended it. Under E-fsync a record covered by a completed sync is intact, so a covered bad record exists only if that axiom fails; a power loss tears unsynced records anywhere in the unsynced tail, so a bad record is not refused for being in the middle. `durability::wal_record_verdict` refuses (counted in `wal::CORRUPT_RECORDS`) exactly when the witness shows a completed WAL sync covered the bad record, i.e. a later intact record of the session of the first intact record after it has `syncs_done` greater than that record's `syncs_started` (more syncs completed than had started, so one began after the bad record was appended: `lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`). Every other bad record, short or failing its CRC, is dropped and counted (`recovery_warnings`, the Tally's `torn_tails`), and the intact records after it are kept. A bad record's own counters are never read. A read error other than a short record aborts the open.
+Records are 36 bytes: `[magic:u32][session:u32][block_index:u64][sequence:u64][syncs_started:u32][syncs_done:u32][crc32:u32]` (CRC over the first 32). `syncs_started` and `syncs_done` are the WAL syncs begun and completed when the record was appended (`Wal::append_batch` samples them under its read guard; `Wal::sync` counts itself as begun under the write guard, so no sync begins between a record's sample and its append), and `session` names the `Wal` open that appended it. Under E-fsync a record covered by a completed sync is intact, so a covered bad record exists only if that axiom fails; a power loss tears unsynced records anywhere in the unsynced tail, so a bad record is not refused for being in the middle. `durability::wal_record_verdict` refuses (counted in `wal::CORRUPT_RECORDS`) exactly when the witness shows a completed WAL sync covered the bad record, i.e. a later intact record of the session of the first intact record after it has `syncs_done` greater than that record's `syncs_started` (more syncs completed than had started, so one began after the bad record was appended: `lemma_a_sync_completed_by_a_later_record_started_after_an_earlier_one`). Every other bad record, short or failing its CRC, is dropped and counted (`recovery_warnings`, the Tally's `torn_tails`), and the intact records after it are kept. That is the rule after a power loss, or while a predecessor is still appending. When the WAL is whole (no power loss since it was written and nothing else appending: the second restart row, or a takeover's replay) a complete record that fails its CRC is damage whatever witnesses it, and the open refuses (`mut_same_boot_bad_record_torn`); a short record is still a torn tail. A bad record's own counters are never read. A read error other than a short record aborts the open.
 
 - A writer marks its block DIRTY *before* it takes a sequence number (`write.rs`), so every entry with `seq <= s` belongs to a block that is DIRTY in any snapshot taken after `s` was read.
 - `save_block_states` reads `s = sequence.current()` *before* serializing the state map and persists that `s` as `max_sequence`. Reading it afterwards persisted a sequence newer than the state, and `Wal::replay(min_sequence)` then dropped the entry of a block dirtied in between.
@@ -1026,8 +1026,9 @@ Every layer has a verification mechanism. The goal: corruption is detected befor
 | Clean cache (Foyer) | Cached blocks on SSD/memory | BLAKE3-128 | Background scrubber | Evict from cache → re-fetch from S3 |
 | VolumeManifest | Chunk pack list root | CRC32 trailer | On deserialization | Reject manifest |
 | GLPK pack footer | Block index + trailer | BLAKE3-128 in the footer | Every index read from S3 (`parse_pack_index`) | Read again, then refused |
-| WAL entries | Per-entry metadata | CRC32 trailer | On replay (crash recovery) | Stop replay, discard torn tail |
-| Block state metadata (.meta) | Per-block state + sequence | CRC32 trailer | On load (open/recovery) | Reject file (`InvalidMetadata`) |
+| WAL header | Format | exact bytes | Open and replay | Refuse (**Local files say when they are damaged**) |
+| WAL entries | Per-entry metadata | CRC32 trailer | On replay (crash recovery) | Torn tail dropped and counted, or refused when damage is the only explanation |
+| `.meta`, `.token`, `.rotation`, `.attach`, `.pool`, `.boot`, `.node-holder`, device maps | What an open decides from | CRC32C trailer | Every read | Refuse, typed and counted (below) |
 | Dirty blocks (SSD) | Block data between write and flush | CRC32 in `SparseCrcMap` | Flush time: before BLAKE3 computation | Skip block (stays dirty), do NOT launder to S3 |
 
 ### Dirty Block CRC32
@@ -1039,13 +1040,34 @@ CRC32 is stored in `crc_map: SparseCrcMap` on `CacheInner` — a lock-free two-l
 
 (`write_cache/flush.rs:compute_dirty_crc32s`, `write_cache/flush.rs:compute_flush_batch`)
 
+### Local files say when they are damaged
+
+Every small file GlideFS writes for itself carries a CRC32C and is checked before it decides anything (`block/local_record.rs`, verdicts in `kernels/src/local_record.rs`). Absent and damaged are two answers: a damaged file is never read as absent, as never written, or as an older format. A file replaced by rename is read only when it has its length and checks. A record written in place (the WAL header, the rotation boundary, a `.boot` slot) that is short or all zeros is one a crash left unwritten (assumption: a record inside one 512-byte sector is written whole or not at all). Each refusal is logged with its path and counted in `glidefs_local_file_damaged_total`, and names itself `local_file_damaged:`.
+
+| damaged file | what happens | way out |
+|---|---|---|
+| `.wal` (header, or a record of a whole WAL), `.meta`, `.token`, `.rotation`, `.attach`, `.boot` | The head's writer mark decides (`damaged_open`). No mark and no predecessor: the store holds every write, the export's local files are removed and it is read from the store. Otherwise nothing is touched and the answer is `409 cache_lost:` | `POST /api/exports/{name}/rollback` with the `mark` and `since` the answer names, then attach |
+| `.pool` | The volume is withheld | An attach names the pool and writes it again |
+| `.node-holder` | The volume is withheld; the node does not guess who it is | An attach names the holder and writes it again |
+| `ublk_devices.json`, `nbd_devices.json` | The boot fails: the set of exports it names is unknown. The file stays | Move it aside, start, attach each volume again |
+
+**Upgrade.** Files written before this rule carry no CRC and read as damaged. Drain and detach every volume and remove the device maps before rolling it out; a live handoff from an older release is not supported.
+
 ### What Is NOT Verified
 
 | Gap | Why Acceptable |
 |-----|---------------|
+| Local data blocks across a restart (accepted risk) | The CRC map is in memory: a flipped bit in the cache or flushing file while glidefs is down is read and uploaded as written, and a flush after the restart cannot notice it. Reading every block at open, or persisting a checksum per write, is the cost of closing it. |
+| The last FLUSH of the WAL after a power loss | Its records and marker have no later witness, so a flipped bit in them reads like a torn tail and is dropped. A second witness costs one more fsynced write per FLUSH. |
 | Dirty block reads (guest reads dirty data from SSD) | Read path returns raw pread data — no checksum. Checkpoint runs every ~5s; the window is small. |
 | SSD data file between flush cycles | Once a block is flushed, it's evicted from SSD (NOT_PRESENT). Reads go through CleanCache or S3. Only dirty blocks (not yet flushed) are on SSD. |
 | PackIndexCache SSD files | Derived data — rebuildable from S3 pack objects. Foyer corruption falls back to S3 on cache miss. |
+
+An append that ends short (a full disk or a quota between two pages) leaves part of a record, and later appends, by this process or a
+handoff successor, land behind it, off the record grid. Replay passes over less than one record to the next intact one
+(`durability::wal_step`), so every acknowledged record is read; the append path is unchanged. A previous release's records (an 8-byte `.rotation`, a 36-byte `.boot`, a WAL
+with no header) read as damaged, never as unwritten. The deferred-cleanup journal (`owed/`) is sealed like the rest: an entry that does not
+check is counted and left for an operator, and nothing is purged on its word.
 
 ## CLI Commands
 

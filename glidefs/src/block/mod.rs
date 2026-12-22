@@ -25,6 +25,7 @@ pub mod registry;
 pub mod scrubber;
 
 pub(crate) mod local_tmp;
+pub mod local_record;
 pub mod local_sync;
 pub mod metrics;
 pub mod owed;

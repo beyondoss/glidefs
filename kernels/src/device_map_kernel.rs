@@ -9,7 +9,7 @@
 //! * [`written_after`]: the last-written change number after a write attempt of snapshot `rev`: `rev` when the write landed (data, fsync, rename,
 //!   directory fsync all succeeded), unchanged when it failed, so a failed write marks nothing written and `needs_write` stays true: the writer retries.
 //! * [`load_verdict`]: what startup does with the previous run's file: an absent file is a fresh start, a file that parses is used, and anything else
-//!   (unreadable, torn, not a map) is quarantined loudly, never taken for an empty map.
+//!   (unreadable, damaged, not a map) refuses the boot, never taken for an empty map.
 //!
 //! Theorems (the row's whole text, no bound on the counters):
 //! * [`thm_a_flush_resolves_only_when_a_write_covers_its_change`]: `covered(written, rev)` implies the written snapshot holds change `rev`
@@ -20,7 +20,7 @@
 //! * [`thm_a_failed_write_covers_nothing_and_is_retried`]: a failed write leaves `written` as it was, so no change is newly `covered` and `needs_write`
 //!   stays true for every change not yet covered; liveness: a write that lands covers its snapshot and every change before it.
 //! * [`thm_only_an_absent_file_is_fresh_and_only_a_parsed_one_is_used`]: `load_verdict` is `Fresh` only when the file is absent, `Use` only when it parsed,
-//!   `Quarantine` for every other file; liveness: absent is `Fresh`, parsed is `Use`.
+//!   `Refuse` for every other file; liveness: absent is `Fresh`, parsed is `Use`.
 //! * [`thm_a_sweep_never_removes_a_file_a_live_write_holds`]: `is_stray` is false whenever a write of this process holds the file or another live
 //!   process owns it, and true only for the map's own temporary name. It decides over three facts the shell reads (name shape, a pid probe, the
 //!   in-process registry); it does not prove the probe or the registry true (shell code, tested in `device_map::tests`), and a reused pid keeps a file.
@@ -33,7 +33,7 @@
 //! `device_map::tests::a_change_that_arrives_during_a_write_is_written_too`),
 //! `mut_failed_write_marked_written` (a failed write advances `written`: `tests/device_kernels.rs::dm3_...`,
 //! `device_map::tests::a_failed_write_is_retried_and_the_map_lands`), `mut_tmp_own_pid_is_live` / `mut_tmp_owner_probe_ignored` (the class-level sweep decision `tmp_sweeps`: an earlier write of this process leaves a file kept forever, or a live other process loses its file: `tests/device_kernels.rs::dm7_...`), a live other process's write, loses its file: `device_map::tests::a_sweep_leaves_the_tmp_file_*`), `mut_nbd_shutdown_forgives_map_removal`, `mut_nbd_map_removed_unseen` (the map is licensed though the stat found nothing there: `tests/device_kernels.rs`), `mut_nbd_map_removed_with_devices_up` (the map goes though a device may still be connected: `tests/device_kernels.rs`, `nbd::tests::an_nbd_shutdown_keeps_the_map_of_a_device_that_may_be_up`), `mut_corrupt_is_fresh` (a file that does not parse is taken for no file:
-//! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_is_quarantined_not_taken_for_empty`).
+//! `tests/device_kernels.rs::dm4_...`, `device_map::tests::a_corrupt_device_map_fails_the_load_not_taken_for_empty`).
 
 use vstd::prelude::*;
 
@@ -123,19 +123,19 @@ pub fn written_after(written: u64, rev: u64, ok: bool) -> (r: u64)
     rev
 }
 
-/// What startup does with the file the previous run left. `Quarantine` carries the go-ahead to set the file aside: the verdict IS the licence, so
-/// no value of it exists unless [`load_verdict`] read the file as unusable (it is not `Clone` or `Copy`: one verdict licenses one rename).
+/// What startup does with the file the previous run left.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Load {
     /// No file: a first start, nothing to recover.
     Fresh,
-    /// The file parsed: its ids are preferred.
+    /// The file checked and parsed: its names are this node's exports, its ids are preferred.
     Use,
-    /// A file exists and cannot be used: set aside, counted and logged at error; the ids are re-derived (the kernel assigns them).
-    Quarantine(SetAside),
+    /// A file exists and cannot be used (a read error, a failed check, not a map): the boot fails, naming it, and leaves it where it is. Which
+    /// exports the node serves is unknown, which is not the same as none.
+    Refuse,
 }
 
-/// `absent`: opening the file said it does not exist; `parsed`: its bytes read and parsed as a map.
+/// `absent`: opening the file said it does not exist; `parsed`: its bytes read, checked and parsed as a map.
 #[cfg(not(feature = "mut_corrupt_is_fresh"))]
 pub fn load_verdict(absent: bool, parsed: bool) -> (r: Load)
     ensures
@@ -146,7 +146,7 @@ pub fn load_verdict(absent: bool, parsed: bool) -> (r: Load)
     } else if parsed {
         Load::Use
     } else {
-        Load::Quarantine(SetAside { seal: () })
+        Load::Refuse
     }
 }
 
@@ -164,14 +164,7 @@ pub fn load_verdict(absent: bool, parsed: bool) -> (r: Load)
 }
 
 pub closed spec fn load_verdict_spec(absent: bool, parsed: bool) -> Load {
-    if absent { Load::Fresh } else if parsed { Load::Use } else { Load::Quarantine(SetAside { seal: () }) }
-}
-
-/// The go-ahead to set an unusable map aside: built only inside [`load_verdict`], as the payload of `Load::Quarantine` (no `Clone`, no `Copy`, no
-/// constructor outside this file).
-#[derive(PartialEq, Eq, Debug)]
-pub struct SetAside {
-    seal: (),
+    if absent { Load::Fresh } else if parsed { Load::Use } else { Load::Refuse }
 }
 
 /// Whether a directory entry is a stray temporary file of the map, to remove at startup. `shaped`: it has the map's temporary name
@@ -627,7 +620,7 @@ pub proof fn thm_only_an_absent_file_is_fresh_and_only_a_parsed_one_is_used(abse
     ensures
         (load_verdict_spec(absent, parsed) == Load::Fresh) <==> absent,
         (load_verdict_spec(absent, parsed) == Load::Use) <==> (!absent && parsed),
-        (load_verdict_spec(absent, parsed) is Quarantine) <==> (!absent && !parsed),
+        (load_verdict_spec(absent, parsed) == Load::Refuse) <==> (!absent && !parsed),
 {
 }
 

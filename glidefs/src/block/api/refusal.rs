@@ -97,6 +97,8 @@ fn cache_answer(e: &RouterError, c: &CacheError) -> Answer {
         // The head was written under the cut: nothing is acknowledged, and the request repeated cuts again.
         C::CutRefused { .. } => RetryLater(format!("retry_later: {c}")),
         C::OwnerClosed(_) => conflict(c.to_string()),
+        // A damaged local file does not check again: the message names the way out.
+        C::LocalDamaged { .. } => conflict(c.to_string()),
         // `refusal` answers it with the mark and version a rollback names.
         C::CacheLost { .. } => conflict(e.to_string()),
         C::Fenced { .. } | C::Io(_) | C::NotReady | C::HandoffInProgress | C::ShuttingDown | C::OwnedCutExpired | C::CutNotCommitted
