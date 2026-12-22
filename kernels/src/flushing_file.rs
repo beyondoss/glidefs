@@ -159,6 +159,26 @@ pub fn close_rotated(v: Unlink) -> (r: bool)
     matches!(v, Unlink::Unlink)
 }
 
+pub open spec fn rotation_stuck_spec(sync_failed: bool, v: Unlink) -> bool {
+    sync_failed && v != Unlink::Unlink && !cfg!(feature = "mut_stuck_drain_retries")
+}
+
+/// Whether no later pass can ever retire a flushing file whose verdict is `v`, so a pass it blocked is not one to retry. The row's text: after a
+/// failed local sync no checkpoint lands and no sync succeeds (`durability::SyncLatch`), so a file that is kept is kept until the cache is
+/// opened again: an eviction never reaches the `.meta`, a copy is never synced, and a stranded block, whose copy back ends in a sync, is never
+/// given back.
+/// Liveness partner (completeness): with no failed sync, or with a file that only has to be unlinked (the unlink is tried again), a drain goes on.
+pub fn rotation_stuck(sync_failed: bool, v: Unlink) -> (r: bool)
+    ensures
+        r == rotation_stuck_spec(sync_failed, v),
+        r <==> sync_failed && v != Unlink::Unlink,
+{
+    if cfg!(feature = "mut_stuck_drain_retries") {
+        return false;
+    }
+    sync_failed && !matches!(v, Unlink::Unlink)
+}
+
 /// F-liveness (stranded), under FA-flushing-file-readable (a readable flushing file is eventually read: each flush cycle reopens the file and
 /// retries the copy; the rank is the number of blocks SYNCING, which each successful copy lowers by one): once the stranded blocks are given back,
 /// every eviction is checkpointed and every copy synced, the file is unlinked.

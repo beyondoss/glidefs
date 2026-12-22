@@ -1972,13 +1972,6 @@ async fn probe_foyer_insert_get_visibility() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].chunk_offset, 0);
     assert_eq!(got[0].comp_length, 200);
-
-    // Also verify lookup_block works.
-    let lookup = pic.lookup_block(pack_id, 0).await;
-    assert!(
-        lookup.is_some(),
-        "foyer lookup_block should find just-inserted entry"
-    );
 }
 
 /// Exercise every state transition in a single block's lifecycle:

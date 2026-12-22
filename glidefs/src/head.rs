@@ -601,7 +601,8 @@ pub enum Created {
     Created(HeadHandle, Wrote),
     /// A head is stored (a create-only refusal): nothing changed. The kernel's create step decides what that means (K4).
     Exists(Box<Read>),
-    /// The create did not apply: the key was removed while it was in flight and is absent now (S3's create-only 409).
+    /// The create did not apply and the name is absent now: it was removed while the create was in flight (S3's create-only 409), or the
+    /// write got no answer and did not land.
     DeletedConcurrently,
 }
 

@@ -383,6 +383,12 @@ impl WriteCache<Active> {
         self.inner.local_sync.failed()
     }
 
+    /// Whether a flushing file is on disk that no pass of this cache can retire (`flushing_file::rotation_stuck`).
+    pub(crate) fn rotation_stuck(&self) -> bool {
+        self.inner.config.flushing_path().exists()
+            && glidefs_kernels::flushing_file::rotation_stuck(self.local_sync_failed(), self.flushing_file_verdict())
+    }
+
     /// Test seam: the next sync of `of` fails with EIO.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_next_sync(&self, of: SyncOf) {
@@ -719,8 +725,21 @@ impl WriteCache<Active> {
         }
         let (gen_, lease) = self.held_token();
         let held = crate::block::fence::compose_token(gen_, lease);
-        let slot = (*self.inner.pack_slot.lock()).ok_or(CacheError::NoPackSlot)?;
+        let slot = self.pack_slot()?;
         slot.name(&self.inner.export_name, held, cid).ok_or(CacheError::NoPackSlot)
+    }
+
+    /// The slot this writer names its packs and keys its snapshots by. The one place its absence is answered.
+    fn pack_slot(&self) -> Result<crate::block::pack_ref::PackSlot, CacheError> {
+        (*self.inner.pack_slot.lock()).ok_or_else(|| self.unheld(CacheError::NoPackSlot))
+    }
+
+    /// The refusal of a writer that holds no head (`manifest_publish::unheld_is_fenced`): a latched one is refused as fenced, else `absent`.
+    fn unheld(&self, absent: CacheError) -> CacheError {
+        if !glidefs_kernels::manifest_publish::unheld_is_fenced(self.inner.fenced.load(std::sync::atomic::Ordering::Acquire)) {
+            return absent;
+        }
+        CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0, newer_owner: self.newer_owner_seen() }
     }
 
     /// A handoff successor adopts the token the predecessor held (carried by `ExportSnapshot`).
@@ -804,14 +823,6 @@ impl WriteCache<Active> {
         let (generation, lease_revision) = self.held_token();
         let held = crate::block::fence::compose_token(generation, lease_revision);
         handle.holds(held).await.map_err(|e| self.publish_error(e.into()))
-    }
-
-    /// The refusal of a writer that holds no head: one fenced at its attach is refused as a fenced writer is, not as one that forgot to attach.
-    fn unheld(&self, absent: CacheError) -> CacheError {
-        if !self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
-            return absent;
-        }
-        CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0, newer_owner: self.newer_owner_seen() }
     }
 
     /// The cut's final commit (`W-cut`, DESIGN-v5.1 s7.1): a commit of the live manifest that sets `cut_hw`, made even when no block is dirty
@@ -2716,7 +2727,12 @@ impl WriteCache<Active> {
         let hold = _flush_guard.hold();
         let (stats, _seq_cutpoint) = self
             .flush_until_no_skips(&hold, content_store, pack_index_cache, volume_manifest, PUBLISH_FLUSH_PASSES)
-            .await?;
+            .await
+            // A pass the flushing file stopped for good says so: a drain ends on it (`detach_handoff::drain_err`).
+            .map_err(|e| match e {
+                CacheError::FlushBlocked | CacheError::FlushStranded { .. } if self.rotation_stuck() => CacheError::FlushStuck,
+                e => e,
+            })?;
         if stats.packs_uploaded == 0 {
             // No packs uploaded → atomic flush skipped its internal sync.
             // Push the manifest unconditionally so the export is
@@ -2993,7 +3009,7 @@ impl WriteCache<Active> {
 
     /// The incarnation a snapshot's keys carry (T3.2): the pack slot's, set when the head is read or created.
     pub(crate) fn snap_inc(&self) -> Result<u128, CacheError> {
-        (*self.inner.pack_slot.lock()).map(|s| s.inc).ok_or(CacheError::NoPackSlot)
+        self.pack_slot().map(|s| s.inc)
     }
 
     /// Close an owner tag. Takes the flush lock, so every cut of the tag ahead of it has landed (and is listed) and every one behind it is
@@ -3078,7 +3094,7 @@ impl WriteCache<Active> {
             Verdict::Commit
         } else {
             let bytes = content_store.get_snapshot(name, inc, sequence).await?.ok_or(CacheError::CutPlanProtocol)?;
-            let handle = self.head_handle().ok_or(CacheError::NoHead)?;
+            let handle = self.head_handle().ok_or_else(|| self.unheld(CacheError::NoHead))?;
             let read = handle.read_stored().await.map_err(|e| {
                 tracing::error!(sequence, error = %e, "an owned retry could not read the head to recheck the snapshot it would answer");
                 CacheError::Io(std::io::Error::other(e.to_string()))

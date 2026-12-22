@@ -92,6 +92,9 @@ pub struct PackIndexCache {
     /// Tests: while set, every read answers an error, as a failing disk tier does.
     #[cfg(test)]
     read_fails: std::sync::atomic::AtomicBool,
+    /// Tests: every read of this pack's index answers an error, the others are read as usual.
+    #[cfg(test)]
+    pub(crate) read_fails_for: parking_lot::Mutex<Option<PackRef>>,
 }
 
 /// A tokio runtime that is never dropped on an async thread: dropping it (on any path,
@@ -231,13 +234,21 @@ impl PackIndexCache {
             runtime: Some(runtime),
             #[cfg(test)]
             read_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            read_fails_for: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Tests: make every read fail, as a disk tier that stopped answering.
+    #[cfg(test)]
+    pub(crate) fn fail_reads(&self, fail: bool) {
+        self.read_fails.store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The one read of the cache: an error is a counted miss (`failloud::cache_read`), the caller fetches the index from the store.
     async fn read(&self, pack: PackRef) -> Option<foyer::HybridCacheEntry<u128, CachedPackIndex>> {
         #[cfg(test)]
-        if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) || *self.read_fails_for.lock() == Some(pack) {
             return crate::failloud::cache_read::<_, &str>(Err("injected read error"), &|| format!("pack {pack}"));
         }
         crate::failloud::cache_read(self.inner.get(&pack.cache_key()).await, &|| format!("pack {pack}"))
@@ -261,26 +272,6 @@ impl PackIndexCache {
     pub fn insert_entries(&self, pack: PackRef, entries: &[PackIndexEntry]) {
         self.inner
             .insert(pack.cache_key(), CachedPackIndex(Arc::from(entries)));
-    }
-
-    /// Look up a single block by chunk_offset within a cached pack index.
-    ///
-    /// Returns `(hash, pack_offset, comp_length)` on hit.
-    pub async fn lookup_block(
-        &self,
-        pack: PackRef,
-        chunk_offset: u32,
-    ) -> Option<(Blake3Hash, u32, u32)> {
-        // A disk-cache read error is served as a miss (the caller fetches the index from the store), counted so a failing disk shows.
-        let entry = self.read(pack).await?;
-        let entries = &entry.value().0;
-        entries
-            .binary_search_by_key(&chunk_offset, |e| e.chunk_offset)
-            .ok()
-            .map(|idx| {
-                let e = &entries[idx];
-                (e.hash, e.offset, e.comp_length)
-            })
     }
 
     /// Close the cache, releasing file descriptors and flushing SSD state.
@@ -518,27 +509,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cache = open_test_cache(tmp.path()).await;
         assert!(cache.get_entries(PackRef::Chunk(0xDEADBEEF)).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_lookup_block() {
-        let tmp = TempDir::new().unwrap();
-        let cache = open_test_cache(tmp.path()).await;
-
-        let pack_id = new_pack_id();
-        let entries = vec![make_entry(10), make_entry(20), make_entry(30)];
-        cache.insert_entries(pack_id, &entries);
-
-        let (hash, offset, comp_len) = cache
-            .lookup_block(pack_id, 20)
-            .await
-            .expect("should find block");
-        assert_eq!(hash, Blake3Hash([20; 16]));
-        assert_eq!(offset, 20000);
-        assert_eq!(comp_len, 65536);
-
-        // Miss: block not in pack
-        assert!(cache.lookup_block(pack_id, 99).await.is_none());
     }
 
     #[tokio::test]
@@ -801,19 +771,17 @@ mod tests {
 
     /// A read error of the disk tier is served as a miss and counted, on both read paths (a call site that drops the error is red).
     #[tokio::test]
-    async fn a_failing_read_is_a_counted_miss_on_both_read_paths() {
+    async fn a_failing_read_is_a_counted_miss() {
         use crate::failloud::{Leak, count};
         let dir = TempDir::new().unwrap();
         let cache = open_test_cache(dir.path()).await;
         let pack = new_pack_id();
         cache.insert_entries(pack, &[make_entry(1)]);
         let before = count(Leak::PackIndexCache);
-        assert!(cache.get_entries(pack).await.is_some() && cache.lookup_block(pack, 1).await.is_some());
+        assert!(cache.get_entries(pack).await.is_some());
         assert_eq!(count(Leak::PackIndexCache), before, "a healthy read is not a leak");
         cache.read_fails.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(cache.get_entries(pack).await.is_none());
         assert_eq!(count(Leak::PackIndexCache), before + 1, "get_entries counts");
-        assert!(cache.lookup_block(pack, 1).await.is_none());
-        assert_eq!(count(Leak::PackIndexCache), before + 2, "lookup_block counts");
     }
 }

@@ -449,6 +449,30 @@ pub fn says_superseded(f: Failure, newer_seen: bool) -> (b: bool)
     }
 }
 
+/// Whether a head found absent may be told as `Gone` (`superseded ... or was purged`): only to a writer that had held it. The row's text: a
+/// create whose head write left nothing at the name made nothing, so nothing of it was purged; it answers a failure that may pass. The
+/// liveness half is the other direction: a writer that held a head is always told it is gone.
+///
+/// Mutation: `mut_create_absent_is_gone` says it to a create.
+pub fn gone_may_be_said(held_a_head: bool) -> (b: bool)
+    ensures
+        b <==> held_a_head,
+{
+    held_a_head || cfg!(feature = "mut_create_absent_is_gone")
+}
+
+/// Whether a writer that holds no head (so no pack slot either) is refused as a fenced writer, not as one that forgot to attach: exactly when
+/// it is latched. A handoff successor latches a superseded export without ever reading its head into the cache. The refusal then says
+/// `superseded` only under [`says_superseded`].
+///
+/// Mutation: `mut_unheld_is_not_fenced` answers the missing head or slot, which reads as a failure that may pass.
+pub fn unheld_is_fenced(latched: bool) -> (b: bool)
+    ensures
+        b <==> latched,
+{
+    latched && !cfg!(feature = "mut_unheld_is_not_fenced")
+}
+
 /// Whether a failed publish latches the writer's `fenced` flag, so the write path stops acking writes that can never commit. Every failure does:
 /// each ends the scheduler (`Abandon` or `Halt`), and a stopped scheduler with the write path still acking is the NEW-5 bug (writes acked and never
 /// flushed until a re-attach). `publish_error` asks this, so a new failure kind cannot stop the scheduler and leave the latch off.
@@ -1748,6 +1772,15 @@ mod tests {
     }
 
     /// `mut_own_conflict_ends_the_drain`: a refusal under the writer's own lineage never abandons its work.
+    /// `mut_create_absent_is_gone`, `mut_unheld_is_not_fenced`.
+    #[test]
+    fn gone_is_said_only_to_a_writer_that_held_a_head() {
+        assert!(!gone_may_be_said(false));
+        assert!(gone_may_be_said(true));
+        assert!(unheld_is_fenced(true));
+        assert!(!unheld_is_fenced(false));
+    }
+
     #[test]
     fn superseded_is_said_only_of_a_purge_or_a_seen_newer_token() {
         assert!(says_superseded(Failure::Gone, false));
