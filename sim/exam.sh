@@ -57,6 +57,7 @@ f16|mut_f16_today|data/
 f17|mut_f17_today|data/
 f18|mut_f18_today|data/
 f19|mut_f19_today|data/
+failed-sync|mut_failed_sync_forgotten|data/
 "
 
 names=" $(cut -d'|' -f1 <<<"$BUGS" | xargs) "
