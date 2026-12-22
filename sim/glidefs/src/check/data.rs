@@ -18,7 +18,7 @@ use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fault, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -90,7 +90,9 @@ pub struct Data {
     stale: BTreeSet<StepId>,
     epochs: BTreeMap<NodeId, u32>,
     hits: Vec<Hit>,
-    down: BTreeSet<NodeId>,
+    /// Each node's newest boot that came up, and the newest that died: a handoff's successor is up before its predecessor is gone.
+    up: BTreeMap<NodeId, u32>,
+    died: BTreeMap<NodeId, u32>,
     /// A disk has had a bit flipped, so bytes that are no write's are told apart from a torn write's.
     flipped: bool,
 }
@@ -121,7 +123,7 @@ impl Rule for Data {
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
             What::Up(boot) => {
-                self.down.remove(&boot.node);
+                self.up.insert(boot.node, boot.boot);
             }
             What::Rotted { node, vol, page, .. } => {
                 self.flipped = true;
@@ -130,6 +132,7 @@ impl Rule for Data {
                     self.hits.push(Hit { vol, page, disk, uploaded: false });
                 }
             }
+            What::Fault { step, fault: Fault::Stop { node } } => self.stopping(*step, *node),
             _ => {}
         }
         self.upload();
@@ -147,7 +150,7 @@ impl Data {
             let node = hit.disk.node;
             let same = hit.disk.epoch == self.epochs.get(&node).copied().unwrap_or(0);
             hit.uploaded = same
-                && !self.down.contains(&node)
+                && self.died.get(&node).is_none_or(|died| self.up.get(&node).is_some_and(|up| up > died))
                 && self.volumes.get(&hit.vol).is_some_and(|v| v.owner.holds(node) || v.owner.mark.may_be(Some(hit.disk)));
         }
     }
@@ -476,8 +479,18 @@ impl Data {
         Some(if or_blank { copy.or_blank() } else { copy })
     }
 
+    /// A stopping daemon drains, and clears the writer mark of what it drained clean (`block/router.rs`, `close_export`): a call that is never
+    /// answered, so either mark may be left.
+    fn stopping(&mut self, step: StepId, node: NodeId) {
+        let disk = self.disk(node);
+        for v in self.volumes.values_mut() {
+            v.owner.mark.send((step, u32::MAX), node, Ask::Release(disk));
+        }
+    }
+
     fn down(&mut self, boot: Boot, left: DiskLeft) {
-        self.down.insert(boot.node);
+        let died = self.died.entry(boot.node).or_default();
+        *died = (*died).max(boot.boot);
         let (now, disk) = (self.now, self.disk(boot.node));
         if left != DiskLeft::Nothing {
             let crashed: Vec<Vol> = self.volumes.iter().filter(|(_, v)| v.owner.holder == Some(disk)).map(|(vol, _)| *vol).collect();

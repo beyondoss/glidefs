@@ -87,8 +87,9 @@ socket : hooked
 bind : refused
 send : hooked
 recv : hooked
-sendmsg : refused
-recvmsg : refused
+sendmsg : hooked
+recvmsg : hooked
+shutdown : hooked
 pipe2 : refused
 chdir : refused
 chroot : refused
@@ -293,6 +294,7 @@ dlclose : harmless the same in every run on one machine
 dlerror : harmless the same in every run on one machine
 geteuid : harmless the same in every run on one machine
 secure_getenv : harmless the same in every run on one machine
+unsetenv : harmless the environment is the story's own, and the sd-notify crate only takes systemd's variables from it
 uname : harmless the same in every run on one machine
 tcgetattr : harmless the same in every run on one machine
 tcsetattr : harmless the same in every run on one machine
@@ -303,7 +305,6 @@ getpeername : harmless does not wait
 getsockname : harmless does not wait
 getsockopt : harmless does not wait
 setsockopt : harmless does not wait
-shutdown : harmless does not wait
 
 # stacks within one thread, which keeps the baton
 _setjmp : harmless switches stacks, not threads

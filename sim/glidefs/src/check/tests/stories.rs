@@ -1,7 +1,7 @@
 //! Hand-written histories. Volume 0, page 0 unless said otherwise; node 0 holds it first, at generation 1.
 use super::H;
 use crate::check::judge;
-use crate::history::{Answer, DiskLeft, Page, Request, What};
+use crate::history::{Answer, Boot, DiskLeft, Page, Request, What};
 use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
 
@@ -1224,6 +1224,19 @@ fn a_flip_is_read_elsewhere_only_once_its_disk_may_have_uploaded_it() {
     h.power_cycle(0);
     h.read(1, flip(a));
     h.illegal("damaged_bytes");
+}
+
+#[test]
+fn a_handoffs_successor_keeps_the_node_up_when_its_predecessor_goes() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.flush(0);
+    h.push(What::Up(Boot { node: 0, boot: 2 }));
+    h.down(0, DiskLeft::Whole);
+    h.rot(0, 0, 0);
+    h.takeover();
+    h.read(1, flip(a));
+    h.legal();
 }
 
 #[test]

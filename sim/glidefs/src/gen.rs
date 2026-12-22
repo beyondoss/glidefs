@@ -254,6 +254,12 @@ impl Gen {
         let fault = self.fault(kind, node);
         let at = self.now + self.below(50);
         self.at(at, Act::Chaos(fault));
+        // Either side of a handoff may die at any point of it: the successor alone, or the daemon, which takes the successor with it.
+        if kind == Kind::Handoff && self.chance(30) {
+            let then = if self.chance(60) { Fault::KillSuccessor { node } } else { self.fault(Kind::Kill, node) };
+            let at = at + 1 + self.below(400);
+            self.at(at, Act::Chaos(then));
+        }
     }
 
     /// A page range: mostly small and on a hot block, sometimes over a block edge, a whole block, or several.
@@ -868,6 +874,7 @@ mod tests {
                 Fault::LoseDisk { .. } => "lose disk",
                 Fault::Stall { .. } => "stall",
                 Fault::Handoff { .. } => "handoff",
+                Fault::KillSuccessor { .. } => "killed successor",
                 Fault::DiskFull { .. } => "disk full",
                 Fault::FailSyncs { .. } => "failed syncs",
                 Fault::ClockSkew { .. } => "clock skew",
@@ -1016,6 +1023,7 @@ mod tests {
                         | Fault::LoseDisk { node, .. }
                         | Fault::Stall { node, .. }
                         | Fault::Handoff { node }
+                        | Fault::KillSuccessor { node }
                         | Fault::DiskFull { node, .. }
                         | Fault::FailSyncs { node, .. }
                         | Fault::FailReads { node, .. }

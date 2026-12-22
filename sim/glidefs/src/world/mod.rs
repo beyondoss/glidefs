@@ -57,6 +57,7 @@ impl World {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
+        simos::on_run(node::runs);
         let cloud = Cloud::new(seed, setup.heads);
         let history = Arc::new(History::default());
         // Only what this world honours: a story must not claim a configuration it did not run.
@@ -106,6 +107,8 @@ impl World {
             Some(IoReply::Answered(answer)) => answer,
             Some(IoReply::TimedOut) => Answer::TimedOut,
             Some(IoReply::Died) => return,
+            // The guest runs on and its device is there, so a daemon that serves no such volume fails the request.
+            None if self.control.running(vol) == Some((node.id, node.restarts())) => Answer::IoError("no export serves the device".into()),
             None => return self.history.push(What::Skipped { step }),
         };
         self.history.push(What::Answer { step, call: 0, answer });

@@ -325,6 +325,7 @@ fn fault_text(fault: Fault, nodes: NodeId) -> String {
         Fault::Stall { node, for_ms } => format!("stall node{node} for {for_ms} ms"),
         Fault::Handoff { node } => format!("hand off to a new daemon on node{node}"),
         Fault::Stop { node } => format!("SIGTERM to node{node}"),
+        Fault::KillSuccessor { node } => format!("kill the successor of the handoff on node{node}"),
         Fault::DiskFull { node, for_ms } => format!("disk of node{node} full for {for_ms} ms"),
         Fault::FailSyncs { node, n } => format!("next {n} syncs on node{node} fail"),
         Fault::FailReads { node, n } => format!("next {n} disk reads on node{node} fail"),

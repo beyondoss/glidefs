@@ -187,6 +187,7 @@ fn node_of(act: &mut Act) -> Option<&mut NodeId> {
             | Fault::LoseDisk { node, .. }
             | Fault::Stall { node, .. }
             | Fault::Handoff { node }
+            | Fault::KillSuccessor { node }
             | Fault::DiskFull { node, .. }
             | Fault::FailSyncs { node, .. }
             | Fault::FailReads { node, .. }
@@ -248,7 +249,7 @@ fn smaller(act: &Act) -> Vec<Act> {
                 Fault::PowerLoss { node, down_ms } => down(down_ms).map(|down_ms| Fault::PowerLoss { node, down_ms }).collect(),
                 Fault::LoseDisk { node, down_ms } => down(down_ms).map(|down_ms| Fault::LoseDisk { node, down_ms }).collect(),
                 Fault::Stall { node, for_ms } => down(for_ms).map(|for_ms| Fault::Stall { node, for_ms }).collect(),
-                Fault::Handoff { .. } | Fault::Stop { .. } => Vec::new(),
+                Fault::Handoff { .. } | Fault::KillSuccessor { .. } | Fault::Stop { .. } => Vec::new(),
                 Fault::DiskFull { node, for_ms } => down(for_ms).map(|for_ms| Fault::DiskFull { node, for_ms }).collect(),
                 Fault::FailSyncs { node, n } => (n > 1).then_some(Fault::FailSyncs { node, n: 1 }).into_iter().collect(),
                 Fault::FailReads { node, n } => (n > 1).then_some(Fault::FailReads { node, n: 1 }).into_iter().collect(),
