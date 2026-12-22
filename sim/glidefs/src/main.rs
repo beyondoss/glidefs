@@ -428,6 +428,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                     Answer::Ok => "ok".into(),
                     Answer::Pages(got) => read_text(first, got),
                     Answer::Snapshot(seq) => format!("snapshot at sequence {seq}"),
+                    Answer::Dropped(blocks) => format!("ok, dropped {blocks} unpublished blocks"),
                     Answer::Refused { status, code } => format!("refused {status} {code}"),
                     Answer::IoError(e) => format!("I/O error: {e}"),
                     Answer::TimedOut => "no answer by the deadline".into(),

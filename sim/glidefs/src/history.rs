@@ -100,6 +100,8 @@ pub enum Answer {
     Pages(Vec<Page>),
     /// The snapshot's sequence.
     Snapshot(u64),
+    /// A detach that let go of a superseded export and says how many unpublished blocks went with it: done, and published nothing.
+    Dropped(u64),
     /// A refusal with its status and the stable code before the colon (`cache_lost`, `superseded`, ...).
     Refused { status: u16, code: String },
     /// The device answered EIO, ENOSPC or another I/O error.

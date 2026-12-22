@@ -838,6 +838,25 @@ fn a_read_answered_after_its_holder_was_replaced_is_not_judged() {
 }
 
 #[test]
+fn a_detach_that_says_what_it_dropped_promises_nothing() {
+    // Of a replaced holder: its writes were lost at the takeover.
+    let mut h = H::new();
+    h.takeover();
+    h.write(0);
+    let d = h.request(0, 0, DETACH, Request::Detach, 1);
+    h.answer(d, Answer::Dropped(1));
+    h.read(1, ZERO);
+    h.legal();
+    // Of the owner, whom nobody replaced: saying so does not excuse the loss.
+    let mut h = H::new();
+    h.write(0);
+    h.flush(0);
+    let d = h.request(0, 0, DETACH, Request::Detach, 1);
+    h.answer(d, Answer::Dropped(1));
+    h.illegal("owner_dropped_writes");
+}
+
+#[test]
 fn a_replaced_holder_must_not_say_it_cut_or_tagged() {
     for op in [SNAPSHOT, Control::Detach] {
         let request = if op == SNAPSHOT { Request::Snapshot } else { Request::Tag };
