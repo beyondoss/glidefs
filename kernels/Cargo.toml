@@ -285,6 +285,8 @@ mut_publish_before_sync = []
 mut_latched_cut_reported = []
 mut_restart_is_power_loss = []
 mut_restart_forgets_failed_sync = []
+# A flush that wrote no commit evicts without asking whether it still owns the head (`manifest_cover::must_ask_owner`).
+mut_unwritten_flush_unasked = []
 mut_latched_open_rewrites_wal = []
 mut_open_recorded_after_failed_sync = []
 mut_unmarked_record_kept = []

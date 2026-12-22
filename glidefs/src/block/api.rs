@@ -3576,6 +3576,25 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
     }
 
+    /// The simulator's `superseded-drain-ok-equal-bytes`: a superseded writer whose guest writes again what the volume already held owes a write and
+    /// has nothing to commit. Its drain answers 409 `superseded:`, never Ok. Red under `mut_unwritten_flush_unasked`.
+    #[tokio::test]
+    async fn a_superseded_drain_with_nothing_to_commit_answers_superseded() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = attached(&temp_a, Arc::clone(&shared)).await;
+        node_a.drain_export("vol1").await.unwrap();
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
+
+        write_block(&node_a, 0, 0x11).await;
+        let resp = request(&node_a, Method::POST, "/api/exports/vol1/drain", None).await;
+        let (status, body) = (resp.status(), body_json(resp).await);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with(SUPERSEDED_PREFIX), "{body}");
+    }
+
     /// Single-attach generation fence: two nodes sharing one object store cannot
     /// both own a volume. A stale generation is rejected (409); a newer one wins
     /// and fences the old owner's stale re-attach.

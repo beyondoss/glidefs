@@ -4061,6 +4061,7 @@ impl ExportRouter {
                 match handle.holds(held).await {
                     Ok(()) => {}
                     Err(crate::head::Error::Fenced { .. }) => {
+                        crate::head::count_tag_fenced();
                         return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
                     }
                     Err(e) => return Err(RouterError::Manifest(e.to_string())),

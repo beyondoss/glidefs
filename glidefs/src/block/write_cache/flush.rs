@@ -787,11 +787,31 @@ impl WriteCache<Active> {
         &self,
         content_store: &ContentStore,
         volume_manifest: &Arc<parking_lot::RwLock<crate::block::volume_manifest::VolumeManifest>>,
-    ) -> Result<(), CacheError> {
+    ) -> Result<bool, CacheError> {
         match self.commit_head(content_store, volume_manifest, false).await {
             Err(CacheError::ContentStore(e)) => Err(self.publish_error(e)),
-            other => other.map(|_| ()),
+            other => other.map(|done| done.is_some_and(|d| d.written)),
         }
+    }
+
+    /// The question of a pass that wrote no commit (`manifest_cover::must_ask_owner`): one read of the head. Another owner's token latches this
+    /// writer fenced, exactly as a refused commit does; a head that cannot be read fails the pass, which is retried. A base image's cache has no
+    /// head to own.
+    async fn confirm_owner(&self) -> Result<(), CacheError> {
+        let Some(handle) = self.head_handle() else {
+            return if self.inner.chunk_packs.load(std::sync::atomic::Ordering::Acquire) { Ok(()) } else { Err(self.unheld(CacheError::NoHead)) };
+        };
+        let (generation, lease_revision) = self.held_token();
+        let held = crate::block::fence::compose_token(generation, lease_revision);
+        handle.holds(held).await.map_err(|e| self.publish_error(e.into()))
+    }
+
+    /// The refusal of a writer that holds no head: one fenced at its attach is refused as a fenced writer is, not as one that forgot to attach.
+    fn unheld(&self, absent: CacheError) -> CacheError {
+        if !self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
+            return absent;
+        }
+        CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0, newer_owner: self.newer_owner_seen() }
     }
 
     /// The cut's final commit (`W-cut`, DESIGN-v5.1 s7.1): a commit of the live manifest that sets `cut_hw`, made even when no block is dirty
@@ -831,12 +851,7 @@ impl WriteCache<Active> {
                 self.inner.manifest_published_epoch.fetch_max(epoch, Ordering::AcqRel);
                 return Ok(None);
             }
-            // A writer fenced at its attach holds no head: it is refused as a fenced writer is, not as one that forgot to attach.
-            return Err(if self.inner.fenced.load(std::sync::atomic::Ordering::Acquire) {
-                CacheError::Fenced { held: *self.inner.current_generation.lock(), held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0, newer_owner: self.newer_owner_seen() }
-            } else {
-                CacheError::NoHead
-            });
+            return Err(self.unheld(CacheError::NoHead));
         };
         // Mutant `mut_hop_snapshot_before_head`: a cut's flush commits nothing; the cut commits after its snapshot lands.
         if cfg!(feature = "mut_hop_snapshot_before_head") && DEFER_HEAD_COMMIT.load(Ordering::SeqCst) {
@@ -2412,12 +2427,15 @@ impl WriteCache<Active> {
         // `glidefs_kernels::manifest_cover::needs_put`, NEW-4). `covered` is then true only when the PUT landed.
         let needs_put = glidefs_kernels::manifest_cover::needs_put(need_sync, self.manifest_ahead(volume_manifest));
         let mut put_landed = false;
+        // Whether the head was written by this pass: the store has then said this writer owns it.
+        let mut committed = false;
         if needs_put {
             let mut last_err: Option<CacheError> = None;
             for attempt in 0..3u32 {
                 match self.publish_live(content_store, volume_manifest).await {
-                    Ok(()) => {
+                    Ok(written) => {
                         put_landed = true;
+                        committed = written;
                         last_err = None;
                         break;
                     }
@@ -2454,6 +2472,9 @@ impl WriteCache<Active> {
             if let Some(e) = last_err {
                 return Err(e);
             }
+        }
+        if glidefs_kernels::manifest_cover::must_ask_owner(!flushed_blocks.is_empty(), committed) {
+            self.confirm_owner().await?;
         }
         let manifest_covers = glidefs_kernels::manifest_cover::covered(needs_put, put_landed);
 
