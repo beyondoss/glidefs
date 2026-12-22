@@ -267,6 +267,40 @@ impl SyncLatch {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// What the store is given
+// ---------------------------------------------------------------------------------------------------------------------------------
+//
+// Until a checkpoint lands, the local state (`.meta`, WAL, the rotated file) still names a block a flush published, and recovery after a power
+// loss puts the local bytes back over the store's. So they are made durable before the store is given theirs.
+
+/// Whether a flush must sync its rotated file before it publishes that file's blocks. The checkpoint after the publish then does not sync it
+/// again (`checkpoint_data_plan`), so a flush whose syncs succeed does no more of them.
+/// The row's text: a rotated file whose blocks are about to be published has been synced. Liveness partner (completeness): a synced one is not
+/// synced again. `mut_publish_before_sync` (origin/main) publishes first.
+pub fn publish_syncs_rotated(rotated_synced: bool) -> (r: bool)
+    ensures
+        r == publish_syncs_rotated_spec(rotated_synced),
+{
+    !rotated_synced && !cfg!(feature = "mut_publish_before_sync")
+}
+
+pub open spec fn publish_syncs_rotated_spec(rotated_synced: bool) -> bool {
+    !rotated_synced && !cfg!(feature = "mut_publish_before_sync")
+}
+
+/// Whether a snapshot may be reported by a cache whose latch is `latched`. A latched cache cannot make its local bytes durable, so after a power
+/// loss the volume may be behind what its flush published: the publish saves the data, and no snapshot is promised.
+/// The row's text: no snapshot is reported by a cache with a failed sync. Liveness partner (completeness): every other cache's is.
+/// `mut_latched_cut_reported` (origin/main) reports it.
+pub fn cut_reportable(latched: bool) -> (r: bool)
+    ensures
+        latched ==> !r,
+        !latched ==> r,
+{
+    !latched || cfg!(feature = "mut_latched_cut_reported")
+}
+
 /// Over any number of syncs the latch is set exactly when one of them failed (or it was set already).
 pub proof fn lemma_the_latch_is_set_exactly_when_a_sync_failed(failed: bool, oks: Seq<bool>)
     ensures
@@ -1198,6 +1232,8 @@ pub struct W {
     pub admitted: bool,
     /// Its sequence number (taken after its data landed, before its WAL entry is appended).
     pub seq: int,
+    /// The store's manifest was given its bytes (the store may still be the only one that has them: the local file may not).
+    pub published: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1206,6 +1242,8 @@ pub struct G {
     pub rotated: bool,
     /// Every write in the rotated file is durable.
     pub rotated_synced: bool,
+    /// The manifest names the rotated file's blocks.
+    pub published: bool,
     /// Directory changes made, and the count a directory fsync has covered.
     pub dir_epoch: int,
     pub dir_synced: int,
@@ -1233,7 +1271,10 @@ pub enum VEvent {
     /// between the two.
     FlushWal { s: int },
     Rotate,
-    /// The upload of the rotated file finishes: the manifest names its blocks and the file is deleted.
+    /// The rotated file's blocks are uploaded and the manifest names them, after the sync `publish_syncs_rotated` asks for. The file stays, and
+    /// the local state still names the blocks.
+    Publish,
+    /// The blocks are evicted and the rotated file is deleted: only once the manifest names them.
     UploadDone,
     /// A checkpoint: the snapshot is written; `dir_ok` is whether the directory fsync after its rename succeeded.
     Checkpoint { dir_ok: bool, quiet: bool, handoff: bool },
@@ -1350,6 +1391,7 @@ pub open spec fn fresh_w(g: G, op_flags: u32) -> W {
         covered: guest_wants_fua(op_flags),
         admitted: !g.fenced && !g.degraded,
         seq: g.next_seq,
+        published: false,
     }
 }
 
@@ -1401,8 +1443,9 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
         },
         VEvent::FlushData => fdata_g(g, g.next_seq),
         VEvent::FlushWal { s } => fwal_g(g, s),
-        VEvent::Rotate => G { rotated: true, rotated_synced: false, dir_epoch: g.dir_epoch + 1, ..g },
-        VEvent::UploadDone => G { rotated: false, rotated_synced: false, ..g },
+        VEvent::Rotate => G { rotated: true, rotated_synced: false, published: false, dir_epoch: g.dir_epoch + 1, ..g },
+        VEvent::Publish => G { rotated_synced: g.rotated_synced || publish_syncs_rotated_spec(g.rotated_synced), published: true, ..g },
+        VEvent::UploadDone => G { rotated: false, rotated_synced: false, published: false, ..g },
         VEvent::Checkpoint { dir_ok, quiet, handoff } => g_after_checkpoint(g, dir_ok, quiet, handoff),
         VEvent::Crash => G { dir_synced: g.dir_epoch, fl_hw: 0, ..g },
         VEvent::Recover => {
@@ -1432,6 +1475,13 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
         VEvent::FlushData => fdata_w(x, plan_of(g)),
         VEvent::FlushWal { s } => fwal_w(x, plan_of(g), s),
         VEvent::Rotate => if x.live && x.loc == Loc::Active { W { loc: Loc::Rotated, ..x } } else { x },
+        VEvent::Publish => {
+            if x.live && x.loc == Loc::Rotated {
+                W { data_sync: x.data_sync || publish_syncs_rotated_spec(g.rotated_synced), published: true, ..x }
+            } else {
+                x
+            }
+        },
         VEvent::UploadDone => if x.live && x.loc == Loc::Rotated { W { loc: Loc::Uploaded, ..x } } else { x },
         VEvent::Checkpoint { dir_ok, quiet, handoff } => {
             if !x.live || x.loc == Loc::Uploaded {
@@ -1444,9 +1494,13 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
             }
         },
         VEvent::Crash => {
-            if x.live && (x.loc == Loc::Uploaded || durable(g, x)) {
+            if x.live && (x.loc == Loc::Uploaded || (durable(g, x) && (!x.published || x.data_sync))) {
                 W { wal_app: x.wal_sync, meta_pend: x.meta, ..x }
+            } else if x.live && x.published && x.data_sync {
+                // Nothing durable here names it, or the local bytes that do are these: the store's stand.
+                W { loc: Loc::Uploaded, ..x }
             } else {
+                // Published over unsynced local bytes: whatever still names the block puts the older bytes back over the store's.
                 W { live: false, ..x }
             }
         },
@@ -1465,6 +1519,8 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
         VEvent::Restart => {
             if !x.live || x.loc == Loc::Uploaded || x.meta_pend || x.meta || (x.wal_app && found_at_restart(g, x)) {
                 x
+            } else if x.published {
+                W { loc: Loc::Uploaded, ..x }
             } else {
                 W { live: false, ..x }
             }
@@ -1484,7 +1540,8 @@ pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
     match e {
         VEvent::Write { w, tr, op_flags } => !(v.ws)(w).live && admitted(v.g, tr, op_flags),
         VEvent::Rotate => !v.g.rotated,
-        VEvent::UploadDone => v.g.rotated,
+        VEvent::Publish => v.g.rotated,
+        VEvent::UploadDone => v.g.rotated && v.g.published,
         VEvent::FlushWal { s } => s <= v.g.fl_hw,
         VEvent::Handoff { flush_done } => freeze_spec(true, flush_done) == Freeze::Frozen,
         _ => true,
@@ -1494,6 +1551,8 @@ pub open spec fn enabled(v: Vol, e: VEvent) -> bool {
 /// The invariant of one write.
 pub open spec fn inv_w(g: G, x: W) -> bool {
     &&& x.covered ==> x.live
+    // The store was given it: it is never lost, and until it is the store's alone its local bytes are durable.
+    &&& x.published ==> x.live && (x.loc == Loc::Uploaded || x.data_sync)
     &&& x.live ==> {
         &&& x.covered ==> (x.loc == Loc::Uploaded || durable(g, x))
         &&& x.loc != Loc::Uploaded ==> (x.wal_app || x.meta_pend || x.meta)
@@ -1525,7 +1584,7 @@ pub open spec fn fresh(v: Vol) -> bool {
     &&& v.g.dir_synced <= v.g.dir_epoch
     &&& 0 <= v.g.fl_hw <= v.g.next_seq
     &&& 0 <= v.g.marker_sync <= v.g.next_seq
-    &&& forall|i: int| !(#[trigger] (v.ws)(i)).live && !(v.ws)(i).covered
+    &&& forall|i: int| !(#[trigger] (v.ws)(i)).live && !(v.ws)(i).covered && !(v.ws)(i).published
 }
 
 pub proof fn lemma_a_fresh_volume_is_in_the_invariant(v: Vol)
@@ -1804,6 +1863,26 @@ pub proof fn thm_d_a_covered_write_survives_a_crash_and_recovery(v0: Vol, t: Seq
     }
 }
 
+/// P.durability.a-published-write-is-never-lost: after ANY finite sequence of events, a write the store's manifest was given is there after a
+/// power loss and recovery: the local copy that recovery puts back over the store's holds it.
+pub proof fn thm_d_a_a_published_write_survives_a_crash_and_recovery(v0: Vol, t: Seq<VEvent>, w: int)
+    requires
+        fresh(v0),
+        valid_trace(v0, t),
+        (run(v0, t).ws)(w).published,
+    ensures
+        in_image(run(v0, t), w),
+{
+    lemma_a_fresh_volume_is_in_the_invariant(v0);
+    lemma_every_trace_keeps_the_invariant(v0, t);
+    let v = run(v0, t);
+    lemma_every_event_keeps_the_invariant(v, VEvent::Crash);
+    let c = vstep(v, VEvent::Crash);
+    assert(inv_w(v.g, (v.ws)(w)));
+    assert((c.ws)(w) == wstep(v.g, VEvent::Crash, w, (v.ws)(w)));
+    assert((recovered(v).ws)(w) == wstep(c.g, VEvent::Recover, w, (c.ws)(w)));
+}
+
 /// Each FLUSH retries a pending directory fsync, so a FLUSH completes once the directory fsync has succeeded once: the plan syncs the
 /// directory exactly while changes of it are unsynced, one successful sync leaves none unsynced, and the rank (the changes unsynced) falls
 /// by that sync, to zero, and no FLUSH adds to it.
@@ -1875,6 +1954,20 @@ mod tests {
     fn a_fragment_is_passed_over_to_an_intact_record() {
         assert_eq!(wal_step(Some(10), 36), (10, true));
         assert_eq!((wal_step(None, 36), wal_step(Some(36), 36), wal_step(Some(0), 36)), ((36, false), (36, false), (36, false)));
+    }
+
+    /// Red under `mut_publish_before_sync`.
+    #[test]
+    fn an_unsynced_rotated_file_is_synced_before_it_is_published() {
+        assert!(publish_syncs_rotated(false));
+        assert!(!publish_syncs_rotated(true), "once");
+    }
+
+    /// Red under `mut_latched_cut_reported`.
+    #[test]
+    fn a_latched_cache_reports_no_snapshot() {
+        assert!(!cut_reportable(true));
+        assert!(cut_reportable(false));
     }
 
     fn facts() -> WriteFacts {
