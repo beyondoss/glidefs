@@ -185,7 +185,7 @@ async fn seed(inner: &Arc<InMemory>, v: usize, dead: usize, snap_every: usize) {
         }
         let bytes = vm.serialize().unwrap();
         let made = cs.heads().unwrap().create_unheld(&format!("vol{vol}"), crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), bytes.clone().into()).await.unwrap();
-        assert!(matches!(made, crate::head::Created::Created(_)));
+        assert!(matches!(made, crate::head::Created::Created(..)));
         if snap_every > 0 && vol % snap_every == 0 {
             cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), &format!("vol{vol}"), 0x7e57u128, 1, bytes).await.unwrap();
         }

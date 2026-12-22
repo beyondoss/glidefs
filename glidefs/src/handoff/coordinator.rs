@@ -715,7 +715,7 @@ impl HandoffCoordinator {
         let get_handler = |name: &str| -> Option<Arc<BlockHandler>> {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
         };
-        let recovered = server.recover_quiesced_devices(get_handler).await;
+        let recovered = server.recover_quiesced_devices(get_handler, |name| self.router.owes_export(name)).await;
         let back: Vec<String> = server.snapshot_dev_ids().into_iter().map(|(_, name)| name).collect();
         info!(recovered, "handoff: revival complete");
         Ok(back)

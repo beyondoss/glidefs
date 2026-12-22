@@ -216,7 +216,8 @@ pub struct BlockHandler {
     /// The write gate through a graceful daemon handoff (`handoff::gate`, the proven `handoff_phase` kernel): `freeze_all` freezes it, drains the
     /// writes in flight and cuts it; a frozen or cut gate admits no write (`write`, `trim`, `write_zeroes` and the zero-copy entries wait at it);
     /// reads still work. Reopened by `unfreeze` when the handoff fails.
-    gate: crate::handoff::gate::WriteGate,
+    /// A teardown closes it for good ([`Self::write_gate`]); shared so a retried teardown still holds it once the handler is gone.
+    gate: Arc<crate::handoff::gate::WriteGate>,
 
     /// I/O metrics for this export
     metrics: Arc<ExportMetrics>,
@@ -313,7 +314,7 @@ impl BlockHandler {
             device_size: AtomicU64::new(device_size),
             readonly: AtomicBool::new(readonly),
             degraded: AtomicBool::new(false),
-            gate: crate::handoff::gate::WriteGate::default(),
+            gate: Arc::default(),
             closed: tokio_util::sync::CancellationToken::new(),
             metrics,
             readahead: Mutex::new(SequentialDetector::new()),
@@ -457,6 +458,11 @@ impl BlockHandler {
     #[inline]
     pub fn is_frozen(&self) -> bool {
         !matches!(self.gate.phase(), glidefs_kernels::handoff_phase::Phase::Serving)
+    }
+
+    /// The gate every write of this handler enters.
+    pub(crate) fn write_gate(&self) -> Arc<crate::handoff::gate::WriteGate> {
+        Arc::clone(&self.gate)
     }
 
     /// `freeze_all` step 1: stop admitting writes. Idempotent.

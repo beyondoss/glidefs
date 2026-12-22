@@ -882,6 +882,36 @@ pub proof fn lemma_a_recovering_attempt_lowers_the_withheld_count(n: Node, rec: 
 }
 
 
+/// Whether a detach of a withheld export is carried out (the export leaves the retry list): only when no retry can ever serve it, its lineage
+/// lost or its head gone. Otherwise the detach is refused: nothing was published for it, and the retry would serve it again after the caller was
+/// told it is detached. A purge is not this decision: it discards.
+pub open spec fn detach_withheld_spec(fate: Fate, headless: bool) -> bool {
+    fate == Fate::Withhold410 || headless || cfg!(feature = "mut_detach_forgets_withheld")
+}
+
+pub fn detach_withheld(fate: Fate, headless: bool) -> (r: bool)
+    ensures
+        r == detach_withheld_spec(fate, headless),
+{
+    matches!(fate, Fate::Withhold410) || headless || cfg!(feature = "mut_detach_forgets_withheld")
+}
+
+/// A detach never gives up an export a retry can still serve.
+pub proof fn thm_a_detach_drops_only_what_can_never_serve(fate: Fate, headless: bool)
+    ensures
+        detach_withheld_spec(fate, headless) ==> fate == Fate::Withhold410 || headless,
+{
+}
+
+/// Liveness: an export that can never serve is detached when asked (no detach is refused for ever with no other way out).
+pub proof fn lemma_an_export_that_can_never_serve_is_detached(fate: Fate, headless: bool)
+    requires
+        fate == Fate::Withhold410 || headless,
+    ensures
+        detach_withheld_spec(fate, headless),
+{
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // R: a resize runs under the token its export holds
 // ---------------------------------------------------------------------------------------------------------------------------------
