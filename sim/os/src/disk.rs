@@ -140,6 +140,8 @@ pub(crate) struct Open {
 
 struct Lock {
     at: At,
+    /// The device and inode `/proc/locks` names it by.
+    file: (u64, u64),
     description: u64,
     exclusive: bool,
     proc: Proc,
@@ -548,14 +550,19 @@ impl State {
     }
 
     /// `flock(2)`: locks belong to the open file description, and converting one drops it first. Whether it was granted.
-    pub fn flock(&mut self, o: Open, lock: Option<bool>, proc: Proc) -> bool {
+    pub fn flock(&mut self, o: Open, file: (u64, u64), lock: Option<bool>, proc: Proc) -> bool {
         self.locks.retain(|l| l.description != o.description);
         let Some(exclusive) = lock else { return true };
         if self.locks.iter().any(|l| l.at == o.at && (exclusive || l.exclusive)) {
             return false;
         }
-        self.locks.push(Lock { at: o.at, description: o.description, exclusive, proc });
+        self.locks.push(Lock { at: o.at, file, description: o.description, exclusive, proc });
         true
+    }
+
+    /// Every lock held: whose, whether it is exclusive, and of which device and inode.
+    pub fn locks(&self) -> impl Iterator<Item = (Proc, bool, (u64, u64))> {
+        self.locks.iter().map(|l| (l.proc, l.exclusive, l.file))
     }
 
     pub fn is_full(&self, disk: usize) -> bool {

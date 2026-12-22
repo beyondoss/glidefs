@@ -1,7 +1,14 @@
 //! A machine that runs the GlideFS daemon: processes that can die at any instant, a disk that outlives them and a link to the cloud.
 //!
-//! The daemon starts as `glidefs/src/cli/server.rs` starts it (`prepare_router` line 58, `build_router_only` line 209, the loops of
-//! `serve_with_router_inner` line 405), and requests go through the production handler. What a machine has and the simulator does not:
+//! The daemon starts as `glidefs/src/cli/server.rs` starts it (`prepare_router`, `build_router_only`, the loops of `serve_with_router_inner`),
+//! and requests go through the production handler. It restarts under its guests in the three ways it does in production:
+//!
+//! * A crash: every process of the machine dies at once (`KillMode=mixed` takes the successor with the daemon).
+//! * A handoff (`systemctl reload`): the daemon starts a second process and runs the production predecessor and successor between them, over a
+//!   socket pair instead of the socket they bind.
+//! * A stop (`SIGTERM`): the steps of the signal loop's exit, while the guests' devices go on writing.
+//!
+//! What a machine has and the simulator does not:
 //!
 //! * A kernel to make `/dev/nbdN`. A PUT takes the default transport, `nbd`; netlink refuses (the simulator runs unprivileged), and production
 //!   carries on without the device (`block/api.rs:880`). It then writes no `nbd_devices.json`, which is how a restart knows its volumes
@@ -9,6 +16,8 @@
 //! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
 //! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
 //! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
+//! * ublk devices, which this build has no driver for. A handoff recovers none, and a request the kernel would queue across the cutover and give
+//!   to the successor ends here without an answer.
 //!
 //! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
 //! answer a slot the caller watches.
@@ -21,6 +30,10 @@ use futures::stream::{self, StreamExt};
 use glidefs::block::api::handle_request_for_test;
 use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
+use glidefs::block::write_cache::set_successor_passive;
+use glidefs::handoff::predecessor::{HandoffOutcome, Successor, run_predecessor_on};
+use glidefs::handoff::successor::run_successor_on;
+use glidefs::handoff::{HandoffCoordinator, HandoffTimeouts};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
@@ -28,6 +41,7 @@ use simos::{Disk, resume, stall};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -54,6 +68,31 @@ pub fn name(vol: Vol) -> String {
     format!("vol-{vol}")
 }
 
+/// `[servers.nbd]`, unconfigured.
+fn nbd_config() -> glidefs::config::NbdConfig {
+    serde_json::from_str("{}").expect("every field has a default")
+}
+
+/// `RestartSec` of `deploy/systemd/glidefs.service`: how long after a daemon fails the next one starts.
+const RESTART_AFTER: Duration = Duration::from_secs(10);
+
+/// The processes that are successors not yet serving. In production each is a process of its own, and its
+/// `block::write_cache::set_successor_passive` a static of its own; here all share one, set for whoever runs.
+static PASSIVE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Told by the scheduler whose thread runs next ([`simos::on_run`]).
+pub fn runs(proc: simos::Proc) {
+    set_successor_passive(PASSIVE.lock().expect("no thread dies holding the list").contains(&proc.0));
+}
+
+fn passive(proc: simos::Proc, is: bool) {
+    let mut list = PASSIVE.lock().expect("no thread dies holding the list");
+    list.retain(|p| *p != proc.0);
+    if is {
+        list.push(proc.0);
+    }
+}
+
 pub struct Node {
     pub id: NodeId,
     dir: PathBuf,
@@ -66,6 +105,8 @@ pub struct Node {
 #[derive(Default)]
 struct Machine {
     boots: u32,
+    /// How often the machine itself has restarted, and with it its guests and its instd.
+    restarts: u32,
     /// How many faults are holding the machine off, stopped or full. Each ends by itself, and the last to end heals.
     off: u32,
     stopped: u32,
@@ -79,9 +120,36 @@ struct Machine {
 struct Process {
     boot: Boot,
     proc: simos::Proc,
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Order>,
     bell: Arc<Bell>,
     up: AtomicBool,
+    /// The daemon that started it to take over from it.
+    parent: Option<simos::Proc>,
+    /// Stopping: it takes no more requests.
+    stopping: AtomicBool,
+    /// Its ends of sockets, kept so that they close when it dies, as the kernel closes them.
+    socks: Mutex<Vec<OwnedFd>>,
+}
+
+impl Process {
+    fn closes(&self) {
+        for s in self.socks.lock().expect("no thread dies holding a process's sockets").iter() {
+            // SAFETY: a descriptor this owns.
+            unsafe { libc::shutdown(s.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+    }
+
+    fn holds(&self, sock: &OwnedFd) {
+        let dup = sock.try_clone().expect("a descriptor");
+        self.socks.lock().expect("no thread dies holding a process's sockets").push(dup);
+    }
+}
+
+/// What a daemon's main thread is told.
+enum Order {
+    Run(Job),
+    /// The signal loop ends and `main` returns: the runtime is dropped, the process exits, and after `restart` another starts.
+    Exit { restart: Option<Duration> },
 }
 
 /// A request on its way into a daemon.
@@ -134,6 +202,20 @@ impl Bell {
 struct Daemon {
     router: Arc<ExportRouter>,
     devices: Devices,
+    /// One handoff at a time (`server.rs`, `handoff_in_progress`).
+    handoff: tokio::sync::Mutex<()>,
+    /// Once stopping, what the guests' devices hold: the router forgets its exports as it drains them, and ublk goes on calling them.
+    held: Mutex<Option<BTreeMap<String, Arc<BlockHandler>>>>,
+}
+
+impl Daemon {
+    async fn handler(&self, name: &str) -> Option<Arc<BlockHandler>> {
+        let held = self.held.lock().expect("no thread dies holding the devices").as_ref().map(|h| h.get(name).cloned());
+        match held {
+            Some(h) => h,
+            None => self.router.get_handler(name).await,
+        }
+    }
 }
 
 /// The kernel's NBD devices, as far as the daemon's disk remembers them.
@@ -210,26 +292,86 @@ impl Node {
 
     /// Start a daemon unless the machine is off or one is running or starting.
     pub fn start(self: &Arc<Self>) {
-        let (jobs, inbox) = mpsc::channel::<Job>();
+        let (jobs, inbox) = mpsc::channel();
         let process = {
             let mut m = self.machine();
             if m.off > 0 || !m.procs.is_empty() {
                 return;
             }
-            m.boots += 1;
-            let boot = Boot { node: self.id, boot: m.boots };
-            let proc = simos::Proc(u32::from(self.id) * 1000 + m.boots);
-            let p = Arc::new(Process { boot, proc, jobs, bell: Arc::default(), up: AtomicBool::new(false) });
-            m.procs.push(Arc::clone(&p));
-            p
+            self.new_process(&mut m, jobs, None)
         };
         let (node, me) = (Arc::clone(self), Arc::clone(&process));
-        simos::spawn_in(process.proc, move || node.daemon(&me, inbox));
+        self.run(&process, move || node.daemon(&me, inbox, None));
+    }
+
+    fn new_process(&self, m: &mut Machine, jobs: mpsc::Sender<Order>, parent: Option<simos::Proc>) -> Arc<Process> {
+        m.boots += 1;
+        let boot = Boot { node: self.id, boot: m.boots };
+        let p = Arc::new(Process {
+            boot,
+            proc: simos::Proc(u32::from(self.id) * 1000 + m.boots),
+            jobs,
+            bell: Arc::default(),
+            up: AtomicBool::new(false),
+            parent,
+            stopping: AtomicBool::new(false),
+            socks: Mutex::default(),
+        });
+        m.procs.push(Arc::clone(&p));
+        p
+    }
+
+    fn run(&self, p: &Process, main: impl FnOnce() + Send + 'static) {
+        simos::spawn_in(p.proc, main);
         let m = self.machine();
-        set_skew(process.proc, m.skew_ms);
+        set_skew(p.proc, m.skew_ms);
         if m.stopped > 0 {
-            stall(process.proc);
+            stall(p.proc);
         }
+    }
+
+    /// `spawn_successor` (`handoff/predecessor.rs`): a second daemon, told to take over from `parent` on `sock`.
+    fn succeed(self: &Arc<Self>, parent: &Process, sock: OwnedFd) -> Arc<Process> {
+        let (jobs, inbox) = mpsc::channel();
+        let process = self.new_process(&mut self.machine(), jobs, Some(parent.proc));
+        simos::adopt(process.proc, parent.proc);
+        process.holds(&sock);
+        let (node, me) = (Arc::clone(self), Arc::clone(&process));
+        self.run(&process, move || node.daemon(&me, inbox, Some(sock)));
+        process
+    }
+
+    /// The process `p` is gone, by its own exit or by `SIGKILL`; then after `restart` the next one starts. Not for a thread of `p`.
+    fn end(self: &Arc<Self>, p: &Arc<Process>, restart: Option<Duration>) {
+        {
+            let mut m = self.machine();
+            let Some(i) = m.procs.iter().position(|q| Arc::ptr_eq(q, p)) else { return };
+            m.procs.remove(i);
+        }
+        simos::kill(p.proc);
+        self.gone(p, DiskLeft::Whole);
+        if let Some(after) = restart {
+            std::thread::sleep(after);
+            self.start();
+        }
+    }
+
+    /// What follows a death: the kernel closes what the process held, and the history is told of one that served or was the only one.
+    fn gone(&self, p: &Arc<Process>, disk: DiskLeft) {
+        passive(p.proc, false);
+        p.closes();
+        if p.up.load(Ordering::Relaxed) || p.parent.is_none() {
+            self.history.push(What::Down { boot: p.boot, disk });
+        }
+        p.bell.die();
+        // Its channel and bell stay: a dropped sender would wake threads that are dead.
+        std::mem::forget(Arc::clone(p));
+    }
+
+    /// The successor of a handoff dies on its own. Whether there was one that did not yet serve.
+    pub fn kill_successor(self: &Arc<Self>) -> bool {
+        let found = self.machine().procs.iter().find(|p| p.parent.is_some() && !p.up.load(Ordering::Relaxed)).cloned();
+        found.inspect(|p| self.end(p, None)).is_some()
     }
 
     /// Wait until the node serves.
@@ -243,6 +385,7 @@ impl Node {
         let (procs, last) = {
             let mut m = self.machine();
             m.off += 1;
+            m.restarts += u32::from(disk != DiskLeft::Whole);
             (std::mem::take(&mut m.procs), Boot { node: self.id, boot: m.boots })
         };
         for p in &procs {
@@ -262,11 +405,13 @@ impl Node {
             self.history.push(What::Down { boot: last, disk });
         }
         for p in procs {
-            self.history.push(What::Down { boot: p.boot, disk });
-            p.bell.die();
-            // Its channel and bell stay: a dropped sender would wake threads that are dead.
-            std::mem::forget(p);
+            self.gone(&p, disk);
         }
+    }
+
+    /// How often the machine has restarted. A daemon that restarts alone leaves it, and the guests run on.
+    pub fn restarts(&self) -> u32 {
+        self.machine().restarts
     }
 
     /// One reason to be off has passed; with none left, the daemon starts.
@@ -314,33 +459,53 @@ impl Node {
         m.procs.iter().for_each(|p| set_skew(p.proc, ms));
     }
 
-    /// The daemon's life, on its own threads.
-    fn daemon(&self, me: &Process, inbox: mpsc::Receiver<Job>) {
+    /// The daemon's life, on its own threads: started by systemd, or as the successor on `sock` (`server.rs`, `run_server_as_successor`).
+    fn daemon(self: &Arc<Self>, me: &Arc<Process>, inbox: mpsc::Receiver<Order>, sock: Option<OwnedFd>) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime");
-        let daemon = rt.block_on(async {
+        let started = rt.block_on(async {
+            if let Some(sock) = sock {
+                return self.take_over(me, sock).await;
+            }
             loop {
                 match self.open().await {
-                    Ok(d) => break d,
+                    Ok(d) => break Some(d),
                     // The process exits and systemd starts another (`deploy/systemd/glidefs.service`, `RestartSec=10`).
-                    Err(_) => tokio::time::sleep(Duration::from_secs(10)).await,
+                    Err(_) => tokio::time::sleep(RESTART_AFTER).await,
                 }
             }
         });
+        let Some(daemon) = started else { return self.exit(me, None) };
         me.up.store(true, Ordering::Relaxed);
         self.history.push(What::Up(me.boot));
         me.bell.ring();
-        for job in inbox {
-            rt.spawn(job(Arc::clone(&daemon)));
+        for order in &inbox {
+            match order {
+                Order::Run(job) => drop(rt.spawn(job(Arc::clone(&daemon)))),
+                Order::Exit { restart } => {
+                    drop(daemon);
+                    rt.shutdown_timeout(Duration::from_secs(10));
+                    self.exit(me, restart);
+                }
+            }
         }
         // The world keeps the sender of every process it has not killed, so the inbox does not end.
     }
 
-    /// Start up, in the order `server.rs` does.
-    async fn open(&self) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
-        // server.rs:65-80: the store and its conditional DELETE. :112-127: the metadata store, connected, paired and probed.
+    /// This process is over: the world ends it, since a thread cannot go on past its own death.
+    fn exit(self: &Arc<Self>, me: &Arc<Process>, restart: Option<Duration>) -> ! {
+        let (node, me) = (Arc::clone(self), Arc::clone(me));
+        simos::spawn_in(simos::Proc::WORLD, move || node.end(&me, restart));
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// `server.rs`, `prepare_router`: the store, the metadata store and a router with no export open.
+    async fn router(&self) -> Result<Arc<ExportRouter>, Box<dyn std::error::Error>> {
+        // The store and its conditional DELETE; the metadata store, connected, paired and probed.
         let (objects, cond_delete, heads) = (self.link.objects(), self.link.cond_delete(), self.link.metastore().await);
-        // server.rs:181: the router, with the production defaults.
-        let nbd: glidefs::config::NbdConfig = serde_json::from_str("{}")?;
+        // The router, with the production defaults.
+        let nbd = nbd_config();
         let config = RouterConfig {
             object_store: objects,
             db_path: super::DB.into(),
@@ -358,9 +523,39 @@ impl Node {
             base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
             profile: None,
         };
-        let router = Arc::new(ExportRouter::new(config).await?.with_cond_delete(Some(cond_delete)).with_metastore(heads));
+        Ok(Arc::new(ExportRouter::new(config).await?.with_cond_delete(Some(cond_delete)).with_metastore(heads)))
+    }
+
+    /// Start up, in the order `server.rs` does.
+    async fn open(&self) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
+        let router = self.router().await?;
         recover(&router).await;
-        // server.rs:418: cleanups the store would not take.
+        Ok(self.serve(router).await)
+    }
+
+    /// The successor's start: `run_successor`, the flush gates reopened on its go-ahead, then the same serving as a cold start. `None`: it
+    /// gave up, and the process exits (`server.rs` returns the error out of `main`).
+    async fn take_over(&self, me: &Process, sock: OwnedFd) -> Option<Arc<Daemon>> {
+        let parent = me.parent.expect("a successor has one");
+        passive(me.proc, true);
+        set_successor_passive(true);
+        let router = self.router().await.ok()?;
+        let coord = Arc::new(HandoffCoordinator::new(Arc::clone(&router)));
+        let taken = run_successor_on(socket(sock), Arc::clone(&coord), HandoffTimeouts::default()).await.ok()?;
+        coord.reopen_caches_after_commit(&taken.go_ahead).await;
+        passive(me.proc, false);
+        set_successor_passive(false);
+        let daemon = self.serve(router).await;
+        // The history has one daemon of a node at a time: this one serves once the predecessor, which exits after `COMMIT`, is gone.
+        while self.machine().procs.iter().any(|p| p.proc == parent) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Some(daemon)
+    }
+
+    /// `serve_with_router_inner`: the background loops and the devices.
+    async fn serve(&self, router: Arc<ExportRouter>) -> Arc<Daemon> {
+        // Cleanups the store would not take.
         let owed = Arc::clone(&router);
         tokio::spawn(async move {
             loop {
@@ -368,10 +563,53 @@ impl Node {
                 owed.settle_owed().await;
             }
         });
-        // server.rs:440-505: a device for every export that serves.
+        // A device for every export that serves.
         let devices = Devices { map: self.dir.join("nbd_devices.json"), held: Default::default() };
         devices.sync(&router).await;
-        Ok(Arc::new(Daemon { router, devices }))
+        Arc::new(Daemon { router, devices, handoff: Default::default(), held: Mutex::default() })
+    }
+
+    /// `systemctl reload`: the serving daemon hands over to a new one (`server.rs`, `run_predecessor_handoff_with_opts`). Returns when the
+    /// attempt is over, however it ended.
+    pub fn handoff(self: &Arc<Self>) {
+        let (node, Some(me)) = (Arc::clone(self), self.serving()) else { return };
+        drop(self.call(Duration::from_secs(600), move |d| async move {
+            let Ok(_one) = d.handoff.try_lock() else { return Some(()) };
+            let (ours, theirs) = socket_pair();
+            me.holds(&ours);
+            let mut child = Child { process: node.succeed(&me, theirs), node };
+            let coord = Arc::new(HandoffCoordinator::new(Arc::clone(&d.router)));
+            let restart = match run_predecessor_on(coord, &socket(ours), &mut child, HandoffTimeouts::default()).await {
+                Ok(HandoffOutcome::Succeeded { .. }) => None,
+                // It serves nothing and exits non-zero.
+                Ok(HandoffOutcome::NotServed { .. }) => Some(RESTART_AFTER),
+                _ => return Some(()),
+            };
+            drop(me.jobs.send(Order::Exit { restart }));
+            None
+        }));
+    }
+
+    /// `systemctl restart`: `SIGTERM` as the signal loop takes it, step by step, then a new process. The listeners close, the exports drain and
+    /// close within `shutdown_timeout`, and the process exits whether or not they could. The guests' devices go on meanwhile.
+    pub fn stop(self: &Arc<Self>) {
+        let Some(me) = self.serving() else { return };
+        drop(self.call(Duration::from_secs(600), move |d| async move {
+            if me.stopping.swap(true, Ordering::Relaxed) {
+                return Some(());
+            }
+            let mut held = BTreeMap::new();
+            for name in d.router.list_export_names().await {
+                if let Some(h) = d.router.get_handler(&name).await {
+                    held.insert(name, h);
+                }
+            }
+            *d.held.lock().expect("no thread dies holding the devices") = Some(held);
+            drop(tokio::time::timeout(nbd_config().shutdown_timeout(), d.router.shutdown()).await);
+            glidefs::block::pack::drain_drop_aborts(Duration::from_secs(10)).await;
+            drop(me.jobs.send(Order::Exit { restart: Some(Duration::ZERO) }));
+            None::<()>
+        }));
     }
 
     /// Send `f` to the serving process and wait for what it returns. `None` from `f`: it gave no answer.
@@ -391,12 +629,16 @@ impl Node {
                 }
             })
         });
-        p.jobs.send(job).map_err(|_| Lost::Died)?;
+        p.jobs.send(Order::Run(job)).map_err(|_| Lost::Died)?;
         p.bell.wait(within, || slot.lock().expect("no thread dies holding an answer").take())
     }
 
     /// The production request handler.
     pub fn http(&self, method: Method, uri: String, body: Vec<u8>, within: Duration) -> Reply {
+        // A stopping daemon's listeners are closed.
+        if self.serving().is_some_and(|p| p.stopping.load(Ordering::Relaxed)) {
+            return Reply::Died;
+        }
         let answer = self.call(within, move |d| async move {
             let changes = method != Method::GET && method != Method::HEAD;
             let request = Request::builder().method(method).uri(uri).body(Full::new(Bytes::from(body))).expect("a request");
@@ -420,7 +662,7 @@ impl Node {
     /// Guest I/O, straight to the handler as ublk and NBD send it. `None`: the volume is not attached here.
     pub fn io(&self, vol: Vol, step: StepId, io: Io, within: Duration) -> Option<IoReply> {
         let answer = self.call(within, move |d| async move {
-            Some(match d.router.get_handler(&name(vol)).await {
+            Some(match d.handler(&name(vol)).await {
                 Some(h) => Some(guest(h, step, io).await),
                 None => None,
             })
@@ -434,9 +676,38 @@ impl Node {
 
     /// The size of the volume attached here, in pages: what a guest's device would report.
     pub fn volume_pages(&self, vol: Vol, within: Duration) -> Option<u32> {
-        let size = self.call(within, move |d| async move { Some(d.router.get_handler(&name(vol)).await.map(|h| h.device_size())) });
+        let size = self.call(within, move |d| async move { Some(d.handler(&name(vol)).await.map(|h| h.device_size())) });
         size.ok().flatten().map(|bytes| (bytes / PAGE as u64) as u32)
     }
+}
+
+/// The predecessor's child, as `handoff::predecessor` puts it down.
+struct Child {
+    node: Arc<Node>,
+    process: Arc<Process>,
+}
+
+#[async_trait::async_trait]
+impl Successor for Child {
+    async fn reap(&mut self) -> bool {
+        self.node.end(&self.process, None);
+        true
+    }
+}
+
+/// The handoff socket, already connected: `SOCK_SEQPACKET`, as both sides make it.
+fn socket_pair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    // SAFETY: room for two descriptors.
+    let r = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) };
+    assert_eq!(r, 0, "a socket pair");
+    // SAFETY: two new descriptors, owned from here.
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+/// Inside the runtime that will use it.
+fn socket(fd: OwnedFd) -> tokio::net::UnixDatagram {
+    tokio::net::UnixDatagram::from_std(fd.into()).expect("a socket")
 }
 
 /// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch.

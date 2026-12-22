@@ -39,7 +39,18 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
             record();
             node.fail_syncs(u32::from(n));
         }
-        Fault::Stop { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => world.history.push(What::NotSimulated { step }),
+        Fault::FailReads { .. } | Fault::FlipBits { .. } => world.history.push(What::NotSimulated { step }),
+        // Both take their time under the guests, beside the faults that follow.
+        Fault::Stop { node: id } | Fault::Handoff { node: id } => {
+            let Some(n) = node(id).filter(|n| n.boot().is_some()) else { return skipped() };
+            record();
+            let handoff = matches!(fault, Fault::Handoff { .. });
+            world.later(0, move |_| if handoff { n.handoff() } else { n.stop() });
+        }
+        Fault::KillSuccessor { node: id } => match node(id).filter(|n| n.kill_successor()) {
+            Some(_) => record(),
+            None => skipped(),
+        },
         Fault::ClockSkew { node: id, ms } => {
             let Some(n) = node(id) else { return skipped() };
             record();
@@ -61,12 +72,6 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
                 }
             });
         }
-        // A successor needs what `handoff` does not export: the flush cut before HELLO_ACK (`coordinator.rs:275`) and the export-set fence
-        // (`router.rs:6036`).
-        Fault::Handoff { node: id } => match node(id) {
-            Some(_) => world.history.push(What::NotSimulated { step }),
-            None => skipped(),
-        },
     }
 }
 

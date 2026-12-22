@@ -11,6 +11,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::fmt::Write as _;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -427,6 +428,7 @@ impl Ctx {
         let mine = s.threads[self.me].baton;
         pass(s.threads[next].baton);
         take(mine);
+        resumed(self.me);
     }
 
     /// Register a thread about to be created; it is ready once [`Self::born`] says it exists.
@@ -507,6 +509,21 @@ fn take(baton: &AtomicU32) {
 pub fn newborn(me: usize, baton: &'static AtomicU32) {
     take(baton);
     ME.set(me);
+    resumed(me);
+}
+
+static ON_RUN: OnceLock<fn(Proc)> = OnceLock::new();
+
+/// Tell `f` whose thread runs, each time the baton reaches one. A static of the code under simulation is one for all its processes; one that is
+/// a process's own in production is set from here. `f` makes no hooked call.
+pub fn on_run(f: fn(Proc)) {
+    ON_RUN.set(f).expect("one listener");
+}
+
+fn resumed(me: usize) {
+    if let Some(f) = ON_RUN.get() {
+        f(sim().threads[me].proc);
+    }
 }
 
 pub fn baton_of(t: usize) -> &'static AtomicU32 {

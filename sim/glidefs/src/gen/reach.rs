@@ -158,6 +158,10 @@ impl Seen {
             What::Fault { fault: Fault::Handoff { node }, .. } => {
                 self.handoff.insert(*node);
             }
+            // A node that dies first restarts for that, not because it was handed over.
+            What::Fault { fault: Fault::Kill { node, .. } | Fault::PowerLoss { node, .. } | Fault::LoseDisk { node, .. }, .. } => {
+                self.handoff.remove(node);
+            }
             What::Fault { .. } | What::NotSimulated { .. } | What::Settled | What::Stored { .. } => {}
             What::Up(boot) => {
                 if self.handoff.remove(&boot.node) {

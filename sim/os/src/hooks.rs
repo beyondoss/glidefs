@@ -374,6 +374,33 @@ unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int
     errno_result(unsafe { raw::syscall(libc::SYS_recvfrom, [i64::from(fd), buf as i64, len as i64, i64::from(flags), 0, 0]) }) as ssize_t
 }
 
+/// A send with ancillary data, as the handoff's socket makes it: a `write` with an envelope.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sendmsg(fd: c_int, msg: *const libc::msghdr, flags: c_int) -> ssize_t {
+    // SAFETY: the caller's arguments, unchanged.
+    let r = unsafe { raw::syscall(libc::SYS_sendmsg, [i64::from(fd), msg as i64, i64::from(flags), 0, 0, 0]) };
+    enter(|c| {
+        c.wake(Wait::Epoll, usize::MAX);
+        c.preempt(Event::Write, 0);
+    });
+    errno_result(r) as ssize_t
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut libc::msghdr, flags: c_int) -> ssize_t {
+    // SAFETY: the caller's arguments, unchanged.
+    errno_result(unsafe { raw::syscall(libc::SYS_recvmsg, [i64::from(fd), msg as i64, i64::from(flags), 0, 0, 0]) }) as ssize_t
+}
+
+/// The peer reads end of file from here on, as when the process at this end dies: pollers look again.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
+    // SAFETY: no pointers.
+    let r = unsafe { raw::syscall(libc::SYS_shutdown, [i64::from(fd), i64::from(how), 0, 0, 0, 0]) };
+    enter(|c| c.wake(Wait::Epoll, usize::MAX));
+    errno_result(r) as c_int
+}
+
 // --- refused ---
 
 /// Calls that would let the code under simulation leave it: another process, a real network, a wait the scheduler cannot see. A simulated thread
@@ -395,12 +422,12 @@ macro_rules! refused {
         )*
         /// Referring to them puts them in every binary that simulates.
         fn link_refused() {
-            std::hint::black_box([$($name as *const ()),*, socket as *const (), send as *const (), recv as *const (), epoll_ctl as *const ()]);
+            std::hint::black_box([$($name as *const ()),*, socket as *const (), send as *const (), recv as *const (), epoll_ctl as *const (), sendmsg as *const (), recvmsg as *const (), shutdown as *const ()]);
         }
     };
 }
 
-refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll bind sendmsg recvmsg pipe2 chdir chroot
+refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll bind pipe2 chdir chroot
     setuid setgid setgroups setpgid setsid);
 
 fn unsimulated(what: std::fmt::Arguments) -> ! {

@@ -70,11 +70,25 @@ fn on_fd(fd: c_int, f: impl FnOnce(&mut Ctx, At) -> i64) -> Option<i64> {
     enter(|c| Some(f(c, tracked(fd)?))).flatten()
 }
 
+/// A descriptor that reads `said`, or the kernel's error.
+fn in_memory(said: &str) -> i64 {
+    let fd = sys(libc::SYS_memfd_create, [c"proc".as_ptr() as i64, i64::from(libc::MFD_CLOEXEC), 0, 0, 0, 0]);
+    if fd >= 0 {
+        let wrote = sys(libc::SYS_pwrite64, [fd, said.as_ptr() as i64, said.len() as i64, 0, 0, 0]);
+        assert_eq!(wrote, said.len() as i64, "memory takes a few lines");
+    }
+    fd
+}
+
 fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
     let open = || sys(libc::SYS_openat, [i64::from(dirfd), path as i64, i64::from(flags), i64::from(mode), 0, 0]);
     // SAFETY: the caller's C string, as libc's contract.
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
+        if let Some(said) = crate::proc::read(name.to_bytes(), c.proc()) {
+            c.preempt(Event::Open, flags as u64);
+            return in_memory(&said);
+        }
         if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 && parent(dirfd, name).is_some() {
             c.preempt(Event::Open, flags as u64);
         }
@@ -213,9 +227,10 @@ unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
             libc::LOCK_EX => Some(true),
             _ => None,
         };
+        let st = fstat(fd);
         let mut s = state();
         let o = *s.fds.get(&fd)?;
-        Some(match s.flock(o, lock, proc) {
+        Some(match s.flock(o, (st.st_dev, st.st_ino), lock, proc) {
             true => 0,
             false if op & libc::LOCK_NB != 0 => i64::from(-libc::EWOULDBLOCK),
             false => refuse("a blocking flock that must wait"),

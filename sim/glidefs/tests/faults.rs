@@ -132,6 +132,102 @@ fn a_cut_link_fails_the_create_that_needs_it() {
     assert_ne!(answer(&h, 1).expect("an answer").0, "Ok");
 }
 
+fn handoff() -> Value {
+    json!({"Handoff": {"node": 0}})
+}
+
+/// Writes that no flush covers, the daemon restarted under them by `restart`, then a read of them, a write, a flush and a read of that.
+fn across_a_restart(name: &str, seed: u64, restart: &[Value]) -> Vec<Value> {
+    let mut steps = vec![create(), write(10_000)];
+    steps.extend([read(60_000), write(10), flush(10), read(10)]);
+    steps.extend(restart.iter().cloned());
+    history(name, seed, &steps).0
+}
+
+/// Every acknowledged byte is there afterwards, and the daemon serves on: the guest was asked nothing and told of no failure.
+fn serves_on(name: &str, h: &[Value]) {
+    assert_eq!(answer(h, 3).map(|a| a.0), Some(&written(2)), "{name}: a write no flush covered: {h:?}");
+    assert_eq!(answer(h, 5).map(|a| a.0), Some(&json!("Ok")), "{name}: the flush: {h:?}");
+    assert_eq!(answer(h, 6).map(|a| a.0), Some(&written(4)), "{name}: {h:?}");
+}
+
+#[test]
+fn a_handoff_keeps_every_acknowledged_write() {
+    for seed in 1..=8 {
+        let h = across_a_restart("handoff", seed, &[chaos(30_000, handoff())]);
+        assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "seed {seed}: {h:?}");
+        serves_on("handoff", &h);
+    }
+}
+
+#[test]
+fn writes_go_on_through_a_handoff() {
+    for seed in 1..=8 {
+        let mut steps = vec![create()];
+        steps.push(write(10_000));
+        steps.extend((0..40).map(|_| write(5)));
+        steps.extend([read(60_000), chaos(10_010, handoff())]);
+        let h = history("handoff-busy", seed, &steps).0;
+        let last = (2..=42).rev().find(|&s| answer(&h, s).is_some_and(|a| a.0 == "Ok")).expect("an acknowledged write");
+        let got = &answer(&h, 43).expect("a read").0["Pages"][0]["Written"];
+        assert!(got.as_u64().expect("a page of a write") >= last, "seed {seed}: the last acknowledged write is {last}, found {got}: {h:?}");
+    }
+}
+
+#[test]
+fn a_successor_that_dies_leaves_the_daemon_serving() {
+    let mut cut = 0;
+    for seed in 1..=8 {
+        let kill = chaos(20, json!({"KillSuccessor": {"node": 0}}));
+        let h = across_a_restart("successor-dies", seed, &[chaos(30_000, handoff()), kill]);
+        // Whether it died in time is the seed's: then the daemon never changed.
+        if boots(&h) == vec![1] {
+            cut += 1;
+            serves_on("successor-dies", &h);
+        }
+    }
+    assert!(cut > 0, "no seed killed the successor under way");
+}
+
+#[test]
+fn a_daemon_killed_during_its_handoff_restarts_on_its_disk() {
+    for seed in 1..=8 {
+        let kill = chaos(20, json!({"Kill": {"node": 0, "down_ms": 500}}));
+        let h = across_a_restart("killed-in-handoff", seed, &[chaos(30_000, handoff()), kill]);
+        serves_on("killed-in-handoff", &h);
+    }
+}
+
+#[test]
+fn a_stop_drains_and_the_next_daemon_serves() {
+    for seed in 1..=4 {
+        let h = across_a_restart("stop", seed, &[chaos(30_000, json!({"Stop": {"node": 0}}))]);
+        assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "seed {seed}: {h:?}");
+        serves_on("stop", &h);
+    }
+}
+
+#[test]
+fn a_stop_that_cannot_drain_keeps_the_writes_on_disk() {
+    for seed in 1..=4 {
+        let cut = chaos(29_000, json!({"Link": {"node": 0, "what": "Down", "for_ms": 100_000}}));
+        let stop = chaos(1000, json!({"Stop": {"node": 0}}));
+        let mut steps = vec![create(), write(10_000), read(200_000), write(10), flush(10), read(10)];
+        steps.extend([cut, stop]);
+        let h = history("stop-undrained", seed, &steps).0;
+        assert_eq!(downs(&h), vec!["Whole"], "seed {seed}: {h:?}");
+        serves_on("stop-undrained", &h);
+    }
+}
+
+/// A crashed daemon is sent nothing: what it recovered from its disk has to take a write and flush it.
+#[test]
+fn a_restarted_daemon_flushes_without_being_told_anything() {
+    let h = across_a_restart("killed", 1, &[chaos(30_000, json!({"Kill": {"node": 0, "down_ms": 1000}}))]);
+    assert_eq!(boots(&h), vec![1, 2]);
+    serves_on("killed", &h);
+}
+
 /// Every fault at once on a busy volume, over 500 seeds, each run twice.
 #[test]
 fn every_fault_repeats() {
@@ -144,6 +240,8 @@ fn every_fault_repeats() {
         json!({"FailSyncs": {"node": 0, "n": 2}}),
         json!({"ClockSkew": {"node": 0, "ms": -60_000}}),
         json!({"Handoff": {"node": 0}}),
+        json!({"KillSuccessor": {"node": 0}}),
+        json!({"Stop": {"node": 0}}),
         link(json!({"Errors": {"one_in": 2}})),
         link(json!({"LostReplies": {"one_in": 2}})),
         link(json!({"Slow": {"ms": 500}})),

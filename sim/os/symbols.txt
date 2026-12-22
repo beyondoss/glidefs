@@ -69,8 +69,9 @@ socket : hooked
 bind : refused
 send : hooked
 recv : hooked
-sendmsg : refused
-recvmsg : refused
+sendmsg : hooked
+recvmsg : hooked
+shutdown : hooked
 pipe2 : refused
 chdir : refused
 chroot : refused

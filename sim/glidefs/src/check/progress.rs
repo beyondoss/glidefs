@@ -215,7 +215,7 @@ impl Progress {
                 (node, lasts + extra)
             }
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
-            Fault::Handoff { node } | Fault::Stop { node } => (node, RECOVERY),
+            Fault::Handoff { node } | Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => return self.failing.entry(node).or_default().push((at, Duration::MAX)),
             Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => return,
         };

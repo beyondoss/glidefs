@@ -7,7 +7,7 @@ mod lanes;
 mod node;
 
 use crate::history::{Answer, History, What};
-use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
+use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Step, StepId, VOLUME_PAGES, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
 use std::sync::atomic::AtomicU32;
@@ -55,6 +55,7 @@ impl World {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
+        simos::on_run(node::runs);
         let cloud = Cloud::new(seed);
         let history = Arc::new(History::default());
         let dir = std::env::temp_dir().join("nodes");
@@ -98,6 +99,8 @@ impl World {
             Some(IoReply::Answered(answer)) => answer,
             Some(IoReply::TimedOut) => Answer::TimedOut,
             Some(IoReply::Died) => return,
+            // The guest runs on and its device is there, so a daemon that serves no such volume fails the request.
+            None if self.control.running(vol) == Some((node.id, node.restarts())) => Answer::IoError("no export serves the device".into()),
             None => return self.history.push(What::Skipped { step }),
         };
         self.history.push(What::Answer { step, call: 0, answer });
@@ -120,7 +123,7 @@ impl World {
         let mut step = plan.steps.iter().map(|s| s.id).max().unwrap_or(0);
         for vol in self.control.live() {
             let Some(node) = self.control.attached(vol).and_then(|id| self.node(id)) else { continue };
-            let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
+            let size = node.volume_pages(vol, DEADLINE).unwrap_or(VOLUME_PAGES);
             let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false, fill: Fill::Own };
             let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
             ios.extend(looked_at(plan, vol, size).into_iter().map(|(page, pages)| Io::Read { page, pages }));

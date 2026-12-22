@@ -23,6 +23,11 @@
 //! | Takeover (`orchestrator/src/coordinator/creation.rs:181`) | an attach at a new token on another node | `cache_lost` and the loss accepted: `POST /rollback?ref`, then the attach again. Beyond never sends a rollback itself: an operator does |
 //! | Resize | the attach PUT with a larger `size_gb` | GlideFS's contract (`glidefs/src/block/api.rs`, "resize"); instd never sends it |
 //!
+//! When instd sends that PUT again on its own is when its guests are started again: the machine restarted (`instance/manager/respawn.rs:38`,
+//! `volume/manager.rs:453`, and `:1075` for a device's new number). A daemon that restarts alone, by a crash, a stop or a handoff, is sent
+//! nothing: instd's units only start after it (`ansible/roles/compute/templates/instd.service.j2:17`), and its recovery leaves an `Attached`
+//! volume as it is (`volume/recovery.rs`, the last arm). The volume must be served from the daemon's own recovery.
+//!
 //! Left out: the `fsync` itself (there is no page cache here), and `GET`s that only fill instd's caches.
 use super::{Reply, World};
 use crate::history::{Answer, Boot, DiskLeft, PAGE, Request, Token, What};
@@ -55,7 +60,7 @@ struct State {
     bases: BTreeMap<u8, u64>,
     generation: u64,
     lease: u64,
-    leases: BTreeMap<Boot, u64>,
+    leases: BTreeMap<(NodeId, u32), u64>,
 }
 
 #[derive(Clone, Default)]
@@ -79,7 +84,8 @@ enum Life {
     Absent,
     /// A create or fork was sent and is not known to have finished.
     Making(Making),
-    Attached { on: NodeId, boot: Boot },
+    /// `restarts`: how often the node's machine had restarted when the volume was attached.
+    Attached { on: NodeId, restarts: u32 },
     Detached,
     /// A detach is running or failed (`Detaching`, `Failed`): no guest, and the export may still be there.
     Detaching,
@@ -137,6 +143,9 @@ struct Run<'a> {
 impl Run<'_> {
     fn up(&self, node: NodeId) -> Option<Boot> {
         self.world.node(node)?.boot()
+    }
+    fn restarts(&self, node: NodeId) -> u32 {
+        self.world.node(node).map_or(0, |n| n.restarts())
     }
     fn name(&self) -> String {
         name(self.vol)
@@ -221,6 +230,14 @@ impl Control {
         }
     }
 
+    /// Where the volume's guest was started, and on which run of that machine.
+    pub fn running(&self, vol: Vol) -> Option<(NodeId, u32)> {
+        match self.state().vols.get(&vol)?.life {
+            Life::Attached { on, restarts } => Some((on, restarts)),
+            _ => None,
+        }
+    }
+
     /// The volumes that exist, as far as the caller knows.
     pub fn live(&self) -> Vec<Vol> {
         self.state().vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging)).map(|(vol, _)| *vol).collect()
@@ -251,7 +268,7 @@ impl Control {
                 self.purge(run, v);
             }
             // A takeover declares the node dead: nothing is asked of it first.
-            Life::Attached { on, boot } if !matches!(run.op, plan::Control::Takeover { .. }) && run.up(on).is_some_and(|now| now != boot) => {
+            Life::Attached { on, restarts } if !matches!(run.op, plan::Control::Takeover { .. }) && run.up(on).is_some() && run.restarts(on) != restarts => {
                 run.op = plan::Control::Attach { on };
                 self.reassert(run, v, on, v.bytes);
             }
@@ -376,14 +393,14 @@ impl Control {
         state.generation += 1;
         let generation = state.generation;
         drop(state);
-        Token { generation, lease: self.lease(run.up(on).expect("placed on a node that is up")) }
+        Token { generation, lease: self.lease(on, run.restarts(on)) }
     }
 
-    /// The revision of the node's lease: claimed once by each boot, and every later claim is higher.
-    fn lease(&self, boot: Boot) -> u64 {
+    /// The revision of the node's lease: claimed once by each instd, which starts with its machine, and every later claim is higher.
+    fn lease(&self, node: NodeId, restarts: u32) -> u64 {
         let mut state = self.state();
         let next = state.lease + 1;
-        let lease = *state.leases.entry(boot).or_insert(next);
+        let lease = *state.leases.entry((node, restarts)).or_insert(next);
         state.lease = state.lease.max(lease);
         lease
     }
@@ -457,7 +474,10 @@ impl Control {
         v.life = Life::Making(m.clone());
         self.save(run.vol, v);
         let on = m.on;
-        let Some(boot) = run.up(on) else { return };
+        if run.up(on).is_none() {
+            return;
+        }
+        let restarts = run.restarts(on);
         let (mut uri, mut class) = (run.path("?intent=create"), "data_volume");
         let (from, token) = match &m.from {
             Origin::Blank => (None, m.token),
@@ -504,7 +524,7 @@ impl Control {
             v.life = Life::Detached;
             self.place(run, v, on);
         } else {
-            (v.life, v.token) = (Life::Attached { on, boot }, token);
+            (v.life, v.token) = (Life::Attached { on, restarts }, token);
         }
     }
 
@@ -517,19 +537,22 @@ impl Control {
     /// Attach a volume no VM holds, at a new token.
     fn place(&self, run: &mut Run, v: &mut Volume, on: NodeId) {
         let token = self.claim(run, on);
-        let Some(boot) = run.up(on) else { return };
-        if self.attach(run, v, on, token, v.bytes).ok() {
-            (v.life, v.token, v.home) = (Life::Attached { on, boot }, token, on);
+        let restarts = run.restarts(on);
+        if run.up(on).is_some() && self.attach(run, v, on, token, v.bytes).ok() {
+            (v.life, v.token, v.home) = (Life::Attached { on, restarts }, token, on);
         }
     }
 
     /// The same placement again, with the node's present lease: after a restart, for a redelivery, or with a larger size.
     fn reassert(&self, run: &mut Run, v: &mut Volume, on: NodeId, bytes: u64) {
-        let Some(boot) = run.up(on) else { return };
-        let token = Token { generation: v.token.generation, lease: self.lease(boot) };
+        if run.up(on).is_none() {
+            return;
+        }
+        let restarts = run.restarts(on);
+        let token = Token { generation: v.token.generation, lease: self.lease(on, restarts) };
         let got = self.attach(run, v, on, token, bytes);
         if got.ok() {
-            (v.life, v.token, v.bytes) = (Life::Attached { on, boot }, token, bytes);
+            (v.life, v.token, v.bytes) = (Life::Attached { on, restarts }, token, bytes);
         } else if got.definite() {
             v.life = Life::Detached;
         }
@@ -537,7 +560,10 @@ impl Control {
 
     fn takeover(&self, run: &mut Run, v: &mut Volume, to: NodeId, accept_loss: bool) {
         let token = self.claim(run, to);
-        let Some(boot) = run.up(to) else { return };
+        if run.up(to).is_none() {
+            return;
+        }
+        let restarts = run.restarts(to);
         let mut got = self.attach(run, v, to, token, v.bytes);
         if got.is("cache_lost") && accept_loss {
             let uri = run.named("/rollback", v);
@@ -549,7 +575,7 @@ impl Control {
         v.home = to;
         v.life = Life::Detached;
         if got.ok() {
-            (v.life, v.token) = (Life::Attached { on: to, boot }, token);
+            (v.life, v.token) = (Life::Attached { on: to, restarts }, token);
         }
     }
 

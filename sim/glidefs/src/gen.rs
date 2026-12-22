@@ -39,14 +39,15 @@ enum Kind {
     LoseDisk,
     Stall,
     Handoff,
+    Stop,
     DiskFull,
     FailSyncs,
     ClockSkew,
     Link,
 }
 
-const KINDS: [Kind; 9] =
-    [Kind::Kill, Kind::PowerLoss, Kind::LoseDisk, Kind::Stall, Kind::Handoff, Kind::DiskFull, Kind::FailSyncs, Kind::ClockSkew, Kind::Link];
+const KINDS: [Kind; 10] =
+    [Kind::Kill, Kind::PowerLoss, Kind::LoseDisk, Kind::Stall, Kind::Handoff, Kind::Stop, Kind::DiskFull, Kind::FailSyncs, Kind::ClockSkew, Kind::Link];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -143,6 +144,7 @@ impl Gen {
             Kind::LoseDisk => Fault::LoseDisk { node, down_ms },
             Kind::Stall => Fault::Stall { node, for_ms: stall_ms },
             Kind::Handoff => Fault::Handoff { node },
+            Kind::Stop => Fault::Stop { node },
             Kind::DiskFull => Fault::DiskFull { node, for_ms: 100 + self.below(5000) },
             Kind::FailSyncs => Fault::FailSyncs { node, n: 1 + self.below(3) as u8 },
             Kind::ClockSkew => {
@@ -172,6 +174,12 @@ impl Gen {
         let fault = self.fault(kind, node);
         let at = self.now + self.below(50);
         self.at(at, Act::Chaos(fault));
+        // Either side of a handoff may die at any point of it: the successor alone, or the daemon, which takes the successor with it.
+        if kind == Kind::Handoff && self.chance(30) {
+            let then = if self.chance(60) { Fault::KillSuccessor { node } } else { self.fault(Kind::Kill, node) };
+            let at = at + 1 + self.below(400);
+            self.at(at, Act::Chaos(then));
+        }
     }
 
     /// A page range: mostly small and on a hot block, sometimes over a block edge, a whole block, or several.
@@ -537,6 +545,7 @@ mod tests {
                 Fault::LoseDisk { .. } => "lose disk",
                 Fault::Stall { .. } => "stall",
                 Fault::Handoff { .. } => "handoff",
+                Fault::KillSuccessor { .. } => "killed successor",
                 Fault::DiskFull { .. } => "disk full",
                 Fault::FailSyncs { .. } => "failed syncs",
                 Fault::ClockSkew { .. } => "clock skew",
