@@ -3,6 +3,7 @@ use super::H;
 use crate::check::judge;
 use crate::history::{Answer, DiskLeft, Page, Request, What};
 use crate::plan::{Control, Fault, Fill, Io, NodeId, Source, StepId, Vol};
+use glidefs::fsck::{Finding, Severity};
 
 const ZERO: Page = Page::Zero;
 fn w(step: StepId) -> Page {
@@ -879,4 +880,189 @@ fn a_copy_is_judged_by_what_its_source_held() {
     h.zero();
     h.read_at(0, 1, w(a));
     h.legal();
+}
+
+/// A rollback that timed out (`to` is stalled) and a takeover by node 1 that is refused while the mark still stands.
+fn timed_out_rollback(h: &mut H, answer: Answer) {
+    h.refused(2, attach(2), 2, "cache_lost");
+    let s = h.request(2, 0, takeover_to(2), Request::Rollback, 2);
+    h.answer(s, answer);
+    h.refused(1, attach(1), 3, "cache_lost");
+}
+
+#[test]
+fn a_rollback_that_timed_out_may_land_after_a_refusal() {
+    let mut h = H::new();
+    timed_out_rollback(&mut h, Answer::TimedOut);
+    h.ctl(1, 0, attach(1), 4);
+    h.legal();
+    // It lands once: it cannot clear node 1's mark as well.
+    h.ctl(2, 0, attach(2), 5);
+    h.illegal("served_a_lost_cache");
+}
+
+#[test]
+fn only_a_rollback_still_in_its_node_lands_late() {
+    for answer in [Answer::Refused { status: 409, code: "still_attached".into() }, Answer::Refused { status: 500, code: "unnamed".into() }] {
+        let mut h = H::new();
+        timed_out_rollback(&mut h, answer);
+        h.ctl(1, 0, attach(1), 4);
+        h.illegal("served_a_lost_cache");
+    }
+    // The node died after the deadline and before the refusal.
+    let mut h = H::new();
+    h.refused(2, attach(2), 2, "cache_lost");
+    let s = h.request(2, 0, takeover_to(2), Request::Rollback, 2);
+    h.answer(s, Answer::TimedOut);
+    h.down(2, DiskLeft::Whole);
+    h.refused(1, attach(1), 3, "cache_lost");
+    h.ctl(1, 0, attach(1), 4);
+    h.illegal("served_a_lost_cache");
+}
+
+/// A fork of volume 0 is asked for and not answered; the volume is written and `then` happens; the create is sent again and answered.
+fn retried_fork(h: &mut H, then: impl FnOnce(&mut H) -> NodeId) {
+    let fork = Control::Fork { on: 0, from: Source::Volume(0) };
+    h.call(0, 1, fork, 1);
+    h.write(0);
+    let node = then(h);
+    h.ctl(node, 1, Control::Fork { on: node, from: Source::Volume(0) }, 2);
+}
+
+#[test]
+fn a_retried_fork_may_hold_what_a_crash_has_since_removed() {
+    // Its first attempt stored the child, and the retry adopts it.
+    for lose_the_disk in [false, true] {
+        let history = || {
+            let mut h = H::new();
+            let before = h.write(0);
+            h.flush(0);
+            let replaced = h.write(0);
+            h.flush(0);
+            let mut during = 0;
+            retried_fork(&mut h, |h| {
+                during = h.events.len();
+                h.ctl(0, 0, DRAIN, 1);
+                if lose_the_disk {
+                    h.down(0, DiskLeft::Nothing);
+                    h.takeover();
+                    1
+                } else {
+                    h.flush(0);
+                    h.down(0, DiskLeft::Whole);
+                    0
+                }
+            });
+            (h, before, replaced)
+        };
+        // What the source held when the fork was first asked for.
+        let (mut h, _, replaced) = history();
+        h.read_at(u8::from(lose_the_disk), 1, w(replaced));
+        h.legal();
+        // What it had replaced before that.
+        let (mut h, before, _) = history();
+        h.read_at(u8::from(lose_the_disk), 1, w(before));
+        h.illegal("copy_missed_write");
+        // What was written after the answer.
+        let (mut h, ..) = history();
+        let after = h.write(u8::from(lose_the_disk));
+        h.read_at(u8::from(lose_the_disk), 1, w(after));
+        h.illegal("copy_changed");
+    }
+}
+
+#[test]
+fn a_fork_refused_and_asked_again_starts_its_window_again() {
+    let mut h = H::new();
+    let a = h.write(0);
+    let fork = Control::Fork { on: 0, from: Source::Volume(0) };
+    let first = h.call(0, 1, fork, 1);
+    h.write(0);
+    h.flush(0);
+    h.down(0, DiskLeft::Whole);
+    h.answer(first, Answer::Refused { status: 409, code: "name_exists".into() });
+    h.fork(1, Source::Volume(0));
+    h.read_at(0, 1, w(a));
+    h.illegal("copy_missed_write");
+}
+
+/// `fsck` finds the index entry of volume 0's snapshot `sequence` naming nothing.
+fn leftover(h: &mut H, sequence: u64) {
+    let index = format!("snapshot-index:vol-0/1f/{sequence:020}");
+    let finding = Finding {
+        severity: Severity::Missing,
+        family: "snapshot".into(),
+        key: "k".into(),
+        name: format!("snapshot:vol-0/vol-0@1f@{sequence}"),
+        via: format!("{index}: not there"),
+    };
+    h.push(What::Stored { settled: true, findings: vec![finding], gc_error: None });
+}
+
+/// Snapshots 1 and 2, and a delete of the first that is answered `answer` (`None`: never).
+fn deleted_snapshot(answer: Option<Answer>) -> H {
+    let mut h = H::new();
+    for sequence in [1, 2] {
+        let s = h.call(0, 0, SNAPSHOT, 1);
+        h.answer(s, Answer::Snapshot(sequence));
+    }
+    let delete = h.call(0, 0, Control::DeleteSnapshot { nth: 0 }, 1);
+    if let Some(answer) = answer {
+        h.answer(delete, answer);
+    }
+    h
+}
+
+#[test]
+fn a_snapshot_delete_never_answered_ok_may_leave_its_index_entry() {
+    let unnamed = Answer::Refused { status: 500, code: "unnamed".into() };
+    for answer in [None, Some(Answer::TimedOut), Some(unnamed)] {
+        let mut h = deleted_snapshot(answer);
+        leftover(&mut h, 1);
+        h.legal();
+        // Nobody asked for the other one.
+        leftover(&mut h, 2);
+        h.illegal("missing_snapshot");
+    }
+}
+
+#[test]
+fn an_answered_or_refused_snapshot_delete_leaves_nothing_behind() {
+    for answer in [Answer::Ok, Answer::Refused { status: 409, code: "superseded".into() }] {
+        let mut h = deleted_snapshot(Some(answer));
+        leftover(&mut h, 1);
+        h.illegal("missing_snapshot");
+    }
+    // A retry that was answered Ok removed the entry.
+    let mut h = deleted_snapshot(Some(Answer::TimedOut));
+    h.ctl(0, 0, Control::DeleteSnapshot { nth: 0 }, 1);
+    leftover(&mut h, 1);
+    h.illegal("missing_snapshot");
+    // A new volume of the name counts its sequences from the start.
+    let mut h = deleted_snapshot(None);
+    h.ctl(0, 0, Control::Purge, 1);
+    h.ctl(0, 0, Control::Create { on: 0 }, 2);
+    leftover(&mut h, 1);
+    h.illegal("missing_snapshot");
+}
+
+#[test]
+fn a_fork_never_answered_ok_may_leave_the_entry_of_the_cut_it_made() {
+    let forked = |answer| {
+        let mut h = H::new();
+        let s = h.call(0, 0, SNAPSHOT, 1);
+        h.answer(s, Answer::Snapshot(1));
+        let fork = h.call(0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, 1);
+        h.answer(fork, answer);
+        h
+    };
+    // Sequence 2 was told to nobody: it is the fork's own.
+    let mut h = forked(Answer::TimedOut);
+    leftover(&mut h, 2);
+    h.legal();
+    leftover(&mut h, 1);
+    h.illegal("missing_snapshot");
+    let mut h = forked(Answer::Ok);
+    leftover(&mut h, 2);
+    h.illegal("missing_snapshot");
 }
