@@ -620,6 +620,9 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
+    /// Held by [`Self::retry_stranded_markers`] from taking the owed list to its last DELETE's answer, and by [`Self::put_marker`] while it takes
+    /// its key off that list: a retry never deletes a marker a later upload holds.
+    marker_retry: Arc<tokio::sync::RwLock<()>>,
     /// The store's conditional DELETE (S3's `If-Match` DELETE): the pool's head register (`heads`) and a base claim (`drop_base_claim`) need it. Every
     /// constructor passes one: a store without it is refused where it is built, not at its first use.
     cond_delete: Arc<dyn crate::metastore::CondDelete>,
@@ -724,6 +727,7 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            marker_retry: Arc::default(),
             cond_delete,
             #[cfg(any(test, feature = "test-utils"))]
             meta: Some(Arc::new(crate::metastore::objects::ObjectMetaStore::new(
@@ -2575,6 +2579,10 @@ impl ContentStore {
 
     /// Delete again every marker an earlier failed delete left owed. Called by each publish; a marker the store still will not delete stays owed.
     async fn retry_stranded_markers(&self) {
+        if self.stranded_markers.lock().is_empty() {
+            return;
+        }
+        let _one = self.marker_retry.write().await;
         let owed = std::mem::take(&mut *self.stranded_markers.lock());
         // Each one is counted again by `release_marker` if the store still will not delete it.
         OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2596,6 +2604,14 @@ impl ContentStore {
     async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
         use glidefs_kernels::object_owner::{marker_put_fate, MarkerPut, MarkerPutFate};
         let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
+        // The key may be owed a delete from an earlier failed upload of this pack: this upload holds it now.
+        {
+            let _no_retry = self.marker_retry.read().await;
+            let mut owed = self.stranded_markers.lock();
+            let before = owed.len();
+            owed.retain(|k| glidefs_kernels::object_owner::still_owed(*k == path));
+            OWED_MARKERS.fetch_sub((before - owed.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let result = self.object_store.put_opts(&path, PutPayload::from_static(b""), PutOptions::from(PutMode::Create)).await;
         self.record_s3_result(&result);
         let (put, failed) = match result {
@@ -4559,6 +4575,8 @@ mod tests {
         inner: InMemory,
         fail_pack_puts: std::sync::atomic::AtomicU32,
         fail_mk_deletes: std::sync::atomic::AtomicU32,
+        /// The next marker delete stops here until released.
+        hold_mk_delete: parking_lot::Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
     }
 
     impl MarkerFaultStore {
@@ -4592,6 +4610,11 @@ mod tests {
             if location.as_ref().ends_with(".mk") && Self::take(&self.fail_mk_deletes) {
                 return Err(object_store::Error::Generic { store: "MarkerFaultStore", source: Box::new(std::io::Error::other("500 InternalError")) });
             }
+            let hold = if location.as_ref().ends_with(".mk") { self.hold_mk_delete.lock().take() } else { None };
+            if let Some(hold) = hold {
+                hold.0.notify_one();
+                hold.1.notified().await;
+            }
             self.inner.delete(location).await
         }
         fn list(&self, prefix: Option<&ObjectPath>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
@@ -4614,7 +4637,7 @@ mod tests {
     #[tokio::test]
     async fn a_marker_whose_delete_failed_is_deleted_by_the_next_publish() {
         use futures::TryStreamExt;
-        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into() });
+        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into(), hold_mk_delete: Default::default() });
         let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         let chunk_size: u32 = 128 * 1024;
         let data = vec![7u8; chunk_size as usize];
@@ -4639,6 +4662,46 @@ mod tests {
         assert_eq!(markers(&fault).await, 0, "the owed marker is gone after the next publish: nothing is left to pin the pack");
         assert_eq!(store.stranded_marker_count(), 0);
         assert_eq!(owed_markers(), 0, "and the gauge drains with it");
+    }
+
+    /// A failed upload left its marker owed; the same pack is uploaded again under the same key. No retry of the old delete takes the marker the
+    /// new upload relies on, whether it runs after the upload or is in flight when it starts.
+    #[tokio::test]
+    async fn a_retried_uploads_marker_is_not_deleted_by_the_retry_of_an_old_delete() {
+        for in_flight in [false, true] {
+            let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into(), hold_mk_delete: Default::default() });
+            let store = Arc::new(ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol"));
+            let chunk_size: u32 = 128 * 1024;
+            let data = vec![7u8; chunk_size as usize];
+            let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
+            let owner = PublishOwner::new("vol", 1, 1);
+            store.stream_chunk_pack(0, 0xabc, blocks.clone(), chunk_size, &owner).await.expect_err("the pack PUT was refused");
+            assert_eq!(store.stranded_marker_count(), 1);
+            // A publish that does not name the pack: its ticket is taken before the upload.
+            let ticket = store.begin_publish();
+            let upload = {
+                let (store, owner) = (Arc::clone(&store), owner.clone());
+                async move { store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &owner).await }
+            };
+            if in_flight {
+                let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+                *fault.hold_mk_delete.lock() = Some(Arc::clone(&hold));
+                let publisher = Arc::clone(&store);
+                let publish = tokio::spawn(async move { publisher.end_publish(ticket, &[]).await });
+                hold.0.notified().await;
+                let upload = tokio::spawn(upload);
+                for _ in 0..100 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                hold.1.notify_one();
+                publish.await.unwrap();
+                upload.await.unwrap().unwrap();
+            } else {
+                upload.await.unwrap();
+                store.end_publish(ticket, &[]).await;
+            }
+            assert_eq!(store.list_markers(0, 0xabc).await.unwrap().len(), 1, "in_flight={in_flight}: the pack the next manifest names has no marker");
+        }
     }
 
     /// An object store scripted for `put_json_guarded`: another writer's bytes land between the HEAD and the PUT (`racer`), or the PUT is
