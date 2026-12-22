@@ -929,6 +929,9 @@ pub struct ExportRouter {
     /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
     local_file_remove_failures: AtomicU64,
 
+    /// The process has begun to stop ([`Self::begin_stop`]): set before the first export leaves the map, never cleared.
+    stopping: std::sync::atomic::AtomicBool,
+
     /// This node's holder identity, as the last attach named it (`Holder::id`; `0`: none seen yet), kept in `{cache_dir}/.node-holder` so a
     /// restart judges the directories it reopens (`cache_loss::superseded`).
     node_holder: parking_lot::Mutex<u128>,
@@ -1365,6 +1368,7 @@ impl ExportRouter {
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             node_holder: parking_lot::Mutex::new(node_holder),
             superseded_dropped_blocks: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -6817,6 +6821,16 @@ impl ExportRouter {
         Ok(())
     }
 
+    /// The process is stopping: from here the export map no longer says what this node holds, and the control routes answer by
+    /// `stop_answer::answers`. [`Self::shutdown`] calls it; the server calls it earlier, on every path that ends the process (a handoff too).
+    pub fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     /// Shutdown all exports gracefully.
     ///
     /// This properly transitions each cache through the typestate:
@@ -6826,6 +6840,8 @@ impl ExportRouter {
     /// remaining after drain attempts, indicating potential data loss.
     pub async fn shutdown(&self) -> Result<(), RouterError> {
         info!("Shutting down all exports...");
+        // Before the first removal: a request that reads the emptied map is then answered as one of a stopping daemon.
+        self.begin_stop();
 
         // NOTE: Does NOT disconnect kernel block devices. For hot reload,
         // NBD devices must stay alive so the new process can reconfigure them.
