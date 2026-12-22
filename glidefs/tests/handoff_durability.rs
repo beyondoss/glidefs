@@ -635,6 +635,7 @@ impl DaemonHandle {
         };
 
         handle.wait_for_ready(Duration::from_secs(30)).await?;
+        handle.attach_with_tokens(profile).await?;
         Ok(handle)
     }
 
@@ -1507,9 +1508,26 @@ impl DaemonHandle {
         Ok((code.trim().parse().unwrap_or(0), body.to_string()))
     }
 
+    /// Attach every configured export with a fence token, as instd does: a handoff of an unfenced volume proves nothing about a real node.
+    async fn attach_with_tokens(&self, profile: &TestProfile) -> anyhow::Result<()> {
+        let (code, body) = self.api("GET", "/api/exports", None).await?;
+        anyhow::ensure!(code == 200, "GET /api/exports: HTTP {code}: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body)?;
+        for e in v["exports"].as_array().ok_or_else(|| anyhow::anyhow!("no exports array in {body}"))? {
+            let name = e["name"].as_str().ok_or_else(|| anyhow::anyhow!("an export with no name in {body}"))?;
+            let path = format!("/api/exports/{name}?intent=attach&holder=1:1&class=instance&{}", record_query(e)?);
+            let request = format!(r#"{{"size_gb":{},"transport":"ublk","generation":1,"lease_revision":1}}"#, profile.device_size_gb);
+            let (code, body) = self.api("PUT", &path, Some(&request)).await?;
+            anyhow::ensure!(code == 200 || code == 201, "attach {name}: HTTP {code}: {body}");
+            let now = self.listed(name).await?.ok_or_else(|| anyhow::anyhow!("{name} is gone after its attach"))?;
+            anyhow::ensure!(now["generation"] == 1, "{name} is not attached at the token: {now}");
+        }
+        Ok(())
+    }
+
     async fn create_volume(&self, name: &str) -> anyhow::Result<PathBuf> {
         let (code, body) = self
-            .api("PUT", &format!("/api/exports/{name}?{CREATE_QUERY}"), Some(r#"{"size_gb":1,"transport":"ublk"}"#))
+            .api("PUT", &format!("/api/exports/{name}?{CREATE_QUERY}"), Some(r#"{"size_gb":1,"transport":"ublk","generation":1,"lease_revision":1}"#))
             .await?;
         anyhow::ensure!(code == 200 || code == 201, "PUT {name}: HTTP {code}: {body}");
         device_of(&body)
@@ -1755,7 +1773,7 @@ async fn churn_while_frozen() -> anyhow::Result<()> {
     let doomed_record = p.record("doomed").await?.ok_or_else(|| anyhow::anyhow!("doomed is not listed"))?;
     let mut create = tokio::process::Command::new("curl")
         .args(["--silent", "--max-time", "120", "-X", "PUT", "-H", "Content-Type: application/json"])
-        .args(["-d", r#"{"size_gb":1,"transport":"ublk"}"#, &format!("{}?{CREATE_QUERY}", url("late"))])
+        .args(["-d", r#"{"size_gb":1,"transport":"ublk","generation":1,"lease_revision":1}"#, &format!("{}?{CREATE_QUERY}", url("late"))])
         .stdout(Stdio::null())
         .spawn()?;
     let mut remove = tokio::process::Command::new("curl")

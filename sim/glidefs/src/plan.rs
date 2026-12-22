@@ -8,6 +8,8 @@ pub const VOLUME_PAGES: u32 = 2 * 32 * 1024;
 /// (`block/router.rs`, `reset_timeout`) and a withheld export is retried every 30 s (`cli/server.rs`, `retry_withheld`). Settle waits this long
 /// before it records `Settled`.
 pub const RECOVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long a disk goes on failing reads after `Fault::FailReads`, if not all of them have failed by then.
+pub const READS_FAIL: std::time::Duration = std::time::Duration::from_secs(30);
 /// Volumes, snapshots and bases are small numbers here; the world names them.
 pub type Vol = u8;
 pub type NodeId = u8;
@@ -29,10 +31,6 @@ pub struct Setup {
     pub path: GuestPath,
     /// `flush_threshold`, in blocks. `None`: production's default, which only a long story reaches.
     pub flush_blocks: Option<u16>,
-    /// Volumes are attached with no token, as a caller that claims no placement does. A handoff of a fenced volume is refused today
-    /// (`handoff/coordinator.rs`, `adopt_snapshot`), so only such volumes are taken over.
-    #[serde(default)]
-    pub unfenced: bool,
 }
 
 /// `[metastore] backend`.
@@ -169,7 +167,7 @@ pub enum Fault {
     DiskFull { node: NodeId, for_ms: u32 },
     /// The next `n` syncs fail with EIO.
     FailSyncs { node: NodeId, n: u8 },
-    /// The next `n` file reads fail with EIO.
+    /// `n` of the file reads that follow fail with EIO, the seed picking which, for [`READS_FAIL`] at most.
     FailReads { node: NodeId, n: u8 },
     /// One bit flips in each of `n` places of what the disk holds.
     FlipBits { node: NodeId, n: u8 },

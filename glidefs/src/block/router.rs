@@ -2775,6 +2775,11 @@ impl ExportRouter {
                 // retry whose create landed (reply lost, or a crash after it) finds that head by its definition, which is the request: the same
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
+                // `mut_fork_keeps_stamp` (#136): the child is born at its source's token, which refuses a child placed below it.
+                let tok = match manifest_name {
+                    source if cfg!(feature = "mut_fork_keeps_stamp") => heads.read(source).await.ok().flatten().map_or(tok, |r| tok.max(r.head().tok)),
+                    _ => tok,
+                };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                 // `create_kernel::step` decides how the child is born (DESIGN-v5.2 T1.2): a fork of a Base entry's manifest needs no recheck (a base is
                 // immutable by name), so its head is PUT `Live` in one create; a snapshot, tag or volume source is `Creating` until its recheck commits.
@@ -2814,7 +2819,15 @@ impl ExportRouter {
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
                         // The retry attaches through the verdict as every writer does (bug 26): a mark this directory does not own refuses it.
-                        cache.seize_marked(&heads, *read, Some(tok), who).await?
+                        if cfg!(feature = "mut_fork_retry_unjudged") {
+                            let unmarked = |_: &crate::head::KernelHead| {
+                                let go = glidefs_kernels::cache_loss::attach_go(0, glidefs_kernels::cache_loss::Local::Absent, birth);
+                                Ok::<_, std::convert::Infallible>(go.expect("a head with no mark refuses no one"))
+                            };
+                            heads.attach_marked(&name, tok, Some(*read), who, unmarked).await.map_err(|e| RouterError::ContentStore(crate::head::Decided::head(e).into()))?
+                        } else {
+                            cache.seize_marked(&heads, *read, Some(tok), who).await?
+                        }
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -4519,6 +4532,8 @@ impl ExportRouter {
                 let state = entry.value();
                 let block_size = state.cache.block_size() as u64;
                 let manifest = state.volume_manifest.read();
+                // The token this writer holds: the head carries it, never the manifest.
+                let (generation, lease_revision) = state.cache.held_token();
                 let info = ExportInfo {
                     name: entry.key().clone(),
                     size: state.handler.device_size(),
@@ -4531,8 +4546,8 @@ impl ExportRouter {
                     dirty_bytes: state.cache.dirty_block_count() * block_size,
                     stored_bytes: manifest.stored_bytes(),
                     fs_used_bytes: None,
-                    generation: manifest.generation,
-                    lease_revision: manifest.lease_revision,
+                    generation,
+                    lease_revision,
                 };
                 (info, (Arc::clone(&state.handler), StoredSource::of(state)))
             })
@@ -6792,9 +6807,13 @@ impl ExportRouter {
     /// [`Self::new_for_test`] over a given store: a second node of the same bucket.
     #[cfg(test)]
     pub(crate) async fn new_for_test_with_store(s3: Arc<dyn ObjectStore>) -> Self {
-        use crate::block::cache::SimpleBlockCache;
         let temp_dir = tempfile::tempdir().expect("Failed to create test cache dir");
-        let cache_dir = temp_dir.path().to_path_buf();
+        Self::new_for_test_in(s3, temp_dir.path().to_path_buf(), Some(temp_dir)).await
+    }
+
+    #[cfg(test)]
+    async fn new_for_test_in(s3: Arc<dyn ObjectStore>, cache_dir: std::path::PathBuf, temp_dir: Option<tempfile::TempDir>) -> Self {
+        use crate::block::cache::SimpleBlockCache;
 
         let mut router = Self::new(RouterConfig {
             object_store: s3,
@@ -6816,8 +6835,22 @@ impl ExportRouter {
         .await
         .expect("failed to create test router");
 
-        router._test_temp_dir = Some(temp_dir);
+        router._test_temp_dir = temp_dir;
         router
+    }
+
+    /// A second router over `store` and `of`'s cache directory: a handoff successor, which finds the token file its predecessor wrote.
+    #[cfg(test)]
+    pub(crate) async fn new_for_test_beside(s3: Arc<dyn ObjectStore>, of: &Self) -> Self {
+        Self::new_for_test_in(s3, of.cache_dir.clone(), None).await
+    }
+
+    /// Create and attach at token (1, 1), as instd's `PUT` does: every handoff test hands off volumes attached with a token.
+    #[cfg(test)]
+    pub(crate) async fn create_attached_for_test(&self, config: crate::config::ExportConfig) {
+        let name = config.name.clone();
+        self.create_export(config, false, None, None).await.unwrap();
+        assert_eq!(self.enforce_attach_fence(&name, 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
     }
 }
 

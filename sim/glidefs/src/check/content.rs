@@ -171,7 +171,8 @@ impl World {
         self.covered = None;
         // Power loss may tear unsynced bytes at 512 (`E-powerloss`, `kernels/src/durability.rs`): a page with an uncovered write may be a mix.
         if torn && self.clusters.iter().any(|c| c.place == Place::Initial && !c.durable && c.step.is_some()) {
-            self.clusters.push(Cluster { durable: false, in_store: false, ..Cluster::held(Page::Garbage, now) });
+            // The background flush publishes what the disk holds, a torn page too.
+            self.clusters.push(Cluster { durable: false, ..Cluster::held(Page::Garbage, now) });
         }
     }
 

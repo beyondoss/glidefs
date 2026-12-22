@@ -41,6 +41,10 @@ pub enum ContentStoreError {
     #[error("object in the store does not decode: {0}")]
     Undecodable(String),
 
+    /// A pack's footer is not the bytes its writer summed, or not a pack of this format: none of it was believed.
+    #[error("pack index of {key} refused: {why}")]
+    PackIndexRefused { key: String, why: String },
+
     /// A manifest publish the kernel refused: the object exists and the backend returned no ETag to name the version read
     /// (`manifest_publish::publish_mode`: `Refuse`). Nothing was written.
     #[error("manifest '{0}' exists and the store returned no ETag for it: refusing to replace a version that cannot be named")]
@@ -2324,8 +2328,7 @@ impl ContentStore {
         let data_bytes: usize = blocks.iter().map(|(_, _, c)| c.len()).sum();
         let estimated_size = super::pack::PACK_HEADER_SIZE
             + data_bytes
-            + blocks.len() * super::pack::PACK_INDEX_ENTRY_SIZE
-            + super::pack::TRAILER_SIZE;
+            + super::pack::pack_footer_len(blocks.len());
 
         if estimated_size < Self::MULTIPART_CUTOFF {
             // Small pack: assemble in memory, single PUT with PutMode::Create.
@@ -2486,15 +2489,15 @@ impl ContentStore {
         self.get_range_from_key(&key, offset, comp_length).await
     }
 
-    /// Fetch the GLPK v3 pack index from S3 via adaptive suffix read.
+    /// Fetch a pack's index from S3 via adaptive suffix read.
     ///
     /// Uses a two-phase strategy to minimize bandwidth:
     /// 1. Small suffix read (16 KB) — covers typical packs (≤500 blocks).
     /// 2. If the pack has more blocks than the initial suffix can hold, a
-    ///    precise second read fetches exactly the remaining index bytes.
+    ///    precise second read fetches exactly the footer.
     ///
-    /// For the common case (≤500 blocks, ~14 KB index), this transfers ~16 KB
-    /// instead of the previous fixed 896 KB — a ~56× reduction.
+    /// A reply that is not the writer's bytes (`parse_pack_index`: checksum, format, entries) is read once more, then refused with
+    /// [`ContentStoreError::PackIndexRefused`]: it is never returned, so no caller can cache or act on it.
     ///
     /// S3 key: `{base_path}/chunks/{chunk_idx:04}/{pack_id:016x}.pack`
     #[instrument(skip(self), fields(chunk_idx, %pack))]
@@ -2503,69 +2506,39 @@ impl ContentStore {
         chunk_idx: u32,
         pack: PackRef,
     ) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
-        use super::pack::{PACK_INDEX_ENTRY_SIZE, TRAILER_SIZE, parse_pack_index};
-
         let key = pack.key(&self.base_path, chunk_idx);
+        match self.read_pack_index(&key).await {
+            Err(ContentStoreError::PackIndexRefused { why, .. }) => {
+                tracing::warn!(key, why, "pack index reply refused; reading it again");
+            }
+            read => return read,
+        }
+        let read = self.read_pack_index(&key).await;
+        if let Err(e @ ContentStoreError::PackIndexRefused { .. }) = &read {
+            tracing::error!(error = %e, "pack index refused twice");
+        }
+        read
+    }
 
-        // Phase 1: small suffix read sized for typical packs (≤500 blocks).
-        // 500 × 28 + 8 = 14,008 bytes. Round up to 16 KB for alignment.
+    async fn read_pack_index(&self, key: &str) -> Result<Vec<super::pack::PackIndexEntry>, ContentStoreError> {
+        use super::pack::{DAMAGED_PACK_INDEX, index_suffix_len, parse_pack_index};
+
+        // 500 × 28 + 24 = 14,024 bytes. Round up to 16 KB for alignment.
         const INITIAL_SUFFIX: u64 = 16 * 1024;
 
-        let data = self.get_suffix_from_key(&key, INITIAL_SUFFIX).await?;
-
-        match parse_pack_index(&data) {
-            Ok(index) => return Ok(index.entries),
-            Err(e) => {
-                // Check if this is a "suffix too small" error (pack has more
-                // blocks than our initial read covered). Any other parse error
-                // is a real failure.
-                let msg = e.to_string();
-                if !msg.contains("suffix too small") {
-                    return Err(ContentStoreError::ObjectStore(
-                        object_store::Error::Generic {
-                            store: "pack-index",
-                            source: Box::new(e),
-                        },
-                    ));
-                }
-            }
+        let mut data = self.get_suffix_from_key(key, INITIAL_SUFFIX).await?;
+        if let Some(needed) = index_suffix_len(&data)
+            && needed > data.len()
+            && data.len() as u64 == INITIAL_SUFFIX
+        {
+            debug!(needed, "pack index exceeded initial suffix, fetching precise size");
+            data = self.get_suffix_from_key(key, needed as u64).await?;
         }
 
-        // Phase 2: we know the trailer is in `data`, so extract block_count
-        // from the last 8 bytes and do a precise suffix read.
-        if data.len() < TRAILER_SIZE {
-            return Err(ContentStoreError::ObjectStore(
-                object_store::Error::Generic {
-                    store: "pack-index",
-                    source: Box::new(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "suffix too small for trailer",
-                    )),
-                },
-            ));
-        }
-        let trailer_start = data.len() - TRAILER_SIZE;
-        let block_count =
-            u64::from(u16::from_le_bytes([data[trailer_start], data[trailer_start + 1]]));
-        let precise_suffix =
-            block_count * PACK_INDEX_ENTRY_SIZE as u64 + TRAILER_SIZE as u64;
-
-        debug!(
-            block_count,
-            precise_suffix,
-            "pack index exceeded initial suffix, fetching precise size"
-        );
-
-        let data = self.get_suffix_from_key(&key, precise_suffix).await?;
-
-        let index = parse_pack_index(&data).map_err(|e| {
-            ContentStoreError::ObjectStore(object_store::Error::Generic {
-                store: "pack-index",
-                source: Box::new(e),
-            })
-        })?;
-
-        Ok(index.entries)
+        parse_pack_index(&data).map(|index| index.entries).map_err(|e| {
+            DAMAGED_PACK_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ContentStoreError::PackIndexRefused { key: key.to_string(), why: e.to_string() }
+        })
     }
 
     fn pack_prefix(&self, chunk_idx: u32, pack_id: super::pack::PackId) -> String {
@@ -2986,6 +2959,9 @@ mod tests {
         refuse_updates: bool,
         refuse_deletes: bool,
         updates: std::sync::atomic::AtomicU32,
+        /// This many suffix replies arrive with one bit flipped: bit 17 of the last entry's chunk offset, which leaves the index in order.
+        damaged_replies: std::sync::atomic::AtomicU32,
+        suffix_gets: std::sync::atomic::AtomicU32,
     }
 
     impl std::fmt::Display for Faulty {
@@ -3008,7 +2984,21 @@ mod tests {
             self.inner.put_multipart_opts(location, opts).await
         }
         async fn get_opts(&self, location: &ObjectPath, options: GetOptions) -> object_store::Result<object_store::GetResult> {
-            self.inner.get_opts(location, options).await
+            use std::sync::atomic::Ordering::SeqCst;
+            let suffix = matches!(options.range, Some(GetRange::Suffix(_)));
+            let mut got = self.inner.get_opts(location, options).await?;
+            if suffix {
+                self.suffix_gets.fetch_add(1, SeqCst);
+                if self.damaged_replies.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    let (meta, range, attributes) = (got.meta.clone(), got.range.clone(), got.attributes.clone());
+                    let mut data = got.bytes().await?.to_vec();
+                    let at = data.len() - 18;
+                    data[at] ^= 2;
+                    let body = futures::stream::once(async move { Ok(bytes::Bytes::from(data)) });
+                    got = object_store::GetResult { payload: object_store::GetResultPayload::Stream(Box::pin(body)), meta, range, attributes };
+                }
+            }
+            Ok(got)
         }
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
             if self.refuse_deletes {
@@ -3031,7 +3021,31 @@ mod tests {
     }
 
     fn faulty(refuse_updates: bool, refuse_deletes: bool) -> Arc<Faulty> {
-        Arc::new(Faulty { inner: InMemory::new(), refuse_updates, refuse_deletes, updates: Default::default() })
+        Arc::new(Faulty { inner: InMemory::new(), refuse_updates, refuse_deletes, updates: Default::default(), damaged_replies: Default::default(), suffix_gets: Default::default() })
+    }
+
+    /// One damaged index reply is read again and healed; a path that damages every reply ends in an error, never in an index naming other blocks.
+    /// A healthy index costs one GET.
+    #[tokio::test]
+    async fn a_damaged_index_reply_is_read_again_and_then_refused() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = faulty(false, false);
+        let cs = ContentStore::new_for_test(Arc::clone(&store) as Arc<dyn ObjectStore>, "test/exports/p");
+        let blocks = (0..4u8).map(|i| (crate::block::block_map::blake3_128(&[i]), u32::from(i), vec![i; 9])).collect();
+        let (pack, entries) = crate::block::pack::assemble_pack(blocks, 131_072).unwrap();
+        cs.put_chunk_pack(0, 7, pack).await.unwrap();
+        let read = || cs.get_pack_index(0, PackRef::Chunk(7));
+        let gets = || store.suffix_gets.swap(0, SeqCst);
+
+        assert_eq!(read().await.unwrap(), entries);
+        assert_eq!(gets(), 1, "a healthy index is one request");
+        store.damaged_replies.store(1, SeqCst);
+        assert_eq!(read().await.unwrap(), entries, "one damaged reply is healed by the second read");
+        assert_eq!(gets(), 2);
+        store.damaged_replies.store(u32::MAX, SeqCst);
+        let refused = read().await;
+        assert!(refused.is_err(), "a damaged index was believed: {refused:?}");
+        assert_eq!(gets(), 2, "read once more, then refused");
     }
 
     /// `attempts::Site::ManifestRebase`: a publish whose conditional PUT is refused every time, against the writer's own token, rebases and

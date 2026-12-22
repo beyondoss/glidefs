@@ -321,6 +321,27 @@ fn write_parts(fd: c_int, parts: &[&[u8]], off: Option<u64>, call: impl FnOnce()
     })
 }
 
+/// A read of a file of a disk, which the disk may fail. Not a preemption point: it changes nothing a kill could land between.
+fn read_call(fd: c_int, call: impl Fn() -> i64) -> ssize_t {
+    let r = on_fd(fd, |_, at| if state().read_fails(at.disk) { i64::from(-libc::EIO) } else { call() });
+    errno_result(r.unwrap_or_else(call)) as ssize_t
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t {
+    read_call(fd, || sys(libc::SYS_read, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pread64(fd: c_int, buf: *mut c_void, len: size_t, off: off_t) -> ssize_t {
+    read_call(fd, || sys(libc::SYS_pread64, [i64::from(fd), buf as i64, len as i64, off, 0, 0]))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
+    read_call(fd, || sys(libc::SYS_readv, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]))
+}
+
 /// `write(2)` on a tracked file; the hook itself is in [`crate::hooks`], which wakes pollers for every other descriptor.
 pub(crate) unsafe fn write(fd: c_int, buf: *const c_void, len: size_t) -> Option<i64> {
     // SAFETY: the caller's buffer, as libc's contract.
@@ -645,7 +666,10 @@ pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
 }
 
 pub(crate) fn assert_linked() {
-    let ours: [(usize, usize, &str); 12] = [
+    let ours: [(usize, usize, &str); 15] = [
+        (readv as *const () as usize, libc::readv as *const () as usize, "readv"),
+        (read as *const () as usize, libc::read as *const () as usize, "read"),
+        (pread64 as *const () as usize, libc::pread64 as *const () as usize, "pread64"),
         (open64 as *const () as usize, libc::open64 as *const () as usize, "open64"),
         (close as *const () as usize, libc::close as *const () as usize, "close"),
         (flock as *const () as usize, libc::flock as *const () as usize, "flock"),

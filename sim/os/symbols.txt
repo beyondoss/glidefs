@@ -197,7 +197,7 @@ epoll_ctl : hooked
 eventfd : harmless does not wait
 socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command
-read : harmless a regular file or a non-blocking descriptor
+read : hooked
 
 # files that only read: they change nothing a disk must record. Times and inode numbers are the real machine's and differ from run to run.
 dirfd : harmless a file operation
@@ -208,7 +208,8 @@ getcwd : harmless the same in every run of one command
 lseek64 : harmless a file operation
 lstat64 : harmless a file operation
 opendir : harmless a file operation
-pread64 : harmless a file operation
+pread64 : hooked
+readv : hooked
 readdir64 : harmless a file operation
 readlink : harmless a file operation
 realpath : harmless a file operation
@@ -242,6 +243,8 @@ gmtime_r : harmless reads or writes the caller's memory
 gai_strerror : harmless reads or writes the caller's memory
 
 # stdio. It reaches the kernel past the hooks: vendored C reads its configuration through it, and a write to a simulated disk would be caught at power loss
+fprintf : harmless buffered files and the standard streams
+vfprintf : harmless buffered files and the standard streams
 __fprintf_chk : harmless buffered files and the standard streams
 __vfprintf_chk : harmless buffered files and the standard streams
 fclose : harmless buffered files and the standard streams
@@ -298,7 +301,10 @@ getsockopt : harmless does not wait
 setsockopt : harmless does not wait
 
 # stacks within one thread, which keeps the baton
+_setjmp : harmless switches stacks, not threads
+_longjmp : harmless switches stacks, not threads
 getcontext : harmless switches stacks, not threads
+setcontext : harmless switches stacks, not threads
 makecontext : harmless switches stacks, not threads
 swapcontext : harmless switches stacks, not threads
 
@@ -306,7 +312,6 @@ swapcontext : harmless switches stacks, not threads
 fstatat64 : harmless reads a file or its attributes
 stat : harmless reads a file or its attributes
 readdir : harmless reads a file or its attributes
-readv : harmless reads a file or its attributes
 
 # file attributes the disk does not model and nothing in a run reads back
 chmod : harmless permissions, owners and times

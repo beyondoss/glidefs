@@ -1,5 +1,5 @@
 //! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
-use crate::plan::{Control, Fault, Fill, Io, NodeId, StepId, Vol};
+use crate::plan::{Control, Fault, Fill, Io, NodeId, Setup, StepId, Vol};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -36,6 +36,8 @@ pub enum What {
     Control { step: StepId, call: u32, vol: Vol, on: Boot, op: Control, request: Request, token: Token },
     /// The answer to the call. A call with none was cut off: its node died, and it may or may not have happened.
     Answer { step: StepId, call: u32, answer: Answer },
+    /// What follows of this step is a replaced holder's doing ([`crate::plan::Act::Stale`]): the caller does not learn how it ends.
+    Stale { step: StepId },
     /// The step's target did not exist.
     Skipped { step: StepId },
     /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.
@@ -44,7 +46,13 @@ pub enum What {
     Up(Boot),
     /// The process is gone. `disk` says what it left.
     Down { boot: Boot, disk: DiskLeft },
+    /// What the world was built as, which need not be all that the plan's setup asks: the part that honours a field records it here.
+    Built(Setup),
+    /// A collector run of the plan's began, with the grace it in fact runs with: what happens until its answer happens during it.
+    GcBegan { step: StepId, grace_ms: u32 },
     GcPass { step: StepId, deleted: u64 },
+    /// Uploads the store took in parts, over the whole story.
+    Multipart { uploads: u64 },
     /// What `glidefs::fsck` says of the store, after a collector run and at settle (`settled`: what stays). `gc_error`: a settle's run failed.
     Stored { settled: bool, findings: Vec<glidefs::fsck::Finding>, gc_error: Option<String> },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".

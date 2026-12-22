@@ -3,7 +3,7 @@
 use simos::{Config, Disk, Proc, Rng};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, IoSlice, Write};
+use std::io::{ErrorKind, IoSlice, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
@@ -26,6 +26,9 @@ const STORIES: &[(&str, Story)] = &[
     ("zeroed_ranges", zeroed_ranges),
     ("full", full),
     ("wipe", wipe),
+    ("failing_reads", failing_reads),
+    ("rot", rot),
+    ("rot_spares_the_page_cache", rot_spares_the_page_cache),
     ("names_and_links", names_and_links),
     ("locks", locks),
     ("kill_between_writes", kill_between_writes),
@@ -633,6 +636,7 @@ fn random_operations() -> String {
 // --- production code ---
 
 fn production_wal() -> String {
+    use glidefs::block::local_sync::LocalSync;
     use glidefs::block::wal::{Wal, serialize_entry};
     let (mut shorter, mut longer) = (0, 0);
     for seed in 0..200u32 {
@@ -643,6 +647,7 @@ fn production_wal() -> String {
         let (s, a, wal_path, root) = (Arc::clone(&synced), Arc::clone(&appended), path.clone(), dir.path().to_path_buf());
         simos::spawn_in(Proc(seed + 1), move || {
             let wal = Wal::open(&wal_path).expect("opens");
+            let door = LocalSync::new("vol");
             sync_dir(&root);
             let mut next = 0;
             loop {
@@ -654,7 +659,7 @@ fn production_wal() -> String {
                 wal.append_batch(&mut batch).expect("appends");
                 a.store(next, Ordering::SeqCst);
                 if simos::random() % 3 == 0 {
-                    wal.sync().expect("syncs");
+                    wal.sync(&door).expect("syncs");
                     s.store(next, Ordering::SeqCst);
                 }
             }
@@ -752,6 +757,75 @@ fn durable_path(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("f");
     OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path).expect("opens");
     path
+}
+
+/// Bits in which `a` and `b` differ.
+fn differ(a: &[u8], b: &[u8]) -> u32 {
+    assert_eq!(a.len(), b.len(), "rot changes no size");
+    a.iter().zip(b).map(|(a, b)| (a ^ b).count_ones()).sum()
+}
+
+fn failing_reads() -> String {
+    let (dir, disk) = disk();
+    let path = dir.path().join("f");
+    let mut f = durable(&path, &[1; 4096]);
+    disk.fail_reads(6);
+    let (mut at, mut here) = (0, 0);
+    for _ in 0..200 {
+        let mut buf = [0; 8];
+        let positioned = f.read_at(&mut buf, 0);
+        f.seek(SeekFrom::Start(0)).expect("seeks");
+        let sequential = f.read(&mut buf);
+        for (got, failed) in [(positioned, &mut at), (sequential, &mut here)] {
+            match got {
+                Ok(n) => assert_eq!(n, 8),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::EIO));
+                    *failed += 1;
+                }
+            }
+        }
+    }
+    assert!(at + here == 6 && at > 0 && here > 0, "six reads fail, some by each call: {at} {here}");
+    for heal in [|d: &Disk| d.fail_reads(0), Disk::power_loss] {
+        disk.fail_reads(1000);
+        heal(&disk);
+        let f = File::open(&path).expect("opens");
+        for _ in 0..100 {
+            f.read_exact_at(&mut [0; 8], 0).expect("reads again");
+        }
+    }
+    String::new()
+}
+
+fn rot() -> String {
+    let (dir, disk) = disk();
+    let (big, small) = (dir.path().join("big"), dir.path().join("small"));
+    durable(&big, &[1; 64 * 4096]);
+    durable(&small, &[2; 16]);
+    disk.flip_bits(1);
+    let one = differ(&read(&big).expect("there"), &[1; 64 * 4096]) + differ(&read(&small).expect("there"), &[2; 16]);
+    assert_eq!(one, 1);
+    disk.flip_bits(40);
+    let got = (read(&big).expect("there"), read(&small).expect("there"));
+    // Weighted by file: the small one is hit about as often as the big one.
+    assert!(differ(&got.1, &[2; 16]) > 8, "the small file is spared");
+    assert!(differ(&got.0, &[1; 64 * 4096]) > 8, "the big file is spared");
+    disk.power_loss();
+    assert_eq!((read(&big).expect("there"), read(&small).expect("there")), got, "rot is on the medium");
+    String::new()
+}
+
+fn rot_spares_the_page_cache() -> String {
+    let (dir, disk) = disk();
+    let path = dir.path().join("f");
+    let f = durable(&path, &[1; 8192]);
+    f.write_all_at(&[2; 4096], 0).expect("writes");
+    disk.flip_bits(20);
+    let got = read(&path).expect("there");
+    assert_eq!(&got[..4096], &[2; 4096], "the page not yet written back cannot rot");
+    assert!(differ(&got[4096..], &[1; 4096]) > 0);
+    String::new()
 }
 
 // --- the whole thing repeats ---

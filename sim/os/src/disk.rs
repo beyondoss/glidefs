@@ -18,6 +18,10 @@
 //! * A failed sync answers `EIO` once, and the data it covered is no longer dirty: it stays readable, the next sync succeeds and does not write
 //!   it (Linux 4.13 `errseq_t`; the PostgreSQL "fsyncgate" reports). Its size change is still journaled. A failed directory sync loses nothing.
 //!
+//! * A disk that cannot read answers `EIO` to some of the reads and not others, and the next read of the same bytes may succeed.
+//! * A disk that rots flips bits of what is on the medium, and says nothing. A reader sees it as soon as the page cache has let go of the good copy,
+//!   which here is at once. Bytes not yet synced are still only in the page cache, so they are not on the medium to rot.
+//!
 //! A full disk refuses a write that needs a new block, and `statvfs` says nothing is free. Otherwise `statvfs` says the same of every disk, so a
 //! run does not depend on the space left on the machine it runs on.
 //!
@@ -49,7 +53,7 @@ impl Disk {
             let mut s = state();
             let id = s.volumes.len();
             let (nodes, journal, rng) = (Vec::new(), Vec::new(), Rng::new(seed));
-            s.volumes.push(Volume { root: dir.to_path_buf(), nodes, journal, full: false, fail_syncs: 0, rng });
+            s.volumes.push(Volume { root: dir.to_path_buf(), nodes, journal, full: false, fail_syncs: 0, fail_reads: 0, rng });
             s.adopt(id, dir);
             Disk { id, path: dir.to_path_buf() }
         })
@@ -65,6 +69,7 @@ impl Disk {
             let mut s = state();
             s.volumes[self.id].verify();
             s.volumes[self.id].cut();
+            (s.volumes[self.id].fail_syncs, s.volumes[self.id].fail_reads) = (0, 0);
             s.forget(self.id);
             s.rebuild(self.id);
         });
@@ -79,7 +84,7 @@ impl Disk {
             let v = &mut s.volumes[self.id];
             v.nodes.clear();
             v.journal.clear();
-            (v.full, v.fail_syncs) = (false, 0);
+            (v.full, v.fail_syncs, v.fail_reads) = (false, 0, 0);
             s.adopt(self.id, &self.path);
         });
     }
@@ -92,6 +97,21 @@ impl Disk {
     /// The next `n` `fsync`/`fdatasync` answer `EIO`.
     pub fn fail_syncs(&self, n: u32) {
         inside(|| state().volumes[self.id].fail_syncs = n);
+    }
+
+    /// Of the reads of this disk's files that follow, the seed picks `n` to answer `EIO`.
+    pub fn fail_reads(&self, n: u32) {
+        inside(|| state().volumes[self.id].fail_reads = n);
+    }
+
+    /// Flip one bit in each of `n` places of what is on the medium. A place is a file, any with bytes there equally likely (so that the small ones
+    /// are not lost beside the data), then a byte of it.
+    pub fn flip_bits(&self, n: u32) {
+        inside(|| {
+            let mut s = state();
+            let v = &mut s.volumes[self.id];
+            (0..n).for_each(|_| v.flip_bit());
+        });
     }
 }
 
@@ -154,6 +174,7 @@ struct Volume {
     journal: Vec<(u64, DirChange)>,
     full: bool,
     fail_syncs: u32,
+    fail_reads: u32,
     rng: Rng,
 }
 
@@ -335,6 +356,39 @@ impl DirChange {
 }
 
 impl Volume {
+    fn flip_bit(&mut self) {
+        // Every file that has a name now, once, with its pages that are on the medium and are still what a reader gets.
+        let mut files: BTreeMap<usize, (PathBuf, Vec<(u64, u64)>)> = BTreeMap::new();
+        let mut todo = vec![(self.root.clone(), 0)];
+        while let Some((path, node)) = todo.pop() {
+            match &self.nodes[node] {
+                Node::Dir { live, .. } => todo.extend(live.iter().map(|(name, n)| (path.join(name), *n))),
+                Node::File { durable, pending, .. } => {
+                    let cut = pending.iter().filter_map(|(_, c)| if let Change::Resize(to) = c { Some(*to) } else { None });
+                    let end = cut.fold(durable.len, u64::min);
+                    let changed = |from: u64| pending.iter().filter_map(|(_, c)| c.range()).any(|(a, b)| a < from + PAGE && b > from);
+                    let pages = durable.pages.keys().map(|p| p * PAGE).filter(|&at| at < end && !changed(at));
+                    let pages: Vec<_> = pages.map(|at| (at, PAGE.min(end - at))).collect();
+                    if !pages.is_empty() {
+                        files.insert(node, (path, pages));
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let (node, (path, pages)) = files.iter().nth(self.rng.below(files.len())).expect("in range");
+        let (at, len) = pages[self.rng.below(pages.len())];
+        let at = at + self.rng.below(len as usize) as u64;
+        let Node::File { durable, .. } = &mut self.nodes[*node] else { unreachable!("only files were collected") };
+        let page = durable.pages.get_mut(&(at / PAGE)).expect("a page of the file");
+        let byte = &mut page[(at % PAGE) as usize];
+        *byte ^= 1 << self.rng.below(8);
+        let file = std::fs::OpenOptions::new().write(true).open(path).expect("a file of the disk opens");
+        file.write_all_at(&[*byte], at).expect("written");
+    }
+
     /// Panic if the tree is not what was recorded: something changed it through a call that is not simulated.
     fn verify(&self) {
         let mut todo = vec![(self.root.clone(), 0)];
@@ -567,6 +621,14 @@ impl State {
 
     pub fn is_full(&self, disk: usize) -> bool {
         self.volumes[disk].full
+    }
+
+    /// Whether this read is one of those that fail.
+    pub fn read_fails(&mut self, disk: usize) -> bool {
+        let v = &mut self.volumes[disk];
+        let fails = v.fail_reads > 0 && v.rng.below(4) == 0;
+        v.fail_reads -= u32::from(fails);
+        fails
     }
 
     /// A sync begins: what it covers, how long it takes (0.1 to 10 ms), and whether it fails.

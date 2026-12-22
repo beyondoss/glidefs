@@ -197,6 +197,7 @@ mut_base_fork_creating = []
 mut_blank_bypasses_step = []
 mut_born_live_without_base_entry = []
 mut_p1_today = ["glidefs-kernels/mut_p1_today"]
+mut_index_unchecked = ["glidefs-kernels/mut_index_unchecked"]
 mut_new4_today = ["glidefs-kernels/mut_new4_today"]
 mut_new7_today = ["glidefs-kernels/mut_new7_today"]
 mut_new8_today = ["glidefs-kernels/mut_new8_today"]
@@ -323,6 +324,21 @@ mut_fork_unstamped_child = []
 mut_fence_decides_on_stale_read = ["glidefs-kernels/mut_fence_decides_on_stale_read"]
 # an attach that loses its seize CAS keeps the verdict (and its mark) decided on its first read: glidefs `an_attach_that_loses_its_cas_decides_the_verdict_again_on_the_fresh_read`.
 mut_attach_verdict_on_first_read = []
+# Old bugs put back for the simulator's exam (`sim/EXAM.md`, `sim/exam.sh`).
+# Bug 26: a fork's retry seizes without the cache-loss verdict: `block::router::tests::a_fork_retry_over_a_foreign_mark_is_refused` fails.
+mut_fork_retry_unjudged = []
+# #136: a fork into a new name is born at its source's token: `block::api::tests::test_fork_into_a_new_name_starts_unfenced` fails.
+mut_fork_keeps_stamp = []
+# #77: a sub-block zero-copy write goes on over an evicted block: `block::write_cache::tests::zc_promote_rejects_subblock_write_to_evicted_block` fails.
+mut_zc_partial_ignores_eviction = []
+# #61: a block a sibling holds CLEAN is taken as data: `block::handler::tests::a_write_behind_a_hung_clean_claim_fails_eio` fails.
+mut_clean_taken_as_present = []
+# 292e7ac: a drain or snapshot publishes past skipped blocks: `block::write_cache::tests::publish_flush_fails_on_unexplained_crc_skip` fails.
+mut_flush_publishes_past_skips = []
+# #201: a head the collector could not read is gone: `cli::gc::tests::test_a_marker_that_cannot_be_judged_keeps_the_pack_and_shows_in_the_count` fails.
+mut_gc_head_error_reads_absent = []
+# Bug 28: a collector lease that does not parse is an expired one: `cli::gc::tests::bug_repro_abandon_refuses_a_corrupt_lease` fails.
+mut_corrupt_lease_reads_free = []
 mut_orphan_purge_skips_pool = ["glidefs-kernels/mut_orphan_purge_skips_pool"]
 mut_sweep_ignores_manifest = ["glidefs-kernels/mut_sweep_ignores_manifest"]
 mut_sweep_deletes_unknown = ["glidefs-kernels/mut_sweep_deletes_unknown"]
@@ -525,13 +541,14 @@ mut_h_late_commit_silent = ["glidefs-kernels/mut_h_late_commit_silent"]
 mut_h_incomplete_revival_revived = ["glidefs-kernels/mut_h_incomplete_revival_revived"]
 mut_h_partial_recovery_serves = ["glidefs-kernels/mut_h_partial_recovery_serves"]
 mut_h_unreaped_finish_ok = ["glidefs-kernels/mut_h_unreaped_finish_ok"]
-mut_w3_sync_stamps_held_always = ["glidefs-kernels/mut_w3_sync_stamps_held_always"]
 mut_w3_zero_held_never_latches = ["glidefs-kernels/mut_w3_zero_held_never_latches"]
-mut_w3_sync_fences_its_own_token = ["glidefs-kernels/mut_w3_sync_fences_its_own_token"]
 mut_w3_latches_an_equal_token = ["glidefs-kernels/mut_w3_latches_an_equal_token"]
 mut_n9_flush_ungated = ["glidefs-kernels/mut_n9_flush_ungated"]
 mut_n3_install_before_cas = ["glidefs-kernels/mut_n3_install_before_cas"]
 mut_w3_adopts_any_token = ["glidefs-kernels/mut_w3_adopts_any_token"]
+mut_handoff_fenced_is_refused = ["glidefs-kernels/mut_handoff_fenced_is_refused"]
+# The handoff successor compares the predecessor's token with the manifest body's, which nothing stamps: `tests/handoff_token.rs` must fail.
+mut_handoff_reads_the_body_token = []
 mut_n10_ignores_replay_seq = ["glidefs-kernels/mut_n10_ignores_replay_seq"]
 mut_n10_keeps_copy_on_fetch_error = ["glidefs-kernels/mut_n10_keeps_copy_on_fetch_error"]
 # Forwarded so a glidefs test can turn the kernels' mutant on (scripts/gates/gate-mutants.py NOT-FORWARDED): kernels/Cargo.toml documents each.

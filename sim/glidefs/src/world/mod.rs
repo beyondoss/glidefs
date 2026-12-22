@@ -5,9 +5,10 @@ mod control;
 mod gc;
 mod lanes;
 mod node;
+mod stale;
 
 use crate::history::{Answer, History, What};
-use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Step, StepId, VOLUME_PAGES, Vol};
+use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, VOLUME_PAGES, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
 use std::sync::atomic::AtomicU32;
@@ -37,29 +38,32 @@ pub struct World {
 
 struct Line {
     link: Link,
-    /// Counts the faults this link has had, so that only the newest one's end heals it.
-    newest: AtomicU32,
+    /// Counts the faults each side of this link has had (the objects', the heads'), so that only the newest one's end heals it.
+    newest: [AtomicU32; 2],
 }
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
-    let world = Arc::new(World::start(plan.seed, plan.nodes, plan.setup.unfenced));
+    let world = Arc::new(World::start(plan.seed, plan.nodes, plan.setup));
     lanes::run(&world, &plan.steps);
     world.settle(plan);
+    world.history.push(What::Multipart { uploads: world.cloud.multipart_uploads() });
     world.history.events()
 }
 
 impl World {
     /// Nodes that are up, one cloud between them and a caller that knows of no volume. Once per simulation.
-    fn start(seed: u64, nodes: NodeId, unfenced: bool) -> World {
+    fn start(seed: u64, nodes: NodeId, setup: Setup) -> World {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
         simos::on_run(node::runs);
-        let cloud = Cloud::new(seed);
+        let cloud = Cloud::new(seed, setup.heads);
         let history = Arc::new(History::default());
+        // Only what this world honours: a story must not claim a configuration it did not run.
+        history.push(What::Built(Setup { heads: setup.heads, ..Setup::default() }));
         let dir = std::env::temp_dir().join("nodes");
-        let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: AtomicU32::new(0) }).collect();
+        let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: Default::default() }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());
         let nodes: Vec<_> = (0..nodes)
             .map(|n| Node::new(n, dir.join(format!("node{n}")), lines[usize::from(n)].link.clone(), Arc::clone(&history)))
@@ -68,7 +72,7 @@ impl World {
             n.start();
             assert!(n.wait_up(DEADLINE), "a healthy node starts");
         }
-        World { history, cloud, collector, nodes, lines, healers: Mutex::default(), control: control::Control::new(unfenced) }
+        World { history, cloud, collector, nodes, lines, healers: Mutex::default(), control: control::Control::new() }
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
@@ -82,7 +86,7 @@ impl World {
                 None => self.history.push(What::Skipped { step: s.id }),
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
-            Act::Stale(..) => self.history.push(What::NotSimulated { step: s.id }),
+            Act::Stale(vol, op) => stale::act(self, s.id, *vol, *op),
             Act::Gc { .. } => {
                 let answer = gc::pass(self, s.id);
                 self.history.push(What::Answer { step: s.id, call: 0, answer });
