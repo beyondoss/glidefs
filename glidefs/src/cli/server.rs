@@ -716,6 +716,8 @@ async fn serve_with_router_inner(
     info!("Cancelling all servers...");
     shutdown.cancel();
 
+    // Taken before the drain, which removes each export from the router as it begins.
+    let caches = router.caches();
     let shutdown_result = match tokio::time::timeout(shutdown_timeout, async {
         info!("Waiting for servers to exit...");
         for handle in handles {
@@ -772,7 +774,8 @@ async fn serve_with_router_inner(
                 shutdown_timeout.as_secs()
             );
             warn!("{}", msg);
-            Err(anyhow::anyhow!(msg))
+            let left = sync_left_behind(caches).await;
+            Err(anyhow::anyhow!("{msg}{left}"))
         }
     };
 
@@ -784,6 +787,25 @@ async fn serve_with_router_inner(
         return Err(anyhow::anyhow!("handoff failed and the daemon is not serving its devices: {reason}"));
     }
     shutdown_result
+}
+
+/// A stop whose drain ran out of time: one local FLUSH of each export, so what the drain left survives a power cut too (a restart in this
+/// boot keeps it either way). Returns what is left and whether it was synced, by export, for the error the stop ends with.
+async fn sync_left_behind(caches: Vec<(String, Arc<crate::block::write_cache::WriteCache<crate::block::state::Active>>)>) -> String {
+    let flushes = caches.into_iter().map(|(name, cache)| async move {
+        let (dirty, syncing) = (cache.dirty_block_count(), cache.syncing_block_count());
+        let flushed = crate::task::spawn_blocking_named("shutdown-flush", move || cache.flush()).await;
+        match flushed {
+            Ok(Ok(())) if (dirty, syncing) == (0, 0) => String::new(),
+            Ok(Ok(())) => format!("; {name}: {dirty} dirty and {syncing} syncing blocks left on local disk, synced"),
+            Ok(Err(e)) => format!("; {name}: {dirty} dirty and {syncing} syncing blocks left on local disk, NOT synced: {e}"),
+            Err(e) => format!("; {name}: {dirty} dirty and {syncing} syncing blocks left on local disk, NOT synced: {e}"),
+        }
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(30), futures::future::join_all(flushes)).await {
+        Ok(left) => left.concat(),
+        Err(elapsed) => format!("; the local flush of what the drain left did not finish in 30s: {elapsed}"),
+    }
 }
 
 /// Drive the predecessor side of a graceful handoff.

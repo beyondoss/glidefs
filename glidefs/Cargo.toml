@@ -520,6 +520,11 @@ mut_d7_today = ["glidefs-kernels/mut_d7_today"]
 mut_d7b_today = ["glidefs-kernels/mut_d7b_today"]
 mut_w1_today = ["glidefs-kernels/mut_w1_today"]
 mut_failed_sync_forgotten = ["glidefs-kernels/mut_failed_sync_forgotten"]
+mut_restart_is_power_loss = ["glidefs-kernels/mut_restart_is_power_loss"]
+mut_restart_forgets_failed_sync = ["glidefs-kernels/mut_restart_forgets_failed_sync"]
+mut_latched_open_rewrites_wal = ["glidefs-kernels/mut_latched_open_rewrites_wal"]
+mut_open_recorded_after_failed_sync = ["glidefs-kernels/mut_open_recorded_after_failed_sync"]
+mut_unmarked_record_kept = ["glidefs-kernels/mut_unmarked_record_kept"]
 # A sync that succeeds does not wait for the syncs running beside it: one of them may have consumed its error.
 mut_sync_claim_unfenced = []
 # Area W (one writer): handoff gate and token sync/latch mutants (kernels forwarded).

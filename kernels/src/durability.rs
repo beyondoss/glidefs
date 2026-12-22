@@ -13,6 +13,7 @@
 //! * [`decode_io`]: the operation and the FUA bit of a ublk descriptor's `op_flags`.
 //! * [`flush_plan`]: what a guest FLUSH syncs: the active file, the rotated file still being uploaded, the WAL, and the directory.
 //! * [`checkpoint_verdict`]: whether a checkpoint may truncate the WAL.
+//! * [`open_trust`]: what an open may believe of the files it finds: a daemon restart is not a power loss.
 //! * [`replay_floor`], [`recover_plan`], [`wal_record_verdict`]: crash recovery.
 //!
 //! The model ([`Vol`], [`vstep`]) composes them over every write (no bound on how many) with Write, Flush, Rotate, UploadDone, Checkpoint,
@@ -22,7 +23,10 @@
 //! `mut_d1_today` (a FLUSH never syncs the rotated file), `mut_d2_today` (the FUA bit is dropped), `mut_d4_today` (recovery unlinks the flushing
 //! file before its copied data is synced), `mut_d5_today` (a bad-CRC WAL record that is not the tail is skipped), `mut_d7_today` (a checkpoint
 //! truncates the WAL though its directory fsync failed), `mut_d7b_today` (a FLUSH ignores the directory changes still unsynced),
-//! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_failed_sync_forgotten` (a failed sync leaves no trace).
+//! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_failed_sync_forgotten` (a failed sync leaves no trace),
+//! `mut_restart_is_power_loss` (every open is taken for one after a power loss), `mut_restart_forgets_failed_sync` (a restart clears the latch),
+//! `mut_latched_open_rewrites_wal` (an open after a failed sync rewrites the WAL and so claims it), `mut_open_recorded_after_failed_sync` (the
+//! record a failed sync dropped is written again), `mut_unmarked_record_kept` (a record that could not be marked stays).
 
 use vstd::prelude::*;
 
@@ -215,6 +219,14 @@ impl SyncLatch {
         SyncLatch { failed: false }
     }
 
+    /// The latch a cache is opened with: still set when a sync failed in this boot, whichever process saw it ([`open_trust`]).
+    pub fn reopened(trust: Trust) -> (r: SyncLatch)
+        ensures
+            r.failed_of() == (trust == Trust::PageCacheSyncFailed),
+    {
+        SyncLatch { failed: matches!(trust, Trust::PageCacheSyncFailed) }
+    }
+
     /// A sync ended, with `ok`.
     /// The row's text: once a sync has failed the latch stays set whatever succeeds after it.
     /// Liveness partner (completeness): a success never sets it.
@@ -360,6 +372,76 @@ pub fn replay_floor(persisted_max_seq: u64, rotation_seq: u64) -> (r: u64)
     if rotation_seq > 0 && rotation_seq < persisted_max_seq { rotation_seq } else { persisted_max_seq }
 }
 
+/// What an open may believe of the files it finds, which depends on what happened to the machine since they were written.
+///
+/// E-page-cache: while the machine keeps running (one boot), a process's death loses nothing it wrote to a file: the next process reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// The page cache holds every byte written: every intact WAL record marks its block.
+    PageCache,
+    /// The same, but a sync failed in this boot: pages may be marked clean without having reached the disk, so no later sync says anything about
+    /// them. Every intact record marks its block, and nothing is claimed durable: the latch stays set and the WAL is not rewritten.
+    PageCacheSyncFailed,
+    /// The machine may have lost power: only what a durable marker covers.
+    DurableOnly,
+}
+
+pub open spec fn open_trust_spec(passive: bool, opened_this_boot: bool, sync_failed_this_boot: bool) -> Trust {
+    if passive {
+        Trust::PageCache
+    } else if !opened_this_boot || cfg!(feature = "mut_restart_is_power_loss") {
+        Trust::DurableOnly
+    } else if sync_failed_this_boot && !cfg!(feature = "mut_restart_forgets_failed_sync") {
+        Trust::PageCacheSyncFailed
+    } else {
+        Trust::PageCache
+    }
+}
+
+/// `passive`: a handoff successor, whose predecessor is alive. `opened_this_boot`: the cache records that it was last opened in the running
+/// boot (false when the record or the boot id is absent or unreadable). `sync_failed_this_boot`: it records a sync that failed in this boot.
+/// The rows' text: an open trusts the page cache only when the machine has kept running since the last open, or the predecessor is alive; a
+/// sync that failed in this boot is remembered by the next open.
+/// Liveness partner (completeness): a restart in the same boot with no failed sync trusts the page cache.
+pub fn open_trust(passive: bool, opened_this_boot: bool, sync_failed_this_boot: bool) -> (r: Trust)
+    ensures
+        r == open_trust_spec(passive, opened_this_boot, sync_failed_this_boot),
+        !passive && !opened_this_boot ==> r == Trust::DurableOnly,
+        !passive && opened_this_boot && sync_failed_this_boot ==> r == Trust::PageCacheSyncFailed,
+        opened_this_boot && !sync_failed_this_boot ==> r == Trust::PageCache,
+{
+    if passive {
+        Trust::PageCache
+    } else if !opened_this_boot || cfg!(feature = "mut_restart_is_power_loss") {
+        Trust::DurableOnly
+    } else if sync_failed_this_boot && !cfg!(feature = "mut_restart_forgets_failed_sync") {
+        Trust::PageCacheSyncFailed
+    } else {
+        Trust::PageCache
+    }
+}
+
+/// The boot record says "opened in this boot" only of a cache no sync has failed on: a record that lost its failed-sync mark
+/// ([`record_is_dropped`]) must not come back without it.
+/// Liveness partner (completeness): a cache with no failed sync records its open.
+pub fn record_open_due(latched: bool) -> (r: bool)
+    ensures
+        latched ==> !r,
+        !latched ==> r,
+{
+    !latched || cfg!(feature = "mut_open_recorded_after_failed_sync")
+}
+
+/// `written`: the failed-sync mark reached the disk. A record that does not hold it is removed, so the next open is [`Trust::DurableOnly`].
+/// The row's text: the record is dropped only for a failed sync it could not be marked with.
+/// Liveness partner (completeness): a written mark keeps the record.
+pub fn record_is_dropped(latched: bool, written: bool) -> (r: bool)
+    ensures
+        r == (latched && !written),
+{
+    latched && !written && !cfg!(feature = "mut_unmarked_record_kept")
+}
+
 /// What recovery found.
 #[derive(Debug, Clone, Copy)]
 pub struct RecoverFacts {
@@ -369,6 +451,9 @@ pub struct RecoverFacts {
     pub passive: bool,
     /// The WAL holds a record with a bad CRC that is not its tail.
     pub wal_corrupt: bool,
+    /// The WAL holds a bad record no completed sync covered (`wal_record_verdict`'s torn tail), dropped by the replay.
+    pub wal_torn: bool,
+    pub trust: Trust,
     pub persisted_max_seq: u64,
     /// The highest sequence a replayed WAL entry carries (0 with none).
     pub wal_max_seq: u64,
@@ -460,8 +545,20 @@ pub enum Recover {
     Go(RecoverPlan),
 }
 
+/// After a failed sync, a record that does not read back may be a page of the WAL the disk never got: it cannot be told from a torn append, and
+/// the write it named cannot be found again.
+pub open spec fn lost_record(f: RecoverFacts) -> bool {
+    f.trust == Trust::PageCacheSyncFailed && f.wal_torn
+}
+
+/// The rewrite syncs the data file and appends a marker over the records it keeps: a claim that they are durable, which no sync can make after
+/// one has failed (it succeeds without writing the pages the failed one marked clean).
+pub open spec fn rewrites(f: RecoverFacts) -> bool {
+    !f.passive && (f.trust != Trust::PageCacheSyncFailed || cfg!(feature = "mut_latched_open_rewrites_wal"))
+}
+
 pub closed spec fn recover_spec(f: RecoverFacts) -> Recover {
-    if f.wal_corrupt && !cfg!(feature = "mut_d5_today") {
+    if (f.wal_corrupt && !cfg!(feature = "mut_d5_today")) || lost_record(f) {
         Recover::Refuse
     } else {
         let copy = f.flushing_exists && !f.passive;
@@ -470,7 +567,7 @@ pub closed spec fn recover_spec(f: RecoverFacts) -> Recover {
             sync_data_before_unlink: copy && !cfg!(feature = "mut_d4_today"),
             sync_dir_before_unlink: copy && !cfg!(feature = "mut_d4_today"),
             unlink: copy,
-            rewrite_wal: !f.passive,
+            rewrite_wal: rewrites(f),
             initial_seq: if f.wal_max_seq > f.persisted_max_seq { f.wal_max_seq } else { f.persisted_max_seq },
         })
     }
@@ -478,12 +575,15 @@ pub closed spec fn recover_spec(f: RecoverFacts) -> Recover {
 
 /// The recovery plan. The row's text: recovery copies the rotated file's data back, syncs it and the directory, and only then unlinks the
 /// rotated file; it refuses to open on a corrupt WAL record that is not the tail; the sequence counter restarts at or above every sequence seen.
-/// Liveness partner (completeness): a WAL with no corrupt record is always opened.
+/// It refuses after a failed sync when any record does not read back, and otherwise claims nothing then: no rewrite, so no marker.
+/// Liveness partner (completeness): a WAL with no corrupt record is opened, unless a sync failed and a record is torn.
 pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
     ensures
         r == recover_spec(f),
         f.wal_corrupt ==> r == Recover::Refuse,
-        !f.wal_corrupt ==> r is Go,
+        f.trust == Trust::PageCacheSyncFailed && f.wal_torn ==> r == Recover::Refuse,
+        !f.wal_corrupt && !(f.trust == Trust::PageCacheSyncFailed && f.wal_torn) ==> r is Go,
+        r is Go && f.trust == Trust::PageCacheSyncFailed ==> !r->Go_0.rewrite_wal_of(),
         r is Go ==> {
             let p = r->Go_0;
             &&& p.unlink_of() ==> p.copy_back_of() && p.sync_data_before_unlink_of() && p.sync_dir_before_unlink_of()
@@ -491,7 +591,8 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
             &&& p.initial_seq_of() >= f.persisted_max_seq && p.initial_seq_of() >= f.wal_max_seq
         },
 {
-    if f.wal_corrupt && !cfg!(feature = "mut_d5_today") {
+    let failed = matches!(f.trust, Trust::PageCacheSyncFailed);
+    if (f.wal_corrupt && !cfg!(feature = "mut_d5_today")) || (failed && f.wal_torn) {
         Recover::Refuse
     } else {
         let copy = f.flushing_exists && !f.passive;
@@ -500,7 +601,7 @@ pub fn recover_plan(f: RecoverFacts) -> (r: Recover)
             sync_data_before_unlink: copy && !cfg!(feature = "mut_d4_today"),
             sync_dir_before_unlink: copy && !cfg!(feature = "mut_d4_today"),
             unlink: copy,
-            rewrite_wal: !f.passive,
+            rewrite_wal: !f.passive && (!failed || cfg!(feature = "mut_latched_open_rewrites_wal")),
             initial_seq: if f.wal_max_seq > f.persisted_max_seq { f.wal_max_seq } else { f.persisted_max_seq },
         })
     }
@@ -525,7 +626,7 @@ pub open spec fn replay_action_spec(is_marker: bool, seq: int, trusted_below: in
     }
 }
 
-/// What a WAL record does at replay. A record's entry can be durable while its data is not (a write landing between a FLUSH's data sync and its
+/// What a WAL record does at replay (`power_loss`: the open's trust is [`Trust::DurableOnly`]). A record's entry can be durable while its data is not (a write landing between a FLUSH's data sync and its
 /// WAL sync has its entry made durable by that WAL sync only), and a block marked DIRTY over data that never reached the disk reads zeros where
 /// the store holds an older, durable value. So after a power loss a record marks its block only if a durable marker covers it: every FLUSH
 /// appends a marker `trusted_below = S + 1` after its data sync completed, `S` being the highest sequence assigned before that sync began, so a
@@ -1208,6 +1309,8 @@ pub enum VEvent {
     /// Power loss: whatever the environment allows is lost.
     Crash,
     Recover,
+    /// The process dies and opens the cache again in the same boot: the page cache is intact.
+    Restart,
     Fence,
     Degrade,
     /// A previous release's WAL is rewritten as V2: the temp file is synced and renamed; `dir_ok` is whether the directory fsync after the rename succeeded.
@@ -1222,6 +1325,11 @@ pub enum VEvent {
 /// Whether recovery replays the WAL record of `x` (`replay_action`): after a power loss, only below a durable marker.
 pub open spec fn replayed(g: G, x: W) -> bool {
     replay_action_spec(false, x.seq, g.marker_sync, true) == Mark::Dirty
+}
+
+/// Whether the replay of a restart in the same boot marks the block of `x`.
+pub open spec fn found_at_restart(g: G, x: W) -> bool {
+    replay_action_spec(false, x.seq, g.marker_sync, open_trust_spec(false, true, false) == Trust::DurableOnly) == Mark::Dirty
 }
 
 pub open spec fn durable(g: G, x: W) -> bool {
@@ -1344,7 +1452,9 @@ pub open spec fn truncates(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> bo
 }
 
 pub closed spec fn recover_plan_of(g: G) -> RecoverPlan {
-    match recover_spec(RecoverFacts { flushing_exists: g.rotated, passive: false, wal_corrupt: false, persisted_max_seq: 0, wal_max_seq: 0 }) {
+    match recover_spec(RecoverFacts {
+        flushing_exists: g.rotated, passive: false, wal_corrupt: false, wal_torn: false, trust: Trust::DurableOnly, persisted_max_seq: 0, wal_max_seq: 0,
+    }) {
         Recover::Go(p) => p,
         Recover::Refuse => RecoverPlan {
             copy_back: false,
@@ -1378,6 +1488,8 @@ pub open spec fn gstep(g: G, e: VEvent) -> G {
                 ..g
             }
         },
+        // Claims nothing in the model (the real open's rewrite is a FLUSH of the records it keeps).
+        VEvent::Restart => g,
         VEvent::Fence => G { fenced: true, ..g },
         VEvent::Degrade => G { degraded: true, ..g },
         VEvent::WalSwap { dir_ok } => G { swap_pending: !dir_ok, ..g },
@@ -1423,6 +1535,14 @@ pub open spec fn wstep(g: G, e: VEvent, i: int, x: W) -> W {
                     meta: x.meta || (p.sync_dir_before_unlink_of() && x.meta_pend), ..x }
             } else {
                 W { ent_ok: x.ent_ok || p.sync_dir_before_unlink_of(), meta: x.meta || (p.sync_dir_before_unlink_of() && x.meta_pend), ..x }
+            }
+        },
+        // Recovery finds a write by the snapshot, or by its WAL record replayed under the open's trust.
+        VEvent::Restart => {
+            if !x.live || x.loc == Loc::Uploaded || x.meta_pend || x.meta || (x.wal_app && found_at_restart(g, x)) {
+                x
+            } else {
+                W { live: false, ..x }
             }
         },
         VEvent::Fence => x,
@@ -1788,6 +1908,20 @@ pub proof fn thm_d_a_recovery_refuses_a_corrupt_wal(f: RecoverFacts)
 {
 }
 
+/// P.durability.a-restart-loses-nothing: a daemon restart while the machine keeps running keeps every write not yet lost, flushed or not, so the
+/// FLUSH the guest sends next covers every write it was told succeeded.
+pub proof fn thm_d_a_restart_in_the_same_boot_loses_nothing(v: Vol, w: int)
+    requires
+        inv(v),
+        (v.ws)(w).live,
+    ensures
+        inv(vstep(v, VEvent::Restart)),
+        (vstep(v, VEvent::Restart).ws)(w) == (v.ws)(w),
+{
+    lemma_every_event_keeps_the_invariant(v, VEvent::Restart);
+    assert(inv_w(v.g, (v.ws)(w)));
+}
+
 /// The refusal of a fenced or degraded export is complete in the model: no write is admitted after the fence or the degrade.
 pub proof fn thm_w_no_write_is_acknowledged_on_a_fenced_or_degraded_export(v: Vol, w: int, tr: Transport, op_flags: u32)
     requires
@@ -1882,7 +2016,9 @@ mod tests {
     }
 
     fn rfacts() -> RecoverFacts {
-        RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: false, persisted_max_seq: 10, wal_max_seq: 12 }
+        RecoverFacts {
+            flushing_exists: true, passive: false, wal_corrupt: false, wal_torn: false, trust: Trust::DurableOnly, persisted_max_seq: 10, wal_max_seq: 12,
+        }
     }
 
     /// Red under `mut_d4_today`: recovery unlinked the flushing file before the copy and the directory were synced.
@@ -2000,6 +2136,39 @@ mod tests {
         assert_eq!(owed_ack(4096, false), -5);
         assert_eq!(owed_ack(-5, true), -5);
         assert_eq!(owed_ack(-28, false), -28);
+    }
+
+    /// Red under `mut_restart_is_power_loss` and `mut_restart_forgets_failed_sync`.
+    #[test]
+    fn an_open_trusts_the_page_cache_exactly_while_the_machine_kept_running() {
+        assert_eq!(open_trust(false, true, false), Trust::PageCache);
+        assert_eq!(open_trust(false, false, false), Trust::DurableOnly);
+        assert_eq!(open_trust(false, false, true), Trust::DurableOnly);
+        assert_eq!(open_trust(false, true, true), Trust::PageCacheSyncFailed);
+        assert_eq!(open_trust(true, false, false), Trust::PageCache);
+        assert!(SyncLatch::reopened(Trust::PageCacheSyncFailed).failed());
+        assert!(!SyncLatch::reopened(Trust::PageCache).failed() && !SyncLatch::reopened(Trust::DurableOnly).failed());
+    }
+
+    /// Red under `mut_latched_open_rewrites_wal`.
+    #[test]
+    fn a_record_that_lost_a_failed_sync_mark_is_dropped_and_not_written_again() {
+        assert!(record_is_dropped(true, false), "a failed sync that could not be marked");
+        assert!(!record_is_dropped(true, true));
+        assert!(!record_is_dropped(false, false));
+        assert!(record_open_due(false));
+        assert!(!record_open_due(true));
+    }
+
+    #[test]
+    fn an_open_after_a_failed_sync_claims_nothing_and_refuses_a_torn_record() {
+        let failed = RecoverFacts { trust: Trust::PageCacheSyncFailed, ..rfacts() };
+        let Recover::Go(p) = recover_plan(failed) else { panic!("refused") };
+        assert!(!p.rewrite_wal && p.copy_back);
+        assert_eq!(recover_plan(RecoverFacts { wal_torn: true, ..failed }), Recover::Refuse);
+        for trust in [Trust::PageCache, Trust::DurableOnly] {
+            assert!(matches!(recover_plan(RecoverFacts { trust, wal_torn: true, ..rfacts() }), Recover::Go(p) if p.rewrite_wal));
+        }
     }
 
     #[test]
