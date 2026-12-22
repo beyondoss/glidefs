@@ -187,6 +187,7 @@ fn node_of(act: &mut Act) -> Option<&mut NodeId> {
             | Fault::LoseDisk { node, .. }
             | Fault::Stall { node, .. }
             | Fault::Handoff { node }
+            | Fault::KillSuccessor { node }
             | Fault::DiskFull { node, .. }
             | Fault::FailSyncs { node, .. }
             | Fault::FailReads { node, .. }

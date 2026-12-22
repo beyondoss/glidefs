@@ -656,6 +656,7 @@ mod tests {
                         | Fault::LoseDisk { node, .. }
                         | Fault::Stall { node, .. }
                         | Fault::Handoff { node }
+                        | Fault::KillSuccessor { node }
                         | Fault::DiskFull { node, .. }
                         | Fault::FailSyncs { node, .. }
                         | Fault::FailReads { node, .. }
