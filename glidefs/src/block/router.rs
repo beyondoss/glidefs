@@ -1739,18 +1739,19 @@ impl ExportRouter {
         }
         let owed = |cache: &WriteCache<Active>| cache.dirty_block_count() + cache.syncing_block_count();
         let task_name = name.to_string();
-        let (dropped, handle) = match self.claim_export(glidefs_kernels::detach_handoff::Op::Detach, name) {
+        let counted = |cache: &WriteCache<Active>| cache.inner().stranded_counted.load(Ordering::Relaxed);
+        let (dropped, counted, handle) = match self.claim_export(glidefs_kernels::detach_handoff::Op::Detach, name) {
             Claim::Done => return Ok(0),
             Claim::Refused | Claim::Absent(_) => return Err(RouterError::Detaching(name.to_string())),
             Claim::Live(state, _) => {
-                let dropped = owed(&state.cache);
+                let (dropped, counted) = (owed(&state.cache), counted(&state.cache));
                 let mark = self.closing_mark(name);
-                (dropped, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, true, false, true).await) }))
+                (dropped, counted, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, true, false, true).await) }))
             }
             Claim::Strand(strand) => {
-                let dropped = owed(&strand.cache);
+                let (dropped, counted) = (owed(&strand.cache), counted(&strand.cache));
                 let mark = self.closing_mark(name);
-                (dropped, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, true, false, true).await) }))
+                (dropped, counted, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, true, false, true).await) }))
             }
         };
         // The name stays `Closing` (`_held`) until its files are gone.
@@ -1759,7 +1760,7 @@ impl ExportRouter {
             return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
         }
         self.remove_local_files(name)?;
-        self.report_superseded(name, Some(dropped));
+        self.report_superseded(name, Some(dropped), counted);
         Ok(dropped)
     }
 
@@ -1767,7 +1768,7 @@ impl ExportRouter {
     async fn discard_superseded_files(&self, name: &str, config: WriteCacheConfig) -> Result<(), RouterError> {
         let dropped = Self::unpublished_in(name, config).await;
         self.remove_local_files(name)?;
-        self.report_superseded(name, dropped);
+        self.report_superseded(name, dropped, false);
         Ok(())
     }
 
@@ -1787,8 +1788,21 @@ impl ExportRouter {
         }
     }
 
-    fn report_superseded(&self, name: &str, dropped: Option<u64>) {
-        self.superseded_dropped_blocks.fetch_add(dropped.unwrap_or(0), Ordering::Relaxed);
+    /// A handoff serves the superseded `name` fenced: what `cache` has not published never can be. Counted and logged now, with the replayed WAL
+    /// in the cache; the close that drops the blocks does not count them again.
+    pub(crate) fn report_stranded(&self, name: &str, cache: &WriteCache<Active>) {
+        let blocks = cache.dirty_block_count() + cache.syncing_block_count();
+        if blocks == 0 {
+            warn!(export = %name, "handoff: superseded export served fenced; nothing unpublished was held");
+        } else if !cache.inner().stranded_counted.swap(true, Ordering::Relaxed) {
+            self.superseded_dropped_blocks.fetch_add(blocks, Ordering::Relaxed);
+            error!(export = %name, dropped_blocks = blocks, "superseded export served fenced by a handoff: another node holds the volume, so its unpublished blocks can never be published");
+        }
+    }
+
+    /// `counted`: [`Self::report_stranded`] already added these blocks.
+    fn report_superseded(&self, name: &str, dropped: Option<u64>, counted: bool) {
+        self.superseded_dropped_blocks.fetch_add(if counted { 0 } else { dropped.unwrap_or(0) }, Ordering::Relaxed);
         if dropped == Some(0) {
             info!(export = %name, "superseded export closed: another node attached the volume since; nothing unpublished was held");
         } else {

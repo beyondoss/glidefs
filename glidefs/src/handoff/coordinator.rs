@@ -28,6 +28,18 @@ use glidefs_kernels::handoff_phase::{commit_wait, pred_reopens, serve_token, Com
 /// How long `freeze_all` waits for the writes admitted before the freeze to complete before it fails the handoff.
 const CUT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// A successor's head read answers in this long or the export is refused by name. The store client's own bound (the configured request timeout,
+/// 300 s by default, under its retry policy) is past every wait of the predecessor, so a silent store would end the handoff as a bare timeout.
+const HEAD_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `read` within [`HEAD_READ_WAIT`], its failure as the cause to report.
+async fn head_read<T, E: std::fmt::Display>(read: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
+    match tokio::time::timeout(HEAD_READ_WAIT, read).await {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("the store did not answer within {}s", HEAD_READ_WAIT.as_secs())),
+    }
+}
+
 /// All graceful-handoff entry points the predecessor/successor state
 /// machines and `CutoverStrategy` impls need.
 ///
@@ -153,12 +165,12 @@ impl HandoffCoordinator {
 
     /// Successor-side: make the warmed router hold exactly the exports the
     /// predecessor lists, no more and no fewer. Returns the names that could
-    /// not be adopted (empty on success).
+    /// not be adopted, each with its cause (empty on success).
     ///
     /// The live successor starts with an empty router. Its first WAL
     /// opens must come after the predecessor fences the set at HELLO.
     /// Reconciliation also handles a router with previously loaded exports.
-    pub async fn adopt_snapshot(&self, snapshot: &[ExportSnapshot]) -> Vec<String> {
+    pub async fn adopt_snapshot(&self, snapshot: &[ExportSnapshot]) -> Vec<(String, String)> {
         use futures::stream::{self, StreamExt};
         use std::collections::HashMap;
 
@@ -201,33 +213,18 @@ impl HandoffCoordinator {
         }
 
         let router = &self.router;
-        let failed: Vec<String> = stream::iter(to_warm)
+        let failed: Vec<(String, String)> = stream::iter(to_warm)
             .map(|snap| async move {
                 let attach = async {
-                    let config = match router.read_definition(&snap.name, &snap.pool).await {
+                    let config = match head_read(router.read_definition(&snap.name, &snap.pool)).await {
                         Ok(Some(config)) if config.name == snap.name && config.s3_prefix() == snap.pool => config,
-                        Ok(Some(_)) => {
-                            warn!(export = %snap.name, "handoff: head definition points to another export or pool");
-                            return None;
-                        }
-                        Ok(None) => {
-                            warn!(export = %snap.name, "handoff: a listed export has no head");
-                            return None;
-                        }
-                        Err(e) => {
-                            warn!(export = %snap.name, error = %e, "handoff: could not read the definition of a listed export");
-                            return None;
-                        }
+                        Ok(Some(_)) => return Err("its head's definition points to another export or pool".to_string()),
+                        Ok(None) => return Err("it has no head".to_string()),
+                        Err(e) => return Err(format!("its head could not be read: {e}")),
                     };
-                    match router.create_export(config, snap.readonly, None, None).await {
-                        Ok(()) => Some(()),
-                        Err(e) => {
-                            warn!(export = %snap.name, error = %e, "handoff: could not attach a listed export");
-                            None
-                        }
-                    }
+                    router.create_export(config, snap.readonly, None, None).await.map_err(|e| format!("it could not be attached: {e}"))
                 };
-                attach.await.is_none().then(|| snap.name.clone())
+                attach.await.err().map(|cause| (snap.name.clone(), cause))
             })
             .buffer_unordered(16)
             .filter_map(|failed| async move { failed })
@@ -237,25 +234,31 @@ impl HandoffCoordinator {
         // The successor is the same writer as the predecessor: it holds the token the predecessor held, so its commits are admitted. The head is the
         // one place that holds a volume's token, so the successor reads it from the store and `fence_kernel::adopt_seed` decides. A head it cannot
         // read refuses the export: the handoff aborts and the predecessor keeps serving.
-        let refused: Vec<String> = stream::iter(snapshot.iter().filter(|e| !failed.contains(&e.name)))
-            .map(|snap| async move { (!self.seed_export(snap).await).then(|| snap.name.clone()) })
+        let refused: Vec<(String, String)> = stream::iter(snapshot.iter().filter(|e| !failed.iter().any(|(name, _)| *name == e.name)))
+            .map(|snap| async move { self.seed_export(snap).await.err().map(|cause| (snap.name.clone(), cause)) })
             .buffer_unordered(16)
             .filter_map(|refused| async move { refused })
             .collect()
             .await;
         let mut failed = failed;
         failed.extend(refused);
+        for (name, cause) in &failed {
+            warn!(export = %name, %cause, "handoff: a listed export cannot be adopted");
+        }
         failed
     }
 
-    /// Give the warmed export of `snap` the predecessor's token. `false`: it cannot be adopted.
-    async fn seed_export(&self, snap: &ExportSnapshot) -> bool {
+    /// Give the warmed export of `snap` the predecessor's token. `Err`: the cause it cannot be adopted.
+    async fn seed_export(&self, snap: &ExportSnapshot) -> Result<(), String> {
         let Some(state) = self.router.exports_map().get(&snap.name) else {
-            return false;
+            return Err("it is not in the successor's router".to_string());
         };
         // The persisted definition and the loaded manifest can differ. Check the device the successor would actually serve.
         if state.pool != snap.pool || state.handler.device_size() != snap.size_bytes || state.readonly != snap.readonly {
-            return false;
+            return Err(format!(
+                "the warmed device (pool {}, {} bytes, readonly {}) is not the listed one (pool {}, {} bytes, readonly {})",
+                state.pool, state.handler.device_size(), state.readonly, snap.pool, snap.size_bytes, snap.readonly
+            ));
         }
         let cache = Arc::clone(&state.cache);
         let content_store = Arc::clone(&state.content_store);
@@ -266,38 +269,23 @@ impl HandoffCoordinator {
         };
         drop(state);
         let head = match content_store.heads() {
-            Ok(heads) => heads.read_raw(&snap.name).await.map_err(|e| e.to_string()),
+            Ok(heads) => head_read(heads.read_raw(&snap.name)).await,
             Err(e) => Err(e.to_string()),
         };
         let token = match head {
             Ok(Some(_)) if cfg!(feature = "mut_handoff_reads_the_body_token") => body,
             Ok(Some(read)) => read.head().tok,
-            Ok(None) => {
-                warn!(export = %snap.name, "handoff: a listed export has no head");
-                return false;
-            }
-            Err(e) => {
-                warn!(export = %snap.name, error = %e, "handoff: could not read the head of a listed export");
-                return false;
-            }
+            Ok(None) => return Err("it has no head".to_string()),
+            Err(e) => return Err(format!("its head could not be read: {e}")),
         };
         match adopt_seed(token, snap.generation, snap.lease_revision) {
-            Seed::Adopt => match cache.seed_held_token(snap.generation, snap.lease_revision) {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!(export = %snap.name, error = %e, "handoff: could not persist the token");
-                    false
-                }
-            },
+            Seed::Adopt => cache.seed_held_token(snap.generation, snap.lease_revision).map_err(|e| format!("its token could not be persisted: {e}")),
             Seed::Fenced => {
                 warn!(export = %snap.name, "handoff: a newer holder owns this volume; it is served fenced (writes refused)");
                 cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
-                true
+                Ok(())
             }
-            Seed::Refuse => {
-                warn!(export = %snap.name, head = token, "handoff: the head's token is below the predecessor's");
-                false
-            }
+            Seed::Refuse => Err(format!("its head's token {token} is below the predecessor's")),
         }
     }
 
@@ -607,7 +595,7 @@ impl HandoffCoordinator {
                 crate::block::fence::compose_token(g, l)
             };
             let (fetch, fetched) = match cs.heads() {
-                Ok(heads) => match heads.read(&snap.name).await {
+                Ok(heads) => match head_read(heads.read(&snap.name)).await {
                     // No head: the verdict reads `Absent`, as a head fetch that finds nothing always has.
                     Ok(None) => (Fetch::Absent, None),
                     // The successor's attach decides through the cache-loss verdict like every writer's: the head's mark is the predecessor's id, which
@@ -617,14 +605,14 @@ impl HandoffCoordinator {
                     // fenced until a re-attach or a detach closes it, and the takeover goes on for the rest.
                     Ok(Some(read)) if self.router.successor_superseded(&cache, *read.head())? => {
                         cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
-                        tracing::warn!(export = %snap.name, "handoff: the export is superseded and stays fenced");
+                        self.router.report_stranded(&snap.name, &cache);
                         continue;
                     }
                     // A newer holder took the volume since it was adopted: nothing is seized. The store's manifest is loaded and the export is served
                     // fenced, as a restart of a superseded node serves it; the takeover goes on for the rest.
                     Ok(Some(read)) if adopt_seed(read.head().tok, snap.generation, snap.lease_revision) == Seed::Fenced => {
                         cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
-                        tracing::warn!(export = %snap.name, "handoff: a newer holder owns this volume; it is served fenced (writes refused)");
+                        self.router.report_stranded(&snap.name, &cache);
                         match crate::block::volume_manifest::VolumeManifest::deserialize(&read.body.manifest) {
                             Ok(new_vm) => (Fetch::Fetched, Some((new_vm, None))),
                             Err(e) => {
@@ -648,6 +636,7 @@ impl HandoffCoordinator {
                         Err(crate::block::write_cache::CacheError::HeadMoved) => {
                             cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
                             tracing::warn!(export = %snap.name, "handoff: another writer wrote the head; the export stays fenced");
+                            self.router.report_stranded(&snap.name, &cache);
                             continue;
                         }
                         Err(e) => {
@@ -819,7 +808,7 @@ mod tests {
         let router = Arc::new(ExportRouter::new_for_test_beside(store, &pred).await);
         let coord = HandoffCoordinator::new(Arc::clone(&router));
         let failed = coord.adopt_snapshot(&[listed("kept", 0.01), listed("wrong-size", 0.02)]).await;
-        assert_eq!(failed, ["wrong-size"]);
+        assert_eq!(failed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["wrong-size"]);
         assert!(router.get_handler("kept").await.is_some());
         assert!(router.get_handler("removed").await.is_none());
     }
@@ -902,7 +891,7 @@ mod tests {
             ])
             .await;
 
-        assert_eq!(failed, vec!["undefined".to_string()]);
+        assert_eq!(failed, vec![("undefined".to_string(), "it has no head".to_string())]);
         let mut names = router.list_export_names().await;
         names.sort();
         assert_eq!(names, ["born", "grown", "kept"]);
