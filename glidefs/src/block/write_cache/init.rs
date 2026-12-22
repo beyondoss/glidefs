@@ -448,6 +448,7 @@ impl WriteCache<Initializing> {
             staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            newer_owner: std::sync::atomic::AtomicBool::new(false),
             stranded_counted: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
@@ -709,6 +710,7 @@ impl WriteCache<Initializing> {
             staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            newer_owner: std::sync::atomic::AtomicBool::new(false),
             stranded_counted: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();

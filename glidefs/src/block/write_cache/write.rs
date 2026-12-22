@@ -189,6 +189,22 @@ impl WriteCache<Active> {
         self.write_inner(offset, data, true)
     }
 
+    /// Latch `fenced` because another owner was seen (a newer token, or `cache_loss::superseded`): the refusals that follow may say so.
+    pub(crate) fn latch_fenced_by_newer_owner(&self) {
+        self.inner.newer_owner.store(true, std::sync::atomic::Ordering::Release);
+        self.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// A granted attach: the writer holds the volume again.
+    pub(crate) fn clear_fence(&self) {
+        self.inner.newer_owner.store(false, std::sync::atomic::Ordering::Release);
+        self.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn newer_owner_seen(&self) -> bool {
+        self.inner.newer_owner.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The kernel's admission of a write of `len` bytes at `offset` (`durability::write_admit`): a fenced writer's writes could never durably
     /// commit (the manifest sync is fenced), so they are refused rather than acknowledged. Every cache-level write path calls it, so none
     /// acknowledges a write the others refuse. `Ok(None)` is an empty write; `Ok(Some(end))` is the write's end offset.
@@ -213,7 +229,7 @@ impl WriteCache<Active> {
             Admit::Empty => Ok(None),
             Admit::Refuse(Refusal::Fenced) => {
                 let held = *self.inner.current_generation.lock();
-                Err(CacheError::Fenced { held, held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0 })
+                Err(CacheError::Fenced { held, held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0, newer_owner: self.newer_owner_seen() })
             }
             Admit::Refuse(Refusal::OutOfBounds) => Err(CacheError::offset_out_of_bounds(
                 end.unwrap_or(u64::MAX),
