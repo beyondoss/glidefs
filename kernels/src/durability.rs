@@ -1151,14 +1151,19 @@ pub fn wal_record_verdict(complete: bool, crc_ok: bool, whole: bool, ref_started
 
 /// Whether replay takes up again at an offset fewer than a record past one that does not check. `magic`: a record's magic starts there;
 /// `intact`: an intact record does; `slot_ends`: another record's magic, or the end of the file, is exactly one record past the record that
-/// does not check, so those bytes are one record's slot. Short appends follow one another (each leaves a part that starts with the magic),
-/// so what comes next need not be intact; a damaged record in its own slot is judged whole, whatever its bytes hold.
-/// The row's text: replay takes up at an intact record, or at a record's start inside bytes that are no record's slot.
-pub fn wal_resumes(magic: bool, intact: bool, slot_ends: bool) -> (r: bool)
+/// does not check, so those bytes are one record's slot. `whole`: nothing has cut a write ([`wal_record_verdict`]); `same_writer`: the
+/// bytes there go on as the record that does not check began (the magic and the session, as far as both reach). Short appends follow one
+/// another (each leaves a part that starts with the magic and its writer's session), so what comes next need not be intact; a damaged record
+/// in its own slot is judged whole, whatever its bytes hold. Damage followed by less than a record that is no record's start looks like
+/// two short appends but for those header bytes: in a whole file the record is judged, never passed over.
+/// The row's text: replay takes up at an intact record, or at a record's start inside bytes that are no record's slot, which in a whole
+/// file must carry the header of the one passed over.
+pub fn wal_resumes(magic: bool, intact: bool, slot_ends: bool, whole: bool, same_writer: bool) -> (r: bool)
     ensures
-        r == (intact || (magic && !slot_ends)),
+        r == (intact || (magic && !slot_ends && (!whole || same_writer))),
 {
-    intact || (magic && !slot_ends && !cfg!(feature = "mut_wal_resume_needs_intact"))
+    intact || (magic && !slot_ends && (!whole || same_writer || cfg!(feature = "mut_wal_resume_any_writer"))
+        && !cfg!(feature = "mut_wal_resume_needs_intact"))
 }
 
 /// How far replay moves from a record that does not check, and whether what it passes is part of one. `next`: how far on replay takes up
@@ -1973,9 +1978,15 @@ mod tests {
     /// Red under `mut_wal_resume_needs_intact`: a second part of a record is where replay takes up after the first.
     #[test]
     fn replay_takes_up_at_a_second_fragment() {
-        assert!(wal_resumes(true, false, false));
-        assert!(wal_resumes(true, true, true) && wal_resumes(true, true, false));
-        assert!(!wal_resumes(true, false, true) && !wal_resumes(false, false, false));
+        assert!(wal_resumes(true, false, false, true, true) && wal_resumes(true, false, false, false, false));
+        assert!(wal_resumes(true, true, true, true, false) && wal_resumes(true, true, false, true, false));
+        assert!(!wal_resumes(true, false, true, false, true) && !wal_resumes(false, false, false, false, true));
+    }
+
+    /// Red under `mut_wal_resume_any_writer`: in a whole file, a magic with another header behind it is inside a damaged record.
+    #[test]
+    fn a_whole_file_passes_nothing_over_for_another_writers_magic() {
+        assert!(!wal_resumes(true, false, false, true, false));
     }
 
     /// Red under `mut_publish_before_sync`.

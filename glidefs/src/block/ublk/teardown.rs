@@ -71,7 +71,7 @@ const GONE_BUDGET: Duration = Duration::from_secs(5);
 /// The kernel's control device.
 pub(super) struct KernelOps;
 
-fn errno(e: &UblkError) -> i32 {
+pub(super) fn errno(e: &UblkError) -> i32 {
     match e {
         UblkError::UringIOError(n) | UblkError::OtherError(n) => *n,
         UblkError::IOError(io) => -io.raw_os_error().unwrap_or(libc::EIO),
