@@ -250,6 +250,8 @@ mut_d7_today = []
 mut_d7b_today = []
 # A write is admitted on a fenced or degraded export (the zero-copy path).
 mut_w1_today = []
+# A failed sync of the data files or the WAL leaves no trace (origin/main): the next FLUSH answers Ok.
+mut_failed_sync_forgotten = []
 # Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
 # A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
 mut_g1_today = []

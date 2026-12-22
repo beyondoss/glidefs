@@ -262,7 +262,7 @@ pub open spec fn enabled(s: Sys, e: Ev) -> bool {
         Ev::Evict { b } => (s.phase)(b) == Phase::Syncing,
         Ev::Requeue { b } => (s.phase)(b) == Phase::Syncing,
         Ev::Snap => true,
-        Ev::Truncate => checkpoint_spec(true, 0, 0, !s.since_snap, false) == Ckpt::Truncate,
+        Ev::Truncate => checkpoint_spec(true, 0, 0, !s.since_snap, false, false) == Ckpt::Truncate,
     }
 }
 
