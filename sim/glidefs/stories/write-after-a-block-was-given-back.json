@@ -1,0 +1,24 @@
+{
+  "seed": 8486475099604757690,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"lost_flushed_write","text":"step 73 read page 65508 of volume 0 and found the bytes of step 43, written to volumes {0}; it could hold {Written(65)}; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | Boot { node: 0, boot: 1 } died, leaving SyncedAtLeast | step 66 Attach on node 0: Ok"},
+  "plan": {
+    "seed": 8486475099604757690,
+    "nodes": 3,
+    "setup": {"heads":"Dynamo","path":"Handler","flush_blocks":5},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":21,"gap_ms":295,"act":{"Guest":[0,{"Write":{"page":32000,"pages":32,"fua":false,"fill":"Own"}}]}},
+      {"id":24,"gap_ms":695,"act":{"Chaos":{"DiskFull":{"node":1,"for_ms":336}}}},
+      {"id":28,"gap_ms":49,"act":{"Chaos":{"FailReads":{"node":0,"n":3}}}},
+      {"id":31,"gap_ms":210,"act":{"Guest":[0,{"Read":{"page":65504,"pages":32}}]}},
+      {"id":38,"gap_ms":14,"act":{"Guest":[0,{"Write":{"page":32766,"pages":4,"fua":false,"fill":"Own"}}]}},
+      {"id":43,"gap_ms":232,"act":{"Guest":[0,{"Write":{"page":65504,"pages":32,"fua":true,"fill":"Own"}}]}},
+      {"id":48,"gap_ms":42,"act":{"Guest":[0,{"Write":{"page":49000,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":59,"gap_ms":704,"act":{"Chaos":{"Kill":{"node":1,"down_ms":515}}}},
+      {"id":62,"gap_ms":0,"act":{"Chaos":{"PowerLoss":{"node":0,"down_ms":1165}}}},
+      {"id":64,"gap_ms":15,"act":{"Guest":[0,{"Write":{"page":32005,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":65,"gap_ms":96,"act":{"Guest":[0,{"Write":{"page":65508,"pages":4,"fua":true,"fill":"Own"}}]}}
+    ]
+  }
+}
