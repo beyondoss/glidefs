@@ -253,7 +253,7 @@ fn smaller(act: &Act) -> Vec<Act> {
             let faults: Vec<Fault> = match fault {
                 Fault::Kill { node, down_ms } => down(down_ms).map(|down_ms| Fault::Kill { node, down_ms }).collect(),
                 Fault::PowerLoss { node, down_ms } => down(down_ms).map(|down_ms| Fault::PowerLoss { node, down_ms }).collect(),
-                Fault::LoseDisk { node, down_ms } => down(down_ms).map(|down_ms| Fault::LoseDisk { node, down_ms }).collect(),
+                Fault::LoseDisk { node, down_ms, keeps_identity } => down(down_ms).map(|down_ms| Fault::LoseDisk { node, down_ms, keeps_identity }).collect(),
                 Fault::Stall { node, for_ms } => down(for_ms).map(|for_ms| Fault::Stall { node, for_ms }).collect(),
                 Fault::Handoff { .. } | Fault::KillSuccessor { .. } | Fault::Stop { .. } => Vec::new(),
                 Fault::DiskFull { node, for_ms } => down(for_ms).map(|for_ms| Fault::DiskFull { node, for_ms }).collect(),

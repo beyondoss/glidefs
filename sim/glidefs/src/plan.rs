@@ -190,7 +190,14 @@ pub enum Fault {
     /// The machine dies: unsynced bytes may be gone.
     PowerLoss { node: NodeId, down_ms: u32 },
     /// The machine is replaced by one with an empty disk.
-    LoseDisk { node: NodeId, down_ms: u32 },
+    /// The disk GlideFS's cache is on comes back empty. `keeps_identity`: instd's database, which is where the node's identity is, was not on it
+    /// (an instance store lost under a root disk, a cache wiped for a new format).
+    LoseDisk {
+        node: NodeId,
+        down_ms: u32,
+        #[serde(default)]
+        keeps_identity: bool,
+    },
     /// Every thread of the node stops and later goes on, unaware.
     Stall { node: NodeId, for_ms: u32 },
     /// A new daemon takes over from the running one.

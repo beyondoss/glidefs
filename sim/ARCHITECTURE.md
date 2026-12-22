@@ -79,7 +79,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
   effect or after: a sync, rename, unlink, truncate or file write of its disk, or a store request sent or answered. The thread that came to it is held there while
   the fault is applied, so a window between two system calls or two requests is as easy to hit as any other. Layer 1 offers this as a fact about a `Proc`
   (`simos::arm`; `simos::pass` for doors of the world's own), and knows nothing of GlideFS. What never comes is a skipped step. The collector is node
-  number `nodes`. The generator anchors half the faults, uniform over the kinds and `nth` in 1..=4: nothing in the draw names a file, a function or a bug.
+  number `nodes`. The generator anchors half the faults, uniform over the kinds, `nth` mostly in 1..=4 and sometimes up to 64: nothing in the draw names a file, a function or a bug.
   `shrink` tries a plain time instead, and earlier doors.
 * **Settle.** After the plan, every fault heals, dead nodes restart, writes stop, GC runs past its grace. Then promises about "eventually" are judged.
 
@@ -116,6 +116,7 @@ that a small, polite story would not. `gen::reach` counts each one in every run,
 | Forks blessed bases | Bless a base and fork it | control |
 | Reads what disks and networks damage | Flip bits, fail reads, cut bodies short: the answer is an error, never wrong bytes (but the local rot the data rules allow) | disk, cloud |
 | Fails between two of its own steps: after a rename and before the directory's sync, with a request sent and not yet answered | Anchor a share of the faults on what a node does, not on a time | generator, layer 1 |
+| Loses a cache disk alone: instance stores go with a stopped instance, and a new format wipes them, under an instd that keeps its database | Lose the cache and keep the node's identity, as often as lose both | generator, control |
 | Keeps data for years | At settle, read every volume, snapshot and base on a node with an empty disk | node, copies rule |
 
 The measure is GlideFS's own history. For each past data-loss, fencing, collection and hang bug, either the exam finds it or this file names the test that

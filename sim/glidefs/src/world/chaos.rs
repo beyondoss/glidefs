@@ -29,7 +29,7 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
             record();
             world.later(for_ms, move |_| super::gc::Collector::resume(&procs));
         }
-        Fault::Kill { node: id, down_ms } | Fault::PowerLoss { node: id, down_ms } | Fault::LoseDisk { node: id, down_ms } => {
+        Fault::Kill { node: id, down_ms } | Fault::PowerLoss { node: id, down_ms } | Fault::LoseDisk { node: id, down_ms, .. } => {
             let Some(n) = node(id) else { return skipped() };
             record();
             n.power_off(match fault {

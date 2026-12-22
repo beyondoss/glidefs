@@ -340,7 +340,8 @@ fn fault_text(fault: Fault, nodes: NodeId) -> String {
     match fault {
         Fault::Kill { node, down_ms } => format!("kill {}, down {down_ms} ms", party(node, nodes)),
         Fault::PowerLoss { node, down_ms } => format!("power loss on node{node}, down {down_ms} ms"),
-        Fault::LoseDisk { node, down_ms } => format!("node{node} is replaced with an empty disk, down {down_ms} ms"),
+        Fault::LoseDisk { node, down_ms, keeps_identity: false } => format!("node{node} is replaced with an empty disk, down {down_ms} ms"),
+        Fault::LoseDisk { node, down_ms, keeps_identity: true } => format!("node{node} loses its cache disk and keeps its identity, down {down_ms} ms"),
         Fault::Stall { node, for_ms } => format!("stall node{node} for {for_ms} ms"),
         Fault::Handoff { node } => format!("hand off to a new daemon on node{node}"),
         Fault::Stop { node } => format!("SIGTERM to node{node}"),

@@ -218,7 +218,7 @@ impl Gen {
         match kind {
             Kind::Kill => Fault::Kill { node, down_ms },
             Kind::PowerLoss => Fault::PowerLoss { node, down_ms },
-            Kind::LoseDisk => Fault::LoseDisk { node, down_ms },
+            Kind::LoseDisk => Fault::LoseDisk { node, down_ms, keeps_identity: self.chance(50) },
             Kind::Stall => Fault::Stall { node, for_ms: stall_ms },
             Kind::Handoff => Fault::Handoff { node },
             Kind::Stop => Fault::Stop { node },
@@ -284,7 +284,8 @@ impl Gen {
         let kinds: &[DoorKind] = if node >= self.nodes { &[StoreSent, StoreAnswered] } else { &[Sync, Rename, Unlink, Truncate, Write, StoreSent, StoreAnswered] };
         let what = kinds[self.doors.below(kinds.len())];
         let side = [Side::Before, Side::After][self.doors.below(2)];
-        let nth = 1 + self.doors.below(4) as u32;
+        // Mostly the next few; a pass of the collector or a busy node makes hundreds.
+        let nth = 1 + if self.doors.below(4) == 0 { 4 + self.doors.below(60) } else { self.doors.below(4) } as u32;
         self.steps.last_mut().expect("the fault just added").at = Some(Door { node, what, nth, side });
     }
 

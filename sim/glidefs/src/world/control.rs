@@ -30,7 +30,7 @@
 //!
 //! Left out: the `fsync` itself (there is no page cache here), and `GET`s that only fill instd's caches.
 use super::{Reply, World};
-use crate::history::{Answer, Boot, DiskLeft, PAGE, Request, Token, What};
+use crate::history::{Answer, Boot, PAGE, Request, Token, What};
 use crate::plan::{self, NodeId, Source, StepId, VOLUME_PAGES, Vol};
 use hyper::Method;
 use serde_json::{Value, json};
@@ -180,9 +180,10 @@ impl Run<'_> {
         let (pool, inc) = v.record.as_ref().expect("a volume past its create has a record");
         format!("{}?pool={pool}&inc={inc}", self.path(rest))
     }
-    /// Who a PUT says it is. The incarnation is that of the node's disk, where instd keeps it.
+    /// Who a PUT says it is. The incarnation is instd's, which a new database makes (`owned_names.rs`, `holder_incarnation`): it goes with a lost
+    /// disk only where the database was on it.
     fn who(&self, node: NodeId, class: &str) -> String {
-        let wiped = self.world.history.events().iter().filter(|e| matches!(e.what, What::Down { boot, disk: DiskLeft::Nothing } if boot.node == node)).count();
+        let wiped = self.world.history.events().iter().filter(|e| matches!(e.what, What::Fault { fault: plan::Fault::LoseDisk { node: n, keeps_identity: false, .. }, .. } if n == node)).count();
         format!("holder={}:{}&class={class}", u32::from(node) + 1, wiped + 1)
     }
 }
