@@ -3,9 +3,9 @@
 //! These symbols are defined in the binary, so the static linker binds every Rust crate's call to them instead of libc's. A thread that is not
 //! simulated, and the simulator itself, go straight to the kernel. [`assert_linked`] fails the run if a call would still reach libc.
 #![allow(clippy::missing_safety_doc)]
-use crate::hooks_fs;
+use crate::{hooks_fs, pids};
 use crate::raw::{self, errno_result, set_errno};
-use crate::sched::{self, Event, Wait, Woke, door, door_of, enter, simulated};
+use crate::sched::{self, Event, PID_BASE, Wait, Woke, door, door_of, enter, simulated};
 use libc::{c_char, c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
 use std::ffi::{CStr, CString};
 use std::sync::OnceLock;
@@ -134,7 +134,7 @@ struct Libc {
 }
 
 /// The function `name` as libc defines it, past ours.
-fn next(name: &CStr) -> *mut c_void {
+pub(crate) fn next(name: &CStr) -> *mut c_void {
     // SAFETY: a C string.
     let p = unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) };
     assert!(!p.is_null(), "libc has no {name:?}");
@@ -280,9 +280,6 @@ unsafe extern "C" fn sched_getaffinity(pid: libc::pid_t, size: size_t, set: *mut
 // What a run may learn from the machine is simulated, constant or refused. These two are libc's answers that differ between two plays of a seed, or
 // between machines.
 
-/// A simulated process's number, the same in every run. The kernel's differs, and so does its length in digits, which a lockfile that holds it shows.
-pub const PID_BASE: libc::pid_t = 100_000;
-
 #[unsafe(no_mangle)]
 extern "C" fn getpid() -> libc::pid_t {
     // SAFETY: no arguments.
@@ -321,6 +318,9 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     }
     // The file calls std and rustix make this way, all [`hooks_fs::by_number`]'s.
     let files = [libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
+    if let Some(r) = pids::by_number(n, [a, b, c, d]) {
+        return r;
+    }
     if simulated() && ![libc::SYS_futex, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
         unsimulated(format_args!("syscall number {n}"));
     }
@@ -523,11 +523,11 @@ macro_rules! refused {
     };
 }
 
-refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select bind connect accept getaddrinfo pipe2
+refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause select bind connect accept getaddrinfo pipe2
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
     dlopen pthread_cond_wait pthread_cond_timedwait mlock munlock pread realpath readlink);
 
-fn unsimulated(what: std::fmt::Arguments) -> ! {
+pub(crate) fn unsimulated(what: std::fmt::Arguments) -> ! {
     raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));
     std::process::abort()
 }
@@ -557,5 +557,6 @@ pub fn assert_linked() {
     }
     std::hint::black_box(sched_getaffinity as *const ());
     link_refused();
+    pids::assert_linked();
     real();
 }

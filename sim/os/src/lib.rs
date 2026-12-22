@@ -14,12 +14,14 @@ use std::os::unix::process::CommandExt;
 mod disk;
 mod hooks;
 mod hooks_fs;
+mod pids;
 mod proc;
 mod raw;
 mod rng;
 mod sched;
 
 pub use disk::Disk;
+pub use pids::exec;
 pub use proc::adopt;
 pub use rng::Rng;
 pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
@@ -67,6 +69,7 @@ pub fn spawn_in(proc: Proc, f: impl FnOnce() + Send + 'static) -> std::thread::J
 pub fn kill(proc: Proc) {
     disk::release(proc);
     proc::died(proc);
+    sched::enter(|c| pids::ended(c, proc));
     sched::kill(proc);
 }
 

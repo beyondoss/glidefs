@@ -8,6 +8,7 @@
 //! among them and not raw syscalls.
 #![allow(clippy::missing_safety_doc)]
 use crate::disk::{At, Change, DirChange, Numbered, state};
+use crate::pids;
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
@@ -71,7 +72,7 @@ fn on_fd(fd: c_int, f: impl FnOnce(&mut Ctx, At) -> i64) -> Option<i64> {
 }
 
 /// A descriptor that reads `said`, or the kernel's error.
-fn in_memory(said: &str) -> i64 {
+pub(crate) fn in_memory(said: &str) -> i64 {
     let fd = sys(libc::SYS_memfd_create, [c"proc".as_ptr() as i64, i64::from(libc::MFD_CLOEXEC), 0, 0, 0, 0]);
     if fd >= 0 {
         let wrote = sys(libc::SYS_pwrite64, [fd, said.as_ptr() as i64, said.len() as i64, 0, 0, 0]);
@@ -88,7 +89,7 @@ fn in_memory(said: &str) -> i64 {
 ///
 /// # Safety
 /// `path` is a C string.
-unsafe fn of_the_machine(path: *const c_char) -> bool {
+pub(crate) unsafe fn of_the_machine(path: *const c_char) -> bool {
     // SAFETY: the caller's.
     let path = unsafe { CStr::from_ptr(path) }.to_bytes();
     let under = |root: &[u8]| path.strip_prefix(root).is_some_and(|rest| matches!(rest.first(), None | Some(b'/')));
@@ -145,7 +146,6 @@ macro_rules! not_there {
 }
 
 not_there! {
-    fn opendir(path) -> *mut libc::DIR;
     fn fopen(path, mode: *const c_char) -> *mut libc::FILE;
     fn fopen64(path, mode: *const c_char) -> *mut libc::FILE;
 }
@@ -188,10 +188,10 @@ const FILE_TIME: i64 = 1_767_225_600;
 
 fn stat_into(dirfd: c_int, path: *const c_char, out: *mut libc::stat, flags: c_int) -> c_int {
     // SAFETY: the caller's C string, as libc's contract.
-    if unsafe { of_the_machine(path) } {
+    let Some(path) = (unsafe { pids::seen_as(path) }) else {
         set_errno(libc::ENOENT);
         return -1;
-    }
+    };
     let r = sys(libc::SYS_newfstatat, [i64::from(dirfd), path as i64, out as i64, i64::from(flags), 0, 0]);
     if r == 0 {
         enter(|_| {
@@ -234,10 +234,10 @@ stats! {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_uint, out: *mut libc::statx) -> c_int {
     // SAFETY: the caller's C string, or null as `std` probes for the call.
-    if !path.is_null() && unsafe { of_the_machine(path) } {
+    let Some(path) = (unsafe { pids::seen_as(path) }) else {
         set_errno(libc::ENOENT);
         return -1;
-    }
+    };
     let r = sys(libc::SYS_statx, [i64::from(dirfd), path as i64, i64::from(flags), i64::from(mask), out as i64, 0]);
     if r == 0 {
         enter(|_| {
@@ -264,6 +264,9 @@ macro_rules! entries {
             #[unsafe(no_mangle)]
             unsafe extern "C" fn $name(dir: *mut libc::DIR) -> *mut libc::dirent64 {
                 type Real = unsafe extern "C" fn(*mut libc::DIR) -> *mut libc::dirent64;
+                if let Some(entry) = pids::next_entry(dir) {
+                    return entry;
+                }
                 static REAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                 let real = *REAL.get_or_init(|| next(&CString::new(stringify!($name)).expect("a name")) as usize);
                 // SAFETY: libc's function of this name, with the caller's stream; `dirent` and `dirent64` are one struct on x86_64.
@@ -300,6 +303,10 @@ fn boot_id(node: u32) -> i64 {
 }
 
 fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    // SAFETY: the caller's C string, as libc's contract.
+    if let Some(fd) = unsafe { pids::open(path, flags) } {
+        return fd;
+    }
     // SAFETY: the caller's C string, as libc's contract.
     if unsafe { of_the_machine(path) && !crate::proc::answers(CStr::from_ptr(path).to_bytes()) && CStr::from_ptr(path) != c"/proc/sys/kernel/random/boot_id" } {
         set_errno(libc::ENOENT);
@@ -415,6 +422,7 @@ unsafe extern "C" fn closedir(dir: *mut libc::DIR) -> c_int {
     // SAFETY: the caller's stream, as libc's contract.
     unsafe {
         forget(libc::dirfd(dir));
+        pids::closed(dir);
         real(dir)
     }
 }
@@ -960,7 +968,7 @@ pub(crate) fn assert_linked() {
         (stat64 as *const () as usize, libc::stat64 as *const () as usize, "stat64"),
         (readdir64 as *const () as usize, libc::readdir64 as *const () as usize, "readdir64"),
     ];
-    std::hint::black_box([stat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), opendir as *const (), fopen as *const (), fopen64 as *const ()]);
+    std::hint::black_box([stat as *const (), lstat64 as *const (), fstat as *const (), fstatat64 as *const (), readdir as *const (), fopen as *const (), fopen64 as *const ()]);
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the disk would not see it");
     }
