@@ -69,6 +69,7 @@ mut_claim_ignores_inc	y	kernels	head_kernel
 mut_claim_own_landed_refused	y	kernels	-
 mut_claims_past_expiry	y	glidefs:test_a_pass_never_claims_past_its_lease_expiry	-
 mut_classify_ignores_suffix	y	kernels	-
+mut_clean_taken_as_present	-	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_clear_claim_after_failed_delete	y	kernels+glidefs:test_a_pack_the_bulk_delete_did_not_confirm_keeps_its_claim_and_is_reclaimed_next_pass	-
 mut_clear_keeps_mark	y	kernels	-
 mut_clears_stale_claim	-	kernels	-
@@ -86,6 +87,7 @@ mut_compaction_released_keeps_result	y	kernels	-
 mut_compaction_swap_drops_tail	y	kernels	-
 mut_compaction_swap_needs_exact_list	y	kernels	-
 mut_corrupt_is_fresh	-	kernels+glidefs:a_corrupt_device_map_is_quarantined_not_taken_for_empty	-
+mut_corrupt_lease_reads_free	-	glidefs:bug_repro_abandon_refuses_a_corrupt_lease	-
 mut_count_by_deltas	claimed	kernels	GATES-1
 mut_counter_wraps	y	kernels	-
 mut_create_adopts_other_holder	-	glidefs:a_create_of_the_same_definition_from_another_holder_is_name_exists	-
@@ -210,12 +212,15 @@ mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
 mut_fast_path_with_cut_hw	y	kernels	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_fence_decides_on_stale_read	y	kernels+glidefs:a_reattach_at_a_higher_lease_is_not_refused_its_own_mark+models:h6_a_wake_attaches_twice_and_is_never_refused	-
+mut_flush_publishes_past_skips	-	glidefs:publish_flush_fails_on_unexplained_crc_skip	-
 mut_flush_unwritten	-	kernels+glidefs:a_flush_waits_for_the_file_write	-
 mut_fork_copies_creating_snapshot_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
 mut_fork_copies_creating_source	-	glidefs:a_fork_from_a_held_volume_is_refused_until_its_head_is_live	-
 mut_fork_ignores_inc_tomb	y	kernels	-
 mut_fork_ignores_tomb	y	kernels	-
+mut_fork_keeps_stamp	-	glidefs:test_fork_into_a_new_name_starts_unfenced	-
 mut_fork_recheck_ignores_source_head	y	kernels	-
+mut_fork_retry_unjudged	-	glidefs:a_fork_retry_over_a_foreign_mark_is_refused	-
 mut_fork_source_read_fabricated	-	glidefs:a_fork_of_a_purging_source_is_refused	-
 mut_fork_unstamped_child	-	glidefs:a_tokened_fork_puts_its_manifest_once	-
 mut_g14_today	-	glidefs:test_new14_a_reused_layer_survives_until_its_descriptor_is_written	-
@@ -231,6 +236,7 @@ mut_gc_claim_delete_no_retry	-	glidefs:test_gc_retries_the_removal_of_its_own_cl
 mut_gc_claim_delete_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_claim_plain_put	-	glidefs:test_gc_refuses_a_claim_that_already_stands_under_its_token	-
 mut_gc_creating_delta_dropped	-	glidefs:a_creating_head_is_reaped_by_the_second_of_two_one_shot_gc_runs	-
+mut_gc_head_error_reads_absent	-	glidefs:test_a_marker_that_cannot_be_judged_keeps_the_pack_and_shows_in_the_count	-
 mut_gc_ignores_manifests	y	kernels	-
 mut_gc_index_failure_uncounted	-	glidefs:test_gc_counts_claims_and_index_entries_it_could_not_clear	-
 mut_gc_manifest_unsplit	-	glidefs:test_gc_collects_with_a_promoted_base_present	-
@@ -597,6 +603,7 @@ mut_zc4_slot_wait_ignores_deadline	y	kernels+glidefs:a_zc_write_held_past_the_sl
 mut_zc5_clean_wait_ignores_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zc6_clean_wait_proceeds_at_deadline	y	glidefs:a_write_behind_a_hung_clean_claim_fails_eio	-
 mut_zc7_evict_refusal_spins	y	kernels+glidefs:an_evicted_zc_write_pauses_between_refusals	-
+mut_zc_partial_ignores_eviction	-	glidefs:zc_promote_rejects_subblock_write_to_evicted_block	-
 mut_zc_ring_failure_permanent	-	glidefs:a_worker_whose_ring_setup_failed_once_serves_the_next_add	-
 mut_zero_held_below_is_fenced	y	kernels	head_kernel
 mut_zero_held_conflict_halts	y	kernels	-
