@@ -473,9 +473,12 @@ impl Ctx {
                 sprung.push(id);
             }
         }
-        for id in sprung {
+        // Every waiter is woken before the thread stays for any: one of them may kill it here.
+        for &id in &sprung {
             sim().note(8, id as u64);
             self.wake(Wait::Trap(id), usize::MAX);
+        }
+        for id in sprung {
             while matches!(sim().traps[id], Trapped::Sprung { released: false }) {
                 self.block(Wait::Held(id), None);
             }

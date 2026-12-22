@@ -85,6 +85,14 @@ fn a_fault_at_a_door_falls_when_it_is_come_to() {
     assert!(answer(&h, 4).is_none_or(|(a, _)| *a != "Ok"), "the flush was answered: {:?}", answer(&h, 4));
 }
 
+/// Two faults at one door: the first kills the thread that came to it, and the second still falls.
+#[test]
+fn two_faults_at_one_door_both_end() {
+    let h = history("two-at-a-door", 1, &[create(), write(10_000), kill_at_sync(1), kill_at_sync(1), flush(5_000), read(40_000)]).0;
+    let fell = |step: u64| h.iter().any(|e| e["what"]["Fault"]["step"] == step || e["what"]["Skipped"]["step"] == step);
+    assert!(fell(3) && fell(4), "{}", Value::from(h.clone()));
+}
+
 #[test]
 fn a_fault_whose_door_never_comes_is_skipped() {
     let h = history("no-door", 1, &[create(), kill_at_sync(100_000), write(10_000), flush(10)]).0;
