@@ -226,6 +226,14 @@ impl Control {
         self.state().vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging)).map(|(vol, _)| *vol).collect()
     }
 
+    /// Every snapshot not deleted and every base: what a fork can be made of besides a volume.
+    pub fn copies(&self) -> Vec<Source> {
+        let state = self.state();
+        let kept = state.vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging));
+        let snapshots = kept.flat_map(|(vol, v)| (0u8..).zip(&v.snapshots).filter(|(_, s)| s.is_some()).map(|(nth, _)| Source::Snapshot(*vol, nth)));
+        snapshots.chain(state.bases.keys().map(|b| Source::Base(*b))).collect()
+    }
+
     pub fn step(&self, world: &World, step: &plan::Step, vol: Vol, op: plan::Control) {
         let mut run = Run { world, step: step.id, vol, op, calls: 0 };
         let mut v = self.volume(vol);
