@@ -40,7 +40,7 @@ pub enum What {
     Answer { step: StepId, call: u32, answer: Answer },
     /// What follows of this step is a replaced holder's doing ([`crate::plan::Act::Stale`]): the caller does not learn how it ends.
     Stale { step: StepId },
-    /// What a node said with a status of 500 or above, before its answer: an answer keeps one word, and Beyond's operators see all of it.
+    /// What a node said with a status of 400 or above, before its answer: an answer keeps one word, and Beyond's operators see all of it.
     Said { step: StepId, call: u32, text: String },
     /// The network keeps the call: its node has not seen it, whatever its caller is told. A `Late` says when it arrives.
     Held { step: StepId, call: u32 },

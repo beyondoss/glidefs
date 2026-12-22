@@ -136,9 +136,9 @@ fn record(node: &Node, history: &History, vol: Vol, sent: &Sent) {
     }
 }
 
-/// All a node said with a server error: its answer keeps one word of it.
+/// All a node said with an error: its answer keeps one word of it.
 fn said(history: &History, sent: &Sent, reply: &Reply) {
-    if let Reply::Answered(500.., text) = reply {
+    if let Reply::Answered(400.., text) = reply {
         history.push(What::Said { step: sent.step, call: sent.call, text: text.clone() });
     }
 }
