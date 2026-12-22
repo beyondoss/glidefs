@@ -265,7 +265,9 @@ fn differ(a: &Outcome, b: &Outcome) -> Option<String> {
 /// A plan as a person edits it: a step to a line.
 pub fn plan_json(plan: &Plan) -> String {
     let steps: Vec<String> = plan.steps.iter().map(|s| format!("\n    {}", serde_json::to_string(s).expect("a step is JSON"))).collect();
-    format!("{{\n  \"seed\": {},\n  \"nodes\": {},\n  \"steps\": [{}\n  ]\n}}", plan.seed, plan.nodes, steps.join(","))
+    let setup = serde_json::to_string(&plan.setup).expect("a setup is JSON");
+    let (seed, nodes, steps) = (plan.seed, plan.nodes, steps.join(","));
+    format!("{{\n  \"seed\": {seed},\n  \"nodes\": {nodes},\n  \"setup\": {setup},\n  \"steps\": [{steps}\n  ]\n}}")
 }
 
 /// A saved failure.

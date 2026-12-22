@@ -137,7 +137,7 @@ impl Device {
         file.map(Arc::new).map_err(|_| -libc::EIO)
     }
 
-    /// `dispatch`'s WRITE arm.
+    /// `dispatch`'s WRITE arm (`device.rs:1583`).
     fn write(&self, offset: u64, data: &[u8], fua: bool) -> i32 {
         let (h, length) = (&self.handler, data.len() as u64);
         // Inline: the gate is free and `pre_write_sync` needs no backfill.
@@ -159,7 +159,8 @@ impl Device {
         }
     }
 
-    /// The `WRITE_FIXED` of the held write, then what the worker does with its completion (`finalize`).
+    /// The `WRITE_FIXED` of the held write, then what the worker does with its completion (`ublk-core/src/zc.rs`, `finalize`): `after_write`
+    /// (`device.rs:1821`) and, for FUA, `sync_owed` (`device.rs:1873`).
     fn write_fixed(&self, hold: ZcWriteHold, offset: u64, data: &[u8], fua: bool) -> i32 {
         let Ok(target) = self.target() else { return -libc::EIO };
         let length = data.len() as u32;
@@ -180,7 +181,7 @@ impl Device {
         }
     }
 
-    /// `dispatch`'s READ arm.
+    /// `dispatch`'s READ arm (`device.rs:1704`).
     fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, i32> {
         let target = self.target()?;
         let h = &self.handler;
@@ -208,7 +209,7 @@ impl Device {
         read
     }
 
-    /// `dispatch`'s FLUSH arm.
+    /// `dispatch`'s FLUSH arm (`device.rs:1537`).
     fn flush(&self) -> i32 {
         let h = Arc::clone(&self.handler);
         let flushed = self.deferred(async move {
@@ -217,7 +218,7 @@ impl Device {
         flushed.map_or_else(|errno| errno, |()| 0)
     }
 
-    /// `dispatch`'s `WRITE_ZEROES` arm.
+    /// `dispatch`'s `WRITE_ZEROES` arm (`device.rs:1567`).
     fn write_zeroes(&self, offset: u64, length: u32) -> i32 {
         let h = Arc::clone(&self.handler);
         let zeroed = self.deferred(async move {
