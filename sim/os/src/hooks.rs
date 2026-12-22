@@ -3,7 +3,7 @@
 //! These symbols are defined in the binary, so the static linker binds every Rust crate's call to them instead of libc's. A thread that is not
 //! simulated, and the simulator itself, go straight to the kernel. [`assert_linked`] fails the run if a call would still reach libc.
 #![allow(clippy::missing_safety_doc)]
-use crate::hooks_fs;
+use crate::{hooks_fs, hooks_net};
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{self, Event, Wait, Woke, door, door_of, enter, simulated};
 use libc::{c_char, c_int, c_long, c_void, clockid_t, epoll_event, pthread_attr_t, pthread_t, size_t, ssize_t, timespec};
@@ -384,10 +384,12 @@ unsafe extern "C" fn epoll_wait(ep: c_int, events: *mut epoll_event, max: c_int,
     let r = enter(|c| {
         let deadline = (timeout_ms >= 0).then(|| c.now().saturating_add(timeout_ms as u64 * 1_000_000));
         loop {
+            let arrives = hooks_net::deliver(c);
             let r = poll(0);
-            if r != 0 || timeout_ms == 0 || c.block(Wait::Epoll, deadline) == Woke::TimedOut {
+            if r != 0 || timeout_ms == 0 || deadline.is_some_and(|d| d <= c.now()) {
                 return r;
             }
+            c.block(Wait::Epoll, [deadline, arrives].into_iter().flatten().min());
         }
     });
     door(|say| say(format_args!("epoll_wait {ep} {timeout_ms} = {r:?}")));
@@ -406,6 +408,7 @@ unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_
             _ => say(format_args!("write {fd} {len} {:x}", digest(b))),
         }
     });
+    hooks_net::refuse_socket(fd, "write");
     // SAFETY: the caller's arguments, unchanged.
     if let Some(r) = unsafe { hooks_fs::write(fd, buf, len) } {
         return errno_result(r) as ssize_t;
@@ -421,73 +424,11 @@ unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_
     errno_result(r) as ssize_t
 }
 
-// --- sockets ---
-//
-// The only sockets a simulated thread can have are socket pairs, whose bytes stay in the run, so `send` and `recv` are `write` and `read`. A
-// daemon makes one for each NBD device and then asks netlink for the device: netlink is the kernel's, and answers as to a daemon without the
-// privilege.
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int {
-    if simulated() {
-        if domain != libc::AF_NETLINK {
-            unsimulated(format_args!("socket of domain {domain}"));
-        }
-        return errno_result(i64::from(-libc::EPERM)) as c_int;
-    }
-    // SAFETY: the caller's arguments, unchanged.
-    errno_result(unsafe { raw::syscall(libc::SYS_socket, [i64::from(domain), i64::from(kind), i64::from(protocol), 0, 0, 0]) }) as c_int
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_int) -> ssize_t {
-    // SAFETY: the caller's arguments, with no address.
-    let r = unsafe { raw::syscall(libc::SYS_sendto, [i64::from(fd), buf as i64, len as i64, i64::from(flags), 0, 0]) };
-    enter(|c| {
-        c.wake(Wait::Epoll, usize::MAX);
-        c.preempt(Event::Write, len as u64);
-    });
-    errno_result(r) as ssize_t
-}
-
-/// A socket is ready the moment it is registered, with no `write` to say so: pollers look again.
+/// A socket pair is ready the moment it is registered, with no `write` to say so: pollers look again.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn epoll_ctl(ep: c_int, op: c_int, fd: c_int, event: *mut epoll_event) -> c_int {
     // SAFETY: the caller's arguments, unchanged.
     let r = unsafe { raw::syscall(libc::SYS_epoll_ctl, [i64::from(ep), i64::from(op), i64::from(fd), event as i64, 0, 0]) };
-    enter(|c| c.wake(Wait::Epoll, usize::MAX));
-    errno_result(r) as c_int
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t {
-    // SAFETY: the caller's arguments, with no address.
-    errno_result(unsafe { raw::syscall(libc::SYS_recvfrom, [i64::from(fd), buf as i64, len as i64, i64::from(flags), 0, 0]) }) as ssize_t
-}
-
-/// A send with ancillary data, as the handoff's socket makes it: a `write` with an envelope.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn sendmsg(fd: c_int, msg: *const libc::msghdr, flags: c_int) -> ssize_t {
-    // SAFETY: the caller's arguments, unchanged.
-    let r = unsafe { raw::syscall(libc::SYS_sendmsg, [i64::from(fd), msg as i64, i64::from(flags), 0, 0, 0]) };
-    enter(|c| {
-        c.wake(Wait::Epoll, usize::MAX);
-        c.preempt(Event::Write, 0);
-    });
-    errno_result(r) as ssize_t
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut libc::msghdr, flags: c_int) -> ssize_t {
-    // SAFETY: the caller's arguments, unchanged.
-    errno_result(unsafe { raw::syscall(libc::SYS_recvmsg, [i64::from(fd), msg as i64, i64::from(flags), 0, 0, 0]) }) as ssize_t
-}
-
-/// The peer reads end of file from here on, as when the process at this end dies: pollers look again.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
-    // SAFETY: no pointers.
-    let r = unsafe { raw::syscall(libc::SYS_shutdown, [i64::from(fd), i64::from(how), 0, 0, 0, 0]) };
     enter(|c| c.wake(Wait::Epoll, usize::MAX));
     errno_result(r) as c_int
 }
@@ -518,16 +459,16 @@ macro_rules! refused {
         )*
         /// Referring to them puts them in every binary that simulates.
         fn link_refused() {
-            std::hint::black_box([$($name as *const ()),*, socket as *const (), send as *const (), recv as *const (), epoll_ctl as *const (), sendmsg as *const (), recvmsg as *const (), shutdown as *const ()]);
+            std::hint::black_box([$($name as *const ()),*, epoll_ctl as *const ()]);
         }
     };
 }
 
-refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select bind connect accept getaddrinfo pipe2
+refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select accept getaddrinfo pipe2
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
     dlopen pthread_cond_wait pthread_cond_timedwait mlock munlock pread realpath readlink);
 
-fn unsimulated(what: std::fmt::Arguments) -> ! {
+pub(crate) fn unsimulated(what: std::fmt::Arguments) -> ! {
     raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));
     std::process::abort()
 }

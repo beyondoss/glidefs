@@ -89,7 +89,15 @@ waitid : refused
 pause : refused
 poll : refused
 socket : hooked
-bind : refused
+listen : hooked
+accept4 : hooked
+getsockname : hooked
+getpeername : hooked
+getsockopt : hooked
+setsockopt : hooked
+sendto : hooked
+recvfrom : hooked
+bind : hooked
 send : hooked
 recv : hooked
 sendmsg : hooked
@@ -104,7 +112,7 @@ setgroups : refused
 setpgid : refused
 setsid : refused
 select : refused
-connect : refused
+connect : hooked
 accept : refused
 getaddrinfo : refused
 mount : refused
@@ -304,12 +312,6 @@ uname : harmless the same in every run on one machine
 tcgetattr : harmless the same in every run on one machine
 tcsetattr : harmless the same in every run on one machine
 freeaddrinfo : harmless the same in every run on one machine
-
-# sockets there already are: socket pairs and nothing else
-getpeername : harmless does not wait
-getsockname : harmless does not wait
-getsockopt : harmless does not wait
-setsockopt : harmless does not wait
 
 # stacks within one thread, which keeps the baton
 _setjmp : harmless switches stacks, not threads

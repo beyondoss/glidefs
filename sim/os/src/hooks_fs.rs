@@ -8,6 +8,7 @@
 //! among them and not raw syscalls.
 #![allow(clippy::missing_safety_doc)]
 use crate::disk::{At, Change, DirChange, Numbered, state};
+use crate::hooks_net;
 use crate::raw::{self, errno_result, set_errno};
 use crate::sched::{Ctx, Event, Wait, door, enter, simulated};
 use libc::{c_char, c_int, c_uint, c_void, iovec, mode_t, off_t, size_t, ssize_t};
@@ -394,6 +395,7 @@ fn next(name: &CStr) -> *mut c_void {
 }
 
 fn forget(fd: c_int) {
+    hooks_net::close(fd);
     enter(|_| state().close(fd));
 }
 
@@ -420,6 +422,8 @@ unsafe extern "C" fn closedir(dir: *mut libc::DIR) -> c_int {
 }
 
 fn duplicated(old: c_int, new: i64) -> i64 {
+    hooks_net::refuse_socket(old, "dup");
+    hooks_net::refuse_socket(new as c_int, "dup");
     if new >= 0 {
         enter(|_| state().duplicate(old, new as c_int));
     }
@@ -580,6 +584,7 @@ fn read_call(fd: c_int, buf: *const c_void, call: impl Fn() -> i64) -> ssize_t {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t {
+    hooks_net::refuse_socket(fd, "read");
     read_call(fd, buf, || sys(libc::SYS_read, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]))
 }
 
@@ -590,6 +595,7 @@ unsafe extern "C" fn pread64(fd: c_int, buf: *mut c_void, len: size_t, off: off_
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
+    hooks_net::refuse_socket(fd, "readv");
     read_call(fd, std::ptr::null(), || sys(libc::SYS_readv, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]))
 }
 
@@ -620,7 +626,7 @@ unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
     let call = || sys(libc::SYS_writev, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]);
     // SAFETY: the caller's `n` vectors, each a live buffer, as libc's contract.
     let parts: Vec<&[u8]> = unsafe { std::slice::from_raw_parts(iov, n as usize).iter().map(|v| bytes(v.iov_base, v.iov_len)).collect() };
-    errno_result(write_parts(fd, &parts, None, call).unwrap_or_else(call)) as ssize_t
+    errno_result(hooks_net::send_parts(fd, &parts, 0).or_else(|| write_parts(fd, &parts, None, call)).unwrap_or_else(call)) as ssize_t
 }
 
 fn truncate_fd(fd: c_int, len: off_t) -> c_int {

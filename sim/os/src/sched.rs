@@ -88,6 +88,7 @@ pub enum Event {
     FutexWake = 10,
     Spawn = 11,
     Write = 12,
+    Net = 13,
     Open = 20,
     Data = 21,
     Name = 22,
@@ -349,6 +350,11 @@ impl Sim {
 impl Ctx {
     pub fn now(&self) -> u64 {
         sim().now
+    }
+
+    /// A number from the run's seed.
+    pub fn random(&mut self) -> u64 {
+        sim().rng.next()
     }
 
     /// The process of the running thread.

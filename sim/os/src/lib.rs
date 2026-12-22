@@ -1,7 +1,7 @@
 //! A deterministic Linux for one process.
 //!
 //! Code under simulation is the production code, unmodified: it calls libc, and in a binary that links this crate libc's thread, futex, clock,
-//! entropy and file functions are ours ([`hooks`], [`hooks_fs`]). One thread runs at a time and a seed decides which ([`sched`]), so a run is a function of its seed.
+//! entropy, file and loopback TCP functions are ours ([`hooks`], [`hooks_fs`], [`hooks_net`]). One thread runs at a time and a seed decides which ([`sched`]), so a run is a function of its seed.
 //!
 //! What a seed explores: every order of threads at the points where they can be descheduled here (a hooked call). What it cannot: two threads
 //! interleaving between hooked calls (a race on bare atomics; loom's job).
@@ -14,6 +14,7 @@ use std::os::unix::process::CommandExt;
 mod disk;
 mod hooks;
 mod hooks_fs;
+mod hooks_net;
 mod proc;
 mod raw;
 mod rng;
@@ -31,6 +32,7 @@ pub fn run<R>(config: Config, f: impl FnOnce() -> R) -> (R, Report) {
     fix_layout();
     hooks::assert_linked();
     hooks_fs::assert_linked();
+    hooks_net::assert_linked();
     sched::watch();
     sched::start(config);
     let r = f();
@@ -67,6 +69,7 @@ pub fn spawn_in(proc: Proc, f: impl FnOnce() + Send + 'static) -> std::thread::J
 pub fn kill(proc: Proc) {
     disk::release(proc);
     proc::died(proc);
+    hooks_net::release(proc);
     sched::kill(proc);
 }
 

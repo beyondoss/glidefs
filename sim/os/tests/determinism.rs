@@ -2,11 +2,14 @@
 //! a scenario must repeat, event for event, under every seed, and different seeds must reach different interleavings (or nothing is explored);
 //! a run that must not go on must end with the verdict that says why; and each schedule must find the order bugs it is there to find.
 use simos::{Config, Proc, Schedule};
-use std::io::Write;
+use std::io::{ErrorKind, IoSlice, Write};
+use std::net::SocketAddr;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 
 const RANDOM: Schedule = Schedule::Random { one_in: 2 };
 const PCT: Schedule = Schedule::Pct { depth: 3 };
@@ -28,6 +31,7 @@ const SCENARIOS: &[Scenario] = scenarios![
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
     detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
     machine_facts: false,
+    tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -43,6 +47,7 @@ const VERDICTS: &[(&str, fn() -> String, Ending, &[&str])] = &[
     ("unknown_syscall", unknown_syscall, Ending::Abort, &["syscall number 39"]),
     ("refused_realpath", refused_realpath, Ending::Abort, &["made realpath,"]),
     ("refused_readlink", refused_readlink, Ending::Abort, &["made readlink,"]),
+    ("refused_address", refused_address, Ending::Abort, &["made connect of family 2 address 10.0.0.1,"]),
 ];
 
 #[derive(Clone, Copy)]
@@ -1027,6 +1032,196 @@ fn unknown_syscall() -> String {
     // SAFETY: no arguments.
     unsafe { libc::syscall(libc::SYS_getpid) };
     String::new()
+}
+
+fn refused_address() -> String {
+    let _ = std::net::TcpStream::connect(SocketAddr::from(([10, 0, 0, 1], PORT)));
+    String::new()
+}
+
+// --- loopback TCP ---
+
+const PORT: u16 = 7000;
+
+fn local() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], PORT))
+}
+
+/// A process with a runtime of its own, and what it makes.
+struct Node<R> {
+    thread: std::thread::JoinHandle<()>,
+    made: std::sync::mpsc::Receiver<R>,
+}
+
+impl<R> Node<R> {
+    fn join(self) -> R {
+        self.thread.join().unwrap();
+        self.made.recv().unwrap()
+    }
+}
+
+/// Run `f` on a new runtime in `proc`.
+fn node<R: Send + 'static, F: Future<Output = R>>(proc: u32, f: impl FnOnce() -> F + Send + 'static) -> Node<R> {
+    let (make, made) = std::sync::mpsc::channel();
+    let thread = simos::spawn_in(Proc(proc), move || make.send(runtime().block_on(f())).unwrap());
+    Node { thread, made }
+}
+
+/// Connect, waiting for the listener to be there.
+async fn dial() -> TcpStream {
+    loop {
+        match TcpStream::connect(local()).await {
+            Ok(s) => return s,
+            Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionRefused),
+        }
+        tokio::time::sleep(Duration::from_micros(50)).await;
+    }
+}
+
+/// Send back what each connection sends, until it ends.
+async fn echo(listener: TcpListener) {
+    loop {
+        let (mut s, _) = listener.accept().await.unwrap();
+        tokio::spawn(async move {
+            let (mut read, mut write) = s.split();
+            tokio::io::copy(&mut read, &mut write).await.unwrap();
+        });
+    }
+}
+
+fn echo_server(proc: u32) {
+    node(proc, || async { echo(TcpListener::bind(local()).await.unwrap()).await });
+}
+
+/// Say `said` and hear it back.
+async fn exchange(s: &mut TcpStream, said: &[u8]) {
+    s.write_all(said).await.unwrap();
+    let mut heard = vec![0; said.len()];
+    s.read_exact(&mut heard).await.unwrap();
+    assert_eq!(heard, said);
+}
+
+fn tcp_echo() -> String {
+    echo_server(1);
+    let client = node(2, || async {
+        let mut s = dial().await;
+        s.set_nodelay(true).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), local());
+        assert_eq!(s.local_addr().unwrap().ip(), local().ip());
+        for i in 0..8 {
+            exchange(&mut s, format!("message {i}").as_bytes()).await;
+        }
+        simos::now()
+    });
+    let took = client.join();
+    simos::kill(Proc(1));
+    format!("{took:?}")
+}
+
+fn pattern(i: usize) -> u8 {
+    (i % 251) as u8
+}
+
+const LARGE: usize = 512 * 1024;
+
+/// Far more than a connection holds, sent in pieces and by vectors to a slower reader with a small buffer.
+fn tcp_large() -> String {
+    let server = node(1, || async {
+        let listener = TcpListener::bind(local()).await.unwrap();
+        let (mut s, _) = listener.accept().await.unwrap();
+        // Long enough for the writer to fill the connection.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (mut buf, mut got, mut reads, mut short) = ([0; 3000], 0, 0, 0);
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(buf[..n].iter().enumerate().all(|(i, b)| *b == pattern(got + i)), "wrong bytes after {got}");
+            // The first 60,000 bytes have all arrived: a read that leaves room among them was cut short.
+            short += usize::from(got + buf.len() <= 60_000 && n < buf.len());
+            got += n;
+            reads += 1;
+        }
+        assert_eq!(got, LARGE);
+        assert!(short > 0, "no read returned less than had arrived");
+        format!("{reads} {short}")
+    });
+    let client = node(2, || async {
+        let s = dial().await;
+        let data: Vec<u8> = (0..LARGE).map(pattern).collect();
+        let (mut sent, mut full) = (0, 0);
+        while sent < LARGE {
+            let end = LARGE.min(sent + 8192);
+            let (a, b) = data[sent..end].split_at((end - sent) / 3);
+            match s.try_write_vectored(&[IoSlice::new(a), IoSlice::new(b)]) {
+                Ok(n) => sent += n,
+                Err(e) => {
+                    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+                    full += 1;
+                    s.writable().await.unwrap();
+                }
+            }
+        }
+        assert!(full > 0, "the connection never filled");
+        full
+    });
+    let full = client.join();
+    let reads = server.join();
+    format!("{reads} {full}")
+}
+
+fn tcp_refused() -> String {
+    node(2, || async { assert_eq!(TcpStream::connect(local()).await.unwrap_err().kind(), ErrorKind::ConnectionRefused) }).join();
+    "refused".into()
+}
+
+/// The server dies at a random moment of a transfer, having read what it was sent or not: the client learns it, by end of file or reset.
+fn tcp_peer_killed() -> String {
+    let reads = simos::random() % 2 == 0;
+    node(1, move || async move {
+        let listener = TcpListener::bind(local()).await.unwrap();
+        let (s, _) = listener.accept().await.unwrap();
+        let (mut read, mut write) = s.into_split();
+        tokio::spawn(async move {
+            let mut buf = [0; 1024];
+            while reads && read.read(&mut buf).await.unwrap() > 0 {}
+            std::future::pending::<()>().await;
+        });
+        loop {
+            write.write_all(&[1; 1024]).await.unwrap();
+            tokio::time::sleep(Duration::from_micros(100)).await;
+        }
+    });
+    let (connected, connection) = std::sync::mpsc::channel();
+    let client = node(2, || async move {
+        let (mut read, mut write) = dial().await.into_split();
+        connected.send(()).unwrap();
+        let writer = tokio::spawn(async move {
+            loop {
+                if let Err(e) = write.write_all(&[2; 512]).await {
+                    return (write, e.kind());
+                }
+                tokio::time::sleep(Duration::from_micros(300)).await;
+            }
+        });
+        let (mut got, mut buf) = (0, [0; 700]);
+        let end = loop {
+            match read.read(&mut buf).await {
+                Ok(0) => break None,
+                Ok(n) => got += n,
+                Err(e) => break Some(e.kind()),
+            }
+        };
+        let (_write, wrote) = writer.await.unwrap();
+        assert!(matches!(end, None | Some(ErrorKind::ConnectionReset)), "{end:?}");
+        assert!(matches!(wrote, ErrorKind::ConnectionReset | ErrorKind::BrokenPipe), "{wrote:?}");
+        format!("{got} {end:?} {wrote:?}")
+    });
+    connection.recv().unwrap();
+    std::thread::sleep(Duration::from_micros(simos::random() % 10_000));
+    simos::kill(Proc(1));
+    format!("{reads} {}", client.join())
 }
 
 // --- order bugs ---
