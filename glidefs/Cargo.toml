@@ -452,7 +452,8 @@ mut_ddb_inline_unbounded = ["glidefs-kernels/mut_ddb_inline_unbounded"]
 mut_gauge_reported_without_a_verdict = ["glidefs-kernels/mut_gauge_reported_without_a_verdict"]
 # The metadata store keeps object_store's default retry policy: a conditional write that landed and answered 5xx is retried into a 412 and read as not applied.
 mut_metastore_retries = []
-# A head write runs under the configured request bound, not 10 s: `metastore::objects::hygiene_tests::a_head_write_is_bounded_at_ten_seconds` must fail.
+# A head write (S3) and every DynamoDB request run under the configured request bound, not 10 s: `metastore::objects::hygiene_tests::a_head_write_is_bounded_at_ten_seconds`
+# and `metastore::dynamo_tests::an_unanswered_dynamodb_head_request_is_ambiguous_at_ten_seconds` must fail.
 mut_head_write_unbounded = []
 mut_ddb_eventual_read = []
 mut_create_ungated = []

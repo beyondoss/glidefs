@@ -189,6 +189,15 @@ impl MetaStore for Scoped {
 }
 
 /// A key is a non-empty `/`-separated path of non-empty segments, none `.` or `..`, with the characters an object key may carry.
+/// The request bound of a head write (create, put-if, delete-if) on every backend, and of every DynamoDB request. A head is one small object:
+/// past this the call is ambiguous (the caller re-reads). S3 head READS keep the configured bound: their client retries them.
+pub const HEAD_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The request bound a head write runs under, whatever the configured bound is.
+pub fn head_write_timeout(configured: Option<Duration>) -> Option<Duration> {
+    if cfg!(feature = "mut_head_write_unbounded") { configured } else { Some(HEAD_WRITE_TIMEOUT) }
+}
+
 fn parse_key(key: &str) -> Result<Path> {
     if key.is_empty() {
         return Err(Failure::Refused("empty key".into()));
