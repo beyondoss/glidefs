@@ -4278,8 +4278,9 @@ mod tests {
         head_gets: std::sync::atomic::AtomicU32,
         /// The next this-many create-only PUTs of `vol1`'s head LAND and answer an error (the reply is lost).
         lose_create_reply: std::sync::atomic::AtomicU32,
-        /// The next this-many create-only PUTs of `vol1`'s head fail without landing.
+        /// The next this-many create-only PUTs of `vol1`'s head fail without landing, and the read that would settle each fails too.
         fail_create_puts: std::sync::atomic::AtomicU32,
+        fail_head_get: std::sync::atomic::AtomicBool,
         /// While set, no PUT answers (each signals `put_stalled` first).
         stall_puts: std::sync::atomic::AtomicBool,
         put_stalled: tokio::sync::Notify,
@@ -4297,6 +4298,7 @@ mod tests {
                 head_gets: std::sync::atomic::AtomicU32::new(0),
                 lose_create_reply: std::sync::atomic::AtomicU32::new(0),
                 fail_create_puts: std::sync::atomic::AtomicU32::new(0),
+                fail_head_get: std::sync::atomic::AtomicBool::new(false),
                 stall_puts: std::sync::atomic::AtomicBool::new(false),
                 put_stalled: tokio::sync::Notify::new(),
             }
@@ -4364,6 +4366,7 @@ mod tests {
                 let take = |n: &std::sync::atomic::AtomicU32| n.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
                 let lost = |what: &'static str| object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::other(what)) };
                 if take(&self.fail_create_puts) {
+                    self.fail_head_get.store(true, std::sync::atomic::Ordering::SeqCst);
                     return Err(lost("503: the create-only PUT did not land"));
                 }
                 if take(&self.lose_create_reply) {
@@ -4389,6 +4392,9 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             if !options.head && location.as_ref().contains("/h/") {
                 self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if location.as_ref().ends_with(&crate::head::key_of("vol1")) && self.fail_head_get.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::other("503: the head was not read")) });
             }
             self.inner.get_opts(location, options).await
         }
@@ -6526,8 +6532,9 @@ mod tests {
         assert_eq!(head_of_vol1(&router, "vol1").await, Some(inc), "the head of a volume with acknowledged data was deleted");
     }
 
-    /// Two nodes fork one snapshot into one name. The second's create-only PUT is not answered and did not land: the `Creating` head it then
-    /// reads holds the first's bytes, not its own, so it is left, and the first goes live on it.
+    /// Two nodes fork one snapshot into one name. The second's create-only PUT is not answered and did not land, nor is the read that would
+    /// settle it: the `Creating` head its rollback then reads holds the first's bytes, not its own, so it is left, and the first goes live on it.
+    /// Red under `mut_rollback_deletes_other`.
     #[tokio::test]
     async fn an_unanswered_fork_never_deletes_the_child_another_create_wrote() {
         let (temp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
