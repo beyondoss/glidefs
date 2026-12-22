@@ -360,11 +360,95 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
         cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
         cache.inner.wal.sync(&cache.inner.local_sync).unwrap(); // a later WAL sync makes its record durable; no marker covers it
     }
+    power_cycle(&config);
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert!(cache.block_state(0).is_dirty(), "the flushed write is replayed");
     assert!(!cache.block_state(1).is_dirty(), "a record whose data no durable marker covers marks nothing");
     assert_eq!(cache.dirty_block_count(), 1);
+}
+
+/// The next open is another boot's, as after a power loss: the `.boot` record names one that is not running.
+fn power_cycle(config: &WriteCacheConfig) {
+    std::fs::write(config.boot_path(), [b'0'; 72]).unwrap();
+}
+
+/// Red under `mut_restart_is_power_loss`: a restart in the same boot replays every record, and the next FLUSH covers them.
+#[tokio::test]
+async fn test_a_restart_in_the_same_boot_replays_every_record() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty(), "the page cache holds the unflushed write");
+    cache.flush().unwrap();
+    drop(cache);
+    power_cycle(&config);
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    assert_eq!(cache.inner.dirty_block_count.load(std::sync::atomic::Ordering::Acquire), 1, "the rewrite and the FLUSH made it durable");
+}
+
+/// Red under `mut_restart_forgets_failed_sync` and `mut_latched_open_rewrites_wal`.
+#[tokio::test]
+async fn test_a_restart_after_a_failed_sync_claims_nothing() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+        cache.flush().unwrap_err();
+    }
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        assert!(cache.local_sync_failed(), "the restart remembers the failure");
+        assert!(cache.block_state(0).is_dirty());
+        cache.flush().unwrap_err();
+    }
+    power_cycle(&config);
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    assert!(!cache.local_sync_failed());
+    assert!(!cache.block_state(0).is_dirty(), "no marker was appended over the record");
+}
+
+/// Red under `mut_restart_forgets_failed_sync`: the metadata of an earlier checkpoint already names the block DIRTY; the write over it is in
+/// the sync that fails. The restart must not answer a FLUSH for it.
+#[tokio::test]
+async fn test_a_failed_sync_over_a_checkpointed_block_is_remembered_by_the_restart() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.checkpoint().await.unwrap();
+        cache.write(0, &[0xBB; 4096]).unwrap();
+        cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+        cache.flush().unwrap_err();
+    }
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty());
+    assert!(cache.local_sync_failed());
+    cache.flush().unwrap_err();
+}
+
+/// Red under `mut_takeover_never_looks`: the successor fails a sync and dies; the predecessor goes on with the cache it kept.
+#[tokio::test]
+async fn a_predecessor_that_takes_its_cache_back_is_latched_by_the_successors_failed_sync() {
+    use super::inner::HandoffPhase;
+    use crate::block::local_sync::{LocalSync, SyncOf};
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    cache.write(0, &[0xAA; 4096]).unwrap();
+    cache.set_handoff_phase(HandoffPhase::Warming).await;
+    let successor = LocalSync::new("successor", config.boot_path());
+    successor.sync(SyncOf::Data, || Err(std::io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+    cache.set_handoff_phase(HandoffPhase::Idle).await;
+    assert!(cache.local_sync_failed());
+    cache.flush().unwrap_err();
 }
 
 /// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
@@ -6132,6 +6216,8 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
             flushing_exists: true,
             passive: inner::successor_passive(),
             wal_corrupt: false,
+            wal_torn: false,
+            trust: glidefs_kernels::durability::Trust::PageCache,
             persisted_max_seq: sequence,
             wal_max_seq: sequence,
         });
@@ -6139,7 +6225,7 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
         let running = inner::copy_back_plan(sequence).expect("a running cache's copy-back runs");
         assert_eq!(running, open_plan, "sequence {sequence}");
     }
-    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, persisted_max_seq: 0, wal_max_seq: 0 });
+    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, wal_torn: false, trust: glidefs_kernels::durability::Trust::PageCache, persisted_max_seq: 0, wal_max_seq: 0 });
     assert_eq!(corrupt, Recover::Refuse, "a corrupt WAL is refused at open, so no cache that reaches a copy-back ever had one");
 }
 
@@ -6326,11 +6412,12 @@ fn zeros(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)
 }
 
-/// Seed 1276: an unflushed write, a crash that recovery reads as "never happened", then a write to a neighbouring page of the same block.
+/// Seed 1276: an unflushed write, a power loss that recovery reads as "never happened", then a write to a neighbouring page of the same block.
 #[test]
 fn an_unflushed_write_recovery_dropped_never_comes_back() {
     let dir = TempDir::new().unwrap();
     open_slot(dir.path()).write(PAGE, &[0xAB; 4 * PAGE as usize]).unwrap();
+    power_cycle(&slot_config(dir.path()));
     let cache = open_slot(dir.path());
     assert!(cache.block_state(0).is_not_present(), "no durable record covers the write");
     cache.write(0, &[0x11; PAGE as usize]).unwrap();
@@ -6429,4 +6516,72 @@ fn a_slot_that_cannot_be_emptied_refuses_writes_until_a_restart() {
     let cache = open_slot(dir.path());
     cache.write(8 * PAGE, &[0x22; PAGE as usize]).unwrap();
     assert!(zeros(&file_bytes(&cache, 0, PAGE as usize)));
+}
+
+// ====================================================================
+// The takeover's copy-back (`init::copy_back_flushing`), shared with a cold open
+// ====================================================================
+
+/// The successor's map was loaded at warming and is stale: it lists DIRTY both a block still only in the flushing file and one the
+/// predecessor has since evicted and checkpointed. The `.meta` on disk decides: the first is copied back, the second is NOT_PRESENT (its slot
+/// is empty, and flushing it would put zeros over the store). Red under `mut_copy_back_syncing_only`.
+#[tokio::test]
+async fn test_a_takeover_decides_from_the_meta_on_disk_not_the_warmed_map() {
+    let dir = TempDir::new().unwrap();
+    let (cache, _p) = lifecycle_cache(dir.path(), 2).await;
+    cache.rotate_and_snapshot().unwrap();
+    assert!({ let d = cache.inner.drain(); cache.inner.evict_synced(&d, 1, true) });
+    cache.inner.save_metadata().unwrap();
+    // The warmed map: both DIRTY.
+    assert!(cache.inner.requeue_syncing(0));
+    cache.inner.state_map.cas(1, SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY).unwrap();
+    cache.inner.count_move(SparseBlockState::NOT_PRESENT, SparseBlockState::DIRTY);
+
+    assert_eq!(cache.recover_pending_flush_file().unwrap(), 1);
+    assert_eq!(cache.inner.state_map.get(0), SparseBlockState::DIRTY);
+    assert_eq!(cache.read_local_only(0, 4096).unwrap()[..], [0x31; 4096]);
+    assert_eq!(cache.inner.state_map.get(1), SparseBlockState::NOT_PRESENT);
+    assert_eq!((cache.dirty_block_count(), cache.syncing_block_count()), (1, 0));
+}
+
+/// With no rotation boundary nothing says which writes the flushing file holds: the takeover fails and the file stays.
+#[tokio::test]
+async fn test_a_takeover_with_no_rotation_boundary_refuses_and_keeps_the_flushing_file() {
+    let dir = TempDir::new().unwrap();
+    let (cache, _p) = lifecycle_cache(dir.path(), 1).await;
+    cache.inner.save_metadata().unwrap();
+    cache.rotate_and_snapshot().unwrap();
+    let config = bottomless_config(dir.path());
+    std::fs::remove_file(config.rotation_path()).unwrap();
+    let err = cache.recover_pending_flush_file().unwrap_err();
+    assert!(matches!(err, CacheError::RotationBoundaryLost(_)), "{err}");
+    assert!(config.flushing_path().exists());
+}
+
+/// A stat that fails (a symlink to itself: ELOOP) is never read as "no such file".
+#[tokio::test]
+async fn test_a_failed_stat_is_not_an_absent_file() {
+    let looped = |path: std::path::PathBuf| {
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
+    };
+    // The `.meta`: no fresh map, and no fresh cache over it.
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    looped(config.metadata_path());
+    assert!(inner::CacheInner::load_metadata(&config).is_err(), "an unreadable .meta is not a fresh map");
+    assert!(WriteCache::<Initializing>::open_fresh_active(config).is_err());
+
+    // The flushing file: no open, no rotation over it, no takeover that says the predecessor finished.
+    let dir = TempDir::new().unwrap();
+    let (cache, p) = lifecycle_cache(dir.path(), 1).await;
+    looped(bottomless_config(dir.path()).flushing_path());
+    assert!(cache.rotate_and_snapshot().is_err(), "rotated over a path it could not stat");
+    assert!(cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.is_err());
+    assert!(cache.recover_pending_flush_file().is_err());
+    assert!(std::fs::symlink_metadata(bottomless_config(dir.path()).flushing_path()).unwrap().file_type().is_symlink(), "it was replaced");
+
+    let dir = TempDir::new().unwrap();
+    looped(test_config(dir.path()).flushing_path());
+    assert!(WriteCache::<Initializing>::open(test_config(dir.path())).is_err());
+    assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_err());
 }
