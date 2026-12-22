@@ -39,8 +39,8 @@ pub struct World {
 
 struct Line {
     link: Link,
-    /// Counts the faults this link has had, so that only the newest one's end heals it.
-    newest: AtomicU32,
+    /// Counts the faults each side of this link has had (the objects', the heads'), so that only the newest one's end heals it.
+    newest: [AtomicU32; 2],
 }
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
@@ -48,6 +48,7 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
     let world = Arc::new(World::start(plan.seed, plan.nodes, plan.setup));
     lanes::run(&world, &plan.steps);
     world.settle(plan);
+    world.history.push(What::Multipart { uploads: world.cloud.multipart_uploads() });
     world.history.events()
 }
 
@@ -57,10 +58,12 @@ impl World {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
-        let cloud = Cloud::new(seed);
+        let cloud = Cloud::new(seed, setup.heads);
         let history = Arc::new(History::default());
+        // Only what this world honours: a story must not claim a configuration it did not run.
+        history.push(What::Built(Setup { heads: setup.heads, ..Setup::default() }));
         let dir = std::env::temp_dir().join("nodes");
-        let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: AtomicU32::new(0) }).collect();
+        let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: Default::default() }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());
         let nodes: Vec<_> = (0..nodes)
             .map(|n| Node::new(n, dir.join(format!("node{n}")), setup, lines[usize::from(n)].link.clone(), Arc::clone(&history)))

@@ -1,0 +1,12 @@
+{
+  "seed": 14782821146302844475,
+  "nodes": 1,
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":9,"gap_ms":502,"act":{"Control":[1,{"Fork":{"on":0,"from":{"Volume":0}}}]}},
+    {"id":12,"gap_ms":660,"act":{"Guest":[0,{"Write":{"page":35,"pages":1,"fua":false,"fill":"Own"}}]}},
+    {"id":20,"gap_ms":0,"act":{"Guest":[0,"Flush"]}},
+    {"id":21,"gap_ms":984,"act":{"Chaos":{"PowerLoss":{"node":0,"down_ms":0}}}},
+    {"id":28,"gap_ms":0,"act":{"Guest":[1,{"Write":{"page":35,"pages":1,"fua":false,"fill":"Own"}}]}}
+  ]
+}

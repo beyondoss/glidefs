@@ -11,7 +11,7 @@ use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fault, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -33,6 +33,9 @@ struct Forking {
     sent: Time,
     /// The calls no refusal says did nothing. At zero there was no fork.
     open: u32,
+    /// The source as it was before each event since `sent` that removed values from it. The create's cut may be that old: a retry adopts
+    /// the child an unanswered attempt stored.
+    had: Vec<Rc<Cut>>,
 }
 
 impl Volume {
@@ -46,12 +49,6 @@ impl Volume {
 
     fn cover(&mut self, before: Time, publish: bool) {
         self.pages.values_mut().for_each(|p| p.cover(before, publish));
-    }
-
-    fn serve(&mut self, served: Served, now: Time) {
-        if let Served::Reloaded { same_disk } = served {
-            self.pages.values_mut().for_each(|p| p.reload(now, same_disk));
-        }
     }
 }
 
@@ -74,6 +71,8 @@ pub struct Data {
     /// The steps of a replaced holder: the caller never learns what they cut.
     stale: BTreeSet<StepId>,
     epochs: BTreeMap<NodeId, u32>,
+    /// A disk has had a bit flipped, so bytes that are no write's are told apart from a torn write's.
+    flipped: bool,
 }
 
 fn broken(rule: &str, kind: &str, text: String) -> Violation {
@@ -101,6 +100,7 @@ impl Rule for Data {
                 self.stale.insert(*step);
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
+            What::Fault { fault: Fault::FlipBits { .. }, .. } => self.flipped = true,
             _ => {}
         }
         Ok(())
@@ -138,11 +138,12 @@ impl Data {
         if ok && v.owner.holder != Some(disk) {
             let before = v.owner.reign;
             let served = v.owner.proved(disk);
-            v.serve(served, now);
             if v.owner.reign != before {
                 reign = v.owner.reign;
             }
+            self.serve(vol, served);
         }
+        let v = self.volumes.get_mut(&vol).expect("it was here");
         if ok && v.owner.holds(on.node) && v.owner.holder != Some(disk) {
             return Err(broken("ownership", "served_a_lost_cache", format!("step {step}: node {} lost its disk and still serves volume {vol}; {}", on.node, story(v))));
         }
@@ -219,7 +220,9 @@ impl Data {
                         return Err(broken("copies", kind, text()));
                     }
                 }
-                Err(broken("data", bad.kind, text()))
+                // Never an excuse: damage is answered with the true value or an error.
+                let kind = if self.flipped && got == Page::Garbage { "damaged_bytes" } else { bad.kind };
+                Err(broken("data", kind, text()))
             }
         }
     }
@@ -238,7 +241,7 @@ impl Data {
             if let Control::Fork { from, .. } = op
                 && v.owner.holder.is_none()
             {
-                v.forking.get_or_insert(Forking { from, sent: now, open: 0 }).open += 1;
+                v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new() }).open += 1;
             }
         }
         if let (Request::Promote, Control::Promote { nth, base }) = (request, op)
@@ -277,6 +280,8 @@ impl Data {
                 }
             }
             match answer {
+                // The request is still in the node, which may be stalled: a rollback may land until the node is gone.
+                Answer::TimedOut if request == Request::Rollback => true,
                 Answer::Refused { code, .. } if code == "cache_lost" => v.owner.mark.answer(key, |ran| ran == Some(Ran::Lost)),
                 Answer::Refused { status, .. } if *status < 500 => v.owner.mark.answer(key, |ran| matches!(ran, None | Some(Ran::Lost))),
                 _ => v.owner.mark.answer(key, |_| true),
@@ -300,9 +305,12 @@ impl Data {
                     let text = format!("step {step}: volume {vol} was opened on node {} while its writer's cache was elsewhere or lost; {}", on.node, story(v));
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
-                v.serve(served, now);
-                if let Some(Forking { from, sent, .. }) = v.forking.take() {
-                    let origin = self.source(from, sent);
+                self.serve(vol, served);
+                if let Some(Forking { from, sent, had, .. }) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
+                    let Some(origin) = self.source(from, sent, &had) else {
+                        let text = format!("step {step}: node {} answered a fork of {from:?} Ok, which was purged before the fork was asked for", on.node);
+                        return Err(broken("data", "fork_of_nothing", text));
+                    };
                     self.volumes.get_mut(&vol).expect("it was here").origin = Some(origin);
                 }
             }
@@ -326,29 +334,73 @@ impl Data {
                 }
             }
             Request::Rollback => v.owner.rolled_back(key),
-            Request::Purge => drop(self.volumes.remove(&vol)),
+            Request::Purge => {
+                self.keep(vol);
+                self.volumes.remove(&vol);
+            }
             _ => {}
         }
         Ok(())
     }
 
-    /// What a fork first asked at `sent` and answered now was made from.
-    fn source(&mut self, from: Source, sent: Time) -> Rc<Cut> {
+    /// `vol` is served as `served` says.
+    fn serve(&mut self, vol: Vol, served: Served) {
+        let Served::Reloaded { same_disk } = served else { return };
+        self.keep(vol);
+        let now = self.now;
+        let v = self.volumes.get_mut(&vol).expect("the caller holds it");
+        v.pages.values_mut().for_each(|p| p.reload(now, same_disk));
+    }
+
+    /// Values of `of` are about to be removed: every fork of it still open may already have them.
+    fn keep(&mut self, of: Vol) {
+        let Some(src) = self.volumes.get(&of) else { return };
+        let cuts: Vec<(Vol, Rc<Cut>)> = self
+            .volumes
+            .iter()
+            .filter_map(|(child, v)| match &v.forking {
+                Some(f) => match f.from {
+                    Source::Volume(from) if from == of => Some((*child, Cut::of(of, &src.pages, src.origin.as_ref(), f.sent, self.now))),
+                    Source::Snapshot(from, nth) if from == of => src.snapshots.get(usize::from(nth)).map(|(_, copy)| (*child, Rc::clone(copy))),
+                    _ => None,
+                },
+                None => None,
+            })
+            .collect();
+        for (child, cut) in cuts {
+            if let Some(f) = self.volumes.get_mut(&child).and_then(|v| v.forking.as_mut()) {
+                f.had.push(cut);
+            }
+        }
+    }
+
+    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`]. `None`: it was gone before `sent`.
+    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>]) -> Option<Rc<Cut>> {
         let now = self.now;
         match from {
             Source::Volume(of) => {
-                let v = self.volumes.get_mut(&of).expect("a fork's source exists");
+                let Some(v) = self.volumes.get_mut(&of) else {
+                    let (last, before) = had.split_last()?;
+                    return Some(Rc::clone(last).or(before));
+                };
                 // A fork of a live volume is a snapshot of it, which publishes it.
                 v.cover(sent, true);
-                Cut::of(of, &v.pages, v.origin.as_ref(), sent, now)
+                Some(Cut::of(of, &v.pages, v.origin.as_ref(), sent, now).or(had))
             }
-            Source::Snapshot(of, nth) => Rc::clone(&self.volumes[&of].snapshots[usize::from(nth)].1),
-            Source::Base(base) => Rc::clone(&self.bases[&base]),
+            Source::Snapshot(of, nth) => {
+                let copy = || self.volumes.get(&of)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
+                had.first().or_else(copy).cloned()
+            }
+            Source::Base(base) => Some(Rc::clone(&self.bases[&base])),
         }
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {
         let (now, disk) = (self.now, self.disk(boot.node));
+        if left != DiskLeft::Nothing {
+            let crashed: Vec<Vol> = self.volumes.iter().filter(|(_, v)| v.owner.holder == Some(disk)).map(|(vol, _)| *vol).collect();
+            crashed.into_iter().for_each(|vol| self.keep(vol));
+        }
         for v in self.volumes.values_mut() {
             v.owner.mark.ended(boot.node);
             if v.owner.holder == Some(disk) {

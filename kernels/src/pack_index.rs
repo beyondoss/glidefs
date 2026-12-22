@@ -14,11 +14,68 @@
 //! * [`lemma_a_written_index_is_admitted`] (the completeness partner: the validator refuses only what no writer produces): an index with
 //!   strictly ascending chunk offsets, data laid end to end from the header and ending within a `u32` is admitted whole.
 //!
-//! Mutation (`scripts/verify-kernels.sh --features mut_p1_today` must go red): every entry is admitted, as `parse_pack_index` did.
+//! Before any entry is read the footer as a whole is believed or not ([`footer_verdict`]): the pack's writer stores a BLAKE3-128 of the index and
+//! trailer in front of the index, and a footer whose bytes do not hash to it is damaged, however well its entries pass [`admit`] (one flipped bit
+//! of a chunk offset leaves an ordered, tiling index that no longer names a flushed block, which then reads as zeros).
+//! * [`thm_a_believed_footer_is_the_one_its_writer_summed`]; completeness: [`lemma_a_written_footer_is_believed`].
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_p1_today`, every entry is admitted, as `parse_pack_index` did;
+//! `mut_index_unchecked`, every footer is believed, as before the checksum
+//! (`block::pack::tests::every_flipped_bit_of_a_pack_footer_is_refused`).
 
 use vstd::prelude::*;
 
 verus! {
+
+/// What a reader does with a pack's footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Footer {
+    Believe,
+    /// Written by another format (there is no second reader).
+    OtherFormat,
+    /// The bytes are not the ones the writer summed.
+    Damaged,
+}
+
+pub open spec fn footer_spec(version: u16, stored: u128, computed: u128) -> Footer {
+    if version != crate::pack_layout::VERSION {
+        Footer::OtherFormat
+    } else if stored == computed || cfg!(feature = "mut_index_unchecked") {
+        Footer::Believe
+    } else {
+        Footer::Damaged
+    }
+}
+
+/// `version` is the trailer's, `stored` the sum in front of the index, `computed` the sum of the index and trailer as read.
+pub fn footer_verdict(version: u16, stored: u128, computed: u128) -> (v: Footer)
+    ensures
+        v == footer_spec(version, stored, computed),
+{
+    if version != crate::pack_layout::VERSION {
+        Footer::OtherFormat
+    } else if stored == computed || cfg!(feature = "mut_index_unchecked") {
+        Footer::Believe
+    } else {
+        Footer::Damaged
+    }
+}
+
+pub proof fn thm_a_believed_footer_is_the_one_its_writer_summed(version: u16, stored: u128, computed: u128)
+    requires
+        footer_spec(version, stored, computed) == Footer::Believe,
+    ensures
+        version == crate::pack_layout::VERSION,
+        stored == computed,
+{
+}
+
+/// Completeness partner: a footer read back as written is believed.
+pub proof fn lemma_a_written_footer_is_believed(sum: u128)
+    ensures
+        footer_spec(crate::pack_layout::VERSION, sum, sum) == Footer::Believe,
+{
+}
 
 /// The pack header's size: where the first block's data starts.
 pub const HEADER_SIZE: u64 = 16;

@@ -95,7 +95,7 @@ fn in_sim(name: &str, scenario: fn(&Stage, &Control)) {
     if std::env::var("SIM_SCENARIO").is_ok_and(|s| s == name) {
         let seed = std::env::var("SIM_SEED").expect("a seed").parse().expect("a number");
         let (passed, _) = simos::run(simos::Config { seed, schedule: simos::Schedule::Random { one_in: 2 }, trace: None, limit: Duration::from_secs(24 * 3600) }, || {
-            let stage = Stage { world: World::start(seed, 2, crate::plan::Setup::default()), step: Cell::new(0) };
+            let stage = Stage { world: World::start(seed, 2, Default::default()), step: Cell::new(0) };
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&stage, &Control::new()))).is_ok()
         });
         std::process::exit(i32::from(!passed));

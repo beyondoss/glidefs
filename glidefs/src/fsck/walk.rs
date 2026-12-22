@@ -6,7 +6,7 @@ use crate::block::base_trailer;
 use crate::block::block_map::{blake3_128, decompress_block};
 use crate::block::content_store::fresh_pack_id;
 use crate::block::manifest::{snapshot_s3_key, snapshot_tomb_s3_key};
-use crate::block::pack::{PACK_HEADER_SIZE, PACK_INDEX_ENTRY_SIZE, PACK_MAGIC, PackId, TRAILER_SIZE, content_pack_id, parse_pack_index};
+use crate::block::pack::{PACK_HEADER_SIZE, PACK_MAGIC, PackId, TRAILER_SIZE, pack_footer_len, content_pack_id, parse_pack_index};
 use crate::block::pack_ref::PackRef;
 use crate::block::registry::{ImageEntry, ImageKind, SnapshotEntry, snapshot_id};
 use crate::block::volume_manifest::VolumeManifest;
@@ -340,7 +340,7 @@ impl<'a> Walk<'a> {
         let header = self.objects.get_range(&path, 0..PACK_HEADER_SIZE as u64).await.map_err(store_fault)?;
         let trailer = self.objects.get_range(&path, size - TRAILER_SIZE as u64..size).await.map_err(store_fault)?;
         let count = u16::from_le_bytes([trailer[0], trailer[1]]);
-        let footer = (usize::from(count) * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE) as u64;
+        let footer = pack_footer_len(usize::from(count)) as u64;
         if footer > size - PACK_HEADER_SIZE as u64 {
             return Err((Severity::Corrupt, format!("an index of {count} blocks does not fit in {size} bytes")));
         }
@@ -473,7 +473,7 @@ fn check_index(header: &[u8], footer: &[u8], size: u64) -> Result<Vec<crate::blo
     if usize::from(count) != index.entries.len() {
         return Err(bad(format!("the header says {count} blocks, the index {}", index.entries.len())));
     }
-    let start = size - (index.entries.len() * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE) as u64;
+    let start = size - pack_footer_len(index.entries.len()) as u64;
     for e in &index.entries {
         let end = u64::from(e.offset) + u64::from(e.comp_length);
         if e.comp_length != 0 && (u64::from(e.offset) < PACK_HEADER_SIZE as u64 || end > start) {

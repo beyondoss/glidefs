@@ -58,6 +58,8 @@ pub struct Bucket {
     written: BTreeMap<String, u64>,
     deleted: BTreeMap<String, u64>,
     next_upload: u64,
+    /// Uploads completed from parts.
+    pub multipart: u64,
 }
 
 /// S3's ETag of a single-part object: the quoted MD5 of its bytes, so identical bytes have one ETag.
@@ -276,6 +278,7 @@ impl Bucket {
         let tag = format!("\"{}-{}\"", hex(&Md5::digest(&digests)), numbers.len());
         let key = u.key.clone();
         self.uploads.remove(id);
+        self.multipart += 1;
         self.write(&key, data, tag.clone(), now);
         xml(format!("<CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>", escape(&tag)))
     }

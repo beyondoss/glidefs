@@ -1,5 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-//! Content-addressed pack format (GLPK v3) for S3 block storage.
+//! Content-addressed pack format (GLPK v4) for S3 block storage.
 //!
 //! Packs batch multiple compressed blocks into a single S3 object to reduce
 //! per-object overhead and improve throughput. The block index is a footer,
@@ -11,7 +11,7 @@
 //! ```text
 //! Pack Header (16 bytes, fixed):
 //!   magic:        [u8; 4]  = b"GLPK"
-//!   version:      u16 LE   = 3
+//!   version:      u16 LE   = 4
 //!   block_count:  u16 LE
 //!   chunk_size:   u32 LE   (uncompressed block size, e.g. 131072 = 128KB)
 //!   _reserved:    [u8; 4]  = [0; 4]
@@ -20,7 +20,10 @@
 //!   [LZ4-compressed blocks, concatenated]
 //!   Offsets in the index point into this region (absolute from pack start).
 //!
-//! Block Index (block_count * 28 bytes, footer):
+//! Index Checksum (16 bytes, the footer starts here):
+//!   sum:            [u8; 16]  (BLAKE3-128 of the block index and the trailer)
+//!
+//! Block Index (block_count * 28 bytes):
 //!   hash:           [u8; 16]  (BLAKE3-128 of uncompressed data)
 //!   chunk_offset:   u32 LE    (block offset within chunk, 0–1023)
 //!   offset:         u32 LE    (byte offset from start of pack file)
@@ -28,7 +31,7 @@
 //!
 //! Trailer (8 bytes):
 //!   block_count:  u16 LE      (enables suffix-only reads without header)
-//!   _reserved:    [u8; 2]     = [0; 2]
+//!   version:      u16 LE      = 4
 //!   magic:        [u8; 4]     = b"GLIX"
 //! ```
 
@@ -45,8 +48,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{error, warn};
 
-use super::block_map::Blake3Hash;
+use super::block_map::{Blake3Hash, blake3_128};
 
+use glidefs_kernels::pack_index::{Footer, footer_verdict};
 use glidefs_kernels::pack_layout;
 
 pub const PACK_MAGIC: &[u8; 4] = &pack_layout::MAGIC;
@@ -59,8 +63,20 @@ pub const PACK_HEADER_SIZE: usize = 16;
 pub const PACK_INDEX_ENTRY_SIZE: usize = 28;
 /// Trailer magic identifying footer-indexed packs.
 pub const TRAILER_MAGIC: &[u8; 4] = &pack_layout::TRAILER_MAGIC;
-/// Trailer size: block_count (2) + reserved (2) + magic (4).
+/// Trailer size: block_count (2) + version (2) + magic (4).
 pub const TRAILER_SIZE: usize = 8;
+/// The checksum in front of the index.
+pub const INDEX_SUM_SIZE: usize = 16;
+
+/// The length of a pack's footer (checksum, index, trailer): what a suffix read must hold.
+pub const fn pack_footer_len(block_count: usize) -> usize {
+    INDEX_SUM_SIZE + block_count * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE
+}
+
+/// Replies and objects refused because their bytes are not what their writer wrote, rendered by `GET /metrics` as
+/// `glidefs_store_damaged_total{object=...}`. A reply healed by the second read counts too.
+pub static DAMAGED_PACK_INDEX: AtomicU64 = AtomicU64::new(0);
+pub static DAMAGED_BLOCK: AtomicU64 = AtomicU64::new(0);
 
 /// 8-byte pack identifier, derived from content hash.
 ///
@@ -101,7 +117,7 @@ pub fn content_pack_id(blocks: &[(super::block_map::Blake3Hash, u32, bytes::Byte
 }
 
 // ============================================================================
-// GLPK v3 — footer-indexed packs with streaming writes
+// GLPK v4 — footer-indexed packs with streaming writes
 // ============================================================================
 
 /// One entry in a pack's block index. Includes `chunk_offset` so packs are
@@ -145,13 +161,16 @@ fn pack_entries(blocks: impl Iterator<Item = (Blake3Hash, u32, usize)>) -> io::R
     Ok(entries)
 }
 
-/// The block index (28 bytes per entry) and the 8-byte trailer: everything after the block data.
+/// Everything after the block data: the checksum, the block index (28 bytes per entry) and the 8-byte trailer.
 fn pack_footer(entries: &[PackIndexEntry], block_count: u16) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(entries.len() * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE);
+    let mut buf = Vec::with_capacity(pack_footer_len(entries.len()));
+    buf.extend_from_slice(&[0u8; INDEX_SUM_SIZE]);
     for entry in entries {
         buf.extend_from_slice(&pack_layout::entry(&entry.hash.0, entry.chunk_offset, entry.offset, entry.comp_length));
     }
     buf.extend_from_slice(&pack_layout::trailer(block_count));
+    let sum = blake3_128(&buf[INDEX_SUM_SIZE..]);
+    buf[..INDEX_SUM_SIZE].copy_from_slice(sum.as_bytes());
     buf
 }
 
@@ -529,47 +548,40 @@ pub async fn stream_pack_to_writer(
     Ok(entries)
 }
 
-/// Parse a v3 pack's block index from suffix data.
+/// Parse a pack's block index from suffix data. This is the only parser of a pack index, and it believes nothing in one before the checksum
+/// the writer stored has matched (`pack_index::footer_verdict`).
 ///
 /// `data` is the last N bytes of the pack (suffix read). The trailer at the
-/// end contains `block_count` and `GLIX` magic. The index entries immediately
-/// precede the trailer.
+/// end contains `block_count`, the version and `GLIX` magic. The index entries immediately
+/// precede the trailer, and the checksum precedes the entries.
 ///
 /// For full-pack bytes (tests), this also works: the suffix is the entire pack,
-/// and the index + trailer are at the end.
+/// and the footer is at the end.
 pub fn parse_pack_index(data: &[u8]) -> io::Result<PackIndex> {
+    let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     if data.len() < TRAILER_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "pack too small for trailer",
-        ));
+        return Err(invalid("pack too small for trailer".into()));
+    }
+    let required = index_suffix_len(data).ok_or_else(|| invalid("invalid trailer magic".into()))?;
+    if data.len() < required {
+        return Err(invalid(format!("suffix too small for index: need {required} bytes, got {}", data.len())));
     }
 
     // Parse trailer (last 8 bytes).
     let trailer_start = data.len() - TRAILER_SIZE;
-    if &data[trailer_start + 4..trailer_start + 8] != TRAILER_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid trailer magic",
-        ));
-    }
-
     let block_count = u16::from_le_bytes([data[trailer_start], data[trailer_start + 1]]);
+    let version = u16::from_le_bytes([data[trailer_start + 2], data[trailer_start + 3]]);
 
-    let index_size = block_count as usize * PACK_INDEX_ENTRY_SIZE;
-    let required = index_size + TRAILER_SIZE;
-    if data.len() < required {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "suffix too small for index: need {required} bytes, got {}",
-                data.len()
-            ),
-        ));
+    // Checksum, then index entries, right before the trailer.
+    let sum_start = data.len() - required;
+    let index_start = sum_start + INDEX_SUM_SIZE;
+    let stored = u128::from_le_bytes(data[sum_start..index_start].try_into().unwrap());
+    let computed = u128::from_le_bytes(blake3_128(&data[index_start..]).0);
+    match footer_verdict(version, stored, computed) {
+        Footer::Believe => {}
+        Footer::OtherFormat => return Err(invalid(format!("pack format {version}, this build reads {PACK_VERSION}"))),
+        Footer::Damaged => return Err(invalid("pack index checksum mismatch".into())),
     }
-
-    // Index entries are right before the trailer.
-    let index_start = trailer_start - index_size;
 
     // Try to read chunk_size from header if the full pack is available.
     let chunk_size = if data.len() >= PACK_HEADER_SIZE
@@ -613,6 +625,13 @@ pub fn parse_pack_index(data: &[u8]) -> io::Result<PackIndex> {
         chunk_size,
         entries,
     })
+}
+
+/// The footer length the trailer of `data` asks for, so a reader whose first suffix was short knows what to fetch. `None`: no pack trailer.
+/// The count is not yet verified: it sizes a read (at most `u16::MAX` entries) and nothing else.
+pub fn index_suffix_len(data: &[u8]) -> Option<usize> {
+    let trailer = data.last_chunk::<TRAILER_SIZE>()?;
+    (&trailer[4..] == TRAILER_MAGIC).then(|| pack_footer_len(usize::from(u16::from_le_bytes([trailer[0], trailer[1]]))))
 }
 
 /// Lookup a block in a pack index by its chunk offset.
@@ -746,6 +765,35 @@ pub(crate) mod fake_multipart {
                 self.ledger.open.fetch_sub(1, Ordering::SeqCst);
             }
             Ok(())
+        }
+    }
+}
+
+/// One flipped bit anywhere in a pack's footer is refused, never an index that names other blocks (`glidefs_kernels::pack_index::footer_verdict`).
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    #[test]
+    fn every_flipped_bit_of_a_pack_footer_is_refused() {
+        for blocks in [1usize, 4, 37] {
+            let input = (0..blocks).map(|i| (Blake3Hash::from_bytes([i as u8 + 1; 16]), i as u32 * 3, vec![i as u8; 17 + i])).collect();
+            let (pack, entries) = assemble_pack(input, 131072).unwrap();
+            let footer = pack.len() - (blocks * PACK_INDEX_ENTRY_SIZE + 8 + 16);
+            assert_eq!(parse_pack_index(&pack).unwrap().entries, entries);
+            assert_eq!(parse_pack_index(&pack[footer..]).unwrap().entries, entries);
+            let mut believed = Vec::new();
+            for bit in footer * 8..pack.len() * 8 {
+                let mut bad = pack.clone();
+                bad[bit / 8] ^= 1 << (bit % 8);
+                // The whole pack, and the footer alone as an exact suffix read returns it.
+                for read in [&bad[..], &bad[footer..]] {
+                    if parse_pack_index(read).is_ok() {
+                        believed.push(bit - footer * 8);
+                    }
+                }
+            }
+            assert!(believed.is_empty(), "{blocks} blocks: {} damaged footers believed, first at footer bit {}", believed.len(), believed[0]);
         }
     }
 }
@@ -1042,7 +1090,7 @@ mod tests {
 
         // Header
         assert_eq!(&pack_bytes[..4], b"GLPK");
-        assert_eq!(u16::from_le_bytes([pack_bytes[4], pack_bytes[5]]), 3);
+        assert_eq!(u16::from_le_bytes([pack_bytes[4], pack_bytes[5]]), 4);
         assert_eq!(u16::from_le_bytes([pack_bytes[6], pack_bytes[7]]), 2);
 
         // Trailer (last 8 bytes)
@@ -1081,8 +1129,8 @@ mod tests {
     fn test_pack_empty() {
         let (pack_bytes, entries) = assemble_pack(vec![], 131072).unwrap();
         assert!(entries.is_empty());
-        // v3: header (16) + no data + no index + trailer (8)
-        assert_eq!(pack_bytes.len(), PACK_HEADER_SIZE + TRAILER_SIZE);
+        // Header (16) + no data + the footer of an empty index (checksum 16 + trailer 8).
+        assert_eq!(pack_bytes.len(), PACK_HEADER_SIZE + pack_footer_len(0));
 
         let index = parse_pack_index(&pack_bytes).unwrap();
         assert_eq!(index.block_count, 0);
@@ -1163,7 +1211,7 @@ mod tests {
 
         // v3 header
         assert_eq!(&pack_bytes[..4], b"GLPK");
-        assert_eq!(u16::from_le_bytes([pack_bytes[4], pack_bytes[5]]), 3);
+        assert_eq!(u16::from_le_bytes([pack_bytes[4], pack_bytes[5]]), 4);
 
         // Entries sorted by chunk_offset.
         for w in entries.windows(2) {
@@ -1205,8 +1253,8 @@ mod tests {
 
         let (pack_bytes, _) = assemble_pack(blocks, chunk_size).unwrap();
 
-        // Simulate a suffix read: just the index + trailer.
-        let suffix_size = 3 * PACK_INDEX_ENTRY_SIZE + TRAILER_SIZE;
+        // Simulate a suffix read: just the footer.
+        let suffix_size = pack_footer_len(3);
         let suffix = &pack_bytes[pack_bytes.len() - suffix_size..];
 
         let index = parse_pack_index(suffix).unwrap();
@@ -1259,7 +1307,7 @@ mod tests {
         let blocks = vec![(blake3_128(&data), 3u32, comp.clone())];
         let mut h = blake3::Hasher::new();
         h.update(b"GLPK");
-        h.update(&3u16.to_le_bytes());
+        h.update(&4u16.to_le_bytes());
         h.update(&3u32.to_le_bytes());
         h.update(blocks[0].0.as_bytes());
         h.update(&(comp.len() as u32).to_le_bytes());
@@ -1267,7 +1315,7 @@ mod tests {
         assert_eq!(content_pack_id(&blocks), u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap()));
         let mut other = blake3::Hasher::new();
         other.update(b"GLPK");
-        other.update(&4u16.to_le_bytes());
+        other.update(&5u16.to_le_bytes());
         other.update(&3u32.to_le_bytes());
         other.update(blocks[0].0.as_bytes());
         other.update(&(comp.len() as u32).to_le_bytes());
@@ -1476,9 +1524,9 @@ mod tests {
                 .collect();
             let owned: Vec<(Blake3Hash, u32, Vec<u8>)> = blocks.iter().map(|(h, o, b)| (*h, *o, b.to_vec())).collect();
             let (expected, expected_entries) = assemble_pack(owned, chunk_size).unwrap();
-            // The trailer, independent of the kernel: block count, two zero bytes, `GLIX`.
+            // The trailer, independent of the kernel: block count, format version 4, `GLIX`.
             let mut trailer = (count as u16).to_le_bytes().to_vec();
-            trailer.extend_from_slice(&[0, 0, b'G', b'L', b'I', b'X']);
+            trailer.extend_from_slice(&[4, 0, b'G', b'L', b'I', b'X']);
             assert!(expected.ends_with(&trailer), "{count} blocks: the trailer");
             for part_size in [1usize, 7, 256, PART_SIZE] {
                 let store = InMemory::new();

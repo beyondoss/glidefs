@@ -67,6 +67,8 @@ fn main() {
         }
     };
     for s in SCENARIOS {
+        // A run of it is seconds of real time, not milliseconds.
+        let seeds = if s.name == "behind_a_chain" { seeds.min(20) } else { seeds };
         for schedule in [RANDOM, PCT] {
             report(&format!("{} {schedule:?}", s.name), repeats(s, schedule, seeds));
         }
@@ -579,6 +581,8 @@ fn kill_every_wait() -> String {
             loop {
                 let c = Arc::clone(&c);
                 std::thread::spawn(move || beat(&c)).join().unwrap();
+                // A real thread each time: without a pause this one scenario takes longer than all the others together.
+                std::thread::sleep(Duration::from_micros(20));
             }
         }));
         // joins a sibling

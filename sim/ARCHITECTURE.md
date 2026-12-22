@@ -68,8 +68,8 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 |---|---|---|
 | Data | `check/data.rs` | A read returns the newest write, or one racing it. After a crash each page holds its last flushed write or a later one, and once read it is settled. If the disk was lost, the volume refuses (`cache_lost`) until the loss is accepted; then it holds what was published |
 | Ownership | `check/ownership.rs` | Once a newer owner has attached, nothing an older owner does afterwards is ever read or published |
-| Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes |
-| Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always. Everything else is gone after settle. Judged by `glidefs::fsck`, which shares no code with GC |
+| Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes. A retried fork may adopt the child its first attempt stored, so the window starts at the first send |
+| Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always (one documented leftover: the index entry of a snapshot whose delete was never answered Ok). Everything else is gone after settle. Judged by `glidefs::fsck`, which shares no code with GC |
 | Progress | `check/progress.rs` | Every operation answers by its deadline; after settle every volume attaches, writes and reads. Every refusal is one the contract names |
 
 Every 4 KiB page written carries its write's id, so the history holds ids and a read says exactly which write it saw.
