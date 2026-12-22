@@ -12,7 +12,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 
-use glidefs_kernels::durability::{SyncLatch, Trust};
+use glidefs_kernels::durability::{self, SyncLatch, Trust};
 use parking_lot::{Mutex, RwLock};
 
 const BOOT_ID_BYTES: usize = 36;
@@ -41,6 +41,8 @@ pub struct LocalSync {
     record: PathBuf,
     boot: Option<[u8; BOOT_ID_BYTES]>,
     latch: Mutex<SyncLatch>,
+    /// Held over every write and removal of the record, so an open's write cannot put back a record a failed sync dropped.
+    record_lock: Mutex<()>,
     /// Read-held from before a sync's syscall until its outcome is latched. A concurrent `fsync` of the same open file may consume the
     /// error and leave this one succeeding, so a success waits (write) for every sync then running before it reads the latch.
     in_flight: RwLock<()>,
@@ -60,6 +62,7 @@ impl LocalSync {
             record,
             boot: boot_id(),
             latch: Mutex::new(SyncLatch::new()),
+            record_lock: Mutex::new(()),
             in_flight: RwLock::new(()),
             #[cfg(any(test, feature = "test-utils"))]
             fail_next: Mutex::new(None),
@@ -87,11 +90,12 @@ impl LocalSync {
     }
 
     /// Record that the cache is open in this boot. Only once what an earlier boot left is recovered: from here the next open of this boot
-    /// trusts the page cache.
+    /// trusts the page cache. Nothing is written once a sync has failed (`durability::record_open_due`).
     pub fn record_open(&self) -> io::Result<()> {
+        let _record = self.record_lock.lock();
         match self.boot {
-            Some(boot) => self.write_record(&boot, OPENED_AT).map(drop),
-            None => Ok(()),
+            Some(boot) if durability::record_open_due(self.failed()) => self.write_record(&boot, OPENED_AT).map(drop),
+            _ => Ok(()),
         }
     }
 
@@ -104,13 +108,17 @@ impl LocalSync {
     /// Keep the failure for the next open of this boot. A record that may not survive is removed: an open then trusts only what a durable
     /// marker covers, and claims nothing it cannot read back.
     fn persist_failure(&self) {
+        let _record = self.record_lock.lock();
         let Some(boot) = self.boot else { return };
-        let Err(e) = self.write_record(&boot, FAILED_AT).and_then(|f| f.sync_data()) else { return };
+        let marked = self.write_record(&boot, FAILED_AT).and_then(|f| f.sync_data());
+        if !durability::record_is_dropped(self.latch.lock().failed(), marked.is_ok()) {
+            return;
+        }
         let removed = match std::fs::remove_file(&self.record) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
-        tracing::error!(export = %self.export, error = %e, removed = ?removed, "could not record the failed sync for the next open");
+        tracing::error!(export = %self.export, marked = ?marked, removed = ?removed, "could not record the failed sync for the next open");
     }
 
     /// Whether a sync of these files has failed since the machine started.
@@ -210,6 +218,9 @@ mod tests {
         let s = LocalSync::new("x", path.clone());
         assert!(s.sync(SyncOf::Data, || Err(io::Error::from_raw_os_error(libc::EIO))).is_err());
         assert!(std::fs::symlink_metadata(&path).is_err(), "a record that cannot be written is removed");
+        // A successor's takeover records its open after the latch is set: it must not put the record back without the mark.
+        s.record_open().unwrap();
+        assert!(std::fs::symlink_metadata(&path).is_err(), "a dropped record stays dropped");
     }
 
     /// Red under `mut_sync_claim_unfenced`: a sync that succeeds while another, which consumed the error, has not yet returned.

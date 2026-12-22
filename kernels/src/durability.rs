@@ -25,7 +25,8 @@
 //! truncates the WAL though its directory fsync failed), `mut_d7b_today` (a FLUSH ignores the directory changes still unsynced),
 //! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_failed_sync_forgotten` (a failed sync leaves no trace),
 //! `mut_restart_is_power_loss` (every open is taken for one after a power loss), `mut_restart_forgets_failed_sync` (a restart clears the latch),
-//! `mut_latched_open_rewrites_wal` (an open after a failed sync rewrites the WAL and so claims it).
+//! `mut_latched_open_rewrites_wal` (an open after a failed sync rewrites the WAL and so claims it), `mut_open_recorded_after_failed_sync` (the
+//! record a failed sync dropped is written again), `mut_unmarked_record_kept` (a record that could not be marked stays).
 
 use vstd::prelude::*;
 
@@ -418,6 +419,27 @@ pub fn open_trust(passive: bool, opened_this_boot: bool, sync_failed_this_boot: 
     } else {
         Trust::PageCache
     }
+}
+
+/// The boot record says "opened in this boot" only of a cache no sync has failed on: a record that lost its failed-sync mark
+/// ([`record_is_dropped`]) must not come back without it.
+/// Liveness partner (completeness): a cache with no failed sync records its open.
+pub fn record_open_due(latched: bool) -> (r: bool)
+    ensures
+        latched ==> !r,
+        !latched ==> r,
+{
+    !latched || cfg!(feature = "mut_open_recorded_after_failed_sync")
+}
+
+/// `written`: the failed-sync mark reached the disk. A record that does not hold it is removed, so the next open is [`Trust::DurableOnly`].
+/// The row's text: the record is dropped only for a failed sync it could not be marked with.
+/// Liveness partner (completeness): a written mark keeps the record.
+pub fn record_is_dropped(latched: bool, written: bool) -> (r: bool)
+    ensures
+        r == (latched && !written),
+{
+    latched && !written && !cfg!(feature = "mut_unmarked_record_kept")
 }
 
 /// What recovery found.
@@ -2129,6 +2151,15 @@ mod tests {
     }
 
     /// Red under `mut_latched_open_rewrites_wal`.
+    #[test]
+    fn a_record_that_lost_a_failed_sync_mark_is_dropped_and_not_written_again() {
+        assert!(record_is_dropped(true, false), "a failed sync that could not be marked");
+        assert!(!record_is_dropped(true, true));
+        assert!(!record_is_dropped(false, false));
+        assert!(record_open_due(false));
+        assert!(!record_open_due(true));
+    }
+
     #[test]
     fn an_open_after_a_failed_sync_claims_nothing_and_refuses_a_torn_record() {
         let failed = RecoverFacts { trust: Trust::PageCacheSyncFailed, ..rfacts() };

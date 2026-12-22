@@ -774,8 +774,8 @@ async fn serve_with_router_inner(
                 shutdown_timeout.as_secs()
             );
             warn!("{}", msg);
-            sync_left_behind(caches).await;
-            Err(anyhow::anyhow!(msg))
+            let left = sync_left_behind(caches).await;
+            Err(anyhow::anyhow!("{msg}{left}"))
         }
     };
 
@@ -790,20 +790,21 @@ async fn serve_with_router_inner(
 }
 
 /// A stop whose drain ran out of time: one local FLUSH of each export, so what the drain left survives a power cut too (a restart in this
-/// boot keeps it either way), and what is left, by name.
-async fn sync_left_behind(caches: Vec<(String, Arc<crate::block::write_cache::WriteCache<crate::block::state::Active>>)>) {
+/// boot keeps it either way). Returns what is left and whether it was synced, by export, for the error the stop ends with.
+async fn sync_left_behind(caches: Vec<(String, Arc<crate::block::write_cache::WriteCache<crate::block::state::Active>>)>) -> String {
     let flushes = caches.into_iter().map(|(name, cache)| async move {
-        let left = (cache.dirty_block_count(), cache.syncing_block_count());
+        let (dirty, syncing) = (cache.dirty_block_count(), cache.syncing_block_count());
         let flushed = crate::task::spawn_blocking_named("shutdown-flush", move || cache.flush()).await;
         match flushed {
-            Ok(Ok(())) if left == (0, 0) => {}
-            Ok(Ok(())) => warn!(export = %name, dirty = left.0, syncing = left.1, "left on local disk, synced"),
-            Ok(Err(e)) => tracing::error!(export = %name, dirty = left.0, syncing = left.1, error = %e, "left on local disk, NOT synced"),
-            Err(e) => tracing::error!(export = %name, dirty = left.0, syncing = left.1, error = %e, "left on local disk, NOT synced"),
+            Ok(Ok(())) if (dirty, syncing) == (0, 0) => String::new(),
+            Ok(Ok(())) => format!("; {name}: {dirty} dirty and {syncing} syncing blocks left on local disk, synced"),
+            Ok(Err(e)) => format!("; {name}: {dirty} dirty and {syncing} syncing blocks left on local disk, NOT synced: {e}"),
+            Err(e) => format!("; {name}: {dirty} dirty and {syncing} syncing blocks left on local disk, NOT synced: {e}"),
         }
     });
-    if let Err(elapsed) = tokio::time::timeout(std::time::Duration::from_secs(30), futures::future::join_all(flushes)).await {
-        tracing::error!(error = %elapsed, "the local flush of what the drain left did not finish in 30s");
+    match tokio::time::timeout(std::time::Duration::from_secs(30), futures::future::join_all(flushes)).await {
+        Ok(left) => left.concat(),
+        Err(elapsed) => format!("; the local flush of what the drain left did not finish in 30s: {elapsed}"),
     }
 }
 

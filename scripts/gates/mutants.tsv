@@ -306,6 +306,8 @@ mut_json_foreign_refusal_done	y	kernels	-
 mut_keep_omits_clock_skew	y	kernels	-
 mut_keymap_insert_drops	y	kernels	-
 mut_latched_open_rewrites_wal	y	kernels+glidefs:test_a_restart_after_a_failed_sync_claims_nothing	-
+mut_open_recorded_after_failed_sync	y	kernels+glidefs:a_failed_sync_is_recorded_for_the_next_open	-
+mut_unmarked_record_kept	y	kernels+glidefs:a_failed_sync_is_recorded_for_the_next_open	-
 mut_layer_blob_unfenced	-	glidefs:bug_repro_layer_and_blob_passes_stop_at_their_lease_expiry	-
 mut_layer_marker_kept_on_error_today	-	glidefs:test_a_failed_bless_releases_its_layer_markers	-
 mut_lease_always	y	glidefs:test_a_prefix_with_nothing_to_claim_gets_no_lease	-
