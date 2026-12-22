@@ -653,3 +653,59 @@ fn erofs_xattrs() {
         std::panic::resume_unwind(e);
     }
 }
+
+/// What the merge writes, read back by the real `fsck.erofs`: a lower symlink and a lower file a higher layer puts children under, and a
+/// hardlink behind the whiteout of its lower target. Needs erofs-utils; fails without it.
+#[test]
+fn erofs_merge_reads_back() {
+    use std::collections::BTreeMap;
+    use tar::EntryType as T;
+    fn layer(entries: &[(T, &str, &str)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for &(kind, path, arg) in entries {
+            let data: &[u8] = if kind == T::Regular { arg.as_bytes() } else { b"" };
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(if kind == T::Directory { 0o755 } else { 0o644 });
+            if matches!(kind, T::Link | T::Symlink) {
+                h.set_link_name_literal(arg).unwrap();
+            }
+            b.append_data(&mut h, path, data).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeMap<String, String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            let value = if kind.is_symlink() {
+                format!("l:{}", std::fs::read_link(&path).unwrap().display())
+            } else if kind.is_dir() {
+                walk(root, &path, out);
+                "d".to_string()
+            } else {
+                format!("f:{}", std::fs::read_to_string(&path).unwrap())
+            };
+            out.insert(path.strip_prefix(root).unwrap().display().to_string(), value);
+        }
+    }
+    let fsck = find_tool("fsck.erofs").expect("fsck.erofs (erofs-utils) is required");
+    let mut layers: Vec<_> = [
+        layer(&[(T::Directory, "e/", ""), (T::Regular, "e/x", "0"), (T::Symlink, "d", "/e"), (T::Regular, "f", "0"), (T::Regular, "a", "A")]),
+        layer(&[(T::Regular, "d/new", "1"), (T::Regular, "f/new", "2"), (T::Regular, ".wh.a", ""), (T::Link, "b", "a")]),
+    ]
+    .into_iter()
+    .map(Cursor::new)
+    .collect();
+    let img = convert_oci_layers_to_erofs(&mut layers, Cursor::new(Vec::new()), &ConvertOptions::default()).unwrap().into_inner();
+    let image = write_temp(&img);
+    let out = tempfile::tempdir().unwrap();
+    let root = out.path().join("root");
+    let run = Command::new(&fsck).arg(format!("--extract={}", root.display())).arg(image.path()).output().expect("run fsck.erofs");
+    assert!(run.status.success(), "fsck.erofs: {}", String::from_utf8_lossy(&run.stderr));
+    let mut got = BTreeMap::new();
+    walk(&root, &root, &mut got);
+    let want = [("b", "f:A"), ("d", "d"), ("d/new", "f:1"), ("e", "d"), ("e/x", "f:0"), ("f", "d"), ("f/new", "f:2")];
+    assert_eq!(got, want.iter().map(|&(p, v)| (p.to_string(), v.to_string())).collect());
+}
