@@ -85,6 +85,7 @@ mut_head_deleted_before_inc_tomb = []
 mut_purge_absent_creates_head = []
 # A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
 mut_fast_path_with_cut_hw = []
+mut_marker_before_any_cut = []
 # A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
 mut_purge_plan_ignores_inc = []
 # A held head's version is dropped at admission: `a_held_head_is_deleted_at_the_version_held`.

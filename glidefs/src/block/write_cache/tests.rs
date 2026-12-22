@@ -6334,7 +6334,7 @@ async fn test_close_owner_sweeps_closed_markers_under_the_flush_lock() {
     let inner = Arc::clone(&cache.inner);
     assert!(probe.held.set(Box::new(move || inner.flush_lock.try_lock().is_err())).is_ok());
 
-    cache.close_owner(&content_store, "cap-a").await.unwrap();
+    cache.close_owner(&content_store, &volume_manifest, "cap-a").await.unwrap();
     assert_eq!(probe.deletes_held.load(O::SeqCst), 1, "the closed marker is swept while flush_lock is held");
     assert_eq!(probe.deletes_unheld.load(O::SeqCst), 0, "and never after it is released");
 }
