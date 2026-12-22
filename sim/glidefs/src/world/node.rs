@@ -17,8 +17,10 @@
 //! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
 //! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
 //! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
-//! * ublk devices, which this build has no driver for. A handoff recovers none, and a request the kernel would queue across the cutover and give
-//!   to the successor ends here without an answer.
+//! * ublk devices, which this build has no driver for. What the kernel does with one in a handoff is done here ([`Node::io`]): a request the guest
+//!   has sent and no daemon has answered is given to the successor, once, as `UBLK_F_USER_RECOVERY_REISSUE` (`block/ublk/device.rs`) and a
+//!   reconfigured NBD device (`block/nbd/mod.rs`) give it. A request sent between the two daemons waits. A daemon that crashes or stops takes its
+//!   guests' requests with it here, though a kernel would hold those for the next one too.
 //!
 //! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
 //! answer a slot the caller watches.
@@ -41,12 +43,12 @@ use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCac
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request};
 use simos::{Disk, resume, stall};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -105,6 +107,8 @@ pub struct Node {
     machine: Mutex<Machine>,
     disk: Disk,
     flips: Mutex<tail::Flips>,
+    /// Which of the names this node has gone by it goes by now: instd keeps it beside its own state, not in the cache.
+    holder: AtomicU32,
 }
 
 #[derive(Default)]
@@ -133,6 +137,10 @@ struct Process {
     parent: Option<simos::Proc>,
     /// Stopping: it takes no more requests.
     stopping: AtomicBool,
+    /// A successor serves in its place: its devices go on, with what they have not had answered.
+    handed: AtomicBool,
+    /// The guest requests sent to it and not answered. Locked around no hooked call.
+    guests: Mutex<BTreeSet<StepId>>,
     /// Its ends of sockets, kept so that they close when it dies, as the kernel closes them.
     socks: Mutex<Vec<OwnedFd>>,
 }
@@ -301,7 +309,7 @@ impl Node {
     pub fn new(id: NodeId, dir: PathBuf, setup: Setup, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
         let disk = Disk::mount(&dir);
-        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk, flips: Mutex::default() })
+        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk, flips: Mutex::default(), holder: AtomicU32::new(1) })
     }
 
     fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
@@ -348,6 +356,8 @@ impl Node {
             up: AtomicBool::new(false),
             parent,
             stopping: AtomicBool::new(false),
+            handed: AtomicBool::new(false),
+            guests: Mutex::default(),
             socks: Mutex::default(),
         });
         m.procs.push(Arc::clone(&p));
@@ -382,6 +392,13 @@ impl Node {
             m.procs.remove(i);
         }
         simos::kill(p.proc);
+        // Before `Down`, so that the rules know these requests did not die with it.
+        if p.handed.load(Ordering::Relaxed)
+            && let Some(on) = self.successor(p).map(|s| s.boot)
+        {
+            let guests = p.guests.lock().expect("no thread dies holding a process's requests").clone();
+            guests.into_iter().for_each(|step| self.history.push(What::Reissued { step, on }));
+        }
         self.gone(p, DiskLeft::Whole);
         if let Some(after) = restart {
             std::thread::sleep(after);
@@ -399,6 +416,17 @@ impl Node {
         p.bell.die();
         // Its channel and bell stay: a dropped sender would wake threads that are dead.
         std::mem::forget(Arc::clone(p));
+    }
+
+    /// The daemon started to take over from `p`, while it lives.
+    fn successor(&self, p: &Process) -> Option<Arc<Process>> {
+        self.machine().procs.iter().find(|s| s.parent == Some(p.proc)).cloned()
+    }
+
+    /// Whether the only daemon there is is a successor that does not serve yet.
+    pub fn succeeding(&self) -> bool {
+        let m = self.machine();
+        !m.procs.is_empty() && m.procs.iter().all(|p| p.parent.is_some() && !p.up.load(Ordering::Relaxed))
     }
 
     /// The successor of a handoff dies on its own. Whether there was one that did not yet serve.
@@ -460,6 +488,15 @@ impl Node {
         for vol in lost {
             self.history.push(What::LostTail { node: self.id, vol });
         }
+    }
+
+    /// The disk instd keeps its name on is gone too.
+    pub fn new_holder(&self) {
+        self.holder.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn holder(&self) -> u32 {
+        self.holder.load(Ordering::Relaxed)
     }
 
     /// How often the machine has restarted. A daemon that restarts alone leaves it, and the guests run on.
@@ -722,6 +759,7 @@ impl Node {
             Ok(HandoffOutcome::NotServed { .. }) => Some(RESTART_AFTER),
             _ => return,
         };
+        me.handed.store(restart.is_none(), Ordering::Relaxed);
         // The signal loop has ended: a `SIGTERM` that waited for this handoff finds no one to take it.
         me.stopping.store(true, Ordering::Relaxed);
         drop(me.jobs.send(Order::Exit { restart }));
@@ -734,6 +772,14 @@ impl Node {
         F: Future<Output = Option<T>> + Send + 'static,
     {
         let p = self.serving().ok_or(Lost::Died)?;
+        self.call_on(&p, within, f)
+    }
+
+    fn call_on<T, F>(&self, p: &Process, within: Duration, f: impl FnOnce(Arc<Daemon>) -> F + Send + 'static) -> Result<T, Lost>
+    where
+        T: Send + 'static,
+        F: Future<Output = Option<T>> + Send + 'static,
+    {
         let slot = Arc::new(Mutex::new(None));
         let (theirs, bell) = (Arc::clone(&slot), Arc::clone(&p.bell));
         let job: Job = Box::new(move |d| {
@@ -774,18 +820,37 @@ impl Node {
         }
     }
 
-    /// Guest I/O, by the path the story chose. `None`: the volume is not attached here.
+    /// Guest I/O, by the path the story chose. `None`: the volume is not attached here. A request a handoff's predecessor did not answer goes
+    /// to the successor.
     pub fn io(&self, vol: Vol, step: StepId, io: Io, within: Duration) -> Option<IoReply> {
-        let answer = self.call(within, move |d| async move {
-            Some(match d.handler(&name(vol)).await {
-                Some(h) => Some(d.transport.io(h, step, io).await),
-                None => None,
-            })
-        });
-        match answer {
-            Ok(a) => a.map(IoReply::Answered),
-            Err(Lost::Died) => Some(IoReply::Died),
-            Err(Lost::TimedOut) => Some(IoReply::TimedOut),
+        let Some(mut p) = self.serving() else { return Some(IoReply::Died) };
+        loop {
+            let requests = |p: &Process, sent: bool| {
+                let mut guests = p.guests.lock().expect("no thread dies holding a process's requests");
+                if sent { guests.insert(step) } else { guests.remove(&step) }
+            };
+            requests(&p, true);
+            let answer = self.call_on(&p, within, move |d| async move {
+                Some(match d.handler(&name(vol)).await {
+                    Some(h) => Some(d.transport.io(h, step, io).await),
+                    None => None,
+                })
+            });
+            requests(&p, false);
+            return match answer {
+                Ok(a) => a.map(IoReply::Answered),
+                Err(Lost::TimedOut) => Some(IoReply::TimedOut),
+                Err(Lost::Died) if p.handed.load(Ordering::Relaxed) => {
+                    // The device holds it until the successor serves; one that dies first takes it along.
+                    let Some(next) = self.successor(&p) else { return Some(IoReply::Died) };
+                    if next.bell.wait(within, || next.up.load(Ordering::Relaxed).then_some(())).is_err() {
+                        return Some(IoReply::Died);
+                    }
+                    p = next;
+                    continue;
+                }
+                Err(Lost::Died) => Some(IoReply::Died),
+            };
         }
     }
 

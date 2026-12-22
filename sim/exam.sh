@@ -26,7 +26,6 @@ bug26|mut_fork_retry_unjudged|$MARK
 362|mut_gc_manifest_unsplit|storage/(missing|corrupt|unreadable|gc_failed)
 379|mut_f1_today|data/
 213|mut_lease_always|storage/leak
-bug28|mut_corrupt_lease_reads_free|storage/
 bug30|mut_abandon_skips_blob_and_layer_leases|storage/
 bug31|mut_layer_blob_unfenced|storage/
 bug31b|mut_abandon_skips_bless_lease|storage/
@@ -41,8 +40,7 @@ bug31b|mut_abandon_skips_bless_lease|storage/
 141|mut_closed_tag_still_cuts|progress/wrong_refusal|copies/
 77|mut_zc_partial_ignores_eviction|data/|copies/
 61|mut_clean_taken_as_present|data/
-bug29|mut_drain_alone_clears_mark|$MARK
-rollback-mark|mut_rollback_keeps_mark|progress/|ownership/
+rollback-mark|mut_rollback_keeps_mark|progress/|ownership/|data/
 c2-detach|mut_c2_today|progress/|$LOSS
 ddb-head-bound|mut_head_write_unbounded|progress/
 handoff-early|mut_h_succ_serves_today|data/

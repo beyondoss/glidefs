@@ -151,6 +151,20 @@ pub enum Control {
     Promote { nth: u8, base: u8 },
     Resize { grow_pages: u32 },
     Purge,
+    /// instd dies for good, or its row is deleted: what it has unanswered on the volume (a create, a cut, a detach, a purge) is never asked again.
+    GiveUp,
+    /// The network keeps the `nth` request (0: the next) sent about the volume from here on: its caller hears nothing of it.
+    Hold {
+        nth: u8,
+    },
+    /// The network delivers the oldest request it keeps about the volume, late; with none kept, the one sent `back` requests before the newest,
+    /// a second time.
+    Deliver {
+        back: u8,
+        /// Not now, but as the caller's next request about the volume leaves: the two are in flight together.
+        #[serde(default)]
+        with_next: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,7 +182,13 @@ pub enum Fault {
     /// The machine dies: unsynced bytes may be gone.
     PowerLoss { node: NodeId, down_ms: u32 },
     /// The machine is replaced by one with an empty disk.
-    LoseDisk { node: NodeId, down_ms: u32 },
+    LoseDisk {
+        node: NodeId,
+        down_ms: u32,
+        /// Only the cache's disk is lost: instd's state is on another, so the node names itself as before (`holder=`).
+        #[serde(default)]
+        keeps_holder: bool,
+    },
     /// Every thread of the node stops and later goes on, unaware.
     Stall { node: NodeId, for_ms: u32 },
     /// A new daemon takes over from the running one.

@@ -2,6 +2,7 @@
 mod content;
 mod copies;
 mod data;
+mod owners;
 mod ownership;
 pub(crate) mod progress;
 mod storage;
@@ -37,7 +38,12 @@ pub trait Rule {
 }
 
 pub fn rules() -> Vec<Box<dyn Rule>> {
-    vec![Box::new(data::Data::default()), Box::new(storage::Storage::default()), Box::new(progress::Progress::default())]
+    vec![
+        Box::new(data::Data::default()),
+        Box::new(owners::Owners::default()),
+        Box::new(storage::Storage::default()),
+        Box::new(progress::Progress::default()),
+    ]
 }
 
 /// The first broken promise, with every rule over the whole history.

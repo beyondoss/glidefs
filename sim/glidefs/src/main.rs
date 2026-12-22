@@ -328,6 +328,12 @@ fn control_text(op: Control) -> String {
         Control::Promote { nth, base } => format!("promote snapshot {nth} to base {base}"),
         Control::Resize { grow_pages } => format!("grow by {grow_pages} pages"),
         Control::Purge => "purge".into(),
+        Control::GiveUp => "the caller gives up".into(),
+        Control::Hold { nth } => format!("the network keeps a request ({nth} go first)"),
+        Control::Deliver { back, with_next } => {
+            let when = if with_next { " with the next one" } else { "" };
+            format!("the network delivers a request again ({back} back){when}")
+        }
     }
 }
 
@@ -340,7 +346,10 @@ fn fault_text(fault: Fault, nodes: NodeId) -> String {
     match fault {
         Fault::Kill { node, down_ms } => format!("kill {}, down {down_ms} ms", party(node, nodes)),
         Fault::PowerLoss { node, down_ms } => format!("power loss on node{node}, down {down_ms} ms"),
-        Fault::LoseDisk { node, down_ms } => format!("node{node} is replaced with an empty disk, down {down_ms} ms"),
+        Fault::LoseDisk { node, down_ms, keeps_holder } => {
+            let name = if keeps_holder { ", under the name it had" } else { "" };
+            format!("node{node} is replaced with an empty disk{name}, down {down_ms} ms")
+        }
         Fault::Stall { node, for_ms } => format!("stall node{node} for {for_ms} ms"),
         Fault::Handoff { node } => format!("hand off to a new daemon on node{node}"),
         Fault::Stop { node } => format!("SIGTERM to node{node}"),
@@ -453,6 +462,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                     Answer::Refused { status, code } => format!("refused {status} {code}"),
                     Answer::IoError(e) => format!("I/O error: {e}"),
                     Answer::TimedOut => "no answer by the deadline".into(),
+                    Answer::Listed(seqs) => format!("ok, listing sequences {seqs:?}"),
                 };
                 line(on, vol, Some(*step), format!("  -> {answer}   ({what})"))
             }
@@ -479,6 +489,10 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Said { step, text, .. } => line("", None, Some(*step), format!("said: {text}")),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
+            What::Late { step, call } => line("", None, Some(*step), format!("call {call}: the network delivers it late or again")),
+            What::Owner { step, call, cut } => line("", None, Some(*step), format!("call {call}: the owner tag of step {cut}'s cut")),
+            What::GaveUp { step, vol } => line("", Some(*vol), Some(*step), "the caller gives up on what is unfinished".into()),
+            What::Reissued { step, on } => line("", None, Some(*step), format!("the device gives it to {on:?}")),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {
                 let disk = match disk {

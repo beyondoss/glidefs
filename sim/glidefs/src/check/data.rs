@@ -5,6 +5,8 @@
 //! * A `Control` call's `request` says what an `Ok` means; `op` says only which step made it (a fork's source, a promote's base).
 //! * In a `Fork`'s source, a snapshot's ordinal counts from 0 the source's distinct sequences answered to the `Snapshot` steps (a fork's own cut
 //!   is not one of them), as the control plane does.
+//! * A call named by `Late` is one the network delivers late or twice. It is judged from when it is delivered, and it is held to what the
+//!   request itself is promised, never to what a caller would do with its answer.
 //! * `Down` precedes everything of the node's next boot, and says `Nothing` when that boot's disk is empty.
 //!
 //! GlideFS does not check the local copy of a data block when it reads it: the drive's error correction covers it, as for ext4 or xfs. So one kind of
@@ -35,6 +37,10 @@ struct Volume {
     returned: bool,
     pages: BTreeMap<u32, Content>,
     origin: Option<Rc<Cut>>,
+    /// When the life under this name began: what was asked before it was asked of an earlier one.
+    born: Time,
+    /// The steps whose rollback was answered Ok.
+    rolled: BTreeSet<StepId>,
     /// The fork that may have made it, while none is answered Ok.
     forking: Option<Forking>,
     snapshots: Vec<(u64, Rc<Cut>)>,
@@ -95,7 +101,7 @@ struct Excuses {
 /// `reign`: [`Owner::reign`] when it was sent.
 enum Call {
     Io { vol: Vol, on: Boot, disk: Disk, io: Io, at: Time, reign: u32 },
-    Control { vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32 },
+    Control { vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32, late: bool },
 }
 
 #[derive(Default)]
@@ -114,6 +120,14 @@ pub struct Data {
     written: BTreeMap<Page, Vec<(Vol, Time)>>,
     /// The steps of a replaced holder: the caller never learns what they cut.
     stale: BTreeSet<StepId>,
+    /// The calls the network delivers late or twice.
+    late: BTreeSet<(StepId, u32)>,
+    /// The attaches and creates answered Ok, by the process that answered and the token.
+    opened: BTreeSet<(Boot, Vol, Token)>,
+    /// When a purge of each name was last answered Ok, until a create is sent again.
+    purged: BTreeMap<Vol, Time>,
+    /// Attaches delivered after that: there is nothing to attach (`ARCHITECTURE.md`, an attach never creates).
+    of_nothing: BTreeSet<(StepId, u32)>,
     epochs: BTreeMap<NodeId, u32>,
     hits: Vec<Hit>,
     /// Each node's newest boot that came up, and the newest that died: a handoff's successor is up before its predecessor is gone.
@@ -145,13 +159,32 @@ impl Rule for Data {
         match &event.what {
             What::Io { step, vol, on, io } => self.io(*step, *vol, *on, *io),
             What::Control { step, call, vol, on, op, request, token } => self.control((*step, *call), *vol, *on, *op, *request, *token),
+            What::Late { step, call } => {
+                self.late.insert((*step, *call));
+            }
+            // The device gave the request to the successor: it has not died with the daemon it was first sent to.
+            What::Reissued { step, on } => {
+                if let Some(Call::Io { on: sent_to, .. }) = self.calls.get_mut(&(*step, 0)) {
+                    *sent_to = *on;
+                }
+            }
+            What::Answer { step, call, answer } if self.of_nothing.remove(&(*step, *call)) => {
+                self.calls.remove(&(*step, *call));
+                if matches!(answer, Answer::Ok) {
+                    return Err(broken(
+                        "data",
+                        "attached_a_purged_volume",
+                        format!("step {step}: an attach delivered after its volume was purged was answered Ok"),
+                    ));
+                }
+            }
             What::Answer { step, call, answer } => match self.calls.remove(&(*step, *call)) {
                 // The machine that was asked is gone with its disk: its last words prove nothing of the one in its place, and the request stays one without an answer.
                 Some(Call::Io { on, disk, .. }) if disk != self.disk(on.node) => {}
                 None if self.blessing.contains_key(step) => self.blessed(*step, answer)?,
                 Some(Call::Io { vol, on, io, at, reign, .. }) => self.io_answered(*step, vol, on, io, at, reign, answer)?,
-                Some(Call::Control { vol, on, op, request, token, at, reign }) => {
-                    self.control_answered((*step, *call), vol, on, op, request, token, at, reign, answer)?
+                Some(Call::Control { vol, on, op, request, token, at, reign, late }) => {
+                    self.control_answered((*step, *call), vol, on, op, request, token, at, reign, late, answer)?
                 }
                 None => {}
             },
@@ -360,15 +393,23 @@ impl Data {
 
     fn control(&mut self, key: (StepId, u32), vol: Vol, on: Boot, op: Control, request: Request, token: Token) {
         let (now, disk) = (self.now, self.disk(on.node));
-        let at = match self.first.iter().find(|(step, r, _)| *step == key.0 && *r == request) {
+        let late = self.late.contains(&key);
+        let first = match self.first.iter().find(|(step, r, _)| *step == key.0 && *r == request) {
             Some((_, _, at)) => *at,
             None => {
                 self.first.push((key.0, request, now));
                 now
             }
         };
+        // A retry may be answered with the first try's work. A late delivery does its own, now.
+        let at = if late { now } else { first };
+        match request {
+            Request::Create => drop(self.purged.remove(&vol)),
+            Request::Attach if late && self.purged.contains_key(&vol) => drop(self.of_nothing.insert(key)),
+            _ => {}
+        }
         if request == Request::Create {
-            let v = self.volumes.entry(vol).or_default();
+            let v = self.volumes.entry(vol).or_insert_with(|| Volume { born: now, ..Volume::default() });
             match op {
                 Control::Fork { from, .. } if v.owner.holder.is_none() => {
                     v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), purged: false, or_blank: false }).open += 1;
@@ -383,7 +424,13 @@ impl Data {
             let copy = Rc::clone(&copy.1);
             self.promoting.insert(key, (base, copy));
         }
-        let Some(v) = self.volumes.get_mut(&vol) else { return };
+        let Some(v) = self.volumes.get_mut(&vol) else {
+            // Kept for its answer: see `of_nothing`.
+            if self.of_nothing.contains(&key) {
+                self.calls.insert(key, Call::Control { vol, on, op, request, token, at, reign: 0, late });
+            }
+            return;
+        };
         let ask = match request {
             Request::Attach if matches!(op, Control::Resize { .. }) => Some(Ask::Resize(disk)),
             Request::Create | Request::Attach => Some(Ask::Attach(disk)),
@@ -391,6 +438,10 @@ impl Data {
             _ => None,
         };
         v.owner.asked(token);
+        // A purge delivered to an earlier life of the name, and a rollback that already happened, change nothing whatever they answer.
+        if late && (request == Request::Purge && first < v.born || request == Request::Rollback && v.rolled.contains(&key.0)) {
+            return;
+        }
         if let Some(ask) = ask {
             v.owner.mark.send(key, on.node, ask);
         }
@@ -398,11 +449,11 @@ impl Data {
             v.owner.send_rollback(key, on.node);
         }
         let reign = v.owner.reign;
-        self.calls.insert(key, Call::Control { vol, on, op, request, token, at, reign });
+        self.calls.insert(key, Call::Control { vol, on, op, request, token, at, reign, late });
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn control_answered(&mut self, key: Key, vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32, answer: &Answer) -> Result<(), Violation> {
+    fn control_answered(&mut self, key: Key, vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32, late: bool, answer: &Answer) -> Result<(), Violation> {
         let (now, disk) = (self.now, self.disk(on.node));
         let step = key.0;
         // A base is what a promote answered Ok stored there: a promote of anything else is refused (`BaseConflict`), so the first Ok says it.
@@ -413,7 +464,7 @@ impl Data {
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
-        if !matches!(answer, Answer::Ok | Answer::Snapshot(_) | Answer::Dropped(_)) {
+        if !matches!(answer, Answer::Ok | Answer::Snapshot(_) | Answer::Listed(_) | Answer::Dropped(_)) {
             // A refusal below 500 did nothing; anything else may have.
             if let (Request::Create, Control::Fork { .. }, Answer::Refused { status: ..500, .. }, Some(f)) = (request, op, answer, &mut v.forking) {
                 f.open = f.open.saturating_sub(1);
@@ -443,7 +494,7 @@ impl Data {
             let text = format!("step {step}: node {} dropped unpublished writes of volume {vol}, which nobody took from it; {}", on.node, story(v));
             return Err(broken("ownership", "owner_dropped_writes", text));
         }
-        if op == Control::RollbackLate && request == Request::Rollback && v.returned {
+        if (op == Control::RollbackLate || late) && request == Request::Rollback && v.returned {
             let text = format!("step {step}: the rollback a refusal named was accepted after its writer crashed, came back and acknowledged a write to volume {vol}; {}", story(v));
             return Err(broken("ownership", "rolled_back_a_returned_writer", text));
         }
@@ -461,6 +512,21 @@ impl Data {
         let here = v.owner.holds(on.node) && v.owner.reign == reign;
         match request {
             Request::Create | Request::Attach => {
+                // A process that serves the volume answers the same attach again from what it holds, reading nothing from the store (`ARCHITECTURE.md`,
+                // "Restamp"), so a repeat claims nothing: the holder is whoever it was.
+                if !self.opened.insert((on, vol, token)) && late {
+                    return Ok(());
+                }
+                // The fence: a token older than the one a newer attach was answered with is refused (`ARCHITECTURE.md`, "Fork from Snapshot" and
+                // the head's `attach`: seizes above, adopts equal, refuses below).
+                if v.owner.below_the_fence(token, at) {
+                    let text = format!(
+                        "step {step}: node {} answered {request:?} of volume {vol} Ok with {token:?}, after a newer token had attached; {}",
+                        on.node,
+                        story(v)
+                    );
+                    return Err(broken("ownership", "attached_below_the_fence", text));
+                }
                 let Ok(served) = v.owner.attached(key, disk, token, now) else {
                     let text = format!("step {step}: volume {vol} was opened on node {} while its writer's cache was elsewhere or lost; {}", on.node, story(v));
                     return Err(broken("ownership", "served_a_lost_cache", text));
@@ -488,6 +554,7 @@ impl Data {
                 }
                 if let (Control::Snapshot, Answer::Snapshot(seq)) = (op, answer)
                     && !self.stale.contains(&step)
+                    && !late
                     && !v.snapshots.iter().any(|(s, _)| s == seq)
                 {
                     let (seq, rot) = (*seq, self.uploaded(vol));
@@ -496,8 +563,12 @@ impl Data {
                     v.snapshots.push((seq, copy));
                 }
             }
-            Request::Rollback => v.owner.rolled_back(key),
+            Request::Rollback => {
+                v.rolled.insert(step);
+                v.owner.rolled_back(key);
+            }
             Request::Purge => {
+                self.purged.insert(vol, self.now);
                 self.keep(vol);
                 self.volumes.remove(&vol);
                 self.hits.retain(|h| h.vol != vol);
@@ -641,6 +712,13 @@ impl Data {
         *died = (*died).max(boot.boot);
         let (now, disk) = (self.now, self.disk(boot.node));
         let held: Vec<Vol> = self.volumes.iter().filter(|(_, v)| v.owner.holder == Some(disk)).map(|(vol, _)| *vol).collect();
+        // What a handoff's device gave to a later boot is still that boot's to answer.
+        let carried: BTreeSet<StepId> = self
+            .calls
+            .iter()
+            .filter(|(_, c)| matches!(c, Call::Io { on, .. } if on.node == boot.node && on.boot > boot.boot))
+            .map(|((step, _), _)| *step)
+            .collect();
         let unrecorded = self.excuses.get(&boot.node).is_some_and(|e| e.failed_syncs > 0) && !self.latched.contains(&boot);
         self.volumes.values_mut().for_each(|v| v.owner.mark.ended(boot.node));
         for vol in held {
@@ -653,7 +731,7 @@ impl Data {
             match left {
                 DiskLeft::Nothing => {}
                 _ if loose => v.pages.values_mut().for_each(|p| p.crash(now, left == DiskLeft::SyncedAtLeast)),
-                _ => v.pages.values_mut().for_each(|p| p.kill(now, unrecorded)),
+                _ => v.pages.values_mut().for_each(|p| p.kill(now, unrecorded, &carried)),
             }
         }
         if left != DiskLeft::Whole {
