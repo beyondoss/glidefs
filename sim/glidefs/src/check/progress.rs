@@ -150,6 +150,8 @@ struct State {
     /// The newest token each node was sent in a `PUT`.
     sent: BTreeMap<NodeId, Token>,
     top: Token,
+    /// The newest token of an attach that was not answered Ok: it may have seized the head all the same.
+    unproven: Token,
     /// The nodes whose cache the head's writer mark may name, and whether that disk was lost.
     mark: BTreeSet<NodeId>,
     lost: bool,
@@ -225,6 +227,7 @@ impl State {
         if attaches(c.request) {
             self.mark.insert(c.on.node);
             self.may_hold.insert(c.on.node);
+            self.unproven = self.unproven.max(c.token);
         }
         match (c.request, c.op) {
             (Request::Create, op) => {
@@ -467,6 +470,9 @@ impl Progress {
         }
         match (c.request, c.op) {
             (Request::Create | Request::Attach, op) => {
+                if c.token >= v.unproven {
+                    v.unproven = Token::default();
+                }
                 if c.token >= v.top {
                     v.mark = BTreeSet::from([c.on.node]);
                     v.lost = false;
@@ -480,7 +486,9 @@ impl Progress {
             (Request::Detach, _) => {
                 v.may_hold.remove(&c.on.node);
                 // `c.superseded`: the node may have been sent a newer attach since, which this answer is not about.
-                if !latched && !c.superseded && !v.superseded(c.on.node) {
+                // A clear passes only a writer at least at the head's token (`HeadHandle::clear_mark`), and an attach that failed may have
+                // raised the head past it.
+                if !latched && v.unproven <= c.token && !c.superseded && !v.superseded(c.on.node) {
                     v.mark.clear();
                     v.lost = false;
                 }
@@ -1123,6 +1131,21 @@ mod tests {
         };
         assert_eq!(takeover(true), None);
         assert_eq!(takeover(false).as_deref(), Some("wrong_refusal"), "it drained, and cleared the mark");
+    }
+
+    #[test]
+    fn a_detach_below_a_failed_attachs_token_may_leave_the_mark() {
+        let takeover = |failed: bool| {
+            let mut h = made();
+            if failed {
+                h.fault(LINK_DOWN).call(N0, 0, attach_on(0).0, Request::Attach, 2).answer(0, server_error("unnamed")).wait(100);
+            }
+            h.call(N0, 0, DETACH.0, DETACH.1, 1).ok();
+            h.call(N1, 0, attach_on(1).0, Request::Attach, 3).refused(409, "cache_lost");
+            h.judge()
+        };
+        assert_eq!(takeover(true), None);
+        assert_eq!(takeover(false).as_deref(), Some("wrong_refusal"), "it was cleared");
     }
 
     #[test]
