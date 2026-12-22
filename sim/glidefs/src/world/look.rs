@@ -6,7 +6,7 @@
 //! All of it goes through the caller and the guest as a plan's steps do, with step ids after the plan's, so the rules need no case for it.
 use super::{DEADLINE, World, gc};
 use crate::history::{DiskLeft, PAGE};
-use crate::plan::{Act, Control, Fill, Io, NodeId, Plan, Source, Step, StepId, Vol};
+use crate::plan::{Act, Control, Fill, Io, NodeId, Plan, Source, Step, StepId, VOLUME_PAGES, Vol};
 use glidefs::config::NbdConfig;
 use std::collections::BTreeSet;
 
@@ -70,7 +70,8 @@ impl<'a> Look<'a> {
         let mut worked = BTreeSet::new();
         for vol in self.world.control.live() {
             let Some(node) = self.world.control.attached(vol) else { continue };
-            let Some(size) = self.size(node, vol) else { continue };
+            // An export no daemon serves has no size, and its guest still calls.
+            let size = self.size(node, vol).unwrap_or(VOLUME_PAGES);
             let wrote = written(self.plan, &[vol]);
             self.work(node, vol, &wrote, size);
             self.read(node, vol, &wrote, size);

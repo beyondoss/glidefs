@@ -365,7 +365,11 @@ impl Seen {
                     self.hit("replies damaged");
                 }
             }
-            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } => {}
+            // A node that dies first restarts for that, not because it was handed over.
+            Fault::Kill { node, .. } | Fault::PowerLoss { node, .. } | Fault::LoseDisk { node, .. } => {
+                self.handoff.remove(&node);
+            }
+            Fault::KillSuccessor { .. } => {}
         }
     }
 

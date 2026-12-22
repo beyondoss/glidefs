@@ -102,6 +102,7 @@ impl Rule for Data {
                 self.stale.insert(*step);
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
+            What::Fault { step, fault: Fault::Stop { node } } => self.stopping(*step, *node),
             What::Fault { fault: Fault::FlipBits { .. }, .. } => self.flipped = true,
             _ => {}
         }
@@ -406,6 +407,15 @@ impl Data {
             Source::Base(base) => Some(Rc::clone(&self.bases[&base])),
         }?;
         Some(if or_blank { copy.or_blank() } else { copy })
+    }
+
+    /// A stopping daemon drains, and clears the writer mark of what it drained clean (`block/router.rs`, `close_export`): a call that is never
+    /// answered, so either mark may be left.
+    fn stopping(&mut self, step: StepId, node: NodeId) {
+        let disk = self.disk(node);
+        for v in self.volumes.values_mut() {
+            v.owner.mark.send((step, u32::MAX), node, Ask::Release(disk));
+        }
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {
