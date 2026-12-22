@@ -749,7 +749,8 @@ fn machine_facts() -> String {
     let (pid, cpus, free_pages) = unsafe { (libc::getpid(), libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_AVPHYS_PAGES)) };
     assert_eq!((std::process::id(), pid, cpus, free_pages), (100_000, 100_000, 4, 1 << 22));
     for path in ["/proc/meminfo", "/sys/fs/cgroup/cpu.max", "/dev/urandom", "/dev/shm"] {
-        let error = std::fs::read(path).expect_err(path);
+        // Opened and not read: a device can be read without end.
+        let error = std::fs::File::open(path).expect_err(path);
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path}");
         assert_eq!(std::fs::metadata(path).expect_err(path).kind(), std::io::ErrorKind::NotFound, "{path}");
     }

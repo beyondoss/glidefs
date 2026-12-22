@@ -197,7 +197,7 @@ unsafe extern "C" fn pthread_create(out: *mut pthread_t, attr: *const pthread_at
         // Where the closure lies on the heap, and the new stack.
         c.saw(arg as u64);
         // SAFETY: written by a successful create.
-        c.saw(unsafe { *out } as u64);
+        c.saw(unsafe { *out });
         // Where the closure to run lies on the heap: two runs whose allocations differ part here.
         door_of(c, format_args!("pthread_create {me} arg {arg:p}"));
         c.preempt(Event::Spawn, me as u64);
