@@ -265,22 +265,22 @@ pub struct WritesEnded {
 }
 
 #[cfg(not(feature = "mut_writes_ended_ignores_inflight"))]
-pub open spec fn writes_ended_spec(g: Gate, zc_busy: bool) -> bool {
-    g.phase is Closed && g.inflight == 0 && !zc_busy
+pub open spec fn writes_ended_spec(g: Gate) -> bool {
+    g.phase is Closed && g.inflight == 0
 }
 
 /// Mutation: a closed gate counts as ended with writes still running.
 #[cfg(feature = "mut_writes_ended_ignores_inflight")]
-pub open spec fn writes_ended_spec(g: Gate, zc_busy: bool) -> bool {
+pub open spec fn writes_ended_spec(g: Gate) -> bool {
     g.phase is Closed
 }
 
-/// `zc_busy` is whether a zero-copy write holds the data file's rotation gate, as for [`cut`].
-pub fn writes_ended(g: Gate, zc_busy: bool) -> (r: Option<WritesEnded>)
+/// `g` counts every write running: the caller adds a zero-copy write, which the data file's rotation gate counts, as for [`cut`].
+pub fn writes_ended(g: Gate) -> (r: Option<WritesEnded>)
     ensures
-        r is Some <==> writes_ended_spec(g, zc_busy),
+        r is Some <==> writes_ended_spec(g),
 {
-    if matches!(g.phase, Phase::Closed) && ((g.inflight == 0 && !zc_busy) || cfg!(feature = "mut_writes_ended_ignores_inflight")) {
+    if matches!(g.phase, Phase::Closed) && (g.inflight == 0 || cfg!(feature = "mut_writes_ended_ignores_inflight")) {
         Some(WritesEnded { sealed: () })
     } else {
         None
@@ -322,9 +322,9 @@ pub open spec fn run_ops(g: Gate, ops: Seq<GateOp>) -> Gate
 /// unfreeze and a successor's release included) admits a write again, and nothing is ever in flight.
 pub proof fn thm_no_write_is_admitted_after_the_writes_ended(g: Gate, ops: Seq<GateOp>)
     requires
-        writes_ended_spec(g, false),
+        writes_ended_spec(g),
     ensures
-        writes_ended_spec(run_ops(g, ops), false),
+        writes_ended_spec(run_ops(g, ops)),
         enter_spec(run_ops(g, ops)) is None,
     decreases ops.len(),
 {
@@ -350,7 +350,7 @@ pub proof fn lemma_a_closed_gate_whose_writes_complete_ends(g: Gate, exits: Seq<
         exits.len() == g.inflight,
         forall|i: int| 0 <= i < exits.len() ==> (#[trigger] exits[i]) is Exit,
     ensures
-        writes_ended_spec(run_ops(g, exits), false),
+        writes_ended_spec(run_ops(g, exits)),
     decreases exits.len(),
 {
     if exits.len() > 0 {

@@ -170,7 +170,8 @@ impl WriteGate {
 
     /// The proof that a closed gate has no write left running (`handoff_phase::writes_ended`), `zc_busy` as for [`Self::cut`].
     pub fn writes_ended(&self, zc_busy: bool) -> Option<WritesEnded> {
-        kernel::writes_ended(decode(self.word.load(Ordering::Acquire)), zc_busy)
+        let g = decode(self.word.load(Ordering::Acquire));
+        kernel::writes_ended(Gate { inflight: g.inflight + u64::from(zc_busy), ..g })
     }
 
     pub fn phase(&self) -> Phase {
