@@ -552,7 +552,7 @@ impl Progress {
 }
 
 fn done(a: &Answer) -> bool {
-    matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_))
+    matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_) | Answer::Dropped(_))
 }
 
 fn broken(kind: &str, text: String) -> Result<(), Violation> {

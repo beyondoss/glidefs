@@ -88,9 +88,9 @@ fn a_replaced_holder_that_still_owes_publishes_nothing() {
     assert_eq!((answers(&h, 5), answers(&h, 6), answers(&h, 7)), (vec![json!("Ok")], vec![json!("Ok")], pages(5)));
     assert!(refused(&answers(&h, 10)[0], "superseded"), "{:?}", answers(&h, 10));
     assert!(answers(&h, 11).iter().all(|a| a["Refused"].is_object()), "{:?}", answers(&h, 11));
-    // The detach: its drain is refused, the retaining delete keeps what it owes, and its guest is gone.
+    // The detach: its drain is refused, the retaining delete lets go and says that blocks were dropped, and its guest is gone.
     let detach = answers(&h, 12);
-    assert!(detach.iter().any(|a| refused(a, "superseded")) && detach.last().is_some_and(|a| a["Refused"].is_object()), "{detach:?}");
+    assert!(detach.iter().any(|a| refused(a, "superseded")) && detach.last().is_some_and(|a| a["Dropped"].as_u64() > Some(0)), "{detach:?}");
     assert!(h.iter().any(|e| e["what"]["Skipped"]["step"] == 13), "the guest wrote after its VM was stopped");
     assert_eq!(answers(&h, 14), pages(8));
 }

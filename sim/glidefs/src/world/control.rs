@@ -484,6 +484,7 @@ impl Control {
                         (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code })
                     }
                     Request::Snapshot => (Answer::Snapshot(v["sequence"].as_u64().expect("a snapshot has a sequence")), Got::Ok(v)),
+                    Request::Detach => (v["dropped_blocks"].as_u64().map_or(Answer::Ok, Answer::Dropped), Got::Ok(v)),
                     _ => (Answer::Ok, Got::Ok(v)),
                 }
             }

@@ -613,6 +613,13 @@ impl HandoffCoordinator {
                     // The successor's attach decides through the cache-loss verdict like every writer's: the head's mark is the predecessor's id, which
                     // this directory (the one the predecessor wrote) owns, so the verdict is `Replay` and the mark stays the directory's; a head that
                     // carries a mark this directory does not own refuses the takeover (the successor sends Abort and the predecessor revives).
+                    // Superseded before the handoff (another node attached since this node held it): nothing of it is reloaded or seized. It stays
+                    // fenced until a re-attach or a detach closes it, and the takeover goes on for the rest.
+                    Ok(Some(read)) if self.router.successor_superseded(&cache, *read.head())? => {
+                        cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                        tracing::warn!(export = %snap.name, "handoff: the export is superseded and stays fenced");
+                        continue;
+                    }
                     // A newer holder took the volume since it was adopted: nothing is seized. The store's manifest is loaded and the export is served
                     // fenced, as a restart of a superseded node serves it; the takeover goes on for the rest.
                     Ok(Some(read)) if adopt_seed(read.head().tok, snap.generation, snap.lease_revision) == Seed::Fenced => {
@@ -636,6 +643,12 @@ impl HandoffCoordinator {
                                     (Fetch::Failed, None)
                                 }
                             }
+                        }
+                        // The head was written between the read and the seize: nothing was seized; fenced until a re-attach judges it.
+                        Err(crate::block::write_cache::CacheError::HeadMoved) => {
+                            cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                            tracing::warn!(export = %snap.name, "handoff: another writer wrote the head; the export stays fenced");
+                            continue;
                         }
                         Err(e) => {
                             tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
