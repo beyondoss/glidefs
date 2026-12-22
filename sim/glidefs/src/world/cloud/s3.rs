@@ -88,6 +88,10 @@ impl Bucket {
         self.seq
     }
 
+    pub fn was_written(&self, key: &str) -> bool {
+        self.written.contains_key(key)
+    }
+
     fn write(&mut self, key: &str, data: Vec<u8>, etag: String, now: DateTime<Utc>) {
         self.seq += 1;
         self.written.insert(key.to_string(), self.seq);

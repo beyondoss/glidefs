@@ -245,13 +245,22 @@ pub async fn compact_chunk(
                     // S3 data could become the sole copy after GC deletes the
                     // original packs. The decompress+hash cost is acceptable
                     // since compaction is not latency-sensitive.
+                    // A damaged block drops the cached index of its pack, as on the read path.
+                    let damaged = || {
+                        crate::block::pack::DAMAGED_BLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        pack_index_cache.remove(pid);
+                    };
                     let decompressed = crate::block::block_map::decompress_block(&compressed)
-                        .map_err(|e| CacheError::DecompressFailed(format!(
-                            "compaction: chunk {} pack {} offset {}: {}",
-                            chunk_idx, pid, pack_offset, e
-                        )))?;
+                        .map_err(|e| {
+                            damaged();
+                            CacheError::DecompressFailed(format!(
+                                "compaction: chunk {} pack {} offset {}: {}",
+                                chunk_idx, pid, pack_offset, e
+                            ))
+                        })?;
                     let actual_hash = crate::block::block_map::blake3_128(&decompressed);
                     if !kernel::hash_matches(&hash.0, &actual_hash.0) {
+                        damaged();
                         return Err(CacheError::HashMismatch {
                             expected: format!("{:?}", hash),
                             actual: format!("{:?}", actual_hash),
@@ -290,8 +299,7 @@ pub async fn compact_chunk(
         .map(|e| u64::from(e.offset) + u64::from(e.comp_length))
         .max()
         .unwrap_or(0)
-        + (index_entries.len() as u64) * (crate::block::pack::PACK_INDEX_ENTRY_SIZE as u64)
-        + (crate::block::pack::TRAILER_SIZE as u64);
+        + crate::block::pack::pack_footer_len(index_entries.len()) as u64;
 
     // 5. Update manifest: replace N packs with 1, preserving concurrent appends
     // The result is named in memory only; the stored manifest names it once the caller syncs it, and names the old packs until then.

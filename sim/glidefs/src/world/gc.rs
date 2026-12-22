@@ -13,7 +13,7 @@ use super::World;
 use super::cloud::{Cloud, Link};
 use crate::history::{Answer, What};
 use crate::plan::StepId;
-use glidefs::fsck::{Depth, Finding};
+use glidefs::fsck::{Depth, Finding, Severity};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
@@ -128,7 +128,21 @@ fn truth<T>(f: impl Future<Output = T>) -> T {
 /// before it calls anything of it missing.
 fn fsck(cloud: &Arc<Cloud>) -> Vec<Finding> {
     let (objects, heads) = cloud.truth();
-    truth(glidefs::fsck::check(&objects, &heads, super::DB, Depth::Contents)).expect("the true store answers").findings
+    let mut findings = truth(glidefs::fsck::check(&objects, &heads, super::DB, Depth::Contents)).expect("the true store answers").findings;
+    // A snapshot delete that has not reached its index entry, after a collector took the snapshot and its tomb, reads to fsck as lost data: "the
+    // one leftover" of the repository's `ARCHITECTURE.md`, which the store alone cannot tell apart. The bucket can, since it saw the tomb, so the
+    // entry is what fsck called it while the tomb stood. A snapshot that was never tombed stays missing.
+    for f in &mut findings {
+        if f.severity == Severity::Missing && f.family == "snapshot" && f.via.starts_with("snapshot-index:") && tombed(cloud, &f.key) {
+            (f.severity, f.family) = (Severity::Unreachable, "snapshot-index".into());
+        }
+    }
+    findings
+}
+
+/// Whether the snapshot at `key`, or its whole incarnation, was ever tombed.
+fn tombed(cloud: &Cloud, key: &str) -> bool {
+    cloud.was_written(&format!("{key}.tomb")) || key.rsplit_once('/').is_some_and(|(inc, _)| cloud.was_written(&format!("{inc}.purged")))
 }
 
 /// A plan's collector step. `None`: the run was killed, and answers nobody.

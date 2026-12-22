@@ -2162,6 +2162,12 @@ where
                 for (result, c) in [("aborted", &ABORT_ABORTED), ("retried", &ABORT_RETRIED), ("abandoned", &ABORT_ABANDONED), ("unscheduled", &ABORT_UNSCHEDULED), ("shutdown_pending", &ABORT_SHUTDOWN_PENDING)] {
                     let _ = writeln!(output, "glidefs_multipart_abort_total{{result=\"{result}\"}} {}", c.load(Ordering::Relaxed));
                 }
+                use crate::block::pack::{DAMAGED_BLOCK, DAMAGED_PACK_INDEX};
+                let _ = writeln!(output, "# HELP glidefs_store_damaged_total Replies refused because their bytes are not what their writer wrote (a pack index: checksum, format or entries; a block: its hash), by object; a read healed by the second try counts too");
+                let _ = writeln!(output, "# TYPE glidefs_store_damaged_total counter");
+                for (object, c) in [("pack_index", &DAMAGED_PACK_INDEX), ("block", &DAMAGED_BLOCK)] {
+                    let _ = writeln!(output, "glidefs_store_damaged_total{{object=\"{object}\"}} {}", c.load(Ordering::Relaxed));
+                }
             }
             // S3 circuit breaker state (0=closed, 1=open, 2=half-open)
             {

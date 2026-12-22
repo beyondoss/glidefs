@@ -2,7 +2,7 @@
 //! off, stopped or full, and the last to end heals.
 use super::World;
 use crate::history::{DiskLeft, What};
-use crate::plan::{Fault, LinkFault, NodeId, StepId, Store};
+use crate::plan::{Fault, Heads, LinkFault, NodeId, READS_FAIL, StepId, Store};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -56,25 +56,40 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
             record();
             node.fail_syncs(u32::from(n));
         }
-        Fault::Stop { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => world.history.push(What::NotSimulated { step }),
+        Fault::Stop { .. } => world.history.push(What::NotSimulated { step }),
+        Fault::FailReads { node: id, n: count } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.fail_reads(u32::from(count));
+            world.later(READS_FAIL.as_millis().try_into().expect("seconds"), move |_| n.end_failing_reads());
+        }
+        Fault::FlipBits { node: id, n: count } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.flip_bits(u32::from(count));
+        }
         Fault::ClockSkew { node: id, ms } => {
             let Some(n) = node(id) else { return skipped() };
             record();
             n.skew_clock(ms);
         }
-        Fault::Link { store: Store::Objects | Store::Heads, .. } | Fault::Link { what: LinkFault::Damaged { .. }, .. } => {
-            world.history.push(What::NotSimulated { step });
-        }
-        // The newest fault on a link is the one it has; an older one's end does not heal it.
-        Fault::Link { node: id, store: _, what, for_ms } => {
+        // The newest fault on a side of a link is the one it has; an older one's end does not heal it.
+        Fault::Link { node: id, store, what, for_ms } => {
             let Some(line) = world.lines.get(usize::from(id)) else { return skipped() };
+            // S3 heads are keys on the objects' own service: it can fail them one request at a time, but has no endpoint of theirs to be down or slow.
+            if world.cloud.heads() == Heads::S3 && store != Store::Both && matches!(what, LinkFault::Down | LinkFault::Slow { .. }) {
+                return skipped();
+            }
             record();
-            let mine = line.newest.fetch_add(1, Ordering::Relaxed) + 1;
-            line.link.set(Some(what));
+            let sides = [Store::Objects, Store::Heads].into_iter().zip(0..).filter(|(side, _)| store == Store::Both || store == *side);
+            let mine: Vec<_> = sides.map(|(side, i)| (side, i, line.newest[i].fetch_add(1, Ordering::Relaxed) + 1)).collect();
+            line.link.set(store, Some(what));
             world.later(for_ms, move |w| {
                 let line = &w.lines[usize::from(id)];
-                if line.newest.load(Ordering::Relaxed) == mine {
-                    line.link.set(None);
+                for (side, i, mine) in mine {
+                    if line.newest[i].load(Ordering::Relaxed) == mine {
+                        line.link.set(side, None);
+                    }
                 }
             });
         }

@@ -165,9 +165,9 @@ mod tests {
             kind: None,
             ublk_queues: None,
         };
-        origin.create_export(cfg, false, None, None).await.unwrap();
+        origin.create_attached_for_test(cfg).await;
         origin.detach_export("vol").await.unwrap();
-        let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
+        let router = Arc::new(ExportRouter::new_for_test_beside(store, &origin).await);
         let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
         let snap = ExportSnapshot {
             name: "vol".into(),
@@ -176,8 +176,8 @@ mod tests {
             readonly: false,
             last_wal_seq: 0,
             ublk_dev_id: Some(1_000_000),
-            generation: 0,
-            lease_revision: 0,
+            generation: 1,
+            lease_revision: 1,
         };
         assert!(coord.adopt_snapshot(std::slice::from_ref(&snap)).await.is_empty(), "the successor warms the volume");
         let mut ctx = SuccessorTakeoverCtx { coord, exports: vec![snap] };
