@@ -945,13 +945,13 @@ async fn create_or_attach_volume(
                 }
             };
             #[cfg(target_os = "linux")]
-            let (register_result, (live_result, live_ms)) = tokio::join!(router.register_device(name, &transport), live);
+            let (register_result, (live_result, live_ms), ()) = tokio::join!(router.register_device(name, &transport), live, router.await_restamps(Some(name)));
             #[cfg(target_os = "linux")]
             {
                 attach.registering = false;
             }
             #[cfg(not(target_os = "linux"))]
-            let (live_result, live_ms) = live.await;
+            let ((live_result, live_ms), ()) = tokio::join!(live, router.await_restamps(Some(name)));
             // The head is `Live` (acknowledged), or the create needed no `Live`: the only state `attach_fate` keeps.
             attach.live = live_result.is_ok();
             if let Err(e) = &live_result {
@@ -2335,6 +2335,9 @@ where
             {
                 use crate::circuit_breaker::CircuitState;
                 use std::fmt::Write;
+                let _ = writeln!(output, "# HELP glidefs_restamp_owed Re-opened writers whose new name is not on their head yet: while non-zero, a rollback naming the old writer is still accepted (the store has not answered this node)");
+                let _ = writeln!(output, "# TYPE glidefs_restamp_owed gauge");
+                let _ = writeln!(output, "glidefs_restamp_owed {}", router.restamps_owed());
                 let cb_value = match router.s3_circuit_state() {
                     CircuitState::Closed { .. } => 0,
                     CircuitState::Open => 1,

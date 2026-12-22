@@ -262,6 +262,9 @@ const PUBLISH_FLUSH_PASSES: usize = 3;
 /// Mutant `mut_hop_snapshot_before_head`: set while a cut flushes, so the flush commits no head.
 static DEFER_HEAD_COMMIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Restamps in flight at once on a node.
+static RESTAMP_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
 impl WriteCache<Active> {
     /// Set the block compression level/codec used by the flush path.
     /// `block_map::COMPRESSION_LZ4` selects legacy LZ4; any other value selects
@@ -672,6 +675,37 @@ impl WriteCache<Active> {
     }
 
     /// The head this writer holds, if any.
+    /// This open found the head naming its own writer `(mark, since)` and wrote nothing: the name is owed a replacement ([`Self::restamp`]).
+    pub(crate) fn owe_restamp(&self, mark: u128, since: u64) {
+        self.inner.restamp.send_replace(Some((mark, since)));
+    }
+
+    /// Whether a restamp is still owed: while it is, a rollback that names this writer as it was before the open is accepted.
+    pub fn restamp_owed(&self) -> bool {
+        self.inner.restamp.borrow().is_some()
+    }
+
+    /// Resolves once nothing is owed.
+    pub(crate) async fn restamp_settled(&self) {
+        let mut owed = self.inner.restamp.subscribe();
+        owed.wait_for(Option::is_none).await.expect("the sender lives in this cache, so the channel is open");
+    }
+
+    /// One attempt at the owed restamp (`HeadHandle::restamp`). `Ok`: nothing is owed any more (it landed, or the head says there is nothing to
+    /// replace). `Err`: the store did not answer, and it stays owed. At most [`RESTAMP_SLOTS`] attempts run at once, so a node's restart does not
+    /// send every volume's write together. Under `flush_lock`, so no commit of this writer and no attach's handle swap interleaves.
+    pub(crate) async fn restamp(&self) -> Result<(), CacheError> {
+        let _slot = RESTAMP_SLOTS.acquire().await;
+        let _flush = self.flush_lock().lock().await;
+        let owed = *self.inner.restamp.borrow();
+        let Some((mark, since)) = owed else { return Ok(()) };
+        if let Some(handle) = self.head_handle() {
+            handle.restamp(self.held_composite(), mark, since).await.map_err(|e| CacheError::ContentStore(e.into()))?;
+        }
+        self.inner.restamp.send_replace(None);
+        Ok(())
+    }
+
     pub fn head_handle(&self) -> Option<Arc<crate::head::HeadHandle>> {
         self.inner.head.lock().clone()
     }
