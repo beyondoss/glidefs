@@ -239,6 +239,11 @@ unsafe extern "C" fn syscall(n: c_long, a: c_long, b: c_long, c: c_long, d: c_lo
     if n == libc::SYS_gettid {
         return c_long::from(gettid());
     }
+    // A kernel built without io_uring (`CONFIG_IO_URING=n`). Every GlideFS router with the `ublk` transport holds a ublk server, which probes for
+    // the rings and starts its workers; refused, they serve nothing, and the simulator drives the zero-copy device's steps itself.
+    if n == libc::SYS_io_uring_setup && simulated() {
+        return errno_result(-i64::from(libc::ENOSYS));
+    }
     // The file calls std and rustix make this way: `statx` only reads attributes, the rest are [`hooks_fs::by_number`]'s.
     let files = [libc::SYS_statx, libc::SYS_renameat2, libc::SYS_copy_file_range, libc::SYS_sendfile, libc::SYS_splice];
     if simulated() && ![libc::SYS_futex, libc::SYS_getrandom].contains(&n) && !files.contains(&n) {
