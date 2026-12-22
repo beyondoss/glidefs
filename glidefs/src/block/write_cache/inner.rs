@@ -452,7 +452,14 @@ pub(crate) struct ClaimToken(u64);
 
 /// Proof that the data-file write lock is held, so every writer is outside the rotation gate. Made only by [`CacheInner::drain`]; an eviction
 /// ([`CacheInner::evict_synced`]) takes one, so an eviction cannot run under a writer.
-pub(super) struct Drained<'a>(#[allow(dead_code)] parking_lot::RwLockWriteGuard<'a, SyncFile>);
+pub(super) struct Drained<'a>(parking_lot::RwLockWriteGuard<'a, SyncFile>);
+
+impl Drained<'_> {
+    /// The active data file, held exclusively.
+    pub(super) fn file(&self) -> &SyncFile {
+        &self.0
+    }
+}
 
 /// One block's slot: `glidefs_kernels::preimage::Slot` (token, valid, materializing). Every change to it is `preimage::claim_step`.
 type ClaimSlot = glidefs_kernels::preimage::Slot;
@@ -1581,7 +1588,33 @@ impl CacheInner {
         }
     }
 
-    /// Give a claimed block back after a failed flush, its data copied to the active file: SYNCING→DIRTY (`flush_kernel::Event::Requeue`).
+    /// Give claimed blocks back to the next flush, their bytes copied to the active file: SYNCING→DIRTY, and a WAL record for each
+    /// (`flushing_file::handback_records`). The record is what tells recovery that the active file holds the block: later writes find it DIRTY
+    /// and log nothing, and a block with no record newer than the rotation is recopied from the flushing file, over every one of them. A block
+    /// no longer SYNCING was written since the rotation, which logged it. The only way a block leaves SYNCING for DIRTY besides a guest write.
+    ///
+    /// The data-file write lock is held (`_drained`), so no writer sees a block DIRTY before its record is appended. A failed append leaves
+    /// the obligation standing (`write_order::obligation_after`): every later write that finds a DIRTY block logs its own record.
+    pub(super) fn hand_back(&self, _drained: &Drained<'_>, blocks: impl IntoIterator<Item = usize>) {
+        use glidefs_kernels::flushing_file::handback_records;
+        let unlogged = Unlogged::enter(&self.unlogged_appends);
+        let mut batch = Vec::new();
+        for idx in blocks {
+            // Marked before its sequence number is taken, as a write marks (`write.rs::wal_append_and_mark_dirty`).
+            let records = handback_records(crate::block::block_map::phase_of_raw(self.state_map.get(idx)));
+            self.requeue_syncing(idx);
+            if records {
+                crate::block::wal::serialize_entry(&mut batch, idx as u64, self.sequence.next());
+            }
+        }
+        let appended = if batch.is_empty() { Ok(()) } else { self.wal.append_batch(&mut batch).and_then(|()| self.wal.flush()) };
+        unlogged.settle(appended.is_ok());
+        if let Err(e) = appended {
+            error!(error = %e, "cannot log the blocks a flush gave back: every later write of a dirty block logs its own record until a restart");
+        }
+    }
+
+    /// SYNCING→DIRTY (`flush_kernel::Event::Requeue`), with no record: [`Self::hand_back`] is the caller.
     #[inline]
     pub(super) fn requeue_syncing(&self, idx: usize) -> bool {
         if self.state_map.requeue_syncing(idx) {

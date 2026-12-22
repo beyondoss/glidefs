@@ -4007,23 +4007,21 @@ async fn a_failed_manifest_put_is_retried_before_any_block_is_evicted() {
     }
 }
 
-/// A flush whose upload fails and whose SSD copy-back of one block also fails keeps that block, never drops it
-/// (`flush_kernel::Event::Stranded`; `mut_stranded_marked_absent` marks it NOT_PRESENT and this test goes red): the flush errors, the block stays
-/// SYNCING in the flushing file and reads back what the guest wrote, and once the fault clears the next flush stores it.
-#[tokio::test]
-async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
+/// The store of the failed-flush tests.
+mod toggle {
     use async_trait::async_trait;
     use object_store::{
         GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore as ObjStore, PutMultipartOptions, PutOptions,
         PutPayload, PutResult, Result as ObjectStoreResult,
     };
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use object_store::memory::InMemory;
 
     /// An object store whose writes fail while `fail` is set.
     #[derive(Debug)]
-    struct ToggleStore {
-        inner: InMemory,
-        fail: AtomicBool,
+    pub(super) struct ToggleStore {
+        pub(super) inner: InMemory,
+        pub(super) fail: AtomicBool,
     }
     impl std::fmt::Display for ToggleStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4065,6 +4063,64 @@ async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
             self.inner.copy_if_not_exists(a, b).await
         }
     }
+
+}
+
+/// A block given back from the flushing file is logged (`flushing_file::handback_records`; `mut_handback_unlogged` goes red): a write after the
+/// give-back finds it DIRTY and logs nothing, and a restart with the flushing file still there must keep that write, not recopy the older bytes.
+/// Every path that gives a block back: a failed flush that leaves another block stranded, and a skipped block of a flush that lands.
+#[tokio::test]
+async fn a_write_after_a_block_is_given_back_survives_a_restart() {
+    use std::sync::atomic::AtomicBool;
+    use toggle::ToggleStore;
+
+    for skipped in [true, false] {
+        let dir = TempDir::new().unwrap();
+        let config = bottomless_config(dir.path());
+        let toggle = Arc::new(ToggleStore { inner: object_store::memory::InMemory::new(), fail: AtomicBool::new(false) });
+        let store: Arc<dyn object_store::ObjectStore> = toggle.clone();
+        let content_store = crate::block::content_store::ContentStore::new_for_test(store, "test-bucket");
+        let pack_index_cache = Arc::new(PackIndexCache::open(dir.path()).await.unwrap());
+        let volume_manifest = Arc::new(parking_lot::RwLock::new(VolumeManifest::new(1024 * 1024, 4096)));
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.hold_blank_head(&content_store, &volume_manifest).await;
+        for i in 0u8..3 {
+            cache.write(u64::from(i) * 4096, &[i + 0xA0; 4096]).unwrap();
+        }
+
+        if skipped {
+            // Block 0 is skipped (a stale CRC baseline) and copied back; the others are stored and evicted, and the checkpoint fails, so the
+            // flushing file stays.
+            cache.inner.page_crcs.insert(0, vec![1u32; cache.inner.pages_per_block].into_boxed_slice());
+            cache.inner.meta_write_fails.store(true, Ordering::Release);
+            let _ = cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await;
+        } else {
+            // The upload fails and block 1 cannot be copied back: blocks 0 and 2 are given back, the flushing file stays for block 1.
+            toggle.fail.store(true, Ordering::Relaxed);
+            cache.inner.copy_fault.lock().push(1);
+            cache.flush_packs(&content_store, &pack_index_cache, &volume_manifest, None).await.unwrap_err();
+        }
+        assert_eq!(cache.inner.state_map.get(0), SparseBlockState::DIRTY, "skipped={skipped}: block 0 is given back");
+        assert!(config.flushing_path().exists(), "skipped={skipped}: the flushing file stays");
+
+        cache.write(0, &[0xEE; 4096]).unwrap();
+        cache.flush().unwrap(); // the guest's FUA
+        drop(cache);
+
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        let mut got = [0u8; 4096];
+        cache.inner.data_file.read().read_exact_at(&mut got, 0).unwrap();
+        assert!(got.iter().all(|&b| b == 0xEE), "skipped={skipped}: the acknowledged write is kept, got {:#x}", got[0]);
+    }
+}
+
+/// A flush whose upload fails and whose SSD copy-back of one block also fails keeps that block, never drops it
+/// (`flush_kernel::Event::Stranded`; `mut_stranded_marked_absent` marks it NOT_PRESENT and this test goes red): the flush errors, the block stays
+/// SYNCING in the flushing file and reads back what the guest wrote, and once the fault clears the next flush stores it.
+#[tokio::test]
+async fn test_a_flush_that_cannot_copy_a_block_back_keeps_it() {
+    use std::sync::atomic::AtomicBool;
+    use toggle::ToggleStore;
 
     let dir = TempDir::new().unwrap();
     let config = bottomless_config(dir.path());
