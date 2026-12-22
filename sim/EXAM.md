@@ -76,7 +76,7 @@ data/lost_flushed_write 1 data/unsettled 4 storage/leak_pack 3 storage/missing_s
 | f19 | #170 F19: recovery read zeros for a block written before a rotation | acknowledged writes lost after a crash | `mut_f19_today` | **Found**: `data/lost_flushed_write`, 81 seeds | `test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it` |
 | failed-sync | #444: after a failed fsync the next FLUSH succeeded | flushed writes lost on power loss | `mut_failed_sync_forgotten` | **Found**: `data/lost_flushed_write`, 878 seeds `guest`/`gen`: FailSyncs, two flushes, then power loss | `a_failed_sync_is_never_forgotten` |
 
-"kernels tests" are `glidefs-kernels`'s own, run with the feature. 
+"kernels tests" are `glidefs-kernels`'s own, run with the feature.
 Rows that ask for `progress.rs` to be registered come from one gap: `check::rules()` holds `Data` and `Storage` only, so no `progress/*` key can show.
 
 ## Listed bugs the simulator does not put back
