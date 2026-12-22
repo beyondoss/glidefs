@@ -167,18 +167,31 @@ fn a_handoff_keeps_every_acknowledged_write() {
     }
 }
 
+/// Each write is to a block of its own, so that one the successor missed reads as never written.
 #[test]
 fn writes_go_on_through_a_handoff() {
+    const WRITES: u32 = 100;
+    let block = |k: u32| json!({"page": 32 * k, "pages": PAGES});
     for seed in 1..=8 {
         let mut steps = vec![create()];
-        steps.push(write(10_000));
-        steps.extend((0..40).map(|_| write(5)));
-        steps.extend([read(60_000), chaos(10_010, handoff())]);
+        for k in 0..WRITES {
+            let mut io = block(k);
+            (io["fua"], io["fill"]) = (json!(false), json!("Own"));
+            steps.push(json!([if k == 0 { 10_000 } else { 30 }, {"Guest": [0, {"Write": io}]}]));
+        }
+        steps.extend((0..WRITES).map(|k| json!([if k == 0 { 60_000 } else { 10 }, {"Guest": [0, {"Read": block(k)}]}])));
+        steps.push(chaos(10_010, handoff()));
         let h = history_with("handoff-busy", seed, true, &steps).0;
         assert_eq!(boots(&h), vec![1, 2], "seed {seed}: {h:?}");
-        let last = (2..=42).rev().find(|&s| answer(&h, s).is_some_and(|a| a.0 == "Ok")).expect("an acknowledged write");
-        let got = &answer(&h, 43).expect("a read").0["Pages"][0]["Written"];
-        assert!(got.as_u64().expect("a page of a write") >= last, "seed {seed}: the last acknowledged write is {last}, found {got}: {h:?}");
+        let mut acknowledged = 0;
+        for k in 0..WRITES {
+            let (write, read) = (u64::from(2 + k), u64::from(2 + WRITES + k));
+            if answer(&h, write).is_some_and(|a| a.0 == "Ok") {
+                acknowledged += 1;
+                assert_eq!(answer(&h, read).map(|a| a.0), Some(&written(write)), "seed {seed}: write {write}: {h:?}");
+            }
+        }
+        assert!(acknowledged > WRITES / 2, "seed {seed}: {acknowledged} writes acknowledged: {h:?}");
     }
 }
 
