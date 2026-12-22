@@ -19,6 +19,8 @@ mut_pack_name_passes_held = []
 mut_recover_keeps_owed = []
 # A panic in a mutating entry of the handler leaves the export serving: `block::handler::tests::a_panic_in_any_mutating_entry_degrades_the_export` must fail.
 mut_panic_keeps_serving = []
+# A read asks the cache back for a pack index it just fetched and passes a miss over: `block::write_cache::tests::a_read_is_never_answered_from_a_pack_older_than_an_index_the_cache_lost` must fail.
+mut_index_miss_skipped = []
 # The content id drops the GLPK format version as its domain: `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version` must fail.
 mut_cid_no_domain = ["glidefs-kernels/mut_cid_no_domain"]
 # The pack trailer's reserved bytes are not zero on either upload path: `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object` must fail.
@@ -221,6 +223,7 @@ mut_token_revision_dominates = ["glidefs-kernels/mut_token_revision_dominates"]
 mut_evict_before_manifest = ["glidefs-kernels/mut_evict_before_manifest"]
 mut_absent_block_reads_local = ["glidefs-kernels/mut_absent_block_reads_local"]
 mut_named_block_reads_zero = ["glidefs-kernels/mut_named_block_reads_zero"]
+mut_missing_index_passed_over = ["glidefs-kernels/mut_missing_index_passed_over"]
 mut_write_keeps_syncing = ["glidefs-kernels/mut_write_keeps_syncing"]
 mut_attach_keeps_deviceless = ["glidefs-kernels/mut_attach_keeps_deviceless"]
 mut_attach_answers_before_live = ["glidefs-kernels/mut_attach_answers_before_live"]
