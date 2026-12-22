@@ -583,7 +583,8 @@ impl GcStats {
         glidefs_kernels::gc_state::run_verdict(
             self.pools_found,
             self.pools_judged,
-            self.sweeps_unfinished == 0,
+            // Some of what keeps an object unjudged is known only of the run (a failed listing of the heads), not of a pool.
+            self.sweeps_unfinished == 0 && faults.unjudged.is_empty(),
             self.stopped,
             self.limit_reached(),
             faults.unjudged.is_empty() && faults.failed.is_empty(),
@@ -5033,6 +5034,7 @@ mod tests {
         let (stats, _, left) = run_over_pools(3, 2, 0).await;
         assert_eq!((stats.packs_deleted, left), (0, 2), "nothing is deleted on a listing that did not answer");
         assert!(stats.head_listings_failed > 0);
+        assert_eq!(stats.verdict(), (false, false), "a run that kept packs for want of a listing is not complete");
         assert!(exit_verdict(&stats).is_err());
     }
 

@@ -5,6 +5,10 @@
 //! Every write is conditional on the version read (`gc_state::save_plan` says which write). Two runs that overlap do not merge: the first save
 //! wins and the other run's observations of that object are dropped, as if it had been killed before saving. So a stored state is always one a run
 //! made from the state before it, and a delete is never due sooner than it would be had the losing run never run.
+//!
+//! What a dropped save loses may be that an object was in use again: its old mark then stands, and once unused it can go before it has been
+//! unused for the whole grace period. That is a matter of time only: a delete rests on the claim, the publishers' markers and a second read of what
+//! names the object (`gc_liveness::delete_decision`), never on the mark.
 
 use std::collections::HashSet;
 use std::sync::Arc;
