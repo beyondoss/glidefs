@@ -107,6 +107,19 @@ fn holder_of(who: Option<crate::head::Holder>) -> Result<crate::head::Holder, Ro
     }
 }
 
+/// The file holding this node's holder identity (16 bytes, little-endian). Its name starts with a `.`, which no export's name does.
+const NODE_HOLDER_FILE: &str = ".node-holder";
+
+fn read_node_holder(cache_dir: &std::path::Path) -> Result<u128, RouterError> {
+    match std::fs::read(cache_dir.join(NODE_HOLDER_FILE)) {
+        Ok(b) => <[u8; 16]>::try_from(b.as_slice())
+            .map(u128::from_le_bytes)
+            .map_err(|_| RouterError::Io(std::io::Error::other(format!("{NODE_HOLDER_FILE} is not 16 bytes")))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(RouterError::Io(e)),
+    }
+}
+
 /// The definition a head records (`def`, DESIGN-v5.1 s2): the export's `ExportConfig`, serialized once, so one request is one byte string (a retried
 /// create finds its own head by it).
 fn def_bytes(config: &ExportConfig) -> bytes::Bytes {
@@ -141,6 +154,11 @@ pub enum RouterError {
     #[error("Export '{0}' not found")]
     ExportNotFound(String),
 
+    /// The store holds no head of a volume this node has served (`cache_loss::may_make_head`): a wrong bucket, prefix or pool reads the same, so
+    /// its files are kept and nothing is made. A purge `DELETE` releases them.
+    #[error("head_absent: the store holds no head of '{0}', which this node has served: its files are kept and nothing is created (check the bucket, prefix and pool; a purge DELETE releases them)")]
+    HeadAbsent(String),
+
     /// A create met a head of another definition at its name: a different volume under the same id (T4.2). A bug, loud; never adopted.
     #[error("name_exists: '{0}' is a head of another definition")]
     NameExists(String),
@@ -170,6 +188,10 @@ pub enum RouterError {
     /// A rollback of an export attached on this node: a live writer's mark is not an operator's to accept (the export is detached first).
     #[error("still_attached: '{0}' is attached on this node; detach it before accepting a cache loss")]
     StillAttached(String),
+
+    /// The export resident here was superseded (`cache_loss::superseded`): it is closed and the volume opened again, never re-attached.
+    #[error("superseded_export: another node attached '{0}' since this node's cache held it")]
+    Superseded(String),
 
     /// A `bases/...` manifest name reached a fork through anything but an `image:` source (DESIGN-v5.2 T1.2): a base is forked only by its image
     /// name, so a volume or snapshot whose name begins `bases/` is not one.
@@ -885,6 +907,13 @@ pub struct ExportRouter {
     device_fault: std::sync::atomic::AtomicBool,
     /// Exports whose local files could not all be removed on a path that returns nothing (`glidefs_local_file_remove_failures_total`).
     local_file_remove_failures: AtomicU64,
+
+    /// This node's holder identity, as the last attach named it (`Holder::id`; `0`: none seen yet), kept in `{cache_dir}/.node-holder` so a
+    /// restart judges the directories it reopens (`cache_loss::superseded`).
+    node_holder: parking_lot::Mutex<u128>,
+
+    /// Unpublished blocks dropped with superseded exports (`glidefs_superseded_dropped_blocks_total`).
+    superseded_dropped_blocks: AtomicU64,
     /// Child manifests a failed fork could not remove or read, by name, with the bytes the fork sent: owed, settled by the next create of the
     /// name (`settle_owed_child`) and shown as `glidefs_owed_fork_children`. In memory: a restart forgets them (the purge of the name does not
     /// find a fork child's pool; documented in ARCHITECTURE.md).
@@ -1204,6 +1233,7 @@ impl ExportRouter {
 
     /// Create a new export router.
     pub async fn new(config: RouterConfig) -> Result<Self, RouterError> {
+        let node_holder = read_node_holder(&config.cache_dir)?;
         let s3_circuit_breaker = Arc::new(CircuitBreaker::new(
             CircuitBreakerConfig::consecutive(5)
                 .reset_timeout(Duration::from_secs(30))
@@ -1310,6 +1340,8 @@ impl ExportRouter {
             #[cfg(any(test, feature = "test-utils"))]
             device_fault: std::sync::atomic::AtomicBool::new(false),
             local_file_remove_failures: AtomicU64::new(0),
+            node_holder: parking_lot::Mutex::new(node_holder),
+            superseded_dropped_blocks: AtomicU64::new(0),
             owed_fork_children: parking_lot::Mutex::new(std::collections::HashMap::new()),
             fork_cuts_leaked: std::sync::atomic::AtomicU64::new(0),
             purge_claims: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -1640,6 +1672,131 @@ impl ExportRouter {
         }
     }
 
+    /// Remember this node's holder identity from an attach that names it, durably. Written only when it changes (once per node).
+    fn note_node_holder(&self, who: Option<crate::head::Holder>) -> Result<(), RouterError> {
+        use std::io::Write;
+        let mut held = self.node_holder.lock();
+        let Some(id) = glidefs_kernels::cache_loss::holder_to_record(*held, who.map(|w| w.id)) else { return Ok(()) };
+        std::fs::create_dir_all(&self.cache_dir)?;
+        let tmp = self.cache_dir.join(format!("{NODE_HOLDER_FILE}.tmp"));
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&id.to_le_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, self.cache_dir.join(NODE_HOLDER_FILE))?;
+        std::fs::File::open(&self.cache_dir)?.sync_all()?;
+        *held = id;
+        Ok(())
+    }
+
+    fn node_holder(&self) -> Option<u128> {
+        Some(*self.node_holder.lock()).filter(|id| *id != 0)
+    }
+
+    /// Whether a handoff successor's cache of `name` was superseded before the handoff (`cache_loss::superseded`) over the head `head`.
+    pub(crate) fn successor_superseded(&self, cache: &WriteCache<Active>, head: crate::head::KernelHead) -> Result<bool, RouterError> {
+        Ok(glidefs_kernels::cache_loss::superseded(head, None, cache.local_attach_id()?, self.node_holder(), cache.held_composite()))
+    }
+
+    /// Unpublished blocks dropped with superseded exports (`glidefs_superseded_dropped_blocks_total`).
+    pub fn superseded_dropped_blocks(&self) -> u64 {
+        self.superseded_dropped_blocks.load(Ordering::Relaxed)
+    }
+
+    /// `cache_loss::superseded` for the resident (or stranded) cache of `name`, over the head as it is now in `content_store`'s pool. No head is
+    /// `false` here: a purged volume is not another writer's, and its release keeps refusing what it owes (the purge DELETE drops it).
+    async fn superseded_now(&self, name: &str, cache: &WriteCache<Active>, content_store: &ContentStore, inc: Option<u128>) -> Result<bool, RouterError> {
+        let head = content_store.heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        let Some(head) = head else { return Ok(false) };
+        let local = cache.local_attach_id()?;
+        Ok(glidefs_kernels::cache_loss::superseded(*head.head(), inc, local, self.node_holder(), cache.held_composite()))
+    }
+
+    /// The resident export of `name` is an older incarnation than the caller's record (`pool`, `inc`), and that record is the head's: the
+    /// volume was purged and created again since. The export is superseded, not the record stale.
+    pub(crate) async fn resident_is_older_incarnation(&self, name: &str, pool: &str, inc: u128) -> Result<bool, RouterError> {
+        let Some((cache, held)) = self.exports.get(name).map(|e| (Arc::clone(&e.value().cache), e.value().inc)) else { return Ok(false) };
+        if held == inc {
+            return Ok(false);
+        }
+        let content_store = self.content_store_for_prefix(pool);
+        let head = content_store.heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        if head.as_ref().is_none_or(|r| r.head().inc != inc) {
+            return Ok(false);
+        }
+        self.superseded_now(name, &cache, &content_store, Some(held)).await
+    }
+
+    /// Close an export this node was superseded on (`cache_loss::superseded`): its device, handler and cache go without a drain or any store
+    /// write, and its local files are removed. Its unpublished blocks can never be published (the node that attached since could do so only
+    /// over a clean drain or an accepted loss), so they are dropped: counted, logged at ERROR and returned. Idempotent.
+    pub(crate) async fn close_superseded(&self, name: &str) -> Result<u64, RouterError> {
+        #[cfg(target_os = "linux")]
+        {
+            let transport = self.exports.get(name).map(|e| e.value().transport.clone());
+            if let Some(transport) = transport {
+                self.remove_device(name, &transport).await?;
+            }
+        }
+        let owed = |cache: &WriteCache<Active>| cache.dirty_block_count() + cache.syncing_block_count();
+        let task_name = name.to_string();
+        let (dropped, handle) = match self.claim_export(glidefs_kernels::detach_handoff::Op::Detach, name) {
+            Claim::Done => return Ok(0),
+            Claim::Refused | Claim::Absent(_) => return Err(RouterError::Detaching(name.to_string())),
+            Claim::Live(state, _) => {
+                let dropped = owed(&state.cache);
+                let mark = self.closing_mark(name);
+                (dropped, tokio::spawn(async move { mark.finish(Self::teardown_export(&task_name, *state, true, false, true).await) }))
+            }
+            Claim::Strand(strand) => {
+                let dropped = owed(&strand.cache);
+                let mark = self.closing_mark(name);
+                (dropped, tokio::spawn(async move { mark.finish(Self::close_export(&task_name, None, strand, true, false, true).await) }))
+            }
+        };
+        // The name stays `Closing` (`_held`) until its files are gone.
+        let (remaining, _held) = handle.await.map_err(|e| RouterError::Io(std::io::Error::other(format!("teardown of '{name}' did not finish: {e}"))))?;
+        if !crate::block::detach::detach_reported(remaining) {
+            return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
+        }
+        self.remove_local_files(name)?;
+        self.report_superseded(name, Some(dropped));
+        Ok(dropped)
+    }
+
+    /// The restart's half of [`Self::close_superseded`]: a reopened directory that is superseded is removed before anything replays it.
+    async fn discard_superseded_files(&self, name: &str, config: WriteCacheConfig) -> Result<(), RouterError> {
+        let dropped = Self::unpublished_in(name, config).await;
+        self.remove_local_files(name)?;
+        self.report_superseded(name, dropped);
+        Ok(())
+    }
+
+    /// The unpublished blocks a directory with no export holds, for a caller about to remove it. Opened only to count; a directory that does not
+    /// open (its device grew elsewhere) is `None`, logged.
+    async fn unpublished_in(name: &str, config: WriteCacheConfig) -> Option<u64> {
+        let opened = match WriteCache::open(config) {
+            Ok(cache) => cache.finish_recovery().await,
+            Err(e) => Err(e),
+        };
+        match opened {
+            Ok(cache) => Some(cache.dirty_block_count() + cache.syncing_block_count()),
+            Err(e) => {
+                warn!(export = %name, error = %e, "a cache directory could not be opened to count what its removal drops");
+                None
+            }
+        }
+    }
+
+    fn report_superseded(&self, name: &str, dropped: Option<u64>) {
+        self.superseded_dropped_blocks.fetch_add(dropped.unwrap_or(0), Ordering::Relaxed);
+        if dropped == Some(0) {
+            info!(export = %name, "superseded export closed: another node attached the volume since; nothing unpublished was held");
+        } else {
+            let dropped = dropped.map_or_else(|| "unknown".to_string(), |n| n.to_string());
+            error!(export = %name, dropped_blocks = %dropped, "superseded export closed: another node attached the volume since, so its unpublished blocks can never be published and are dropped");
+        }
+    }
+
     /// Single-attach fence (attach side). Attach this node's cache to the volume's head with composite token `(my_gen, my_lease)`
     /// (`HeadRegister::attach`): the fence decision is `fence_kernel::attach_seize` (grant iff the caller's token is at least the stored one; a
     /// higher one is stamped into the head, an equal one writes nothing), and a refusal installs nothing. A grant installs the token durably
@@ -1655,10 +1812,12 @@ impl ExportRouter {
         my_lease: u64,
         who: Option<crate::head::Holder>,
     ) -> Result<crate::block::fence::Fence, RouterError> {
-        self.enforce_attach_fence_on(name, my_gen, my_lease, who, None).await
+        self.attach_fence_of(name, my_gen, my_lease, who, None, true).await
     }
 
-    /// [`Self::enforce_attach_fence`] on a head read the caller made (`first`: `admit_record_def`'s): the decision and the seize use it with no second GET.
+    /// The attach of an export this request has just opened (a create's, or a re-attach on a node that did not have it), on a head read the
+    /// caller made (`first`: `admit_record_def`'s): the decision and the seize use it with no second GET.
+    /// [`Self::enforce_attach_fence`] is the re-attach of a RESIDENT export, which also refuses a superseded one ([`RouterError::Superseded`]).
     /// A head that moved since is a refused CAS, and the attach reads again and decides again (`HeadRegister::attach_on`).
     pub async fn enforce_attach_fence_on(
         &self,
@@ -1668,16 +1827,29 @@ impl ExportRouter {
         who: Option<crate::head::Holder>,
         first: Option<crate::head::Read>,
     ) -> Result<crate::block::fence::Fence, RouterError> {
+        self.attach_fence_of(name, my_gen, my_lease, who, first, false).await
+    }
+
+    async fn attach_fence_of(
+        &self,
+        name: &str,
+        my_gen: u64,
+        my_lease: u64,
+        who: Option<crate::head::Holder>,
+        first: Option<crate::head::Read>,
+        resident: bool,
+    ) -> Result<crate::block::fence::Fence, RouterError> {
         use crate::block::fence::Fence;
+        self.note_node_holder(who)?;
         self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Attach)?;
 
-        let (content_store, cache) = {
+        let (content_store, cache, inc) = {
             let entry = self
                 .exports
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            (Arc::clone(&s.content_store), Arc::clone(&s.cache))
+            (Arc::clone(&s.content_store), Arc::clone(&s.cache), s.inc)
         };
 
         // A flush in flight finishes first: the new handle replaces V_own, and a commit under the old one must not interleave with the swap.
@@ -1708,12 +1880,40 @@ impl ExportRouter {
             None => None,
         };
         let first = first.filter(|r| glidefs_kernels::fence_kernel::keep_first_read(r.head().ver, handle_ver));
+        // A resident cache may have been superseded since it last held the head: read the id it holds before any verdict persists another.
+        let local = cache.local_attach_id()?;
+        let me = who.map(|w| w.id).filter(|id| *id != 0).or_else(|| self.node_holder());
+        let cache_tok = cache.held_composite();
+        let superseded = |head: crate::head::KernelHead| resident && glidefs_kernels::cache_loss::superseded(head, Some(inc), local, me, cache_tok);
         let read = match first {
             Some(r) => r,
-            None => heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ManifestMissing(name.to_string()))?,
+            None => match heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))? {
+                Some(r) => r,
+                // A resident export and no head: nothing says who wrote, so nothing is closed or removed.
+                None if resident => return Err(RouterError::HeadAbsent(name.to_string())),
+                None => return Err(RouterError::ManifestMissing(name.to_string())),
+            },
         };
-        // The verdict is decided on every read the seize is conditioned on: this one and each re-read after a lost CAS (`HeadRegister::attach_marked`).
-        match heads.attach_marked(name, held, Some(read), who, |h| cache.decide_attach(h)).await {
+        // An export this request has just opened is judged against the head its map came from: the one its handle holds, or (an open the token
+        // latched holds none) the caller's read.
+        let basis = match cache.head_handle() {
+            Some(h) => h.current().await.0,
+            None => *read.head(),
+        };
+        // Both verdicts are decided on every read the seize is conditioned on: this one and each re-read after a lost CAS
+        // (`HeadRegister::attach_marked`). A token the fence refuses closes nothing.
+        let decide = |h: &crate::head::KernelHead| -> Result<glidefs_kernels::cache_loss::AttachGo, RouterError> {
+            if glidefs_kernels::fence_kernel::attach_fence(h.tok, held) == glidefs_kernels::fence_kernel::Fence::Grant {
+                if superseded(*h) {
+                    return Err(RouterError::Superseded(name.to_string()));
+                }
+                if !resident && !glidefs_kernels::cache_loss::map_still_current(&basis, h) {
+                    return Err(CacheError::HeadMoved.into());
+                }
+            }
+            Ok(cache.decide_attach(h)?)
+        };
+        match heads.attach_marked(name, held, Some(read), who, decide).await {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
@@ -1726,7 +1926,7 @@ impl ExportRouter {
             Err(crate::head::Decided::Head(crate::head::Error::Fenced { .. })) => Ok(Fence::Reject),
             Err(crate::head::Decided::Head(crate::head::Error::NotFound)) => Err(RouterError::ManifestMissing(name.to_string())),
             Err(crate::head::Decided::Head(e)) => Err(RouterError::ContentStore(e.into())),
-            Err(crate::head::Decided::Refused(e)) => Err(e.into()),
+            Err(crate::head::Decided::Refused(e)) => Err(e),
         }
     }
 
@@ -2160,8 +2360,8 @@ impl ExportRouter {
                 None => match self.load_local_export(&name).await {
                     Ok(Some(c)) => c,
                     Ok(None) => {
-                        // A stale device-map entry (its volume was purged): nothing to recover.
-                        self.withheld.remove(&name);
+                        let message = RouterError::HeadAbsent(name.clone()).to_string();
+                        self.withheld.insert(name.clone(), Withheld { message, ..w });
                         continue;
                     }
                     Err(e) => {
@@ -2270,12 +2470,8 @@ impl ExportRouter {
             .map(|name| async move {
                 match self.load_local_export(&name).await {
                     Ok(Some(config)) => Ok(Some(config)),
-                    Ok(None) => {
-                        // Stale map entry: the device was persisted but the volume was purged (its head is gone). Skip:
-                        // the map is rewritten without it on the next persist_devices.
-                        warn!("Local device-map entry '{}' has no head at its recorded pool (purged), skipping", name);
-                        Ok(None)
-                    }
+                    // This node served it (it recorded the pool) and there is no head: withheld, never skipped as purged.
+                    Ok(None) => Err((name.clone(), RouterError::HeadAbsent(name.clone()).to_string())),
                     Err(e) => {
                         warn!("Failed to load local export '{}': {}", name, e);
                         Err((name.clone(), e.to_string()))
@@ -2893,6 +3089,10 @@ impl ExportRouter {
                 // unpublished: refused before the attach seizes anything, and the seize that proceeds sets this attach's mark
                 // (`WriteCache::seize_marked`, `cache_loss::attach_verdict`).
                 let read = heads.read(&name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ContentStore(crate::head::Error::NotFound.into()))?;
+                // The copy is of the version read above: a head written since is not seized over with it.
+                if source_version.as_deref() != Some(read.etag.as_str()) {
+                    return Err(CacheError::HeadMoved.into());
+                }
                 let handle = cache.seize_marked(&heads, read, None, None).await?;
                 cache.set_head(Arc::new(handle)).await;
                 cache.publish_live(&content_store, &volume_manifest).await?;
@@ -2932,6 +3132,17 @@ impl ExportRouter {
                 })?,
             };
             seen_inc = stored.as_ref().map(|r| r.head().inc);
+            // Absence is not evidence (`cache_loss::may_make_head`): decided before anything here is opened, removed or made.
+            if stored.is_none() {
+                // A volume with a recorded lineage (`source`) always has a manifest: forks persist theirs at creation. Starting empty would
+                // serve a disk whose reads fail while looking "recovered"; refuse so the caller re-forks.
+                if let Some(source) = &config.source {
+                    return Err(RouterError::LineageLost { name: name.clone(), source_ref: source.clone() });
+                }
+                if !glidefs_kernels::cache_loss::may_make_head(self.local_pool(&name)?.is_some()) {
+                    return Err(RouterError::HeadAbsent(name.clone()));
+                }
+            }
             let stored_vm = match &stored {
                 Some(read) => {
                     use crate::head::HeadLife;
@@ -2972,7 +3183,7 @@ impl ExportRouter {
                         );
                         device_size = vm.size;
                     }
-                    Some(vm)
+                    Some((vm, read.clone()))
                 }
                 None => None,
             };
@@ -2982,10 +3193,27 @@ impl ExportRouter {
                 device_size,
                 block_size,
             };
+            // A directory kept across another node's attach is not this volume's any more (`cache_loss::superseded`): it is removed before anything
+            // replays it, and the open goes on as on a node that never had it. Only a head that was read can say so. A handoff successor removes nothing (its predecessor holds the files): it opens fenced.
+            self.note_node_holder(who)?;
+            let superseded = match &stored {
+                Some(read) => {
+                    let (g, l) = WriteCache::<crate::block::state::Initializing>::read_held_token(&cache_config)?;
+                    let tok = crate::block::fence::compose_token(g, l);
+                    glidefs_kernels::cache_loss::superseded(*read.head(), None, cache_config.read_attach_id()?, self.node_holder(), tok)
+                }
+                None => false,
+            };
+            let passive = crate::block::write_cache::successor_passive();
+            if superseded && !passive {
+                self.discard_superseded_files(&name, cache_config.clone()).await?;
+            }
             // Bug 22: a head that carries a writer mark this directory does not own is a cache lost with acknowledged writes unpublished. Decided before
             // anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`). The go-ahead the seize takes is decided again on the read its CAS
             // is conditioned on (`WriteCache::attach_head_marked`), so this one only refuses early and persists nothing.
-            if let Some(read) = &stored {
+            if let Some(read) = &stored
+                && !(superseded && passive)
+            {
                 WriteCache::attach_go_on(&name, &cache_config, read.head())?;
             }
             let cache = WriteCache::open(cache_config)?;
@@ -2996,11 +3224,15 @@ impl ExportRouter {
             let (g, l) = cache.held_token();
             let held = crate::block::fence::compose_token(g, l);
             let volume_manifest = match stored_vm {
-                Some(vm) => {
+                Some((vm, read)) => {
                     // The writer holds the head at the token its cache holds (V_own and V_a, s2.3). A token below the stored one is fenced: the
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
                     // `stored_vm` is `Some` only for a head that was read, so the verdict was decided on it above.
-                    cache.attach_head_marked(&heads, stored.clone()).await?;
+                    if superseded && passive {
+                        cache.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                    } else {
+                        cache.attach_head_marked(&heads, read).await?;
+                    }
                     // `fork_from=None` in "Creating export" is not a missing
                     // manifest: `manifest_name` is only the source of a
                     // *fresh* fork. A recovered export (a fork included)
@@ -3011,19 +3243,6 @@ impl ExportRouter {
                         "Loaded existing volume manifest for '{}'", name
                     );
                     Arc::new(parking_lot::RwLock::new(vm))
-                }
-                None if config.source.is_some() => {
-                    // A volume with a recorded lineage (`source`) always has a
-                    // manifest: forks persist theirs at creation. Its absence
-                    // means the block map that resolves this disk's unwritten
-                    // blocks is gone (e.g. a fork created before manifests were
-                    // persisted at fork time). Starting empty would serve a
-                    // disk whose reads fail while looking "recovered"; refuse so
-                    // the caller re-forks.
-                    return Err(RouterError::LineageLost {
-                        name: name.clone(),
-                        source_ref: config.source.clone().unwrap_or_default(),
-                    });
                 }
                 None => {
                     // No head: a genuinely new (blank) export. Its head is created here, `Live` (a blank create needs no recheck), at the
@@ -6192,6 +6411,11 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
     pub async fn detach_export(&self, name: &str) -> Result<(), RouterError> {
+        self.release_export(name).await.map(|_| ())
+    }
+
+    /// [`Self::detach_export`], returning the unpublished blocks it dropped: nonzero only for a superseded export ([`Self::close_superseded`]).
+    pub(crate) async fn release_export(&self, name: &str) -> Result<u64, RouterError> {
         self.remove_export(name, false, None).await
     }
 
@@ -6228,6 +6452,11 @@ impl ExportRouter {
 
     /// [`Self::purge_export`] of the volume at `pool`: the caller's pool, never one found by name (T4.12).
     pub async fn purge_export_at(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<(), RouterError> {
+        self.purge_releasing(name, pool, generation, lease_revision, expect, inc).await.map(|_| ())
+    }
+
+    /// [`Self::purge_export_at`], returning the unpublished blocks its local files held, which went with them.
+    pub(crate) async fn purge_releasing(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<u64, RouterError> {
         validate_export_name(name)?;
         // An export attached here holds its head's version: a clean one is deleted on it, with no GET of the head (DESIGN-v5.1 s8).
         let held = if expect.is_none() { self.held_purge(name, generation, lease_revision).await } else { None };
@@ -6248,7 +6477,7 @@ impl ExportRouter {
         self.purge_held.lock().remove(name);
         let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
         match &purged {
-            Ok(()) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
+            Ok(_) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
             Err(e @ (RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
                 let kind = Self::purge_error_kind(e);
@@ -6270,7 +6499,7 @@ impl ExportRouter {
     ///
     /// **Idempotent**: If export doesn't exist, returns Ok(()) without error. `pool` is the caller's pool for a purge of a name with no export
     /// here (T4.12): the sweep never looks a pool up by name.
-    async fn remove_export(&self, name: &str, purge: bool, pool: Option<&str>) -> Result<(), RouterError> {
+    async fn remove_export(&self, name: &str, purge: bool, pool: Option<&str>) -> Result<u64, RouterError> {
         use glidefs_kernels::detach_handoff::Op;
         validate_export_name(name)?;
         self.admit_lifecycle(
@@ -6289,18 +6518,41 @@ impl ExportRouter {
         // Whether that drain finished and the final sync landed: the teardown below then drains only what is dirty again (T7.2: a detach drains once).
         let mut pre_drained = false;
         if !purge {
+            // A detach that already owes is judged again: its node may have been superseded since, and then the retry can never drain it.
+            let stranded = match self.detaching.lock().get(name) {
+                Some(Detaching::Stranded(s)) => Some((Arc::clone(&s.cache), Arc::clone(&s.content_store))),
+                _ => None,
+            };
+            if let Some((cache, content_store)) = stranded {
+                let superseded = self.superseded_now(name, &cache, &content_store, None).await?;
+                drop(cache);
+                if superseded {
+                    return self.close_superseded(name).await;
+                }
+            }
             let parts = self.exports.get(name).map(|e| {
                 let s = e.value();
-                (Arc::clone(&s.cache), Arc::clone(&s.content_store), Arc::clone(&s.pack_index_cache), Arc::clone(&s.volume_manifest), Arc::clone(&s.metrics))
+                (Arc::clone(&s.cache), Arc::clone(&s.content_store), Arc::clone(&s.pack_index_cache), Arc::clone(&s.volume_manifest), Arc::clone(&s.metrics), s.inc)
             });
-            if let Some((cache, content_store, pack_index_cache, volume_manifest, metrics)) = parts {
+            if let Some((cache, content_store, pack_index_cache, volume_manifest, metrics, inc)) = parts {
                 let end = Self::drain_until_clean(name, &cache, &content_store, &pack_index_cache, &volume_manifest, &metrics).await;
                 // The final manifest sync is part of the gate: the export leaves the map only when nothing is owed (`detach::leaves_the_map`).
                 let final_sync_ok = end == crate::block::detach::DrainEnd::Fenced || cache.sync_manifest(&content_store, &volume_manifest).await.is_ok();
                 let (dirty, syncing) = (cache.dirty_block_count(), cache.syncing_block_count());
                 if !crate::block::detach::leaves_the_map(end, dirty, syncing, final_sync_ok) {
                     let remaining = crate::block::detach::remaining_after_drain(end, dirty, syncing, final_sync_ok);
-                    return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() });
+                    let owes = RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() };
+                    // What a superseded export owes can never be published: it is closed and dropped. Every other export keeps it.
+                    let superseded = self.superseded_now(name, &cache, &content_store, Some(inc)).await;
+                    drop((cache, content_store, pack_index_cache, volume_manifest, metrics));
+                    return match superseded {
+                        Ok(true) => self.close_superseded(name).await,
+                        Ok(false) => Err(owes),
+                        Err(e) => {
+                            warn!(export = %name, error = %e, "the head could not be read to judge whether the export is superseded");
+                            Err(owes)
+                        }
+                    };
                 }
                 pre_drained = true;
             }
@@ -6327,10 +6579,12 @@ impl ExportRouter {
         // outcome whatever becomes of this request, so a detach that owes keeps its cache for the retry (`Stranded`) and a second request sees the
         // teardown (`Closing`) instead of an absent export.
         let op = if purge { Op::Purge } else { Op::Detach };
+        // A purge discards: what the export had not published goes with its files, and is said.
+        let mut dropped = 0;
         let (snapshot_cs, sweep_held, handle) = match self.claim_export(op, name) {
             Claim::Done => {
                 info!("Export '{}' doesn't exist, nothing to remove", name);
-                return Ok(());
+                return Ok(0);
             }
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
             Claim::Absent(held) => {
@@ -6339,14 +6593,17 @@ impl ExportRouter {
                     let pool = pool.ok_or_else(|| RouterError::Manifest(format!("a purge of '{name}' names no pool")))?;
                     // The mark keeps the name `Closing` through the sweep; a purge the claim did not hold has no go-ahead to sweep: refused, loud.
                     let (_mark, sweep) = held.ok_or_else(|| RouterError::Detaching(name.to_string()))?;
-                    self.purge_absent_export(name, pool, &sweep).await?;
+                    return self.purge_absent_export(name, pool, &sweep).await;
                 }
-                return Ok(());
+                return Ok(0);
             }
             Claim::Live(state, sweep_held) => {
                 info!("Removing export '{}'...", name);
                 // Retain a handle to the content store for snapshot cleanup after teardown.
                 let snapshot_cs = if purge { Some((Arc::clone(&state.content_store), state.pool.clone())) } else { None };
+                if purge {
+                    dropped = state.cache.dirty_block_count() + state.cache.syncing_block_count();
+                }
                 let mark = self.closing_mark(name);
                 let task_name = name.to_string();
                 let handle = tokio::spawn(async move {
@@ -6386,16 +6643,31 @@ impl ExportRouter {
             info!("Purged cache files for export '{}'", name);
         }
         info!("Export '{}' removed", name);
-        Ok(())
+        Ok(dropped)
     }
 
     /// A purge of a name with no export in this process: clean its local files and sweep its store state. The caller named the pool: that pool's
     /// state is swept, with no pool looked up by name (T4.12). A pool with no head is swept for the volume's snapshots, index entries and manifests
     /// a crashed purge or create left (every step is idempotent), and the index entries are keyed by name alone, so they go too.
-    async fn purge_absent_export(&self, name: &str, pool: &str, sweep: &glidefs_kernels::detach_handoff::SweepHeld) -> Result<(), RouterError> {
+    async fn purge_absent_export(&self, name: &str, pool: &str, sweep: &glidefs_kernels::detach_handoff::SweepHeld) -> Result<u64, RouterError> {
+        // Files left with no export (a volume withheld, or purged on another node): what they had not published is counted before they go.
+        let dropped = match std::fs::metadata(self.cache_dir.join(format!("{name}.cache"))) {
+            Ok(m) => {
+                let block_size = self.withheld.get(name).and_then(|w| w.config.as_ref().map(|c| c.block_size_or(self.block_size))).unwrap_or(self.block_size);
+                let config = WriteCacheConfig { cache_dir: self.cache_dir.clone(), device_name: name.to_string(), device_size: m.len(), block_size };
+                let dropped = Self::unpublished_in(name, config).await.unwrap_or(0);
+                if dropped > 0 {
+                    warn!(export = %name, dropped_blocks = dropped, "a purge released files that held unpublished blocks");
+                }
+                dropped
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(RouterError::Io(e)),
+        };
         let s3_prefix = format!("{}/exports/{}", self.db_path, pool);
         let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-        self.purge_swept(name, pool, &cs, sweep).await
+        self.purge_swept(name, pool, &cs, sweep).await?;
+        Ok(dropped)
     }
 
     /// The sweep of a purged export: its local files (under the WAL's purge lock), then its store state (`purge_s3_state`, whose steps are
@@ -6403,6 +6675,8 @@ impl ExportRouter {
     /// `detach_handoff::hold`), so no create of the name goes live under it and no other teardown or purge runs on it.
     async fn purge_swept(&self, name: &str, pool: &str, cs: &ContentStore, _sweep: &glidefs_kernels::detach_handoff::SweepHeld) -> Result<(), RouterError> {
         let guard = self.remove_local_data(name)?;
+        // The files a boot withheld are gone: nothing of it is retried.
+        self.withheld.remove(name);
         self.purge_s3_state(name, pool, cs).await?;
         guard.finish()?;
         Ok(())
@@ -7531,16 +7805,17 @@ mod tests {
         assert_eq!(c.rollback_export("vol-race", "vol-race").await.unwrap(), (1, true), "c cannot see b's attach");
         let after = head_of(&c, "vol-race").await;
         assert_eq!((after.mark, after.tok), (0, live.tok + 1), "the rollback cleared the mark and raised the token");
-        // b is still attached and acknowledges a write; its drain's commit passes through the fence kernel: refused, never a publish over the rollback.
+        // b is still attached and acknowledges a write it can never publish: the rollback gave its session up, so the detach releases the export
+        // (`cache_loss::superseded`) and says what it dropped.
         b.get_handler("vol-race").await.unwrap().write(0, &[0xAB; 4096], false).await.unwrap();
-        assert!(b.detach_export("vol-race").await.is_err(), "the fenced writer cannot detach cleanly over the rollback");
+        assert_eq!(b.release_export("vol-race").await.unwrap(), 1, "the fenced writer's write is dropped, and said");
         let end = head_of(&c, "vol-race").await;
         assert_eq!((end.mark, end.rollbacks, end.published), (0, 1, after.published), "nothing the fenced writer held was published");
     }
 
-    /// The re-PUT of an attached export (`enforce_attach_fence_on`, api.rs) seizes at a higher lease through the cache-loss verdict like every writer
-    /// attach: after a rollback and another node's attach, a writer whose directory does not own the head's mark is refused `CacheLost` and the foreign
-    /// mark stays, instead of seizing the head with no verdict and keeping the other node's mark. Red while the seize carries no verdict.
+    /// The re-PUT of an attached export (`enforce_attach_fence`, api.rs) after a rollback and another node's attach: the export is superseded (the
+    /// head's token passed the one its directory holds), so nothing is seized and the foreign mark stays; the API closes it and attaches again, which
+    /// decides the cache-loss verdict.
     #[tokio::test]
     async fn a_reput_at_a_higher_lease_over_a_foreign_mark_is_refused() {
         let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -7560,7 +7835,7 @@ mod tests {
         assert_ne!(theirs.mark, 0);
         // Node A, still attached with its old cache, is re-PUT at a higher lease.
         let err = a.enforce_attach_fence("vol-reput", 1000, 0, None).await.unwrap_err();
-        assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == theirs.mark), "{err}");
+        assert!(matches!(&err, RouterError::Superseded(_)), "{err}");
         assert_eq!(head_of(&b, "vol-reput").await, theirs, "a refusal writes nothing");
     }
 

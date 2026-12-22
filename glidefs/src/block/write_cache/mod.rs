@@ -59,6 +59,7 @@ pub use read::{ChunkPlanEntry, ChunkSource, ReadPlan};
 pub use inner::SyncFile;
 pub use inner::HandoffPhase;
 pub use inner::set_successor_passive;
+pub(crate) use inner::successor_passive;
 use inner::CacheInner;
 
 #[cfg(feature = "test-utils")]

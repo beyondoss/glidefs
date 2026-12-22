@@ -2164,6 +2164,23 @@ pub proof fn thm_a_seize_sets_its_mark(pred: Head, ev: FreshEvent)
 {
 }
 
+/// The head's `holder` is the last node that seized it: a seize sets its own, and no other write moves it.
+pub proof fn thm_the_holder_is_the_last_seizers(pred: Head, ev: FreshEvent)
+    requires
+        step_fresh_spec(pred, ev) is Ok,
+    ensures
+        made_f(pred, ev).holder == (if ev is Seize { ev->Seize_holder } else { pred.holder }),
+{
+}
+
+pub proof fn thm_an_owner_write_keeps_the_holder(pred: Head, ev: OwnedEvent)
+    requires
+        step_owned_spec(pred, ev) is Ok,
+    ensures
+        made_o(pred, ev).holder == pred.holder,
+{
+}
+
 /// A drain that published everything clears the mark (and nothing else but `ver`): the head a `Clear` writes holds no mark.
 pub proof fn thm_a_clear_leaves_no_mark(pred: Head, ev: FreshEvent)
     requires

@@ -25,6 +25,7 @@ mod snapshots;
 mod s3_degraded;
 mod ssd_pressure;
 mod stored_bytes;
+mod superseded_export;
 mod transport_stress;
 mod trim;
 mod wake_any_node;
