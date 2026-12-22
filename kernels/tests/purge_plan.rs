@@ -1,7 +1,7 @@
 //! K8 (`purge_plan::start`, `step`): design v5.1 s8, F4. A step machine over a tiny store, driven by the real kernel. Red under
 //! `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`,
 //! `mut_purge_plan_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
-use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, start, step};
+use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, markers_swept, start, step};
 
 const INC: u128 = 9;
 
@@ -248,4 +248,17 @@ fn an_admitted_held_head_is_never_turned_away() {
     }
     assert_eq!(admit_from(req(), Source::Read(None)).1, Next::AlreadyGone);
     assert_eq!(admit_from(req(), Source::Held(HeadRead { inc: INC + 1, ..head(5, 0, false) })).1, Next::AlreadyGone);
+}
+
+/// A marker under `so/` is licensed only for a head whose purge lists `so/`; a never-cut head's purge is one DELETE of the head. Red under
+/// `mut_marker_before_any_cut`.
+#[test]
+fn a_marker_is_licensed_only_where_the_purge_lists_the_markers() {
+    assert!(markers_swept(0).is_none(), "a never-cut head's purge leaves every marker");
+    for cut_hw in [1, u64::MAX] {
+        assert!(markers_swept(cut_hw).is_some(), "cut_hw {cut_hw}");
+        let mut store = Store { head: Some(HeadRead { inc: INC, tok: 1, ver: 1, cut_hw, indexed: false }), ..Store::default() };
+        assert_eq!(run(&mut store, Req { inc: INC, token: 1 }), Next::Done);
+        assert!(store.so, "cut_hw {cut_hw}: the purge did not list the markers");
+    }
 }

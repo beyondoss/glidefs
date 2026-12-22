@@ -3739,15 +3739,15 @@ impl ExportRouter {
     pub async fn close_snapshot_owner(&self, name: &str, owner: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
         validate_owner_name(owner)?;
-        let (cache, content_store) = {
+        let (cache, content_store, volume_manifest) = {
             let entry = self
                 .exports
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            (Arc::clone(&s.cache), Arc::clone(&s.content_store))
+            (Arc::clone(&s.cache), Arc::clone(&s.content_store), Arc::clone(&s.volume_manifest))
         };
-        cache.close_owner(&content_store, owner).await.map_err(RouterError::Cache)
+        cache.close_owner(&content_store, &volume_manifest, owner).await.map_err(RouterError::Cache)
     }
 
     async fn snapshot_export_owned_inner(
@@ -9592,6 +9592,34 @@ mod tests {
         router.snapshot_export_owned("exp-vol", None, Some("cap-new")).await.unwrap();
     }
 
+    /// A volume that was never cut, closed and then purged, leaves no object under `so/`: the close takes one W-cut, so the purge lists
+    /// the markers and does not delete only the head. Both purges: of the attached volume and of the detached one. Red under
+    /// `mut_marker_before_any_cut`.
+    #[tokio::test]
+    async fn test_a_purge_leaves_no_closed_marker_of_a_volume_never_cut() {
+        use futures::TryStreamExt;
+        let dir = TempDir::new().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_on(&dir, store.clone()).await;
+        let markers = || async {
+            let all: Vec<String> = store.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+            all.into_iter().filter(|k| k.ends_with("/closed")).collect::<Vec<_>>()
+        };
+        for (name, detach) in [("attached-vol", false), ("detached-vol", true)] {
+            router.create_export(test_export_config(name), false, None, None).await.unwrap();
+            router.close_snapshot_owner(name, "cap-a").await.unwrap();
+            router.close_snapshot_owner(name, "cap-b").await.unwrap();
+            assert_eq!(markers().await.len(), 2, "{name}: both tags are closed");
+            let late = router.snapshot_export_owned(name, None, Some("cap-a")).await;
+            assert!(matches!(late, Err(RouterError::Cache(CacheError::OwnerClosed(_)))), "{name}: {late:?}");
+            if detach {
+                router.detach_export(name).await.unwrap();
+            }
+            router.purge_export(name, 0, 0).await.unwrap();
+            assert_eq!(markers().await, Vec::<String>::new(), "{name}: the purge left a closed marker");
+        }
+    }
+
     /// A closed marker goes only when older than the request bound, and goes with its export.
     #[tokio::test]
     async fn test_a_closed_marker_is_removed_only_when_older_than_the_request_bound() {
@@ -9628,7 +9656,7 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
             cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
@@ -9703,7 +9731,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 
