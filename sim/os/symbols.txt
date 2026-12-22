@@ -65,10 +65,10 @@ waitpid : refused
 waitid : refused
 pause : refused
 poll : refused
-socket : refused
+socket : hooked
 bind : refused
-send : refused
-recv : refused
+send : hooked
+recv : hooked
 sendmsg : refused
 recvmsg : refused
 pipe2 : refused
@@ -174,7 +174,7 @@ pow : harmless arithmetic
 epoll_create1 : harmless does not wait
 epoll_ctl : harmless does not wait; only the runtime's own wakers are registered, and they become ready by `write`
 eventfd : harmless does not wait
-socketpair : harmless does not wait; `send` and `recv` on it are refused
+socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command
 read : harmless a regular file or a non-blocking descriptor
 
