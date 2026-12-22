@@ -11,7 +11,7 @@
 //! | Status, code | Legal when |
 //! |---|---|
 //! | 409 `cache_lost` | the writer mark may be on another node, or on a disk that was lost. Never for a node's own mark (#436) |
-//! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too). `superseded`: before the call was answered, even if the node has attached anew since |
+//! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too). `superseded`: before the call was answered, even if the node has attached anew since; or a newer attach that failed may have seized the head all the same |
 //! | 409 `stale_record`, `expect_mismatch`, 404/410 `lineage_lost` | the volume may be purged, or no create of it was answered Ok. `stale_record` and `expect_mismatch`: or a replaced holder names the record of an incarnation purged since |
 //! | 409 `still_attached` | the node may hold the volume |
 //! | 409 `head_absent` | a create on a node that may still hold the files of a volume since purged elsewhere (`kernels/src/cache_loss.rs`, `may_make_head`: with no head, a directory that has served is left alone unless it owes nothing; a purge DELETE on that node releases it) |
@@ -580,7 +580,8 @@ impl Progress {
             409 if code == "cache_lost" => v.lost || other_attach || v.mark.iter().any(|&n| n != node),
             // The writer a rollback names took a new name since: another attach, or its own re-open.
             409 if code == "mark_moved" => c.request == Request::Rollback,
-            409 if code == "superseded" => superseded,
+            // An attach that failed may have seized the head all the same, over the node's own export.
+            409 if code == "superseded" => superseded || v.unproven > c.token,
             409 if code == "fenced" => fenced || superseded,
             409 if code == "stale_record" || code == "expect_mismatch" => {
                 self.purged(c.vol) || c.stale && v.knew.get(&node).is_some_and(|&at| v.purges > at)
@@ -1140,6 +1141,20 @@ mod tests {
         };
         assert_eq!(takeover(true), None);
         assert_eq!(takeover(false).as_deref(), Some("wrong_refusal"), "it drained, and cleared the mark");
+    }
+
+    #[test]
+    fn a_failed_attach_may_supersede_the_nodes_own_export() {
+        let call = |failed: bool| {
+            let mut h = made();
+            if failed {
+                h.fault(LINK_DOWN).call(N0, 0, attach_on(0).0, Request::Attach, 2).answer(0, server_error("unnamed")).wait(100);
+            }
+            h.call(N0, 0, DRAIN.0, DRAIN.1, 1).refused(409, "superseded");
+            h.judge()
+        };
+        assert_eq!(call(true), None);
+        assert_eq!(call(false).as_deref(), Some("wrong_refusal"));
     }
 
     #[test]
