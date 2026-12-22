@@ -173,6 +173,8 @@ pub proof fn thm_a_device_is_recovered_onto_an_export_only_when_it_is_glidefs_qu
         },
         // Liveness partner: the device that is glidefs's, parked, and records this export is recovered.
         (owned_spec(mark) && state == QUIESCED && recorded == Some(wanted)) ==> add_verdict_spec(mark, state, recorded, wanted) == Add::Recover,
+        // Nothing is added beside a parked glidefs device whose record cannot be read.
+        (owned_spec(mark) && state == QUIESCED && recorded is None) ==> add_verdict_spec(mark, state, recorded, wanted) == Add::Hold,
         // Only a parked glidefs device holds an add back; a readable record never does (the hold ends once the record can be read).
         add_verdict_spec(mark, state, recorded, wanted) == Add::Hold ==> owned_spec(mark) && state == QUIESCED && recorded is None,
 {
