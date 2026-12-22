@@ -5,9 +5,9 @@ is exactly one production transition (a distinct `file:line`). Red when:
   NO-ROW      a Site a model names is not in `ALL` (models/src/correspondence.rs) or has no row in the doc
   ORPHAN-ROW  a row (or an `ALL` entry) no model names, or an enum variant missing from `ALL`
   SHARED-LINE two rows name the same production line (two transitions, one site)
-  STALE-DOC   the doc's row set differs from `ALL`
-The anchor text and line numbers are checked by `cargo test -p glidefs-models --test correspondence` (it renders the doc); this gate is the
-set check that needs no build."""
+  STALE-DOC   the doc's row set differs from `ALL`, or a row's line number is not its anchor's
+  NO-ANCHOR   a row's production line is gone from its file
+`cargo test -p glidefs-models --test correspondence` renders the doc (`UPDATE_CORRESPONDENCE=1` rewrites it); this gate needs no build."""
 import sys, os, re, subprocess
 sys.dont_write_bytecode = True
 if "--self-test" in sys.argv:
@@ -33,6 +33,18 @@ for n in sorted(used - doc): bad.append(f"NO-ROW {n}: named by a model, no row i
 for n in sorted(variants - all_sites): bad.append(f"ORPHAN-ROW {n}: a Site variant missing from correspondence::ALL")
 for n in sorted(all_sites - used): bad.append(f"ORPHAN-ROW {n}: in ALL, named by no model")
 for n in sorted(doc ^ all_sites): bad.append(f"STALE-DOC {n}: the doc and ALL disagree")
+# `Name => s!("what", FILE or "file", "anchor")`; an anchor's line is the first that holds it (`line_of`).
+site_src = corr + rd("models/src/handoff_sites.rs")
+files = dict(re.findall(r'const ([A-Z_]+): &str = "([^"]+)";', site_src))
+STR = r'"((?:[^"\\]|\\.)*)"'
+cited, seen = dict(rows), set()
+for n, what, f, const, anchor in re.findall(r"\b([A-Z][A-Za-z0-9]*) => s!\(\s*" + STR + r"\s*,\s*(?:" + STR + r"|([A-Z_]+))\s*,\s*" + STR, site_src):
+    seen.add(n)
+    path, text = f or files[const], re.sub(r"\\(.)", r"\1", anchor)
+    line = next((i for i, l in enumerate(rd(path).split("\n"), 1) if text in l), None)
+    if line is None: bad.append(f"NO-ANCHOR {n}: `{text}` is not in {path}")
+    elif cited.get(n) not in (None, f"{path}:{line}"): bad.append(f"STALE-DOC {n}: the doc says {cited[n]}, the anchor is at {path}:{line}")
+for n in sorted(all_sites - seen): bad.append(f"NO-ANCHOR {n}: this gate cannot read its row")
 by = {}
 for n, site in rows: by.setdefault(site, []).append(n)
 for site, ns in sorted(by.items()):
