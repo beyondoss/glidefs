@@ -57,11 +57,11 @@ fn written(step: u64) -> Value {
 }
 
 fn downs(events: &[Value]) -> Vec<&str> {
-    events.iter().filter_map(|e| e["what"]["Down"]["disk"].as_str()).collect()
+    events.iter().filter(|e| e["what"]["Down"]["boot"]["node"] == 0).filter_map(|e| e["what"]["Down"]["disk"].as_str()).collect()
 }
 
 fn boots(events: &[Value]) -> Vec<u64> {
-    events.iter().filter_map(|e| e["what"]["Up"]["boot"].as_u64()).collect()
+    events.iter().filter(|e| e["what"]["Up"]["node"] == 0).filter_map(|e| e["what"]["Up"]["boot"].as_u64()).collect()
 }
 
 /// A crash of `kind` after a flush, then a read.

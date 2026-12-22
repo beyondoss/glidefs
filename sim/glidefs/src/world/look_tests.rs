@@ -2,7 +2,7 @@
 //! volume is served does not see it, for that node holds what it wrote; reading what is stored does.
 //! Each scenario runs in its own process, as there is one simulation per process.
 use super::*;
-use crate::check;
+use crate::check::{self, Rule};
 use crate::history::{Answer, Event, Page, What};
 use crate::plan::{Control as Op, Source, Step};
 use crate::world::lanes;
@@ -57,7 +57,11 @@ impl Stage {
         }
         let judged = || {
             let read: Vec<Event> = self.world.history.events().into_iter().filter(|e| !matches!(e.what, What::Stored { .. })).collect();
-            check::judge(&read)
+            check::judge(&read)?;
+            // Whether an EIO of a healthy world is a broken promise is the progress rule's, which stories do not judge yet.
+            let mut progress = check::progress::Progress::default();
+            read.iter().try_for_each(|e| progress.see(e))?;
+            progress.end()
         };
         let mut look = Look::new(&self.world, &self.plan);
         let worked = look.where_it_is();
