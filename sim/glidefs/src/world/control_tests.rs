@@ -1,7 +1,7 @@
 //! The caller against real nodes: each act on a healthy world, each refusal produced by a second caller, and each lost answer.
 //! Each scenario runs in its own process, as there is one simulation per process.
 use super::*;
-use crate::history::{Event, Page};
+use crate::history::{DiskLeft, Event, Page};
 use crate::plan::{Control as Op, Io};
 use crate::world::{IoReply, World, done};
 use std::cell::Cell;
@@ -206,6 +206,26 @@ fn a_caller_that_was_overtaken_lets_go() {
         let calls = s.run(c, 2, Op::Attach { on: 0 });
         assert!(refused(&calls, Attach, "fenced"), "{calls:?}");
         assert_eq!(c.attached(2), None);
+    });
+}
+
+/// A new disk is a new holder, which GlideFS never lets adopt another's head: instd purges what the create made instead of sending it for ever.
+#[test]
+fn a_create_cut_short_whose_disk_is_lost_is_purged() {
+    in_sim("a_create_cut_short_whose_disk_is_lost_is_purged", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        // The record as a node's death between the reply and the tag leaves it.
+        let made = Making { op: Op::Create { on: 0 }, on: 0, from: Origin::Blank, token: c.volume(0).token };
+        c.state().vols.get_mut(&0).expect("the record").life = Life::Making(made);
+        let node = &s.world.nodes[0];
+        node.power_off(DiskLeft::Nothing);
+        node.power_on();
+        assert!(node.wait_up(IO_WITHIN));
+        let calls = s.run(c, 0, Op::Drain);
+        assert!(refused(&calls, Create, "name_exists"), "{calls:?}");
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Create, Purge]);
+        assert_eq!(s.ok(c, 0, Op::Create { on: 0 }), [Create, Snapshot]);
     });
 }
 

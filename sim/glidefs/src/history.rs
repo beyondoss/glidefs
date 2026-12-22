@@ -40,6 +40,8 @@ pub enum What {
     Answer { step: StepId, call: u32, answer: Answer },
     /// What follows of this step is a replaced holder's doing ([`crate::plan::Act::Stale`]): the caller does not learn how it ends.
     Stale { step: StepId },
+    /// What a node said with a status of 500 or above, before its answer: an answer keeps one word, and Beyond's operators see all of it.
+    Said { step: StepId, call: u32, text: String },
     /// The step's target did not exist.
     Skipped { step: StepId },
     /// The step's target exists and the world cannot do this to it: a plan with it has not been tried in full.

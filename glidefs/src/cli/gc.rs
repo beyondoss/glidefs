@@ -957,7 +957,6 @@ const STOP_DRAIN: Duration = Duration::from_secs(20);
 #[cfg(feature = "test-utils")]
 #[allow(clippy::too_many_arguments)]
 pub async fn gc_one_shot_for_test(
-    state_file: &Path,
     object_store: &Arc<dyn object_store::ObjectStore>,
     db_path: &str,
     grace_period: Duration,
@@ -967,7 +966,7 @@ pub async fn gc_one_shot_for_test(
     collector_id: &str,
 ) -> Result<usize> {
     let collector = pass::Collector::new(collector_id, Vec::new())?;
-    let s = gc_one_shot(state_file, object_store, db_path, grace_period, 100_000, false, None, Some(metastore), pool_drained, cond_delete, &collector).await?;
+    let s = gc_one_shot(object_store, db_path, grace_period, 100_000, false, None, Some(metastore), pool_drained, cond_delete, &collector).await?;
     // The conditions `run_gc` exits non-zero on.
     if s.prefix_failures > 0 || s.total_wipe_refused > 0 || s.pass_no_verdict > 0 {
         anyhow::bail!("{} prefix(es) failed, {} refused, {} p/ pass(es) without a verdict", s.prefix_failures, s.total_wipe_refused, s.pass_no_verdict);

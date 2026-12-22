@@ -1,0 +1,16 @@
+{
+  "seed": 10627007028750934798,
+  "commit": "unknown",
+  "violation": {"rule":"progress","kind":"unexplained_error","text":"step 47, Write { page: 0, pages: 4, fua: false, fill: Own } of volume 3 on node 0: no export serves the device on a healthy node"},
+  "plan": {
+    "seed": 10627007028750934798,
+    "nodes": 1,
+    "setup": {"heads":"S3","path":"Handler","flush_blocks":null},
+    "steps": [
+      {"id":9,"gap_ms":0,"act":{"Control":[1,{"Create":{"on":0}}]}},
+      {"id":12,"gap_ms":499,"act":{"Chaos":{"Kill":{"node":0,"down_ms":801}}}},
+      {"id":41,"gap_ms":1428,"act":{"Chaos":{"Kill":{"node":0,"down_ms":0}}}},
+      {"id":42,"gap_ms":0,"act":{"Control":[3,{"Create":{"on":0}}]}}
+    ]
+  }
+}

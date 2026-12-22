@@ -475,6 +475,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             }
             What::LostTail { node, vol } => line("", None, None, format!("node{node} may read back a flipped last record of volume {vol}'s WAL as unfinished")),
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
+            What::Said { step, text, .. } => line("", None, Some(*step), format!("said: {text}")),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {

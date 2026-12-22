@@ -63,7 +63,7 @@ pub fn kind(rel: &str) -> Kind {
             _ => Kind::Unknown,
         },
         "layer-pending" | "layer-claims" => Kind::Data("layer-marker"),
-        "bless-lease" | "metastore" | "gc.layers.lease" => Kind::Infra,
+        "bless-lease" | "metastore" | "gc.layers.lease" | "gc.state" => Kind::Infra,
         _ if first.starts_with(".glidefs_compatibility_test_") => Kind::Data("probe"),
         _ => Kind::Unknown,
     }

@@ -23,6 +23,9 @@ use std::time::Duration;
 const DB: &str = "sim";
 /// How long a caller waits for any one answer.
 const DEADLINE: Duration = Duration::from_secs(120);
+/// How long the settle waits for a daemon that is starting. A start's request on a link that was cut waits out the object store client's whole
+/// timeout (`parse_object_store.rs`, `DEFAULT_REQUEST_TIMEOUT`, 300 s) though the link has healed; instd's sweep waits for as long as it takes.
+const BOOT_DEADLINE: Duration = Duration::from_secs(900);
 
 pub struct World {
     pub history: Arc<History>,
@@ -129,7 +132,7 @@ impl World {
             n.skew_clock(0);
             n.fail_syncs(0);
             // A node that does not come up stays without an `Up`: the rules see that.
-            n.wait_up(DEADLINE);
+            n.wait_up(BOOT_DEADLINE);
         }
         std::thread::sleep(RECOVERY);
         let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
