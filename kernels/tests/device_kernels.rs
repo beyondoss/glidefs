@@ -63,12 +63,12 @@ fn dv4_a_device_recorded_for_another_export_is_not_recovered() {
 
 #[test]
 fn the_scan_never_touches_a_foreign_or_serving_device() {
-    assert_eq!(scan_verdict(0xdead, QUIESCED, false, false), Scan::Foreign);
-    assert_eq!(scan_verdict(G, 1, true, false), Scan::Skip);
-    assert_eq!(scan_verdict(0xdead, 0, false, false), Scan::Foreign);
-    assert_eq!(scan_verdict(G, QUIESCED, false, false), Scan::Kill);
-    assert_eq!(scan_verdict(G, QUIESCED, true, true), Scan::Skip);
-    assert_eq!(scan_verdict(G, QUIESCED, true, false), Scan::Recover);
+    assert_eq!(scan_verdict(0xdead, QUIESCED, false, false, false), Scan::Foreign);
+    assert_eq!(scan_verdict(G, 1, true, false, false), Scan::Skip);
+    assert_eq!(scan_verdict(0xdead, 0, false, false, false), Scan::Foreign);
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, false), Scan::Kill);
+    assert_eq!(scan_verdict(G, QUIESCED, true, true, false), Scan::Skip);
+    assert_eq!(scan_verdict(G, QUIESCED, true, false, false), Scan::Recover);
 }
 
 #[test]
@@ -76,8 +76,8 @@ fn the_scan_never_touches_a_device_without_glidefss_mark() {
     // A control handle opened by id has no name, so every device reads `none`: only the mark in `ublksrv_flags` tells glidefs's device.
     for state in [0, 1, QUIESCED, 3] {
         for (placed, registered) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert_eq!(scan_verdict(0, state, placed, registered), Scan::Foreign, "a DEAD or QUIESCED device with no mark is never reclaimed");
-            assert_eq!(scan_verdict(OWNER_MARK ^ 1, state, placed, registered), Scan::Foreign);
+            assert_eq!(scan_verdict(0, state, placed, registered, false), Scan::Foreign, "a DEAD or QUIESCED device with no mark is never reclaimed");
+            assert_eq!(scan_verdict(OWNER_MARK ^ 1, state, placed, registered, false), Scan::Foreign);
         }
     }
     assert_eq!(add_verdict(0, QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Register);
@@ -102,10 +102,14 @@ fn the_sweep_rechecks_the_device_before_it_deletes_it() {
 #[test]
 fn the_scan_reclaims_a_dead_device() {
     // A reservation dropped at shutdown leaves a DEAD device (added, never started or already stopped): nothing can recover it, so it is deleted.
-    assert_eq!(scan_verdict(G, 0, false, false), Scan::Kill);
-    assert_eq!(scan_verdict(G, 0, true, false), Scan::Kill, "a DEAD device cannot be recovered, placed or not");
-    assert_eq!(scan_verdict(G, 0, true, true), Scan::Skip, "an export that already has a device keeps it");
-    assert_eq!(scan_verdict(G, 3, false, false), Scan::Skip, "a state the kernel does not define is left alone");
+    assert_eq!(scan_verdict(G, 0, false, false, false), Scan::Kill);
+    assert_eq!(scan_verdict(G, 0, true, false, false), Scan::Kill, "a DEAD device cannot be recovered, placed or not");
+    assert_eq!(scan_verdict(G, 0, true, true, false), Scan::Skip, "an export that already has a device keeps it");
+    // A withheld export's parked device waits for the retry that places it; a dead one is no use to anyone (`mut_scan_reclaims_owed`).
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, true), Scan::Skip);
+    assert_eq!(scan_verdict(G, QUIESCED, true, false, true), Scan::Recover);
+    assert_eq!(scan_verdict(G, 0, false, false, true), Scan::Kill);
+    assert_eq!(scan_verdict(G, 3, false, false, false), Scan::Skip, "a state the kernel does not define is left alone");
 }
 
 #[test]

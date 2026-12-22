@@ -176,6 +176,7 @@ mut_attach_answers_before_live = []
 mut_drop_counts_inflight_registration = []
 # A second attach of a name is admitted while the first is in progress: Verus red on `attach_kernel::lemma_every_name_event_keeps_the_invariant`.
 mut_attach_no_hold = []
+mut_keeps_owed_unwind = []
 
 # A named pack past its grace period is reclaimed; only snapshots name a pack: Verus red on `pack_liveness::pack_verdict`.
 mut_gc_reclaims_named = []
@@ -266,6 +267,10 @@ mut_d7b_today = []
 mut_w1_today = []
 # A failed sync of the data files or the WAL leaves no trace (origin/main): the next FLUSH answers Ok.
 mut_failed_sync_forgotten = []
+# A flush publishes its rotated file's blocks before that file is synced (origin/main).
+mut_publish_before_sync = []
+# A cache whose local sync failed reports a snapshot (origin/main).
+mut_latched_cut_reported = []
 mut_restart_is_power_loss = []
 mut_restart_forgets_failed_sync = []
 mut_latched_open_rewrites_wal = []
@@ -518,6 +523,10 @@ mut_run_file_always_removed = []
 mut_scan_ignores_ownership = []
 # The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
 mut_scan_skips_dead = []
+# The startup scan deletes the parked device of a withheld export: Verus red on `ublk_ctrl_kernel::scan_verdict`.
+mut_scan_reclaims_owed = []
+# A detach gives up a withheld export a retry can still serve: Verus red on `export_lifecycle::thm_a_detach_drops_only_what_can_never_serve`.
+mut_detach_forgets_withheld = []
 # A device with no ownership marker (the old `none` name, which every device read as) is taken for glidefs's: Verus red and `the_scan_never_touches_a_device_without_glidefss_mark`.
 mut_scan_unmarked_is_owned = []
 # The sweep deletes the id the scan probed without re-reading the device: Verus red and `the_sweep_rechecks_the_device_before_it_deletes_it`.

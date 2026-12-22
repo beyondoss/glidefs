@@ -604,7 +604,7 @@ async fn create_or_attach_volume(
     // One attach of a name at a time (`attach_kernel::attach_admit`): held from before the map is read until this attach has ended, unwind
     // included. So an export found below was installed by no attach still running, and what this one unwinds it installed itself.
     let Some(hold) = router.hold_attach(name) else {
-        return retry_later_response(&format!("retry_later: another attach of '{name}' is in progress; retry the request"));
+        return held_response(name);
     };
 
     // A resize holds the name: every other PUT of it waits (a second resize included). A resize that left its detach owed is finished first, so
@@ -674,15 +674,16 @@ async fn create_or_attach_volume(
         if req.size_gb > current_size_gb {
             return match router.resize_export(name, req.size_gb).await {
                 Ok(()) => {
-                    let transport = export.transport.as_str();
+                    // The resize gives back the device the export had. One that had none (a create cut off before its device) gets it here.
                     #[cfg(target_os = "linux")]
-                    if let Err(e) = router.register_device(name, transport).await {
-                        warn!(export = %name, error = %e, "device re-registration after resize failed");
-                        if transport == "ublk" {
+                    if router.get_export_info(name).await.is_some_and(|i| i.device.is_none())
+                        && let Err(e) = router.register_device(name, &export.transport).await
+                    {
+                        warn!(export = %name, error = %e, "device registration after resize failed");
+                        if export.transport == "ublk" {
                             return device_error_response(name, &e);
                         }
                     }
-                    let _ = transport;
                     match router.get_export_info(name).await {
                         Some(info) => {
                             json_response(StatusCode::OK, &ExportInfoResponse::from(info))
@@ -937,7 +938,16 @@ async fn create_or_attach_volume(
             if let Err(e) = register_result {
                 warn!(export = %name, error = %e, "device registration failed");
             }
-            attach.kept();
+            // A head a failed create still owes the delete of is taken over before it is anyone's (`attach_kernel::may_keep`).
+            if !attach_kernel::may_keep(attach.owes, false) {
+                if let Err(e) = router.take_over_owed_head(name).await {
+                    attach.unwind().await;
+                    error!(export = %name, error = %e, "the head of a failed create could not be taken over");
+                    return refusal(name, e);
+                }
+                attach.owes = false;
+            }
+            attach.finish();
             let _ = transport;
 
             tracing::info!(
@@ -979,6 +989,11 @@ fn volume_name_of<'a>(parts: &[&'a str]) -> Option<&'a str> {
     }
 }
 
+/// An attach or a removal holds the name.
+fn held_response(name: &str) -> Response<BoxBody> {
+    retry_later_response(&format!("retry_later: another attach or removal of '{name}' is in progress; retry the request"))
+}
+
 /// A create of `name` has not yet acknowledged its head's `Live` PUT: every other request for the name is told to retry.
 fn going_live_response(name: &str) -> Response<BoxBody> {
     error_response(
@@ -1015,6 +1030,9 @@ struct AttachGuard {
     pending: Option<PendingLive>,
     /// `register_device` is in flight (set before the join, cleared after it): true at a drop means the registration was cut off.
     registering: bool,
+    /// An earlier failed create of the name owes its unwind and this attach has not taken the head over (`attach_kernel::may_keep`). The hold
+    /// keeps the answer true for the life of the guard: no unwind of the name is booked or replayed meanwhile.
+    owes: bool,
     finished: bool,
 }
 
@@ -1022,6 +1040,7 @@ impl AttachGuard {
     fn new(router: &Arc<ExportRouter>, hold: AttachHold, transport: &str, needs_device: bool, attempt: Option<UnsavedAttempt>, pending: Option<PendingLive>) -> Self {
         Self {
             router: Arc::clone(router),
+            owes: router.owes_unwind(hold.name()),
             hold: Some(hold),
             transport: transport.to_string(),
             needs_device,
@@ -1032,14 +1051,6 @@ impl AttachGuard {
             pending,
             registering: false,
             finished: false,
-        }
-    }
-
-    /// The export stays and is served.
-    fn kept(&mut self) {
-        self.finish();
-        if let Some(hold) = &self.hold {
-            self.router.end_owed_unwinds(hold.name());
         }
     }
 
@@ -1062,8 +1073,9 @@ impl Drop for AttachGuard {
         if self.finished {
             return;
         }
-        if attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering) == attach_kernel::Fate::Keep {
-            self.kept();
+        let saved = self.saved && attach_kernel::may_keep(self.owes, false);
+        if attach_kernel::drop_fate(self.needs_device, self.registered, saved, self.live, self.registering) == attach_kernel::Fate::Keep {
+            self.finish();
             return;
         }
         let Some(hold) = self.hold.take() else { return };
@@ -1435,10 +1447,7 @@ where
                 ),
                 // Boot withheld it (`boot_fate`): a typed error, never a 404 that reads as "gone".
                 None => match router.withheld_answer(name) {
-                    Some((glidefs_kernels::export_lifecycle::Fate::Withhold410, msg)) => {
-                        error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
-                    }
-                    Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
+                    Some((fate, msg)) => withheld_response(fate, &msg),
                     None => match record.as_ref() {
                         // Not attached here: the head at the caller's pool answers (the gate admitted the record).
                         Some((pool, _)) => match router.stored_export_info(name, pool).await {
@@ -1716,6 +1725,11 @@ where
                 .unwrap_or(false);
 
             let _set = router.export_set_changing().await;
+            // A removal takes the name as an attach does (`attach_kernel::attach_admit`): run beside one, it can find nothing, answer Ok and
+            // leave the attach to serve what it then installs.
+            let Some(_hold) = router.hold_attach(name) else {
+                return Ok(held_response(name));
+            };
             let (generation, lease_revision) = request_token(&req);
             let pool = record.as_ref().map(|r| r.0.as_str()).unwrap_or(name);
             // `expect_ver`: a purge on the caller's earlier read of the head (instd's staging eviction). 409 `expect_mismatch:` leaves the head alone.
@@ -2083,6 +2097,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_superseded_dropped_blocks_total Unpublished blocks dropped with exports another node's attach superseded: they could never be published");
                 let _ = writeln!(output, "# TYPE glidefs_superseded_dropped_blocks_total counter");
                 let _ = writeln!(output, "glidefs_superseded_dropped_blocks_total {}", router.superseded_dropped_blocks());
+                let _ = writeln!(output, "# HELP glidefs_exports_withheld Exports this node owes and does not serve (boot recovery or a grow's reopen failed): retried every 30 s (alert: > 0 for 5m)");
+                let _ = writeln!(output, "# TYPE glidefs_exports_withheld gauge");
+                let _ = writeln!(output, "glidefs_exports_withheld {}", router.withheld_count());
                 let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
                 let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
                 let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
@@ -2362,7 +2379,23 @@ where
         _ => error_response(StatusCode::NOT_FOUND, "Not found"),
     };
 
+    // A withheld export is not gone: a route that answered 404 because it is not open here says so, typed, instead.
+    if response.status() == StatusCode::NOT_FOUND
+        && let ["api", "exports", name, _, ..] = path_parts.as_slice()
+        && let Some((fate, message)) = router.withheld_answer(name)
+    {
+        return Ok(withheld_response(fate, &message));
+    }
+
     Ok(response)
+}
+
+/// The typed answer for a withheld export: `410 lineage_lost:` or `503 recovery_failed:`.
+fn withheld_response(fate: glidefs_kernels::export_lifecycle::Fate, message: &str) -> Response<BoxBody> {
+    match fate {
+        glidefs_kernels::export_lifecycle::Fate::Withhold410 => error_response(StatusCode::GONE, &format!("lineage_lost: {message}")),
+        _ => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {message}")),
+    }
 }
 
 /// HTTP API server for export management.
@@ -2509,7 +2542,8 @@ mod tests {
         let src = include_str!("api.rs");
         let prod = &src[..src.find("\n#[cfg(test)]\nmod tests {").expect("tests module")];
         let drop_impl = &prod[prod.find("impl Drop for AttachGuard").expect("Drop")..];
-        assert!(drop_impl.contains("attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering)"));
+        assert!(drop_impl.contains("attach_kernel::drop_fate(self.needs_device, self.registered, saved, self.live, self.registering)"));
+        assert!(drop_impl.contains("let saved = self.saved && attach_kernel::may_keep(self.owes, false);"));
         assert!(!drop_impl[..drop_impl.find("\n}\n").unwrap()].contains("attach_kernel::attach_fate("));
         let set = prod.find("attach.registering = true;").expect("registering set");
         let join = prod.find("router.register_device(name, &transport)").expect("the registration");
@@ -2764,6 +2798,115 @@ mod tests {
 
         let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
+        assert_resized(&router).await;
+    }
+
+    const SMALL_BYTES: u64 = (0.01 * 1_073_741_824.0) as u64;
+
+    /// A grow that records the size and then cannot open the volume again (every read fails from the close on).
+    async fn failed_reopen(temp: &TempDir) -> (Arc<ExportRouter>, Arc<PutFailingStore>, String) {
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(temp, store.clone()).await;
+        router.drain_export("vol1").await.unwrap();
+        let uri = format!("/api/exports/vol1?{}", attach_q(&router, "vol1", "vol1").await);
+        let gate = router.hold_resize_at(3);
+        let (r, u) = (Arc::clone(&router), uri.clone());
+        let put = tokio::spawn(async move { request_raw(&r, Method::PUT, &u, Some(BIG)).await });
+        gate.reached.notified().await;
+        store.fail_gets.store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+        let resp = put.await.unwrap();
+        let status = resp.status();
+        let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert!(text.contains("recovery_failed:"), "{text}");
+        (router, store, uri)
+    }
+
+    fn heal(store: &PutFailingStore) {
+        store.fail_gets.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The query of a name route of `vol1` (its record).
+    fn record_of(attach_uri: &str) -> &str {
+        attach_uri.split_once('?').unwrap().1
+    }
+
+    /// Red on the base: the reopen's one failure left no export, nothing retried it, and every route answered 404.
+    #[tokio::test]
+    async fn a_grow_whose_reopen_fails_is_served_again_with_no_request() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        assert_eq!(router.withheld_count(), 1, "the node still owes the export");
+        heal(&store);
+        // What the daemon runs, started after the grow failed.
+        tokio::time::pause();
+        let supervisor = tokio::spawn(Arc::clone(&router).supervise_withheld());
+        tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+        tokio::time::resume();
+        for _ in 0..500 {
+            if router.withheld_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        supervisor.abort();
+        assert_eq!(router.withheld_count(), 0, "served again with no request: {uri}");
+        assert_resized(&router).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_grow_that_could_not_reopen_gets_a_typed_answer() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        // Still failing: the retry keeps it, at the size the head has.
+        router.retry_withheld().await;
+        assert_eq!(router.withheld_count(), 1);
+        heal(&store);
+        let q = record_of(&uri);
+        for (method, path) in [
+            (Method::GET, format!("/api/exports/vol1?{q}")),
+            (Method::GET, format!("/api/exports/vol1/metrics?{q}")),
+            (Method::POST, format!("/api/exports/vol1/snapshot?{q}")),
+            (Method::POST, format!("/api/exports/vol1/drain?{q}")),
+        ] {
+            let resp = request_raw(&router, method.clone(), &path, None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+        // A detach is not answered Ok: the retry would serve the volume again after it.
+        let resp = request_raw(&router, Method::DELETE, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        router.retry_withheld().await;
+        assert_resized(&router).await;
+        let resp = request_raw(&router, Method::DELETE, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "detached once it serves");
+        assert_eq!(router.withheld_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_purge_of_a_withheld_export_works() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        heal(&store);
+        let resp = request_raw(&router, Method::DELETE, &format!("{uri}&purge=true&generation=1&lease_revision=1"), None).await;
+        let status = resp.status();
+        let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(router.withheld_count(), 0, "nothing is retried");
+        router.retry_withheld().await;
+        assert!(router.get_export_info("vol1").await.is_none());
+    }
+
+    /// The caller's record still says the old size: the volume opens at the size the head has.
+    #[tokio::test]
+    async fn a_put_of_the_old_size_opens_a_withheld_export_at_the_heads_size() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        heal(&store);
+        let resp = request_raw(&router, Method::PUT, &uri, Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(router.withheld_count(), 0);
+        assert!(router.get_export_info("vol1").await.expect("attached").size > SMALL_BYTES);
         assert_resized(&router).await;
     }
 
@@ -4145,6 +4288,8 @@ mod tests {
     struct PutFailingStore {
         inner: object_store::memory::InMemory,
         fail_puts: std::sync::atomic::AtomicBool,
+        /// While set, every GET fails: a disk or store read error that passes.
+        fail_gets: std::sync::atomic::AtomicBool,
         /// The next this-many If-Match PUTs of the volume `vol1`'s head (`Creating -> Live`) fail without landing.
         fail_live_puts: std::sync::atomic::AtomicU32,
         /// While set, the `Creating -> Live` PUT of `vol1`'s head never answers (it signals `live_stalled` first): the create's join is cut off there.
@@ -4169,6 +4314,7 @@ mod tests {
             Self {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
+                fail_gets: std::sync::atomic::AtomicBool::new(false),
                 fail_live_puts: std::sync::atomic::AtomicU32::new(0),
                 stall_live: std::sync::atomic::AtomicBool::new(false),
                 live_stalled: tokio::sync::Notify::new(),
@@ -4268,6 +4414,9 @@ mod tests {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if self.fail_gets.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::from_raw_os_error(5)) });
+            }
             if !options.head && location.as_ref().contains("/h/") {
                 self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -7131,6 +7280,159 @@ mod tests {
         assert!(!router.is_attached("vol1"), "unwound before the name was released");
         let after = put_vol1(Arc::clone(&router), 1, 1).await;
         assert_ne!(after.0, StatusCode::SERVICE_UNAVAILABLE, "admitted after the unwind: {after:?}");
+    }
+
+    // ---- a cleanup that runs late never touches a volume someone else now has ----------------------------------------------------------------------
+
+    /// Attempt A (holder 1:1, token (1, 1), as `put_vol1(.., 1, 1)` sends) writes `vol1`'s head, fails, and its unwind fails too: the unwind is owed.
+    async fn a_create_whose_unwind_is_owed(router: &Arc<ExportRouter>, store: &PutFailingStore) {
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1);
+        let hold = router.hold_attach("vol1").unwrap();
+        router.create_export_deferred(blank_config(), false, None, None, Default::default(), Some(&a), Some(who), &hold).await.unwrap();
+        router.stamp_writer("vol1", &a);
+        assert_eq!(router.enforce_attach_fence_on("vol1", 1, 1, Some(who), None).await.unwrap(), crate::block::fence::Fence::Grant);
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
+        router.unwind_failed_create(&hold, "nbd", Some(&a)).await.expect_err("the delete outage fails the unwind");
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(router.owed_cleanups(), 1);
+    }
+
+    fn journal(temp: &TempDir) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        std::fs::read_dir(temp.path().join("owed")).unwrap().map(|e| e.unwrap().path()).map(|p| (p.clone(), std::fs::read(p).unwrap())).collect()
+    }
+
+    async fn head_exists(store: &PutFailingStore) -> bool {
+        keys(store).await.iter().any(|k| k.ends_with(&format!("/{}", crate::head::key_of("vol1"))))
+    }
+
+    /// A later create (and a later attach) adopts the head and is answered 201; the journal entry's removal is lost (a disk error: the file is put
+    /// back), the daemon restarts, and its pass runs before the export is live again. The volume stays.
+    #[tokio::test]
+    async fn an_owed_unwind_never_deletes_the_volume_a_later_request_adopted() {
+        for intent in [Intent::Create, Intent::Attach] {
+            let temp = TempDir::new().unwrap();
+            let store = Arc::new(PutFailingStore::new());
+            let router = create_test_router_with_store(&temp, store.clone()).await;
+            a_create_whose_unwind_is_owed(&router, &store).await;
+            let owed = journal(&temp);
+            assert_eq!(owed.len(), 1);
+
+            let inc = router.head_incarnation("vol1", "vol1").await.unwrap().expect("A's head");
+            let put_req: CreateVolumeRequest = serde_json::from_str(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#).unwrap();
+            let from = FromRef::parse(None).unwrap();
+            let record = (intent == Intent::Attach).then(|| "vol1".to_string());
+            let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+            let resp = create_or_attach_volume(&router, "vol1", &put_req, &from, None, intent, record, (intent == Intent::Attach).then_some(inc), who).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{intent:?}");
+
+            for (path, bytes) in &owed {
+                std::fs::write(path, bytes).unwrap();
+            }
+            drop(router);
+            let restarted = create_test_router_with_store(&temp, store.clone()).await;
+            assert_eq!(restarted.owed_cleanups(), 1, "{intent:?}: the entry survived");
+            restarted.settle_owed().await;
+            assert!(head_exists(&store).await, "{intent:?}: the replay deleted the adopter's volume");
+            assert_eq!(restarted.owed_cleanups(), 0, "{intent:?}: and the entry is over");
+        }
+    }
+
+    /// The store takes no write while a create adopts a head whose unwind is owed: it is not answered success, and the unwind stays owed.
+    #[tokio::test]
+    async fn an_adoption_that_cannot_write_the_head_is_not_answered() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        a_create_whose_unwind_is_owed(&router, &store).await;
+        store.set_fail(true);
+        let answered = put_vol1(Arc::clone(&router), 1, 1).await;
+        store.set_fail(false);
+        assert!(!answered.0.is_success(), "answered with the head still the failed create's: {answered:?}");
+        assert!(!router.is_attached("vol1"));
+        assert_eq!(router.owed_cleanups(), 1, "nobody has the volume: the unwind is still owed");
+    }
+
+    /// A dropped attach that has not taken an owed head over is never kept.
+    #[tokio::test]
+    async fn an_attach_dropped_before_it_took_an_owed_head_over_is_unwound() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        a_create_whose_unwind_is_owed(&router, &store).await;
+        let hold = router.hold_attach("vol1").unwrap();
+        router.create_export(blank_config(), false, None, None).await.unwrap();
+        let mut guard = AttachGuard::new(&router, hold, "nbd", false, None, None);
+        guard.saved = true;
+        drop(guard);
+        for _ in 0..500 {
+            if router.hold_attach("vol1").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!router.is_attached("vol1"), "kept, with the head still the failed create's");
+        assert_eq!(router.owed_cleanups(), 1);
+    }
+
+    /// A DELETE that arrives while an attach of the name is in flight removes nothing and says so: 503 `retry_later`. Answered Ok, the attach
+    /// would go on to install and serve the export. Repeated after the attach ended, it removes it.
+    #[tokio::test]
+    async fn a_delete_during_an_attach_is_told_to_retry() {
+        for purge in ["?purge=true&generation=1&lease_revision=1", ""] {
+            let temp = TempDir::new().unwrap();
+            let router = create_test_router_with_store(&temp, Arc::new(PutFailingStore::new())).await;
+            let (mut first, gate) = first_attach_held_at_the_lookup(&router, 1).await;
+            let uri = format!("/api/exports/vol1{purge}");
+            let early = request(&router, Method::DELETE, &uri, None).await;
+            assert_eq!(early.status(), StatusCode::SERVICE_UNAVAILABLE, "{purge:?}");
+            gate.release.notify_one();
+            assert_eq!(first.as_mut().await.0, StatusCode::CREATED);
+            let after = request(&router, Method::DELETE, &uri, None).await;
+            assert_eq!(after.status(), StatusCode::OK, "{purge:?}");
+            assert!(!router.is_attached("vol1"));
+        }
+    }
+
+    /// An attach whose client went away holds the name until its unwind ran: a DELETE meanwhile is told to retry, and is answered after it.
+    #[tokio::test]
+    async fn a_delete_after_a_dropped_attach_is_admitted_once_it_is_unwound() {
+        let temp = TempDir::new().unwrap();
+        let router = create_test_router_with_store(&temp, Arc::new(PutFailingStore::new())).await;
+        let hold = router.hold_attach("vol1").unwrap();
+        router.create_export(blank_config(), false, None, None).await.unwrap();
+        drop(AttachGuard::new(&router, hold, "nbd", false, None, None)); // unsaved: the unwind is spawned and has not run
+        let early = request(&router, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(early.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for _ in 0..500 {
+            if router.hold_attach("vol1").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
+    }
+
+    /// The pass that replays an owed purge waits for an attach of the name that is in flight, as the DELETE route does; it never waits for itself.
+    #[tokio::test]
+    async fn an_owed_purge_waits_for_an_attach_in_flight() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(put_vol1(Arc::clone(&router), 1, 1).await.0, StatusCode::CREATED);
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
+        assert!(!resp.status().is_success());
+        assert_eq!(router.owed_cleanups(), 1);
+
+        let (mut first, gate) = first_attach_held_at_the_lookup(&router, 1).await;
+        router.settle_owed().await;
+        assert_eq!(router.owed_attempts_total(), 0, "the owed purge ran under an attach in flight");
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+        let answered = first.as_mut().await;
+        router.settle_owed().await;
+        assert_eq!(router.owed_cleanups(), 0, "{answered:?}");
     }
 
     /// A second create of a new volume cannot delete the head the first made. Without the hold: the second finds the first's export, stamps its own

@@ -1,0 +1,20 @@
+{
+  "seed": 11147892069971504721,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"lost_flushed_write","text":"step 61 read page 4868 of volume 0 and found Zero, never written; it could hold {Written(52)}; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | step 10 Snapshot on node 0: Snapshot(2) | step 43 Snapshot on node 0: Snapshot(4) | Boot { node: 0, boot: 1 } died, leaving SyncedAtLeast | step 57 Attach on node 0: Ok"},
+  "plan": {
+    "seed": 11147892069971504721,
+    "nodes": 2,
+    "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":null},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":10,"gap_ms":0,"act":{"Control":[0,"Snapshot"]}},
+      {"id":39,"gap_ms":424,"act":{"Guest":[0,{"Write":{"page":4867,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":40,"gap_ms":0,"act":{"Guest":[0,"Flush"]}},
+      {"id":43,"gap_ms":3107,"act":{"Control":[0,"Snapshot"]}},
+      {"id":51,"gap_ms":3520,"act":{"Chaos":{"FailSyncs":{"node":0,"n":1}}}},
+      {"id":52,"gap_ms":1,"act":{"Guest":[0,{"Write":{"page":4868,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":56,"gap_ms":4251,"act":{"Chaos":{"PowerLoss":{"node":0,"down_ms":372}}}}
+    ]
+  }
+}

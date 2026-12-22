@@ -69,29 +69,18 @@ where
         target.write_entry_to_tar(entry, &mut builder, &mut seen_inodes)?;
     }
 
-    // Deleted entries: in base but not target.
-    // Track deleted directory prefixes to suppress child whiteouts.
-    let mut deleted_dir_prefixes: Vec<String> = Vec::new();
-
+    // Deleted entries: in base but not target. A whiteout is needed only where the parent is still a directory: a parent
+    // that was deleted or replaced takes everything under it along.
     for base_entry in &base_entries {
         if target_map.contains_key(base_entry.path.as_str()) {
             continue;
         }
-
-        // Skip children of already-deleted directories.
-        let under_deleted = deleted_dir_prefixes
-            .iter()
-            .any(|prefix| base_entry.path.starts_with(prefix.as_str()));
-        if under_deleted {
-            continue;
+        let parent_stays = base_entry.path.rsplit_once('/').is_none_or(|(parent, _)| {
+            target_map.get(parent).is_some_and(|e| (e.mode & TYPE_MASK) == format::S_IFDIR)
+        });
+        if parent_stays {
+            write_whiteout(&mut builder, &base_entry.path)?;
         }
-
-        let is_dir = (base_entry.mode & TYPE_MASK) == format::S_IFDIR;
-        if is_dir {
-            deleted_dir_prefixes.push(format!("{}/", base_entry.path));
-        }
-
-        write_whiteout(&mut builder, &base_entry.path)?;
     }
 
     builder.into_inner()
