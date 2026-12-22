@@ -300,7 +300,7 @@ impl Content {
             .collect();
         let found: Vec<usize> = (0..w.clusters.len()).filter(|i| w.clusters[*i].value == value).collect();
         let kind = if found.is_empty() {
-            if value == Page::Garbage { "garbage" } else { "future_or_foreign_write" }
+            if matches!(value, Page::Garbage | Page::Flipped(_)) { "garbage" } else { "future_or_foreign_write" }
         } else if found.iter().any(|i| w.readable(&w.clusters[*i])) {
             "stale_read"
         } else if found.iter().all(|i| w.clusters[*i].place != Place::Shadowed)
