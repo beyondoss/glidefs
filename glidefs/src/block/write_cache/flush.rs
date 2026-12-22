@@ -669,7 +669,7 @@ impl WriteCache<Active> {
         let held = crate::block::fence::compose_token(g, l);
         let blank = vm.read().serialize().expect("blank manifest serializes");
         match heads.create_unheld(&self.inner.export_name, held, crate::head::HeadLife::Live, Bytes::from_static(b"{}"), blank.into()).await.expect("create the test head") {
-            crate::head::Created::Created(handle) => self.set_head(Arc::new(handle)).await,
+            crate::head::Created::Created(handle, _) => self.set_head(Arc::new(handle)).await,
             _ => self.attach_head(&heads, None).await.expect("attach the test head"),
         }
     }
