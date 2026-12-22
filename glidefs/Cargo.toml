@@ -501,6 +501,9 @@ mut_h4_today = ["glidefs-kernels/mut_h4_today"]
 mut_d7_today = ["glidefs-kernels/mut_d7_today"]
 mut_d7b_today = ["glidefs-kernels/mut_d7b_today"]
 mut_w1_today = ["glidefs-kernels/mut_w1_today"]
+mut_failed_sync_forgotten = ["glidefs-kernels/mut_failed_sync_forgotten"]
+# A sync that succeeds does not wait for the syncs running beside it: one of them may have consumed its error.
+mut_sync_claim_unfenced = []
 # Area W (one writer): handoff gate and token sync/latch mutants (kernels forwarded).
 mut_w2_today = ["glidefs-kernels/mut_w2_today"]
 mut_w2_cut_ignores_inflight = ["glidefs-kernels/mut_w2_cut_ignores_inflight"]
