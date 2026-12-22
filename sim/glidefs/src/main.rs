@@ -207,7 +207,8 @@ fn selftest() -> Selftest {
 
 fn wrong_rule(history: &[Event]) -> Option<Violation> {
     let mut writes = BTreeSet::new();
-    history.iter().find_map(|e| match &e.what {
+    // The settle writes too: only what the story itself did counts, or there is nothing left to shrink to.
+    history.iter().take_while(|e| !matches!(e.what, What::Settled)).find_map(|e| match &e.what {
         What::Io { step, io: Io::Write { .. }, .. } => {
             writes.insert(*step);
             None

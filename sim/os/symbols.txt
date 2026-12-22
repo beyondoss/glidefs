@@ -20,6 +20,9 @@ gettid : hooked
 syscall : hooked
 epoll_wait : hooked
 write : hooked
+time : hooked
+gettimeofday : hooked
+getentropy : hooked
 # the file calls (`hooks_fs`)
 open : hooked
 open64 : hooked
@@ -79,6 +82,23 @@ setgid : refused
 setgroups : refused
 setpgid : refused
 setsid : refused
+select : refused
+connect : refused
+accept : refused
+getaddrinfo : refused
+mount : refused
+umount2 : refused
+fanotify_init : refused
+fanotify_mark : refused
+shmget : refused
+shmat : refused
+shmdt : refused
+symlink : refused
+setxattr : refused
+lsetxattr : refused
+dlopen : refused
+pthread_cond_wait : refused
+pthread_cond_timedwait : refused
 
 # the toolchain's and the loader's
 _Unwind_Backtrace : harmless walks this thread's stack
@@ -194,6 +214,110 @@ readlink : harmless a file operation
 realpath : harmless a file operation
 stat64 : harmless a file operation
 statx : harmless a file operation
+
+# memory and strings, and the checked forms of them
+__memcpy_chk : harmless reads or writes the caller's memory
+__memset_chk : harmless reads or writes the caller's memory
+memchr : harmless reads or writes the caller's memory
+strchr : harmless reads or writes the caller's memory
+strcmp : harmless reads or writes the caller's memory
+strcpy : harmless reads or writes the caller's memory
+strcspn : harmless reads or writes the caller's memory
+strncmp : harmless reads or writes the caller's memory
+strncpy : harmless reads or writes the caller's memory
+strpbrk : harmless reads or writes the caller's memory
+strrchr : harmless reads or writes the caller's memory
+strspn : harmless reads or writes the caller's memory
+strstr : harmless reads or writes the caller's memory
+strtok : harmless reads or writes the caller's memory
+strtol : harmless reads or writes the caller's memory
+strtoul : harmless reads or writes the caller's memory
+__isoc23_strtol : harmless reads or writes the caller's memory
+__isoc99_sscanf : harmless reads or writes the caller's memory
+qsort : harmless reads or writes the caller's memory
+__ctype_b_loc : harmless reads or writes the caller's memory
+__ctype_tolower_loc : harmless reads or writes the caller's memory
+__fdelt_chk : harmless reads or writes the caller's memory
+gmtime_r : harmless reads or writes the caller's memory
+gai_strerror : harmless reads or writes the caller's memory
+
+# stdio. It reaches the kernel past the hooks: vendored C reads its configuration through it, and a write to a simulated disk would be caught at power loss
+__fprintf_chk : harmless buffered files and the standard streams
+__vfprintf_chk : harmless buffered files and the standard streams
+fclose : harmless buffered files and the standard streams
+feof : harmless buffered files and the standard streams
+ferror : harmless buffered files and the standard streams
+fflush : harmless buffered files and the standard streams
+fgets : harmless buffered files and the standard streams
+fileno : harmless buffered files and the standard streams
+fopen : harmless buffered files and the standard streams
+fopen64 : harmless buffered files and the standard streams
+fputc : harmless buffered files and the standard streams
+fputs : harmless buffered files and the standard streams
+fread : harmless buffered files and the standard streams
+fseek : harmless buffered files and the standard streams
+ftell : harmless buffered files and the standard streams
+fwrite : harmless buffered files and the standard streams
+perror : harmless buffered files and the standard streams
+stderr : harmless buffered files and the standard streams
+stdin : harmless buffered files and the standard streams
+
+# vendored C's locks. One held by a descheduled thread would block the thread that wants it in the kernel, and the watchdog ends the run
+pthread_attr_setdetachstate : harmless a lock or thread-local bookkeeping
+pthread_cond_broadcast : harmless a lock or thread-local bookkeeping
+pthread_cond_destroy : harmless a lock or thread-local bookkeeping
+pthread_cond_init : harmless a lock or thread-local bookkeeping
+pthread_cond_signal : harmless a lock or thread-local bookkeeping
+pthread_getspecific : harmless a lock or thread-local bookkeeping
+pthread_mutex_destroy : harmless a lock or thread-local bookkeeping
+pthread_mutex_init : harmless a lock or thread-local bookkeeping
+pthread_once : harmless a lock or thread-local bookkeeping
+pthread_rwlock_destroy : harmless a lock or thread-local bookkeeping
+pthread_rwlock_init : harmless a lock or thread-local bookkeeping
+pthread_rwlock_rdlock : harmless a lock or thread-local bookkeeping
+pthread_rwlock_unlock : harmless a lock or thread-local bookkeeping
+pthread_rwlock_wrlock : harmless a lock or thread-local bookkeeping
+
+# facts and no-ops
+__cxa_atexit : harmless the same in every run on one machine
+__res_init : harmless the same in every run on one machine
+dladdr : harmless the same in every run on one machine
+dlclose : harmless the same in every run on one machine
+dlerror : harmless the same in every run on one machine
+geteuid : harmless the same in every run on one machine
+secure_getenv : harmless the same in every run on one machine
+uname : harmless the same in every run on one machine
+tcgetattr : harmless the same in every run on one machine
+tcsetattr : harmless the same in every run on one machine
+freeaddrinfo : harmless the same in every run on one machine
+
+# sockets there already are: socket pairs and nothing else
+getpeername : harmless does not wait
+getsockname : harmless does not wait
+getsockopt : harmless does not wait
+setsockopt : harmless does not wait
+shutdown : harmless does not wait
+
+# stacks within one thread, which keeps the baton
+getcontext : harmless switches stacks, not threads
+makecontext : harmless switches stacks, not threads
+swapcontext : harmless switches stacks, not threads
+
+# files
+fstatat64 : harmless reads a file or its attributes
+stat : harmless reads a file or its attributes
+readdir : harmless reads a file or its attributes
+readv : harmless reads a file or its attributes
+
+# file attributes the disk does not model and nothing in a run reads back
+chmod : harmless permissions, owners and times
+fchmod : harmless permissions, owners and times
+fchown : harmless permissions, owners and times
+lchown : harmless permissions, owners and times
+futimes : harmless permissions, owners and times
+lutimes : harmless permissions, owners and times
+utimes : harmless permissions, owners and times
+utimensat : harmless permissions, owners and times
 
 # instructions that reach the kernel or the hardware without libc
 syscall in simos::raw::syscall : harmless the simulator's own way to the kernel
