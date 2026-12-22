@@ -91,10 +91,7 @@ pub(crate) fn read_device_map(path: &Path) -> Result<HashMap<String, i32>, Cache
     let (absent, bytes) = match std::fs::read(path) {
         Ok(b) => (false, Some(b)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (true, None),
-        Err(e) => {
-            tracing::error!(path = %path.display(), error = %e, "the device map cannot be read");
-            (false, None)
-        }
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()),
     };
     let map = bytes.as_deref().and_then(|b| unseal(b, None)).and_then(|j| serde_json::from_slice::<HashMap<String, i32>>(j).ok());
     match load_verdict(absent, map.is_some()) {
