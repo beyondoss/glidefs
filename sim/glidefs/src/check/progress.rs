@@ -12,7 +12,7 @@
 //! |---|---|
 //! | 409 `cache_lost` | the writer mark may be on another node, or on a disk that was lost. Never for a node's own mark (#436) |
 //! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too). `superseded`: before the call was answered, even if the node has attached anew since |
-//! | 409 `stale_record`, `expect_mismatch`, 404/410 `lineage_lost` | the volume may be purged, or no create of it was answered Ok |
+//! | 409 `stale_record`, `expect_mismatch`, 404/410 `lineage_lost` | the volume may be purged, or no create of it was answered Ok. `stale_record` and `expect_mismatch`: or a replaced holder names the record of an incarnation purged since |
 //! | 409 `still_attached` | the node may hold the volume |
 //! | 409 `head_absent` | a create on a node that may still hold the files of a volume since purged elsewhere (`kernels/src/cache_loss.rs`, `may_make_head`: with no head, a directory that has served is left alone unless it owes nothing; a purge DELETE on that node releases it) |
 //! | 409 `name_exists` | a create of the name by another boot, or of another definition, may have made a head, or the volume was resized |
@@ -172,6 +172,8 @@ struct State {
     refused_after_settle: bool,
     /// Purges sent, over every life of the name.
     purges: u32,
+    /// `purges` when each node was last sent an attach: the record a replaced holder there still names.
+    knew: BTreeMap<NodeId, u32>,
     /// Its purge was refused `fenced` and nothing has attached it since: the caller's record is gone and it asks for the volume no more.
     given_up: bool,
     wrote: bool,
@@ -352,6 +354,7 @@ impl Progress {
             let sent = v.sent.entry(c.on.node).or_default();
             *sent = (*sent).max(c.token);
             v.top = v.top.max(c.token);
+            v.knew.insert(c.on.node, v.purges);
             if v.holder.is_some_and(|h| h != c.on) {
                 v.holder = None;
             }
@@ -413,7 +416,7 @@ impl Progress {
         let ok = done(answer);
         if ok && c.request == Request::Create && v.purged {
             // A new head: nothing of the purged volume is left in it.
-            *v = State { moves: v.moves, purges: v.purges, ..State::default() };
+            *v = State { moves: v.moves, purges: v.purges, knew: std::mem::take(&mut v.knew), ..State::default() };
         }
         v.may_have(&c);
         if let Control::Promote { base, .. } = c.op {
@@ -550,7 +553,9 @@ impl Progress {
             409 if code == "mark_moved" => c.request == Request::Rollback,
             409 if code == "superseded" => superseded,
             409 if code == "fenced" => fenced || superseded,
-            409 if code == "stale_record" || code == "expect_mismatch" => self.purged(c.vol),
+            409 if code == "stale_record" || code == "expect_mismatch" => {
+                self.purged(c.vol) || c.stale && v.knew.get(&node).is_some_and(|&at| v.purges > at)
+            }
             409 if code == "head_absent" => c.request == Request::Create && self.purged(c.vol) && v.may_hold.contains(&node),
             409 if code == "still_attached" => v.may_hold.contains(&node) || self.pending(c.vol, |o| o.on.node == node && attaches(o.request)),
             409 if code == "name_exists" => {
@@ -1073,6 +1078,22 @@ mod tests {
         h.step = attach;
         h.refused(409, "cache_lost");
         assert_eq!(h.judge(), None, "the mark is still node 1's, whatever node 0 has been sent since");
+    }
+
+    #[test]
+    fn a_replaced_holder_names_a_record_since_purged() {
+        let detach = |purged: bool| {
+            let mut h = made();
+            h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok();
+            if purged {
+                h.call(N1, 0, PURGE.0, PURGE.1, 2).ok().call(N1, 0, Control::Create { on: 1 }, Request::Create, 3).ok();
+            }
+            h.push(What::Stale { step: h.step + 1 });
+            h.call(N0, 0, DETACH.0, DETACH.1, 1).refused(409, "stale_record");
+            h.judge()
+        };
+        assert_eq!(detach(true), None);
+        assert_eq!(detach(false).as_deref(), Some("wrong_refusal"), "its record is the volume's");
     }
 
     #[test]
