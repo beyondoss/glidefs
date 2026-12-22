@@ -29,7 +29,7 @@
 //! * AX-token-width: a claim token (a `fetch_add` of one) does not wrap.
 //! * A same-page overlap of two writes is the guest's race: the later version wins (`newer`). A write finds its block present (DIRTY or
 //!   SYNCING) at its gate, or is a full-block one, or backfilled it first; a sub-block write on a CLEAN block it does not own waits for the commit
-//!   before the gate (`backfill_kernel::clean_wait`), as before.
+//!   before the gate (production's only way past such a block is `backfill_kernel::fill_verdict`; the wait is `clean_wait`).
 //!
 //! Theorems (no bound on blocks, pages, actors or events):
 //! * [`thm_x_a_committed_write_is_never_lost`]: whatever the interleaving, a page's content (the store's for NOT_PRESENT or CLEAN, the active

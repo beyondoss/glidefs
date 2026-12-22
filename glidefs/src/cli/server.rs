@@ -715,6 +715,8 @@ async fn serve_with_router_inner(
         }
     }
     let shutdown_timeout = nbd_config.shutdown_timeout();
+    // Connections already accepted stay served until the process ends: from here they answer as a stopping daemon.
+    router.begin_stop();
     info!("Cancelling all servers...");
     shutdown.cancel();
 
