@@ -172,6 +172,67 @@ pub proof fn lemma_a_quiesced_clean_failed_create_may_clear()
 {
 }
 
+/// Whether a failed create's unwind may remove the directory's local files: the files are the only proof that the head's writer mark is this directory's
+/// own (`local`, the id in `{name}.attach`), so they go only when the head is KNOWN not to carry it. `head` is a head read AFTER the teardown (`None`:
+/// the store did not answer, or no head is there, which a wrong bucket reads the same), `local` what the directory holds (`None`: it could not be read),
+/// `inc` the incarnation the export was opened at. A directory with no id (`Absent`) proves no mark. Nothing else is asked: not what a clear answered,
+/// nor whether this writer holds a head handle or is fenced, since a seize that landed and was never installed holds the mark under any of those.
+///
+/// The cache must also owe the store nothing (`drained`, `export_lifecycle::unwind_removes_local_files`), and a writer that is not superseded
+/// (`fenced_out`) keeps a manifest ahead of the store (`manifest_ahead`).
+pub open spec fn mark_not_ours_spec(head: Option<Head>, inc: u128, local: Option<Local>) -> bool {
+    match local {
+        None => false,
+        Some(Local::Absent) => true,
+        Some(Local::Attached(id)) => match head {
+            // `mut_unwind_removes_unread`: a head that was not read is taken to hold no mark of ours.
+            None => cfg!(feature = "mut_unwind_removes_unread"),
+            // `mut_unwind_removes_own_mark`: the files go whatever the head's mark is.
+            Some(h) => h.mark != id || h.inc != inc || cfg!(feature = "mut_unwind_removes_own_mark"),
+        },
+    }
+}
+
+pub open spec fn may_remove_failed_create_spec(drained: bool, fenced_out: bool, manifest_ahead: bool, head: Option<Head>, inc: u128, local: Option<Local>) -> bool {
+    drained && (fenced_out || !manifest_ahead) && mark_not_ours_spec(head, inc, local)
+}
+
+pub fn may_remove_failed_create(drained: bool, fenced_out: bool, manifest_ahead: bool, head: Option<Head>, inc: u128, local: Option<Local>) -> (b: bool)
+    ensures
+        b == may_remove_failed_create_spec(drained, fenced_out, manifest_ahead, head, inc, local),
+{
+    let not_ours = match local {
+        None => false,
+        Some(Local::Absent) => true,
+        Some(Local::Attached(id)) => match head {
+            None => cfg!(feature = "mut_unwind_removes_unread"),
+            Some(h) => h.mark != id || h.inc != inc || cfg!(feature = "mut_unwind_removes_own_mark"),
+        },
+    };
+    drained && (fenced_out || !manifest_ahead) && not_ours
+}
+
+/// Safety: while a directory holds an id, its files go only over a head that was read and does not carry that id in that incarnation, and never
+/// while a block is owed. An id that cannot be read keeps the files.
+pub proof fn thm_the_proof_of_a_mark_is_never_deleted(drained: bool, fenced_out: bool, manifest_ahead: bool, head: Option<Head>, inc: u128, local: Option<Local>, id: u128)
+    ensures
+        may_remove_failed_create_spec(drained, fenced_out, manifest_ahead, head, inc, local) ==> drained && local is Some,
+        local == Some(Local::Attached(id)) && may_remove_failed_create_spec(drained, fenced_out, manifest_ahead, head, inc, local)
+            ==> head is Some && (head->Some_0.mark != id || head->Some_0.inc != inc),
+{
+}
+
+/// Liveness (completeness of the validator): a drained unwind over a head that was read and holds no mark (its clear landed) or another writer's may
+/// remove, so a failed create whose clear lands leaves no files.
+pub proof fn lemma_a_head_without_our_mark_lets_the_files_go(h: Head, id: u128)
+    requires
+        h.mark != id,
+    ensures
+        may_remove_failed_create_spec(true, false, false, Some(h), h.inc, Some(Local::Attached(id))),
+        may_remove_failed_create_spec(true, false, false, None, h.inc, Some(Local::Absent)),
+{
+}
+
 /// The go-ahead to clear a head's writer mark: built only by [`clear_go`] (the detach teardown) or [`clear_go_failed_create`] (a failed create's unwind),
 /// each from its own kernel decision. `WriteCache::clear_writer_mark`, the one fn that clears, takes one, so no path clears without having decided.
 #[derive(Debug)]
