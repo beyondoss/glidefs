@@ -874,7 +874,9 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not
      confirm leaves the marker OWED (`object_owner::marker_fate`, `ContentStore::release_marker`): it stays in `stranded_markers`, is
-     logged at error level and deleted again by the next `end_publish`, never forgotten (`mut_marker_forgets_failed`); the process total is the gauge `glidefs_owed_markers`. The list is in memory:
+     logged at error level and deleted again by the next `end_publish`, never forgotten (`mut_marker_forgets_failed`). An upload that puts an owed
+     key again (the same pack, the same key: it is answered "already exists" and held) first takes it off the list, waiting out a retry in flight
+     (`object_owner::still_owed`, `mut_marker_put_leaves_owed`). Not covered: a DELETE that was given up and lands after that PUT; the process total is the gauge `glidefs_owed_markers`. The list is in memory:
      a crash with a marker owed leaves it standing, and `gc_liveness::marker_reclaimable` frees it only when a newer token holds the volume
      or the volume is gone.
 
