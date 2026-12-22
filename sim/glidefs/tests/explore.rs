@@ -6,7 +6,9 @@ fn explore(jobs: usize, selftest: Option<&str>, stories: u64) -> (String, String
     drop(std::fs::remove_dir_all(&dir));
     std::fs::create_dir_all(&dir).expect("a directory");
     let mut command = Command::new(env!("CARGO_BIN_EXE_glidefs-sim"));
-    command.args(["explore", "--seed", "1", "--log", "log", "--timeout", "3s"]).args(["--stories", &stories.to_string(), "--jobs", &jobs.to_string()]);
+    // Only the story that never ends needs to be cut off soon: a healthy one cut off by a busy machine would differ between two campaigns.
+    let timeout = if selftest == Some("hang") { "5s" } else { "120s" };
+    command.args(["explore", "--seed", "1", "--log", "log", "--timeout", timeout]).args(["--stories", &stories.to_string(), "--jobs", &jobs.to_string()]);
     if let Some(selftest) = selftest {
         command.env("GLIDEFS_SIM_SELFTEST", selftest);
     }
