@@ -30,6 +30,11 @@
 //!   entry leaves the books only when its cleanup finished or the name is live ([`thm_an_owed_entry_is_retired_only_when_settled`]); liveness
 //!   [`thm_a_failed_cleanup_is_tried_again`] and [`thm_a_settled_cleanup_is_retired`] (a name that is not live is attempted each pass, and a
 //!   failure keeps the entry for the next).
+//! * [`owed_purge_runs`]: the replay of an owed purge deletes a standing head only when it carries the writer nonce it carried when the purge
+//!   failed; an attach since then has put another on it ([`thm_an_owed_purge_never_takes_anothers_head`]; liveness
+//!   [`lemma_an_owed_purge_of_its_own_head_runs`]; `mut_owed_purge_by_token`).
+//! * [`still_owed`]: a marker key an upload puts again leaves the owed list, so no retry of the old delete takes the marker that upload relies on
+//!   ([`thm_a_marker_put_again_is_not_deleted`]; liveness [`lemma_another_owed_marker_stays_owed`]; `mut_marker_put_leaves_owed`).
 //! * [`orphan_purge`]: a purge of a name with no definition reads the pool a blank create uses (the name): [`thm_a_purge_never_forgives_an_unread_pool`],
 //!   liveness [`thm_a_manifest_with_no_definition_is_swept`].
 
@@ -558,6 +563,95 @@ pub proof fn thm_a_manifest_with_no_definition_is_swept(r: OrphanRead)
     ensures
         r == OrphanRead::Manifest ==> orphan_spec(r) == OrphanPurge::SweepPool,
         orphan_spec(r) == OrphanPurge::SweepPool ==> r == OrphanRead::Manifest,
+{
+}
+
+// ---- the head an owed purge may delete ----
+
+/// What the replay of an owed purge finds at the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwedHead {
+    /// No head: what is left of the purge is swept.
+    Absent,
+    /// A head a purge claimed (`Purging`): no attach is granted on it.
+    Claimed,
+    /// A head somebody may attach. `recorded_writer`: its manifest carries the nonce it carried when the purge failed.
+    Standing { recorded_writer: bool },
+}
+
+pub open spec fn owed_purge_runs_spec(h: OwedHead) -> bool {
+    cfg_owed_purge_by_token() || h != (OwedHead::Standing { recorded_writer: false })
+}
+
+#[cfg(not(feature = "mut_owed_purge_by_token"))]
+pub open spec fn cfg_owed_purge_by_token() -> bool {
+    false
+}
+
+/// Mutation: the replay is admitted on the token alone.
+#[cfg(feature = "mut_owed_purge_by_token")]
+pub open spec fn cfg_owed_purge_by_token() -> bool {
+    true
+}
+
+/// Whether the replay of an owed purge goes on to the token gate.
+pub fn owed_purge_runs(h: OwedHead) -> (r: bool)
+    ensures
+        r == owed_purge_runs_spec(h),
+{
+    cfg!(feature = "mut_owed_purge_by_token") || !matches!(h, OwedHead::Standing { recorded_writer: false })
+}
+
+/// Safety: a replay never goes on over a head that carries another nonce than the one its purge failed on.
+pub proof fn thm_an_owed_purge_never_takes_anothers_head(h: OwedHead)
+    ensures
+        owed_purge_runs_spec(h) ==> h != (OwedHead::Standing { recorded_writer: false }),
+{
+}
+
+/// Liveness partner: nothing else is refused.
+pub proof fn lemma_an_owed_purge_of_its_own_head_runs(h: OwedHead)
+    ensures
+        h != (OwedHead::Standing { recorded_writer: false }) ==> owed_purge_runs_spec(h),
+{
+}
+
+// ---- an owed marker whose key is put again ----
+
+pub open spec fn still_owed_spec(put_again: bool) -> bool {
+    !put_again || cfg_marker_put_leaves_owed()
+}
+
+#[cfg(not(feature = "mut_marker_put_leaves_owed"))]
+pub open spec fn cfg_marker_put_leaves_owed() -> bool {
+    false
+}
+
+/// Mutation: the key stays owed under the new upload.
+#[cfg(feature = "mut_marker_put_leaves_owed")]
+pub open spec fn cfg_marker_put_leaves_owed() -> bool {
+    true
+}
+
+/// Whether an owed marker delete stays owed when an upload puts a marker: not when it is the upload's own key.
+pub fn still_owed(put_again: bool) -> (r: bool)
+    ensures
+        r == still_owed_spec(put_again),
+{
+    !put_again || cfg!(feature = "mut_marker_put_leaves_owed")
+}
+
+/// Safety: the key an upload holds is owed no delete.
+pub proof fn thm_a_marker_put_again_is_not_deleted()
+    ensures
+        !still_owed_spec(true),
+{
+}
+
+/// Liveness partner: every other owed delete stays owed.
+pub proof fn lemma_another_owed_marker_stays_owed()
+    ensures
+        still_owed_spec(false),
 {
 }
 

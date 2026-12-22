@@ -1098,7 +1098,7 @@ async fn a_dropped_unflushed_write_does_not_return_with_a_neighbouring_write() {
     writer.write(4096, &[0xAB; 4 * 4096]).unwrap();
     drop(writer);
     // The machine loses power: the cache file keeps the bytes, no durable record names them.
-    std::fs::write(test_config(&dir, "stale-slot").boot_path(), [b'0'; 72]).unwrap();
+    std::fs::remove_file(test_config(&dir, "stale-slot").boot_path()).unwrap();
 
     let cache = WriteCache::<Initializing>::open(test_config(&dir, "stale-slot")).unwrap().skip_recovery_for_test();
     let store = glidefs::block::content_store::ContentStore::new_for_test(s3, "test");

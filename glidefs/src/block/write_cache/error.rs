@@ -126,6 +126,11 @@ pub enum CacheError {
     #[error("cache lost: the head holds writer mark {attach_id:032x} (set at head version {since_version}) and this cache does not own it; acknowledged writes may be unpublished (accept the loss with a rollback)")]
     CacheLost { attach_id: u128, since_version: u64 },
 
+    /// A file this cache wrote for itself does not check (`local_record`): it is never read as absent, never written, or an older format. The
+    /// open decides what becomes of the directory (`local_record::damaged_open`).
+    #[error("local_file_damaged: {} does not check ({what}); {}", path.display(), crate::block::local_record::way_out(path))]
+    LocalDamaged { path: std::path::PathBuf, what: &'static str },
+
     /// The writer holds no head to commit through (`WriteCache::set_head` was never called): nothing was published.
     #[error("no head: the writer holds no head register handle, so it commits nothing")]
     NoHead,

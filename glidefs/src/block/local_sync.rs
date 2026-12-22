@@ -3,7 +3,8 @@
 //! without having written them: after one failure no later success says anything about those files, until the machine restarts.
 //!
 //! The export's `.boot` file carries what the next open needs to know (`durability::open_trust`): the boot the cache was last opened in and the
-//! boot a sync last failed in, 36 bytes each (`/proc/sys/kernel/random/boot_id`). The first is written without a sync: a power cut that takes
+//! boot a sync last failed in, each a sealed in-place record (`local_record::slot`) of the 36 bytes of `/proc/sys/kernel/random/boot_id`. A
+//! damaged one is an error at the open. The first is written without a sync: a power cut that takes
 //! it also changes the boot. The second is written and synced when a sync fails; if that fails too the file is removed, and the next open trusts
 //! only what a durable marker covers.
 
@@ -13,12 +14,14 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::block::local_record;
+use crate::block::write_cache::CacheError;
 use glidefs_kernels::durability::{self, SyncLatch, Trust};
 use parking_lot::{Mutex, RwLock};
 
 const BOOT_ID_BYTES: usize = 36;
 const OPENED_AT: u64 = 0;
-const FAILED_AT: u64 = BOOT_ID_BYTES as u64;
+const FAILED_AT: u64 = (BOOT_ID_BYTES + local_record::SEAL_BYTES) as u64;
 
 /// The running boot's id; `None` when it cannot be read, which every open takes for another boot.
 fn boot_id() -> Option<[u8; BOOT_ID_BYTES]> {
@@ -81,15 +84,26 @@ impl LocalSync {
         }
     }
 
-    /// What the record says of this boot: (the cache was opened in it, a sync failed in it). An absent or unreadable record says neither.
-    pub fn this_boot(&self) -> (bool, bool) {
-        let (Some(boot), Ok(record)) = (self.boot, std::fs::read(&self.record)) else { return (false, false) };
-        let holds = |at: u64| record.get(at as usize..at as usize + BOOT_ID_BYTES) == Some(&boot[..]);
-        let opened = holds(OPENED_AT);
+    /// What the record says of this boot: (the cache was opened in it, a sync failed in it). No record, or a slot a crash left unwritten,
+    /// says neither; a record that cannot be read or does not check is an error.
+    pub fn this_boot(&self) -> Result<(bool, bool), CacheError> {
+        let Some(boot) = self.boot else { return Ok((false, false)) };
+        let record = match std::fs::read(&self.record) {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((false, false)),
+            Err(e) => return Err(e.into()),
+        };
+        if glidefs_kernels::local_record::older_release(record.len() as u64, BOOT_ID_BYTES as u64, record.iter().all(|&b| b == 0)) {
+            return Err(local_record::damaged(&self.record, "the boot record"));
+        }
+        let holds = |at: u64| -> Result<bool, CacheError> {
+            Ok(local_record::slot(&record, at as usize, BOOT_ID_BYTES, &self.record, "the boot record")? == Some(&boot[..]))
+        };
+        let opened = holds(OPENED_AT)?;
         if opened {
             self.seen_record.store(true, Ordering::Release);
         }
-        (opened, holds(FAILED_AT))
+        Ok((opened, holds(FAILED_AT)?))
     }
 
     /// A handoff has begun: until [`Self::take_over`], a sync also asks the record whether the other process failed one. Linux tells a failed
@@ -107,7 +121,11 @@ impl LocalSync {
 
     fn look_again(&self) {
         let had_record = self.seen_record.load(Ordering::Acquire);
-        let (has_record, marked) = self.this_boot();
+        // A record that cannot be read may hold the other process's failed-sync mark: taken for one.
+        let (has_record, marked) = self.this_boot().unwrap_or_else(|e| {
+            tracing::error!(export = %self.export, error = %e, "the boot record cannot be read: a sync is taken to have failed");
+            (false, true)
+        });
         let mut latch = self.latch.lock();
         let was = latch.failed();
         latch.look_again(marked, had_record, has_record);
@@ -149,7 +167,7 @@ impl LocalSync {
 
     fn write_record(&self, boot: &[u8; BOOT_ID_BYTES], at: u64) -> io::Result<std::fs::File> {
         let file = OpenOptions::new().write(true).create(true).truncate(false).open(&self.record)?;
-        file.write_all_at(boot, at)?;
+        file.write_all_at(&local_record::seal(boot), at)?;
         Ok(file)
     }
 
@@ -268,13 +286,13 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("x.boot");
         let s = LocalSync::new("x", path.clone());
-        assert_eq!(s.this_boot(), (false, false), "no record is another boot");
+        assert_eq!(s.this_boot().unwrap(), (false, false), "no record is another boot");
         s.record_open().unwrap();
-        assert_eq!(s.this_boot(), (true, false));
+        assert_eq!(s.this_boot().unwrap(), (true, false));
         assert!(s.sync(SyncOf::Data, || Err(io::Error::from_raw_os_error(libc::EIO))).is_err());
-        assert_eq!(LocalSync::new("x", path.clone()).this_boot(), (true, true));
-        std::fs::write(&path, [b'0'; 72]).unwrap();
-        assert_eq!(LocalSync::new("x", path.clone()).this_boot(), (false, false), "another boot's record");
+        assert_eq!(LocalSync::new("x", path.clone()).this_boot().unwrap(), (true, true));
+        std::fs::write(&path, [local_record::seal(&[b'0'; BOOT_ID_BYTES]), local_record::seal(&[b'0'; BOOT_ID_BYTES])].concat()).unwrap();
+        assert_eq!(LocalSync::new("x", path.clone()).this_boot().unwrap(), (false, false), "another boot's record");
 
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("/dev/full", &path).unwrap();
@@ -300,14 +318,14 @@ mod tests {
             let stays = LocalSync::new("x", path.clone());
             stays.record_open().unwrap();
             let other = LocalSync::new("x", path.clone());
-            assert_eq!(other.this_boot(), (true, false));
+            assert_eq!(other.this_boot().unwrap(), (true, false));
             other.fail_mark.store(mark_fails, Ordering::Relaxed);
             fail(&other);
             assert!(stays.sync(SyncOf::Data, || Ok(())).is_ok(), "alone, a sync asks nobody");
             stays.take_over();
             assert!(stays.failed(), "mark_fails={mark_fails}");
             stays.record_open().unwrap();
-            assert_ne!(LocalSync::new("x", path).this_boot(), (true, false), "the takeover did not write the failure away");
+            assert_ne!(LocalSync::new("x", path).this_boot().unwrap(), (true, false), "the takeover did not write the failure away");
         }
     }
 
@@ -336,13 +354,13 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         fail(&s);
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(LocalSync::new("x", path.clone()).this_boot(), (false, false));
+        assert_eq!(LocalSync::new("x", path.clone()).this_boot().unwrap(), (false, false));
 
         let mut blind = LocalSync::new("x", path.clone());
         LocalSync::new("x", path.clone()).record_open().unwrap();
         blind.boot = None;
         fail(&blind);
-        assert_eq!(LocalSync::new("x", path).this_boot(), (false, false));
+        assert_eq!(LocalSync::new("x", path).this_boot().unwrap(), (false, false));
     }
 
     /// Red under `mut_sync_claim_unfenced`: a sync that succeeds while another, which consumed the error, has not yet returned.

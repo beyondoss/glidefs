@@ -118,18 +118,21 @@ fn holder_of(who: Option<crate::head::Holder>) -> Result<crate::head::Holder, Ro
     }
 }
 
-/// The file holding this node's holder identity (16 bytes, little-endian). Its name starts with a `.`, which no export's name does.
+/// The file holding this node's holder identity (a sealed record of 16 bytes, little-endian). Its name starts with a `.`, which no export's name
+/// does.
 const NODE_HOLDER_FILE: &str = ".node-holder";
+const NODE_HOLDER_WHAT: &str = "the node's holder identity";
+
 /// How long an open waits for the restamp of a writer it re-opened before the export serves anyway ([`ExportRouter::await_restamps`]).
 const RESTAMP_WAIT: Duration = Duration::from_secs(1);
 
-fn read_node_holder(cache_dir: &std::path::Path) -> Result<u128, RouterError> {
-    match std::fs::read(cache_dir.join(NODE_HOLDER_FILE)) {
-        Ok(b) => <[u8; 16]>::try_from(b.as_slice())
-            .map(u128::from_le_bytes)
-            .map_err(|_| RouterError::Io(std::io::Error::other(format!("{NODE_HOLDER_FILE} is not 16 bytes")))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(RouterError::Io(e)),
+/// The recorded holder: `Some(0)` when none ever was, `None` when the record is damaged.
+fn read_node_holder(cache_dir: &std::path::Path) -> Result<Option<u128>, RouterError> {
+    match crate::block::local_record::read(&cache_dir.join(NODE_HOLDER_FILE), Some(16), NODE_HOLDER_WHAT) {
+        Ok(None) => Ok(Some(0)),
+        Ok(Some(b)) => Ok(<[u8; 16]>::try_from(b.as_slice()).ok().map(u128::from_le_bytes)),
+        Err(CacheError::LocalDamaged { .. }) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -738,12 +741,19 @@ struct HolderRead {
     cs: Option<Arc<ContentStore>>,
 }
 
+/// Which head a claim may be made on, beyond what the token gate admits.
+#[derive(Debug, Clone, Copy)]
+enum Only {
+    /// An unsaved create's own manifest: the one carrying its writer nonce.
+    Writer(u128),
+    /// What an owed purge was to delete (`object_owner::owed_purge_runs`): the nonce its head carried when the purge failed.
+    Owed(u128),
+}
+
 /// The exports this node owns a device for, and the recoveries that could not even start: `boot_verdict`'s inputs.
 #[derive(Debug)]
 pub struct LocalExports {
     pub configs: Vec<ExportConfig>,
-    /// Device maps that were corrupt or unreadable: the set of exports the node owns is unknown.
-    pub map_unreadable: u64,
     /// Mapped exports whose definition could not be read: `(name, error)`.
     pub load_failed: Vec<(String, String)>,
 }
@@ -978,7 +988,7 @@ pub struct ExportRouter {
 
     /// This node's holder identity, as the last attach named it (`Holder::id`; `0`: none seen yet), kept in `{cache_dir}/.node-holder` so a
     /// restart judges the directories it reopens (`cache_loss::superseded`).
-    node_holder: parking_lot::Mutex<u128>,
+    node_holder: parking_lot::Mutex<Option<u128>>,
 
     /// Unpublished blocks dropped with superseded exports (`glidefs_superseded_dropped_blocks_total`).
     superseded_dropped_blocks: AtomicU64,
@@ -1740,29 +1750,31 @@ impl ExportRouter {
         }
     }
 
-    /// Remember this node's holder identity from an attach that names it, durably. Written only when it changes (once per node).
+    /// Remember this node's holder identity from an attach that names it, durably. Written only when it changes (once per node), or over a
+    /// damaged record.
     fn note_node_holder(&self, who: Option<crate::head::Holder>) -> Result<(), RouterError> {
-        use std::io::Write;
         let mut held = self.node_holder.lock();
-        let Some(id) = glidefs_kernels::cache_loss::holder_to_record(*held, who.map(|w| w.id)) else { return Ok(()) };
+        let Some(id) = glidefs_kernels::cache_loss::holder_to_record(held.unwrap_or(0), who.map(|w| w.id)) else { return Ok(()) };
         std::fs::create_dir_all(&self.cache_dir)?;
         let tmp = self.cache_dir.join(format!("{NODE_HOLDER_FILE}.tmp"));
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&id.to_le_bytes())?;
-        f.sync_all()?;
+        crate::block::local_record::write_tmp(&tmp, &id.to_le_bytes())?;
         std::fs::rename(&tmp, self.cache_dir.join(NODE_HOLDER_FILE))?;
         std::fs::File::open(&self.cache_dir)?.sync_all()?;
-        *held = id;
+        *held = Some(id);
         Ok(())
     }
 
-    fn node_holder(&self) -> Option<u128> {
-        Some(*self.node_holder.lock()).filter(|id| *id != 0)
+    /// `None`: not known yet. An error: the record is damaged and no attach has named the holder since.
+    fn node_holder(&self) -> Result<Option<u128>, CacheError> {
+        match *self.node_holder.lock() {
+            Some(id) => Ok(Some(id).filter(|id| *id != 0)),
+            None => Err(crate::block::local_record::damaged(&self.cache_dir.join(NODE_HOLDER_FILE), NODE_HOLDER_WHAT)),
+        }
     }
 
     /// Whether a handoff successor's cache of `name` was superseded before the handoff (`cache_loss::superseded`) over the head `head`.
     pub(crate) fn successor_superseded(&self, cache: &WriteCache<Active>, head: crate::head::KernelHead) -> Result<bool, RouterError> {
-        Ok(glidefs_kernels::cache_loss::superseded(head, None, cache.local_attach_id()?, self.node_holder(), cache.held_composite()))
+        Ok(glidefs_kernels::cache_loss::superseded(head, None, cache.local_attach_id()?, self.node_holder()?, cache.held_composite()))
     }
 
     /// Unpublished blocks dropped with superseded exports (`glidefs_superseded_dropped_blocks_total`).
@@ -1776,7 +1788,7 @@ impl ExportRouter {
         let head = content_store.heads()?.read_raw(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
         let Some(head) = head else { return Ok(false) };
         let local = cache.local_attach_id()?;
-        Ok(glidefs_kernels::cache_loss::superseded(*head.head(), inc, local, self.node_holder(), cache.held_composite()))
+        Ok(glidefs_kernels::cache_loss::superseded(*head.head(), inc, local, self.node_holder()?, cache.held_composite()))
     }
 
     /// The resident export of `name` is an older incarnation than the caller's record (`pool`, `inc`), and that record is the head's: the
@@ -1830,6 +1842,59 @@ impl ExportRouter {
         self.remove_local_files(name)?;
         self.report_superseded(name, Some(dropped), counted);
         Ok(dropped)
+    }
+
+    /// Open the cache a node may have kept of `name`, judged against the head that was read (`stored`). Returns whether it was superseded.
+    async fn open_kept(&self, name: &str, config: &WriteCacheConfig, stored: Option<&crate::head::Read>, passive: bool) -> Result<(bool, WriteCache<Active>), RouterError> {
+        // A directory kept across another node's attach is not this volume's any more (`cache_loss::superseded`): it is removed before anything
+        // replays it, and the open goes on as on a node that never had it. Only a head that was read can say so. A handoff successor removes
+        // nothing (its predecessor holds the files): it opens fenced.
+        let superseded = match stored {
+            Some(read) => {
+                let (g, l) = WriteCache::<crate::block::state::Initializing>::read_held_token(config)?;
+                let tok = crate::block::fence::compose_token(g, l);
+                glidefs_kernels::cache_loss::superseded(*read.head(), None, config.read_attach_id()?, self.node_holder()?, tok)
+            }
+            None => false,
+        };
+        if superseded && !passive {
+            self.discard_superseded_files(name, config.clone()).await?;
+        }
+        // Bug 22: a head that carries a writer mark this directory does not own is a cache lost with acknowledged writes unpublished. Decided
+        // before anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`). The go-ahead the seize takes is decided again
+        // on the read its CAS is conditioned on (`WriteCache::attach_head_marked`), so this one only refuses early and persists nothing.
+        if let Some(read) = stored
+            && !(superseded && passive)
+        {
+            WriteCache::attach_go_on(name, config, read.head())?;
+        }
+        let cache = WriteCache::open(config.clone())?;
+        info!("Recovering write cache for export '{}'...", name);
+        Ok((superseded, cache.finish_recovery().await?))
+    }
+
+    /// What a damaged file does to the open of `name` (`local_record::damaged_open`): `Ok` when the directory was removed and the open is tried
+    /// again, `e` for anything that is not a damaged file of this export, `cache_lost` when the head holds a writer mark.
+    fn drop_damaged(&self, name: &str, e: RouterError, stored: Option<&crate::head::Read>, passive: bool, dropped: bool) -> Result<(), RouterError> {
+        let RouterError::Cache(CacheError::LocalDamaged { path, .. }) = &e else { return Err(e) };
+        let ours = path.file_name().and_then(|f| f.to_str()).and_then(|f| glidefs_kernels::local_files::own_file(name, f)).is_some();
+        let Some(read) = stored else { return Err(e) };
+        if !ours || dropped {
+            return Err(e);
+        }
+        let head = read.head();
+        match glidefs_kernels::local_record::damaged_open(head.mark, passive) {
+            glidefs_kernels::local_record::Damaged::Discard => {
+                error!(export = %name, error = %e, "a damaged directory of a volume with no writer mark is dropped: the store has every write");
+                self.remove_local_files(name)
+            }
+            glidefs_kernels::local_record::Damaged::Lost if head.mark == 0 => Err(e),
+            glidefs_kernels::local_record::Damaged::Lost => {
+                let lost = CacheError::CacheLost { attach_id: head.mark, since_version: head.mark_since };
+                crate::failloud::record(crate::failloud::Leak::CacheLost, name, &e);
+                Err(lost.into())
+            }
+        }
     }
 
     /// The restart's half of [`Self::close_superseded`]: a reopened directory that is superseded is removed before anything replays it.
@@ -1964,7 +2029,10 @@ impl ExportRouter {
         let first = first.filter(|r| glidefs_kernels::fence_kernel::keep_first_read(r.head().ver, handle_ver));
         // A resident cache may have been superseded since it last held the head: read the id it holds before any verdict persists another.
         let local = cache.local_attach_id()?;
-        let me = who.map(|w| w.id).filter(|id| *id != 0).or_else(|| self.node_holder());
+        let me = match who.map(|w| w.id).filter(|id| *id != 0) {
+            Some(id) => Some(id),
+            None => self.node_holder()?,
+        };
         let cache_tok = cache.held_composite();
         let superseded = |head: crate::head::KernelHead| resident && glidefs_kernels::cache_loss::superseded(head, Some(inc), local, me, cache_tok);
         let read = match first {
@@ -2541,14 +2609,13 @@ impl ExportRouter {
     }
 
     /// The pool a volume of this node was attached at: the node's own record (`{name}.pool` in `cache_dir`), written before the export is
-    /// served and removed with the volume's other local files. `None` when there is none. A name is never mapped to a pool through the store (T4.1).
-    fn local_pool(&self, name: &str) -> std::io::Result<Option<String>> {
-        match std::fs::read_to_string(self.cache_dir.join(format!("{name}.pool"))) {
-            Ok(p) if !p.trim().is_empty() => Ok(Some(p.trim().to_string())),
-            Ok(_) => Ok(None),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+    /// served and removed with the volume's other local files. `None` when there is none, an error when it does not check. A name is never
+    /// mapped to a pool through the store (T4.1).
+    fn local_pool(&self, name: &str) -> Result<Option<String>, CacheError> {
+        const WHAT: &str = "the pool record; an attach naming the pool writes it again";
+        let path = self.cache_dir.join(format!("{name}.pool"));
+        let Some(b) = crate::block::local_record::read(&path, None, WHAT)? else { return Ok(None) };
+        String::from_utf8(b).ok().filter(|p| !p.is_empty()).map(Some).ok_or_else(|| crate::block::local_record::damaged(&path, WHAT))
     }
 
     /// Record the pool of an export this node serves (`{name}.pool`): temporary file, fsync, rename, directory fsync, so a restart reads the old
@@ -2559,13 +2626,14 @@ impl ExportRouter {
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::io::Write;
             let final_path = dir.join(format!("{name}.pool"));
-            if matches!(std::fs::read_to_string(&final_path), Ok(p) if p == pool) {
+            let record = crate::block::local_record::seal(pool.as_bytes());
+            if matches!(std::fs::read(&final_path), Ok(held) if held == record) {
                 return Ok(());
             }
             // A tmp file in the same directory, synced, then renamed over the record (`persist`): a reader sees the old record or the new one,
             // never a torn file. The directory sync follows, so a granted create has its record on disk.
             let mut f = tempfile::Builder::new().prefix(&format!("{name}.")).suffix(".pool.tmp").tempfile_in(&dir)?;
-            f.write_all(pool.as_bytes())?;
+            f.write_all(&record)?;
             f.as_file().sync_all()?;
             f.persist(&final_path).map_err(|e| e.error)?;
             std::fs::File::open(&dir)?.sync_all()
@@ -2600,34 +2668,16 @@ impl ExportRouter {
     pub async fn discover_local_exports(&self) -> Result<LocalExports, RouterError> {
         use futures::stream::{self, StreamExt};
 
-        // Union of export names this node has a (ublk or nbd) device for.
-        // Values are dev ids we don't need here, so accept any JSON value.
+        // Union of export names this node has a (ublk or nbd) device for. A map that exists and cannot be used fails the boot
+        // (`local_record::read_device_map`): the set of exports this node owns is unknown, which is not the same as none.
         let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut map_unreadable = 0u64;
         for file in [UBLK_DEVICE_MAP_FILE, NBD_DEVICE_MAP_FILE] {
-            let path = self.cache_dir.join(file);
-            match std::fs::read_to_string(&path) {
-                Ok(data) => {
-                    match serde_json::from_str::<HashMap<String, serde_json::Value>>(&data) {
-                        Ok(map) => names.extend(map.into_keys()),
-                        Err(e) => {
-                            // The set of exports this node owns is unknown: counted, and boot refuses (`export_lifecycle::boot_verdict`).
-                            warn!("corrupt device map {}: {}", file, e);
-                            map_unreadable += 1;
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    warn!("failed to read device map {}: {}", file, e);
-                    map_unreadable += 1;
-                }
-            }
+            names.extend(crate::block::local_record::read_device_map(&self.cache_dir.join(file))?.into_keys());
         }
 
         if names.is_empty() {
             info!("No local device-map entries — recovering no exports (fresh node / clean state)");
-            return Ok(LocalExports { configs: Vec::new(), map_unreadable, load_failed: Vec::new() });
+            return Ok(LocalExports { configs: Vec::new(), load_failed: Vec::new() });
         }
 
         let total = names.len();
@@ -2661,7 +2711,7 @@ impl ExportRouter {
             configs.len(),
             total
         );
-        Ok(LocalExports { configs, map_unreadable, load_failed })
+        Ok(LocalExports { configs, load_failed })
     }
 
     /// Forks whose rollback left a child manifest it could not remove or read (`glidefs_fork_rollback_failures_total`).
@@ -3049,7 +3099,13 @@ impl ExportRouter {
 
         // An explicit create (`stamp`) of a name this node served: with no head, what the directory owes decides (`cache_loss::may_make_head`).
         // Nothing owed: the leftovers go and the create goes on as on a node that never had the volume. A read that fails is not an absent head.
-        if stamp.is_some() && manifest_name != Some(name.as_str()) && self.local_pool(&name)?.is_some() {
+        // A damaged pool record still says this node served the name.
+        let served = |r: Result<Option<String>, CacheError>| match r {
+            Ok(p) => Ok(p.is_some()),
+            Err(CacheError::LocalDamaged { .. }) => Ok(true),
+            Err(e) => Err(RouterError::from(e)),
+        };
+        if stamp.is_some() && manifest_name != Some(name.as_str()) && served(self.local_pool(&name))? {
             let head = content_store.heads()?.read_raw(&name).await.map_err(|e| RouterError::Manifest(format!("failed to load head for '{name}': {e}")))?;
             if head.is_none() {
                 let owed = match WriteCache::<crate::block::state::Initializing>::owed_blocks(&self.cache_dir, &name) {
@@ -3406,32 +3462,19 @@ impl ExportRouter {
                 device_size,
                 block_size,
             };
-            // A directory kept across another node's attach is not this volume's any more (`cache_loss::superseded`): it is removed before anything
-            // replays it, and the open goes on as on a node that never had it. Only a head that was read can say so. A handoff successor removes nothing (its predecessor holds the files): it opens fenced.
             self.note_node_holder(who)?;
-            let superseded = match &stored {
-                Some(read) => {
-                    let (g, l) = WriteCache::<crate::block::state::Initializing>::read_held_token(&cache_config)?;
-                    let tok = crate::block::fence::compose_token(g, l);
-                    glidefs_kernels::cache_loss::superseded(*read.head(), None, cache_config.read_attach_id()?, self.node_holder(), tok)
-                }
-                None => false,
-            };
             let passive = crate::block::write_cache::successor_passive();
-            if superseded && !passive {
-                self.discard_superseded_files(&name, cache_config.clone()).await?;
-            }
-            // Bug 22: a head that carries a writer mark this directory does not own is a cache lost with acknowledged writes unpublished. Decided before
-            // anything is opened, so a refusal touches nothing (`cache_loss::attach_verdict`). The go-ahead the seize takes is decided again on the read its CAS
-            // is conditioned on (`WriteCache::attach_head_marked`), so this one only refuses early and persists nothing.
-            if let Some(read) = &stored
-                && !(superseded && passive)
-            {
-                WriteCache::attach_go_on(&name, &cache_config, read.head())?;
-            }
-            let cache = WriteCache::open(cache_config)?;
-            info!("Recovering write cache for export '{}'...", name);
-            let cache = cache.finish_recovery().await?;
+            // Once: a damaged directory the store has every write of is dropped, and the open goes on as on a node that never had the volume.
+            let mut dropped = false;
+            let (superseded, cache) = loop {
+                match self.open_kept(&name, &cache_config, stored.as_ref(), passive).await {
+                    Ok(opened) => break opened,
+                    Err(e) => {
+                        self.drop_damaged(&name, e, stored.as_ref(), passive, dropped)?;
+                        dropped = true;
+                    }
+                }
+            };
             info!("Export '{}' cache ready", name);
 
             let (g, l) = cache.held_token();
@@ -5908,12 +5951,12 @@ impl ExportRouter {
         generation: u64,
         lease_revision: u64,
     ) -> Result<(), RouterError> {
-        self.admit_mutation_in(op, name, generation, lease_revision, None, None, None).await
+        self.admit_mutation_in(op, name, generation, lease_revision, None, None, None).await.map(|_| ())
     }
 
-    /// [`Self::admit_mutation`] against an explicit store, and, with `writer`, only for a manifest that carries that writer nonce (an unsaved
-    /// create's own: the claim is refused as `Fenced { op: "unwind-identity" }` for an absent manifest or another attempt's, so a purge never
-    /// takes a manifest it did not write). The nonce is checked on the manifest the claim's If-Match PUT replaces.
+    /// [`Self::admit_mutation`] against an explicit store, and, with `only`, only for the head it names (else `Fenced`): an unsaved create's own
+    /// manifest, so a purge never takes a manifest it did not write, or the one an owed purge was to delete, so a replay never takes a volume
+    /// attached since. The nonce is checked on the manifest the claim's If-Match PUT replaces. Returns that nonce (`None`: no manifest was read).
     async fn admit_mutation_in(
         &self,
         op: glidefs_kernels::export_lifecycle::Mutation,
@@ -5921,9 +5964,9 @@ impl ExportRouter {
         generation: u64,
         lease_revision: u64,
         store: Option<Arc<ContentStore>>,
-        writer: Option<u128>,
+        only: Option<Only>,
         expect: Option<(u64, u128)>,
-    ) -> Result<(), RouterError> {
+    ) -> Result<Option<u128>, RouterError> {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Mutation, lifecycle_gate};
         let op_name = if op == Mutation::Purge { "purge" } else { "promote" };
         let life_op = if op == Mutation::Purge { LifeOp::Purge } else { LifeOp::Promote };
@@ -5931,6 +5974,7 @@ impl ExportRouter {
         let mut claims_lost = 0u32;
         loop {
             let held = self.read_holder_in(name, store.clone()).await;
+            let found = held.manifest.as_ref().map(|m| m.writer);
             // A conditional purge (`expect_ver`, the caller's earlier read): the head must be at that version, and the claim is on this one read,
             // never decided again on a newer head. A mismatch writes nothing.
             if let Some((v, i)) = expect
@@ -5947,42 +5991,55 @@ impl ExportRouter {
                 && let Some(claim) = cs.heads()?.resume_claim(name, read.head().inc, Some(read)).await.map_err(|e| RouterError::Manifest(format!("head store: {e}")))?
             {
                 self.purge_claims.lock().insert(name.to_string(), claim);
-                return Ok(());
+                return Ok(found);
             }
             // An unreadable holder is not "not ours": it falls to the gate, which answers `Unavailable` (a retry).
-            if let Some(w) = writer
+            if let Some(Only::Writer(w)) = only
                 && !cfg!(feature = "mut_unwind_ignores_identity")
                 && !matches!(held.stored, glidefs_kernels::export_lifecycle::Stored::Unreadable)
                 && !matches!(&held.manifest, Some(m) if m.writer == w)
             {
                 return Err(RouterError::Fenced { name: name.to_string(), op: "unwind-identity", generation, lease_revision });
             }
+            if let Some(Only::Owed(w)) = only
+                && !matches!(held.stored, glidefs_kernels::export_lifecycle::Stored::Unreadable)
+            {
+                use glidefs_kernels::object_owner::{OwedHead, owed_purge_runs};
+                let head = match &held.read {
+                    None => OwedHead::Absent,
+                    Some(r) if r.head().life == crate::head::HeadLife::Purging => OwedHead::Claimed,
+                    Some(_) => OwedHead::Standing { recorded_writer: found == Some(w) },
+                };
+                if !owed_purge_runs(head) {
+                    return Err(RouterError::Fenced { name: name.to_string(), op: "owed-identity", generation, lease_revision });
+                }
+            }
             let (resizing, mine) = self.resize_state(name);
             match lifecycle_gate(life_op, resizing, mine, held.stored, generation, lease_revision) {
                 Gate::Resizing => return Err(RouterError::Resizing(name.to_string())),
-                Gate::Admit | Gate::Resume => return Ok(()),
+                Gate::Admit | Gate::Resume => return Ok(found),
                 Gate::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: op_name, generation, lease_revision }),
                 Gate::Unavailable => return Err(RouterError::HolderUnreadable { name: name.to_string(), op: op_name }),
                 Gate::Claim => {
                     // No store to stamp (no definition names one): nothing is held, nothing to claim.
-                    let Some(cs) = held.cs else { return Ok(()) };
+                    let Some(cs) = held.cs else { return Ok(found) };
                     // The claim is `W-claim` on the head (`Purging`, token MAX): no attach is granted after it, and a writer that read the head
                     // before it fails its commit. A head that is not `Live` (a create that never went live) has nothing to claim: the purge
                     // deletes it clean. An absent head has nothing to stamp.
                     let heads = cs.heads()?;
-                    let Some(read) = held.read else { return Ok(()) };
+                    let Some(read) = held.read else { return Ok(found) };
                     // A head with nothing to clean (`purge_plan`'s fast path: `cut_hw == 0`, not indexed): the purge deletes on THIS read
                     // (`delete_clean_at`, conditional on its version), so none is claimed. A never-`Live` head is deleted the same way.
                     if read.head().cut_hw == 0 && !read.head().indexed && matches!(read.head().life, crate::head::HeadLife::Live | crate::head::HeadLife::Creating) && !cfg!(feature = "mut_fast_path_claims") {
                         self.purge_clean_reads.lock().insert(name.to_string(), (read, expect.is_some()));
-                        return Ok(());
+                        return Ok(found);
                     }
                     match heads.claim_at(name, read).await {
                         Ok(claim) => {
                             self.purge_claims.lock().insert(name.to_string(), claim);
-                            return Ok(());
+                            return Ok(found);
                         }
-                        Err(crate::head::Error::NotFound) | Err(crate::head::Error::Refused(_)) => return Ok(()),
+                        Err(crate::head::Error::NotFound) | Err(crate::head::Error::Refused(_)) => return Ok(found),
                         // The head moved under the claim: re-read and decide again.
                         Err(crate::head::Error::Raced) => {
                             if expect.is_some() && !cfg!(feature = "mut_purge_ignores_expect") {
@@ -6198,11 +6255,13 @@ impl ExportRouter {
         config.compaction_cooldown = (compaction_cooldown != 0).then_some(compaction_cooldown);
         config.ublk_queues = ublk_queues;
         let new_size_bytes = config.size_bytes();
+        // The size the volume has: a grow whose close failed recorded more than the device shows.
+        let recorded = volume_manifest.read().size;
 
-        let token = match resize_plan(read.head().tok, crate::block::fence::compose_token(g, l), current_size, new_size_bytes) {
+        let token = match resize_plan(read.head().tok, crate::block::fence::compose_token(g, l), current_size, recorded, new_size_bytes) {
             Resize::Fenced => return Err(fenced()),
             Resize::Shrink => {
-                return Err(RouterError::CannotShrink { name: name.to_string(), current_gb: current_size as f64 / 1_073_741_824.0, requested_gb: new_size_gb });
+                return Err(RouterError::CannotShrink { name: name.to_string(), current_gb: current_size.max(recorded) as f64 / 1_073_741_824.0, requested_gb: new_size_gb });
             }
             Resize::Noop => return Ok(()),
             Resize::Grow { token } => token,
@@ -6495,14 +6554,14 @@ impl ExportRouter {
             } else {
                 self.owed_attempts.fetch_add(1, Ordering::Relaxed);
                 let done = if c.purge {
-                    self.purge_export_at(&c.name, &c.pool, c.generation, c.lease_revision, None, None).await
+                    self.purge_as(&c.name, &c.pool, c.generation, c.lease_revision, None, None, Some(c.nonce)).await.map(|_| ())
                 } else {
                     // Only the unwind of a create that wrote its head is ever booked.
                     self.decide_unsaved(&UnsavedIntent { name: c.name.clone(), pool: c.pool.clone(), generation: c.generation, lease_revision: c.lease_revision, nonce: c.nonce }, true).await
                 };
                 match done {
                     Ok(()) => Owed::Settled,
-                    // A newer holder owns the name: its purge is not ours to finish.
+                    // A newer holder owns the name, or somebody attached it since: its purge is not ours to finish.
                     Err(RouterError::Fenced { .. }) => Owed::Settled,
                     Err(e) => {
                         warn!(export = %c.name, error = %e, "an owed cleanup is still not done");
@@ -6522,22 +6581,22 @@ impl ExportRouter {
         }
     }
 
-    fn owed_unwinds(&self, name: &str) -> Vec<crate::block::owed::Cleanup> {
-        self.owed.lock().values().filter(|e| !e.cleanup.purge && e.cleanup.name == name).map(|e| e.cleanup.clone()).collect()
+    fn owed_for(&self, name: &str) -> Vec<crate::block::owed::Cleanup> {
+        self.owed.lock().values().filter(|e| e.cleanup.name == name).map(|e| e.cleanup.clone()).collect()
     }
 
-    /// Whether a failed create of `name` still owes its unwind.
-    pub(crate) fn owes_unwind(&self, name: &str) -> bool {
-        !self.owed_unwinds(name).is_empty()
+    /// Whether a failed create or purge of `name` is still owed: each would delete the volume's head.
+    pub(crate) fn owes_delete(&self, name: &str) -> bool {
+        !self.owed_for(name).is_empty()
     }
 
-    /// Make the head of the attached export `name` one that no owed unwind of the name can delete, then end those unwinds
-    /// (`object_owner::owed_fate`, the live verdict). The replay claims only a manifest carrying its create's writer nonce, so the manifest is
+    /// Make the head of the attached export `name` one that no owed cleanup of the name can delete, then end those cleanups
+    /// (`object_owner::owed_fate`, the live verdict). A replay deletes only a head whose manifest carries the writer nonce it recorded, so the manifest is
     /// committed under another: this attempt's (`stamp_writer`), or a new one for an attach that has none. An adoption may write nothing else
     /// (an equal token, holder and mark), and the journal entry may survive its removal; neither matters once this commit is acknowledged.
     pub(crate) async fn take_over_owed_head(&self, name: &str) -> Result<(), RouterError> {
         use glidefs_kernels::object_owner::{Owed, owed_fate};
-        let owed = self.owed_unwinds(name);
+        let owed = self.owed_for(name);
         let (cache, content_store, volume_manifest) = {
             let e = self.exports.get(name).ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = e.value();
@@ -6619,8 +6678,8 @@ impl ExportRouter {
         let cs = self.unsaved_store(&i.pool);
         // The head is the volume's only record (T4.1): there is no definition outside it that a concurrent save could have made, so the claim is
         // taken on the attempt's identity (the manifest's writer nonce) alone.
-        let admitted = match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(i.nonce), None).await {
-            Ok(()) => Know::Yes,
+        let admitted = match self.admit_mutation_in(Mutation::Purge, &i.name, i.generation, i.lease_revision, Some(Arc::clone(&cs)), Some(Only::Writer(i.nonce)), None).await {
+            Ok(_) => Know::Yes,
             Err(RouterError::Fenced { .. }) => Know::No,
             Err(_) => Know::Unknown,
         };
@@ -6946,19 +7005,21 @@ impl ExportRouter {
     /// and reads nothing. Every other case is `None` and goes the read path, which decides on a fresh read (a stale or higher token, a head with cuts or
     /// an image, a resize). The held version can be stale only if the head moved, and a moved head refuses the conditional DELETE (`delete_held`).
     /// `mut_fast_path_claims` turns it off.
-    async fn held_purge(&self, name: &str, generation: u64, lease_revision: u64) -> Option<Arc<crate::head::HeadHandle>> {
+    async fn held_purge(&self, name: &str, generation: u64, lease_revision: u64) -> Option<(Arc<crate::head::HeadHandle>, u128)> {
         use glidefs_kernels::export_lifecycle::{Gate, LifeOp, Stored, lifecycle_gate};
         if cfg!(feature = "mut_fast_path_claims") {
             return None;
         }
         let handle = self.exports.get(name).and_then(|e| e.value().cache.head_handle())?;
-        let (head, _) = handle.current().await;
+        let (head, body) = handle.current().await;
         if head.life != crate::head::HeadLife::Live || head.cut_hw != 0 || head.indexed {
             return None;
         }
         let (resizing, mine) = self.resize_state(name);
         let stored = Stored::Token { generation: (head.tok >> 64) as u64, lease_revision: head.tok as u64 };
-        (lifecycle_gate(LifeOp::Purge, resizing, mine, stored, generation, lease_revision) == Gate::Claim).then_some(handle)
+        // A manifest this process cannot decode sends the purge the read path.
+        let writer = VolumeManifest::deserialize(&body.manifest).ok()?.writer;
+        (lifecycle_gate(LifeOp::Purge, resizing, mine, stored, generation, lease_revision) == Gate::Claim).then_some((handle, writer))
     }
 
     /// [`Self::purge_export`] of the volume at `pool`: the caller's pool, never one found by name (T4.12).
@@ -6968,17 +7029,25 @@ impl ExportRouter {
 
     /// [`Self::purge_export_at`], returning the unpublished blocks its local files held, which went with them.
     pub(crate) async fn purge_releasing(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<u64, RouterError> {
+        self.purge_as(name, pool, generation, lease_revision, expect, inc, None).await
+    }
+
+    /// [`Self::purge_releasing`], or with `owed` the replay of a purge that failed on the head carrying that nonce ([`Only::Owed`]).
+    #[allow(clippy::too_many_arguments)]
+    async fn purge_as(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>, owed: Option<u128>) -> Result<u64, RouterError> {
         validate_export_name(name)?;
         // An export attached here holds its head's version: a clean one is deleted on it, with no GET of the head (DESIGN-v5.1 s8).
-        let held = if expect.is_none() { self.held_purge(name, generation, lease_revision).await } else { None };
-        match held {
-            Some(handle) => {
+        let held = if expect.is_none() && owed.is_none() { self.held_purge(name, generation, lease_revision).await } else { None };
+        // The nonce of the head this purge is to delete: what it books if the store does not finish it.
+        let writer = match held {
+            Some((handle, writer)) => {
                 self.purge_held.lock().insert(name.to_string(), handle);
+                Some(writer)
             }
             None => {
-                self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), None, expect).await?;
+                self.admit_mutation_in(glidefs_kernels::export_lifecycle::Mutation::Purge, name, generation, lease_revision, Some(self.content_store_for_prefix(pool)), owed.map(Only::Owed), expect).await?
             }
-        }
+        };
         if let Some(i) = inc {
             self.purge_incs.lock().insert(name.to_string(), i);
         }
@@ -6989,9 +7058,16 @@ impl ExportRouter {
         }
         self.purge_incs.lock().remove(name);
         self.purge_held.lock().remove(name);
-        let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
+        let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: writer.unwrap_or(0) };
         match &purged {
-            Ok(_) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
+            // Nothing of the name is left to delete, whatever head an earlier try of this purge stood on.
+            Ok(_) => {
+                for e in self.owed_for(name) {
+                    if e.purge && e.pool == c.pool && (e.generation, e.lease_revision) == (generation, lease_revision) {
+                        self.retire_owed(&e, glidefs_kernels::object_owner::owed_fate(Owed::Settled));
+                    }
+                }
+            }
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
             Err(e @ (RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
                 let kind = Self::purge_error_kind(e);
@@ -8383,7 +8459,7 @@ mod tests {
         let marked = head_of(&b, "vol-lost").await;
         assert_ne!(marked.mark, 0, "an attach sets the writer mark");
         assert_eq!(marked.mark_since, marked.ver, "the mark records the head version it was set at");
-        assert_eq!(std::fs::read(db.path().join("vol-lost.attach")).unwrap(), marked.mark.to_le_bytes(), "the id the head holds is the one the directory holds");
+        assert_eq!(std::fs::read(db.path().join("vol-lost.attach")).unwrap(), crate::block::local_record::seal(&marked.mark.to_le_bytes()), "the id the head holds is the one the directory holds");
         // Node C attaches the same volume with an empty cache.
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
         let before = crate::failloud::count(crate::failloud::Leak::CacheLost);
@@ -8405,7 +8481,7 @@ mod tests {
         // that high, as a new lease revision does.
         let mut token = [0u8; 16];
         token[8..].copy_from_slice(&(after.tok as u64).to_le_bytes());
-        std::fs::write(dc.path().join("vol-lost.token"), token).unwrap();
+        std::fs::write(dc.path().join("vol-lost.token"), crate::block::local_record::seal(&token)).unwrap();
         c.create_export(test_export_config("vol-lost"), false, None, None).await.unwrap();
         assert_ne!(head_of(&c, "vol-lost").await.mark, 0, "the attach after the rollback sets its own mark");
     }
@@ -8601,7 +8677,7 @@ mod tests {
         assert!(!config.attach_path().exists(), "a refusal persists no id");
         assert_eq!(head_of(&b, "vol-seize").await, marked, "a refusal writes nothing");
         // The directory that owns the mark replays it: no new mark, no write.
-        std::fs::write(config.attach_path(), marked.mark.to_le_bytes()).unwrap();
+        std::fs::write(config.attach_path(), crate::block::local_record::seal(&marked.mark.to_le_bytes())).unwrap();
         let read = heads.read("vol-seize").await.unwrap().unwrap();
         empty.seize_marked(&heads, read, Some(held.max(marked.tok)), None).await.expect("the owner's directory replays its mark");
         assert_eq!(head_of(&b, "vol-seize").await.mark, marked.mark);
@@ -8720,7 +8796,7 @@ mod tests {
         h.flush().unwrap();
         let born = head_of(&a, "vol-born").await;
         assert_ne!(born.mark, 0, "the create's own CAS carried the mark");
-        assert_eq!(std::fs::read(da.path().join("vol-born.attach")).unwrap(), born.mark.to_le_bytes(), "the directory owns the id the head was born with");
+        assert_eq!(std::fs::read(da.path().join("vol-born.attach")).unwrap(), crate::block::local_record::seal(&born.mark.to_le_bytes()), "the directory owns the id the head was born with");
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
         let err = c.create_export(test_export_config("vol-born"), false, None, None).await.unwrap_err();
         assert!(matches!(&err, RouterError::Cache(CacheError::CacheLost { attach_id, .. }) if *attach_id == born.mark), "{err}");
@@ -8761,7 +8837,7 @@ mod tests {
         // Node B attaches the rolled-back head at the token the rollback raised it to, and sets its own mark.
         let mut token = [0u8; 16];
         token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
-        std::fs::write(db.path().join("vol-reput.token"), token).unwrap();
+        std::fs::write(db.path().join("vol-reput.token"), crate::block::local_record::seal(&token)).unwrap();
         let b = create_test_router_on(&db, Arc::clone(&s3)).await;
         b.create_export(test_export_config("vol-reput"), false, None, None).await.unwrap();
         let theirs = head_of(&b, "vol-reput").await;
@@ -8786,7 +8862,7 @@ mod tests {
         let rolled = head_of(&c, "vol-clr").await;
         let mut token = [0u8; 16];
         token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
-        std::fs::write(db.path().join("vol-clr.token"), token).unwrap();
+        std::fs::write(db.path().join("vol-clr.token"), crate::block::local_record::seal(&token)).unwrap();
         let b = create_test_router_on(&db, Arc::clone(&s3)).await;
         b.create_export(test_export_config("vol-clr"), false, None, None).await.unwrap();
         let theirs = head_of(&b, "vol-clr").await;
@@ -8824,7 +8900,7 @@ mod tests {
         let config = WriteCacheConfig { cache_dir: da.path().to_path_buf(), device_name: "vol-restart".into(), device_size: 1 << 20, block_size: 4096 };
         let head = |mark: u128| crate::head::KernelHead { mark, mark_since: 3, ..head_defaults() };
         // The directory holds id 7 (written before the seize that set it); the head's mark is 7: replay, nothing to set.
-        std::fs::write(config.attach_path(), 7u128.to_le_bytes()).unwrap();
+        std::fs::write(config.attach_path(), crate::block::local_record::seal(&7u128.to_le_bytes())).unwrap();
         assert_eq!(WriteCache::attach_go_on("vol-restart", &config, &head(7)).unwrap().mark(), 0, "a replay sets no mark");
         // Another attach's mark, or none in the directory, is refused.
         assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(8)), Err(CacheError::CacheLost { attach_id: 8, since_version: 3 })));
@@ -8834,7 +8910,7 @@ mod tests {
         assert_ne!(WriteCache::attach_go_on("vol-restart", &config, &head(0)).unwrap().mark(), 0, "a proceeding attach sets its own mark");
         // A directory file that is not an id is an error, never "absent".
         std::fs::write(config.attach_path(), b"short").unwrap();
-        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(0)), Err(CacheError::InvalidMetadata)));
+        assert!(matches!(WriteCache::attach_go_on("vol-restart", &config, &head(0)), Err(CacheError::LocalDamaged { .. })));
     }
 
     fn head_defaults() -> crate::head::KernelHead {
@@ -9698,12 +9774,8 @@ mod tests {
 
         // ...but THIS node's device maps own only local-a (ublk) + local-b
         // (nbd), plus a stale "ghost" entry whose export.json was purged.
-        std::fs::write(
-            temp_dir.path().join("ublk_devices.json"),
-            r#"{"local-a":1,"ghost":99}"#,
-        )
-        .unwrap();
-        std::fs::write(temp_dir.path().join("nbd_devices.json"), r#"{"local-b":0}"#).unwrap();
+        std::fs::write(temp_dir.path().join("ublk_devices.json"), crate::block::local_record::seal(br#"{"local-a":1,"ghost":99}"#)).unwrap();
+        std::fs::write(temp_dir.path().join("nbd_devices.json"), crate::block::local_record::seal(br#"{"local-b":0}"#)).unwrap();
 
         let discovered = router.discover_local_exports().await.unwrap().configs;
         let mut names: Vec<_> = discovered.iter().map(|c| c.name.clone()).collect();
@@ -9711,6 +9783,26 @@ mod tests {
         // Only mapped exports with an export.json: not global-c (in S3 but not
         // owned here), not ghost (mapped but no export.json).
         assert_eq!(names, vec!["local-a".to_string(), "local-b".to_string()]);
+    }
+
+    /// A grow whose close failed leaves the head at the larger size and the device at the old one. A size between the two is a shrink of the
+    /// volume; the recorded size repeated finishes the grow.
+    #[tokio::test]
+    async fn a_resize_between_the_device_and_the_recorded_size_never_shrinks_the_volume() {
+        let temp_dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&temp_dir).await);
+        router.create_export(test_export_config("vol"), false, None, None).await.unwrap();
+        let start = router.get_export_info("vol").await.unwrap().size;
+        let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+        let (big, between) = (start * 4, start * 2);
+        router.device_fault.store(true, Ordering::Relaxed);
+        router.resize_export("vol", gb(big)).await.expect_err("the close fails");
+        router.device_fault.store(false, Ordering::Relaxed);
+        assert_eq!(router.get_export_info("vol").await.unwrap().size, start, "the device kept the old size");
+        let answered = router.resize_export("vol", gb(between)).await;
+        assert!(matches!(answered, Err(RouterError::CannotShrink { .. })), "a size under the recorded one: {answered:?}");
+        router.resize_export("vol", gb(big)).await.expect("the recorded size repeated");
+        assert_eq!(router.get_export_info("vol").await.unwrap().size, big);
     }
 
     /// Boot recovers a mapped export from the pool this node recorded for it (`{name}.pool`) and the head there, and only from them: a mapped
@@ -9724,7 +9816,7 @@ mod tests {
         custom.s3_prefix = Some("poolx".to_string());
         router.create_export(custom, false, None, None).await.unwrap();
         router.create_export(test_export_config("by-name"), false, None, None).await.unwrap();
-        std::fs::write(temp_dir.path().join("ublk_devices.json"), r#"{"in-pool":1,"by-name":2}"#).unwrap();
+        std::fs::write(temp_dir.path().join("ublk_devices.json"), crate::block::local_record::seal(br#"{"in-pool":1,"by-name":2}"#)).unwrap();
 
         let mut names: Vec<_> = router.discover_local_exports().await.unwrap().configs.into_iter().map(|c| c.name).collect();
         names.sort();
@@ -9765,7 +9857,6 @@ mod tests {
         let mut names: Vec<_> = local.configs.iter().map(|c| c.name.clone()).collect();
         names.sort();
         assert_eq!(names, vec!["n-a".to_string(), "u-a".to_string(), "u-b".to_string()]);
-        assert_eq!(local.map_unreadable, 0, "an atomically written map is never unreadable");
     }
 
     #[tokio::test]
@@ -13006,12 +13097,12 @@ mod tests {
         // margin later, reads that record and reaps it (`a_creating_head_first_seen_by_one_run_is_reaped_by_a_later_one` runs it through the file).
         let now = crate::cli::gc::now_ms();
         let mut state = crate::cli::gc::GcState::default();
-        let (reaped, failed, seen) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, now).await;
+        let (reaped, failed, seen) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, now, None).await;
         assert_eq!((reaped, failed), (0, 0), "a Creating head inside the margin may be a create still running");
         state.apply_delta(seen);
         assert!(store.keys().await.contains(&child_head_key()));
         let stale = now + glidefs_kernels::gc_liveness::CREATING_REAP_MS;
-        let (reaped, failed, _) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, stale).await;
+        let (reaped, failed, _) = crate::cli::gc::reap_stale_creating_heads_at(&cs, &state, stale, None).await;
         assert_eq!((reaped, failed), (1, 0));
         assert_eq!(store.keys().await, before, "the stale child head is reclaimed");
     }
