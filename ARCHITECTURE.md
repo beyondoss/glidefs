@@ -431,6 +431,8 @@ After flush:   {name}.cache          ← active
 
 Evicted blocks (NOT_PRESENT) resolve through the standard cold path: VolumeManifest → PackIndexCache → CleanCache → S3. The flush path warms CleanCache with decompressed block data during upload, so the first read after eviction typically hits the S3-FIFO probationary queue (~100ns) rather than making an S3 round-trip.
 
+**A read is answered only from the index of every pack newer than the one that answers.** The walk over a chunk's packs goes newest first and leaves a pack behind only on that pack's own index (`read_locate::walk_step`, `mut_missing_index_passed_over`): an index the cache does not give (never read, evicted, or an SSD-tier read error) is fetched, and the read fails if the fetch does. The fetched index is read from the call's own hands, never asked back of the cache, which may already have lost it. Passing one over would answer with an older pack's bytes or with zeros, and a partial write would then merge them into the newest version of the block.
+
 ### Crash Recovery
 
 If a crash occurs mid-flush, the flushing file persists on disk. On startup:
@@ -1356,7 +1358,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | `block/pack.rs` | GLPK format: `stream_pack_to_writer`, `assemble_pack` (tests/bench), `parse_pack_index` (suffix), `PackId = u64`, `PackIndexEntry` |
 | `block/volume_manifest.rs` | Binary GLVM: `VolumeManifest`, `ChunkEntry` (packs + `live_blocks`), `append_pack`, `stored_bytes`, `replace_packs`, `all_pack_ids`, CRC32 |
 | `block/live_count.rs` | Background backfill of unknown per-chunk live-block counts after export open |
-| `block/pack_index_cache.rs` | `PackIndexCache`: Foyer HybridCache keyed by `PackId`; `lookup_block`, `insert_entries`, `known_hashes` |
+| `block/pack_index_cache.rs` | `PackIndexCache`: Foyer HybridCache keyed by `PackId`; `get_entries`, `insert_entries`, `known_hashes` |
 | `block/content_store.rs` | S3 typed I/O: `stream_chunk_pack` (WriteMultipart), `get_chunk_block`, `get_pack_index` (suffix-read), manifests, snapshots |
 | `block/manifest.rs` | S3 key helpers (`manifest_s3_key`, `snapshot_s3_key`) |
 | `block/block_map.rs` | `SparseStateMap`, `SparseCrcMap`, `Blake3Hash`, `blake3_128`; block codec: `compress_block`/`decompress_block` (zstd + legacy-LZ4 auto-detect), `zstd_compress`, `lz4_compress`/`lz4_decompress` |
