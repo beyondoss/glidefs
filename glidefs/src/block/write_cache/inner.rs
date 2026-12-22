@@ -2181,12 +2181,12 @@ impl CacheInner {
 
         // v4/v5: sparse format -- entry_count(u64) + entries of index(u32) + state(u8)
         let mut count_buf = [0u8; 8];
-        file.read_exact(&mut count_buf);
+        file.read_exact(&mut count_buf)?;
         let entry_count = u64::from_le_bytes(count_buf) as usize;
 
         let mut entry_buf = [0u8; 5]; // u32 index + u8 state
         for _ in 0..entry_count {
-            file.read_exact(&mut entry_buf);
+            file.read_exact(&mut entry_buf)?;
             let idx = u32::from_le_bytes(entry_buf[0..4].try_into().unwrap()) as usize;
             let state = entry_buf[4];
 
@@ -2204,11 +2204,11 @@ impl CacheInner {
 
         // Trailing fields: max_sequence + rotation_seq
         let mut seq_buf = [0u8; 8];
-        file.read_exact(&mut seq_buf);
+        file.read_exact(&mut seq_buf)?;
         persisted_max_seq = u64::from_le_bytes(seq_buf);
 
         let mut rot_buf = [0u8; 8];
-        file.read_exact(&mut rot_buf);
+        file.read_exact(&mut rot_buf)?;
         let rotation_seq = u64::from_le_bytes(rot_buf);
 
         if is_growing {

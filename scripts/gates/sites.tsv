@@ -57,7 +57,6 @@ failloud	glidefs/src/block/server.rs	request_reader_loop	let_discard	8	ok	-	chan
 failloud	glidefs/src/block/server.rs	request_reader_loop	log_only	1	ok	-	visible: error a read failure sends Shutdown to the writer and returns NBDError::Io to handle_transmission, which ends the connection and logs it; the client sees a closed socket
 failloud	glidefs/src/block/server.rs	response_writer	let_discard	1	ok	-	visible: metric the flush before the drain fails only when the client socket is gone; the drain that follows runs regardless and its failure is counted (record_drain_error)
 failloud	glidefs/src/block/server.rs	response_writer	log_only	1	ok	-	visible: metric a failed drain on disconnect is counted by router.record_drain_error before the warn
-failloud	glidefs/src/block/server.rs	run_mutating_request	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	run_request	let_discard	2	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell
 failloud	glidefs/src/block/server.rs	spawn_client_handler	log_only	1	ok	-	visible: error a client whose handler failed is logged at ERROR with its name and its connection is closed (the client sees a disconnect); a panic is counted by spawn_supervised
 failloud	glidefs/src/block/ublk/device.rs	drain_queues	let_discard	1	ok	-	channel/session end: a closed receiver or finished session means the peer is gone; there is nobody to tell

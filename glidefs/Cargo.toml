@@ -15,6 +15,10 @@ categories = ["filesystem", "network-programming"]
 default = []
 # The pack name takes the held token as the head's: `block::pack_ref::tests::a_writer_whose_token_is_not_the_heads_names_nothing` must fail.
 mut_pack_name_passes_held = []
+# A restart's recovery leaves an owed cleanup of the name it serves to the sweep: `block::router::tests::a_recovered_volume_is_not_deleted_by_an_unwind_owed_from_before` must fail.
+mut_recover_keeps_owed = []
+# A panic in a mutating entry of the handler leaves the export serving: `block::handler::tests::a_panic_in_any_mutating_entry_degrades_the_export` must fail.
+mut_panic_keeps_serving = []
 # A read asks the cache back for a pack index it just fetched and passes a miss over: `block::write_cache::tests::a_read_is_never_answered_from_a_pack_older_than_an_index_the_cache_lost` must fail.
 mut_index_miss_skipped = []
 # The content id drops the GLPK format version as its domain: `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version` must fail.
@@ -553,6 +557,7 @@ mut_damaged_record_accepted = ["glidefs-kernels/mut_damaged_record_accepted"]
 mut_damaged_slot_unwritten = ["glidefs-kernels/mut_damaged_slot_unwritten"]
 mut_wal_fragment_is_a_record = ["glidefs-kernels/mut_wal_fragment_is_a_record"]
 mut_wal_resume_needs_intact = ["glidefs-kernels/mut_wal_resume_needs_intact"]
+mut_wal_resume_any_writer = ["glidefs-kernels/mut_wal_resume_any_writer"]
 mut_old_record_is_unwritten = ["glidefs-kernels/mut_old_record_is_unwritten"]
 mut_damaged_dir_dropped_under_mark = ["glidefs-kernels/mut_damaged_dir_dropped_under_mark"]
 mut_h2_today = ["glidefs-kernels/mut_h2_today"]

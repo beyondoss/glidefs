@@ -276,6 +276,7 @@ mut_damaged_record_accepted = []
 mut_damaged_slot_unwritten = []
 mut_wal_fragment_is_a_record = []
 mut_wal_resume_needs_intact = []
+mut_wal_resume_any_writer = []
 mut_old_record_is_unwritten = []
 mut_damaged_dir_dropped_under_mark = []
 # A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
@@ -1090,4 +1091,5 @@ trybuild = "1"
 verify = true
 
 [lints.rust]
+unused_must_use = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }

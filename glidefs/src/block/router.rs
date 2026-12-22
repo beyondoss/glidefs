@@ -2635,6 +2635,14 @@ impl ExportRouter {
         // `saved` is true: the definition is the head's, written by the create that made it (T4.1).
         let fate = boot_fate(rec, true);
         if fate == Fate::Serve {
+            // The name is live in this process: what is still owed of it ends here, as the sweep would end it (`owed_fate`), and not at
+            // the sweep's next pass. Until then an attach is answered "yours" (an export already attached takes nothing over), and a
+            // detach before the pass would let the replay delete that volume's head.
+            if !cfg!(feature = "mut_recover_keeps_owed") {
+                for c in self.owed_for(&name) {
+                    self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(glidefs_kernels::object_owner::Owed::Live));
+                }
+            }
             self.withheld.remove(&name);
             return fate;
         }
@@ -13411,6 +13419,34 @@ mod tests {
         router.settle_owed().await;
         assert!(router.get_handler("vol1").await.is_some(), "the pass purged a live export");
         assert_eq!(router.owed_cleanups(), 0, "a live name's entry leaves the books: its owner decides");
+    }
+
+    /// A failed create's unwind is still owed when a restart recovers the name. From the recovery on the volume is served, so a caller
+    /// that attaches it is told it is theirs: a detach and then the sweep must not delete it. Red under `mut_recover_keeps_owed`.
+    #[tokio::test]
+    async fn a_recovered_volume_is_not_deleted_by_an_unwind_owed_from_before() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_on(&temp, store.clone()).await;
+        router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+        let attempt = router.begin_unsaved("vol1", "vol1", 0, 0);
+        router.stamp_writer("vol1", &attempt);
+        router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
+        router.snapshot_export("vol1", None).await.unwrap();
+        // The create failed and the store would not take its unwind; the process then ends.
+        router.book(ExportRouter::unwind_cleanup(&attempt.intent), glidefs_kernels::object_owner::Owed::Failed);
+        drop(router);
+
+        let restarted = create_test_router_on(&temp, store.clone()).await;
+        assert_eq!(restarted.owed_cleanups(), 1, "the journal holds the unwind");
+        assert_eq!(restarted.boot_recover(test_export_config("vol1")).await, glidefs_kernels::export_lifecycle::Fate::Serve);
+        restarted.detach_export("vol1").await.unwrap();
+        restarted.settle_owed().await;
+
+        let again = restarted.create_export(test_export_config("vol1"), false, None, None).await;
+        assert!(again.is_ok(), "{again:?}");
+        let read = restarted.get_handler("vol1").await.unwrap().read(0, 4096).await.unwrap();
+        assert!(read.iter().all(|&b| b == 0x5A), "the sweep deleted the volume: read {:#04x}", read[0]);
     }
 
     /// A name can owe a purge of one generation and an unwind of a later attempt at once: neither replaces the other (`Cleanup::key`), and a
