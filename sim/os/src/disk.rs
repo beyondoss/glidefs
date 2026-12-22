@@ -105,13 +105,13 @@ impl Disk {
     }
 
     /// Flip one bit in each of `n` places of what is on the medium. A place is a file, any with bytes there equally likely (so that the small ones
-    /// are not lost beside the data), then a byte of it.
-    pub fn flip_bits(&self, n: u32) {
+    /// are not lost beside the data), then a byte of it. Says which file and byte each flip hit: fewer than `n` when the medium holds nothing.
+    pub fn flip_bits(&self, n: u32) -> Vec<(PathBuf, u64)> {
         inside(|| {
             let mut s = state();
             let v = &mut s.volumes[self.id];
-            (0..n).for_each(|_| v.flip_bit());
-        });
+            (0..n).filter_map(|_| v.flip_bit()).collect()
+        })
     }
 }
 
@@ -354,7 +354,7 @@ impl DirChange {
 }
 
 impl Volume {
-    fn flip_bit(&mut self) {
+    fn flip_bit(&mut self) -> Option<(PathBuf, u64)> {
         // Every file that has a name now, once, with its pages that are on the medium and are still what a reader gets.
         let mut files: BTreeMap<usize, (PathBuf, Vec<(u64, u64)>)> = BTreeMap::new();
         let mut todo = vec![(self.root.clone(), 0)];
@@ -374,7 +374,7 @@ impl Volume {
             }
         }
         if files.is_empty() {
-            return;
+            return None;
         }
         let (node, (path, pages)) = files.iter().nth(self.rng.below(files.len())).expect("in range");
         let (at, len) = pages[self.rng.below(pages.len())];
@@ -385,6 +385,7 @@ impl Volume {
         *byte ^= 1 << self.rng.below(8);
         let file = std::fs::OpenOptions::new().write(true).open(path).expect("a file of the disk opens");
         file.write_all_at(&[*byte], at).expect("written");
+        Some((path.clone(), at))
     }
 
     /// Panic if the tree is not what was recorded: something changed it through a call that is not simulated.

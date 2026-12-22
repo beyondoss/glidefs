@@ -74,6 +74,7 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 | Rule | File | Promise |
 |---|---|---|
 | Data | `check/data.rs` | A read returns the newest write, or one racing it. After a crash each page holds its last flushed write or a later one, and once read it is settled. If the disk was lost, the volume refuses (`cache_lost`) until the loss is accepted; then it holds what was published |
+| Local rot | `check/data.rs` | GlideFS does not check the local copy of a data block when it reads it (the drive's error correction covers it, as for ext4). So a page may read as its value with flipped bits where a data file was hit (`Rotted`): on that disk, and once it may have uploaded it, wherever the volume and its copies are read. A flipped bit anywhere else is refused or has no effect |
 | Ownership | `check/ownership.rs` | Once a newer owner has attached, nothing an older owner does afterwards is ever read or published |
 | Copies | `check/copies.rs` | A snapshot or fork holds what the volume held at one moment between its request and its answer, and never changes. A retried fork may adopt the child its first attempt stored, so the window starts at the first send |
 | Storage | `check/storage.rs` | Everything a live name needs exists and is intact, always (one documented leftover: the index entry of a snapshot whose delete was never answered Ok). Everything else is gone after settle, but a pack its volume's writer may still name (the slot rule, `../ARCHITECTURE.md`). Judged by `glidefs::fsck`, which shares no code with GC |

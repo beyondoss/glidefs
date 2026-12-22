@@ -399,6 +399,7 @@ impl Seen {
                 self.ios.remove(step);
             }
             What::Fault { fault, .. } => self.fault(e.at, *fault),
+            What::Rotted { .. } => {}
             What::GcBegan { step, grace_ms } => {
                 self.gc = Some((*step, *grace_ms));
                 if *grace_ms == 0 {

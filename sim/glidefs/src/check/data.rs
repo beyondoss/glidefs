@@ -6,12 +6,19 @@
 //! * In a `Fork`'s source, a snapshot's ordinal counts from 0 the source's distinct sequences answered to the `Snapshot` steps (a fork's own cut
 //!   is not one of them), as the control plane does.
 //! * `Down` precedes everything of the node's next boot, and says `Nothing` when that boot's disk is empty.
+//!
+//! GlideFS does not check the local copy of a data block when it reads it: the drive's error correction covers it, as for ext4 or xfs. So one kind of
+//! wrong bytes is legal: a value the page could hold, with flipped bits ([`Page::Flipped`]), where [`What::Rotted`] says a data file was hit at
+//! that page. It is legal on the disk that was hit, and, once that disk may have uploaded it, wherever the volume and its copies are read. The
+//! history does not see uploads, so a disk may have uploaded from the first moment it both held the volume and ran a process, after the hit: a
+//! running daemon compares a block with the CRC of the guest's buffer (`write_cache/flush.rs`), but not every page has one. Zeros, older values and
+//! other pages' bytes stay illegal, flipped or not. So does every flipped bit in any other file, and in a stored object.
 use super::content::{Content, Time};
 use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Fault, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -54,6 +61,15 @@ impl Volume {
     }
 }
 
+/// A flipped bit in a data file of `vol`, at `page`.
+struct Hit {
+    vol: Vol,
+    page: u32,
+    disk: Disk,
+    /// Whether the disk may have uploaded it: it has held the volume, with a process up, since.
+    uploaded: bool,
+}
+
 /// `reign`: [`Owner::reign`] when it was sent.
 enum Call {
     Io { vol: Vol, on: Boot, io: Io, at: Time, reign: u32 },
@@ -73,6 +89,8 @@ pub struct Data {
     /// The steps of a replaced holder: the caller never learns what they cut.
     stale: BTreeSet<StepId>,
     epochs: BTreeMap<NodeId, u32>,
+    hits: Vec<Hit>,
+    down: BTreeSet<NodeId>,
     /// A disk has had a bit flipped, so bytes that are no write's are told apart from a torn write's.
     flipped: bool,
 }
@@ -102,9 +120,19 @@ impl Rule for Data {
                 self.stale.insert(*step);
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
-            What::Fault { fault: Fault::FlipBits { .. }, .. } => self.flipped = true,
+            What::Up(boot) => {
+                self.down.remove(&boot.node);
+            }
+            What::Rotted { node, vol, page, .. } => {
+                self.flipped = true;
+                if let (Some(vol), Some(page)) = (*vol, *page) {
+                    let disk = self.disk(*node);
+                    self.hits.push(Hit { vol, page, disk, uploaded: false });
+                }
+            }
             _ => {}
         }
+        self.upload();
         Ok(())
     }
 }
@@ -112,6 +140,33 @@ impl Rule for Data {
 impl Data {
     fn disk(&self, node: NodeId) -> Disk {
         Disk { node, epoch: self.epochs.get(&node).copied().unwrap_or(0) }
+    }
+
+    fn upload(&mut self) {
+        for hit in self.hits.iter_mut().filter(|h| !h.uploaded) {
+            let node = hit.disk.node;
+            let same = hit.disk.epoch == self.epochs.get(&node).copied().unwrap_or(0);
+            hit.uploaded = same
+                && !self.down.contains(&node)
+                && self.volumes.get(&hit.vol).is_some_and(|v| v.owner.holds(node) || v.owner.mark.may_be(Some(hit.disk)));
+        }
+    }
+
+    /// The pages of `vol` whose flipped bits may be in the store.
+    fn uploaded(&self, vol: Vol) -> BTreeSet<u32> {
+        self.hits.iter().filter(|h| h.vol == vol && h.uploaded).map(|h| h.page).collect()
+    }
+
+    /// Whether `node` may read page `page` of `vol` as `value` with flipped bits: see the module's text.
+    fn may_be_flipped(&self, node: NodeId, vol: Vol, page: u32, value: Page) -> bool {
+        let disk = self.disk(node);
+        if self.hits.iter().any(|h| h.vol == vol && h.page == page && (h.uploaded || h.disk == disk)) {
+            return true;
+        }
+        // Of a copy: the flip came with what it was made from.
+        self.volumes.get(&vol).and_then(|v| v.origin.as_ref()).is_some_and(|origin| {
+            origin.rotten(page) && origin.cell(page).map_or(value == Page::Zero, |cell| cell.borrow().values.contains(&value))
+        })
     }
 
     fn io(&mut self, step: StepId, vol: Vol, on: Boot, io: Io) {
@@ -174,7 +229,7 @@ impl Data {
             (Io::Flush, Answer::Ok) if here => v.cover(at, false),
             (Io::Read { page, .. }, Answer::Pages(got)) if here => {
                 for (p, got) in (page..).zip(got) {
-                    self.read(step, vol, p, *got, at)?;
+                    self.read(step, on.node, vol, p, *got, at)?;
                 }
             }
             _ => {}
@@ -182,8 +237,13 @@ impl Data {
         Ok(())
     }
 
-    fn read(&mut self, step: StepId, vol: Vol, page: u32, got: Page, sent: Time) -> Result<(), Violation> {
+    fn read(&mut self, step: StepId, node: NodeId, vol: Vol, page: u32, found: Page, sent: Time) -> Result<(), Violation> {
         let now = self.now;
+        // A legal flip is judged as the value it is a flip of, so an older or a foreign one is still refused.
+        let got = match found {
+            Page::Flipped(of) => Some(of.map_or(Page::Zero, Page::Written)).filter(|&v| self.may_be_flipped(node, vol, page, v)).unwrap_or(found),
+            _ => found,
+        };
         let v = self.volumes.get_mut(&vol).expect("the caller holds it");
         let origin = v.origin.clone();
         let cell = origin.as_ref().and_then(|o| o.cell(page));
@@ -202,20 +262,21 @@ impl Data {
             Err(bad) => {
                 let writes = self.written.get(&got).map_or(&[][..], Vec::as_slice);
                 let text = || {
-                    let found = match got {
+                    let what = match got {
                         Page::Written(s) if !writes.is_empty() => {
                             let to: BTreeSet<Vol> = writes.iter().map(|w| w.0).collect();
                             format!("the bytes of step {s}, written to volumes {to:?}")
                         }
                         other => format!("{other:?}, never written"),
                     };
-                    format!("step {step} read page {page} of volume {vol} and found {found}; it could hold {:?}; {}", bad.could, story(&self.volumes[&vol]))
+                    let flips = if got == found { "" } else { " with flipped bits" };
+                    format!("step {step} read page {page} of volume {vol} and found {what}{flips}; it could hold {:?}; {}", bad.could, story(&self.volumes[&vol]))
                 };
                 // Of a fork: what it was not forked with, and did not write itself, is a fault of the copy.
                 if let (Some(origin), Some(cell)) = (origin, cell) {
                     let cell = cell.borrow();
                     let own = writes.iter().any(|(of, _)| *of == vol);
-                    if !own && got != Page::Garbage && !cell.values.contains(&got) {
+                    if !own && matches!(got, Page::Zero | Page::Written(_)) && !cell.values.contains(&got) {
                         // Equal bytes may have been written anywhere: what counts is whether the copy's source held them before the cut.
                         let late = matches!(got, Page::Written(_)) && !writes.iter().any(|(of, at)| origin.descends(*of) && *at <= origin.answered);
                         let kind = if cell.cut.contains(&got) || late { "copy_changed" } else { "copy_missed_write" };
@@ -223,7 +284,7 @@ impl Data {
                     }
                 }
                 // Never an excuse: damage is answered with the true value or an error.
-                let kind = if self.flipped && got == Page::Garbage { "damaged_bytes" } else { bad.kind };
+                let kind = if self.flipped && matches!(got, Page::Flipped(_) | Page::Garbage) { "damaged_bytes" } else { bad.kind };
                 Err(broken("data", kind, text()))
             }
         }
@@ -339,14 +400,17 @@ impl Data {
                     && !self.stale.contains(&step)
                     && !v.snapshots.iter().any(|(s, _)| s == seq)
                 {
-                    let copy = Cut::of(vol, &v.pages, v.origin.as_ref(), at, now);
-                    v.snapshots.push((*seq, copy));
+                    let (seq, rot) = (*seq, self.uploaded(vol));
+                    let v = self.volumes.get_mut(&vol).expect("it was here");
+                    let copy = Cut::of(vol, &v.pages, rot, v.origin.as_ref(), at, now);
+                    v.snapshots.push((seq, copy));
                 }
             }
             Request::Rollback => v.owner.rolled_back(key),
             Request::Purge => {
                 self.keep(vol);
                 self.volumes.remove(&vol);
+                self.hits.retain(|h| h.vol != vol);
             }
             _ => {}
         }
@@ -364,13 +428,14 @@ impl Data {
 
     /// Values of `of` are about to be removed: every fork of it still open may already have them.
     fn keep(&mut self, of: Vol) {
+        let rot = self.uploaded(of);
         let Some(src) = self.volumes.get(&of) else { return };
         let cuts: Vec<(Vol, Rc<Cut>)> = self
             .volumes
             .iter()
             .filter_map(|(child, v)| match &v.forking {
                 Some(f) => match f.from {
-                    Source::Volume(from) if from == of => Some((*child, Cut::of(of, &src.pages, src.origin.as_ref(), f.sent, self.now))),
+                    Source::Volume(from) if from == of => Some((*child, Cut::of(of, &src.pages, rot.clone(), src.origin.as_ref(), f.sent, self.now))),
                     Source::Snapshot(from, nth) if from == of => src.snapshots.get(usize::from(nth)).map(|(_, copy)| (*child, Rc::clone(copy))),
                     _ => None,
                 },
@@ -389,16 +454,19 @@ impl Data {
     fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>], or_blank: bool) -> Option<Rc<Cut>> {
         let now = self.now;
         let copy = match from {
-            Source::Volume(of) => match self.volumes.get_mut(&of) {
-                Some(v) => {
-                    // A fork of a live volume is a snapshot of it, which publishes it.
-                    if !or_blank {
-                        v.cover(sent, true);
+            Source::Volume(of) => {
+                let rot = self.uploaded(of);
+                match self.volumes.get_mut(&of) {
+                    Some(v) => {
+                        // A fork of a live volume is a snapshot of it, which publishes it.
+                        if !or_blank {
+                            v.cover(sent, true);
+                        }
+                        Some(Cut::of(of, &v.pages, rot, v.origin.as_ref(), sent, now).or(had))
                     }
-                    Some(Cut::of(of, &v.pages, v.origin.as_ref(), sent, now).or(had))
+                    None => had.split_last().map(|(last, before)| Rc::clone(last).or(before)),
                 }
-                None => had.split_last().map(|(last, before)| Rc::clone(last).or(before)),
-            },
+            }
             Source::Snapshot(of, nth) => {
                 let copy = || self.volumes.get(&of)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
                 had.first().or_else(copy).cloned()
@@ -409,6 +477,7 @@ impl Data {
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {
+        self.down.insert(boot.node);
         let (now, disk) = (self.now, self.disk(boot.node));
         if left != DiskLeft::Nothing {
             let crashed: Vec<Vol> = self.volumes.iter().filter(|(_, v)| v.owner.holder == Some(disk)).map(|(vol, _)| *vol).collect();
