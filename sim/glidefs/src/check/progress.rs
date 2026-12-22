@@ -99,6 +99,8 @@ pub struct Progress {
     /// Bases a promote may have made.
     taken: BTreeSet<u8>,
     settled: bool,
+    /// What came with the answer about to be judged, for the violation's text.
+    said: Option<String>,
     /// The steps of a replaced holder: what they cut, no plan can name.
     stale: BTreeSet<StepId>,
 }
@@ -585,9 +587,16 @@ impl Rule for Progress {
                 let moves = self.vols.entry(*vol).or_default().moves;
                 self.ios.insert(*step, Guest { at, on: *on, vol: *vol, io: *io, moves });
             }
+            What::Said { text, .. } => self.said = Some(text.clone()),
             What::Answer { step, call, answer } => {
+                let said = self.said.take();
                 if let Some(c) = self.calls.remove(&(*step, *call)) {
-                    self.judge_call(at, *step, &c, answer)?;
+                    self.judge_call(at, *step, &c, answer).map_err(|mut v| {
+                        if let Some(said) = &said {
+                            v.text = format!("{}: {said}", v.text);
+                        }
+                        v
+                    })?;
                     if self.settled && matches!(answer, Answer::Refused { code, .. } if code == "cache_lost") {
                         self.vols.entry(c.vol).or_default().refused_after_settle = true;
                     }

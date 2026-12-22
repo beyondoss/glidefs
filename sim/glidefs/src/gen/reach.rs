@@ -437,7 +437,7 @@ impl Seen {
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
             What::Settled => self.settled = true,
-            What::NotSimulated { .. } | What::Stale { .. } | What::Stored { .. } => {}
+            What::NotSimulated { .. } | What::Said { .. } | What::Stale { .. } | What::Stored { .. } => {}
         }
     }
 }
