@@ -298,6 +298,8 @@ mut_publish_before_sync = []
 mut_latched_cut_reported = []
 mut_restart_is_power_loss = []
 mut_restart_forgets_failed_sync = []
+# A flush that wrote no commit evicts without asking whether it still owns the head (`manifest_cover::must_ask_owner`).
+mut_unwritten_flush_unasked = []
 # An open leaves no room in the `.boot` record for the failed-sync mark (`local_record::mark_room`): on a full disk the mark fails.
 mut_mark_has_no_room = []
 mut_latched_open_rewrites_wal = []
