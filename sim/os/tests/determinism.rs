@@ -27,6 +27,7 @@ const SCENARIOS: &[Scenario] = scenarios![
     threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
     detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
+    machine_facts: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -682,6 +683,46 @@ fn older_doors() -> String {
     format!("{seconds} {} {entropy}", micros.tv_usec)
 }
 
+/// What the machine would answer differently from run to run is the simulation's answer instead.
+fn machine_facts() -> String {
+    // SAFETY: no pointers.
+    let (pid, cpus, free_pages) = unsafe { (libc::getpid(), libc::sysconf(libc::_SC_NPROCESSORS_ONLN), libc::sysconf(libc::_SC_AVPHYS_PAGES)) };
+    assert_eq!((std::process::id(), pid, cpus, free_pages), (100_000, 100_000, 4, 1 << 22));
+    for path in ["/proc/meminfo", "/proc/locks", "/proc/self/status", "/sys/fs/cgroup/cpu.max"] {
+        let error = std::fs::read(path).expect_err(path);
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{path}");
+    }
+    assert!(std::fs::read_dir("/proc/self/task").is_err(), "a listing of the machine's");
+    let dir = std::env::temp_dir();
+    let (a, b) = (dir.join("facts-a"), dir.join("facts-b"));
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    let said = |m: std::fs::Metadata| (std::os::unix::fs::MetadataExt::ino(&m), m.modified().unwrap());
+    let begun = std::time::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let by_path = said(std::fs::metadata(&a).unwrap());
+    assert_eq!(by_path, said(std::fs::File::open(&a).unwrap().metadata().unwrap()), "one file, one number");
+    assert_eq!((by_path, said(std::fs::symlink_metadata(&b).unwrap())), ((1, begun), (2, begun)));
+    let mut listed: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("facts-"))
+        .map(|e| (e.file_name(), std::os::unix::fs::DirEntryExt::ino(&e)))
+        .collect();
+    listed.sort();
+    assert_eq!(listed.iter().map(|e| e.1).collect::<Vec<_>>(), [1, 2], "a listing numbers them as `stat` does");
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a C string and a struct for the call to fill.
+    let space = unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        assert_eq!(libc::statvfs(c.as_ptr(), &raw mut s), 0);
+        (s.f_blocks, s.f_bfree, s.f_bavail, s.f_fsid)
+    };
+    assert_eq!(space, (1 << 25, 1 << 25, 1 << 25, 0), "no disk was mounted here, and the machine's space is still not told");
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+    "constant".into()
+}
+
 /// A thread that spins on `sched_yield` for another's work gets out of its way, whatever their priorities.
 fn yield_spin() -> String {
     let flag = Arc::new(AtomicBool::new(false));
@@ -758,10 +799,15 @@ fn many_threads() -> String {
     "1700 threads".into()
 }
 
+/// The most memory this process has held. The machine's own figure, which a simulated thread cannot read from `/proc`.
 fn resident_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let line = status.lines().find(|l| l.starts_with("VmRSS:")).expect("VmRSS");
-    line.split_whitespace().nth(1).expect("a number").parse().expect("a number")
+    // SAFETY: zero is a valid `rusage`, which the call fills.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &raw mut usage), 0);
+        usage
+    };
+    usage.ru_maxrss as u64
 }
 
 /// A parked thread costs the pages of its stack it has touched, not the stack it was promised.

@@ -36,6 +36,8 @@ struct Forking {
     /// The source as it was before each event since `sent` that removed values from it. The create's cut may be that old: a retry adopts
     /// the child an unanswered attempt stored.
     had: Vec<Rc<Cut>>,
+    /// A plain create was sent too, so an Ok does not say that the fork ever ran: the volume may as well be blank.
+    or_blank: bool,
 }
 
 impl Volume {
@@ -239,10 +241,12 @@ impl Data {
         };
         if request == Request::Create {
             let v = self.volumes.entry(vol).or_default();
-            if let Control::Fork { from, .. } = op
-                && v.owner.holder.is_none()
-            {
-                v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new() }).open += 1;
+            match op {
+                Control::Fork { from, .. } if v.owner.holder.is_none() => {
+                    v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), or_blank: false }).open += 1;
+                }
+                Control::Fork { .. } => {}
+                _ => v.forking.iter_mut().for_each(|f| f.or_blank = true),
             }
         }
         if let (Request::Promote, Control::Promote { nth, base }) = (request, op)
@@ -307,8 +311,8 @@ impl Data {
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
                 self.serve(vol, served);
-                if let Some(Forking { from, sent, had, .. }) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
-                    let Some(origin) = self.source(from, sent, &had) else {
+                if let Some(Forking { from, sent, had, or_blank, .. }) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
+                    let Some(origin) = self.source(from, sent, &had, or_blank) else {
                         let text = format!("step {step}: node {} answered a fork of {from:?} Ok, which was purged before the fork was asked for", on.node);
                         return Err(broken("data", "fork_of_nothing", text));
                     };
@@ -375,25 +379,28 @@ impl Data {
         }
     }
 
-    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`]. `None`: it was gone before `sent`.
-    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>]) -> Option<Rc<Cut>> {
+    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`], `or_blank`: [`Forking::or_blank`]. `None`: it was gone before
+    /// `sent`.
+    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>], or_blank: bool) -> Option<Rc<Cut>> {
         let now = self.now;
-        match from {
-            Source::Volume(of) => {
-                let Some(v) = self.volumes.get_mut(&of) else {
-                    let (last, before) = had.split_last()?;
-                    return Some(Rc::clone(last).or(before));
-                };
-                // A fork of a live volume is a snapshot of it, which publishes it.
-                v.cover(sent, true);
-                Some(Cut::of(of, &v.pages, v.origin.as_ref(), sent, now).or(had))
-            }
+        let copy = match from {
+            Source::Volume(of) => match self.volumes.get_mut(&of) {
+                Some(v) => {
+                    // A fork of a live volume is a snapshot of it, which publishes it.
+                    if !or_blank {
+                        v.cover(sent, true);
+                    }
+                    Some(Cut::of(of, &v.pages, v.origin.as_ref(), sent, now).or(had))
+                }
+                None => had.split_last().map(|(last, before)| Rc::clone(last).or(before)),
+            },
             Source::Snapshot(of, nth) => {
                 let copy = || self.volumes.get(&of)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
                 had.first().or_else(copy).cloned()
             }
             Source::Base(base) => Some(Rc::clone(&self.bases[&base])),
-        }
+        }?;
+        Some(if or_blank { copy.or_blank() } else { copy })
     }
 
     /// A stopping daemon drains, and clears the writer mark of what it drained clean (`block/router.rs`, `close_export`): a call that is never

@@ -41,6 +41,8 @@ pub static UNLINK_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::a
 /// Directory fsyncs that failed before a rotation (`glidefs_rotation_dir_sync_failures_total`): the rotation did not run and the flush failed; the
 /// next flush retries the sync before anything else.
 pub static ROTATION_DIR_SYNC_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Slots of a failed write that could not be emptied (`glidefs_slot_punch_failures_total`, expected 0): that cache refuses writes until a restart.
+pub static SLOT_PUNCH_FAILURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 use crate::block::state::Draining;
 

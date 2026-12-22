@@ -24,6 +24,11 @@ pub(crate) fn died(proc: Proc) {
     parents().retain(|_, parent| *parent != proc);
 }
 
+/// Whether [`read`] answers for `path`: the two files of the machine's that a simulated machine has.
+pub(crate) fn answers(path: &[u8]) -> bool {
+    matches!(path, b"/proc/self/status" | b"/proc/locks")
+}
+
 /// The content of the file at `path` as `me` reads it, if it is one of those answered here.
 pub(crate) fn read(path: &[u8], me: Proc) -> Option<String> {
     match path {
