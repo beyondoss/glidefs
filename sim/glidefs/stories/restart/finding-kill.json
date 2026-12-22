@@ -1,0 +1,1 @@
+{"seed": 1, "nodes": 1, "steps": [{"id": 1, "gap_ms": 0, "act": {"Control": [0, {"Create": {"on": 0}}]}}, {"id": 2, "gap_ms": 10000, "act": {"Guest": [0, {"Write": {"page": 30, "pages": 4, "fua": false}}]}}, {"id": 3, "gap_ms": 20000, "act": {"Chaos": {"Kill": {"node": 0, "down_ms": 1000}}}}, {"id": 4, "gap_ms": 40000, "act": {"Guest": [0, {"Read": {"page": 30, "pages": 4}}]}}]}
