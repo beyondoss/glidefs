@@ -66,7 +66,21 @@ pub async fn run_successor(
 ) -> Result<TakeoverResult> {
     let sock = connect_seqpacket(socket_path)
         .context("connecting to handoff socket")?;
+    take_over(sock, coord, timeouts).await
+}
 
+/// [`run_successor`] for a caller that made the socket itself.
+#[cfg(feature = "test-utils")]
+pub async fn run_successor_on(sock: UnixDatagram, coord: Arc<HandoffCoordinator>, timeouts: HandoffTimeouts) -> Result<TakeoverResult> {
+    take_over(sock, coord, timeouts).await
+}
+
+/// The protocol on a socket connected to the predecessor.
+async fn take_over(
+    sock: UnixDatagram,
+    coord: Arc<HandoffCoordinator>,
+    timeouts: HandoffTimeouts,
+) -> Result<TakeoverResult> {
     // Send HELLO.
     let hello = HandoffMessage::Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -126,15 +140,11 @@ pub async fn run_successor(
 
     // Only now is the final set fenced. Each cache starts passive, so
     // the successor cannot truncate a WAL the predecessor still appends.
-    let missing = coord.adopt_snapshot(&exports).await;
-    if !missing.is_empty() {
-        send_one(
-            &sock,
-            &HandoffMessage::Abort(AbortReason::ExportMismatch { missing: missing.clone() }),
-        )
-        .await
-        .ok();
-        return Err(anyhow!("successor router missing exports: {missing:?}"));
+    let refused = coord.adopt_snapshot(&exports).await;
+    if !refused.is_empty() {
+        let reason = AbortReason::export_mismatch(&refused);
+        send_one(&sock, &HandoffMessage::Abort(reason.clone())).await.ok();
+        return Err(anyhow!("successor cannot adopt {} of the listed exports: {reason:?}", refused.len()));
     }
 
     // Warm the final set while the predecessor still serves I/O.

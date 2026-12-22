@@ -325,6 +325,7 @@ fn fault_text(fault: Fault, nodes: NodeId) -> String {
         Fault::Stall { node, for_ms } => format!("stall node{node} for {for_ms} ms"),
         Fault::Handoff { node } => format!("hand off to a new daemon on node{node}"),
         Fault::Stop { node } => format!("SIGTERM to node{node}"),
+        Fault::KillSuccessor { node } => format!("kill the successor of the handoff on node{node}"),
         Fault::DiskFull { node, for_ms } => format!("disk of node{node} full for {for_ms} ms"),
         Fault::FailSyncs { node, n } => format!("next {n} syncs on node{node} fail"),
         Fault::FailReads { node, n } => format!("next {n} disk reads on node{node} fail"),
@@ -353,6 +354,7 @@ fn read_text(first: u32, got: &[Page]) -> String {
     let name = |p: &Page| match p {
         Page::Zero => "zero".into(),
         Page::Written(step) => format!("w{step}"),
+        Page::Flipped(of) => format!("{}+flip", of.map_or("0".into(), |step| format!("w{step}"))),
         Page::Garbage => "GARBAGE".into(),
     };
     let mut at = first;
@@ -448,6 +450,10 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line("", vol, Some(*step), format!("skipped, nothing to act on: {what}"))
             }
             What::Fault { step, fault } => line("", None, Some(*step), format!("FAULT {}", fault_text(*fault, plan.nodes))),
+            What::Rotted { node, file, page, .. } => {
+                let at = page.map_or(String::new(), |p| format!(", page {p}"));
+                line("", None, None, format!("flipped a bit of {file}{at} on node{node}"))
+            }
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),

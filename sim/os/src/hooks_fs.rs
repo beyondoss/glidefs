@@ -70,6 +70,16 @@ fn on_fd(fd: c_int, f: impl FnOnce(&mut Ctx, At) -> i64) -> Option<i64> {
     enter(|c| Some(f(c, tracked(fd)?))).flatten()
 }
 
+/// A descriptor that reads `said`, or the kernel's error.
+fn in_memory(said: &str) -> i64 {
+    let fd = sys(libc::SYS_memfd_create, [c"proc".as_ptr() as i64, i64::from(libc::MFD_CLOEXEC), 0, 0, 0, 0]);
+    if fd >= 0 {
+        let wrote = sys(libc::SYS_pwrite64, [fd, said.as_ptr() as i64, said.len() as i64, 0, 0, 0]);
+        assert_eq!(wrote, said.len() as i64, "memory takes a few lines");
+    }
+    fd
+}
+
 // --- the machine's own files ---
 
 /// Whether this is the code under simulation asking about `/proc` or `/sys`. What they hold is the machine's: its load, its memory, its locks,
@@ -220,7 +230,7 @@ fn boot_id(node: u32) -> i64 {
 
 fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
     // SAFETY: the caller's C string, as libc's contract.
-    if unsafe { of_the_machine(path) && CStr::from_ptr(path) != c"/proc/sys/kernel/random/boot_id" } {
+    if unsafe { of_the_machine(path) && !crate::proc::answers(CStr::from_ptr(path).to_bytes()) && CStr::from_ptr(path) != c"/proc/sys/kernel/random/boot_id" } {
         set_errno(libc::ENOENT);
         return -1;
     }
@@ -230,6 +240,10 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
     let r = enter(|c| {
         if name == c"/proc/sys/kernel/random/boot_id" {
             return boot_id(c.proc().0 / 1000);
+        }
+        if let Some(said) = crate::proc::read(name.to_bytes(), c.proc()) {
+            c.preempt(Event::Open, flags as u64);
+            return in_memory(&said);
         }
         if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 && parent(dirfd, name).is_some() {
             c.preempt(Event::Open, flags as u64);
@@ -369,9 +383,12 @@ unsafe extern "C" fn flock(fd: c_int, op: c_int) -> c_int {
             libc::LOCK_EX => Some(true),
             _ => None,
         };
+        // Named as the process's own `stat` names the file, for `/proc/locks`.
+        let st = real_fstat(fd);
+        let file = (st.st_dev, number(st.st_ino));
         let mut s = state();
         let o = *s.fds.get(&fd)?;
-        Some(match s.flock(o, lock, proc) {
+        Some(match s.flock(o, file, lock, proc) {
             true => 0,
             false if op & libc::LOCK_NB != 0 => i64::from(-libc::EWOULDBLOCK),
             false => refuse("a blocking flock that must wait"),

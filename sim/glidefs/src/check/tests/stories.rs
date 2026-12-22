@@ -1,8 +1,8 @@
 //! Hand-written histories. Volume 0, page 0 unless said otherwise; node 0 holds it first, at generation 1.
 use super::H;
 use crate::check::judge;
-use crate::history::{Answer, DiskLeft, Page, Request, What};
-use crate::plan::{Control, Fault, Fill, Io, NodeId, Source, StepId, Vol};
+use crate::history::{Answer, Boot, DiskLeft, Page, Request, What};
+use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
 
 const ZERO: Page = Page::Zero;
@@ -193,7 +193,7 @@ fn zeros_are_one_value_from_many_writes() {
 fn garbage_and_foreign_values_are_named() {
     story(|h| h.read(0, Page::Garbage)).illegal("garbage");
     story(|h| {
-        h.push(What::Fault { step: 0, fault: Fault::FlipBits { node: 0, n: 1 } });
+        h.rot(0, 0, 0);
         h.read(0, Page::Garbage);
     })
     .illegal("damaged_bytes");
@@ -1139,4 +1139,174 @@ fn a_fork_never_answered_ok_may_leave_the_entry_of_the_cut_it_made() {
     let mut h = forked(Answer::Ok);
     leftover(&mut h, 2);
     h.illegal("missing_snapshot");
+}
+
+impl H {
+    /// A flip in the data file of `vol` on `node`, at `page`.
+    fn rot(&mut self, node: NodeId, vol: Vol, page: u32) {
+        self.push(What::Rotted { node, file: format!("vol-{vol}.cache"), vol: Some(vol), page: Some(page) });
+    }
+    fn power_cycle(&mut self, node: NodeId) {
+        self.down(node, DiskLeft::Whole);
+        self.push(What::Up(self.boot(node)));
+    }
+}
+
+fn flip(step: StepId) -> Page {
+    Page::Flipped(Some(step))
+}
+
+#[test]
+fn a_flip_in_a_data_file_may_be_read_on_its_disk_at_that_page() {
+    let hit = |vol, page| {
+        let mut h = H::new();
+        h.ctl(0, 1, Control::Create { on: 0 }, 1);
+        let a = h.write(0);
+        h.rot(0, vol, page);
+        h.read(0, flip(a));
+        h
+    };
+    hit(0, 0).legal();
+    hit(0, 1).illegal("damaged_bytes");
+    hit(1, 0).illegal("damaged_bytes");
+}
+
+#[test]
+fn a_flip_never_excuses_old_bytes_zeros_or_another_page() {
+    let after = |found: fn(StepId) -> Page| {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.write(0);
+        h.rot(0, 0, 0);
+        h.read(0, found(a));
+        h
+    };
+    after(flip).illegal("stale_read");
+    after(|_| Page::Flipped(None)).illegal("stale_read");
+    after(|_| ZERO).illegal("stale_read");
+    after(|_| Page::Garbage).illegal("damaged_bytes");
+    // Zeros with a flipped bit, on a page that may hold zeros.
+    story(|h| {
+        h.rot(0, 0, 0);
+        h.read(0, Page::Flipped(None));
+    })
+    .legal();
+}
+
+#[test]
+fn a_flip_is_read_elsewhere_only_once_its_disk_may_have_uploaded_it() {
+    let moved = |restarts: bool, lost: bool| {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::Whole);
+        h.rot(0, 0, 0);
+        if restarts {
+            h.push(What::Up(h.boot(0)));
+        }
+        if lost {
+            h.down(0, DiskLeft::Nothing);
+        }
+        h.takeover();
+        h.read(1, flip(a));
+        h
+    };
+    moved(true, false).legal();
+    moved(true, true).legal();
+    moved(false, false).illegal("damaged_bytes");
+    moved(false, true).illegal("damaged_bytes");
+    // A hit on a disk that does not hold the volume is uploaded by nobody.
+    let mut h = H::new();
+    let a = h.write(0);
+    h.ctl(0, 0, DRAIN, 1);
+    h.takeover();
+    h.rot(0, 0, 0);
+    h.power_cycle(0);
+    h.read(1, flip(a));
+    h.illegal("damaged_bytes");
+}
+
+#[test]
+fn a_handoffs_successor_keeps_the_node_up_when_its_predecessor_goes() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.flush(0);
+    h.push(What::Up(Boot { node: 0, boot: 2 }));
+    h.down(0, DiskLeft::Whole);
+    h.rot(0, 0, 0);
+    h.takeover();
+    h.read(1, flip(a));
+    h.legal();
+}
+
+#[test]
+fn a_copy_carries_the_flips_uploaded_before_it_was_cut() {
+    for (hit_first, nth) in [(true, 1), (false, 1), (true, 2), (false, 2)] {
+        let mut h = H::new();
+        let a = h.write(0);
+        if hit_first {
+            h.rot(0, 0, 0);
+        }
+        h.snapshot();
+        if !hit_first {
+            h.rot(0, 0, 0);
+        }
+        h.fork(1, Source::Snapshot(0, 0));
+        let of = if nth == 2 {
+            h.fork(2, Source::Volume(1));
+            2
+        } else {
+            1
+        };
+        h.read_at(0, of, flip(a));
+        if hit_first { h.legal() } else { h.illegal("damaged_bytes") }
+    }
+}
+
+/// Every file of the cache directory that is not a data file, and a stored object, which no `Rotted` names.
+#[test]
+fn a_flip_anywhere_else_excuses_no_wrong_bytes() {
+    for file in ["vol-0.wal", "vol-0.meta", "vol-0.token", "vol-0.attach", "vol-0.rotation", "vol-0.pool", ".node-holder", "a stored object"] {
+        for found in [None, Some(Page::Flipped(None)), Some(ZERO), Some(Page::Garbage)] {
+            let mut h = H::new();
+            let a = h.write(0);
+            h.flush(0);
+            let in_store = file == "a stored object";
+            if !in_store {
+                let vol = file.starts_with("vol-0").then_some(0);
+                h.push(What::Rotted { node: 0, file: file.into(), vol, page: None });
+            }
+            h.power_cycle(0);
+            h.read(0, found.unwrap_or(flip(a)));
+            let kind = match found {
+                Some(Page::Zero) => "lost_flushed_write",
+                _ if in_store => "garbage",
+                _ => "damaged_bytes",
+            };
+            h.illegal(kind);
+        }
+    }
+}
+
+#[test]
+fn a_read_tells_a_flipped_page_from_the_rest() {
+    use crate::history::{PAGE, fill, read_stamp};
+    let flipped = |from: [u8; PAGE], bits: &[usize]| {
+        let mut b = from;
+        bits.iter().for_each(|at| b[at / 8] ^= 1 << (at % 8));
+        read_stamp(&b, 3)
+    };
+    for kind in [Fill::Own, Fill::Noise] {
+        let page = fill(7, 3, kind);
+        assert_eq!(flipped(page, &[]), w(7));
+        // The last: in the step the header says.
+        for at in [0, 9000, 8 * PAGE - 1, 33] {
+            assert_eq!(flipped(page, &[at]), flip(7), "{kind:?}, bit {at}");
+        }
+    }
+    assert_eq!(flipped([0; PAGE], &[77]), Page::Flipped(None));
+    assert_eq!(read_stamp(&fill(7, 4, Fill::Own), 3), Page::Garbage, "another place");
+    let mut torn = fill(7, 3, Fill::Own);
+    torn[..512].copy_from_slice(&fill(8, 3, Fill::Own)[..512]);
+    assert_eq!(read_stamp(&torn, 3), Page::Garbage);
 }

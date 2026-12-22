@@ -148,12 +148,36 @@ async fn run_with_successor(
         }
     };
 
+    serve_successor(coord, &connected, &*strategy, timeouts, &mut successor, started).await
+}
+
+/// The protocol with a successor that has connected, and what ends it.
+async fn serve_successor(
+    coord: &Arc<crate::handoff::HandoffCoordinator>,
+    connected: &UnixDatagram,
+    strategy: &dyn CutoverStrategy,
+    timeouts: HandoffTimeouts,
+    successor: &mut dyn Successor,
+    started: Instant,
+) -> Result<HandoffOutcome> {
     // A successor may still hold a WAL slot until it is reaped. In
     // particular, an abort must not admit a resize between these steps.
     let mut fence = None;
-    let result = run_protocol(&connected, coord.clone(), &*strategy, timeouts, started, &mut successor, &mut fence).await;
+    let result = run_protocol(connected, coord.clone(), strategy, timeouts, started, successor, &mut fence).await;
 
-    finish_attempt(coord, &mut successor, result, fence, started).await
+    finish_attempt(coord, successor, result, fence, started).await
+}
+
+/// [`run_predecessor`] once the successor has connected: for a caller that starts the successor and makes the socket itself.
+#[cfg(feature = "test-utils")]
+pub async fn run_predecessor_on(
+    coord: Arc<crate::handoff::HandoffCoordinator>,
+    connected: &UnixDatagram,
+    successor: &mut dyn Successor,
+    timeouts: HandoffTimeouts,
+) -> Result<HandoffOutcome> {
+    let strategy = strategy::select(coord.is_per_io_daemon_supported());
+    serve_successor(&coord, connected, &*strategy, timeouts, successor, Instant::now()).await
 }
 
 type ExportFence = (tokio::sync::OwnedRwLockWriteGuard<()>, Instant);
@@ -511,7 +535,7 @@ async fn run_protocol(
 
 /// A successor process the predecessor can put down.
 #[async_trait::async_trait]
-trait Successor: Send {
+pub trait Successor: Send {
     /// Kill the successor and wait until it is reaped, retrying the kill until a deadline. `true` only when it is gone: a successor that
     /// cannot be reaped may still be replaying the WAL.
     async fn reap(&mut self) -> bool;
