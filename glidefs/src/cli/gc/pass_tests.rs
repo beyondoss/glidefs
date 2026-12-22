@@ -478,7 +478,7 @@ async fn a_root_that_changed_between_passes_is_read_again() {
             w.put(&skey, manifest_naming(&[])).await;
         }
         let before = w.store.log.lock().unwrap().len();
-        let io = Io { cs: &w.cs, heads: &heads, base: BASE, dry_run: false, budget: &budget, counts: Default::default(), memo: &memo, listed: Default::default(), meter: None };
+        let io = Io { cs: &w.cs, heads: &heads, base: BASE, dry_run: false, budget: &budget, counts: Default::default(), memo: &memo, listed: Default::default(), sizes: Default::default(), meter: None };
         run_pass(&mut gc, &io, vec![], false, 4096, false).await;
         memo.lock().unwrap().retain(|k, _| io.listed.lock().unwrap().contains_key(k));
         let log = w.store.log.lock().unwrap()[before..].to_vec();

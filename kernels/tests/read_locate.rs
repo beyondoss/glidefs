@@ -1,6 +1,7 @@
 //! `read_locate`: a block a node does not hold is read from the store, never from its own sparse file, and a block the pack index names with
-//! data is never read as zeros. Red under `mut_absent_block_reads_local` and `mut_named_block_reads_zero`.
-use glidefs_kernels::read_locate::{cold_location, local_candidate, Cold, CLEAN, DIRTY, NOT_PRESENT, SYNCING};
+//! data is never read as zeros. Red under `mut_absent_block_reads_local`, `mut_named_block_reads_zero` and
+//! `mut_missing_index_passed_over`.
+use glidefs_kernels::read_locate::{cold_location, local_candidate, walk_step, Cold, Index, Walk, CLEAN, DIRTY, NOT_PRESENT, SYNCING};
 
 #[test]
 fn only_a_dirty_or_syncing_block_may_be_answered_by_the_local_file() {
@@ -24,4 +25,11 @@ fn a_block_the_index_names_with_data_is_cached_or_fetched_never_zero() {
     assert_eq!(cold_location(false, 0, false), Cold::Zero, "no pack names it");
     assert_eq!(cold_location(false, 9, true), Cold::Zero, "an unresolved block is zeros whatever else is said");
     assert_eq!(cold_location(false, 9, false), Cold::Zero);
+}
+
+#[test]
+fn a_pack_is_passed_over_only_on_its_own_index() {
+    assert_eq!(walk_step(Index::Names), Walk::Answer);
+    assert_eq!(walk_step(Index::Lacks), Walk::Older);
+    assert_eq!(walk_step(Index::NotInHand), Walk::Needed, "an index not in hand is fetched, never passed over");
 }

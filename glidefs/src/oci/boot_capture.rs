@@ -83,7 +83,10 @@ pub fn capture_boot_paths<R: Read + Seek>(
     // Extraction + run both need the layers from the start; the converter reseeks
     // afterward, but rewind defensively for it.
     let result = (|| -> Result<Vec<String>> {
-        extract_merged_rootfs(layers, &root).context("extract rootfs")?;
+        let missing = extract_merged_rootfs(layers, &root).context("extract rootfs")?;
+        if missing > 0 {
+            warn!(missing, "layer entries are missing from the profile rootfs: the boot set may miss what the command reads");
+        }
         run_and_trace(&root, &argv, &env, &workdir, timeout)
     })();
     if let Err(e) = remove_tree(&root) {
@@ -100,9 +103,11 @@ pub fn capture_boot_paths<R: Read + Seek>(
 // ===========================================================================
 
 /// `root` must be canonical (no symlinks, no `..`): [`confined`](glidefs_kernels::oci_layer::confined) compares it with the resolved parent.
-fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Result<()> {
+/// Returns how many entries were not unpacked (each logged).
+fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Result<u64> {
     use glidefs_kernels::oci_layer::{confined, layer_entry, Kind};
     let root_bytes = root.as_os_str().as_bytes();
+    let mut missing = 0u64;
     for layer in layers.iter_mut() {
         layer.seek(SeekFrom::Start(0))?;
         let mut ar = tar::Archive::new(&mut *layer);
@@ -138,12 +143,17 @@ fn extract_merged_rootfs<R: Read + Seek>(layers: &mut [R], root: &Path) -> Resul
                 }
                 Kind::Extract => {}
             }
-            // Best-effort: device nodes / unsupported types may fail without the
-            // right caps; we only need readable regular files, dirs, and links.
-            let _ = entry.unpack_in(root);
+            // The run only needs what it reads, so an entry that cannot be unpacked does not end the profile; it is counted.
+            let failed = match entry.unpack_in(root) {
+                Ok(true) => continue,
+                Ok(false) => "its path leaves the rootfs".to_string(),
+                Err(e) => format!("{:#}", anyhow::Error::from(e)),
+            };
+            missing += 1;
+            warn!(entry = %String::from_utf8_lossy(&raw), error = %failed, "layer entry not unpacked");
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 /// One whiteout, below the confined `parent`: `Some(name)` removes `parent/name`, `None` (opaque) removes everything in `parent`. A removal
@@ -528,6 +538,16 @@ mod tests {
         assert!(victim.join("sub/inner").exists(), "a whiteout or an opaque marker reached a host directory");
         assert!(!root.join("etc/passwd").exists(), "the well-formed whiteout removes the lower layer's file");
         assert!(root.join("etc/shadow").exists());
+    }
+
+    /// An entry the unpack refuses is counted, and the rest is unpacked.
+    #[test]
+    fn an_entry_that_cannot_be_unpacked_is_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let mut l = layer(&[("a", F, b"x", None), ("a/under-a-file", F, b"y", None), ("b", F, b"z", None)]);
+        assert_eq!(extract_merged_rootfs(std::slice::from_mut(&mut l), &root).unwrap(), 1);
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"z");
     }
 
     /// A whiteout whose removal fails is an error, not a silent skip (`mut_whiteout_remove_error_ignored_today`).

@@ -4400,6 +4400,80 @@ async fn test_cross_flush_dedup_cold_read_from_s3() {
     assert!(data.iter().all(|&b| b == 0x42), "cold read from S3 after dedup must return correct data");
 }
 
+/// Block 0 of a two-version volume: `0x11` in an older pack, `0x22` in the newest, neither on the local SSD. Returns the newest pack.
+async fn two_versions(h: &V2Harness) -> crate::block::pack_ref::PackRef {
+    for byte in [0x11, 0x22] {
+        h.cache.write(0, &vec![byte; 4096]).unwrap();
+        h.flush().await;
+    }
+    assert_eq!(h.cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+    let packs = h.manifest().chunk_pack_ids(0).expect("chunk 0 has packs").to_vec();
+    assert_eq!(packs.len(), 2);
+    packs[1]
+}
+
+/// The newest pack's index is one the cache cannot give back (evicted, or its SSD tier does not read), though it takes the insert.
+/// The read is answered from the index this call fetched, never from the older pack.
+#[tokio::test]
+async fn a_read_is_never_answered_from_a_pack_older_than_an_index_the_cache_lost() {
+    let h = V2Harness::new().await;
+    let newest = two_versions(&h).await;
+    *h.pack_index_cache.read_fails_for.lock() = Some(newest);
+    let data = h.read(0, 4096).await;
+    assert!(data.iter().all(|&b| b == 0x22), "read {:#04x}, the newest write is 0x22", data[0]);
+}
+
+/// No index can be read back from the cache: the block is still the newest write, never zeros.
+#[tokio::test]
+async fn a_read_over_a_cache_that_answers_nothing_is_not_zeros() {
+    let h = V2Harness::new().await;
+    two_versions(&h).await;
+    h.pack_index_cache.fail_reads(true);
+    let data = h.read(0, 4096).await;
+    assert!(data.iter().all(|&b| b == 0x22), "read {:#04x}, the newest write is 0x22", data[0]);
+}
+
+/// A 512-byte write over a block the node does not hold fetches the rest of the block first. Read through the cache's lost index,
+/// that pre-image is old bytes or zeros, and the write and the next flush make them the volume's newest.
+#[tokio::test]
+async fn a_partial_write_over_a_lost_index_keeps_the_newest_bytes_around_it() {
+    for only_newest in [true, false] {
+        let h = V2Harness::new().await;
+        let newest = two_versions(&h).await;
+        if only_newest {
+            *h.pack_index_cache.read_fails_for.lock() = Some(newest);
+        } else {
+            h.pack_index_cache.fail_reads(true);
+        }
+        let V2Harness { cache, content_store, pack_index_cache, volume_manifest, dir: _dir, .. } = h;
+        let (cache, content_store) = (Arc::new(cache), Arc::new(content_store));
+        let handler = crate::block::handler::BlockHandler::new(
+            Arc::clone(&cache),
+            Arc::clone(&content_store),
+            Arc::new(crate::block::cache::SimpleBlockCache::new(1024 * 1024)),
+            Arc::clone(&pack_index_cache),
+            Arc::clone(&volume_manifest),
+            1024 * 1024,
+            false,
+            Arc::new(crate::block::metrics::ExportMetrics::new()),
+            Arc::new(std::sync::atomic::AtomicU64::new(0f64.to_bits())),
+            Arc::new(tokio::sync::Notify::new()),
+            0,
+            None,
+        );
+        handler.write(0, &[0x33; 512], false).await.unwrap();
+
+        // The cache reads again; the write is flushed and the block leaves the SSD: what the store holds is what there is.
+        pack_index_cache.fail_reads(false);
+        *pack_index_cache.read_fails_for.lock() = None;
+        cache.flush_to_s3(&content_store, &pack_index_cache, &volume_manifest).await.unwrap();
+        assert_eq!(cache.inner.state_map.get(0), SparseBlockState::NOT_PRESENT);
+        let data = handler.read(0, 4096).await.unwrap();
+        assert!(data[..512].iter().all(|&b| b == 0x33));
+        assert!(data[512..].iter().all(|&b| b == 0x22), "the rest of the block is {:#04x} in the store, was 0x22 (only_newest={only_newest})", data[512]);
+    }
+}
+
 /// A block that fails its hash drops the cached index that named it, and the read is made once more: a healed store path (or a damaged local
 /// copy of an index) does not leave the block unreadable until the daemon restarts.
 #[tokio::test]

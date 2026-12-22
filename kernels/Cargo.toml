@@ -12,6 +12,11 @@ name = "glidefs_kernels"
 # `Gc::new_one_pass`: a pass collector without the s5.2 two-pass margin. For models and kernel tests; production never enables it.
 gc_one_pass = []
 # `mut_gc_new_without_margin`: `Gc::new` has the margin off, so production gets the one-pass rule (red: `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`).
+mut_gc_coverage_unchecked = []
+mut_gc_limit_unreported = []
+mut_gc_live_state_removed = []
+mut_gc_mark_ignores_object = []
+mut_gc_state_empty_kept = []
 mut_gc_new_without_margin = ["gc_one_pass"]
 # `mut_pack_margin_never_goes`: the margin is never met, so a pack never goes: red in Verus on `thm_a_pack_dead_in_two_passes_goes` and in `with_the_margin_a_pack_goes_only_in_the_second_complete_pass`.
 mut_pack_margin_never_goes = []
@@ -37,6 +42,10 @@ mut_request_any_success_relaxes = []
 mut_absent_after_conflict_is_ok = []
 # mut_marker_released_unnamed: see kernels/src/marker_release.rs
 mut_marker_released_unnamed = []
+mut_marker_try_dropped = []
+mut_marker_try_unread = []
+mut_marker_try_strips_lease = []
+mut_marker_kept_when_bless_settled = []
 # mut_marker_retired_unconfirmed: see kernels/src/marker_release.rs
 mut_marker_retired_unconfirmed = []
 # A marker whose PUT failed (and may have landed) is returned as the error and never deleted: Verus red on `object_owner::thm_a_failed_marker_put_is_taken_back_and_a_standing_marker_held`.
@@ -84,6 +93,10 @@ mut_head_deleted_first = []
 mut_head_deleted_before_inc_tomb = []
 # A purge of an absent head claims (writes): `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
 mut_purge_absent_creates_head = []
+# The local files are discarded before the head accepts the purge: `a_discard_waits_for_the_heads_answer`, `a_refused_purge_discards_nothing`.
+mut_discard_before_accept = []
+mut_discard_anothers_files = []
+mut_purge_reaches_any_inc = []
 # A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
 mut_fast_path_with_cut_hw = []
 mut_marker_before_any_cut = []
@@ -142,6 +155,7 @@ mut_store_config_unchecked = []
 mut_absent_block_reads_local = []
 # A block the pack index names, not in the clean cache, reads as zeros.
 mut_named_block_reads_zero = []
+mut_missing_index_passed_over = []
 
 # A delete leaves the markers of its sequence: `ContentStore::delete_snapshot` (router `test_deleting_a_snapshot_drops_its_owner_markers`).
 mut_delete_keeps_markers = []
@@ -180,7 +194,6 @@ mut_keeps_owed_unwind = []
 # The replay of an owed purge is admitted on the token alone: Verus red on `object_owner::thm_an_owed_purge_never_takes_anothers_head`.
 mut_owed_purge_by_token = []
 # A marker key put again stays owed a delete: Verus red on `object_owner::thm_a_marker_put_again_is_not_deleted`.
-mut_marker_put_leaves_owed = []
 # A resize is judged against the device's size alone: Verus red on `export_lifecycle::thm_a_resize_runs_under_the_holders_token`.
 mut_resize_ignores_recorded = []
 
@@ -710,6 +723,12 @@ mut_c2_never_resumes = []
 mut_c2_closed_stays_stranded = []
 # Liveness: a drain pass refused by a handoff retries (100 passes with backoff) instead of ending owed: `lemma_a_held_drain_ends`.
 mut_c2_held_retries = []
+# A drain retries a pass that no cache can ever lift (`flushing_file::rotation_stuck`): the kernel test and `a_drain_of_a_latched_cache_that_can_never_rotate_ends_at_once`.
+mut_stuck_drain_retries = []
+# A create that wrote no head is told `superseded` (`manifest_publish::gone_may_be_said`): `a_create_whose_head_write_is_not_answered_is_retried_not_superseded`.
+mut_create_absent_is_gone = []
+# A latched writer with no head answers the missing pack slot (`manifest_publish::unheld_is_fenced`): `a_superseded_export_a_successor_adopted_answers_fenced_to_every_call`.
+mut_unheld_is_not_fenced = []
 # The flushing file's lifecycle (`flushing_file`): each is the behaviour of origin/main for one suspect; Verus goes red under it.
 # The flushing file is unlinked with an eviction not yet in the `.meta` on disk: `thm_f_the_flushing_file_stays_until_every_eviction_is_in_the_meta`.
 mut_f2_today = []
@@ -749,6 +768,10 @@ mut_f1_today = []
 mut_f1_never_rotates = []
 # `socket_path`: the server removes whatever file is at its Unix socket path, a regular file or a live peer's socket: Verus red on `socket_path::thm_a_path_is_removed_only_when_it_is_a_stale_socket`; `kernels/tests/socket_path.rs`.
 mut_socket_removes_anything = []
+
+# `layer_blob` (area O, OCI-12): a pulled layer blob is used whatever was read of it (the digest was checked only if the decoder read the stream to
+# its end, today): Verus red on `layer_blob::blob_verdict`; `kernels/tests/layer_blob.rs`.
+mut_oci12_today = []
 
 # `oci_layer` (area O). Each is red in Verus on the named fn and in the named test calling the real kernel.
 # A whiteout's path is joined to the scratch root as the tar entry gave it (`..`, absolute, empty and `.` names pass): Verus red on `oci_layer::layer_entry`; `kernels/tests/oci_layer.rs`.

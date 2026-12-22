@@ -420,13 +420,15 @@ fn write_tar_entry_inner<R: Read, S: FsSink>(
 // One rule (OCI image spec): an entry of layer i at path p is written iff no
 // higher layer has its own entry at p, and no layer above i deletes p or an
 // ancestor of p, makes an ancestor of p opaque, or replaces one by a
-// non-directory. Paths are compared in one form, the writers' `clean_path`.
+// non-directory. A layer's entry implies its ancestors are directories there, so
+// a lower symlink or file at one of them is replaced (as overlayfs shows it: the
+// symlink is never followed). Paths are compared in one form, `clean_path`.
 // ---------------------------------------------------------------------------
 
 /// What layers do to lower ones at one path: the highest layer index that does each (0 = none, as layer 0 has nothing below).
 #[derive(Default, Clone, Copy)]
 struct Above {
-    /// Has its own entry at the path, or deletes it: lower entries at the path are hidden.
+    /// Has its own entry at the path (or implies a directory over a non-directory), or deletes it: lower entries at the path are hidden.
     at: usize,
     /// Deletes the path, makes it opaque, or has a non-directory there: lower entries under the path are hidden.
     under: usize,
@@ -484,6 +486,9 @@ fn scan_layers<R: Read + Seek>(layers: &mut [R], options: &ConvertOptions) -> io
     for (layer_idx, layer) in layers.iter_mut().enumerate() {
         layer.seek(SeekFrom::Start(0))?;
         let mut archive = tar::Archive::new(layer);
+        // The layer's markers, applied after its entries: they hide lower layers only, so a hardlink of this layer finds a lower
+        // target wherever the tar puts them.
+        let mut markers: Vec<(String, usize, usize)> = Vec::new();
         for (position, entry_result) in archive.entries()?.enumerate() {
             let entry = entry_result?;
             let (name, link_name) = extract_names(&entry, options);
@@ -491,14 +496,14 @@ fn scan_layers<R: Read + Seek>(layers: &mut [R], options: &ConvertOptions) -> io
 
             if let Some((dir, file)) = split_dir_file(&name) {
                 if file == OPAQUE_WHITEOUT {
-                    merge.hidden.mark(clean_path(dir), 0, layer_idx);
+                    markers.push((clean_path(dir), 0, layer_idx));
                     continue;
                 }
                 if let Some(target) = file.strip_prefix(WHITEOUT_PREFIX) {
                     if matches!(target, "" | "." | "..") {
                         return Err(invalid(format!("layer {layer_idx}: whiteout {name} names no entry")));
                     }
-                    merge.hidden.mark(clean_path(&format!("{dir}{target}")), layer_idx, layer_idx);
+                    markers.push((clean_path(&format!("{dir}{target}")), layer_idx, layer_idx));
                     continue;
                 }
             }
@@ -511,6 +516,13 @@ fn scan_layers<R: Read + Seek>(layers: &mut [R], options: &ConvertOptions) -> io
             let is_dir = entry_type == tar::EntryType::Directory;
             if path.is_empty() && !is_dir {
                 return Err(invalid(format!("layer {layer_idx}: {name} replaces the root directory")));
+            }
+            // The entry's ancestors are directories at this layer: a lower symlink or file at one of them is replaced.
+            for dir in successors(parent(&path), |dir| parent(dir)) {
+                if files.get(dir).is_some_and(|(put, ..)| *put < layer_idx && merge.hidden.visible(*put, dir)) {
+                    files.remove(dir);
+                    merge.hidden.mark(dir.to_string(), layer_idx, 0);
+                }
             }
             if entry_type == tar::EntryType::Link {
                 let target = clean_path(&link_name);
@@ -528,6 +540,9 @@ fn scan_layers<R: Read + Seek>(layers: &mut [R], options: &ConvertOptions) -> io
                 files.insert(path.clone(), (layer_idx, id, path.clone()));
             }
             merge.hidden.mark(path, layer_idx, if is_dir { 0 } else { layer_idx });
+        }
+        for (path, at, under) in markers {
+            merge.hidden.mark(path, at, under);
         }
     }
 
@@ -570,6 +585,13 @@ fn write_layer_entries<R: Read, S: FsSink>(
 
         let id = (layer_idx, position);
         let mut path = clean_path(&name);
+        // The layer's directories exist even when this entry does not (a higher layer deleted it): the tar may carry no entry for them.
+        // Make the deepest of them that survives.
+        let below_a_kept_dir = successors(Some(path.as_str()), |p| parent(p))
+            .find(|p| parent(p).is_some_and(|dir| merge.hidden.visible(layer_idx, dir)));
+        if let Some(below) = below_a_kept_dir {
+            fs.make_parents(below)?;
+        }
         if let Some(moved) = merge.moved.get(&id) {
             path.clone_from(moved);
         } else if !merge.hidden.visible(layer_idx, &path) {
@@ -1184,6 +1206,47 @@ mod tests {
         }
     }
 
+    /// containerd's overlayfs snapshotter and Docker's overlay2 unpack a layer into its own upper directory: a `d/f` with no `d/` entry
+    /// makes a real directory `d` there, which hides a lower symlink or file of that name. Nothing is followed, so nothing lands elsewhere.
+    #[test]
+    fn a_child_of_a_lower_non_directory_makes_it_a_directory() {
+        for target in ["e", "/e", "../../e", "/../e", "missing"] {
+            let got = merge(&[&[(D, "e/", ""), (F, "e/x", "0"), (T::Symlink, "d", target)], &[(F, "d/f", "1")]]);
+            assert_eq!(got, want(&[("d", "d"), ("d/f", "f:1"), ("e", "d"), ("e/x", "f:0")]), "{target}");
+        }
+        let got = merge(&[&[(F, "d", "0")], &[(F, "d/g/f", "1")]]);
+        assert_eq!(got, want(&[("d", "d"), ("d/g", "d"), ("d/g/f", "f:1")]));
+        // A hardlink under it, and a hardlink that keeps the replaced file's content.
+        let got = merge(&[&[(F, "d", "0"), (T::Link, "k", "d"), (F, "t", "t")], &[(T::Link, "d/l", "t")]]);
+        assert_eq!(got, want(&[("d", "d"), ("d/l", "f:t"), ("k", "f:0"), ("t", "f:t")]));
+    }
+
+    /// The directory a layer made stays when a higher layer deletes what was in it.
+    #[test]
+    fn a_directory_a_layer_implies_stays_when_its_child_is_deleted() {
+        for lower in [&[(T::Symlink, "d", "e")][..], &[(F, "d", "0")], &[]] {
+            let got = merge(&[lower, &[(F, "d/f", "1")], &[(D, "d/", ""), wh("d/.wh.f")]]);
+            assert_eq!(got, want(&[("d", "d")]), "{lower:?}");
+            let got = merge(&[lower, &[(F, "d/g/f", "1")], &[wh("d/g/.wh.f")]]);
+            assert_eq!(got, want(&[("d", "d"), ("d/g", "d")]), "{lower:?}");
+            // The deleted thing is the directory the child was in: the one above it stays.
+            let got = merge(&[lower, &[(F, "d/g/f", "1")], &[(D, "d/", ""), wh("d/.wh.g")]]);
+            assert_eq!(got, want(&[("d", "d")]), "{lower:?}");
+        }
+    }
+
+    /// A layer's markers hide lower layers only, so its own hardlink finds a lower target on either side of them.
+    #[test]
+    fn a_hardlink_to_a_lower_file_its_layer_deletes_works_in_any_order() {
+        let lower: &[(T, &str, &str)] = &[(D, "d/", ""), (F, "d/a", "0")];
+        let link = (T::Link, "b", "d/a");
+        for (marker, extra) in [("d/.wh.a", vec![("d", "d")]), (".wh.d", vec![]), ("d/.wh..wh..opq", vec![("d", "d")]), (".wh..wh..opq", vec![])] {
+            let expect = want(&[&[("b", "f:0")][..], &extra[..]].concat());
+            assert_eq!(merge(&[lower, &[wh(marker), link]]), expect, "{marker} first");
+            assert_eq!(merge(&[lower, &[link, wh(marker)]]), expect, "{marker} last");
+        }
+    }
+
     /// Names over 100 bytes are GNU long name / long link records, not the header's name field.
     #[test]
     fn long_names_are_read_from_their_records() {
@@ -1300,6 +1363,7 @@ mod tests {
 
             /// What a runtime does: first the markers against the layers below, then the layer's own entries.
             fn apply(&self, fs: &mut Fs) {
+                let below = fs.clone();
                 for w in &self.whiteouts {
                     fs.retain(|p, _| p != w && !under(p, w));
                 }
@@ -1313,15 +1377,20 @@ mod tests {
                     fs.insert(path.clone(), (*kind, arg.clone()));
                 }
                 for (path, target) in &self.links {
-                    let content = fs[target].clone();
+                    let content = fs.get(target).unwrap_or_else(|| &below[target]).clone();
                     fs.retain(|p, _| !under(p, path));
                     fs.insert(path.clone(), content);
                 }
             }
 
             fn tar(&self, rng: &mut Rng) -> Vec<u8> {
-                let mut out: Vec<(T, String, String)> =
-                    self.entries.iter().map(|(p, (k, a))| (*k, p.clone(), a.clone())).collect();
+                let mut out: Vec<(T, String, String)> = self
+                    .entries
+                    .iter()
+                    // Half the parent directories carry no entry of their own: the child implies them.
+                    .filter(|(p, (k, _))| *k != D || !self.entries.keys().any(|q| under(q, p)) || rng.below(2) == 0)
+                    .map(|(p, (k, a))| (*k, p.clone(), a.clone()))
+                    .collect();
                 out.extend(self.links.iter().map(|(p, t)| (T::Link, p.clone(), t.clone())));
                 let markers = self.whiteouts.iter().map(|w| match w.rsplit_once('/') {
                     Some((d, n)) => format!("{d}/.wh.{n}"),
@@ -1360,7 +1429,10 @@ mod tests {
             for _ in 0..rng.below(3) {
                 let mut now = below.clone();
                 l.apply(&mut now);
-                let files: Vec<&String> = now.iter().filter(|(_, (k, _))| *k == F).map(|(p, _)| p).collect();
+                let mut files: Vec<&String> = now.iter().filter(|(_, (k, _))| *k == F).map(|(p, _)| p).collect();
+                // A lower file this layer deletes by name and does not write again.
+                files.extend(below.iter().filter(|(p, (k, _))| *k == F && l.whiteouts.contains(p) && !now.contains_key(*p)
+                    && !l.entries.keys().any(|q| under(p, q) && l.entries[q].0 != D)).map(|(p, _)| p));
                 if files.is_empty() {
                     break;
                 }
