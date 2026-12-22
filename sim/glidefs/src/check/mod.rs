@@ -37,7 +37,7 @@ pub trait Rule {
 }
 
 pub fn rules() -> Vec<Box<dyn Rule>> {
-    vec![Box::new(data::Data::default()), Box::new(storage::Storage)]
+    vec![Box::new(data::Data::default()), Box::new(storage::Storage::default())]
 }
 
 /// The first broken promise, with every rule over the whole history.

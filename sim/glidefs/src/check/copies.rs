@@ -37,6 +37,20 @@ impl Cut {
         Rc::new(Cut { answered: now, of, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), origin: origin.cloned() })
     }
 
+    /// `self` also holds what the source held at each of `had`: moments of the same request, whose values something has since removed. A page
+    /// untouched then was zeros.
+    pub fn or(self: Rc<Cut>, had: &[Rc<Cut>]) -> Rc<Cut> {
+        for (page, cell) in &self.pages {
+            let mut cell = cell.borrow_mut();
+            for then in had {
+                let values = then.cell(*page).map_or_else(|| BTreeSet::from([Page::Zero]), |c| c.borrow().values.clone());
+                cell.cut.extend(&values);
+                cell.values.extend(&values);
+            }
+        }
+        self
+    }
+
     /// Whether what `vol` holds is in this copy's ancestry.
     pub fn descends(&self, vol: Vol) -> bool {
         self.of == vol || self.origin.as_ref().is_some_and(|o| o.descends(vol))

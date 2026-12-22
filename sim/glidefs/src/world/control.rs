@@ -340,13 +340,13 @@ impl Control {
         };
         match op {
             Op::Create { on } if matches!(v.life, Life::Absent) && run.up(on).is_some() => {
-                let token = self.claim(run, on);
+                let Some((token, _)) = self.claim(run, on) else { return };
                 *v = Volume { bytes: BYTES, home: on, ..Volume::default() };
                 self.make(run, v, Making { op, on, from: Origin::Blank, token });
             }
             Op::Fork { on, from } if matches!(v.life, Life::Absent) && run.up(on).is_some() => {
                 let Some((from, bytes)) = self.origin(from, on) else { return };
-                let token = self.claim(run, on);
+                let Some((token, _)) = self.claim(run, on) else { return };
                 *v = Volume { bytes, home: on, ..Volume::default() };
                 self.make(run, v, Making { op, on, from, token });
             }
@@ -437,13 +437,14 @@ impl Control {
         }
     }
 
-    /// The token of a new placement on `on`.
-    fn claim(&self, run: &Run, on: NodeId) -> Token {
+    /// The token of a new placement on `on`, and the boot it names. `None`: the node died since the caller looked.
+    fn claim(&self, run: &Run, on: NodeId) -> Option<(Token, Boot)> {
+        let boot = run.up(on)?;
         let mut state = self.state();
         state.generation += 1;
         let generation = state.generation;
         drop(state);
-        Token { generation, lease: self.lease(run.up(on).expect("placed on a node that is up")) }
+        Some((Token { generation, lease: self.lease(boot) }, boot))
     }
 
     /// The revision of the node's lease: claimed once by each boot, and every later claim is higher.
@@ -584,8 +585,7 @@ impl Control {
 
     /// Attach a volume no VM holds, at a new token.
     fn place(&self, run: &mut Run, v: &mut Volume, on: NodeId) {
-        let token = self.claim(run, on);
-        let Some(boot) = run.up(on) else { return };
+        let Some((token, boot)) = self.claim(run, on) else { return };
         self.placing(run.vol, on);
         if self.attach(run, v, on, token, v.bytes).ok() {
             (v.life, v.token, v.home) = (Life::Attached { on, boot }, token, on);
@@ -606,8 +606,7 @@ impl Control {
     }
 
     fn takeover(&self, run: &mut Run, v: &mut Volume, to: NodeId, accept_loss: bool) {
-        let token = self.claim(run, to);
-        let Some(boot) = run.up(to) else { return };
+        let Some((token, boot)) = self.claim(run, to) else { return };
         self.placing(run.vol, to);
         // Recorded before the attach is sent: the old holder goes on while it runs.
         let held = match v.life {

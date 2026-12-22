@@ -1,20 +1,25 @@
 //! A plan from a seed, made to reach rare states often. Uniform choice does not: it makes long, dull stories.
 //!
 //! Each seed first draws a **profile** (swarm testing, Groce et al., ISSTA 2012: each story switches a random subset of acts and faults on, and
-//! draws its rates), then the steps. Few volumes and nodes, most I/O on a handful of blocks, faults placed while a call is in flight, and a few
-//! scripted shapes at the seams: a fork with collection between its steps, a snapshot deleted while it is forked, a takeover from a stalled owner.
+//! draws its rates), then the steps. Few volumes and nodes, most I/O on a handful of blocks, faults placed while a call is in flight, and
+//! scripted shapes at the seams that have had bugs: a short run of steps each, on a volume the story already has.
 //!
 //! The generator keeps its own guess of where each volume is, so most steps find their target. Nothing relies on the guess: a wrong one is a step
 //! the world skips.
 mod reach;
 
-pub use reach::reach;
+pub use reach::{needs, reach, unbuilt};
 
-use crate::plan::{Act, Control, Fault, Fill, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, Store, VOLUME_PAGES, Vol};
+use crate::plan::{
+    Act, Control, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, StepId, Store, VOLUME_PAGES, Vol,
+};
 use simos::Rng;
 use std::collections::BTreeMap;
 
+/// The longest grace drawn: far past every request a node makes, so nothing young is taken.
 const GRACE_MS: u32 = 600_000;
+/// A head left `Creating` is reaped this long after a collector run first saw it (`gc_liveness::CREATING_REAP_MS`), and a minute more.
+const CREATING_REAP_MS: u32 = 900_000 + 300_000 + 60_000;
 const BLOCK_PAGES: u32 = 32;
 const CHUNK_PAGES: u32 = 32 * 1024;
 
@@ -23,6 +28,8 @@ enum Home {
     Absent,
     On(NodeId),
     Detached,
+    /// A create was cut off and the story never asks again, so what it left stays for the collector.
+    Abandoned,
 }
 
 #[derive(Clone, Copy)]
@@ -30,6 +37,18 @@ struct Guess {
     home: Home,
     snapshots: u8,
     grown: u32,
+    /// Somebody else held it before a takeover, and may not know.
+    replaced: bool,
+}
+
+/// A write of `Own`, which a later write may repeat. `garbage`: every page of it was written over since, or its volume purged.
+#[derive(Clone, Copy)]
+struct Written {
+    step: StepId,
+    vol: Vol,
+    page: u32,
+    pages: u32,
+    garbage: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,14 +58,29 @@ enum Kind {
     LoseDisk,
     Stall,
     Handoff,
+    Stop,
     DiskFull,
     FailSyncs,
+    FailReads,
+    FlipBits,
     ClockSkew,
     Link,
 }
 
-const KINDS: [Kind; 9] =
-    [Kind::Kill, Kind::PowerLoss, Kind::LoseDisk, Kind::Stall, Kind::Handoff, Kind::DiskFull, Kind::FailSyncs, Kind::ClockSkew, Kind::Link];
+const KINDS: [Kind; 12] = [
+    Kind::Kill,
+    Kind::PowerLoss,
+    Kind::LoseDisk,
+    Kind::Stall,
+    Kind::Handoff,
+    Kind::Stop,
+    Kind::DiskFull,
+    Kind::FailSyncs,
+    Kind::FailReads,
+    Kind::FlipBits,
+    Kind::ClockSkew,
+    Kind::Link,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -56,10 +90,32 @@ enum Shape {
     StalledTakeover,
     CrashInFlush,
     SnapshotRace,
+    AttachBack,
+    FailedSync,
+    EqualBytes,
+    PurgeInPass,
+    HandoffInWrites,
+    CreateCut,
+    PromoteAndPurge,
+    Parts,
 }
 
-const SHAPES: [Shape; 6] =
-    [Shape::ForkAndCollect, Shape::DeleteWhileForking, Shape::Recreate, Shape::StalledTakeover, Shape::CrashInFlush, Shape::SnapshotRace];
+const SHAPES: [Shape; 14] = [
+    Shape::ForkAndCollect,
+    Shape::DeleteWhileForking,
+    Shape::Recreate,
+    Shape::StalledTakeover,
+    Shape::CrashInFlush,
+    Shape::SnapshotRace,
+    Shape::AttachBack,
+    Shape::FailedSync,
+    Shape::EqualBytes,
+    Shape::PurgeInPass,
+    Shape::HandoffInWrites,
+    Shape::CreateCut,
+    Shape::PromoteAndPurge,
+    Shape::Parts,
+];
 
 /// What one story switches on.
 struct Profile {
@@ -78,6 +134,7 @@ struct Profile {
 struct Gen {
     rng: Rng,
     profile: Profile,
+    setup: Setup,
     nodes: NodeId,
     vols: Vec<Guess>,
     bases: u8,
@@ -85,6 +142,7 @@ struct Gen {
     now: u32,
     free: BTreeMap<Lane, u32>,
     steps: Vec<Step>,
+    written: Vec<Written>,
 }
 
 /// About how long a step takes on a healthy world: what decides whether the next one waits for it.
@@ -121,16 +179,33 @@ impl Gen {
     }
 
     /// Add `act` to start at `at`, or as soon after as its lane is free.
-    fn at(&mut self, at: u32, act: Act) {
+    fn at(&mut self, at: u32, act: Act) -> StepId {
         let free = self.free.entry(act.lane()).or_default();
         let gap_ms = at.saturating_sub(*free);
         *free = at.max(*free) + takes(&act);
         let id = self.steps.len() as u32 + 1;
+        self.remember(id, &act);
         self.steps.push(Step { id, gap_ms, act });
+        id
     }
 
-    fn emit(&mut self, act: Act) {
-        self.at(self.now, act);
+    fn emit(&mut self, act: Act) -> StepId {
+        self.at(self.now, act)
+    }
+
+    /// Note what a later write may repeat, and which of those writes are garbage by now.
+    fn remember(&mut self, step: StepId, act: &Act) {
+        let (vol, page, pages) = match *act {
+            Act::Guest(v, Io::Write { page, pages, .. } | Io::Zero { page, pages, .. }) => (v, page, pages),
+            Act::Control(v, Control::Purge) => (v, 0, u32::MAX),
+            _ => return,
+        };
+        for w in &mut self.written {
+            w.garbage |= w.vol == vol && page <= w.page && w.page - page < pages && w.page + w.pages - page <= pages;
+        }
+        if matches!(act, Act::Guest(_, Io::Write { fill: Fill::Own, .. })) {
+            self.written.push(Written { step, vol, page, pages, garbage: false });
+        }
     }
 
     fn fault(&mut self, kind: Kind, node: NodeId) -> Fault {
@@ -143,6 +218,9 @@ impl Gen {
             Kind::LoseDisk => Fault::LoseDisk { node, down_ms },
             Kind::Stall => Fault::Stall { node, for_ms: stall_ms },
             Kind::Handoff => Fault::Handoff { node },
+            Kind::Stop => Fault::Stop { node },
+            Kind::FailReads => Fault::FailReads { node, n: 1 + self.below(3) as u8 },
+            Kind::FlipBits => Fault::FlipBits { node, n: 1 + self.below(4) as u8 },
             Kind::DiskFull => Fault::DiskFull { node, for_ms: 100 + self.below(5000) },
             Kind::FailSyncs => Fault::FailSyncs { node, n: 1 + self.below(3) as u8 },
             Kind::ClockSkew => {
@@ -152,13 +230,17 @@ impl Gen {
             Kind::Link => {
                 // One past the nodes is the collector's link.
                 let node = if self.chance(15) { self.nodes } else { node };
-                let what = match self.below(4) {
-                    0 => LinkFault::Down,
-                    1 => LinkFault::Errors { one_in: 2 + self.below(8) as u8 },
-                    2 => LinkFault::LostReplies { one_in: 2 + self.below(8) as u8 },
+                let store = [Store::Both, Store::Both, Store::Objects, Store::Heads][self.rng.below(4)];
+                // With S3 heads both are keys of one bucket, which can fail request by request and cannot be down or slow for one of them.
+                let by_request = store != Store::Both && self.setup.heads == Heads::S3;
+                let what = match self.below(if by_request { 3 } else { 5 }) {
+                    0 => LinkFault::Errors { one_in: 2 + self.below(8) as u8 },
+                    1 => LinkFault::LostReplies { one_in: 2 + self.below(8) as u8 },
+                    2 => LinkFault::Damaged { one_in: 2 + self.below(8) as u8 },
+                    3 => LinkFault::Down,
                     _ => LinkFault::Slow { ms: if self.chance(20) { 12_000 } else { 50 + self.below(3000) } },
                 };
-                Fault::Link { node, store: Store::Both, what, for_ms: 100 + self.below(40_000) }
+                Fault::Link { node, store, what, for_ms: 100 + self.below(40_000) }
             }
         }
     }
@@ -198,8 +280,26 @@ impl Gen {
             12..20 if self.on(1) => Io::Zero { page, pages, trim: true },
             20..25 if self.on(2) => Io::Zero { page, pages, trim: false },
             25..55 => Io::Read { page, pages },
-            _ => Io::Write { page, pages, fua: self.on(3) && self.chance(10), fill: Fill::Own },
+            _ => {
+                let fua = self.on(3) && self.chance(10);
+                self.write_io(vol, page, pages, fua)
+            }
         }
+    }
+
+    /// A write, sometimes of bytes that do not compress or of bytes stored before. A repeat goes to the pages the first write went to.
+    fn write_io(&mut self, vol: Vol, page: u32, pages: u32, fua: bool) -> Io {
+        if self.on(14) && self.chance(20) {
+            let end = VOLUME_PAGES + self.vols[usize::from(vol)].grown;
+            let fits: Vec<Written> = self.written.iter().copied().filter(|w| w.page + w.pages <= end).collect();
+            let garbage: Vec<Written> = fits.iter().copied().filter(|w| w.garbage).collect();
+            let from = if !garbage.is_empty() && self.chance(70) { &garbage } else { &fits };
+            if let Some(w) = self.pick(from) {
+                return Io::Write { page: w.page, pages: w.pages, fua, fill: Fill::Like(w.step) };
+            }
+        }
+        let fill = if self.on(13) && self.chance(15) { Fill::Noise } else { Fill::Own };
+        Io::Write { page, pages, fua, fill }
     }
 
     fn guest(&mut self) -> bool {
@@ -222,18 +322,41 @@ impl Gen {
             (_, Home::On(n)) => n,
             _ => self.node(),
         };
+        let replaces = matches!((op, self.vols[v].home), (Control::Takeover { to, .. }, Home::On(n)) if n != to);
         self.emit(Act::Control(vol, op));
         self.trouble(node, self.profile.fault * 2);
+        if replaces {
+            self.vols[v].replaced = true;
+            if self.on(15) && self.chance(60) {
+                self.stale_burst(vol);
+            }
+        }
         let g = &mut self.vols[v];
         match op {
-            Control::Create { on } | Control::Fork { on, .. } => *g = Guess { home: Home::On(on), snapshots: 0, grown: 0 },
+            Control::Create { on } | Control::Fork { on, .. } => *g = Guess { home: Home::On(on), snapshots: 0, grown: 0, replaced: false },
             Control::Attach { on } | Control::Takeover { to: on, .. } => g.home = Home::On(on),
             Control::Detach => g.home = Home::Detached,
-            Control::Purge => g.home = Home::Absent,
+            Control::Purge => (g.home, g.replaced) = (Home::Absent, false),
             Control::Snapshot => g.snapshots += 1,
             Control::Promote { base, .. } => self.bases = self.bases.max(base + 1),
             Control::Resize { grow_pages } => g.grown += grow_pages,
             Control::Drain | Control::DeleteSnapshot { .. } => {}
+        }
+    }
+
+    /// What the replaced holder's guest and instd do, several at once, while the new holder is at work.
+    fn stale_burst(&mut self, vol: Vol) {
+        let mut at = self.now + self.below(30);
+        for _ in 0..1 + self.below(5) {
+            let op = match self.below(10) {
+                0..5 => Stale::Io(self.io(vol)),
+                5..7 => Stale::Io(Io::Flush),
+                7 => Stale::Drain,
+                8 => Stale::Snapshot,
+                _ => Stale::Detach,
+            };
+            self.at(at, Act::Stale(vol, op));
+            at += self.below(100);
         }
     }
 
@@ -265,6 +388,7 @@ impl Gen {
         let g = self.vols[usize::from(vol)];
         let snap = (g.snapshots > 0).then(|| self.rng.below(usize::from(g.snapshots)) as u8);
         match g.home {
+            Home::Abandoned => {}
             Home::Absent => self.make(vol),
             Home::Detached => {
                 let on = self.node();
@@ -309,17 +433,71 @@ impl Gen {
         }
     }
 
-    fn write(&mut self, vol: Vol, n: u32) {
-        for _ in 0..n {
-            let (page, pages) = self.range(vol);
-            self.emit(Act::Guest(vol, Io::Write { page, pages, fua: false, fill: Fill::Own }));
-            self.now += self.below(5);
-        }
+    /// `n` writes on the volume's usual ranges; returns them.
+    fn write(&mut self, vol: Vol, n: u32) -> Vec<(u32, u32)> {
+        (0..n)
+            .map(|_| {
+                let (page, pages) = self.range(vol);
+                self.put(vol, page, pages);
+                self.now += self.below(5);
+                (page, pages)
+            })
+            .collect()
+    }
+
+    fn put(&mut self, vol: Vol, page: u32, pages: u32) -> StepId {
+        self.emit(Act::Guest(vol, Io::Write { page, pages, fua: false, fill: Fill::Own }))
+    }
+
+    fn flush(&mut self, vol: Vol) {
+        self.emit(Act::Guest(vol, Io::Flush));
     }
 
     fn read(&mut self, vol: Vol) {
         let (page, pages) = self.range(vol);
         self.emit(Act::Guest(vol, Io::Read { page, pages }));
+    }
+
+    fn read_back(&mut self, vol: Vol, ranges: &[(u32, u32)]) {
+        for &(page, pages) in ranges {
+            self.emit(Act::Guest(vol, Io::Read { page, pages }));
+        }
+    }
+
+    /// Go on once the volume's calls have had time to be answered, on a world that is slow.
+    fn after(&mut self, vol: Vol) {
+        self.now = self.free.get(&Lane::Control(vol)).map_or(self.now, |&free| (free + 1000).max(self.now));
+    }
+
+    /// From nothing to what the longest story waits, often nothing: a pack goes in the run after the one that found it dead, once it is that old.
+    fn grace(&mut self) -> u32 {
+        match self.below(10) {
+            0..4 => 0,
+            4..6 => 1 + self.below(1000),
+            6..8 => 1000 + self.below(60_000),
+            _ => GRACE_MS,
+        }
+    }
+
+    /// A collector run at `at`, sometimes killed on its way.
+    fn gc_at(&mut self, at: u32, grace_ms: u32) {
+        self.at(at, Act::Gc { grace_ms });
+        if self.on(16) && self.chance(10) {
+            let start = self.free[&Lane::Gc] - takes(&Act::Gc { grace_ms });
+            let (node, down_ms) = (self.nodes, 10 + self.below(3000));
+            let at = start + self.below(200);
+            self.at(at, Act::Chaos(Fault::Kill { node, down_ms }));
+        }
+    }
+
+    /// One run, or more often two of one grace close together.
+    fn collect(&mut self) {
+        let grace = self.grace();
+        self.gc_at(self.now, grace);
+        if self.chance(60) {
+            let at = self.now + grace + self.below(500);
+            self.gc_at(at, grace);
+        }
     }
 
     /// A scripted run of steps around one seam, on an attached volume.
@@ -339,14 +517,14 @@ impl Gen {
                 self.write(vol, 3);
                 self.call(vol, Control::Snapshot);
                 self.settle_calls();
-                self.emit(Act::Gc { grace_ms: GRACE_MS });
+                self.collect();
                 if other != vol && self.vols[usize::from(other)].home == Home::Absent {
                     self.call(other, Control::Fork { on: node, from: Source::Snapshot(vol, nth) });
-                    self.emit(Act::Gc { grace_ms: GRACE_MS });
+                    self.collect();
                     self.settle_calls();
                     self.call(vol, Control::DeleteSnapshot { nth });
                     self.write(vol, 3);
-                    self.emit(Act::Gc { grace_ms: GRACE_MS });
+                    self.collect();
                     self.settle_calls();
                     self.read(other);
                 }
@@ -360,7 +538,7 @@ impl Gen {
                     self.now += self.below(100);
                     let gone = if self.chance(70) { Control::DeleteSnapshot { nth } } else { Control::Purge };
                     self.call(vol, gone);
-                    self.emit(Act::Gc { grace_ms: GRACE_MS });
+                    self.collect();
                     self.settle_calls();
                     self.read(other);
                 }
@@ -415,6 +593,135 @@ impl Gen {
                     self.read(other);
                 }
             }
+            // The holder is replaced and goes on, the new one writes, and the volume comes back to the first (`router.rs`, the resident attach).
+            Shape::AttachBack => {
+                let Some(to) = self.other_node(node) else { return };
+                let mut ranges = self.write(vol, 2);
+                if self.chance(50) {
+                    self.flush(vol);
+                }
+                self.call(vol, Control::Takeover { to, accept_loss: true });
+                self.after(vol);
+                ranges.extend(self.write(vol, 2));
+                self.flush(vol);
+                self.call(vol, Control::Detach);
+                self.after(vol);
+                self.call(vol, Control::Attach { on: node });
+                self.after(vol);
+                self.read_back(vol, &ranges);
+            }
+            // A sync fails once, under the guest's flush or a background one; the guest flushes again and the machine dies.
+            Shape::FailedSync => {
+                let ranges = self.write(vol, 2);
+                self.emit(Act::Chaos(Fault::FailSyncs { node, n: 1 }));
+                if self.chance(50) {
+                    // Past the next checkpoint, or past a flush threshold.
+                    self.write(vol, 2);
+                    self.now += 5000 + self.below(3000);
+                }
+                self.flush(vol);
+                self.now += 100;
+                self.flush(vol);
+                self.now += 500;
+                let down_ms = 10 + self.below(500);
+                self.emit(Act::Chaos(Fault::PowerLoss { node, down_ms }));
+                self.now += down_ms + 3000;
+                self.read_back(vol, &ranges);
+            }
+            // The first copy of some bytes becomes garbage, and they are written again while the collector deletes it.
+            Shape::EqualBytes => {
+                let page = self.pick(&self.profile.hot.clone()).expect("a hot block");
+                let first = self.put(vol, page, BLOCK_PAGES);
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                self.put(vol, page, BLOCK_PAGES);
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                self.gc_at(self.now, 0);
+                self.now += 1000;
+                self.gc_at(self.now, 0);
+                self.now += self.below(200);
+                self.emit(Act::Guest(vol, Io::Write { page, pages: BLOCK_PAGES, fua: false, fill: Fill::Like(first) }));
+                self.call(vol, Control::Drain);
+                self.after(vol);
+                self.collect();
+                self.emit(Act::Guest(vol, Io::Read { page, pages: BLOCK_PAGES }));
+            }
+            // A volume with garbage is purged while a run looks at it.
+            Shape::PurgeInPass => {
+                for _ in 0..2 {
+                    self.write(vol, 2);
+                    self.call(vol, Control::Drain);
+                    self.after(vol);
+                }
+                self.gc_at(self.now, 0);
+                self.call(vol, Control::Detach);
+                self.after(vol);
+                self.gc_at(self.now, 0);
+                self.now += self.below(200);
+                self.call(vol, Control::Purge);
+                self.after(vol);
+                self.collect();
+            }
+            Shape::HandoffInWrites => {
+                let mut ranges = self.write(vol, 8);
+                let at = self.now.saturating_sub(self.below(20));
+                self.at(at, Act::Chaos(Fault::Handoff { node }));
+                ranges.extend(self.write(vol, 4));
+                self.flush(vol);
+                self.now += 3000;
+                self.read_back(vol, &ranges);
+            }
+            // A create dies half way and nobody asks again; the collector sees what it left, and much later sees it again.
+            Shape::CreateCut => {
+                if other == vol || self.vols[usize::from(other)].home != Home::Absent {
+                    return;
+                }
+                let from = if self.chance(50) { self.source(other, node) } else { None };
+                self.emit(Act::Control(other, from.map_or(Control::Create { on: node }, |from| Control::Fork { on: node, from })));
+                self.vols[usize::from(other)].home = Home::Abandoned;
+                let (at, down_ms) = (self.now + self.below(100), 10 + self.below(1000));
+                self.at(at, Act::Chaos(Fault::Kill { node, down_ms }));
+                self.now += 5000;
+                self.gc_at(self.now, 0);
+                let later = self.now + CREATING_REAP_MS;
+                self.gc_at(later, 0);
+                self.gc_at(later, 0);
+            }
+            // A base outlives the volume it was made from.
+            Shape::PromoteAndPurge => {
+                let ranges = self.write(vol, 3);
+                self.call(vol, Control::Snapshot);
+                self.after(vol);
+                let base = self.below(2) as u8;
+                self.call(vol, Control::Promote { nth, base });
+                self.after(vol);
+                self.call(vol, Control::Detach);
+                self.after(vol);
+                self.call(vol, Control::Purge);
+                self.after(vol);
+                self.gc_at(self.now, 0);
+                self.now += 1000;
+                self.gc_at(self.now, 0);
+                self.now += 1000;
+                if other != vol && self.vols[usize::from(other)].home == Home::Absent {
+                    self.call(other, Control::Fork { on: node, from: Source::Base(base) });
+                    self.after(other);
+                    self.read_back(other, &ranges);
+                }
+            }
+            // More than 5 MiB that does not compress, in one chunk and drained at once: the pack goes up in parts. Only a story that does not flush
+            // early keeps that much together.
+            Shape::Parts => {
+                if self.setup.flush_blocks.is_some() {
+                    return;
+                }
+                for n in 0..16 {
+                    let pages = 3 * BLOCK_PAGES;
+                    self.emit(Act::Guest(vol, Io::Write { page: n * pages, pages, fua: false, fill: Fill::Noise }));
+                }
+                self.call(vol, Control::Drain);
+            }
         }
     }
 }
@@ -439,7 +746,7 @@ fn profile(rng: &mut Rng) -> Profile {
         fault: 2 + rng.below(10),
         gc: if rng.below(10) < 6 { 2 + rng.below(8) } else { 0 },
         // Each act on in two stories of three.
-        acts: (0..13).filter(|_| rng.below(3) != 0).fold(0, |m, b| m | 1 << b),
+        acts: (0..17).filter(|_| rng.below(3) != 0).fold(0, |m, b| m | 1 << b),
         hot,
     }
 }
@@ -449,11 +756,14 @@ pub fn plan(seed: u64) -> Plan {
     let mut rng = Rng::new(seed ^ 0x706c_616e);
     let nodes = [1, 1, 2, 2, 2, 3][rng.below(6)];
     let vols = 1 + rng.below(4);
-    // Short stories are common: they are cheap and shrink well.
-    let len = 20 + rng.below(131).min(rng.below(131));
+    // Three stories in four are short: a second of CPU finds more planted bugs in them, and they shrink well. The rest run long, for what takes long.
+    let longest = if rng.below(4) == 0 { 131 } else { 31 };
+    let len = 20 + rng.below(longest);
     let profile = profile(&mut rng);
-    let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0 };
-    let mut g = Gen { rng, profile, nodes, vols: vec![absent; vols], bases: 0, now: 0, free: BTreeMap::new(), steps: Vec::new() };
+    let setup = setup(&mut rng);
+    let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: false };
+    let (free, steps, written) = (BTreeMap::new(), Vec::new(), Vec::new());
+    let mut g = Gen { rng, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
     g.call(0, Control::Create { on: 0 });
     g.settle_calls();
     while g.steps.len() < len {
@@ -467,20 +777,37 @@ pub fn plan(seed: u64) -> Plan {
             let node = g.node();
             g.trouble(node, 100);
         } else if roll < control + fault + gc {
-            g.emit(Act::Gc { grace_ms: GRACE_MS });
+            g.collect();
         } else if roll < control + fault + gc + 6 {
             if let Some(shape) = g.pick(&g.profile.shapes.clone()) {
                 g.shape(shape);
             }
-        } else if !g.guest() {
-            g.control();
-            g.settle_calls();
+        } else {
+            let replaced: Vec<Vol> = (0..g.vols.len()).filter(|&v| g.vols[v].replaced).map(|v| v as Vol).collect();
+            if g.on(15)
+                && g.chance(10)
+                && let Some(vol) = g.pick(&replaced)
+            {
+                g.stale_burst(vol);
+            } else if !g.guest() {
+                g.control();
+                g.settle_calls();
+            }
         }
         // Rarely a long quiet, for breakers to close, leases to end and reapers to come.
         g.now += if g.chance(1) { 30_000 + g.below(90_000) } else { g.below(20) };
     }
     g.steps.truncate(150);
-    Plan { seed, nodes, setup: Setup::default(), steps: g.steps }
+    Plan { seed, nodes, setup, steps: g.steps }
+}
+
+/// How the story's nodes are configured. A small flush threshold in most, so that a short story flushes and compacts; production's in the rest.
+fn setup(rng: &mut Rng) -> Setup {
+    Setup {
+        heads: [Heads::Dynamo, Heads::S3][rng.below(2)],
+        path: [GuestPath::Handler, GuestPath::ZeroCopy][rng.below(2)],
+        flush_blocks: (rng.below(5) != 0).then(|| 1 + rng.below(8) as u16),
+    }
 }
 
 #[cfg(test)]
@@ -529,7 +856,11 @@ mod tests {
                 Control::Resize { .. } => "resize",
                 Control::Purge => "purge",
             },
-            Act::Stale(..) => "stale holder",
+            Act::Stale(_, Stale::Io(_)) => "stale io",
+            Act::Stale(_, Stale::Drain) => "stale drain",
+            Act::Stale(_, Stale::Snapshot) => "stale snapshot",
+            Act::Stale(_, Stale::Detach) => "stale detach",
+            Act::Gc { grace_ms: 0 } => "gc with no grace",
             Act::Gc { .. } => "gc",
             Act::Chaos(f) => match f {
                 Fault::Kill { .. } => "kill",
@@ -552,6 +883,31 @@ mod tests {
         }
     }
 
+    /// What a plan holds besides the kind of each act: how it is configured and what its acts are drawn with.
+    fn drawn(p: &Plan) -> Vec<&'static str> {
+        let mut found = vec![
+            if p.setup.heads == Heads::S3 { "s3 heads" } else { "dynamodb heads" },
+            if p.setup.path == GuestPath::ZeroCopy { "zero copy" } else { "handler" },
+            if p.setup.flush_blocks.is_some() { "small flush threshold" } else { "default flush threshold" },
+        ];
+        for s in &p.steps {
+            match s.act {
+                Act::Guest(_, Io::Write { fill: Fill::Noise, .. }) => found.push("write of noise"),
+                Act::Guest(v, Io::Write { page, pages, fill: Fill::Like(of), .. }) => {
+                    let of = p.steps.iter().find(|s| s.id == of).expect("an earlier write");
+                    let Act::Guest(w, Io::Write { page: first, pages: n, fill: Fill::Own, .. }) = of.act else { panic!("{of:?}") };
+                    assert_eq!((page, pages), (first, n), "a repeat covers what it repeats");
+                    found.push(if v == w { "write again" } else { "write again on another volume" });
+                }
+                Act::Chaos(Fault::Kill { node, .. }) if node == p.nodes => found.push("collector kill"),
+                Act::Chaos(Fault::Link { store: Store::Objects, .. }) => found.push("link of the objects alone"),
+                Act::Chaos(Fault::Link { store: Store::Heads, .. }) => found.push("link of the heads alone"),
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// The interesting pairs a plan holds.
     fn pairs(plan: &Plan) -> BTreeSet<&'static str> {
         let at = timeline(plan);
@@ -571,6 +927,12 @@ mod tests {
             }
             let later = at[i + 1..].iter().map(|&(u, b)| (u, b));
             match a {
+                Act::Gc { grace_ms } => {
+                    let next = { later }.find(|(_, b)| matches!(b, Act::Gc { .. }));
+                    if next.is_some_and(|(u, b)| matches!(b, Act::Gc { grace_ms: g } if g == grace_ms) && u <= t + grace_ms + 1000) {
+                        found.insert("two gc runs close together");
+                    }
+                }
                 Act::Chaos(Fault::Stall { for_ms, .. }) => {
                     if later.take_while(|&(u, _)| u < t + for_ms).any(|(_, b)| matches!(b, Act::Control(_, Control::Takeover { .. }))) {
                         found.insert("takeover while stalled");
@@ -601,6 +963,9 @@ mod tests {
             for s in &p.steps {
                 *seen.entry(name(&s.act)).or_default() += 1;
             }
+            for what in drawn(&p) {
+                *seen.entry(what).or_default() += 1;
+            }
             for pair in pairs(&p) {
                 *seen.entry(pair).or_default() += 1;
             }
@@ -610,13 +975,18 @@ mod tests {
             "write", "fua write", "trim", "write zeroes", "read", "flush", "create", "fork a volume", "fork a snapshot", "fork a base", "attach",
             "detach", "drain", "takeover accepting loss", "takeover refusing loss", "snapshot", "delete snapshot", "promote", "resize", "purge", "gc",
             "kill", "power loss", "lose disk", "stall", "handoff", "disk full", "failed syncs", "clock skew", "link down", "link errors",
-            "lost replies", "slow link",
+            "lost replies", "slow link", "damaged replies", "stop", "failed reads", "flipped bits", "stale io", "stale drain", "stale snapshot",
+            "stale detach", "gc with no grace",
+        ];
+        let drawn = [
+            "s3 heads", "dynamodb heads", "zero copy", "handler", "small flush threshold", "default flush threshold", "write of noise",
+            "write again", "write again on another volume", "collector kill", "link of the objects alone", "link of the heads alone",
         ];
         let pairs = [
             "kill during an attach", "crash during a flush", "write racing a snapshot", "snapshot deleted while forked", "takeover while stalled",
-            "purge then create", "gc between a snapshot and its fork",
+            "purge then create", "gc between a snapshot and its fork", "two gc runs close together",
         ];
-        for want in acts.iter().chain(&pairs) {
+        for want in acts.iter().chain(&pairs).chain(&drawn) {
             assert!(seen.get(want).is_some_and(|&n| n >= 20), "{want}: {:?} in 2000 seeds", seen.get(want));
         }
     }
@@ -640,10 +1010,9 @@ mod tests {
                     Act::Control(v, Control::Create { on } | Control::Fork { on, .. } | Control::Attach { on } | Control::Takeover { to: on, .. }) => {
                         assert!(*v < 4 && *on < p.nodes, "{seed}: {s:?}");
                     }
-                    Act::Chaos(Fault::Link { node, .. }) => assert!(*node <= p.nodes),
+                    Act::Chaos(Fault::Link { node, .. } | Fault::Kill { node, .. }) => assert!(*node <= p.nodes),
                     Act::Chaos(
-                        Fault::Kill { node, .. }
-                        | Fault::PowerLoss { node, .. }
+                        Fault::PowerLoss { node, .. }
                         | Fault::LoseDisk { node, .. }
                         | Fault::Stall { node, .. }
                         | Fault::Handoff { node }

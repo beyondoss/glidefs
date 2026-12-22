@@ -605,7 +605,7 @@ impl Rule for Progress {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
-            What::GcPass { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
         }
         Ok(())
     }
