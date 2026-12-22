@@ -953,4 +953,410 @@ mod tests {
         assert_eq!(with_a.len(), with_b.len(), "only the UUID changed; layout is identical");
         assert_ne!(with_a, with_b, "the UUID must actually flow into the image bytes");
     }
+
+    // ---- The merge rule: a marker or a replacement in layer L hides what is BELOW L only ----
+
+    use tar::EntryType as T;
+
+    /// One entry: `(type, path, file content or link target)`. Names of any length go out as GNU long name / long link records.
+    fn layer(entries: &[(T, &str, &str)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for &(kind, path, arg) in entries {
+            let data: &[u8] = if kind == T::Regular { arg.as_bytes() } else { b"" };
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(kind);
+            h.set_size(data.len() as u64);
+            h.set_mode(if kind == T::Directory { 0o755 } else { 0o644 });
+            // Raw name bytes: `set_path` would rewrite the `./` and `/` spellings under test.
+            if path.len() <= 100 {
+                h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
+                if matches!(kind, T::Link | T::Symlink) {
+                    h.set_link_name_literal(arg).unwrap();
+                }
+                h.set_cksum();
+                b.append(&h, data).unwrap();
+            } else if matches!(kind, T::Link | T::Symlink) {
+                b.append_link(&mut h, path, arg).unwrap();
+            } else {
+                b.append_data(&mut h, path, data).unwrap();
+            }
+        }
+        b.into_inner().unwrap()
+    }
+
+    const F: T = T::Regular;
+    const D: T = T::Directory;
+
+    fn wh(path: &str) -> (T, &str, &str) {
+        (T::Regular, path, "")
+    }
+
+    /// The image's tree: path → `d`, `f:{content}` or `l:{target}`.
+    fn tree(image: &[u8]) -> BTreeMap<String, String> {
+        let mut r = crate::reader::Reader::new(Cursor::new(image)).unwrap();
+        let mut out = BTreeMap::new();
+        for e in r.walk().unwrap() {
+            if e.path == "lost+found" {
+                continue;
+            }
+            let v = match e.mode & format::TYPE_MASK {
+                format::S_IFDIR => "d".to_string(),
+                format::S_IFLNK => format!("l:{}", e.symlink_target.unwrap()),
+                _ => {
+                    let inode = r.read_inode(e.inode_number).unwrap();
+                    format!("f:{}", String::from_utf8(r.read_data(&inode).unwrap()).unwrap())
+                }
+            };
+            out.insert(e.path, v);
+        }
+        out
+    }
+
+    fn try_merge(layers: Vec<Vec<u8>>) -> io::Result<BTreeMap<String, String>> {
+        let mut layers: Vec<_> = layers.into_iter().map(Cursor::new).collect();
+        let out = convert_oci_layers_to_ext4(&mut layers, Cursor::new(Vec::new()), &ConvertOptions::default())?;
+        Ok(tree(&out.into_inner()))
+    }
+
+    fn merge(layers: &[&[(T, &str, &str)]]) -> BTreeMap<String, String> {
+        try_merge(layers.iter().map(|l| layer(l)).collect()).unwrap()
+    }
+
+    fn want(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+        entries.iter().map(|&(p, v)| (p.to_string(), v.to_string())).collect()
+    }
+
+    /// GLIDE-002: `RUN rm -rf /secrets` must remove what is under the directory.
+    #[test]
+    fn glide_002_a_deleted_directory_stays_deleted() {
+        let got = merge(&[
+            &[(D, "secrets/", ""), (F, "secrets/key", "k"), (D, "secrets/deep/", ""), (F, "secrets/deep/key", "k2")],
+            &[wh(".wh.secrets")],
+        ]);
+        assert_eq!(got, want(&[]));
+    }
+
+    /// GLIDE-003: a path deleted in one layer and created again in a higher one is there.
+    #[test]
+    fn glide_003_a_recreated_file_is_there() {
+        let got = merge(&[&[(F, "a", "0")], &[wh(".wh.a")], &[(F, "a", "2")]]);
+        assert_eq!(got, want(&[("a", "f:2")]));
+    }
+
+    #[test]
+    fn a_recreated_directory_has_only_the_new_children() {
+        let got = merge(&[
+            &[(D, "d/", ""), (F, "d/old", "0")],
+            &[wh(".wh.d")],
+            &[(D, "d/", ""), (F, "d/new", "2")],
+        ]);
+        assert_eq!(got, want(&[("d", "d"), ("d/new", "f:2")]));
+    }
+
+    #[test]
+    fn a_directory_replaced_by_a_file_or_symlink_loses_its_children() {
+        let lower: &[(T, &str, &str)] = &[(D, "d/", ""), (F, "d/x", "0"), (D, "d/e/", ""), (F, "d/e/y", "0")];
+        assert_eq!(merge(&[lower, &[(F, "d", "1")]]), want(&[("d", "f:1")]));
+        assert_eq!(merge(&[lower, &[(T::Symlink, "d", "t")]]), want(&[("d", "l:t")]));
+        // And a directory over that again does not bring them back.
+        assert_eq!(merge(&[lower, &[(F, "d", "1")], &[(D, "d/", "")]]), want(&[("d", "d")]));
+        // The reverse: a file replaced by a directory.
+        assert_eq!(merge(&[&[(F, "d", "0")], &[(D, "d/", ""), (F, "d/x", "1")]]), want(&[("d", "d"), ("d/x", "f:1")]));
+    }
+
+    #[test]
+    fn markers_hide_lower_layers_only_in_any_order() {
+        let lower: &[(T, &str, &str)] = &[(D, "d/", ""), (F, "d/old", "0"), (F, "d/a", "0")];
+        let expect = want(&[("d", "d"), ("d/a", "f:1")]);
+        let old = want(&[("d", "d"), ("d/a", "f:1"), ("d/old", "f:0")]);
+        assert_eq!(merge(&[lower, &[wh("d/.wh.a"), (F, "d/a", "1")]]), old);
+        assert_eq!(merge(&[lower, &[(F, "d/a", "1"), wh("d/.wh.a")]]), old);
+        assert_eq!(merge(&[lower, &[(D, "d/", ""), (F, "d/a", "1"), wh("d/.wh..wh..opq")]]), expect);
+        assert_eq!(merge(&[lower, &[(D, "d/", ""), wh("d/.wh..wh..opq"), (F, "d/a", "1")]]), expect);
+    }
+
+    #[test]
+    fn a_name_that_only_starts_with_the_deleted_name_stays() {
+        let got = merge(&[
+            &[(F, "secrets2", "a"), (D, "secrets/", ""), (F, "secrets/k", "k"), (F, "secrets.bak", "b")],
+            &[wh(".wh.secrets")],
+        ]);
+        assert_eq!(got, want(&[("secrets.bak", "f:b"), ("secrets2", "f:a")]));
+    }
+
+    #[test]
+    fn path_spellings_name_one_path() {
+        let lower: &[(T, &str, &str)] = &[(D, "./d/", ""), (F, "./d/x", "0"), (F, "/e", "0"), (F, "g", "0")];
+        assert_eq!(merge(&[lower, &[wh("/.wh.d"), wh("./.wh.e"), wh(".wh.g")]]), want(&[]));
+        assert_eq!(merge(&[lower, &[(F, "d", "1"), (F, "./e", "1"), (F, "/g", "1")]]), want(&[("d", "f:1"), ("e", "f:1"), ("g", "f:1")]));
+    }
+
+    #[test]
+    fn an_opaque_marker_at_the_root_hides_every_lower_entry() {
+        let lower: &[(T, &str, &str)] = &[(D, "d/", ""), (F, "d/x", "0"), (F, "a", "0")];
+        for marker in [".wh..wh..opq", "./.wh..wh..opq", "/.wh..wh..opq"] {
+            assert_eq!(merge(&[lower, &[wh(marker), (F, "b", "1")]]), want(&[("b", "f:1")]), "{marker}");
+        }
+    }
+
+    #[test]
+    fn a_whiteout_that_names_no_entry_fails_the_conversion() {
+        for marker in ["d/.wh.", "d/.wh..", "d/.wh..."] {
+            let r = try_merge(vec![layer(&[(D, "d/", "")]), layer(&[wh(marker)])]);
+            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData, "{marker}");
+        }
+    }
+
+    /// A hardlink keeps the content it was made to, whatever a higher layer does to the target's name.
+    #[test]
+    fn a_hardlink_keeps_its_content_when_the_target_name_goes() {
+        let lower: &[(T, &str, &str)] =
+            &[(D, "d/", ""), (F, "d/t", "old"), (T::Link, "l", "d/t"), (T::Link, "m", "d/t"), (T::Link, "n", "l")];
+        let kept = [("l", "f:old"), ("m", "f:old"), ("n", "f:old")];
+        for (upper, extra) in [
+            (vec![wh("d/.wh.t")], vec![("d", "d")]),
+            (vec![wh(".wh.d")], vec![]),
+            (vec![(F, "d/t", "new")], vec![("d", "d"), ("d/t", "f:new")]),
+            (vec![(F, "d", "file")], vec![("d", "f:file")]),
+        ] {
+            let got = merge(&[lower, &upper]);
+            assert_eq!(got, want(&[&kept[..], &extra[..]].concat()), "{upper:?}");
+        }
+        // The names stay one file.
+        let mut layers = vec![Cursor::new(layer(lower)), Cursor::new(layer(&[wh(".wh.d")]))];
+        let image = convert_oci_layers_to_ext4(&mut layers, Cursor::new(Vec::new()), &ConvertOptions::default()).unwrap().into_inner();
+        let mut r = crate::reader::Reader::new(Cursor::new(&image)).unwrap();
+        let inodes: HashSet<u32> =
+            r.walk().unwrap().iter().filter(|e| ["l", "m", "n"].contains(&e.path.as_str())).map(|e| e.inode_number).collect();
+        assert_eq!(inodes.len(), 1);
+    }
+
+    #[test]
+    fn a_hardlink_to_a_name_that_is_gone_fails_the_conversion() {
+        let link: &[(T, &str, &str)] = &[(T::Link, "l", "t")];
+        for layers in [vec![layer(&[(F, "t", "0")]), layer(&[wh(".wh.t")]), layer(link)], vec![layer(link)]] {
+            assert!(try_merge(layers).is_err());
+        }
+    }
+
+    /// Names over 100 bytes are GNU long name / long link records, not the header's name field.
+    #[test]
+    fn long_names_are_read_from_their_records() {
+        let dir = "n".repeat(120);
+        let (file, link, sym) = (format!("{dir}/file"), format!("{dir}/link"), format!("{dir}/sym"));
+        let lower: &[(T, &str, &str)] =
+            &[(D, &dir, ""), (F, &file, "x"), (T::Link, &link, &file), (T::Symlink, &sym, &file)];
+        let got = merge(&[lower]);
+        assert_eq!(got, want(&[(&dir, "d"), (&file, "f:x"), (&link, "f:x"), (&sym, &format!("l:{file}"))]));
+        assert_eq!(merge(&[lower, &[wh(&format!(".wh.{dir}"))]]), want(&[]));
+        assert_eq!(merge(&[lower, &[wh(&format!("{dir}/.wh.file")), wh(&format!("{dir}/.wh.link"))]]).len(), 2);
+
+        let single = convert_layer_to_ext4(Cursor::new(layer(lower)), Cursor::new(Vec::new()), &ConvertOptions::default());
+        assert_eq!(tree(&single.unwrap().into_inner()), got);
+    }
+
+    #[test]
+    fn long_names_are_read_from_pax_records() {
+        let name = "p".repeat(150);
+        let mut b = tar::Builder::new(Vec::new());
+        let body = format!("path={name}\n");
+        let record = format!("{} {body}", body.len() + 4);
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(T::XHeader);
+        h.set_size(record.len() as u64);
+        b.append_data(&mut h, "pax", record.as_bytes()).unwrap();
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(F);
+        h.set_size(1);
+        b.append_data(&mut h, "truncated", &b"x"[..]).unwrap();
+        assert_eq!(try_merge(vec![b.into_inner().unwrap()]).unwrap(), want(&[(&name, "f:x")]));
+    }
+
+    /// Diffing two images and merging the delta on the base gives the target.
+    #[test]
+    fn a_diff_merged_on_its_base_gives_the_target() {
+        let long = "s".repeat(130);
+        let base: &[(T, &str, &str)] = &[
+            (D, "gone/", ""), (F, "gone/x", "0"), (D, "gone/y/", ""), (F, "gone/y/z", "0"),
+            (D, "tofile/", ""), (F, "tofile/x", "0"),
+            (D, "tolink/", ""), (F, "tolink/x", "0"),
+            (F, "todir", "0"), (F, "keep", "0"), (F, "gone2", "0"),
+            (F, "h1", "shared"), (T::Link, "h2", "h1"),
+        ];
+        let target: &[(T, &str, &str)] = &[
+            (F, "tofile", "file now"), (T::Symlink, "tolink", "keep"), (D, "todir/", ""), (F, "todir/x", "1"),
+            (F, "keep", "0"), (F, "h1", "changed!"), (F, "h2", "shared"), (T::Symlink, "long", &long),
+        ];
+        let image = |l: &[(T, &str, &str)]| {
+            convert_tar_to_ext4(Cursor::new(layer(l)), Cursor::new(Vec::new()), &ConvertOptions::default()).unwrap().into_inner()
+        };
+        let (b, t) = (image(base), image(target));
+        let mut br = crate::reader::Reader::new(Cursor::new(&b)).unwrap();
+        let mut tr = crate::reader::Reader::new(Cursor::new(&t)).unwrap();
+        let delta = crate::diff::diff_to_tar(&mut br, &mut tr, Vec::new()).unwrap();
+        let base_tar = br.to_tar(Vec::new()).unwrap();
+
+        // A deleted or replaced directory needs no whiteout for its children.
+        let mut names = Vec::new();
+        for e in tar::Archive::new(&delta[..]).entries().unwrap() {
+            let e = e.unwrap();
+            let n = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+            if n.contains(".wh.") {
+                names.push(n);
+            }
+        }
+        names.sort();
+        assert_eq!(names, [".wh.gone", ".wh.gone2"]);
+
+        assert_eq!(try_merge(vec![base_tar, delta]).unwrap(), tree(&t));
+    }
+
+    /// Random layers against the plain model that applies them one after another.
+    mod against_sequential_apply {
+        use super::*;
+
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 % n as u64) as usize
+            }
+        }
+
+        /// path → (type, content or symlink target)
+        type Fs = BTreeMap<String, (T, String)>;
+
+        fn under(p: &str, dir: &str) -> bool {
+            p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+        }
+
+        #[derive(Default)]
+        struct Layer {
+            entries: Fs,
+            links: Vec<(String, String)>,
+            whiteouts: Vec<String>,
+            opaques: Vec<String>,
+        }
+
+        impl Layer {
+            /// Add an entry with its parent directories, as a real layer carries them; no entry sits under a non-directory.
+            fn put(&mut self, path: &str, kind: T, arg: String) {
+                for (i, _) in path.match_indices('/') {
+                    self.entries.insert(path[..i].to_string(), (D, String::new()));
+                }
+                if kind != D {
+                    self.entries.retain(|p, _| !under(p, path));
+                }
+                self.entries.insert(path.to_string(), (kind, arg));
+            }
+
+            /// What a runtime does: first the markers against the layers below, then the layer's own entries.
+            fn apply(&self, fs: &mut Fs) {
+                for w in &self.whiteouts {
+                    fs.retain(|p, _| p != w && !under(p, w));
+                }
+                for o in &self.opaques {
+                    fs.retain(|p, _| !under(p, o));
+                }
+                for (path, (kind, arg)) in &self.entries {
+                    if *kind != D {
+                        fs.retain(|p, _| !under(p, path));
+                    }
+                    fs.insert(path.clone(), (*kind, arg.clone()));
+                }
+                for (path, target) in &self.links {
+                    let content = fs[target].clone();
+                    fs.retain(|p, _| !under(p, path));
+                    fs.insert(path.clone(), content);
+                }
+            }
+
+            fn tar(&self, rng: &mut Rng) -> Vec<u8> {
+                let mut out: Vec<(T, String, String)> =
+                    self.entries.iter().map(|(p, (k, a))| (*k, p.clone(), a.clone())).collect();
+                out.extend(self.links.iter().map(|(p, t)| (T::Link, p.clone(), t.clone())));
+                let markers = self.whiteouts.iter().map(|w| match w.rsplit_once('/') {
+                    Some((d, n)) => format!("{d}/.wh.{n}"),
+                    None => format!(".wh.{w}"),
+                });
+                let opaques = self.opaques.iter().map(|o| format!("{o}/.wh..wh..opq"));
+                for m in markers.chain(opaques) {
+                    out.insert(rng.below(out.len() + 1), (F, m, String::new()));
+                }
+                let refs: Vec<(T, &str, &str)> = out.iter().map(|(k, p, a)| (*k, p.as_str(), a.as_str())).collect();
+                layer(&refs)
+            }
+        }
+
+        fn path(rng: &mut Rng) -> String {
+            let names = ["a", "ab", "b"];
+            (0..=rng.below(3)).map(|_| names[rng.below(names.len())]).collect::<Vec<_>>().join("/")
+        }
+
+        fn random_layer(rng: &mut Rng, below: &Fs, n: usize) -> Layer {
+            let mut l = Layer::default();
+            for op in 0..=rng.below(5) {
+                let existing: Vec<&String> = below.keys().collect();
+                let p = if !existing.is_empty() && rng.below(2) == 0 { existing[rng.below(existing.len())].clone() } else { path(rng) };
+                match rng.below(5) {
+                    0 => l.put(&p, F, format!("{n}.{op}")),
+                    1 => l.put(&p, D, String::new()),
+                    2 => l.put(&p, T::Symlink, format!("t{n}.{op}")),
+                    3 => l.whiteouts.push(p),
+                    _ => {
+                        l.put(&p, D, String::new());
+                        l.opaques.push(p);
+                    }
+                }
+            }
+            for _ in 0..rng.below(3) {
+                let mut now = below.clone();
+                l.apply(&mut now);
+                let files: Vec<&String> = now.iter().filter(|(_, (k, _))| *k == F).map(|(p, _)| p).collect();
+                if files.is_empty() {
+                    break;
+                }
+                let target = files[rng.below(files.len())].clone();
+                let p = path(rng);
+                // A link over its own target, or one that turns the target or a parent of it into something else, is not a layer.
+                if p == target || under(&target, &p) || under(&p, &target) || l.entries.contains_key(&p) || l.links.iter().any(|(q, _)| *q == p || under(q, &p) || under(&p, q)) {
+                    continue;
+                }
+                for (i, _) in p.match_indices('/') {
+                    l.entries.insert(p[..i].to_string(), (D, String::new()));
+                }
+                l.links.push((p, target));
+            }
+            l
+        }
+
+        #[test]
+        fn merged_layers_equal_sequential_apply() {
+            for seed in 1..=4000u64 {
+                let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let (mut model, mut tars, mut log) = (Fs::new(), Vec::new(), Vec::new());
+                for n in 0..2 + rng.below(4) {
+                    let l = random_layer(&mut rng, &model, n);
+                    l.apply(&mut model);
+                    log.push(format!("entries {:?} links {:?} whiteouts {:?} opaques {:?}", l.entries, l.links, l.whiteouts, l.opaques));
+                    tars.push(l.tar(&mut rng));
+                }
+                let expect: BTreeMap<String, String> = model
+                    .into_iter()
+                    .map(|(p, (k, a))| {
+                        let v = match k {
+                            D => "d".to_string(),
+                            T::Symlink => format!("l:{a}"),
+                            _ => format!("f:{a}"),
+                        };
+                        (p, v)
+                    })
+                    .collect();
+                let got = try_merge(tars).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{}", log.join("\n")));
+                assert_eq!(got, expect, "seed {seed}\n{}", log.join("\n"));
+            }
+        }
+    }
 }
