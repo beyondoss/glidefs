@@ -410,7 +410,7 @@ mod tests {
         })
         .await
         .expect("every flush resolves");
-        let on_disk: HashMap<String, i32> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let on_disk = load(&path).unwrap();
         assert_eq!(on_disk.len(), 7, "the second write holds the newest snapshot");
         assert_eq!(started.load(Ordering::SeqCst), 2, "one write for the change in flight, one for everything that arrived meanwhile");
     }

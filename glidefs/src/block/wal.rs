@@ -1066,11 +1066,11 @@ mod tests {
             }
         }
 
-        // Overwrite entire file with garbage
+        // Overwrite every record with garbage (a garbled header is refused: `a_damaged_header_is_refused_and_left_as_it_is`)
         {
-            let len = std::fs::metadata(&wal_path).unwrap().len() as usize;
-            let garbage = vec![0xDE; len];
-            std::fs::write(&wal_path, &garbage).unwrap();
+            let mut bytes = std::fs::read(&wal_path).unwrap();
+            bytes[WAL_HEADER.len()..].fill(0xDE);
+            std::fs::write(&wal_path, &bytes).unwrap();
         }
 
         let entries = Wal::replay(&wal_path, 0).unwrap();

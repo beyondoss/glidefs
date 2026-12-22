@@ -337,9 +337,9 @@ fn dm3_a_failed_write_marks_nothing_written() {
     assert!(!needs_write(9, written_after(4, 9, true)));
 }
 
-/// Red under `mut_corrupt_is_fresh`: a file that exists and does not parse is quarantined, not taken for no file.
+/// Red under `mut_corrupt_is_fresh`: a file that exists and does not parse is refused, not taken for no file.
 #[test]
-fn dm4_a_file_that_does_not_parse_is_quarantined() {
+fn dm4_a_file_that_does_not_parse_is_refused() {
     assert_eq!(load_verdict(true, false), Load::Fresh);
     assert_eq!(load_verdict(false, true), Load::Use);
     assert_eq!(load_verdict(false, false), Load::Refuse);

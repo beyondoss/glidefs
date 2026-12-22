@@ -112,3 +112,31 @@ pub fn damaged_open(mark: u128, passive: bool) -> (r: Damaged)
 }
 
 } // verus!
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Red under `mut_damaged_record_accepted`: a replaced file is read only when it has its length and checks.
+    #[test]
+    fn a_replaced_file_that_does_not_check_is_not_read() {
+        assert!(replaced_verdict(true, true));
+        assert!(!replaced_verdict(true, false) && !replaced_verdict(false, true));
+    }
+
+    /// Red under `mut_damaged_slot_unwritten`: a whole record that does not check and is not zeros is damaged, not unwritten.
+    #[test]
+    fn a_damaged_slot_is_not_an_unwritten_one() {
+        assert_eq!(slot_verdict(12, 12, false, false), Slot::Damaged);
+        assert_eq!((slot_verdict(11, 12, false, false), slot_verdict(12, 12, true, false)), (Slot::Unwritten, Slot::Unwritten));
+        assert_eq!(slot_verdict(12, 12, false, true), Slot::Value);
+    }
+
+    /// Red under `mut_damaged_dir_dropped_under_mark`: a directory is dropped only with no writer mark and no predecessor.
+    #[test]
+    fn a_damaged_directory_under_a_writer_mark_is_kept() {
+        assert_eq!(damaged_open(7, false), Damaged::Lost);
+        assert_eq!(damaged_open(0, true), Damaged::Lost);
+        assert_eq!(damaged_open(0, false), Damaged::Discard);
+    }
+}

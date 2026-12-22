@@ -24,7 +24,7 @@ pub fn info(s: Site) -> Option<SiteInfo> {
     match s {
         HoWriteEnter => s!("guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight", GT, "pub fn enter(&self) -> Result<WriteGuard"),
         HoWalAppend => s!("the write completes: its WAL record is appended and the guest is acknowledged (the guard drops: handoff_phase::exit)", WL, "pub fn append_batch(&self, buf: &mut [u8]) -> io::Result<()> {"),
-        HoGuestFlush => s!("guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable", WL, "pub fn sync(&self) -> io::Result<()> {"),
+        HoGuestFlush => s!("guest FLUSH: the WAL is fsynced and every write acknowledged so far is durable", WL, "pub fn sync(&self, door: &LocalSync) -> io::Result<()> {"),
         HoPackEnter => s!("a flush cycle (any PUT sequence) enters the cache's flush gate (handoff_phase::flush_enter)", FL, "let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;"),
         HoPackCommit => s!("the flush cycle commits the head with a conditional PUT on the etag of the version the writer holds: a stale holder is refused (the store's If-Match, `metastore::Cas::Precondition`; the compare is the store's, not a decision of ours)", HD, "match self.store.put_if(self.key, &etag, bytes).await {"),
         HoProcessDies => s!("environment: a process is killed or crashes at any step; its flocks release and its ublk device quiesces (no production line: the process entry)", SV, "pub async fn run_server_as_successor(socket_path: PathBuf)"),
