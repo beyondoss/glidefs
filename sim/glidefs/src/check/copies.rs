@@ -3,6 +3,7 @@
 //! read through any fork settles the page for all of them.
 use super::content::{Content, Time};
 use crate::history::Page;
+use crate::plan::Vol;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -19,19 +20,26 @@ pub struct Cell {
 pub struct Cut {
     /// Nothing written after this can be in the copy.
     pub answered: Time,
+    /// The volume it was cut from.
+    of: Vol,
     pages: BTreeMap<u32, Rc<RefCell<Cell>>>,
     /// Where the pages the volume never touched come from.
     origin: Option<Rc<Cut>>,
 }
 
 impl Cut {
-    /// Copy a volume with these `pages`, itself made from `origin`, for a request sent at `sent` and answered at `now`.
-    pub fn of(pages: &BTreeMap<u32, Content>, origin: Option<&Rc<Cut>>, sent: Time, now: Time) -> Rc<Cut> {
+    /// Copy volume `of` with these `pages`, itself made from `origin`, for a request sent at `sent` and answered at `now`.
+    pub fn of(of: Vol, pages: &BTreeMap<u32, Content>, origin: Option<&Rc<Cut>>, sent: Time, now: Time) -> Rc<Cut> {
         let cell = |c: &Content| {
             let values = c.cut(sent);
             Rc::new(RefCell::new(Cell { cut: values.clone(), values }))
         };
-        Rc::new(Cut { answered: now, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), origin: origin.cloned() })
+        Rc::new(Cut { answered: now, of, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), origin: origin.cloned() })
+    }
+
+    /// Whether what `vol` holds is in this copy's ancestry.
+    pub fn descends(&self, vol: Vol) -> bool {
+        self.of == vol || self.origin.as_ref().is_some_and(|o| o.descends(vol))
     }
 
     /// The page's cell; `None` for a page nobody ever wrote.

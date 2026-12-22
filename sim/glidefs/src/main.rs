@@ -207,7 +207,8 @@ fn selftest() -> Selftest {
 
 fn wrong_rule(history: &[Event]) -> Option<Violation> {
     let mut writes = BTreeSet::new();
-    history.iter().find_map(|e| match &e.what {
+    // The settle writes too: only what the story itself did counts, or there is nothing left to shrink to.
+    history.iter().take_while(|e| !matches!(e.what, What::Settled)).find_map(|e| match &e.what {
         What::Io { step, io: Io::Write { .. }, .. } => {
             writes.insert(*step);
             None
@@ -446,6 +447,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             }
             What::Fault { step, fault } => line("", None, Some(*step), format!("FAULT {}", fault_text(*fault, plan.nodes))),
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
+            What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {
                 let disk = match disk {

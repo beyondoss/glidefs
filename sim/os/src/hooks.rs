@@ -65,6 +65,35 @@ unsafe extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> c_in
     -1
 }
 
+/// The two older names for the wall clock: vendored C asks by them.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn time(out: *mut libc::time_t) -> libc::time_t {
+    let t = match enter(|c| c.wall().div_euclid(1_000_000_000)) {
+        Some(t) => t,
+        // SAFETY: no pointers.
+        None => unsafe { raw::syscall(libc::SYS_time, [0; 6]) },
+    };
+    if !out.is_null() {
+        // SAFETY: the caller's pointer, as libc's contract.
+        unsafe { *out = t };
+    }
+    t
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn gettimeofday(out: *mut libc::timeval, zone: *mut c_void) -> c_int {
+    match enter(|c| c.wall()) {
+        Some(t) => {
+            let tv = libc::timeval { tv_sec: t.div_euclid(1_000_000_000), tv_usec: t.rem_euclid(1_000_000_000) / 1_000 };
+            // SAFETY: the caller's pointer, as libc's contract.
+            unsafe { *out = tv };
+            0
+        }
+        // SAFETY: the caller's arguments, unchanged.
+        None => errno_result(unsafe { raw::syscall(libc::SYS_gettimeofday, [out as i64, zone as i64, 0, 0, 0, 0]) }) as c_int,
+    }
+}
+
 // --- entropy ---
 
 #[unsafe(no_mangle)]
@@ -76,6 +105,12 @@ unsafe extern "C" fn getrandom(buf: *mut c_void, len: size_t, flags: libc::c_uin
         // SAFETY: the caller's arguments, unchanged.
         None => errno_result(unsafe { raw::syscall(libc::SYS_getrandom, [buf as i64, len as i64, i64::from(flags), 0, 0, 0]) }) as ssize_t,
     }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn getentropy(buf: *mut c_void, len: size_t) -> c_int {
+    // SAFETY: the caller's buffer, as libc's contract.
+    if unsafe { getrandom(buf, len, 0) } == len as ssize_t { 0 } else { -1 }
 }
 
 // --- threads ---
@@ -405,8 +440,9 @@ macro_rules! refused {
     };
 }
 
-refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll bind sendmsg recvmsg pipe2 chdir chroot
-    setuid setgid setgroups setpgid setsid);
+refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select bind connect accept sendmsg recvmsg getaddrinfo pipe2
+    chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
+    dlopen pthread_cond_wait pthread_cond_timedwait);
 
 fn unsimulated(what: std::fmt::Arguments) -> ! {
     raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));
@@ -414,7 +450,7 @@ fn unsimulated(what: std::fmt::Arguments) -> ! {
 }
 
 pub fn assert_linked() {
-    let ours: [(usize, usize, &str); 12] = [
+    let ours: [(usize, usize, &str); 15] = [
         (clock_gettime as *const () as usize, libc::clock_gettime as *const () as usize, "clock_gettime"),
         (clock_nanosleep as *const () as usize, libc::clock_nanosleep as *const () as usize, "clock_nanosleep"),
         (getrandom as *const () as usize, libc::getrandom as *const () as usize, "getrandom"),
@@ -427,6 +463,9 @@ pub fn assert_linked() {
         (syscall as *const () as usize, libc::syscall as *const () as usize, "syscall"),
         (epoll_wait as *const () as usize, libc::epoll_wait as *const () as usize, "epoll_wait"),
         (write as *const () as usize, libc::write as *const () as usize, "write"),
+        (time as *const () as usize, libc::time as *const () as usize, "time"),
+        (gettimeofday as *const () as usize, libc::gettimeofday as *const () as usize, "gettimeofday"),
+        (getentropy as *const () as usize, libc::getentropy as *const () as usize, "getentropy"),
     ];
     for (here, there, name) in ours {
         assert_eq!(here, there, "{name} still reaches libc: the simulation would not be one");

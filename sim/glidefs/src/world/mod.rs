@@ -6,6 +6,7 @@ mod gc;
 mod guest;
 mod lanes;
 mod node;
+mod stale;
 
 use crate::history::{Answer, History, What};
 use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};
@@ -82,7 +83,7 @@ impl World {
                 None => self.history.push(What::Skipped { step: s.id }),
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
-            Act::Stale(..) => self.history.push(What::NotSimulated { step: s.id }),
+            Act::Stale(vol, op) => stale::act(self, s.id, *vol, *op),
             Act::Gc { .. } => {
                 let answer = gc::pass(self, s.id);
                 self.history.push(What::Answer { step: s.id, call: 0, answer });
@@ -116,9 +117,9 @@ impl World {
             n.wait_up(DEADLINE);
         }
         std::thread::sleep(RECOVERY);
+        let mut step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
         gc::until_quiet(self);
         self.history.push(What::Settled);
-        let mut step = plan.steps.iter().map(|s| s.id).max().unwrap_or(0);
         for vol in self.control.live() {
             let Some(node) = self.control.attached(vol).and_then(|id| self.node(id)) else { continue };
             let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
@@ -126,8 +127,8 @@ impl World {
             let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
             ios.extend(looked_at(plan, vol, size).into_iter().map(|(page, pages)| Io::Read { page, pages }));
             for io in ios {
-                step += 1;
                 self.guest(node, step, vol, io);
+                step += 1;
             }
         }
     }

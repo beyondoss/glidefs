@@ -36,6 +36,12 @@ enum Bug {
     RollbackTooFar,
     /// A write is applied under the one before it.
     Reorders,
+    /// A replaced holder's detach clears the new owner's writer mark.
+    StaleDetachClears,
+    /// A replaced holder says it cut a snapshot.
+    StaleSnapshotOk,
+    /// A replaced holder's drain is refused, after it published what it had (#141, a late cut).
+    LatePublish,
 }
 
 /// One page: the values a crash could leave (oldest first, the newest is what reads see) and those the store could hold. Each with its number.
@@ -90,6 +96,10 @@ enum Open {
     Write { step: StepId, vol: Vol, page: u32, value: Page, fua: bool, applied: bool },
     Flush { step: StepId, vol: Vol, marks: Vec<u64> },
     Read { step: StepId, vol: Vol, page: u32, got: Option<Page> },
+    /// A replaced holder's guest write, which lands in its own cache.
+    StaleWrite { step: StepId, vol: Vol, node: NodeId, page: u32 },
+    /// A drain, snapshot or detach of a replaced holder's instd, or of one being replaced.
+    StaleCall { step: StepId, vol: Vol, node: NodeId, op: Control, answer: Option<Answer> },
 }
 
 struct Store {
@@ -189,7 +199,87 @@ impl Store {
                 self.open.push(Open::Read { step, vol, page, got: Some(got) });
             }
             Open::Read { step, got: Some(got), .. } => self.h.answer(step, Answer::Pages(vec![got])),
+            Open::StaleWrite { step, vol, node, page } => {
+                let fence = self.bug != Bug::NoFence;
+                if let Some(stale) = self.vols.get_mut(&vol).and_then(|v| v.stale.as_mut()).filter(|s| s.0 == node) {
+                    stale.1[page as usize] = Page::Written(step);
+                    stale.2 = true;
+                    if !fence {
+                        self.land(vol, page, Page::Written(step));
+                    }
+                }
+                self.h.answer(step, Answer::Ok);
+            }
+            Open::StaleCall { step, vol, node, op, answer: None } => {
+                let answer = Some(self.run_stale(step, vol, node, op));
+                self.open.push(Open::StaleCall { step, vol, node, op, answer });
+            }
+            Open::StaleCall { step, answer: Some(answer), .. } => self.h.answer(step, answer),
         }
+    }
+
+    /// What dead node `node` had open as a replaced holder is never answered.
+    fn forget_stale(&mut self, node: NodeId) {
+        self.open.retain(|o| !matches!(o, Open::StaleWrite { node: n, .. } | Open::StaleCall { node: n, .. } if *n == node));
+    }
+
+    fn stale_call(&mut self, vol: Vol, node: NodeId) {
+        let op = self.pick(&[Control::Drain, Control::Snapshot, Control::Detach]);
+        let generation = self.vols[&vol].generation;
+        self.h.stale();
+        let step = self.h.call(node, vol, op, generation);
+        self.open.push(Open::StaleCall { step, vol, node, op, answer: None });
+    }
+
+    /// The call takes effect. The holder's own, until the newer attach lands; a replaced one's publishes nothing and clears no mark but its own.
+    fn run_stale(&mut self, step: StepId, vol: Vol, node: NodeId, op: Control) -> Answer {
+        let refused = Answer::Refused { status: 409, code: "superseded".into() };
+        let done = if op == Control::Snapshot { Answer::Snapshot(u64::from(step)) } else { Answer::Ok };
+        let v = &self.vols[&vol];
+        let writer = v.node == node && v.mark.is_some_and(|m| m.0 == node);
+        let stale = v.stale.as_ref().filter(|s| s.0 == node).map(|s| (s.1.clone(), s.2));
+        if let Some((pages, owes)) = stale {
+            return match (self.bug, op) {
+                (Bug::StaleDetachClears, Control::Detach) if !owes => {
+                    self.vols.get_mut(&vol).expect("a volume").mark = None;
+                    done
+                }
+                (Bug::StaleSnapshotOk, Control::Snapshot) => done,
+                (Bug::LatePublish, Control::Drain) => {
+                    (0..).zip(pages).for_each(|(p, value)| self.land(vol, p, value));
+                    refused
+                }
+                (_, Control::Snapshot) => refused,
+                (Bug::StaleDrainOk, _) => done,
+                _ if owes => refused,
+                _ => done,
+            };
+        }
+        // Its own volume again, attached back since: the token fences what was sent before.
+        if !writer {
+            return refused;
+        }
+        let marks = self.marks(vol);
+        self.cover(vol, &marks, true);
+        if op == Control::Detach {
+            self.vols.get_mut(&vol).expect("a volume").mark = None;
+        }
+        done
+    }
+
+    /// Another node asks for the volume with no takeover: admitted only over no writer's mark.
+    fn try_attach(&mut self, vol: Vol) {
+        let to = (self.vols[&vol].node + 1 + self.below(2) as u8) % 3;
+        let generation = self.vols[&vol].generation + 1;
+        if self.vols[&vol].mark.is_some() {
+            return self.control(to, vol, Control::Attach { on: to }, generation, Answer::Refused { status: 409, code: "cache_lost".into() });
+        }
+        self.abandon(self.vols[&vol].node);
+        self.reload(vol, to);
+        let epoch = self.epochs[usize::from(to)];
+        let v = self.vols.get_mut(&vol).expect("a volume");
+        (v.generation, v.mark, v.stale) = (generation, Some((to, epoch)), None);
+        self.control(to, vol, Control::Attach { on: to }, generation, Answer::Ok);
     }
 
     fn observe(&mut self, vol: Vol, page: u32) -> Page {
@@ -235,44 +325,44 @@ impl Store {
         }
     }
 
-    /// A superseded owner's guest goes on: its writes are its own.
+    /// A replaced holder's guest and instd go on: its writes are its own.
     fn stale_guest(&mut self) {
         let Some((vol, node)) = self.vols.iter().find_map(|(v, x)| x.stale.as_ref().map(|s| (*v, s.0))) else { return };
         let page = self.below(PAGES as usize) as u32;
-        if self.chance(2) {
-            let step = self.h.send(node, vol, Io::Write { page, pages: 1, fua: false, fill: Fill::Own });
-            let stale = self.vols.get_mut(&vol).and_then(|v| v.stale.as_mut()).expect("found above");
-            stale.1[page as usize] = Page::Written(step);
-            stale.2 = true;
-            if self.bug == Bug::NoFence {
-                self.land(vol, page, Page::Written(step));
+        match self.below(6) {
+            0 | 1 => {
+                self.h.stale();
+                let step = self.h.send(node, vol, Io::Write { page, pages: 1, fua: false, fill: Fill::Own });
+                self.open.push(Open::StaleWrite { step, vol, node, page });
             }
-            self.h.answer(step, Answer::Ok);
-        } else {
-            let got = self.vols[&vol].stale.as_ref().expect("found above").1[page as usize];
-            let step = self.h.send(node, vol, Io::Read { page, pages: 1 });
-            self.h.answer(step, Answer::Pages(vec![got]));
-        }
-        if self.chance(4) {
-            let owes = self.vols[&vol].stale.as_ref().expect("found above").2;
-            let ok = !owes || self.bug == Bug::StaleDrainOk;
-            let answer = if ok { Answer::Ok } else { Answer::Refused { status: 409, code: "superseded".into() } };
-            self.control(node, vol, Control::Drain, 0, answer);
+            2 => {
+                let got = self.vols[&vol].stale.as_ref().expect("found above").1[page as usize];
+                self.h.stale();
+                let step = self.h.send(node, vol, Io::Read { page, pages: 1 });
+                self.h.answer(step, Answer::Pages(vec![got]));
+            }
+            3 => {
+                self.h.stale();
+                let step = self.h.send(node, vol, Io::Flush);
+                self.h.answer(step, Answer::Ok);
+            }
+            _ => self.stale_call(vol, node),
         }
     }
 
     /// Drop what a dead node had open: writes may have taken effect or not.
     fn abandon(&mut self, node: NodeId) {
         let vols = &self.vols;
-        self.open.retain(|o| {
-            let (Open::Write { vol, .. } | Open::Flush { vol, .. } | Open::Read { vol, .. }) = o;
-            vols[vol].node != node
+        self.open.retain(|o| match o {
+            Open::Write { vol, .. } | Open::Flush { vol, .. } | Open::Read { vol, .. } => vols[vol].node != node,
+            Open::StaleWrite { .. } | Open::StaleCall { .. } => true,
         });
     }
 
     fn crash(&mut self, node: NodeId) {
         let torn = self.chance(2);
         self.abandon(node);
+        self.forget_stale(node);
         self.h.down(node, if torn { DiskLeft::SyncedAtLeast } else { DiskLeft::Whole });
         let bug = self.bug;
         for v in self.vols.values_mut() {
@@ -359,6 +449,7 @@ impl Store {
         let to = (from + 1 + self.below(2) as u8) % 3;
         self.abandon(from);
         if lose_disk {
+            self.forget_stale(from);
             self.h.down(from, DiskLeft::Nothing);
             self.epochs[usize::from(from)] += 1;
             // Every volume the node served has lost its cache.
@@ -371,13 +462,24 @@ impl Store {
             self.h.rollback(to, vol, generation);
         }
         let stale = (!lose_disk).then(|| (from, self.vols[&vol].pages.iter().map(Cell::now).collect(), false));
+        let sent = self.h.call(to, vol, attach, generation);
+        if !lose_disk {
+            // The old holder has not been told, and its calls overlap the attach.
+            for _ in 0..self.below(6) {
+                if self.chance(3) {
+                    self.stale_call(vol, from);
+                } else {
+                    self.progress();
+                }
+            }
+        }
         self.reload(vol, to);
         let epoch = self.epochs[usize::from(to)];
         let v = self.vols.get_mut(&vol).expect("a volume");
         v.generation = generation;
         v.mark = Some((to, epoch));
         v.stale = stale;
-        self.control(to, vol, attach, generation, Answer::Ok);
+        self.h.answer(sent, Answer::Ok);
         if lose_disk {
             let others: Vec<Vol> = self.vols.iter().filter(|(_, v)| v.node == from).map(|(n, _)| *n).collect();
             for other in others {
@@ -457,6 +559,7 @@ impl Store {
                     36 => self.takeover(vol, false),
                     37 => self.takeover(vol, true),
                     38 => self.snapshot(vol),
+                    _ if self.chance(2) => self.try_attach(vol),
                     _ => self.stale_guest(),
                 }
             }
@@ -497,7 +600,7 @@ fn a_correct_store_always_passes() {
 #[test]
 fn every_broken_store_is_caught() {
     use Bug::*;
-    let bugs: [(Bug, &[&str]); 13] = [
+    let bugs: [(Bug, &[&str]); 16] = [
         (DropsFlushed, &["lost_flushed_write"]),
         (StaleRead, &["stale_read"]),
         (Garbage, &["garbage"]),
@@ -511,6 +614,9 @@ fn every_broken_store_is_caught() {
         (DetachForgets, &["lost_flushed_write"]),
         (RollbackTooFar, &["lost_flushed_write"]),
         (Reorders, &["stale_read"]),
+        (StaleDetachClears, &["served_a_lost_cache"]),
+        (StaleSnapshotOk, &["old_owner_published"]),
+        (LatePublish, &["future_or_foreign_write", "stale_read"]),
     ];
     for (bug, kinds) in bugs {
         let found: std::collections::BTreeSet<String> = (0..3000).filter_map(|seed| judge(&history(seed, bug).events).err()).map(|v| v.kind).collect();

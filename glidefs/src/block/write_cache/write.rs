@@ -608,7 +608,9 @@ impl WriteCache<Active> {
         //   `pwrite_and_commit` does (require_promotion=true) and
         //   `backfill_and_write` retries on.
         let fully_covers = offset % block_size == 0 && length % block_size == 0;
-        super::order::Promoted::promote(&self.inner, df, start_block, end_block, !fully_covers)
+        // `mut_zc_partial_ignores_eviction` (#77): a sub-block write goes on over a block the flush evicted, whose other bytes are then zeros.
+        let require = !fully_covers && !cfg!(feature = "mut_zc_partial_ignores_eviction");
+        super::order::Promoted::promote(&self.inner, df, start_block, end_block, require)
     }
 
     /// Step 2 of ublk zero-copy write: WAL append + state transition,

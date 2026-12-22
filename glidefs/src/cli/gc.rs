@@ -2276,6 +2276,8 @@ async fn markers_block(
                             warn!(volume, chunk_idx, pack_id, error = %e, "marker kept: the volume's head does not decode");
                             (None, !cfg!(feature = "mut_gc_unparsed_manifest_reclaims"))
                         }
+                        // `mut_gc_head_error_reads_absent` (#201): a head the store did not answer for is a volume that is gone.
+                        Err(_) if cfg!(feature = "mut_gc_head_error_reads_absent") => (None, false),
                         // A head that cannot be read now says nothing about the volume: the marker cannot be judged (the caller keeps the pack and counts it).
                         Err(e) => return Err(crate::block::content_store::ContentStoreError::from(e).into()),
                     },
