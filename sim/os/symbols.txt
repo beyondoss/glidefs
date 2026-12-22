@@ -294,6 +294,7 @@ dlclose : harmless the same in every run on one machine
 dlerror : harmless the same in every run on one machine
 geteuid : harmless the same in every run on one machine
 secure_getenv : harmless the same in every run on one machine
+unsetenv : harmless the environment is the story's own, and the sd-notify crate only takes systemd's variables from it
 uname : harmless the same in every run on one machine
 tcgetattr : harmless the same in every run on one machine
 tcsetattr : harmless the same in every run on one machine
