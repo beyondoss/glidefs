@@ -648,6 +648,37 @@ fn a_purged_name_starts_again_blank() {
 }
 
 #[test]
+fn a_fork_outlives_a_source_purged_before_it_answered() {
+    for from in [Source::Volume(0), Source::Snapshot(0, 0)] {
+        let history = || {
+            let mut h = H::new();
+            let old = h.write(0);
+            let copied = h.write(0);
+            h.snapshot();
+            let fork = h.call(0, 1, Control::Fork { on: 0, from }, 1);
+            h.ctl(0, 0, Control::Purge, 1);
+            h.answer(fork, Answer::Ok);
+            (h, old, copied)
+        };
+        let (mut h, _, copied) = history();
+        h.read_at(0, 1, w(copied));
+        h.legal();
+        let (mut h, old, _) = history();
+        h.read_at(0, 1, w(old));
+        h.illegal("copy_missed_write");
+    }
+}
+
+#[test]
+fn a_fork_of_a_volume_purged_before_it_was_asked_for_is_refused() {
+    let mut h = H::new();
+    h.write(0);
+    h.ctl(0, 0, Control::Purge, 1);
+    h.fork(1, Source::Volume(0));
+    h.illegal("fork_of_nothing");
+}
+
+#[test]
 fn a_crash_of_the_disk_does_not_take_from_the_store() {
     // `b` may have been published by the background flush before the crash put the disk back to the drained `a`.
     let mut h = H::new();

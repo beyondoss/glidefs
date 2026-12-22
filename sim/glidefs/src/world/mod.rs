@@ -59,7 +59,8 @@ impl World {
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
         let cloud = Cloud::new(seed, setup.heads);
         let history = Arc::new(History::default());
-        history.push(What::Built(Setup::default()));
+        // Only what this world honours: a story must not claim a configuration it did not run.
+        history.push(What::Built(Setup { heads: setup.heads, ..Setup::default() }));
         let dir = std::env::temp_dir().join("nodes");
         let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: Default::default() }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());

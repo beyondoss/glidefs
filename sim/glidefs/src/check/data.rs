@@ -307,7 +307,10 @@ impl Data {
                 };
                 self.serve(vol, served);
                 if let Some(Forking { from, sent, had, .. }) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
-                    let origin = self.source(from, sent, &had);
+                    let Some(origin) = self.source(from, sent, &had) else {
+                        let text = format!("step {step}: node {} answered a fork of {from:?} Ok, which was purged before the fork was asked for", on.node);
+                        return Err(broken("data", "fork_of_nothing", text));
+                    };
                     self.volumes.get_mut(&vol).expect("it was here").origin = Some(origin);
                 }
             }
@@ -331,7 +334,10 @@ impl Data {
                 }
             }
             Request::Rollback => v.owner.rolled_back(key),
-            Request::Purge => drop(self.volumes.remove(&vol)),
+            Request::Purge => {
+                self.keep(vol);
+                self.volumes.remove(&vol);
+            }
             _ => {}
         }
         Ok(())
@@ -353,8 +359,12 @@ impl Data {
             .volumes
             .iter()
             .filter_map(|(child, v)| match &v.forking {
-                Some(f) if f.from == Source::Volume(of) => Some((*child, Cut::of(of, &src.pages, src.origin.as_ref(), f.sent, self.now))),
-                _ => None,
+                Some(f) => match f.from {
+                    Source::Volume(from) if from == of => Some((*child, Cut::of(of, &src.pages, src.origin.as_ref(), f.sent, self.now))),
+                    Source::Snapshot(from, nth) if from == of => src.snapshots.get(usize::from(nth)).map(|(_, copy)| (*child, Rc::clone(copy))),
+                    _ => None,
+                },
+                None => None,
             })
             .collect();
         for (child, cut) in cuts {
@@ -364,18 +374,24 @@ impl Data {
         }
     }
 
-    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`].
-    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>]) -> Rc<Cut> {
+    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`]. `None`: it was gone before `sent`.
+    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>]) -> Option<Rc<Cut>> {
         let now = self.now;
         match from {
             Source::Volume(of) => {
-                let v = self.volumes.get_mut(&of).expect("a fork's source exists");
+                let Some(v) = self.volumes.get_mut(&of) else {
+                    let (last, before) = had.split_last()?;
+                    return Some(Rc::clone(last).or(before));
+                };
                 // A fork of a live volume is a snapshot of it, which publishes it.
                 v.cover(sent, true);
-                Cut::of(of, &v.pages, v.origin.as_ref(), sent, now).or(had)
+                Some(Cut::of(of, &v.pages, v.origin.as_ref(), sent, now).or(had))
             }
-            Source::Snapshot(of, nth) => Rc::clone(&self.volumes[&of].snapshots[usize::from(nth)].1),
-            Source::Base(base) => Rc::clone(&self.bases[&base]),
+            Source::Snapshot(of, nth) => {
+                let copy = || self.volumes.get(&of)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
+                had.first().or_else(copy).cloned()
+            }
+            Source::Base(base) => Some(Rc::clone(&self.bases[&base])),
         }
     }
 
