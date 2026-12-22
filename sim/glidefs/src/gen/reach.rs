@@ -107,7 +107,7 @@ pub fn unbuilt(plan: &Plan, history: &[Event]) -> BTreeSet<&'static str> {
                 }
             }
             What::Built(built) => {
-                let Setup { heads, path, flush_blocks } = plan.setup;
+                let Setup { heads, path, flush_blocks, caches } = plan.setup;
                 if built.heads != heads {
                     parts.insert("s3 heads");
                 }
@@ -116,6 +116,9 @@ pub fn unbuilt(plan: &Plan, history: &[Event]) -> BTreeSet<&'static str> {
                 }
                 if built.flush_blocks != flush_blocks {
                     parts.insert("flush threshold");
+                }
+                if built.caches != caches {
+                    parts.insert("cache sizes");
                 }
             }
             What::GcBegan { step, grace_ms } => {
@@ -534,7 +537,7 @@ mod tests {
 
     #[test]
     fn what_was_asked_and_not_built_is_named() {
-        let setup = Setup { heads: Heads::S3, path: GuestPath::ZeroCopy, flush_blocks: Some(2) };
+        let setup = Setup { heads: Heads::S3, path: GuestPath::ZeroCopy, flush_blocks: Some(2), ..Setup::default() };
         let acts = [Act::Gc { grace_ms: 0 }, Act::Chaos(Fault::Kill { node: 1, down_ms: 1 }), Act::Chaos(Fault::Handoff { node: 0 })];
         let steps = acts.into_iter().zip(1..).map(|(act, id)| Step { id, gap_ms: 0, act }).collect();
         let plan = Plan { seed: 0, nodes: 1, setup, steps };
@@ -552,7 +555,7 @@ mod tests {
     fn every_part_a_situation_waits_for_can_be_named() {
         let parts = [
             "", "stale", "handoff", "stop", "failed reads", "flipped bits", "damaged replies", "one store's link", "collector kill", "s3 heads",
-            "zero copy", "flush threshold", "gc grace",
+            "zero copy", "flush threshold", "gc grace", "cache sizes",
         ];
         for (what, part) in SITUATIONS {
             assert!(parts.contains(&part), "{what} waits for {part}");

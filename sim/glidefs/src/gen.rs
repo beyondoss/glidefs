@@ -11,7 +11,7 @@ mod reach;
 
 pub use reach::{needs, reach, unbuilt};
 
-use crate::plan::{
+use crate::plan::{Caches, 
     Act, Control, Fault, Fill, GuestPath, Heads, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, StepId, Store, VOLUME_PAGES, Vol,
 };
 use simos::Rng;
@@ -772,7 +772,7 @@ pub fn plan(seed: u64) -> Plan {
     let len = 20 + rng.below(longest);
     let mut profile = profile(&mut rng);
     profile.bless = bless::rate(seed);
-    let setup = setup(&mut rng);
+    let setup = Setup { caches: caches(seed), ..setup(&mut rng) };
     let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: false };
     let (free, steps, written) = (BTreeMap::new(), Vec::new(), Vec::new());
     let mut g = Gen { rng, profile, setup, nodes, vols: vec![absent; vols], bases: 0, now: 0, free, steps, written };
@@ -823,7 +823,13 @@ fn setup(rng: &mut Rng) -> Setup {
         heads: [Heads::Dynamo, Heads::S3][rng.below(2)],
         path: [GuestPath::Handler, GuestPath::ZeroCopy][rng.below(2)],
         flush_blocks: (rng.below(5) != 0).then(|| 1 + rng.below(8) as u16),
+        caches: Caches::Default,
     }
+}
+
+/// Drawn from a stream of its own: a seed's steps and the rest of its setup are what they were before this was drawn.
+fn caches(seed: u64) -> Caches {
+    [Caches::Default, Caches::Tiny][Rng::new(seed ^ 0x6361_6368_6573).below(2)]
 }
 
 #[cfg(test)]
@@ -910,6 +916,7 @@ mod tests {
             if p.setup.heads == Heads::S3 { "s3 heads" } else { "dynamodb heads" },
             if p.setup.path == GuestPath::ZeroCopy { "zero copy" } else { "handler" },
             if p.setup.flush_blocks.is_some() { "small flush threshold" } else { "default flush threshold" },
+            if p.setup.caches == Caches::Tiny { "tiny caches" } else { "default caches" },
         ];
         for s in &p.steps {
             match s.act {
@@ -1002,6 +1009,7 @@ mod tests {
         let drawn = [
             "s3 heads", "dynamodb heads", "zero copy", "handler", "small flush threshold", "default flush threshold", "write of noise",
             "write again", "write again on another volume", "collector kill", "link of the objects alone", "link of the heads alone",
+            "tiny caches", "default caches",
         ];
         let pairs = [
             "kill during an attach", "crash during a flush", "write racing a snapshot", "snapshot deleted while forked", "takeover while stalled",

@@ -31,6 +31,19 @@ pub struct Setup {
     pub path: GuestPath,
     /// `flush_threshold`, in blocks. `None`: production's default, which only a long story reaches.
     pub flush_blocks: Option<u16>,
+    /// What GlideFS keeps in memory and on the disk to spare itself a fetch. A plan written before this was drawn has the default.
+    #[serde(default)]
+    pub caches: Caches,
+}
+
+/// The sizes of GlideFS's caches: pack indexes, clean blocks, base blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Caches {
+    /// Production's pack index cache, which a story's small volumes never fill.
+    #[default]
+    Default,
+    /// Next to nothing, so that reads miss.
+    Tiny,
 }
 
 /// `[metastore] backend`.

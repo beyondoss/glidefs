@@ -26,12 +26,13 @@ use super::cloud::Link;
 use super::guest::Transport;
 use super::tail;
 use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What};
-use crate::plan::{GuestPath, Io, NodeId, Setup, StepId, Vol};
+use crate::plan::{Caches, GuestPath, Io, NodeId, Setup, StepId, Vol};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use glidefs::block::api::handle_request_for_test;
 use glidefs::block::handler::BlockHandler;
+use glidefs::block::pack_index_cache::PackIndexCache;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::write_cache::{WriteCacheConfig, set_successor_passive};
 use glidefs::handoff::predecessor::{HandoffOutcome, Successor, run_predecessor_on};
@@ -623,13 +624,19 @@ impl Node {
         let (objects, cond_delete, heads) = (self.link.objects(), self.link.cond_delete(), self.link.metastore().await);
         // The router, with the production defaults.
         let nbd = nbd_config();
+        // The clean cache here is the story's own either way: production's would hold a whole volume.
+        let (clean, base, pack_index_cache) = match self.setup.caches {
+            Caches::Default => (16 << 20, DEFAULT_BASE_CACHE_BYTES, None),
+            // A byte of memory holds no index, so one just inserted may be gone when asked back. The SSD tier takes a whole 16 MiB block at least.
+            Caches::Tiny => (0, 0, Some(Arc::new(PackIndexCache::open_with_sizes(&self.dir, 1, 16 << 20, false, false).await?))),
+        };
         let config = RouterConfig {
             object_store: objects,
             db_path: super::DB.into(),
             cache_dir: self.dir.clone(),
             block_size: nbd.block_size(),
-            clean_cache: Arc::new(SimpleBlockCache::new(16 << 20)),
-            pack_index_cache: None,
+            clean_cache: Arc::new(SimpleBlockCache::new(clean)),
+            pack_index_cache,
             max_s3_uploads: nbd.max_s3_uploads(),
             max_s3_downloads: nbd.max_s3_downloads(),
             default_flush_threshold: self.setup.flush_blocks.map_or_else(|| nbd.flush_threshold(), usize::from),
@@ -637,7 +644,7 @@ impl Node {
             ublk_max_devices: None,
             nbd_dead_conn_timeout: nbd.nbd_dead_conn_timeout(),
             max_exports: nbd.max_exports(),
-            base_cache_bytes: DEFAULT_BASE_CACHE_BYTES,
+            base_cache_bytes: base,
             profile: None,
         };
         Ok(Arc::new(ExportRouter::new(config).await?.with_cond_delete(Some(cond_delete)).with_metastore(heads)))
