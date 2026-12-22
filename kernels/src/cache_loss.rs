@@ -35,7 +35,8 @@
 //! Mutation (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cache_loss_today` is main before this module: the open path reads no
 //! mark (every verdict is `Proceed`) and sets none (`mark_to_set` is `0`, so no `.attach` is written and no head gains a mark).
 //! `mut_attach_keeps_superseded_cache`: no cache is ever superseded (main before [`superseded`]: a kept cache goes on after another node's writes).
-//! `mut_rollback_leaves_cache`, `mut_absent_head_makes_blank`, `mut_reread_not_judged`: see [`superseded`], [`may_make_head`], [`map_still_current`].
+//! `mut_rollback_leaves_cache`, `mut_absent_head_makes_blank`, `mut_create_ignores_what_is_owed`, `mut_reread_not_judged`: see [`superseded`],
+//! [`may_make_head`], [`map_still_current`].
 
 #[cfg_attr(not(verus_only), allow(unused_imports))] // used inside `verus!` only: a build without Verus strips the proofs that name them
 use crate::head_kernel::{self as hk, FreshEvent, Head, OwnedEvent};
@@ -258,30 +259,43 @@ pub fn superseded(head: Head, inc: Option<u128>, local: Local, me: Option<u128>,
 }
 
 /// Whether an open that read NO head may make one. `served`: this directory records that it has served an export of the name (`{name}.pool`,
-/// written before the export is served and removed with its files). Such a directory may hold the only copy of acknowledged writes, and no head
-/// is what a wrong bucket, prefix or pool reads too: nothing is made and nothing is removed. A purge releases the files and the record with them.
-pub open spec fn may_make_head_spec(served: bool) -> bool {
-    !served || cfg!(feature = "mut_absent_head_makes_blank")
+/// written before the export is served and removed with its files). `explicit_create`: the caller asked for a new volume (`intent=create`), not a
+/// boot, a retry or an attach. `owed`: the blocks recovery would count as unpublished in the directory, `None` when it cannot read them.
+///
+/// No head is what a wrong bucket, prefix or pool reads too, so a directory that has served is left alone, except by an explicit create over one
+/// that owes nothing: it holds no write that exists only here, and a create on any other node makes the same volume. The caller removes the
+/// leftover files before it makes the head.
+pub open spec fn may_make_head_spec(served: bool, explicit_create: bool, owed: Option<u64>) -> bool {
+    // `mut_absent_head_makes_blank`: any open makes one. `mut_create_ignores_what_is_owed`: an explicit create does, whatever is owed.
+    !served || (explicit_create && (owed == Some(0u64) || cfg!(feature = "mut_create_ignores_what_is_owed")))
+        || cfg!(feature = "mut_absent_head_makes_blank")
 }
 
-pub fn may_make_head(served: bool) -> (b: bool)
+pub fn may_make_head(served: bool, explicit_create: bool, owed: Option<u64>) -> (b: bool)
     ensures
-        b == may_make_head_spec(served),
+        b == may_make_head_spec(served, explicit_create, owed),
 {
-    !served || cfg!(feature = "mut_absent_head_makes_blank")
+    let nothing_owed = match owed {
+        Some(n) => n == 0,
+        None => false,
+    };
+    !served || (explicit_create && (nothing_owed || cfg!(feature = "mut_create_ignores_what_is_owed"))) || cfg!(feature = "mut_absent_head_makes_blank")
 }
 
-/// Safety: no head is made over a directory that has served.
-pub proof fn thm_no_head_is_made_over_a_directory_that_served()
+/// Safety: no head is made over a directory that has served by anything but an explicit create, and by no open at all while the directory owes a
+/// block or cannot be read.
+pub proof fn thm_no_head_is_made_over_a_directory_that_owes(explicit_create: bool, owed: Option<u64>)
     ensures
-        !may_make_head_spec(true),
+        may_make_head_spec(true, explicit_create, owed) ==> explicit_create && owed == Some(0u64),
 {
 }
 
-/// Liveness (completeness of the validator): a directory that has served nothing (a new volume, or a create that crashed before its head) may.
-pub proof fn lemma_a_directory_that_served_nothing_may_make_a_head()
+/// Liveness (completeness of the validator): a directory that has served nothing (a new volume, or a create that crashed before its head) may, and
+/// an explicit create over one that owes nothing may, whatever the node served before.
+pub proof fn lemma_a_directory_that_owes_nothing_may_make_a_head(served: bool, explicit_create: bool, owed: Option<u64>)
     ensures
-        may_make_head_spec(false),
+        may_make_head_spec(false, explicit_create, owed),
+        may_make_head_spec(served, true, Some(0u64)),
 {
 }
 

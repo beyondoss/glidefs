@@ -665,3 +665,123 @@ async fn a_boot_that_loses_its_cas_to_a_writer_does_not_seize_over_it() {
     n0.router.retry_withheld().await;
     assert_eq!((n0.read(0).await, n0.read(5).await), (0xA0, 0xB5));
 }
+
+/// Every file of the directory with its bytes: what "untouched" compares.
+fn files(dir: &TempDir) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+    std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_file()).map(|e| (e.file_name(), std::fs::read(e.path()).unwrap())).collect()
+}
+
+/// A volume that left this node cleanly and was purged elsewhere owes it nothing: an explicit create of the name makes a blank volume here, as it
+/// would on any other node.
+#[tokio::test]
+async fn a_create_over_a_clean_leftover_of_a_volume_purged_elsewhere_is_blank() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    n0.detach(&vol).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let new = n0.create(11).await;
+    assert_ne!(new.inc, vol.inc);
+    assert_eq!(n0.read(2).await, 0, "none of the purged volume's blocks");
+}
+
+/// The same for a create from a source: the leftover does not stand in the fork's way.
+#[tokio::test]
+async fn a_fork_over_a_clean_leftover_of_a_volume_purged_elsewhere_is_made() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    n0.detach(&vol).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let body = format!(r#"{{"size_gb": {SIZE_GB}, "generation": 1, "flush_mode": "manual"}}"#);
+    let (status, src) = n0.request(Method::PUT, "/api/exports/src?intent=create&holder=1:1&class=instance".into(), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{src}");
+    let (pool, inc) = (src["pool"].as_str().unwrap(), src["inc"].as_str().unwrap());
+    let body = format!(r#"{{"size_gb": {SIZE_GB}, "generation": 11, "flush_mode": "manual", "from": "volume:src"}}"#);
+    let uri = format!("/api/exports/vol?intent=create&holder=1:1&class=instance&from_pool={pool}&from_inc={inc}");
+    let (status, body) = n0.request(Method::PUT, uri, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(n0.read(2).await, 0, "the source's bytes, not the purged volume's");
+}
+
+/// Acknowledged writes that are only here are not the next volume's to remove: the create is refused and the directory is left as it was.
+#[tokio::test]
+async fn a_create_over_a_leftover_with_unpublished_writes_is_refused_and_touches_nothing() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let n0 = n0.restart(&s3).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let before = files(&n0.dir);
+    let (status, body) = n0.put("create", None, 11).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().starts_with("head_absent:"), "{body}");
+    assert_eq!(files(&n0.dir), before);
+}
+
+/// Metadata that cannot be read says nothing about what is owed: refused.
+#[tokio::test]
+async fn a_create_over_a_leftover_that_cannot_be_read_is_refused() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    n0.detach(&vol).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::write(n0.dir.path().join("vol.meta"), b"not a metadata file, and long enough to read a header from").unwrap();
+
+    let before = files(&n0.dir);
+    let (status, body) = n0.put("create", None, 11).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(files(&n0.dir), before);
+}
+
+/// A purge whose answer was lost and that was sent again leaves nothing on the node that answered it, and nothing on another node's clean copy
+/// that stands in the next create's way.
+#[tokio::test]
+async fn a_purge_answered_twice_then_a_create() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.detach(&vol).await;
+    n0.purge(&vol, 9, 0).await;
+    n0.purge(&vol, 9, 0).await;
+    let vol = n0.create(11).await;
+    n0.detach(&vol).await;
+
+    n1.purge(&vol, 19, 0).await;
+    n1.purge(&vol, 19, 0).await;
+    n0.create(21).await;
+}
+
+/// Boot over a leftover that owes nothing still makes nothing and removes nothing: no head is what a wrong bucket reads too. Only an explicit
+/// create may.
+#[tokio::test]
+async fn a_boot_over_a_clean_leftover_with_no_head_touches_nothing() {
+    let (s3, wrong) = (bucket(), bucket());
+    let n0 = node(1, &s3).await;
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    assert_eq!(n0.drain(&vol).await.0, StatusCode::OK);
+    let config = n0.config(&vol).await;
+
+    let n0 = n0.restart(&wrong).await;
+    let before = files(&n0.dir);
+    n0.router.boot_recover(config).await;
+    n0.router.retry_withheld().await;
+    let (status, body) = n0.put("attach", Some(&vol), 2).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(n0.router.get_export_info("vol").await.is_none());
+    assert_eq!(n0.router.withheld_count(), 1);
+    assert_eq!(files(&n0.dir), before);
+}

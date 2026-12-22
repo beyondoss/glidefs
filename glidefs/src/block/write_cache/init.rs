@@ -519,6 +519,39 @@ impl WriteCache<Initializing> {
         Ok(f)
     }
 
+    /// The blocks of `name` whose only copy may be in `cache_dir`, counted as [`Self::open`] would count them and reading only: the blocks the
+    /// `.meta` lists dirty or syncing, those the WAL marks above it, and one for a flush file (a flush that did not finish). Every size comes
+    /// from the files. An error means nothing can be said: a `.meta` or WAL that does not read, or a WAL with a corrupt record.
+    pub(crate) fn owed_blocks(cache_dir: &std::path::Path, name: &str) -> Result<u64, CacheError> {
+        use glidefs_kernels::flush_kernel::Phase;
+        let mut config = WriteCacheConfig { cache_dir: cache_dir.to_path_buf(), device_name: name.to_string(), device_size: 0, block_size: 0 };
+        let mut owed = std::collections::HashSet::new();
+        let (mut persisted_max_seq, mut rotation_seq) = (0, 0);
+        match std::fs::File::open(config.metadata_path()) {
+            Ok(mut file) => {
+                // magic, version, device size, block size (`CacheInner::load_metadata`, which checks them and the CRC).
+                let mut header = [0u8; 28];
+                std::io::Read::read_exact(&mut file, &mut header)?;
+                config.device_size = u64::from_le_bytes(header[12..20].try_into().expect("8 bytes"));
+                config.block_size = usize::try_from(u64::from_le_bytes(header[20..28].try_into().expect("8 bytes"))).map_err(|_| CacheError::invalid_metadata())?;
+                config.validate()?;
+                let (map, max_seq, rotation) = CacheInner::load_metadata(&config)?;
+                (persisted_max_seq, rotation_seq) = (max_seq, rotation);
+                owed.extend(map.iter_present().filter(|(_, st)| matches!(crate::block::block_map::phase_of_raw(*st), Phase::Dirty | Phase::Syncing)).map(|(i, _)| i as u64));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CacheError::Io(e)),
+        }
+        let floor = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
+        let replay = Wal::replay_outcome(&config.wal_path(), floor, true).map_err(CacheError::Io)?;
+        if replay.corrupt_records > 0 {
+            return Err(CacheError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "the WAL has a corrupt record")));
+        }
+        owed.extend(replay.entries.iter().map(|e| e.block_index));
+        let flushing = config.flushing_path().try_exists()?;
+        Ok(owed.len() as u64 + u64::from(flushing))
+    }
+
     /// What an earlier export left in `config`'s directory, and the kernel's verdict on opening a fresh cache over it.
     fn refuse_stale_state(config: &WriteCacheConfig) -> Result<(), CacheError> {
         use glidefs_kernels::flushing_file::{Fresh, MetaFact, Presence, fresh_open_verdict};
