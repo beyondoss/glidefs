@@ -394,6 +394,7 @@ mut_owed_bad_nonce_is_zero	-	glidefs:an_unparsable_entry_or_a_bad_nonce_is_repor
 mut_owed_forgets_failed	y	glidefs:a_failed_unwind_is_owed_and_a_later_pass_finishes_it	-
 mut_owed_keyed_by_name	-	glidefs:a_purge_and_an_unwind_owed_for_one_name_both_settle	-
 mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
+mut_latched_fence_says_superseded	y	kernels+glidefs:a_latched_writer_with_no_newer_token_is_never_answered_superseded	-
 mut_own_conflict_ends_the_drain	-	kernels+glidefs:a_publish_that_is_always_raced_gives_up_after_its_bound	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
