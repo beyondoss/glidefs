@@ -22,14 +22,13 @@ Validated externally by `e2fsck`, `fsck.erofs`, real kernel loop-mounts, and ubl
 OCI layers [bottom-to-top]
      │
      ▼
-Phase 1: build_ownership_map()        ← scan top-to-bottom
-     │   owner: path → winning layer
-     │   deleted: paths killed by .wh.*
-     │   opaque: dirs whose lower contents are erased
+Phase 1: scan_layers()                ← scan bottom-to-top
+     │   hidden: path → highest layer hiding it / hiding what is under it
+     │   links:  what each hardlink names; content moved off a hidden name
      │
      ▼
 Phase 2: write_layer_entries()        ← stream bottom-to-top into sink
-     │   skip: whiteouts, deleted, other-owned
+     │   skip: whiteouts, anything hidden from above
      │   write: make_parents + create + io::copy
      │
      ▼
@@ -269,9 +268,15 @@ Same input → byte-identical output. Achieved by:
 
 ### OCI Layer Merge (Two-Phase)
 
-**Phase 1** scans layers top-to-bottom, recording which layer wins each path and which paths `.wh.*` entries delete. Opaque whiteouts (`trusted.overlay.opaque`) are applied last: any path owned by a layer below the opaque layer and under the opaque dir is added to the deleted set.
+**The merge rule** (OCI image spec). An entry of layer *i* at path *p* is written if and only if no higher layer has its own entry at *p*, and no layer above *i* deletes *p* or an ancestor of *p*, makes an ancestor of *p* opaque, or replaces an ancestor of *p* by a non-directory. A marker in layer *L* therefore hides what is **below** *L* only: entries of *L* and of higher layers stay, in any tar order, so a path deleted and created again is there. Names are compared on path components (`secrets2` is not under `secrets`), in one spelling: the writers' `clean_path` (`./a`, `/a` and `a/` are `a`). A marker at the root applies to the whole image. A `.wh.` that names no entry (empty, `.`, `..`) fails the conversion.
 
-**Phase 2** streams layers bottom-to-top through the filesystem sink, skipping deleted, whiteout-marker, and non-owning-layer entries. The sink sees only the final merged state.
+**Hardlinks** name the content their target had at that layer. If a higher layer deletes or replaces the target's name but not the link's, the content is written at the first surviving link's path and the other links point there. A link whose target does not exist at its layer fails the conversion.
+
+**Long names.** Paths and link targets are read from the entry (GNU long name / long link and PAX `path` / `linkpath` records), and the size from the entry (PAX `size`), never from the header's fixed fields alone.
+
+**Phase 1** computes, per path, the highest layer that hides it and the highest that hides what is under it (one map for whiteouts, opaque markers and type changes), then decides each hardlink. **Phase 2** streams layers bottom-to-top through the filesystem sink, writing exactly the entries the rule keeps; a lookup walks up the path's ancestors. The sink sees only the final merged state.
+
+The overlay-preserving single-layer conversion (`convert_layer_to_*`) does not merge: it keeps the markers in overlayfs form.
 
 The `FsSink` trait makes the merge output format-agnostic: the same two-phase driver targets `ext4::Writer` (default) or `erofs::Writer` (`--erofs`).
 
@@ -365,7 +370,7 @@ Grid alignment (128 KiB = the GlideFS block store's content-addressed unit) make
 | `src/reader.rs` | ext4 parser. Reads superblock, group descriptors, inode table, extent trees, directory entries, xattrs. Exports via `walk()` (metadata) and `to_tar()` (full content). Streaming `read_data_to()` for large files. |
 | `src/format.rs` | On-disk binary structures shared by reader and writer: `SuperBlock`, `GroupDescriptor`, `ParsedInode`, `ExtentHeader/Leaf/Index`, `DirEntry`, xattr codec. Both serialization and deserialization. |
 | `src/tar_convert.rs` | OCI layer merge driver. Two-phase (ownership scan → stream write). `FsSink` trait makes output format-agnostic. Handles `.wh.*` whiteouts, `.wh..wh..opq` opaque whiteouts, PAX xattrs, hard links. Exposes both merged (`convert_oci_layers_to_*`) and overlay-preserving single-layer (`convert_layer_to_*`) variants. |
-| `src/diff.rs` | Incremental export: diffs two ext4 snapshots, produces a minimal OCI delta tar with whiteout markers. Directory deletion emits a single `.wh.` (child entries suppressed). |
+| `src/diff.rs` | Incremental export: diffs two ext4 snapshots, produces a minimal OCI delta tar with whiteout markers. A deleted directory emits a single `.wh.`; a directory replaced by a non-directory emits none for its children. |
 | `tests/erofs_validity.rs` | EROFS correctness harness: byte-determinism, `fsck.erofs`, xattrs, alignment dedup proof (churn test), priority ordering (offset flip), edge cases (missing paths, empty list, mixed types). Kernel loop-mount gated on `EROFS_MOUNT_TEST=1`. |
 | `tests/fsck_validity.rs` | ext4 correctness harness: `e2fsck -fn` on single/multi-group images, alignment, journal boundary, inode-table boundary, fuzz over random filesets. Kernel loop-mount gated on `EXT4_MOUNT_TEST=1`. |
 
@@ -446,6 +451,8 @@ Three tiers verify correctness from different angles:
 **Writer unit tests** (`src/tests.rs`) cover basic files, hard links, symlinks, devices, inline data boundary, xattrs, file replacement, large files (600 MiB+), large dirs (50K entries), large filesystems (16 TiB), and SHA-256 determinism.
 
 **Reader roundtrip tests** (`src/tests.rs`) write with the writer, read back with the reader, and assert metadata + content correctness for all inode types including hard links, devices, and inline data.
+
+**Merge tests** (`src/tar_convert.rs`) hold the merge rule case by case, merge a diff on its base to get the target, and compare 4,000 random layer stacks with a model that applies the layers one after another.
 
 **Diff tests** verify added/modified/deleted detection; single `.wh.` entry for directories; metadata-only changes; and nested whiteout paths.
 

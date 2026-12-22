@@ -7,10 +7,11 @@
 /// Handles OCI whiteout entries for multi-layer merges, extracts PAX
 /// xattr records, and handles all standard entry types.
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::iter::successors;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use crate::format;
-use crate::writer::{File, FsSink, Writer, WriterOption};
+use crate::writer::{File, FsSink, Writer, WriterOption, clean_path};
 
 const WHITEOUT_PREFIX: &str = ".wh.";
 const OPAQUE_WHITEOUT: &str = ".wh..wh..opq";
@@ -38,7 +39,7 @@ pub fn convert_tar_to_ext4<R: Read, W: Read + Write + Seek>(
 
     for entry_result in archive.entries()? {
         let mut entry = entry_result?;
-        let (name, link_name) = extract_names(entry.header(), options)?;
+        let (name, link_name) = extract_names(&entry, options);
 
         fs.make_parents(&name)?;
 
@@ -138,8 +139,8 @@ where
     if layers.is_empty() {
         return Ok(());
     }
-    // Phase 1: ownership map (scan top-to-bottom).
-    let merge = build_ownership_map(layers, options)?;
+    // Phase 1: what each layer hides, and what each hardlink names.
+    let merge = scan_layers(layers, options)?;
     // Phase 2: reset all readers.
     for layer in layers.iter_mut() {
         layer.seek(SeekFrom::Start(0))?;
@@ -219,7 +220,7 @@ where
     let mut archive = tar::Archive::new(&mut layer);
     for entry_result in archive.entries()? {
         let mut entry = entry_result?;
-        let (name, link_name) = extract_names(entry.header(), options)?;
+        let (name, link_name) = extract_names(&entry, options);
         let normalized = name.trim_end_matches('/').to_string();
 
         if let Some((dir, file)) = split_dir_file(&name) {
@@ -286,7 +287,7 @@ fn scan_opaque_dirs<R: Read + Seek>(
     let mut archive = tar::Archive::new(layer);
     for entry_result in archive.entries()? {
         let entry = entry_result?;
-        let (name, _) = extract_names(entry.header(), options)?;
+        let (name, _) = extract_names(&entry, options);
         if let Some((dir, file)) = split_dir_file(&name)
             && file == OPAQUE_WHITEOUT
         {
@@ -300,26 +301,14 @@ fn scan_opaque_dirs<R: Read + Seek>(
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-/// Extract and normalize path names from a tar header.
-fn extract_names(header: &tar::Header, options: &ConvertOptions) -> io::Result<(String, String)> {
-    let mut name = header
-        .path()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        .to_string_lossy()
-        .to_string();
-
-    let mut link_name = header
-        .link_name()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    if options.convert_backslash {
-        name = name.replace('\\', "/");
-        link_name = link_name.replace('\\', "/");
-    }
-
-    Ok((name, link_name))
+/// The entry's path and link target, from the GNU long name / PAX records when it has them (the header's own fields then hold a
+/// truncated name).
+fn extract_names<R: Read>(entry: &tar::Entry<'_, R>, options: &ConvertOptions) -> (String, String) {
+    let text = |bytes: &[u8]| {
+        let s = String::from_utf8_lossy(bytes).into_owned();
+        if options.convert_backslash { s.replace('\\', "/") } else { s }
+    };
+    (text(&entry.path_bytes()), entry.link_name_bytes().map(|l| text(&l)).unwrap_or_default())
 }
 
 /// Check if a tar entry name is an OCI whiteout marker.
@@ -376,9 +365,8 @@ fn write_tar_entry_inner<R: Read, S: FsSink>(
 
     let uid = header.uid().unwrap_or(0) as u32;
     let gid = header.gid().unwrap_or(0) as u32;
-    let size = header
-        .size()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))? as i64;
+    // The entry's size, not the header's: a PAX `size` record or a sparse map overrides the header field.
+    let size = entry.size() as i64;
     let mtime = header.mtime().unwrap_or(0);
     let devmajor = header.device_major().ok().flatten().unwrap_or(0);
     let devminor = header.device_minor().ok().flatten().unwrap_or(0);
@@ -428,86 +416,140 @@ fn write_tar_entry_inner<R: Read, S: FsSink>(
 
 // ---------------------------------------------------------------------------
 // Multi-layer merge internals
+//
+// One rule (OCI image spec): an entry of layer i at path p is written iff no
+// higher layer has its own entry at p, and no layer above i deletes p or an
+// ancestor of p, makes an ancestor of p opaque, or replaces one by a
+// non-directory. Paths are compared in one form, the writers' `clean_path`.
 // ---------------------------------------------------------------------------
 
-/// Tracks which layer owns each path and which paths are deleted by whiteouts.
-struct LayerMerge {
-    /// path -> layer index that owns it (highest layer wins).
-    owner: HashMap<String, usize>,
-    /// Paths deleted by whiteout entries.
-    deleted: HashSet<String>,
+/// What layers do to lower ones at one path: the highest layer index that does each (0 = none, as layer 0 has nothing below).
+#[derive(Default, Clone, Copy)]
+struct Above {
+    /// Has its own entry at the path, or deletes it: lower entries at the path are hidden.
+    at: usize,
+    /// Deletes the path, makes it opaque, or has a non-directory there: lower entries under the path are hidden.
+    under: usize,
 }
 
-/// Scan all layers to determine path ownership and whiteout deletions.
-///
-/// Scans top-to-bottom (highest layer first) so the first insert for each
-/// path wins (= highest layer owns it).
-fn build_ownership_map<R: Read + Seek>(
-    layers: &mut [R],
-    options: &ConvertOptions,
-) -> io::Result<LayerMerge> {
-    let mut owner: HashMap<String, usize> = HashMap::new();
-    let mut deleted: HashSet<String> = HashSet::new();
-    // dir path -> layer index where the opaque whiteout appears.
-    let mut opaque_dirs: HashMap<String, usize> = HashMap::new();
+#[derive(Default)]
+struct Hidden(HashMap<String, Above>);
 
-    // Scan top-to-bottom (highest layer first).
-    for layer_idx in (0..layers.len()).rev() {
-        layers[layer_idx].seek(SeekFrom::Start(0))?;
-        let mut archive = tar::Archive::new(&mut layers[layer_idx]);
-        for entry_result in archive.entries()? {
+impl Hidden {
+    fn mark(&mut self, path: String, at: usize, under: usize) {
+        let above = self.0.entry(path).or_default();
+        above.at = above.at.max(at);
+        above.under = above.under.max(under);
+    }
+
+    /// The merge rule: is the entry of `layer` at `path` part of the image?
+    fn visible(&self, layer: usize, path: &str) -> bool {
+        self.0.get(path).is_none_or(|a| a.at <= layer)
+            && successors(parent(path), |dir| parent(dir))
+                .all(|dir| self.0.get(dir).is_none_or(|a| a.under <= layer))
+    }
+}
+
+/// The parent of a clean path; the root is `""` and has none.
+fn parent(path: &str) -> Option<&str> {
+    (!path.is_empty()).then(|| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+}
+
+/// An entry's place in the input: (layer, position in that layer's tar).
+type EntryId = (usize, usize);
+
+#[derive(Default)]
+struct LayerMerge {
+    hidden: Hidden,
+    /// Content whose own name is hidden while a hardlink to it is not: written at that link's path instead.
+    moved: HashMap<EntryId, String>,
+    /// Each visible hardlink: the path it links to, or `None` when its own path is where the content moved.
+    links: HashMap<EntryId, Option<String>>,
+}
+
+/// The entry types that become filesystem nodes (or, for `Link`, names of one). Others (PAX global headers, ...) are ignored.
+fn is_node(entry_type: tar::EntryType) -> bool {
+    use tar::EntryType as T;
+    matches!(entry_type, T::Regular | T::GNUSparse | T::Link | T::Symlink | T::Char | T::Block | T::Directory | T::Fifo)
+}
+
+/// Scan all layers, bottom-to-top, for what each hides and what each hardlink names.
+fn scan_layers<R: Read + Seek>(layers: &mut [R], options: &ConvertOptions) -> io::Result<LayerMerge> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
+    let mut merge = LayerMerge::default();
+    // path → (layer that last put a non-directory there, the entry holding its content and that entry's path)
+    let mut files: HashMap<String, (usize, EntryId, String)> = HashMap::new();
+    let mut links: Vec<(EntryId, String, EntryId, String)> = Vec::new();
+
+    for (layer_idx, layer) in layers.iter_mut().enumerate() {
+        layer.seek(SeekFrom::Start(0))?;
+        let mut archive = tar::Archive::new(layer);
+        for (position, entry_result) in archive.entries()?.enumerate() {
             let entry = entry_result?;
-            let header = entry.header();
-            let (name, _) = extract_names(header, options)?;
-            let normalized = name.trim_end_matches('/').to_string();
+            let (name, link_name) = extract_names(&entry, options);
+            let id = (layer_idx, position);
 
             if let Some((dir, file)) = split_dir_file(&name) {
                 if file == OPAQUE_WHITEOUT {
-                    let dir_key = dir.trim_end_matches('/').to_string();
-                    opaque_dirs.entry(dir_key).or_insert(layer_idx);
+                    merge.hidden.mark(clean_path(dir), 0, layer_idx);
                     continue;
                 }
-                if let Some(stripped) = file.strip_prefix(WHITEOUT_PREFIX) {
-                    let target = if dir.is_empty() {
-                        stripped.to_string()
-                    } else {
-                        format!("{}{}", dir, stripped)
-                    };
-                    let target = target.trim_end_matches('/').to_string();
-                    deleted.insert(target);
+                if let Some(target) = file.strip_prefix(WHITEOUT_PREFIX) {
+                    if matches!(target, "" | "." | "..") {
+                        return Err(invalid(format!("layer {layer_idx}: whiteout {name} names no entry")));
+                    }
+                    merge.hidden.mark(clean_path(&format!("{dir}{target}")), layer_idx, layer_idx);
                     continue;
                 }
             }
 
-            // First insert wins (= highest layer, since we scan top-down).
-            owner.entry(normalized).or_insert(layer_idx);
-        }
-    }
-
-    // Apply opaque whiteouts: any path owned by a layer below the opaque
-    // layer and under the opaque directory gets deleted.
-    let owned_paths: Vec<(String, usize)> = owner
-        .iter()
-        .map(|(k, &v)| (k.clone(), v))
-        .collect();
-    for (path, owning_layer) in owned_paths {
-        for (opaque_dir, &opaque_layer) in &opaque_dirs {
-            if owning_layer < opaque_layer && is_child_of(&path, opaque_dir) {
-                deleted.insert(path.clone());
-                break;
+            let entry_type = entry.header().entry_type();
+            if !is_node(entry_type) {
+                continue;
             }
+            let path = clean_path(&name);
+            let is_dir = entry_type == tar::EntryType::Directory;
+            if path.is_empty() && !is_dir {
+                return Err(invalid(format!("layer {layer_idx}: {name} replaces the root directory")));
+            }
+            if entry_type == tar::EntryType::Link {
+                let target = clean_path(&link_name);
+                // The target as it stands at this layer: `hidden` holds only the layers up to here.
+                let Some((_, content, at)) =
+                    files.get(&target).filter(|(put, ..)| merge.hidden.visible(*put, &target)).cloned()
+                else {
+                    return Err(invalid(format!("layer {layer_idx}: hardlink {path} -> {target}: no such file")));
+                };
+                links.push((id, path.clone(), content, at.clone()));
+                files.insert(path.clone(), (layer_idx, content, at));
+            } else if is_dir {
+                files.remove(&path);
+            } else {
+                files.insert(path.clone(), (layer_idx, id, path.clone()));
+            }
+            merge.hidden.mark(path, layer_idx, if is_dir { 0 } else { layer_idx });
         }
     }
 
-    Ok(LayerMerge { owner, deleted })
+    // Now that every layer is known: what does each surviving hardlink link to?
+    for (id, path, content, at) in links {
+        if !merge.hidden.visible(id.0, &path) {
+            continue;
+        }
+        let to = if let Some(moved) = merge.moved.get(&content) {
+            Some(moved.clone())
+        } else if merge.hidden.visible(content.0, &at) && files.get(&at).is_some_and(|f| f.1 == content) {
+            Some(at)
+        } else {
+            merge.moved.insert(content, path);
+            None
+        };
+        merge.links.insert(id, to);
+    }
+    Ok(merge)
 }
 
-/// Check if `path` is a direct or nested child of `dir`.
-fn is_child_of(path: &str, dir: &str) -> bool {
-    path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/')
-}
-
-/// Write entries from a single layer, skipping those owned by other layers or deleted.
+/// Write one layer's share of the merged image.
 fn write_layer_entries<R: Read, S: FsSink>(
     fs: &mut S,
     layer: R,
@@ -516,29 +558,31 @@ fn write_layer_entries<R: Read, S: FsSink>(
     options: &ConvertOptions,
 ) -> io::Result<()> {
     let mut archive = tar::Archive::new(layer);
-    for entry_result in archive.entries()? {
+    for (position, entry_result) in archive.entries()?.enumerate() {
         let mut entry = entry_result?;
-        let (name, link_name) = extract_names(entry.header(), options)?;
-        let normalized = name.trim_end_matches('/').to_string();
+        let (name, mut link_name) = extract_names(&entry, options);
+        let entry_type = entry.header().entry_type();
 
-        // Skip whiteout entries — they're control markers, not real files.
-        if is_whiteout(&name) {
+        // Whiteouts are control markers, not files.
+        if is_whiteout(&name) || !is_node(entry_type) {
             continue;
         }
 
-        // Skip if deleted by a whiteout from a higher layer.
-        if merge.deleted.contains(&normalized) {
+        let id = (layer_idx, position);
+        let mut path = clean_path(&name);
+        if let Some(moved) = merge.moved.get(&id) {
+            path.clone_from(moved);
+        } else if !merge.hidden.visible(layer_idx, &path) {
             continue;
-        }
-
-        // Skip if a different (higher) layer owns this path.
-        if let Some(&owning_layer) = merge.owner.get(&normalized)
-            && owning_layer != layer_idx {
+        } else if entry_type == tar::EntryType::Link {
+            let Some(Some(target)) = merge.links.get(&id) else {
                 continue;
-            }
+            };
+            link_name.clone_from(target);
+        }
 
-        fs.make_parents(&name)?;
-        write_tar_entry_with_pax(fs, &mut entry, &name, &link_name)?;
+        fs.make_parents(&path)?;
+        write_tar_entry_with_pax(fs, &mut entry, &path, &link_name)?;
     }
     Ok(())
 }
@@ -968,14 +1012,15 @@ mod tests {
             h.set_size(data.len() as u64);
             h.set_mode(if kind == T::Directory { 0o755 } else { 0o644 });
             // Raw name bytes: `set_path` would rewrite the `./` and `/` spellings under test.
-            if path.len() <= 100 {
+            let links = matches!(kind, T::Link | T::Symlink);
+            if path.len() <= 100 && (!links || arg.len() <= 100) {
                 h.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
-                if matches!(kind, T::Link | T::Symlink) {
+                if links {
                     h.set_link_name_literal(arg).unwrap();
                 }
                 h.set_cksum();
                 b.append(&h, data).unwrap();
-            } else if matches!(kind, T::Link | T::Symlink) {
+            } else if links {
                 b.append_link(&mut h, path, arg).unwrap();
             } else {
                 b.append_data(&mut h, path, data).unwrap();
@@ -1168,6 +1213,7 @@ mod tests {
         let mut h = tar::Header::new_ustar();
         h.set_entry_type(F);
         h.set_size(1);
+        h.set_mode(0o644);
         b.append_data(&mut h, "truncated", &b"x"[..]).unwrap();
         assert_eq!(try_merge(vec![b.into_inner().unwrap()]).unwrap(), want(&[(&name, "f:x")]));
     }
@@ -1321,7 +1367,9 @@ mod tests {
                 let target = files[rng.below(files.len())].clone();
                 let p = path(rng);
                 // A link over its own target, or one that turns the target or a parent of it into something else, is not a layer.
-                if p == target || under(&target, &p) || under(&p, &target) || l.entries.contains_key(&p) || l.links.iter().any(|(q, _)| *q == p || under(q, &p) || under(&p, q)) {
+                let taken = l.entries.keys().any(|q| *q == p || under(q, &p))
+                    || l.links.iter().any(|(q, t)| *q == p || under(q, &p) || under(&p, q) || under(&p, t));
+                if taken || p == target || under(&target, &p) || under(&p, &target) {
                     continue;
                 }
                 for (i, _) in p.match_indices('/') {
