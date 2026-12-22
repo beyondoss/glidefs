@@ -82,6 +82,11 @@ pub fn set_wall_skew(proc: Proc, skew: std::time::Duration, ahead: bool) {
     sched::set_skew(proc, skew, ahead);
 }
 
+/// The machine `node` (the processes `node * 1000 ..`) lost power: from now its processes read another boot id.
+pub fn reboot(node: u32) {
+    hooks_fs::reboot(node);
+}
+
 /// A number from the run's seed.
 pub fn random() -> u64 {
     sched::random()

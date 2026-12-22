@@ -253,6 +253,9 @@ impl Node {
         if !procs.is_empty() {
             self.link.proc_died();
         }
+        if disk != DiskLeft::Whole {
+            simos::reboot(u32::from(self.id));
+        }
         match disk {
             DiskLeft::Whole => {}
             DiskLeft::SyncedAtLeast => self.disk.power_loss(),

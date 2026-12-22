@@ -201,9 +201,26 @@ macro_rules! entries {
 
 entries!(readdir readdir64);
 
+/// Power losses per machine.
+static BOOTS: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(crate) fn reboot(node: u32) {
+    *BOOTS.lock().expect("no thread dies holding the boot counts").entry(node).or_default() += 1;
+}
+
+/// The kernel's boot id is the machine's, not this host's: it survives a killed process and changes with a power loss.
+fn boot_id(node: u32) -> c_int {
+    let boots = BOOTS.lock().expect("no thread dies holding the boot counts").get(&node).copied().unwrap_or(0);
+    let id = format!("{node:08}-0000-0000-0000-{boots:012}\n");
+    let fd = sys(libc::SYS_memfd_create, [c"boot_id".as_ptr() as i64, 0, 0, 0, 0, 0]) as c_int;
+    let n = sys(libc::SYS_pwrite64, [i64::from(fd), id.as_ptr() as i64, id.len() as i64, 0, 0, 0]);
+    assert!(fd >= 0 && n == id.len() as i64, "a memfd holds the boot id");
+    fd
+}
+
 fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
     // SAFETY: the caller's C string, as libc's contract.
-    if unsafe { of_the_machine(path) } {
+    if unsafe { of_the_machine(path) && CStr::from_ptr(path) != c"/proc/sys/kernel/random/boot_id" } {
         set_errno(libc::ENOENT);
         return -1;
     }
@@ -211,6 +228,9 @@ fn open_at(dirfd: c_int, path: *const c_char, flags: c_int, mode: mode_t) -> c_i
     // SAFETY: the caller's C string, as libc's contract.
     let name = unsafe { CStr::from_ptr(path) };
     let r = enter(|c| {
+        if name == c"/proc/sys/kernel/random/boot_id" {
+            return boot_id(c.proc().0 / 1000);
+        }
         if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 && parent(dirfd, name).is_some() {
             c.preempt(Event::Open, flags as u64);
         }
