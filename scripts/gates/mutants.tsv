@@ -162,6 +162,7 @@ mut_delete_one_owner	-	kernels	-
 mut_delete_pending	y	kernels+models:a_spilled_commit_names_its_m_first_and_loses_no_pack	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
 mut_delete_without_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
+mut_detach_forgets_withheld	y	kernels	-
 mut_detach_forgives_failed_close	claimed	kernels	GATES-1
 mut_detach_forgives_held_cache	claimed	kernels	GATES-1
 mut_detach_ignores_the_final_sync	y	kernels	-
@@ -512,6 +513,7 @@ mut_s9_live_by_delta	claimed	glidefs:a_block_zeroed_twice_is_counted_once	GATES-
 mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-
 mut_scan_heads_last	y	kernels	-
 mut_scan_ignores_ownership	y	kernels	-
+mut_scan_reclaims_owed	y	kernels	-
 mut_scan_skips_dead	y	kernels	-
 mut_scan_unmarked_is_owned	y	kernels	-
 mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the_delete_of_a_pack_marked_dead_before_it+glidefs:a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead	-
@@ -638,3 +640,6 @@ mut_restamp_keeps_name	y	kernels+glidefs:a_rollback_named_before_the_writer_came
 mut_reopen_owes_nothing	y	kernels+glidefs:a_rollback_named_before_the_writer_came_back_is_refused	-
 mut_stop_answers_all	y	kernels+glidefs:a_stopping_daemon_answers_retry_later_on_every_route+glidefs:a_request_running_when_the_stop_begins_is_never_answered_not_found	-
 mut_stop_passes_empty_success	y	kernels	-
+mut_teardown_leaves_gate_open	y	kernels+glidefs:bug_repro_a_stop_acknowledges_no_write_after_it_cleared_the_mark	-
+mut_writes_ended_ignores_inflight	y	kernels+glidefs:a_stop_with_a_write_that_never_ends_finishes_and_keeps_the_mark	-
+mut_closed_gate_reopens	y	kernels+glidefs:a_closed_gate_is_never_reopened	-
