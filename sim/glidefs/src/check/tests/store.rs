@@ -1,7 +1,7 @@
 //! A correct volume store in memory, driven by random operations, concurrent and crashing: every history of it must pass. Each [`Bug`] breaks one
 //! promise in it, and the judge must find that some seed shows it.
 use super::H;
-use crate::check::judge;
+use super::judge;
 use crate::history::{Answer, DiskLeft, Page};
 use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
 use std::collections::BTreeMap;
