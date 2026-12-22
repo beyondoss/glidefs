@@ -10,7 +10,7 @@ mod world;
 use check::Violation;
 use clap::{Args, Parser, Subcommand};
 use history::{Answer, Boot, DiskLeft, Event, Page, What};
-use plan::{Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Source, StepId, Store, Vol};
+use plan::{Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Source, Stale, StepId, Store, Vol};
 use runner::{Msg, Outcome, Runner};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -435,6 +435,8 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             What::Skipped { step } => {
                 let (vol, what) = match act(*step) {
                     Some(Act::Guest(v, io)) => (Some(*v), io_text(*step, *io)),
+                    Some(Act::Stale(v, Stale::Io(io))) => (Some(*v), format!("stale {}", io_text(*step, *io))),
+                    Some(Act::Stale(v, op)) => (Some(*v), format!("stale {op:?}").to_lowercase()),
                     Some(Act::Control(v, op)) => (Some(*v), control_text(*op)),
                     Some(Act::Gc { .. }) => (None, "gc".into()),
                     Some(Act::Chaos(f)) => (None, fault_text(*f, plan.nodes)),

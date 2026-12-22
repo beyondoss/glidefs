@@ -121,7 +121,7 @@ fn down_loses_requests_until_healed() {
         link.set(Some(LinkFault::Down));
         let sent = simos::now();
         assert!(matches!(heads.create("h/k", "v".into()).await, Err(Failure::Ambiguous(_))));
-        assert!(simos::now() - sent >= request_timeout(), "only the timeout ends the wait");
+        assert!(simos::now() - sent >= HEAD_WRITE_TIMEOUT, "only the timeout ends the wait");
         assert_eq!(cloud.truth().1.get("h/k").await.unwrap(), None);
         cloud.heal();
         assert!(matches!(heads.create("h/k", "v".into()).await, Ok(Created::Created(_))));
@@ -178,10 +178,10 @@ fn a_slow_link_delays_and_answers() {
     story("a_slow_link_delays_and_answers", 0..1, async |cloud| {
         let link = cloud.link(0);
         let heads = link.metastore().await;
-        link.set(Some(LinkFault::Slow { ms: 20_000 }));
+        link.set(Some(LinkFault::Slow { ms: 8_000 }));
         let sent = simos::now();
         assert_eq!(heads.get("h/k").await.unwrap(), None);
-        assert!(simos::now() - sent >= Duration::from_secs(20));
+        assert!(simos::now() - sent >= Duration::from_secs(8));
         "ok".into()
     });
 }

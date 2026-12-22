@@ -208,7 +208,7 @@ fn fixes_its_layout() -> Result<String, String> {
         let mut command = Command::new(me);
         command.args(["--child", "addresses", "0", "random:2", "-"]);
         // SAFETY: `personality` is async-signal-safe.
-        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || Ok(drop(libc::personality(0)))) };
+        unsafe { std::os::unix::process::CommandExt::pre_exec(&mut command, || { let _ = libc::personality(0); Ok(()) }) };
         let o = command.output().expect("spawn");
         if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(describe(&o)) }
     };
