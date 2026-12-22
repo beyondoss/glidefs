@@ -2,7 +2,7 @@
 //! off, stopped or full, and the last to end heals.
 use super::World;
 use crate::history::{DiskLeft, What};
-use crate::plan::{Fault, LinkFault, NodeId, StepId, Store};
+use crate::plan::{Fault, LinkFault, NodeId, READS_FAIL, StepId, Store};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -39,7 +39,18 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
             record();
             node.fail_syncs(u32::from(n));
         }
-        Fault::Stop { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => world.history.push(What::NotSimulated { step }),
+        Fault::Stop { .. } => world.history.push(What::NotSimulated { step }),
+        Fault::FailReads { node: id, n: count } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.fail_reads(u32::from(count));
+            world.later(READS_FAIL.as_millis().try_into().expect("seconds"), move |_| n.end_failing_reads());
+        }
+        Fault::FlipBits { node: id, n: count } => {
+            let Some(n) = node(id) else { return skipped() };
+            record();
+            n.flip_bits(u32::from(count));
+        }
         Fault::ClockSkew { node: id, ms } => {
             let Some(n) = node(id) else { return skipped() };
             record();

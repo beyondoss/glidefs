@@ -40,6 +40,9 @@
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
+//! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
+//! | damage: the same, and `cache_lost`, for a volume ever sent to that disk (and its forks) | `FlipBits` | the disk replaced, never otherwise |
+//! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
 //! | a claim is left (`detaching`, guest EIO) | a claiming call that answered 500, or nothing in time | an Ok claiming call on that node; its `Down` |
 //! | a resize still runs (`resizing`, guest EIO) | a resize not answered in time | the same, or `Settled` |
 //! | head `Creating` | a create that may have happened | an Ok create, attach or purge; for the create's own retry also `Settled` |
@@ -55,11 +58,14 @@
 //! (`block/write_cache/flush.rs`, `WriteCache::flush`; blocks a failed sync stranded are retried by the next pack flush). A sync may be any
 //! volume's or a background one, so the excuse covers the node's disk, and never a timeout.
 //!
+//! A damaged or unreadable disk excuses an error, never silence: the deadlines stand. A flipped bit in bytes nobody else has is a loss that lasts,
+//! so its excuse outlives `Settled`: such a volume may be refused for good on that disk. It is not excused anywhere else.
+//!
 //! Clock skew excuses nothing. A `Slow` link shorter than a head write's 10 s bound (`metastore/objects.rs`, `HEAD_WRITE_TIMEOUT`) costs only
 //! its own time.
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Request, Token, What};
-use crate::plan::{Control, Fault, Io, LinkFault, NodeId, RECOVERY, Source, StepId, VOLUME_PAGES, Vol};
+use crate::plan::{Control, Fault, Io, LinkFault, NodeId, READS_FAIL, RECOVERY, Source, StepId, VOLUME_PAGES, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -82,6 +88,10 @@ pub struct Progress {
     sick: Spans,
     /// When a node's disk may still have a sync to fail. An open span ends at `Duration::MAX` until an event closes it.
     failing: Spans,
+    /// When a node's disk may fail a read.
+    unreadable: Spans,
+    /// The volumes whose files on a node's disk may have a flipped bit, until that disk is replaced.
+    damaged: BTreeSet<(NodeId, Vol)>,
     calls: BTreeMap<(StepId, u32), Call>,
     ios: BTreeMap<StepId, Guest>,
     vols: BTreeMap<Vol, State>,
@@ -220,7 +230,12 @@ impl Progress {
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
             Fault::Handoff { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => return self.failing.entry(node).or_default().push((at, Duration::MAX)),
-            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => return,
+            Fault::FailReads { node, .. } => return self.unreadable.entry(node).or_default().push((at, at + READS_FAIL + RECOVERY)),
+            Fault::FlipBits { node, .. } => {
+                let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&node));
+                return self.damaged.extend(there.map(|(&vol, _)| (node, vol)));
+            }
+            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } => return,
         };
         self.sick.entry(node).or_default().push((at, at + lasts));
     }
@@ -244,6 +259,12 @@ impl Progress {
         // `disk.rs`: a cut or a new disk has no sync left to fail; a killed process leaves them.
         if disk != DiskLeft::Whole {
             self.synced(boot.node, at, at);
+            for (_, to) in self.unreadable.entry(boot.node).or_default() {
+                *to = (*to).min(at);
+            }
+        }
+        if disk == DiskLeft::Nothing {
+            self.damaged.retain(|&(node, _)| node != boot.node);
         }
         self.ios.retain(|_, g| g.on != boot);
         for c in self.calls.values().filter(|c| c.on == boot) {
@@ -267,6 +288,11 @@ impl Progress {
     }
 
     fn control(&mut self, step: StepId, call: u32, c: Call) {
+        if let Control::Fork { from: Source::Volume(s) | Source::Snapshot(s, _), .. } = c.op
+            && self.damaged.contains(&(c.on.node, s))
+        {
+            self.damaged.insert((c.on.node, c.vol));
+        }
         let v = self.vols.entry(c.vol).or_default();
         if attaches(c.request) {
             let sent = v.sent.entry(c.on.node).or_default();
@@ -281,6 +307,11 @@ impl Progress {
         }
         v.moves += u32::from(moves(c.request));
         self.calls.insert((step, call), c);
+    }
+
+    /// Whether the disk could have caused an error: a read that failed, or a flipped bit in a file of one of `vols`.
+    fn rotten(&self, node: NodeId, from: Duration, to: Duration, mut vols: impl Iterator<Item = Vol>) -> bool {
+        !clear(&self.unreadable, node, from, to) || vols.any(|vol| self.damaged.contains(&(node, vol)))
     }
 
     /// What a call's answer leaves of the volume.
@@ -454,8 +485,15 @@ impl Progress {
             }
             return Ok(());
         }
-        let well = |syncs| self.well(c.on.node, c.at, at, syncs);
+        // A fork reads its source's files, and leaves what was damaged in them in its own.
+        let source = match c.op {
+            Control::Fork { from: Source::Volume(s) | Source::Snapshot(s, _), .. } => Some(s),
+            _ => None,
+        };
+        let rotten = self.rotten(c.on.node, c.at, at, [Some(c.vol), source].into_iter().flatten());
+        let well = |syncs| !rotten && self.well(c.on.node, c.at, at, syncs);
         match answer {
+            Answer::Refused { code, .. } if code == "cache_lost" && self.damaged.contains(&(c.on.node, c.vol)) => Ok(()),
             Answer::Refused { status, code } if !self.allowed(c, *status, code) => {
                 // A volume a start could not recover answers this to any request.
                 let healthy = well(syncs(c.request) || code == "recovery_failed");
@@ -489,7 +527,7 @@ impl Progress {
             Io::Flush => false,
         };
         let synced = matches!(g.io, Io::Flush | Io::Write { fua: true, .. });
-        if superseded || moved || past_end || !self.well(node, g.at, at, synced) {
+        if superseded || moved || past_end || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
             return Ok(());
         }
         broken("unexplained_error", format!("{what}: {e} on a healthy node"))
@@ -536,6 +574,7 @@ impl Rule for Progress {
                 self.settled = true;
                 self.sick.clear();
                 self.failing.clear();
+                self.unreadable.clear();
                 self.vols.values_mut().for_each(|v| v.resizing.clear());
             }
             What::Control { step, call, vol, on, op, request, token } => {
@@ -583,7 +622,8 @@ impl Rule for Progress {
             }
         }
         for (vol, v) in &self.vols {
-            if self.settled && v.live && !v.refused_after_settle && !(v.wrote && v.flushed && v.read) {
+            let rotten = self.damaged.iter().any(|&(node, of)| of == *vol && (v.may_hold.contains(&node) || v.mark.contains(&node)));
+            if self.settled && v.live && !v.refused_after_settle && !rotten && !(v.wrote && v.flushed && v.read) {
                 let text = format!("volume {vol} after settle: written {}, flushed {}, read {}", v.wrote, v.flushed, v.read);
                 return broken("stuck_after_settle", text);
             }
@@ -662,6 +702,43 @@ mod tests {
 
     fn settle(h: &mut H) {
         h.push(What::Settled).io(N0, W, Answer::Ok).io(N0, Io::Flush, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+    }
+
+    #[test]
+    fn a_disk_that_fails_reads_excuses_errors_for_a_while() {
+        let after = |secs| {
+            let mut h = made();
+            h.fault(Fault::FailReads { node: 0, n: 1 }).wait(secs).io(N0, R, Answer::IoError("Io".into()));
+            h.judge()
+        };
+        assert_eq!(after(80), None);
+        assert_eq!(after(100).as_deref(), Some("unexplained_error"));
+        let mut h = made();
+        h.fault(Fault::FailReads { node: 0, n: 1 }).io(N0, W, Answer::TimedOut);
+        assert_eq!(h.judge().as_deref(), Some("no_answer"), "an error, never silence");
+    }
+
+    #[test]
+    fn damage_excuses_what_was_on_the_disk_until_the_disk_is_replaced() {
+        let flipped = || {
+            let mut h = made();
+            h.fault(Fault::FlipBits { node: 0, n: 1 }).wait(3600);
+            h
+        };
+        let eio = || Answer::IoError("Io".into());
+        let mut h = flipped();
+        h.push(What::Settled).io(N0, W, eio());
+        h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).refused(409, "cache_lost");
+        assert_eq!(h.judge(), None, "for good");
+        let mut h = flipped();
+        h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).refused(500, "unnamed");
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "a volume made since");
+        let mut h = flipped();
+        h.call(N0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, Request::Create, 1).refused(500, "unnamed");
+        assert_eq!(h.judge(), None, "a fork reads the damaged files");
+        let mut h = flipped();
+        h.push(What::Down { boot: N0, disk: DiskLeft::Nothing }).io(N0, W, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "a new disk");
     }
 
     const LINK_DOWN: Fault = Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Down, for_ms: 100 };
