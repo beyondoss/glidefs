@@ -14,10 +14,10 @@
 //! # Concurrency Model
 //!
 //! Uses O_APPEND for lock-free concurrent appends. The kernel's inode rwsem
-//! serializes all `write()` calls on the fd, guaranteeing no interleaving of
-//! bytes between concurrent writers. An `RwLock<()>` provides mutual exclusion
-//! between appends (read guard) and truncation (write guard) — truncation is
-//! rare (~5s).
+//! serializes all `write()` calls on the fd. A `Mutex` is held over every write
+//! and every emptying of the file: the kernel already runs the writes one at a
+//! time, and a write that ends short must be cut off before any other lands
+//! behind it (`durability::wal_partial_bytes`).
 
 use crate::block::local_sync::{LocalSync, SyncOf};
 use crate::block::write_cache::CacheError;
@@ -30,7 +30,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use glidefs_kernels::wal_lock::{self, Hold, Mode, Slot};
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 
 /// Both slots must refer to their current directory entries, including
 /// when an opener was descheduled between open(2) and flock(2) during a
@@ -287,8 +287,9 @@ pub struct Wal {
     /// The O_APPEND descriptor every append goes through.
     file: File,
     _owner: LockFd,
-    /// RwLock: read = append (concurrent), write = truncate (exclusive).
-    guard: RwLock<()>,
+    /// Held over every write of records and every emptying of the file. `true`: the file is not known to end on a record boundary (nothing
+    /// was appended through this open yet, or the last write failed), so the next write first cuts what is past the last whole record.
+    guard: Mutex<bool>,
     /// The highest `trusted_below` this open appended since the WAL was last emptied (reset under the write guard, with the markers it empties).
     marker_below: std::sync::atomic::AtomicU64,
     /// Names this open: the records it appends carry it, so counters of different opens are never compared.
@@ -347,7 +348,7 @@ impl Wal {
             fail_appends: std::sync::atomic::AtomicBool::new(false),
             marker_below: std::sync::atomic::AtomicU64::new(0),
             _owner: owner,
-            guard: RwLock::new(()),
+            guard: Mutex::new(true),
             session: {
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -369,18 +370,21 @@ impl Wal {
         Self::header_slot_with(file.metadata()?.len(), |buf| file.read_exact_at(buf, 0))
     }
 
-    /// `header_slot` over a length and a reader of the first bytes.
-    fn header_slot_with(len: u64, read_header: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<RecordSlot> {
-        let mut header = [0u8; WAL_HEADER_BYTES];
-        let held = len.min(WAL_HEADER_BYTES as u64);
+    /// `header_slot` over a length and a reader of the first bytes. A header of zeros is one a crash left unwritten only when the whole first
+    /// sector is zeros: the header is written before any record and shares its sector (E-sector-atomic). Records behind zeros are another
+    /// format (a previous release's WAL whose first record is block 0), which is not overwritten with a header.
+    fn header_slot_with(len: u64, read_first: impl FnOnce(&mut [u8]) -> io::Result<()>) -> io::Result<RecordSlot> {
+        let mut sector = [0u8; 512];
+        let held = len.min(sector.len() as u64);
         if held > 0 {
-            let read = read_header(&mut header[..held as usize]);
+            let read = read_first(&mut sector[..held as usize]);
             if cfg!(feature = "mut_wal_header_read_error_is_unwritten") && read.is_err() {
                 return Ok(RecordSlot::Unwritten);
             }
             read?;
         }
-        Ok(slot_verdict(held, WAL_HEADER_BYTES as u64, header == [0; WAL_HEADER_BYTES], header == WAL_HEADER))
+        let zero = sector.iter().all(|&b| b == 0);
+        Ok(slot_verdict(held.min(WAL_HEADER_BYTES as u64), WAL_HEADER_BYTES as u64, zero, sector[..WAL_HEADER_BYTES] == WAL_HEADER))
     }
 
     /// Empty the WAL (under the write guard): the header stays.
@@ -395,9 +399,7 @@ impl Wal {
 
     /// Append a pre-serialized batch of WAL entries to the log.
     ///
-    /// Takes a read guard (concurrent with other appends, exclusive with
-    /// truncation). Issues a single `write()` syscall — atomic under
-    /// O_APPEND because the kernel holds the inode rwsem for the duration.
+    /// Takes the guard and issues a single `write()` syscall.
     ///
     /// The `buf` should contain one or more entries serialized via
     /// `serialize_entry()`.
@@ -415,28 +417,50 @@ impl Wal {
         if self.fail_appends.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::other("injected WAL append failure"));
         }
-        let _guard = self.guard.read();
-        self.write_sealed_locked(buf)
+        let mut unproven = self.guard.lock();
+        self.write_sealed_locked(&mut unproven, buf)
     }
 
-    /// Seal and write whole records, under the read guard the caller holds.
-    fn write_sealed_locked(&self, buf: &mut [u8]) -> io::Result<()> {
+    /// Cut what is past the last whole record, under the guard. An append that ended short leaves a part of a record; anything written behind
+    /// it is off the record grid and replays as damage.
+    fn cut_partial_locked(&self) -> io::Result<()> {
+        let len = self.len()?;
+        let partial = glidefs_kernels::durability::wal_partial_bytes(len, WAL_HEADER_BYTES as u64, WAL_RECORD_BYTES as u64);
+        if partial == 0 {
+            return Ok(());
+        }
+        let to = libc::off_t::try_from(len - partial).map_err(io::Error::other)?;
+        // SAFETY: `fd` is a valid open descriptor; appends are excluded by the caller's guard.
+        if unsafe { libc::ftruncate(self.fd(), to) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        tracing::warn!(partial, "cut a partial record off the end of the WAL: an earlier append ended short");
+        Ok(())
+    }
+
+    /// Seal and write whole records, under the guard the caller holds (`unproven` is what it guards).
+    ///
+    /// Linux copies a write to a regular file page by page: a full disk, a quota or a fatal signal between two pages ends it short, and the
+    /// file keeps the bytes that landed. No record is acknowledged behind them: this append fails, and the next one cuts them off first. A
+    /// process that dies instead leaves them at the file's end, where replay reads a torn tail; a successor taking the file over cuts them
+    /// before its first append.
+    fn write_sealed_locked(&self, unproven: &mut bool, buf: &mut [u8]) -> io::Result<()> {
         debug_assert_eq!(buf.len() % WAL_RECORD_BYTES, 0, "a batch is whole records");
-        // Sampled under the read guard: `sync` counts itself as begun under the write guard, so no sync begins between this sample and the
-        // write below.
+        // Sampled under the guard: `sync` counts itself as begun under it, so no sync begins between this sample and the write below.
         let started = self.syncs_started.load(std::sync::atomic::Ordering::Acquire);
         let done = self.syncs_done.load(std::sync::atomic::Ordering::Acquire);
         for rec in buf.chunks_exact_mut(WAL_RECORD_BYTES) {
             seal_record(rec, self.session, started, done);
         }
 
-        // O_APPEND write: single syscall, no retry loop.
-        // Short writes cannot be retried with O_APPEND because each write()
-        // atomically seeks to EOF — a retry would append at the new EOF,
-        // leaving a gap of partial data. For regular files, write() of
-        // small buffers (< page size) should never short-write.
+        if *unproven {
+            self.cut_partial_locked()?;
+        }
+        // Until this write is seen to have ended whole.
+        *unproven = true;
+        // O_APPEND write: single syscall, no retry loop (a retry would append behind the partial bytes).
         // SAFETY: `self.fd` is a valid open O_APPEND descriptor owned by
-        // `Wal` for its entire lifetime (closed only in `Drop`). The read
+        // `Wal` for its entire lifetime (closed only in `Drop`). The
         // guard the caller holds excludes concurrent `truncate`. `buf`/`buf.len()`
         // describe a live, initialized slice; the kernel only reads from it.
         let written =
@@ -452,23 +476,24 @@ impl Wal {
                 written
             )));
         }
+        *unproven = false;
 
         Ok(())
     }
 
     /// Append a FLUSH's marker: every record with a sequence below `next_seq` had its data written before the data sync this FLUSH has just
-    /// completed, so recovery may trust those records (`durability::replay_action`). `durability::flush_marker` decides under the read guard
+    /// completed, so recovery may trust those records (`durability::replay_action`). `durability::flush_marker` decides under the guard
     /// (an emptying of the WAL cannot fall between the decision and the append) and appends nothing when an earlier marker already covers it.
     /// Call it after the data syncs, before [`sync`](Self::sync).
     pub fn append_marker(&self, next_seq: u64) -> io::Result<()> {
         use glidefs_kernels::durability::flush_marker;
-        let _guard = self.guard.read();
+        let mut unproven = self.guard.lock();
         let Some(below) = flush_marker(next_seq, self.marker_below.load(std::sync::atomic::Ordering::Acquire)) else {
             return Ok(());
         };
         let mut rec = Vec::with_capacity(WAL_RECORD_BYTES);
         serialize_entry(&mut rec, MARKER_BLOCK, below);
-        self.write_sealed_locked(&mut rec)?;
+        self.write_sealed_locked(&mut unproven, &mut rec)?;
         self.marker_below.fetch_max(below, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
@@ -480,7 +505,7 @@ impl Wal {
     pub fn sync(&self, door: &LocalSync) -> io::Result<()> {
         {
             // Counted as begun before the fdatasync, under the write guard: see `syncs_started`.
-            let _guard = self.guard.write();
+            let _guard = self.guard.lock();
             self.syncs_started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         // SAFETY: `self.fd` is a valid open descriptor owned by `Wal` for its
@@ -527,7 +552,7 @@ impl Wal {
     /// Takes an exclusive write guard, blocking all concurrent appends.
     /// This is called by the checkpoint path (~every 5 seconds).
     pub fn truncate(&self) -> io::Result<()> {
-        let _guard = self.guard.write();
+        let _guard = self.guard.lock();
 
         self.reset_locked()
     }
@@ -540,7 +565,7 @@ impl Wal {
     /// is ordered after this truncate, and one that already appended makes
     /// the predicate see a newer sequence.
     pub fn truncate_if(&self, still_covered: impl FnOnce() -> bool) -> io::Result<bool> {
-        let _guard = self.guard.write();
+        let _guard = self.guard.lock();
         if !still_covered() {
             return Ok(false);
         }
@@ -557,7 +582,7 @@ impl Wal {
         f: impl FnOnce() -> io::Result<R>,
         still_ok: impl FnOnce() -> bool,
     ) -> io::Result<R> {
-        let _guard = self.guard.write();
+        let _guard = self.guard.lock();
         let r = f()?;
         if !still_ok() {
             return Ok(r);
@@ -789,7 +814,13 @@ mod tests {
     /// Every bit of the header is checked, and what a crash leaves of it (a prefix, zeros) is not damage.
     #[test]
     fn a_header_with_any_bit_flipped_is_damaged_and_a_torn_one_is_not() {
-        let slot = |len: u64, bytes: [u8; 8]| Wal::header_slot_with(len, |b: &mut [u8]| { b.copy_from_slice(&bytes[..b.len()]); Ok(()) }).unwrap();
+        let slot = |len: u64, bytes: [u8; 8]| {
+            Wal::header_slot_with(len, |b: &mut [u8]| {
+                b.iter_mut().zip(bytes).for_each(|(to, from)| *to = from);
+                Ok(())
+            })
+            .unwrap()
+        };
         assert_eq!(slot(8, WAL_HEADER), RecordSlot::Value);
         for bit in 0..64 {
             let mut bad = WAL_HEADER;

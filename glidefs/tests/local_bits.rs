@@ -192,6 +192,28 @@ async fn a_flipped_last_wal_record_is_refused_after_a_restart() {
     an_open_over_a_flipped("wal", -20).await;
 }
 
+/// A previous release's records have no checksum: an 8-byte rotation boundary, and a WAL with no header whose first record is block 0
+/// (`[block u64][sequence u64][crc u32]`). Neither is a record a crash left unwritten.
+#[tokio::test]
+async fn an_older_releases_files_are_damaged() {
+    let mut v1_wal = vec![0u8; 8];
+    v1_wal.extend_from_slice(&7u64.to_le_bytes());
+    v1_wal.extend_from_slice(&[0x5a; 4]);
+    for (file, old) in [("v.rotation", 9u64.to_le_bytes().to_vec()), ("v.wal", v1_wal)] {
+        let dir = TempDir::new().unwrap();
+        drop(WriteCache::<Initializing>::open(cache_config(&dir)).unwrap().finish_recovery().await.unwrap());
+        std::fs::write(dir.path().join(file), &old).unwrap();
+        if file == "v.rotation" {
+            // The boundary is read by the recovery of a flush that did not finish.
+            std::fs::write(dir.path().join("v.flushing"), []).unwrap();
+        }
+        let opened = WriteCache::<Initializing>::open(cache_config(&dir));
+        let err = opened.err().unwrap_or_else(|| panic!("the cache opened over an older release's {file}"));
+        assert!(err.to_string().starts_with("local_file_damaged:"), "{err}");
+        assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), old, "{file} was overwritten");
+    }
+}
+
 #[tokio::test]
 async fn a_flipped_boot_record_is_refused() {
     an_open_over_a_flipped("boot", 3).await;

@@ -19,6 +19,9 @@
 //! `mut_damaged_slot_unwritten` (a damaged record is taken for one never written: `local_bits::a_flipped_boot_record_is_refused`),
 //! `mut_damaged_dir_dropped_under_mark` (a directory is dropped although the head holds a mark:
 //! `local_bits::a_flipped_token_over_an_undrained_volume_is_a_lost_cache_not_fenced`).
+//!
+//! `mut_old_record_is_unwritten` (a previous release's record is taken for one a crash left):
+//! `local_bits::an_older_releases_files_are_damaged`.
 
 use vstd::prelude::*;
 
@@ -84,6 +87,14 @@ pub fn replaced_verdict(len_ok: bool, checks: bool) -> (r: bool)
     len_ok && (checks || cfg!(feature = "mut_damaged_record_accepted"))
 }
 
+/// Whether a file is a previous release's record, `old_len` bytes of it and no checksum: damaged, never one a crash left unwritten.
+pub fn older_release(file_len: u64, old_len: u64, all_zero: bool) -> (r: bool)
+    ensures
+        r == (file_len == old_len && !all_zero),
+{
+    file_len == old_len && !all_zero && !cfg!(feature = "mut_old_record_is_unwritten")
+}
+
 /// What an open does with a directory that holds a damaged file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Damaged {
@@ -130,6 +141,13 @@ mod tests {
         assert_eq!(slot_verdict(12, 12, false, false), Slot::Damaged);
         assert_eq!((slot_verdict(11, 12, false, false), slot_verdict(12, 12, true, false)), (Slot::Unwritten, Slot::Unwritten));
         assert_eq!(slot_verdict(12, 12, false, true), Slot::Value);
+    }
+
+    /// Red under `mut_old_record_is_unwritten`: the previous release's 8-byte rotation boundary is not a torn record.
+    #[test]
+    fn an_older_releases_record_is_not_an_unwritten_one() {
+        assert!(older_release(8, 8, false));
+        assert!(!older_release(8, 8, true) && !older_release(7, 8, false) && !older_release(12, 8, false));
     }
 
     /// Red under `mut_damaged_dir_dropped_under_mark`: a directory is dropped only with no writer mark and no predecessor.

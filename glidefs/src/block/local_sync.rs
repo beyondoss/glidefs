@@ -93,6 +93,9 @@ impl LocalSync {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((false, false)),
             Err(e) => return Err(e.into()),
         };
+        if glidefs_kernels::local_record::older_release(record.len() as u64, BOOT_ID_BYTES as u64, record.iter().all(|&b| b == 0)) {
+            return Err(local_record::damaged(&self.record, "the boot record"));
+        }
         let holds = |at: u64| -> Result<bool, CacheError> {
             Ok(local_record::slot(&record, at as usize, BOOT_ID_BYTES, &self.record, "the boot record")? == Some(&boot[..]))
         };

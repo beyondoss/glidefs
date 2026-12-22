@@ -1071,7 +1071,7 @@ pub open spec fn tally_spec(t: Tally, r: Record) -> Tally {
 
 /// The verdict on one WAL record and the tally after it. `complete`: a full record was read; `crc_ok`: its CRC matched; `whole`: nothing has
 /// cut a write since the record was appended (no power was lost and no process is appending), so every complete record is as it was written:
-/// an append that a kill or a full disk stops ends short, and a failed one is the file's end (E-page-cache). `ref_started`: the
+/// an append that a kill or a full disk stops ends short, and nothing is appended behind what it left ([`wal_partial_bytes`]). `ref_started`: the
 /// `started` of the first intact record after it; `witness_done`: the highest `done` among the intact records after it that share that
 /// record's session. `mut_d5_today` is origin/main (a bad record is skipped, nothing counted); `mut_d5b_today` refuses every bad record that
 /// has a later intact record (a legitimate power loss tears unsynced records anywhere in the unsynced tail).
@@ -1111,6 +1111,33 @@ pub fn wal_record_verdict(complete: bool, crc_ok: bool, whole: bool, ref_started
         Record::Corrupt => Tally { torn_tails: t.torn_tails, corrupt: sat(t.corrupt) },
     };
     Judged { record, tally }
+}
+
+/// The bytes past the last whole record of a WAL `len` bytes long, its records `record` bytes behind a `header`: what the writer cuts off
+/// before an append when the last one did not end whole. A record appended behind them would be off the grid every replay reads.
+/// The row's text: what is cut is less than one record, and what stays ends on a record boundary.
+pub fn wal_partial_bytes(len: u64, header: u64, record: u64) -> (r: u64)
+    requires
+        record > 0,
+    ensures
+        len >= header ==> r == (len - header) % (record as int) && (len - r - header) % (record as int) == 0 && r < record && len - r >= header,
+        len < header ==> r == 0,
+{
+    if len < header {
+        return 0;
+    }
+    proof {
+        let past = (len - header) as int;
+        let m = record as int;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(past, m);
+        vstd::arithmetic::div_mod::lemma_mod_multiples_basic(past / m, m);
+        assert(m * (past / m) == (past / m) * m) by (nonlinear_arith);
+    }
+    if cfg!(feature = "mut_wal_partial_tail_kept") {
+        0
+    } else {
+        (len - header) % record
+    }
 }
 
 // ---- Why a witness means a completed sync covered the record: the counting argument, over every number of syncs
@@ -1852,6 +1879,13 @@ impl Default for GroupState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Red under `mut_wal_partial_tail_kept`: the part of a record a short append left is cut, and only that.
+    #[test]
+    fn a_partial_record_is_cut_and_whole_ones_stay() {
+        assert_eq!(wal_partial_bytes(8 + 36 * 3 + 10, 8, 36), 10);
+        assert_eq!((wal_partial_bytes(8 + 36 * 3, 8, 36), wal_partial_bytes(8, 8, 36), wal_partial_bytes(3, 8, 36)), (0, 0, 0));
+    }
 
     fn facts() -> WriteFacts {
         WriteFacts {

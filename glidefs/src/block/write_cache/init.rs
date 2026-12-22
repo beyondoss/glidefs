@@ -522,7 +522,11 @@ impl WriteCache<Initializing> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let held = crate::block::local_record::slot(&bytes, 0, 8, &path, "the rotation boundary")?;
+        const WHAT: &str = "the rotation boundary";
+        if glidefs_kernels::local_record::older_release(bytes.len() as u64, 8, bytes.iter().all(|&b| b == 0)) {
+            return Err(crate::block::local_record::damaged(&path, WHAT));
+        }
+        let held = crate::block::local_record::slot(&bytes, 0, 8, &path, WHAT)?;
         Ok(held.and_then(|b| b.first_chunk::<8>()).map(|b| u64::from_le_bytes(*b)))
     }
 
