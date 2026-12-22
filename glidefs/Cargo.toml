@@ -60,6 +60,10 @@ mut_may_name_any_tok = ["glidefs-kernels/mut_may_name_any_tok"]
 # OCI-1: `pull_image` resolves the tag again (today): the test `a_pull_uses_the_manifest_it_was_given` fails.
 mut_oci1_today = []
 mut_oci10_today = ["glidefs-kernels/mut_oci10_today"]
+# OCI-12: a pulled layer blob is accepted whatever was read of it (today): `a_blob_that_is_not_the_manifests_is_refused` fails.
+mut_oci12_today = ["glidefs-kernels/mut_oci12_today"]
+# OCI-12: a layer is decoded to the end of its first gzip member only (today): `a_layer_of_several_gzip_members_is_read_whole` fails.
+mut_oci12_one_member = []
 # OCI-9: an image-index write that fails is only logged (today): `test_a_base_whose_image_index_entry_failed_is_not_a_success_and_the_retry_registers_it` fails.
 mut_oci9_today = []
 # CT 3.12: an image-index entry whose kind is not its manifest's is accepted: `an_image_entry_of_the_wrong_kind_is_refused` fails.
