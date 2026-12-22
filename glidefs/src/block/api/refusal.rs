@@ -74,7 +74,8 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::SourceNotHeld(_) => conflict(format!("fork_source_not_held: {e}")),
         R::LineageLost { .. } => With(StatusCode::GONE, format!("lineage_lost: {e}")),
         R::PurgeRunning(_) => With(StatusCode::GONE, format!("lineage_lost: a purge of '{name}' is running")),
-        R::RetryLater(_) => RetryLater(e.to_string()),
+        R::RetryLater(_) | R::CreateNotWritten(_) => RetryLater(e.to_string()),
+        R::PromoteGaveUp(_) => RetryLater(e.to_string()),
         R::SourceNotLive(_) | R::HolderUnreadable { .. } | R::Withheld(_) => With(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
         // `refusal` answers it from the error itself (507 `ublk_capacity`).
         R::DeviceCapacity { .. } => With(StatusCode::INSUFFICIENT_STORAGE, format!("ublk_capacity: {e}")),
@@ -104,7 +105,7 @@ fn cache_answer(e: &RouterError, c: &CacheError) -> Answer {
         C::Fenced { .. } | C::Io(_) | C::NotReady | C::HandoffInProgress | C::ShuttingDown | C::OwnedCutExpired | C::CutNotCommitted
         | C::CutTombOwed { .. } | C::CutPlanProtocol | C::InvalidMetadata | C::OffsetOutOfBounds(..)
         | C::HashMismatch { .. } | C::DecompressFailed(_) | C::UnsupportedBlockSize(..) | C::FlushSkippedBlocks { .. }
-        | C::FlushStranded { .. } | C::FlushBlocked | C::MaterializationOrder | C::BlockEvicted | C::WalUnreadable { .. }
+        | C::FlushStranded { .. } | C::FlushBlocked | C::FlushStuck | C::MaterializationOrder | C::BlockEvicted | C::WalUnreadable { .. }
         | C::RotationBoundaryLost(_) | C::StaleCacheState { .. } | C::NoHead | C::NoPackSlot | C::SlotLost { .. } | C::SlotLostUnreadable(_)
         | C::VolumeManifest(_) | C::Locked(_) => failed(e),
     }
@@ -146,6 +147,14 @@ mod tests {
         assert_eq!(refusal("vol", gone).status(), StatusCode::CONFLICT);
         let one_object = RouterError::ContentStore(ContentStoreError::DeletedDuringPut("index".into()));
         assert_eq!(refusal("vol", one_object).status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// A create that wrote no head is retried by instd (503 with `Retry-After`); a 4xx would end it for good.
+    #[test]
+    fn a_create_that_wrote_no_head_is_a_passing_failure() {
+        let resp = refusal("vol", RouterError::CreateNotWritten("vol".into()));
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("Retry-After"));
     }
 
     #[test]

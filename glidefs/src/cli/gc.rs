@@ -2710,7 +2710,7 @@ enum ChunkKey {
     Claim((u32, PackId), u64),
 }
 
-/// What a key under `chunks/` is: `{chunk}/{pack}.pack`, `{chunk}/{pack}.pack.claim`, `{chunk}/{pack}.pack.{owner}.mk`.
+/// What a key under `chunks/` is: `{chunk}/{pack}.pack`, `{chunk}/{pack}.pack.claim`, `{chunk}/{pack}.pack.{owner}[.{try}].mk`.
 fn classify_chunk_key(rel: &str) -> Option<ChunkKey> {
     let (chunk, file) = rel.split_once('/')?;
     let chunk_idx = chunk.parse::<u32>().ok()?;
@@ -2814,9 +2814,10 @@ async fn markers_block(
     Ok((blocking, reclaim))
 }
 
-/// `{hex of the volume name}@{generation:x}.{lease:x}`.
+/// `{hex of the volume name}@{generation:x}.{lease:x}`, then `.{try}` (`marker_release::try_segment`; a marker from before tries has none).
 fn parse_marker_token(token: &str) -> Option<(String, u64, u64)> {
     let (hex, fence) = token.rsplit_once('@')?;
+    let fence = fence.get(..glidefs_kernels::marker_release::fence_len(fence.as_bytes()))?;
     let (g, l) = fence.split_once('.')?;
     let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
     Some((String::from_utf8(bytes).ok()?, u64::from_str_radix(g, 16).ok()?, u64::from_str_radix(l, 16).ok()?))
@@ -4002,7 +4003,7 @@ mod tests {
             &ImageDescriptor {
                 image_ref: "img:latest".into(),
                 config_digest: "sha256:cfg".into(),
-                layers: vec![keep.clone()],
+                layers: vec![crate::oci::layer_store::layer_id(&keep)],
                 layer_sizes: vec![4096],
             },
         )
@@ -4026,8 +4027,8 @@ mod tests {
         assert_eq!(stats.layers_deleted, 1);
         state.apply_delta(delta);
 
-        assert!(count(&s3, &layer_base_path(db, &keep)).await > 0, "referenced layer kept");
-        assert_eq!(count(&s3, &layer_base_path(db, &orphan)).await, 0, "orphan reaped");
+        assert!(count(&s3, &layer_base_path(db, &crate::oci::layer_store::layer_id(&keep))).await > 0, "referenced layer kept");
+        assert_eq!(count(&s3, &layer_base_path(db, &crate::oci::layer_store::layer_id(&orphan))).await, 0, "orphan reaped");
     }
 
     /// OCI-11 (`mut_oci11_today`, `mut_oci11_ignores_config`): the `oci/` blobs of an export are reclaimed when no manifest names them (a failed
@@ -4143,7 +4144,7 @@ mod tests {
         let (delta, _) =
             reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false, &CancellationToken::new()).await.unwrap();
         state.apply_delta(delta);
-        assert!(state.dead_layers.contains_key(&"cc".repeat(32)));
+        assert!(state.dead_layers.contains_key(digest_hex(&crate::oci::layer_store::layer_id(&digest))));
 
         // An image now references it → revived (dead mark cleared), never deleted.
         put_image_descriptor(
@@ -4153,7 +4154,7 @@ mod tests {
             &ImageDescriptor {
                 image_ref: "img:latest".into(),
                 config_digest: "sha256:cfg".into(),
-                layers: vec![digest.clone()],
+                layers: vec![crate::oci::layer_store::layer_id(&digest)],
                 layer_sizes: vec![8],
             },
         )
@@ -4166,7 +4167,7 @@ mod tests {
         assert_eq!(stats.live_layers, 1);
         assert_eq!(stats.layers_deleted, 0);
         assert!(
-            !state.dead_layers.contains_key(&"cc".repeat(32)),
+            !state.dead_layers.contains_key(digest_hex(&crate::oci::layer_store::layer_id(&digest))),
             "layer must be revived once referenced"
         );
     }
@@ -5300,7 +5301,7 @@ mod tests {
         // The next pass's lease token is 2^60 + 1 (the lease stands at 2^60, above any clock seed): a claim stands there already.
         const HIGH: u64 = 1 << 60;
         s3.put(&ObjectPath::from(format!("{db}/gc.layers.lease")), format!("{HIGH} 0").into()).await.unwrap();
-        let standing = ObjectPath::from(layer_claim_key(db, &orphan, HIGH + 1));
+        let standing = ObjectPath::from(layer_claim_key(db, &crate::oci::layer_store::layer_id(&orphan), HIGH + 1));
         s3.put(&standing, vec![9u8].into()).await.unwrap();
         let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false, &CancellationToken::new()).await.unwrap();
         assert_eq!((stats.layers_deleted, stats.token_collisions, stats.claims_failed), (0, 1, 1), "the layer is kept and the collision counted");
@@ -6215,7 +6216,7 @@ mod tests {
         use crate::oci::layer_store::{hold_layer_for_publish, layer_claim_key};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let layer = format!("sha256:{}", "dd".repeat(32));
-        s3.put(&ObjectPath::from(layer_claim_key("test", &layer, 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
+        s3.put(&ObjectPath::from(layer_claim_key("test", &crate::oci::layer_store::layer_id(&layer), 4)), object_store::PutPayload::from_static(b"4")).await.unwrap();
         let owner = Owner::fresh();
         assert!(hold_layer_for_publish(&s3, "test", &layer, "img", owner).await.is_err(), "the stale claim blocks the bless");
         assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
@@ -6477,7 +6478,8 @@ mod tests {
         use crate::oci::layer_store::{hold_layer_for_publish, layer_base_path, layer_claim_key, put_image_descriptor, release_layers, ImageDescriptor};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let db = "test";
-        let layer = format!("sha256:{}", "cc".repeat(32));
+        let digest = format!("sha256:{}", "cc".repeat(32));
+        let layer = crate::oci::layer_store::layer_id(&digest);
         // The layer is stored and unreferenced, its mark old: ripe at any grace.
         s3.put(&ObjectPath::from(format!("{}/m", layer_base_path(db, &layer))), object_store::PutPayload::from_static(b"x")).await.unwrap();
         let budget = AtomicUsize::new(100);
@@ -6485,7 +6487,7 @@ mod tests {
         state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
         // A bless reuses it: marker down.
         let owner = crate::oci::blob_pool::fresh_owner();
-        let release = hold_layer_for_publish(&s3, db, &layer, "img", owner).await.unwrap();
+        let release = hold_layer_for_publish(&s3, db, &digest, "img", owner).await.unwrap();
         let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false, &CancellationToken::new()).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "the bless's marker blocks the delete");
         assert!(delta.deleted_layers.is_empty());
@@ -6493,12 +6495,12 @@ mod tests {
         put_image_descriptor(&s3, db, "img", &ImageDescriptor { image_ref: "i".into(), config_digest: "c".into(), layers: vec![layer.clone()], layer_sizes: vec![1] })
             .await
             .unwrap();
-        release_layers(&s3, db, &[(layer.clone(), release)], "img").await;
+        release_layers(&s3, db, &[(digest.clone(), release)], "img").await;
         let (_, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false, &CancellationToken::new()).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "referenced");
         // A claim the collector holds: a bless that finds it retries and leaves no marker.
         s3.put(&ObjectPath::from(layer_claim_key(db, &layer, 5)), object_store::PutPayload::from_static(b"")).await.unwrap();
-        assert!(hold_layer_for_publish(&s3, db, &layer, "img2", owner).await.is_err());
+        assert!(hold_layer_for_publish(&s3, db, &digest, "img2", owner).await.is_err());
         assert!(s3.head(&ObjectPath::from(crate::oci::layer_store::layer_marker_key(db, &layer, "img2", owner))).await.is_err());
     }
 
@@ -6511,18 +6513,33 @@ mod tests {
         use crate::oci::layer_store::{hold_layer_for_publish, layer_base_path, settle_layers};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let db = "test";
-        let layer = format!("sha256:{}", "ee".repeat(32));
+        let digest = format!("sha256:{}", "ee".repeat(32));
+        let layer = crate::oci::layer_store::layer_id(&digest);
         s3.put(&ObjectPath::from(format!("{}/m", layer_base_path(db, &layer))), object_store::PutPayload::from_static(b"x")).await.unwrap();
         let budget = AtomicUsize::new(100);
         let mut state = GcState::default();
         state.dead_layers.insert(digest_hex(&layer).to_string(), (Utc::now() - chrono::Duration::hours(48)).to_rfc3339());
-        let ra = hold_layer_for_publish(&s3, db, &layer, "img", crate::oci::blob_pool::fresh_owner()).await.unwrap();
-        let _rb = hold_layer_for_publish(&s3, db, &layer, "img", crate::oci::blob_pool::fresh_owner()).await.unwrap();
-        let r: anyhow::Result<()> = settle_layers(&s3, db, &[(layer.clone(), ra)], "img", Err(anyhow::anyhow!("bless A failed"))).await;
+        let ra = hold_layer_for_publish(&s3, db, &digest, "img", crate::oci::blob_pool::fresh_owner()).await.unwrap();
+        let _rb = hold_layer_for_publish(&s3, db, &digest, "img", crate::oci::blob_pool::fresh_owner()).await.unwrap();
+        let r: anyhow::Result<()> = settle_layers(&s3, db, &[(digest.clone(), ra)], "img", Err(anyhow::anyhow!("bless A failed"))).await;
         assert!(r.is_err());
         let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false, &CancellationToken::new()).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "bless B still relies on the layer: its marker blocks the delete");
         assert!(delta.deleted_layers.is_empty());
+    }
+
+    /// The token of a marker key is read the same with a try after it and without one (a marker of the release before tries), a long lease is
+    /// not taken for a try, and the release before tries cannot read a key with one, so its collector keeps the pack. Red under
+    /// `mut_marker_try_unread` and `mut_marker_try_strips_lease`.
+    #[test]
+    fn a_marker_key_reads_back_its_token_with_and_without_a_try() {
+        let vm = |g, l| Some(("vm".to_string(), g, l));
+        assert_eq!(parse_marker_token("766d@1.2"), vm(1, 2));
+        assert_eq!(parse_marker_token("766d@1.2.0123456789abcdef"), vm(1, 2));
+        assert_eq!(parse_marker_token("766d@1.1234567890123456"), vm(1, 0x1234567890123456), "a lease of 16 digits is not a try");
+        assert_eq!(parse_marker_token("766d@1.2.0123"), None, "not a try: unread, so it blocks");
+        // What the release before tries does with the new form: `split_once('.')`, then the rest as the lease.
+        assert!("1.2.0123456789abcdef".split_once('.').is_some_and(|(_, l)| u64::from_str_radix(l, 16).is_err()));
     }
 
     /// The operator's abandon removes a bless's markers of both forms (the older `{image}.mk` an earlier build left, and `{image}.{owner}.mk`) and
@@ -6532,11 +6549,12 @@ mod tests {
         use crate::oci::blob_pool::Owner;
         use crate::oci::layer_store::{hold_layer_for_publish, layer_marker_key};
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-        let layer = format!("sha256:{}", "ab".repeat(32));
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let layer = crate::oci::layer_store::layer_id(&digest);
         let o5 = Owner::fresh();
-        hold_layer_for_publish(&s3, "test", &layer, "img", o5).await.unwrap();
-        hold_layer_for_publish(&s3, "test", &layer, "img2", o5).await.unwrap();
-        let old = ObjectPath::from(format!("test/layer-pending/{}/img.mk", "ab".repeat(32)));
+        hold_layer_for_publish(&s3, "test", &digest, "img", o5).await.unwrap();
+        hold_layer_for_publish(&s3, "test", &digest, "img2", o5).await.unwrap();
+        let old = ObjectPath::from(format!("test/layer-pending/{}/img.mk", digest_hex(&layer)));
         s3.put(&old, object_store::PutPayload::from_static(b"")).await.unwrap();
         assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (2, 0));
         assert!(s3.head(&old).await.is_err());
