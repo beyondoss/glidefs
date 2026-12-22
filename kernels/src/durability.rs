@@ -26,7 +26,9 @@
 //! `mut_w1_today` (a write is admitted on a fenced or degraded export), `mut_failed_sync_forgotten` (a failed sync leaves no trace),
 //! `mut_restart_is_power_loss` (every open is taken for one after a power loss), `mut_restart_forgets_failed_sync` (a restart clears the latch),
 //! `mut_latched_open_rewrites_wal` (an open after a failed sync rewrites the WAL and so claims it), `mut_open_recorded_after_failed_sync` (the
-//! record a failed sync dropped is written again), `mut_unmarked_record_kept` (a record that could not be marked stays).
+//! record a failed sync dropped is written again), `mut_unmarked_record_kept` (a record that could not be marked stays),
+//! `mut_successor_ignores_failed_sync` (a handoff successor opens unlatched over a failed sync), `mut_takeover_never_looks` (nobody looks at the
+//! record when the other process of a handoff is gone).
 
 use vstd::prelude::*;
 
@@ -248,6 +250,20 @@ impl SyncLatch {
     {
         self.failed
     }
+
+    /// Another process may have synced these files (a handoff), and this one's descriptors need not see its error. `marked`: the record says
+    /// a sync failed in this boot. `had_record` and `has_record`: the record said "opened in this boot" before, and says it now; a record that
+    /// is gone was dropped by a sync that could not mark it ([`record_is_dropped`]).
+    /// The row's text: a sync that failed in either process of a handoff latches the one that goes on.
+    /// Liveness partner (completeness): an unmarked record that stands changes nothing.
+    pub fn look_again(&mut self, marked: bool, had_record: bool, has_record: bool)
+        ensures
+            final(self).failed_of() == (old(self).failed_of() || marked || (had_record && !has_record)),
+    {
+        if (marked || (had_record && !has_record)) && !cfg!(feature = "mut_takeover_never_looks") {
+            self.failed = true;
+        }
+    }
 }
 
 /// Over any number of syncs the latch is set exactly when one of them failed (or it was set already).
@@ -387,11 +403,9 @@ pub enum Trust {
 }
 
 pub open spec fn open_trust_spec(passive: bool, opened_this_boot: bool, sync_failed_this_boot: bool) -> Trust {
-    if passive {
-        Trust::PageCache
-    } else if !opened_this_boot || cfg!(feature = "mut_restart_is_power_loss") {
+    if !passive && (!opened_this_boot || cfg!(feature = "mut_restart_is_power_loss")) {
         Trust::DurableOnly
-    } else if sync_failed_this_boot && !cfg!(feature = "mut_restart_forgets_failed_sync") {
+    } else if sync_failed_this_boot && !cfg!(feature = "mut_restart_forgets_failed_sync") && !(passive && cfg!(feature = "mut_successor_ignores_failed_sync")) {
         Trust::PageCacheSyncFailed
     } else {
         Trust::PageCache
@@ -401,20 +415,18 @@ pub open spec fn open_trust_spec(passive: bool, opened_this_boot: bool, sync_fai
 /// `passive`: a handoff successor, whose predecessor is alive. `opened_this_boot`: the cache records that it was last opened in the running
 /// boot (false when the record or the boot id is absent or unreadable). `sync_failed_this_boot`: it records a sync that failed in this boot.
 /// The rows' text: an open trusts the page cache only when the machine has kept running since the last open, or the predecessor is alive; a
-/// sync that failed in this boot is remembered by the next open.
+/// sync that failed in this boot is remembered by the next open, a handoff successor's included.
 /// Liveness partner (completeness): a restart in the same boot with no failed sync trusts the page cache.
 pub fn open_trust(passive: bool, opened_this_boot: bool, sync_failed_this_boot: bool) -> (r: Trust)
     ensures
         r == open_trust_spec(passive, opened_this_boot, sync_failed_this_boot),
         !passive && !opened_this_boot ==> r == Trust::DurableOnly,
-        !passive && opened_this_boot && sync_failed_this_boot ==> r == Trust::PageCacheSyncFailed,
-        opened_this_boot && !sync_failed_this_boot ==> r == Trust::PageCache,
+        (passive || opened_this_boot) && sync_failed_this_boot ==> r == Trust::PageCacheSyncFailed,
+        (passive || opened_this_boot) && !sync_failed_this_boot ==> r == Trust::PageCache,
 {
-    if passive {
-        Trust::PageCache
-    } else if !opened_this_boot || cfg!(feature = "mut_restart_is_power_loss") {
+    if !passive && (!opened_this_boot || cfg!(feature = "mut_restart_is_power_loss")) {
         Trust::DurableOnly
-    } else if sync_failed_this_boot && !cfg!(feature = "mut_restart_forgets_failed_sync") {
+    } else if sync_failed_this_boot && !cfg!(feature = "mut_restart_forgets_failed_sync") && !(passive && cfg!(feature = "mut_successor_ignores_failed_sync")) {
         Trust::PageCacheSyncFailed
     } else {
         Trust::PageCache
@@ -2146,11 +2158,21 @@ mod tests {
         assert_eq!(open_trust(false, false, true), Trust::DurableOnly);
         assert_eq!(open_trust(false, true, true), Trust::PageCacheSyncFailed);
         assert_eq!(open_trust(true, false, false), Trust::PageCache);
+        assert_eq!(open_trust(true, false, true), Trust::PageCacheSyncFailed, "a successor honours the mark");
         assert!(SyncLatch::reopened(Trust::PageCacheSyncFailed).failed());
         assert!(!SyncLatch::reopened(Trust::PageCache).failed() && !SyncLatch::reopened(Trust::DurableOnly).failed());
     }
 
-    /// Red under `mut_latched_open_rewrites_wal`.
+    /// Red under `mut_takeover_never_looks`.
+    #[test]
+    fn a_takeover_latches_on_a_mark_or_a_dropped_record() {
+        for (marked, had, has, latched) in [(true, true, true, true), (false, true, false, true), (false, true, true, false), (false, false, false, false)] {
+            let mut latch = SyncLatch::new();
+            latch.look_again(marked, had, has);
+            assert_eq!(latch.failed(), latched, "{marked} {had} {has}");
+        }
+    }
+
     /// Red under `mut_failed_sync_forgotten`.
     #[test]
     fn a_latch_stays_set_after_a_failed_sync() {
@@ -2171,6 +2193,7 @@ mod tests {
         assert!(!record_open_due(true));
     }
 
+    /// Red under `mut_latched_open_rewrites_wal`.
     #[test]
     fn an_open_after_a_failed_sync_claims_nothing_and_refuses_a_torn_record() {
         let failed = RecoverFacts { trust: Trust::PageCacheSyncFailed, ..rfacts() };

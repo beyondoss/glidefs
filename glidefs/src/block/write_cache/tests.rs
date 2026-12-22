@@ -414,6 +414,23 @@ async fn test_a_restart_after_a_failed_sync_claims_nothing() {
     assert!(!cache.block_state(0).is_dirty(), "no marker was appended over the record");
 }
 
+/// Red under `mut_takeover_never_looks`: the successor fails a sync and dies; the predecessor goes on with the cache it kept.
+#[tokio::test]
+async fn a_predecessor_that_takes_its_cache_back_is_latched_by_the_successors_failed_sync() {
+    use super::inner::HandoffPhase;
+    use crate::block::local_sync::{LocalSync, SyncOf};
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    cache.write(0, &[0xAA; 4096]).unwrap();
+    cache.set_handoff_phase(HandoffPhase::Warming).await;
+    let successor = LocalSync::new("successor", config.boot_path());
+    successor.sync(SyncOf::Data, || Err(std::io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+    cache.set_handoff_phase(HandoffPhase::Idle).await;
+    assert!(cache.local_sync_failed());
+    cache.flush().unwrap_err();
+}
+
 /// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
 #[tokio::test]
 async fn test_a_checkpoint_syncs_the_data_it_names() {

@@ -6411,8 +6411,16 @@ impl ExportRouter {
                 first.get_or_insert(e);
             }
         }
-        // The two WAL lockfiles are removed last, under the purge lock (`WalPurge::finish`), not here.
-        for own in candidates.iter().filter_map(|f| glidefs_kernels::local_files::own_file(name, f)).filter(|own| !own.is_wal_lock()) {
+        // The two WAL lockfiles are removed last, under the purge lock (`WalPurge::finish`), not here. The `.boot` record goes after every
+        // other file, and only when they are all gone: it is what tells an open of the leftovers that a sync failed (as in
+        // `discard_unsynced_state`).
+        let boot_record = format!("{name}.boot");
+        let mut owned: Vec<_> = candidates.iter().filter_map(|f| glidefs_kernels::local_files::own_file(name, f)).filter(|own| !own.is_wal_lock()).collect();
+        owned.sort_by_key(|own| own.file_name() == boot_record);
+        for own in owned {
+            if own.file_name() == boot_record && failed > 0 {
+                break;
+            }
             if let Err(e) = remove_file_if_exists(&self.cache_dir, &own) {
                 failed += 1;
                 first.get_or_insert(std::io::Error::new(e.kind(), format!("{}: {e}", self.cache_dir.join(own.file_name()).display())));
@@ -8625,6 +8633,7 @@ mod tests {
         std::fs::create_dir(&stuck).unwrap();
         let err = router.purge_export("stuck-file", 0, 0).await.expect_err("a file that stays fails the purge");
         assert!(err.to_string().contains("stuck-file.token.tmp"), "the error names the file: {err}");
+        assert!(temp_dir.path().join("stuck-file.boot").exists(), "the boot record goes only after every other file: it remembers a failed sync");
         assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_some(), "the definition stays: it is the retry handle");
 
         // The counted path (a failed-create unwind or a handoff forget) cannot return it: it counts.
