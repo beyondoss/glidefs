@@ -279,6 +279,123 @@ fn a_rotten_wal_record_that_a_sync_covered_is_refused() {
     assert!(refused > 0, "no restart refused a rotten record");
 }
 
+fn handoff() -> Value {
+    json!({"Handoff": {"node": 0}})
+}
+
+/// Writes, the daemon restarted under them by `restart` at 30 s, then at 70 s a read of them, a write, a flush and a read of that. `fua` for a
+/// restart that promises only what the guest had made durable.
+fn across_a_restart(name: &str, seed: u64, fua: bool, restart: &[Value]) -> Vec<Value> {
+    let mut first = write(10_000);
+    first[1]["Guest"][1]["Write"]["fua"] = json!(fua);
+    let mut steps = vec![create(), first];
+    steps.extend([read(60_000), write(10), flush(10), read(10)]);
+    steps.extend(restart.iter().cloned());
+    history(name, seed, &steps).0
+}
+
+/// Every acknowledged byte is there afterwards, and the daemon serves on: the guest was asked nothing and told of no failure.
+fn serves_on(name: &str, h: &[Value]) {
+    assert_eq!(answer(h, 3).map(|a| a.0), Some(&written(2)), "{name}: the write before the restart: {h:?}");
+    assert_eq!(answer(h, 5).map(|a| a.0), Some(&json!("Ok")), "{name}: the flush: {h:?}");
+    assert_eq!(answer(h, 6).map(|a| a.0), Some(&written(4)), "{name}: {h:?}");
+}
+
+#[test]
+fn a_handoff_keeps_every_acknowledged_write() {
+    for seed in 1..=8 {
+        let h = across_a_restart("handoff", seed, false, &[chaos(30_000, handoff())]);
+        assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "seed {seed}: {h:?}");
+        serves_on("handoff", &h);
+    }
+}
+
+/// Each write is to a block of its own, so that one the successor missed reads as never written.
+#[test]
+fn writes_go_on_through_a_handoff() {
+    const WRITES: u32 = 100;
+    let block = |k: u32| json!({"page": 32 * k, "pages": PAGES});
+    for seed in 1..=8 {
+        let mut steps = vec![create()];
+        for k in 0..WRITES {
+            let mut io = block(k);
+            (io["fua"], io["fill"]) = (json!(false), json!("Own"));
+            steps.push(json!([if k == 0 { 10_000 } else { 30 }, {"Guest": [0, {"Write": io}]}]));
+        }
+        steps.extend((0..WRITES).map(|k| json!([if k == 0 { 60_000 } else { 10 }, {"Guest": [0, {"Read": block(k)}]}])));
+        steps.push(chaos(10_010, handoff()));
+        let h = history("handoff-busy", seed, &steps).0;
+        assert_eq!(boots(&h), vec![1, 2], "seed {seed}: {h:?}");
+        let mut acknowledged = 0;
+        for k in 0..WRITES {
+            let (write, read) = (u64::from(2 + k), u64::from(2 + WRITES + k));
+            if answer(&h, write).is_some_and(|a| a.0 == "Ok") {
+                acknowledged += 1;
+                assert_eq!(answer(&h, read).map(|a| a.0), Some(&written(write)), "seed {seed}: write {write}: {h:?}");
+            }
+        }
+        assert!(acknowledged > WRITES / 2, "seed {seed}: {acknowledged} writes acknowledged: {h:?}");
+    }
+}
+
+#[test]
+fn a_successor_that_dies_leaves_the_daemon_serving() {
+    let mut cut = 0;
+    for seed in 1..=8 {
+        let kill = chaos(20, json!({"KillSuccessor": {"node": 0}}));
+        let h = across_a_restart("successor-dies", seed, false, &[chaos(30_000, handoff()), kill]);
+        // Whether it died in time is the seed's: then the daemon never changed.
+        if boots(&h) == vec![1] {
+            cut += 1;
+            serves_on("successor-dies", &h);
+        }
+    }
+    assert!(cut > 0, "no seed killed the successor under way");
+}
+
+#[test]
+fn a_daemon_killed_during_its_handoff_restarts_on_its_disk() {
+    for seed in 1..=8 {
+        let kill = chaos(20, json!({"Kill": {"node": 0, "down_ms": 500}}));
+        let h = across_a_restart("killed-in-handoff", seed, true, &[chaos(30_000, handoff()), kill]);
+        serves_on("killed-in-handoff", &h);
+    }
+}
+
+#[test]
+fn a_stop_drains_and_the_next_daemon_serves() {
+    for seed in 1..=4 {
+        let h = across_a_restart("stop", seed, false, &[chaos(30_000, json!({"Stop": {"node": 0}}))]);
+        assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]), "seed {seed}: {h:?}");
+        serves_on("stop", &h);
+    }
+}
+
+#[test]
+fn a_stop_that_cannot_drain_keeps_the_durable_writes_on_disk() {
+    for seed in 1..=4 {
+        let cut = chaos(29_000, json!({"Link": {"node": 0, "what": "Down", "for_ms": 100_000}}));
+        let stop = chaos(1000, json!({"Stop": {"node": 0}}));
+        let mut first = write(10_000);
+        first[1]["Guest"][1]["Write"]["fua"] = json!(true);
+        let mut steps = vec![create(), first, read(200_000), write(10), flush(10), read(10)];
+        steps.extend([cut, stop]);
+        let h = history("stop-undrained", seed, &steps).0;
+        assert_eq!(downs(&h), vec!["Whole"], "seed {seed}: {h:?}");
+        assert_eq!(answer(&h, 3).map(|a| a.0), Some(&written(2)), "seed {seed}: a durable write: {h:?}");
+        assert_eq!(answer(&h, 5).map(|a| a.0), Some(&json!("Ok")), "seed {seed}: the flush: {h:?}");
+        assert_eq!(answer(&h, 6).map(|a| a.0), Some(&written(4)), "seed {seed}: {h:?}");
+    }
+}
+
+/// A crashed daemon is sent nothing: what it recovered from its disk has to take a write and flush it.
+#[test]
+fn a_restarted_daemon_flushes_without_being_told_anything() {
+    let h = across_a_restart("killed", 1, true, &[chaos(30_000, json!({"Kill": {"node": 0, "down_ms": 1000}}))]);
+    assert_eq!(boots(&h), vec![1, 2]);
+    serves_on("killed", &h);
+}
+
 /// The daemon dies between the tomb and the index delete of the cut it forked from. The collector takes the snapshot and the tomb, which leaves an
 /// index entry naming nothing: the leftover `ARCHITECTURE.md` documents, not lost data. Red when `check/storage.rs` excuses no leftover.
 #[test]
@@ -304,6 +421,8 @@ fn every_fault_repeats() {
         json!({"FailSyncs": {"node": 0, "n": 2}}),
         json!({"ClockSkew": {"node": 0, "ms": -60_000}}),
         json!({"Handoff": {"node": 0}}),
+        json!({"KillSuccessor": {"node": 0}}),
+        json!({"Stop": {"node": 0}}),
         json!({"FailReads": {"node": 0, "n": 4}}),
         json!({"FlipBits": {"node": 0, "n": 8}}),
         link(json!({"Errors": {"one_in": 2}})),
@@ -331,4 +450,26 @@ fn every_fault_repeats() {
             });
         }
     });
+}
+
+/// Each flip says what it hit: a page only in a volume's two data files.
+#[test]
+fn a_flipped_bit_names_the_file_it_hit() {
+    let flip = json!({"FlipBits": {"node": 0, "n": 64}});
+    let steps = [create(), write(10_000), flush(10), chaos(12_000, flip)];
+    let mut pages = 0;
+    let mut others = 0;
+    for seed in 0..5 {
+        let (h, _) = history("rotted", seed, &steps);
+        for hit in h.iter().map(|e| &e["what"]["Rotted"]).filter(|r| !r.is_null()) {
+            let file = hit["file"].as_str().expect("a file");
+            let data = file == "vol-0.cache" || file == "vol-0.flushing";
+            assert_eq!(!hit["page"].is_null(), data, "{hit}");
+            assert_eq!(hit["vol"] == 0, file.starts_with("vol-0."), "{hit}");
+            assert!(hit["page"].as_u64().is_none_or(|p| p < u64::from(PAGES)), "{hit}");
+            pages += usize::from(data);
+            others += usize::from(!data);
+        }
+    }
+    assert!(pages > 0 && others > 0, "{pages} flips in data, {others} elsewhere");
 }

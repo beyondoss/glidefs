@@ -1,5 +1,5 @@
 {
-  "seed": 4,
+  "seed": 19,
   "nodes": 1,
   "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":4},
   "steps": [

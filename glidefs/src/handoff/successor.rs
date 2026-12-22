@@ -66,7 +66,21 @@ pub async fn run_successor(
 ) -> Result<TakeoverResult> {
     let sock = connect_seqpacket(socket_path)
         .context("connecting to handoff socket")?;
+    take_over(sock, coord, timeouts).await
+}
 
+/// [`run_successor`] for a caller that made the socket itself.
+#[cfg(feature = "test-utils")]
+pub async fn run_successor_on(sock: UnixDatagram, coord: Arc<HandoffCoordinator>, timeouts: HandoffTimeouts) -> Result<TakeoverResult> {
+    take_over(sock, coord, timeouts).await
+}
+
+/// The protocol on a socket connected to the predecessor.
+async fn take_over(
+    sock: UnixDatagram,
+    coord: Arc<HandoffCoordinator>,
+    timeouts: HandoffTimeouts,
+) -> Result<TakeoverResult> {
     // Send HELLO.
     let hello = HandoffMessage::Hello {
         protocol_version: PROTOCOL_VERSION,

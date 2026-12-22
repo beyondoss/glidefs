@@ -18,7 +18,7 @@ use glidefs::block::ublk::device::kernelless::{
 };
 use std::any::Any;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -160,7 +160,7 @@ impl Device {
     }
 
     /// The `WRITE_FIXED` of the held write, then what the worker does with its completion (`ublk-core/src/zc.rs`, `finalize`): `after_write`
-    /// (`device.rs:1821`) and, for FUA, `sync_owed` (`device.rs:1873`).
+    /// (`device.rs:1821`) and, for FUA, `sync_owed` (`device.rs:1878`).
     fn write_fixed(&self, hold: ZcWriteHold, offset: u64, data: &[u8], fua: bool) -> i32 {
         let Ok(target) = self.target() else { return -libc::EIO };
         let length = data.len() as u32;

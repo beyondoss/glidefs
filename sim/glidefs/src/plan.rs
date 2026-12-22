@@ -160,6 +160,8 @@ pub enum Fault {
     Stall { node: NodeId, for_ms: u32 },
     /// A new daemon takes over from the running one.
     Handoff { node: NodeId },
+    /// The successor of a handoff still under way dies, and the daemon that started it carries on.
+    KillSuccessor { node: NodeId },
     /// `SIGTERM`: the daemon drains and exits, and systemd starts it again.
     Stop { node: NodeId },
     DiskFull { node: NodeId, for_ms: u32 },
