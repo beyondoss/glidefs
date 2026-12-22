@@ -262,6 +262,20 @@ Each flush cycle produces one delta pack per dirty chunk and appends its ID to t
 
 Old packs are NOT deleted inline. After `replace_packs`, the old pack_ids are absent from the live manifest. GC identifies them as dead and deletes them after the grace period. This design keeps the flush path simple (no snapshot scanning inline) and leverages GC's existing safety mechanisms (grace period, max-delete cap, snapshot pinning). (`write_cache/compact.rs`)
 
+### Request bounds: no lost reply holds an attach
+
+An export's `flush_lock` is held across its uploads, snapshot and manifest writes, and an attach takes it (the new head handle must not swap under a commit, and two attaches must not interleave their token writes). So no request the daemon makes is waited for by a fixed long timeout. `block::bounded_store::BoundedStore` wraps the daemon's data store and the S3 head reads; `glidefs_kernels::request_bound` (Verus) decides how long a try is waited for:
+
+`min(300 s, (10 s + 1 s per started MiB) << level)`
+
+| Request | Given up | Then |
+|---|---|---|
+| PUT, multipart create/part/complete/abort, DELETE, copy, next page of a LIST | after one bound | an error its caller handles: a flush backs off and runs again, waiting longer |
+| GET, HEAD, delimited LIST (data store and S3 heads) | after one bound | sent again here, waiting longer, until 300 s have been spent |
+| Head write (S3), every DynamoDB request | 10 s (`metastore::HEAD_WRITE_TIMEOUT`) | ambiguous: the caller re-reads |
+
+A try given up raises the store's `level`; it comes down when a request at least as large as the one that raised it is answered, to the level that answer needed. At level 0 an 8 MiB part (the largest request) is given up after 18 s, inside instd's 30 s attach wait. A request carries at least about 0.5 MiB/s at level 0; a slower link loses tries until the level fits it, down to 8 MiB in 300 s (the store client's own limit, as before). Given-up tries are counted (`glidefs_store_requests_given_up_total`) and logged.
+
 ### Circuit Breaker (S3 Resilience)
 
 A lock-free circuit breaker protects against S3 outages. All mutable state is packed into a single `AtomicU64` — state transitions use compare-and-swap, no multi-variable coordination.
@@ -969,7 +983,7 @@ HTTP REST API for orchestrators (scale-to-zero, live migration). (`api.rs`)
 | `/api/exports/{name}/tag` | `POST` | Publish current manifest under a named alias without re-flushing. Body: `{"tag":"name"}`. |
 | `/api/manifests/{s3_prefix}/{name}` | `HEAD` | Check manifest existence (200/404). No data transfer, no running export required. |
 | (fence on a fork) | | A fork copies its source's manifest, but a fork into a **new** name starts unfenced: `create_export` clears `generation` and `lease_revision` when the source manifest name differs from the new name, so the caller's own token stamps it at attach and a child placed below its source's generation is granted. A fork into the **same** name (a parked volume reconstituted from its own manifest) keeps the stamp, and a lower token is still refused (409). |
-| `/api/exports/{name}/drain` | `POST` | Flush all dirty blocks to S3 (no versioned snapshot). Returns **409 Conflict** (`superseded: …`) when a newer fence token owns the volume (an evacuated source, a partitioned predecessor): nothing is written and nothing is retried; release the export with a retaining `DELETE` (no `?purge`), which abandons its teardown drain instead of retrying it. |
+| `/api/exports/{name}/drain` | `POST` | Flush all dirty blocks to S3 (no versioned snapshot). Returns **409 Conflict** (`superseded: …`) when the writer's publish is abandoned for good (`Ending::Abandon`): a newer fence token owns the volume (an evacuated source, a partitioned predecessor) or the volume was purged. Nothing is written and nothing is retried; release the export with a retaining `DELETE` (no `?purge`), which abandons its teardown drain instead of retrying it. `POST .../snapshot` and `POST .../snapshot-owners/{owner}/close` answer the same way. |
 | `/api/exports/{name}/rollback?pool=&inc=&mark=&since=` | `POST` | Accept a cache loss (bug 22): the volume's head holds a writer mark whose cache is gone (an attach was refused `409 cache_lost:`, with `mark` and `since` in the body, which this call must send back). Clears the mark by CAS and counts it (`rollbacks`); the next attach opens from the last published head, on the rolled-back node too (its cache is superseded). Idempotent (no mark: same answer, nothing written). `409 mark_moved:` when another writer attach's mark stands. `409 still_attached` for an export attached on this node. |
 | `/api/exports/{name}/promote` | `POST` | Toggle readonly → read-write. Takes the same `?generation=&lease_revision=` token and the same 409 / 503 as a purge. |
 | `/api/exports/{name}/promote-base` | `POST` | Publish a snapshot's manifest under `bases/{base_name}` (no data re-upload) and register it in the image index. Body: `{"base_name":"...","sequence":N,"request_id":"..."}` (`request_id` optional: a stable id lets a retry after a crash find its own base). Idempotent; the promoted base is forkable (`from: "image:<base_name>"`) and profileable like a blessed one. |

@@ -220,6 +220,8 @@ pub fn assemble_pack(
 /// more buffered bytes per in-flight part. This is an efficiency knob; it does
 /// not affect the concurrency bound (that's [`BoundedMultipart`]'s semaphore).
 const PART_SIZE: usize = 8 * 1024 * 1024;
+// The largest upload request is what `request_bound` proves is given up before an attach is.
+const _: () = assert!(PART_SIZE as u64 == glidefs_kernels::request_bound::PART_BYTES);
 
 /// Process-wide counts of how multipart uploads ended without completing, rendered by `GET /metrics` as
 /// `glidefs_multipart_abort_total{result=...}`. `abandoned` and `unscheduled` mean an upload may still hold billed parts: each also logs

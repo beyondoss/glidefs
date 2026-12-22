@@ -213,7 +213,7 @@ impl WriteCache<Active> {
             Admit::Empty => Ok(None),
             Admit::Refuse(Refusal::Fenced) => {
                 let held = *self.inner.current_generation.lock();
-                Err(CacheError::Fenced { held, superseded_by: 0 })
+                Err(CacheError::Fenced { held, held_lease: *self.inner.current_lease_revision.lock(), superseded_by: 0, superseded_by_lease: 0 })
             }
             Admit::Refuse(Refusal::OutOfBounds) => Err(CacheError::offset_out_of_bounds(
                 end.unwrap_or(u64::MAX),
