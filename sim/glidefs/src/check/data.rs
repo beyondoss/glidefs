@@ -99,6 +99,8 @@ pub struct Data {
     /// When each step first asked each kind of thing: a retry's answer may be the first try's work.
     first: Vec<(StepId, Request, Time)>,
     bases: BTreeMap<u8, Rc<Cut>>,
+    /// What each promote not yet answered would make of its base. One never answered may have stored nothing, so it decides nothing.
+    promoting: BTreeMap<(StepId, u32), (u8, Rc<Cut>)>,
     /// The writes sent of each value (several, with [`crate::plan::Fill::Like`]): where and when.
     written: BTreeMap<Page, Vec<(Vol, Time)>>,
     /// The steps of a replaced holder: the caller never learns what they cut.
@@ -356,8 +358,8 @@ impl Data {
         if let (Request::Promote, Control::Promote { nth, base }) = (request, op)
             && let Some(copy) = self.volumes.get(&vol).and_then(|v| v.snapshots.get(usize::from(nth)))
         {
-            // The first promote to a base wins (`BaseConflict` refuses another content).
-            self.bases.entry(base).or_insert_with(|| Rc::clone(&copy.1));
+            let copy = Rc::clone(&copy.1);
+            self.promoting.insert(key, (base, copy));
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return };
         let ask = match request {
@@ -381,6 +383,12 @@ impl Data {
     fn control_answered(&mut self, key: Key, vol: Vol, on: Boot, op: Control, request: Request, token: Token, at: Time, reign: u32, answer: &Answer) -> Result<(), Violation> {
         let (now, disk) = (self.now, self.disk(on.node));
         let step = key.0;
+        // A base is what a promote answered Ok stored there: a promote of anything else is refused (`BaseConflict`), so the first Ok says it.
+        if let Some((base, copy)) = self.promoting.remove(&key)
+            && matches!(answer, Answer::Ok)
+        {
+            self.bases.entry(base).or_insert(copy);
+        }
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
         if !matches!(answer, Answer::Ok | Answer::Snapshot(_) | Answer::Dropped(_)) {

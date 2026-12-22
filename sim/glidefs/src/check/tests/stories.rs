@@ -838,6 +838,23 @@ fn a_copy_never_sees_what_came_after() {
     h.illegal("copy_changed");
 }
 
+/// Seed 44565: a promote that no one answered (its daemon was handed off) stored nothing, and the next one made the base.
+#[test]
+fn a_base_is_what_the_answered_promote_stored() {
+    let mut h = H::new();
+    let a = h.write(0);
+    h.snapshot();
+    let b = h.write(0);
+    h.snapshot();
+    h.call(0, 0, Control::Promote { nth: 0, base: 7 }, 1);
+    h.ctl(0, 0, Control::Promote { nth: 1, base: 7 }, 1);
+    h.fork(1, Source::Base(7));
+    h.read_at(0, 1, w(b));
+    h.legal();
+    h.read_at(0, 1, w(a));
+    h.illegal("copy_missed_write");
+}
+
 #[test]
 fn a_fork_lives_its_own_life_and_is_forked_in_turn() {
     let mut h = H::new();
