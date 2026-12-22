@@ -41,7 +41,7 @@
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
 //! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
-//! | damage: the same, and `cache_lost`, for a volume with a file hit (every volume sent there, if the node's own) and its forks | `Rotted` | the disk replaced, never otherwise |
+//! | damage: the same, and `cache_lost`, for a volume with a file hit (all sent there, if the node's) and its forks | `Rotted` | the disk replaced |
 //! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
 //! | a claim is left (`detaching`, guest EIO) | a claiming call that answered 500, or nothing in time | an Ok claiming call on that node; its `Down` |
 //! | a resize still runs (`resizing`, guest EIO) | a resize not answered in time | the same, or `Settled` |
