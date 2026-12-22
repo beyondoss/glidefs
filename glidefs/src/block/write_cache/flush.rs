@@ -2388,6 +2388,17 @@ impl WriteCache<Active> {
         // reference" window — that was the bug the 8s freeze fence
         // worked around.
 
+        // The store is given these blocks only once the file they came from is durable: until a checkpoint lands, recovery after a power loss
+        // puts the local bytes back over the store's. A failed sync latches the cache (and `LocalSync` logs it); the pass goes on, because
+        // publishing is how such a cache's data is saved, and no snapshot is reported from it (`durability::cut_reportable`).
+        let inner = Arc::clone(&self.inner);
+        if let Err(e) = crate::task::spawn_blocking_named("publish-sync", move || inner.sync_rotated_for_publish())
+            .await
+            .map_err(|e| CacheError::Io(std::io::Error::other(e)))?
+        {
+            warn!(error = %e, "the rotated file could not be synced before the publish: it is published all the same, to save the data");
+        }
+
         // Apply staged manifest appends to in-memory VolumeManifest.
         // Only reached if every chunk upload succeeded.
         let need_sync = !staged_appends.is_empty();
@@ -2813,6 +2824,13 @@ impl WriteCache<Active> {
                         .await;
                     DEFER_HEAD_COMMIT.store(false, Ordering::SeqCst);
                     match flushed {
+                        Ok(_) if !glidefs_kernels::durability::cut_reportable(self.local_sync_failed()) => {
+                            error = Some(CacheError::Io(std::io::Error::other(
+                                "a sync of the local cache failed: what the flush could publish is in the store, but no snapshot is reported; \
+                                 drain or detach the export",
+                            )));
+                            Obs::Err
+                        }
                         Ok((s, wal)) => {
                             stats = s;
                             Obs::Flushed { wal }

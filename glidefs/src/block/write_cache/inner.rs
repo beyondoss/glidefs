@@ -1623,6 +1623,17 @@ impl CacheInner {
         Ok(())
     }
 
+    /// Make the rotated file durable before the store is given its blocks (`durability::publish_syncs_rotated`). The caller holds `flush_lock`:
+    /// no rotation runs.
+    pub(super) fn sync_rotated_for_publish(&self) -> std::io::Result<()> {
+        let Some(rotated) = self.flushing_file.lock().clone() else { return Ok(()) };
+        if glidefs_kernels::durability::publish_syncs_rotated(self.rotated_synced.load(Ordering::Acquire)) {
+            rotated.sync_all(&self.local_sync, SyncOf::Rotated)?;
+            self.rotated_synced.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Count present blocks (for metrics/logging).
     #[allow(dead_code)]
     pub(super) fn count_present(&self) -> usize {
