@@ -20,6 +20,9 @@
 //! `mut_damaged_dir_dropped_under_mark` (a directory is dropped although the head holds a mark:
 //! `local_bits::a_flipped_token_over_an_undrained_volume_is_a_lost_cache_not_fenced`).
 //!
+//! `mut_mark_has_no_room` (an open leaves no room for the failed-sync mark:
+//! `local_sync::tests::the_failed_sync_mark_is_written_over_bytes_the_open_made`).
+//!
 //! `mut_old_record_is_unwritten` (a previous release's record is taken for one a crash left):
 //! `local_bits::an_older_releases_files_are_damaged`.
 
@@ -78,6 +81,27 @@ pub proof fn lemma_a_slot_a_crash_left_is_never_damaged(present: u64, len: u64, 
 {
 }
 
+/// The zeros an open appends to a record of in-place slots, `len` bytes long, so that the file holds two slots of `slot` bytes: the `.boot`
+/// record, whose second slot takes the failed-sync mark. They go at `2 * slot - r`, after what the file holds, and read as unwritten. The row's
+/// text: after an open records itself the file holds both slots, so the mark is written over bytes the file already has and never has to grow
+/// it (a full disk refuses a file that grows, and is also when syncs fail).
+/// Liveness partner (completeness): a record that holds both slots is left as it is.
+pub fn mark_room(len: u64, slot: u64) -> (r: u64)
+    requires
+        slot <= u64::MAX / 2,
+    ensures
+        len >= 2 * slot ==> r == 0,
+        len < 2 * slot ==> r <= slot && 2 * slot - r == (if len > slot { len } else { slot }),
+{
+    if len >= 2 * slot || cfg!(feature = "mut_mark_has_no_room") {
+        0
+    } else if len > slot {
+        2 * slot - len
+    } else {
+        slot
+    }
+}
+
 /// Whether a replaced file is read. `len_ok`: it has the length its record has; `checks`: its checksum matches. The row's text: a replaced file
 /// is read exactly when it has its length and checks, so the writer's own file always is (completeness) and no other is.
 pub fn replaced_verdict(len_ok: bool, checks: bool) -> (r: bool)
@@ -127,6 +151,13 @@ pub fn damaged_open(mark: u128, passive: bool) -> (r: Damaged)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Red under `mut_mark_has_no_room`: the open fills the file up to its second slot, from wherever it ends.
+    #[test]
+    fn an_open_leaves_room_for_the_mark() {
+        assert_eq!((mark_room(0, 40), mark_room(40, 40), mark_room(57, 40)), (40, 40, 23));
+        assert_eq!((mark_room(80, 40), mark_room(81, 40)), (0, 0));
+    }
 
     /// Red under `mut_damaged_record_accepted`: a replaced file is read only when it has its length and checks.
     #[test]

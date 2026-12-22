@@ -49,7 +49,7 @@ jobs:
         with:
           workspaces: ". -> target"
       - name: Install initramfs toolchain
-        run: .github/apt-update.sh && sudo apt-get install -y musl-tools cpio
+        run: .github/apt-update.sh && sudo apt-get install -y musl-tools cpio erofs-utils
       - name: Test (ext4, oci-registry, oci-distribution)
         run: cargo test -p ext4 -p oci-registry -p oci-distribution --verbose
       - name: Test (glidefs)
