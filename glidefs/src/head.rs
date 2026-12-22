@@ -892,11 +892,12 @@ impl HeadRegister {
         Ok(Claim { key: key_of(name), owned: o, etag })
     }
 
-    /// `W-rollback` (bug 22): the operator accepts that the acknowledged writes of the attach the head's mark names are gone. Clears the mark and counts the
+    /// `W-rollback` (bug 22): the operator accepts that the acknowledged writes of the attach `(mark, since)` names (the refusal's) are gone. Clears the mark and counts the
     /// acceptance (`rollbacks`, the identity a consumer that must not trust older state reads). Returns the head's `rollbacks` after the write.
-    /// [`hk::Refusal::NoMark`] (as `Error::Refused`) when the head holds no mark: nothing to accept, nothing written.
-    pub async fn rollback(&self, name: &str) -> Result<u64> {
-        let (o, _, _) = self.fresh_write(name, None, |h| FreshEvent::Rollback { inc: h.inc }).await?;
+    /// [`hk::Refusal::NoMark`] (as `Error::Refused`) when the head holds no mark: nothing to accept, nothing written. [`hk::Refusal::MarkMoved`]
+    /// when another attach's mark stands: nothing written. Decided on every read, a lost CAS's re-read included.
+    pub async fn rollback(&self, name: &str, mark: u128, since: u64) -> Result<u64> {
+        let (o, _, _) = self.fresh_write(name, None, |h| FreshEvent::Rollback { inc: h.inc, mark, since }).await?;
         Ok(o.head().rollbacks)
     }
 

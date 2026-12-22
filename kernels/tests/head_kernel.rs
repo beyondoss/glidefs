@@ -551,26 +551,50 @@ fn a_clear_leaves_no_mark_and_keeps_the_chain() {
     assert_eq!(step_fresh(&fresh(&marked(9)), &FreshEvent::Clear { inc: INC, held: 9 }), Err(Refusal::Fenced));
 }
 
+fn rb(mark: u128, since: u64) -> FreshEvent {
+    FreshEvent::Rollback { inc: INC, mark, since }
+}
+
+#[test]
+fn a_rollback_that_names_another_writer_attach_is_refused() {
+    // `thm_a_rollback_named_before_a_later_attach_is_refused` (red: mut_rollback_ignores_name).
+    for (mark, since) in [(8, 5), (9, 4)] {
+        assert_eq!(step_fresh(&fresh(&marked(9)), &rb(mark, since)), Err(Refusal::MarkMoved));
+    }
+}
+
+#[test]
+fn a_later_attach_of_the_same_cache_gets_its_own_name() {
+    // `thm_a_seize_sets_its_mark` (red: mut_seize_keeps_mark_since): the rollback named before this attach is refused after it. A replay carries
+    // no mark (0); a create retry carries its own.
+    let h = marked(9);
+    for mark in [0, 9] {
+        let c = ok(step_fresh(&fresh(&h), &FreshEvent::Seize { inc: INC, tok: h.tok + 1, holder: h.holder, class: h.class, mark }));
+        assert_eq!((c.head().mark, c.head().mark_since), (9, h.ver + 1));
+        assert_eq!(step_fresh(&fresh(c.head()), &rb(9, h.mark_since)), Err(Refusal::MarkMoved));
+    }
+}
+
 #[test]
 fn a_rollback_clears_the_mark_and_counts() {
     // `thm_a_rollback_clears_the_mark_and_is_counted` (red: mut_rollback_keeps_mark, mut_rollback_not_counted).
-    let c = ok(step_fresh(&fresh(&marked(9)), &FreshEvent::Rollback { inc: INC }));
+    let c = ok(step_fresh(&fresh(&marked(9)), &rb(9, 5)));
     assert_eq!((c.head().mark, c.head().rollbacks, c.head().tok, c.head().published), (0, 1, 11, 3));
-    assert_eq!(step_fresh(&fresh(&head()), &FreshEvent::Rollback { inc: INC }), Err(Refusal::NoMark));
+    assert_eq!(step_fresh(&fresh(&head()), &rb(9, 5)), Err(Refusal::NoMark));
     let full = Head { rollbacks: u64::MAX, ..marked(9) };
-    assert_eq!(step_fresh(&fresh(&full), &FreshEvent::Rollback { inc: INC }), Err(Refusal::RollbacksFull));
+    assert_eq!(step_fresh(&fresh(&full), &rb(9, 5)), Err(Refusal::RollbacksFull));
 }
 
 #[test]
 fn a_rollback_fences_the_prior_writer() {
     // `thm_a_rollback_fences_the_prior_writer` (red: mut_rollback_no_fence): the writer that held the token before the rollback is `Fenced` at its next
     // commit or clear, wherever it runs.
-    let c = ok(step_fresh(&fresh(&marked(9)), &FreshEvent::Rollback { inc: INC }));
+    let c = ok(step_fresh(&fresh(&marked(9)), &rb(9, 5)));
     let after = fresh(c.head());
     assert_eq!(step_fresh(&after, &FreshEvent::Clear { inc: INC, held: 10 }), Err(Refusal::Fenced));
     assert_eq!(step_fresh(&after, &FreshEvent::Resize { inc: INC, held: 10, def: 1 }), Err(Refusal::Fenced));
     let top = Head { tok: TOK_MAX - 1, ..marked(9) };
-    assert_eq!(step_fresh(&fresh(&top), &FreshEvent::Rollback { inc: INC }), Err(Refusal::BadToken));
+    assert_eq!(step_fresh(&fresh(&top), &rb(9, 5)), Err(Refusal::BadToken));
 }
 
 #[test]

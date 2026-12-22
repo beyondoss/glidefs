@@ -480,6 +480,7 @@ mut_retry_answers_lowest	y	kernels	-
 mut_rollback_deletes_other	-	kernels	-
 mut_rollback_forgives_unread	-	kernels	-
 mut_rollback_ignores_inc	y	kernels	-
+mut_rollback_ignores_name	y	kernels+glidefs:a_late_rollback_is_409_once_another_writer_attached	-
 mut_rollback_keeps_mark	y	kernels	-
 mut_rollback_keeps_sent	-	kernels	-
 mut_rollback_no_fence	y	kernels+glidefs:a_rollback_fences_a_writer_live_on_another_node	-
@@ -501,6 +502,7 @@ mut_scratch_reclaim_unexpired	y	glidefs:a_bless_that_crosses_the_ttl_between_dra
 mut_scratch_token_shared	y	glidefs:test_two_blesses_of_a_name_write_different_scratch_markers	-
 mut_second_slot_lost_merges	y	kernels	head_kernel
 mut_seize_admits_lower	y	kernels	head_kernel
+mut_seize_keeps_mark_since	y	kernels+glidefs:a_late_rollback_is_409_once_another_writer_attached	-
 mut_seize_overwrites_foreign_mark	y	kernels	-
 mut_seize_stamps_the_lower	y	kernels	-
 mut_seize_unconditioned	y	models:an_attach_on_a_stale_read_never_lowers_the_token	DESIGN-v5.2 T-COUNTS (attach reads the head once)
