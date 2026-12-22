@@ -289,6 +289,9 @@ pub struct ApiResponse {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Unpublished blocks a DELETE dropped with a superseded export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_blocks: Option<u64>,
 }
 
 impl ApiResponse {
@@ -297,6 +300,7 @@ impl ApiResponse {
             success: true,
             message: Some(message.into()),
             error: None,
+            dropped_blocks: None,
         }
     }
 
@@ -304,6 +308,7 @@ impl ApiResponse {
         Self {
             success: false,
             message: None,
+            dropped_blocks: None,
             error: Some(error.into()),
         }
     }
@@ -592,39 +597,65 @@ async fn create_or_attach_volume(
     let my_lease = req.lease_revision.unwrap_or(0);
 
     // Already attached on this node → resize-or-noop (idempotent create). The record the caller names, if it names one, is the export's.
-    let looked_up = router.get_export_info(name).await;
+    let mut looked_up = router.get_export_info(name).await;
     router.after_map_lookup().await; // test seam: a no-op unless a test holds it here
-    if let Some(export) = looked_up {
+    if let Some(export) = looked_up.take() {
         if req_pool.as_deref().is_some_and(|p| p != export.pool) || req_inc.is_some_and(|i| i != export.inc) {
-            return record_error(name, RouterError::StaleRecord(name.to_string()));
-        }
-        // A create of this name is between its recheck and the acknowledgement of its head's `Live` PUT: its export is in the map but must not be
-        // handed to a retry (a device, a 200) until the create answers. The map is read FIRST and the hold second: the create inserts the hold
-        // before the export becomes visible and drops it after the `Live` ack, so an export seen here with no hold has an acknowledged head.
-        if router.is_going_live(name) {
-            return going_live_response(name);
-        }
-        // Re-PUT of an already-attached export: re-run the fence. A strictly
-        // higher composite token (the same instance re-placed cross-node OR
-        // re-forked same-node) seizes and is honored; a stale token is rejected.
-        match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
-            Ok(crate::block::fence::Fence::Grant) => {}
-            Ok(crate::block::fence::Fence::Reject) => {
-                return error_response(
-                    StatusCode::CONFLICT,
-                    &format!(
-                        "attach rejected: volume '{name}' is owned by a newer token \
-                         than (generation={my_gen}, lease_revision={my_lease}) (fenced)"
-                    ),
-                );
+            // An older incarnation than the caller's current record is superseded, not a stale record: closed here, opened again below.
+            let older = match req_inc {
+                Some(want) if !router.is_going_live(name) => router.resident_is_older_incarnation(name, req_pool.as_deref().unwrap_or(&export.pool), want).await,
+                _ => Ok(false),
+            };
+            match older {
+                Ok(true) => {
+                    if let Err(e) = router.close_superseded(name).await {
+                        return record_error(name, e);
+                    }
+                }
+                Ok(false) => return record_error(name, RouterError::StaleRecord(name.to_string())),
+                Err(e) => return record_error(name, e),
             }
-            Err(e) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("attach fence failed for '{name}': {e}"),
-                );
+        } else {
+            // A create of this name is between its recheck and the acknowledgement of its head's `Live` PUT: its export is in the map but must not be
+            // handed to a retry (a device, a 200) until the create answers. The map is read FIRST and the hold second: the create inserts the hold
+            // before the export becomes visible and drops it after the `Live` ack, so an export seen here with no hold has an acknowledged head.
+            if router.is_going_live(name) {
+                return going_live_response(name);
+            }
+            // Re-PUT of an already-attached export: re-run the fence. A strictly
+            // higher composite token (the same instance re-placed cross-node OR
+            // re-forked same-node) seizes and is honored; a stale token is rejected.
+            match router.enforce_attach_fence(name, my_gen, my_lease, Some(who)).await {
+                Ok(crate::block::fence::Fence::Grant) => looked_up = Some(export),
+                Ok(crate::block::fence::Fence::Reject) => {
+                    return error_response(
+                        StatusCode::CONFLICT,
+                        &format!(
+                            "attach rejected: volume '{name}' is owned by a newer token \
+                             than (generation={my_gen}, lease_revision={my_lease}) (fenced)"
+                        ),
+                    );
+                }
+                // Another node attached since this cache held the head (`cache_loss::superseded`): closed here, then attached below as on
+                // a node that never had it.
+                Err(RouterError::Superseded(_)) => {
+                    if let Err(e) = router.close_superseded(name).await {
+                        return record_error(name, e);
+                    }
+                }
+                Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => return record_error(name, e),
+                Err(e) => {
+                    return error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("attach fence failed for '{name}': {e}"),
+                    );
+                }
             }
         }
+    }
+
+    // Already attached on this node → resize-or-noop (idempotent create).
+    if let Some(export) = looked_up {
         let current_size_gb = export.size as f64 / 1_073_741_824.0;
         if req.size_gb > current_size_gb {
             return match router.resize_export(name, req.size_gb).await {
@@ -1729,12 +1760,21 @@ where
                 },
                 _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
             };
-            let removed = if purge { router.purge_export_at(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await } else { router.detach_export(name).await };
+            let removed = if purge {
+                router.purge_export_at(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await.map(|()| 0)
+            } else {
+                router.release_export(name).await
+            };
             match removed {
-                Ok(()) => json_response(
+                Ok(0) => json_response(
                     StatusCode::OK,
                     &ApiResponse::success(format!("Export '{}' removed", name)),
                 ),
+                Ok(dropped) => {
+                    let mut body = ApiResponse::success(format!("Export '{name}' removed: superseded, {dropped} unpublished blocks dropped"));
+                    body.dropped_blocks = Some(dropped);
+                    json_response(StatusCode::OK, &body)
+                }
                 Err(RouterError::ExportNotFound(name)) => error_response(
                     StatusCode::NOT_FOUND,
                     &format!("Export '{}' not found", name),
@@ -2080,6 +2120,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_local_file_remove_failures_total Exports whose local cache, WAL or metadata file could not be removed by a failed-create unwind or a handoff forget: the file stays until the name is purged (alert: increase over 15m > 0)");
                 let _ = writeln!(output, "# TYPE glidefs_local_file_remove_failures_total counter");
                 let _ = writeln!(output, "glidefs_local_file_remove_failures_total {}", router.local_file_remove_failures());
+                let _ = writeln!(output, "# HELP glidefs_superseded_dropped_blocks_total Unpublished blocks dropped with exports another node's attach superseded: they could never be published");
+                let _ = writeln!(output, "# TYPE glidefs_superseded_dropped_blocks_total counter");
+                let _ = writeln!(output, "glidefs_superseded_dropped_blocks_total {}", router.superseded_dropped_blocks());
                 let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
                 let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
                 let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
@@ -2940,14 +2983,9 @@ mod tests {
         let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
         // Another node takes a volume whose holder never drained: the operator accepts that holder's loss first (bug 22: a fresh cache over an undrained head is refused `CacheLost`).
         node_b.rollback_export("vol1", "vol1").await.unwrap();
-        let resp = request(
-            &node_b,
-            Method::PUT,
-            "/api/exports/vol1",
-            Some(r#"{"size_gb": 0.01, "generation": 6}"#),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        let q = attach_q(&node_b, "vol1", "vol1").await.replace("holder=1:1", "holder=2:1");
+        let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert!(resp.status().is_success(), "node B attaches: {}", resp.status());
 
         let cs = crate::block::content_store::ContentStore::new_for_test(
             Arc::clone(&shared),
@@ -2966,8 +3004,11 @@ mod tests {
             );
         }
 
-        // (A dirty fenced export is not released by the retained delete: it owes its blocks, `detach_kernel::remaining_after_drain(Fenced, dirty, ..)`.
-        // The release of a CLEAN one is `test_clean_drain_of_superseded_export_is_ok_and_writes_nothing`.)
+        // What it owes can never be published, so the retained delete releases it and says what it dropped (`cache_loss::superseded`).
+        let resp = request(&node_a, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_json(resp).await["dropped_blocks"], 1);
+        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
 
         // The old owner never wrote: the new owner's manifest is byte-identical
         // and it still serves the volume.

@@ -1,7 +1,8 @@
 //! `glidefs_kernels::cache_loss` (bug 22): the attach's verdict over the head's writer mark and the cache directory's own attach id, called as the
 //! router calls it. Each test states a theorem of the module; `mut_cache_loss_today` turns the first three red.
 
-use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark};
+use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark, superseded};
+use glidefs_kernels::head_kernel::{Class, Head, Life, Manifest, create};
 
 #[test]
 fn a_fresh_cache_over_an_undrained_head_is_refused_not_opened() {
@@ -94,4 +95,30 @@ fn the_go_ahead_to_clear_follows_the_teardown_decision() {
     assert!(clear_go(true, 0, false, false, true, false).is_some());
     assert!(clear_go(false, 0, false, false, true, false).is_none(), "not quiesced");
     assert!(clear_go(true, 0, false, false, true, true).is_none(), "manifest ahead");
+}
+
+/// A head of incarnation `inc` last seized by `holder`, holding `mark`.
+fn head(inc: u128, holder: u128, mark: u128) -> Head {
+    *create(1, inc, 0, 5, Life::Live, 0, Manifest::Inline(0), holder, Class::Instance, mark).expect("a create").head()
+}
+
+/// `mut_attach_keeps_superseded_cache` (main): the head another node attached, drained and detached holds no mark, and the kept cache goes on.
+#[test]
+fn a_cache_another_node_attached_over_is_superseded() {
+    let (me, other) = (1u128, 2u128);
+    assert!(superseded(Some(head(9, other, 0)), Some(9), Local::Attached(7), Some(me)), "another node attached, drained and detached");
+    assert!(superseded(Some(head(9, other, 8)), Some(9), Local::Attached(7), Some(me)), "another node is attached");
+    assert!(superseded(Some(head(10, me, 0)), Some(9), Local::Attached(7), Some(me)), "purged and created again");
+    assert!(superseded(None, Some(9), Local::Attached(7), Some(me)), "purged");
+}
+
+#[test]
+fn the_same_node_coming_back_is_not_superseded() {
+    let (me, other) = (1u128, 2u128);
+    assert!(!superseded(Some(head(9, me, 7)), Some(9), Local::Attached(7), Some(me)), "its own mark");
+    assert!(!superseded(Some(head(9, me, 0)), Some(9), Local::Attached(7), Some(me)), "a clean detach or a rollback, nobody since");
+    assert!(!superseded(Some(head(9, me, 8)), Some(9), Local::Attached(7), Some(me)), "a lost directory is the verdict's `CacheLost`, not this");
+    assert!(!superseded(Some(head(9, other, 7)), Some(9), Local::Attached(7), Some(me)), "its own mark stands, whatever the node calls itself now");
+    assert!(!superseded(Some(head(9, other, 0)), None, Local::Attached(7), None), "a node that does not know its identity judges no holder");
+    assert!(!superseded(None, Some(9), Local::Absent, Some(me)), "a cache that never held a head");
 }
