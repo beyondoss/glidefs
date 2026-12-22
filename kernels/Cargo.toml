@@ -916,6 +916,10 @@ mut_rollback_keeps_mark = []
 mut_rollback_not_counted = []
 # The operator's rollback does not raise the token: the writer that held it (live on another node) is not fenced and can publish over the rollback.
 mut_rollback_no_fence = []
+# `mut_rollback_ignores_name`: an operator rollback clears whatever mark stands, not the writer attach it names.
+mut_rollback_ignores_name = []
+# `mut_seize_keeps_mark_since`: a later attach of the same cache keeps the earlier attach's name.
+mut_seize_keeps_mark_since = []
 # An attach whose token is equal but whose holder differs writes nothing (write == seize): `reconcile` cannot see a holder change.
 mut_attach_skips_holder_change = []
 mut_slot_lost_abandons = []

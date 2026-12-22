@@ -38,4 +38,4 @@ tests:
               instance: n1
             exp_annotations:
               summary: "glidefs n1: an attach was refused, the volume's cache was lost with acknowledged writes unpublished"
-              runbook: "The log line and the 409 carry the writer's attach id and head version. If its node and cache are intact, attach the volume there. If they are gone, accept the rollback to the last published head with POST /api/exports/<name>/rollback?pool=<pool>&inc=<inc> (it clears the mark, counts it in `rollbacks` and fences any writer still holding the old token), then attach again."
+              runbook: "The log line and the 409 carry the writer's attach id and head version. If its node and cache are intact, attach the volume there. If they are gone, accept the rollback to the last published head with POST /api/exports/<name>/rollback?pool=<pool>&inc=<inc>&mark=<mark>&since=<since>, the values in the 409 body (409 mark_moved means another writer attached since: read the new refusal before accepting it; the call clears the mark, counts it in `rollbacks` and fences any writer still holding the old token), then attach again."

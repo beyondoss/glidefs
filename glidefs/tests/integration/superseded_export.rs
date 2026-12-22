@@ -191,9 +191,15 @@ impl Node {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// The operator's rollback of the writer attach the head names now (with none, the name is all zeros: nothing to accept).
+    async fn rollback(&self, s3: &Arc<dyn ObjectStore>, r: &Record) -> (StatusCode, serde_json::Value) {
+        let h = glidefs::head::decode(&glidefs::head::key_of("vol"), &head(s3, r).await).unwrap().0;
+        self.call(Method::POST, r, "/rollback", &format!("&mark={:032x}&since={}", h.head().mark, h.head().mark_since)).await
+    }
+
     /// Take the volume over from a holder that never drained: accept its loss, then attach.
-    async fn take_over(&self, r: &Record, generation: u64) {
-        let (status, body) = self.call(Method::POST, r, "/rollback", "").await;
+    async fn take_over(&self, s3: &Arc<dyn ObjectStore>, r: &Record, generation: u64) {
+        let (status, body) = self.rollback(s3, r).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         self.attach(r, generation).await;
     }
@@ -247,7 +253,7 @@ async fn a_node_taken_back_does_not_serve_the_copy_it_kept() {
     assert_eq!(n0.drain(&vol).await.0, StatusCode::OK);
     assert_eq!(n0.read(5).await, 0);
 
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
     n1.write(5, 0xB5).await;
     n1.detach(&vol).await;
 
@@ -267,7 +273,7 @@ async fn a_superseded_nodes_writes_do_not_come_back() {
     let s3 = bucket();
     let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
     let vol = n0.create(1).await;
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
     // node0 was not told: it still takes a write.
     n0.write(2, 0xA2).await;
     n1.detach(&vol).await;
@@ -285,7 +291,7 @@ async fn a_superseded_dirty_export_is_released_and_says_what_it_dropped() {
     let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
     let vol = n0.create(1).await;
     n0.write(1, 0xA1).await;
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
     let owner = head(&s3, &vol).await;
 
     let (status, body) = n0.drain(&vol).await;
@@ -330,8 +336,8 @@ async fn a_rollback_is_not_undone_by_the_node_it_rolled_back() {
     n0.write(1, 0xA1).await;
     let (status, body) = n1.put("attach", Some(&vol), 2).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
-    assert_eq!((status, &body["rolled_back"]), (StatusCode::OK, &serde_json::Value::Bool(true)), "{body}");
+    let (status, body) = n1.rollback(&s3, &vol).await;
+    assert_eq!((status, &body["rollbacks"]), (StatusCode::OK, &serde_json::json!(1)), "{body}");
 
     n0.attach(&vol, 3).await;
     assert_eq!(n0.read(1).await, 0, "a write the rollback gave up");
@@ -349,7 +355,7 @@ async fn a_rollback_is_not_undone_by_a_restart_and_the_delete_releases_the_expor
     let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
     let vol = n0.create(1).await;
     n0.write(1, 0xA1).await;
-    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
+    let (status, body) = n1.rollback(&s3, &vol).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(n0.drain(&vol).await.0, StatusCode::CONFLICT, "the rollback's token fences the drain");
     let (status, body) = n0.call(Method::DELETE, &vol, "", "").await;
@@ -358,7 +364,7 @@ async fn a_rollback_is_not_undone_by_a_restart_and_the_delete_releases_the_expor
 
     n0.attach(&vol, 3).await;
     n0.write(2, 0xA2).await;
-    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
+    let (status, body) = n1.rollback(&s3, &vol).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let n0 = n0.restart(&s3).await;
     n0.attach(&vol, 5).await;
@@ -374,8 +380,8 @@ async fn a_rollback_that_cleared_nothing_supersedes_nothing() {
     n0.write(1, 0xA1).await;
     n0.detach(&vol).await;
     let owner = head(&s3, &vol).await;
-    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
-    assert_eq!((status, &body["rolled_back"]), (StatusCode::OK, &serde_json::Value::Bool(false)), "{body}");
+    let (status, body) = n1.rollback(&s3, &vol).await;
+    assert_eq!((status, &body["rollbacks"]), (StatusCode::OK, &serde_json::json!(0)), "{body}");
     assert_eq!(head(&s3, &vol).await, owner, "nothing written");
     n0.attach(&vol, 1).await;
     assert_eq!(n0.read(1).await, 0xA1);
@@ -402,7 +408,7 @@ async fn a_restart_without_a_recorded_node_holder_does_not_reopen_a_directory_ta
     let vol = n0.create(1).await;
     n0.write(2, 0xA2).await;
     let config = n0.config(&vol).await;
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
     n1.write(5, 0xB5).await;
     n1.detach(&vol).await;
 
@@ -433,12 +439,12 @@ async fn a_resident_superseded_export_answers_cache_lost_typed() {
     let s3 = bucket();
     let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
     let vol = n0.create(1).await;
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
 
     let (status, body) = n0.put("attach", Some(&vol), 3).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body["error"].as_str().unwrap().starts_with("cache_lost:"), "{body}");
-    n0.take_over(&vol, 4).await;
+    n0.take_over(&s3, &vol, 4).await;
 }
 
 /// A resident export of an incarnation that was purged and created again is superseded: the current record is not stale.
@@ -482,7 +488,7 @@ async fn a_restart_does_not_reopen_a_superseded_directory() {
     let (n0, n1, n2) = (node(1, &s3).await, node(2, &s3).await, node(3, &s3).await);
     let vol = n0.create(1).await;
     n0.write(2, 0xA2).await;
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
     n1.write(5, 0xB5).await;
     n1.detach(&vol).await;
 
@@ -525,7 +531,7 @@ async fn a_handoff_successor_leaves_a_superseded_export_fenced() {
     }];
     let successor = HandoffCoordinator::new(Arc::clone(&n0.router));
     assert!(successor.adopt_snapshot(&listed).await.is_empty());
-    n1.take_over(&vol, 2).await;
+    n1.take_over(&s3, &vol, 2).await;
     n1.write(5, 0xB5).await;
     n1.detach(&vol).await;
     let owner = head(&s3, &vol).await;
