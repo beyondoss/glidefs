@@ -802,8 +802,8 @@ async fn sync_left_behind(caches: Vec<(String, Arc<crate::block::write_cache::Wr
             Err(e) => tracing::error!(export = %name, dirty = left.0, syncing = left.1, error = %e, "left on local disk, NOT synced"),
         }
     });
-    if tokio::time::timeout(std::time::Duration::from_secs(30), futures::future::join_all(flushes)).await.is_err() {
-        tracing::error!("the local flush of what the drain left did not finish in 30s");
+    if let Err(elapsed) = tokio::time::timeout(std::time::Duration::from_secs(30), futures::future::join_all(flushes)).await {
+        tracing::error!(error = %elapsed, "the local flush of what the drain left did not finish in 30s");
     }
 }
 
