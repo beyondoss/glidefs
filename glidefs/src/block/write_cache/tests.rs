@@ -1006,6 +1006,31 @@ async fn test_idle_drain_of_superseded_writer_is_ok_and_writes_nothing() {
     assert_eq!(h.stored_head().await.body, before.body, "superseded writer must not write");
 }
 
+/// A superseded writer whose dirty block holds the bytes its manifest already names has nothing to commit, so no commit meets the fence: it
+/// reads the head before it lets the block go, and is refused. The owner in the same position passes. Red under
+/// `mut_unwritten_flush_unasked`.
+#[tokio::test]
+async fn a_superseded_writer_whose_blocks_need_no_commit_is_refused() {
+    let h = V2Harness::new().await;
+    h.attach(5, 0).await;
+    h.cache.write(0, &[0x5A; 4096]).unwrap();
+    h.try_flush().await.expect("the first flush publishes");
+
+    h.cache.write(0, &[0x5A; 4096]).unwrap();
+    h.try_flush().await.expect("the owner's rewrite of the same bytes needs no commit and passes");
+    assert_eq!(h.cache.dirty_block_count(), 0);
+
+    let _b = h.rival(6, 0).await;
+    let before = h.stored_head().await;
+    h.cache.write(0, &[0x5A; 4096]).unwrap();
+    match h.try_flush().await {
+        Err(CacheError::Fenced { held, superseded_by, newer_owner, .. }) => assert_eq!((held, superseded_by, newer_owner), (5, 6, true)),
+        other => panic!("expected Fenced, got {other:?}"),
+    }
+    assert_eq!(h.cache.dirty_block_count(), 1, "the block it could not publish is still dirty");
+    assert_eq!(h.stored_head().await.body, before.body, "a superseded writer must not write");
+}
+
 #[tokio::test]
 async fn test_flush_end_to_end() {
     let h = V2Harness::new().await;

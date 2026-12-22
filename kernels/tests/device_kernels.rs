@@ -4,7 +4,7 @@
 use glidefs_kernels::backfill_kernel::{Probe, SlotWait, ZC_SLOT_WAIT_DEADLINE_MS as D, clean_wait, needs_backfill};
 use glidefs_kernels::completion_kernel::{Exit, NEG_EIO, Stop, copy_result, exit_result, finish, on_chunk, read_reply, session_stop, start};
 use glidefs_kernels::device_map_kernel::{Load, covered, load_verdict, needs_write, written_after};
-use glidefs_kernels::ublk_ctrl_kernel::{OWNER_MARK, reclaim_verdict, Add, AddId, Ctrl, Scan, add_id_after, add_verdict, ctrl_verdict, legacy_retry, scan_verdict};
+use glidefs_kernels::ublk_ctrl_kernel::{OWNER_MARK, reclaim_verdict, Add, AddId, Ctrl, Scan, Undo, add_id_after, add_verdict, after_failed_build, ctrl_verdict, legacy_retry, scan_verdict};
 
 const QUIESCED: u32 = 2;
 const G: u64 = OWNER_MARK;
@@ -56,19 +56,19 @@ fn dv6_a_worker_that_did_not_shut_down_reports_failure() {
 fn dv4_a_device_recorded_for_another_export_is_not_recovered() {
     assert_eq!(add_verdict(G, QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Recover);
     assert_eq!(add_verdict(G, QUIESCED, Some(b"vol-b"), b"vol-a"), Add::Register);
-    assert_eq!(add_verdict(G, QUIESCED, None, b"vol-a"), Add::Register);
+    assert_eq!(add_verdict(G, QUIESCED, None, b"vol-a"), Add::Hold, "nothing is added beside a parked device that cannot be read");
     assert_eq!(add_verdict(0, QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Register);
     assert_eq!(add_verdict(G, 1, Some(b"vol-a"), b"vol-a"), Add::Register);
 }
 
 #[test]
 fn the_scan_never_touches_a_foreign_or_serving_device() {
-    assert_eq!(scan_verdict(0xdead, QUIESCED, false, false, false), Scan::Foreign);
-    assert_eq!(scan_verdict(G, 1, true, false, false), Scan::Skip);
-    assert_eq!(scan_verdict(0xdead, 0, false, false, false), Scan::Foreign);
-    assert_eq!(scan_verdict(G, QUIESCED, false, false, false), Scan::Kill);
-    assert_eq!(scan_verdict(G, QUIESCED, true, true, false), Scan::Skip);
-    assert_eq!(scan_verdict(G, QUIESCED, true, false, false), Scan::Recover);
+    assert_eq!(scan_verdict(0xdead, QUIESCED, false, false, true, false), Scan::Foreign);
+    assert_eq!(scan_verdict(G, 1, true, false, true, false), Scan::Skip);
+    assert_eq!(scan_verdict(0xdead, 0, false, false, true, false), Scan::Foreign);
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, true, false), Scan::Kill);
+    assert_eq!(scan_verdict(G, QUIESCED, true, true, true, false), Scan::Skip);
+    assert_eq!(scan_verdict(G, QUIESCED, true, false, true, false), Scan::Recover);
 }
 
 #[test]
@@ -76,8 +76,8 @@ fn the_scan_never_touches_a_device_without_glidefss_mark() {
     // A control handle opened by id has no name, so every device reads `none`: only the mark in `ublksrv_flags` tells glidefs's device.
     for state in [0, 1, QUIESCED, 3] {
         for (placed, registered) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert_eq!(scan_verdict(0, state, placed, registered, false), Scan::Foreign, "a DEAD or QUIESCED device with no mark is never reclaimed");
-            assert_eq!(scan_verdict(OWNER_MARK ^ 1, state, placed, registered, false), Scan::Foreign);
+            assert_eq!(scan_verdict(0, state, placed, registered, true, false), Scan::Foreign, "a DEAD or QUIESCED device with no mark is never reclaimed");
+            assert_eq!(scan_verdict(OWNER_MARK ^ 1, state, placed, registered, true, false), Scan::Foreign);
         }
     }
     assert_eq!(add_verdict(0, QUIESCED, Some(b"vol-a"), b"vol-a"), Add::Register);
@@ -90,26 +90,42 @@ fn the_owner_mark_spells_glidefs() {
 
 #[test]
 fn the_sweep_rechecks_the_device_before_it_deletes_it() {
-    assert!(reclaim_verdict(G, 0, false, false), "a marked DEAD device another process left");
-    assert!(reclaim_verdict(G, QUIESCED, false, false));
-    assert!(!reclaim_verdict(0, 0, false, false), "the id was reused by a foreign device");
-    assert!(!reclaim_verdict(0, QUIESCED, false, true));
-    assert!(!reclaim_verdict(G, 1, false, false), "the id now has a serving device");
-    assert!(!reclaim_verdict(G, 0, true, false), "this process's own add is building a device at the id");
-    assert!(reclaim_verdict(G, QUIESCED, true, true), "this process's recovery failed: the device is to be cleared");
+    assert!(reclaim_verdict(G, 0, false), "a marked DEAD device another process left");
+    assert!(reclaim_verdict(G, QUIESCED, false));
+    assert!(!reclaim_verdict(0, 0, false), "the id was reused by a foreign device");
+    assert!(!reclaim_verdict(0, QUIESCED, false));
+    assert!(!reclaim_verdict(G, 1, false), "the id now has a serving device");
+    assert!(!reclaim_verdict(G, 0, true), "this process's own add is building a device at the id");
+    assert!(!reclaim_verdict(G, QUIESCED, true), "a device this process is recovering is never deleted");
+}
+
+/// `mut_scan_reclaims_unnamed` (today): a parked device whose run file cannot be read is nobody's.
+#[test]
+fn a_parked_device_that_cannot_be_read_is_left_alone() {
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, false, false), Scan::Unknown);
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, false, true), Scan::Unknown);
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, true, false), Scan::Kill, "purged or detached: it goes");
+    assert_eq!(scan_verdict(G, 0, false, false, false, false), Scan::Kill, "a DEAD device has no disk");
+}
+
+/// `mut_failed_recover_deletes` (today): a failed recovery deletes the parked device.
+#[test]
+fn a_failed_recovery_keeps_the_device_and_a_failed_add_removes_its_own() {
+    assert_eq!(after_failed_build(true), Undo::Keep);
+    assert_eq!(after_failed_build(false), Undo::Delete);
 }
 
 #[test]
 fn the_scan_reclaims_a_dead_device() {
     // A reservation dropped at shutdown leaves a DEAD device (added, never started or already stopped): nothing can recover it, so it is deleted.
-    assert_eq!(scan_verdict(G, 0, false, false, false), Scan::Kill);
-    assert_eq!(scan_verdict(G, 0, true, false, false), Scan::Kill, "a DEAD device cannot be recovered, placed or not");
-    assert_eq!(scan_verdict(G, 0, true, true, false), Scan::Skip, "an export that already has a device keeps it");
+    assert_eq!(scan_verdict(G, 0, false, false, true, false), Scan::Kill);
+    assert_eq!(scan_verdict(G, 0, true, false, true, false), Scan::Kill, "a DEAD device cannot be recovered, placed or not");
+    assert_eq!(scan_verdict(G, 0, true, true, true, false), Scan::Skip, "an export that already has a device keeps it");
     // A withheld export's parked device waits for the retry that places it; a dead one is no use to anyone (`mut_scan_reclaims_owed`).
-    assert_eq!(scan_verdict(G, QUIESCED, false, false, true), Scan::Skip);
-    assert_eq!(scan_verdict(G, QUIESCED, true, false, true), Scan::Recover);
-    assert_eq!(scan_verdict(G, 0, false, false, true), Scan::Kill);
-    assert_eq!(scan_verdict(G, 3, false, false, false), Scan::Skip, "a state the kernel does not define is left alone");
+    assert_eq!(scan_verdict(G, QUIESCED, false, false, true, true), Scan::Skip);
+    assert_eq!(scan_verdict(G, QUIESCED, true, false, true, true), Scan::Recover);
+    assert_eq!(scan_verdict(G, 0, false, false, true, true), Scan::Kill);
+    assert_eq!(scan_verdict(G, 3, false, false, true, false), Scan::Skip, "a state the kernel does not define is left alone");
 }
 
 #[test]

@@ -614,8 +614,33 @@ impl UblkDevice {
                 timings.start_dev_us = t.elapsed().as_micros();
 
                 if let Some(e) = failure {
-                    rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids, teardown_held_for_rollback);
-                    return Err(e);
+                    use glidefs_kernels::ublk_ctrl_kernel::{Undo, after_failed_build};
+                    match after_failed_build(matches!(mode, DeviceMode::Recover { .. })) {
+                        Undo::Delete => {
+                            rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids, teardown_held_for_rollback);
+                            return Err(e);
+                        }
+                        // The guest holds this device open: no STOP, no DEL.
+                        Undo::Keep => {
+                            if release_queues(dev_id_i32, &worker_dispatch, &dispatched_qids) {
+                                drop(dev);
+                                return Err(e);
+                            }
+                            // A queue's FETCHes are armed and only STOP_DEV or this process's exit ends them: the handles stay, so a purge
+                            // can take the device down and a restart can recover it.
+                            let queues = u16::try_from(worker_dispatch.len()).unwrap_or(u16::MAX);
+                            let half = UblkDevice {
+                                dev_id: dev_id_i32,
+                                dev_path: PathBuf::from(ctrl.get_bdev_path()),
+                                nr_queues: queues,
+                                export_name: export_for_log.clone(),
+                                worker_handles: worker_dispatch.into_iter().map(|(_, snap)| snap).collect(),
+                                _dev: dev,
+                                teardown_held: teardown_held_for_rollback,
+                            };
+                            return Err(anyhow::Error::new(HalfRecovered(std::sync::Mutex::new(Some(half)), format!("{e:#}"))));
+                        }
+                    }
                 }
 
                 let dev_id = i32::try_from(ctrl.dev_info().dev_id)
@@ -941,6 +966,61 @@ fn rollback(
         unfinished.detach("registration rollback");
     }
 }
+
+/// How long a failed recovery waits for a worker to drop a queue before it holds the device instead.
+const RELEASE_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ask the workers to drop the dispatched queues of a recovery that failed, without stopping the device. True when every one is gone, so
+/// closing the char device leaves it as parked as it was found. A queue whose FETCHes are armed does not answer.
+fn release_queues(dev_id: i32, dispatch: &[(usize, super::worker_pool::WorkerHandleSnapshot)], dispatched_qids: &[u16]) -> bool {
+    let waiting: Vec<_> = dispatched_qids
+        .iter()
+        .filter_map(|&qid| {
+            let snap = &dispatch[qid as usize].1;
+            let (done, gone) = tokio::sync::oneshot::channel();
+            let key = super::worker_pool::QueueKey { dev_id, qid };
+            snap.inbox.blocking_send(super::worker_pool::WorkerMsg::RemoveQueue { key, done }).ok()?;
+            signal_eventfd(snap.eventfd.fd());
+            Some(gone)
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + RELEASE_QUEUE_BUDGET;
+    waiting.into_iter().all(|mut gone| loop {
+        match gone.try_recv() {
+            Ok(()) => break true,
+            // A worker that is gone dropped its queues with it.
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break true,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break false,
+        }
+    })
+}
+
+/// A recovery that failed with queues it cannot let go of: the device, still parked and never deleted, held by this process.
+pub struct HalfRecovered(std::sync::Mutex<Option<UblkDevice>>, String);
+
+impl std::fmt::Debug for HalfRecovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HalfRecovered").field(&self.1).finish()
+    }
+}
+
+impl HalfRecovered {
+    /// The held device, once.
+    pub fn take(&self) -> Option<UblkDevice> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+}
+
+impl std::fmt::Display for HalfRecovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recovery failed with armed queues; the device stays parked and held until a purge or a restart: {}", self.1)
+    }
+}
+
+impl std::error::Error for HalfRecovered {}
 
 /// Write 1 to an eventfd, waking any io_uring PollAdd watching it.
 ///

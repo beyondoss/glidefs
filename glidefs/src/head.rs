@@ -200,6 +200,10 @@ static HEAD_FMT_REFUSED: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new())
 /// `glidefs_tag_fenced_total`: tags refused because a newer holder owns the volume ([`HeadHandle::holds`]).
 static TAG_FENCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+pub(crate) fn count_tag_fenced() {
+    TAG_FENCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How many tags were refused as a fenced holder's (tests, and the metric).
 pub fn tag_fenced_total() -> u64 {
     TAG_FENCED.load(std::sync::atomic::Ordering::Relaxed)
@@ -650,6 +654,9 @@ pub struct Committed {
     pub ver: u64,
     /// The token the head holds now (the sync decides `tok'`).
     pub tok: u128,
+    /// Whether this commit's bytes are in the head by a write of its own. `false`: nothing needed writing (`head_kernel::commit_needed`), so the
+    /// store was not asked who owns the head.
+    pub written: bool,
 }
 
 /// A `W-commit` request. `keys` are the new pack keys the manifest names (each must pass `may_name`, checked by the kernel's step).
@@ -1132,9 +1139,9 @@ impl HeadHandle {
     }
 
     /// Does this writer still hold the volume? The stored head is read now (not the handle's `V_own`) and its token compared with `held` by the
-    /// fence's own decision (`fence_kernel::attach_fence`: a token below the stored one is refused). A tag writes a manifest nobody CASes, so it asks
-    /// this first: a holder that was fenced out must not name a manifest under the volume. Writes nothing; a refusal is counted
-    /// (`glidefs_tag_fenced_total`).
+    /// fence's own decision (`fence_kernel::attach_fence`: a token below the stored one is refused). A tag writes a manifest nobody CASes, and a
+    /// flush that writes no commit reports blocks published on its own manifest's word, so both ask this first: a holder that was fenced out
+    /// must do neither. Writes nothing.
     pub async fn holds(&self, held: u128) -> Result<()> {
         let _st = self.st.lock().await;
         let io = Io::new(&*self.store, &self.key, vec![], Body::default());
@@ -1144,7 +1151,6 @@ impl HeadHandle {
             return Err(Error::Gone);
         }
         if glidefs_kernels::fence_kernel::attach_fence(stored.tok, held) == glidefs_kernels::fence_kernel::Fence::Reject {
-            TAG_FENCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Err(Error::Fenced { stored: stored.tok });
         }
         Ok(())
@@ -1167,7 +1173,7 @@ impl HeadHandle {
         // With a commit unanswered it is written anyway: only a write over `V_own` stops the unanswered one from landing after this answer.
         if st.sent.is_empty() && !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
             let h = st.v_own.head();
-            return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok });
+            return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok, written: false });
         }
         let inc = st.v_own.head().inc;
         let mut rebased = 0u32;
@@ -1211,7 +1217,7 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     let ver = o.head().ver;
                     let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
-                    let done = Committed { published: o.head().published, cut_hw: o.head().cut_hw, ver, tok: o.head().tok };
+                    let done = Committed { published: o.head().published, cut_hw: o.head().cut_hw, ver, tok: o.head().tok, written: true };
                     st.own(o, etag, man);
                     return Ok(done);
                 }
@@ -1235,7 +1241,7 @@ impl HeadHandle {
                             if v.conflict == Conflict::Adopt {
                                 if f.head() == c.head() {
                                     // The store holds what this call sent: it landed.
-                                    return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok });
+                                    return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok, written: true });
                                 }
                                 // An earlier unanswered commit of this writer landed: this one is made over it.
                                 continue;
