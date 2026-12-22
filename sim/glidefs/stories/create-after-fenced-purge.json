@@ -1,0 +1,13 @@
+{
+  "seed": 8251788133191774988,
+  "nodes": 2,
+  "setup": {"heads":"Dynamo","path":"Handler","flush_blocks":8},
+  "steps": [
+    {"id":5,"gap_ms":427,"act":{"Guest":[0,{"Write":{"page":65504,"pages":1,"fua":false,"fill":"Own"}}]}},
+    {"id":8,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":11,"gap_ms":428,"act":{"Control":[2,{"Fork":{"on":0,"from":{"Volume":0}}}]}},
+    {"id":29,"gap_ms":0,"act":{"Control":[2,"Purge"]}},
+    {"id":30,"gap_ms":0,"act":{"Control":[2,{"Create":{"on":0}}]}},
+    {"id":33,"gap_ms":1536,"act":{"Chaos":{"FailSyncs":{"node":0,"n":1}}}}
+  ]
+}

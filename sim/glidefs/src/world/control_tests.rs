@@ -182,11 +182,13 @@ fn a_caller_that_was_overtaken_lets_go() {
         let calls = s.run(c, 0, Op::Detach);
         assert!(refused(&calls, Drain, "superseded"), "{calls:?}");
         assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Get, Get, Drain, Detach]);
-        // GlideFS keeps a superseded export that owes blocks (`api.rs`, the superseded drain's test), so instd's release of it fails.
-        assert!(refused(&calls, Detach, "unnamed"), "{calls:?}");
+        // GlideFS lets a superseded export go, and says that it owed blocks.
+        assert!(matches!(calls.last(), Some((Detach, Some(Answer::Dropped(1..))))), "{calls:?}");
         let calls = s.run(c, 0, Op::Purge);
         assert!(refused(&calls, Purge, "fenced"), "{calls:?}");
         assert!(c.live().is_empty());
+        // The volume still exists, and instd still has its reference: a create of that name attaches it, and never makes a second one.
+        assert!(!s.run(c, 0, Op::Create { on: 0 }).iter().any(|call| call.0 == Create));
 
         // Nothing unpublished: the drain has nothing to do, and the tag is refused.
         s.ok(c, 1, Op::Create { on: 0 });

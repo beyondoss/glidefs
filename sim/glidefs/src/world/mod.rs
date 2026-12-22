@@ -89,9 +89,10 @@ impl World {
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
             Act::Stale(vol, op) => stale::act(self, s.id, *vol, *op),
-            Act::Gc { .. } => {
-                let answer = gc::pass(self, s.id);
-                self.history.push(What::Answer { step: s.id, call: 0, answer });
+            Act::Gc { grace_ms } => {
+                if let Some(answer) = gc::pass(self, s.id, Duration::from_millis(u64::from(*grace_ms))) {
+                    self.history.push(What::Answer { step: s.id, call: 0, answer });
+                }
             }
             Act::Control(vol, op) => self.control.step(self, s, *vol, *op),
         }
@@ -137,5 +138,5 @@ impl World {
 /// Whether an answer says the thing was done.
 #[cfg(test)]
 pub fn done(a: &Answer) -> bool {
-    matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_))
+    matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_) | Answer::Dropped(_))
 }

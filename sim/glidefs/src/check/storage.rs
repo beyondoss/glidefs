@@ -118,6 +118,9 @@ impl Rule for Storage {
 fn broken(f: &Finding, settled: bool) -> bool {
     match f.severity {
         Severity::Missing | Severity::Corrupt | Severity::Unreadable => true,
+        // Not garbage yet: GlideFS keeps a pack its writer may still name until a seize, the second commit after it or a purge (the repository's `ARCHITECTURE.md`,
+        // the slot rule; `kernels/src/pack_window.rs`), and a volume that is idle at settle reaches none of them.
+        Severity::Unreachable if f.family.starts_with("pending-") => false,
         // The simulated collector has no `index_delete` (it needs a real S3 endpoint), so it cannot sweep orphaned snapshot index entries.
         Severity::Unreachable => settled && f.family != "snapshot-index",
     }
@@ -151,6 +154,8 @@ mod tests {
         assert_eq!(judge(Severity::Unreachable, "pack", false), None);
         assert_eq!(judge(Severity::Unreachable, "pack", true).as_deref(), Some("leak_pack"));
         assert_eq!(judge(Severity::Unreachable, "snapshot-index", true), None);
+        assert_eq!(judge(Severity::Unreachable, "pending-pack", true), None);
+        assert_eq!(judge(Severity::Unreachable, "creating-head", true).as_deref(), Some("leak_creating-head"));
     }
 
     #[test]

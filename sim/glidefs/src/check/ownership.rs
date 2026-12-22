@@ -147,6 +147,8 @@ pub struct Owner {
     token: Token,
     token_at: Time,
     held: BTreeMap<NodeId, Token>,
+    /// The newest token any request carried, answered or not.
+    asked: Token,
     /// When each superseded process first acknowledged a write it can never publish.
     owes: BTreeMap<Boot, Time>,
 }
@@ -227,6 +229,16 @@ impl Owner {
     /// Whether a publish sent to `boot` at `sent` and answered Ok was a false promise.
     pub fn published_stale(&self, boot: Boot, sent: Time) -> bool {
         self.superseded(boot.node) && self.owes.get(&boot).is_some_and(|at| *at < sent)
+    }
+
+    /// A request that carries `token` was sent.
+    pub fn asked(&mut self, token: Token) {
+        self.asked = self.asked.max(token);
+    }
+
+    /// Whether anyone was ever sent a newer token than `node` attached with. Nothing else can supersede it.
+    pub fn may_be_superseded(&self, node: NodeId) -> bool {
+        self.held.get(&node).is_none_or(|t| *t < self.asked)
     }
 
     pub fn superseded(&self, node: NodeId) -> bool {

@@ -101,6 +101,8 @@ pub(super) enum Life {
     /// A detach is running or failed (`Detaching`, `Failed`): no guest, and the export may still be there.
     Detaching,
     Purging,
+    /// instd after a fenced purge: the record is gone, but `export_refs` still names `{pool, inc}`.
+    Retired,
 }
 
 #[derive(Clone)]
@@ -259,13 +261,13 @@ impl Control {
 
     /// The volumes that exist, as far as the caller knows.
     pub fn live(&self) -> Vec<Vol> {
-        self.state().vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging)).map(|(vol, _)| *vol).collect()
+        self.state().vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging | Life::Retired)).map(|(vol, _)| *vol).collect()
     }
 
     /// Every snapshot not deleted and every base: what a fork can be made of besides a volume.
     pub fn copies(&self) -> Vec<Source> {
         let state = self.state();
-        let kept = state.vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging));
+        let kept = state.vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging | Life::Retired));
         let snapshots = kept.flat_map(|(vol, v)| (0u8..).zip(&v.snapshots).filter(|(_, s)| s.is_some()).map(|(nth, _)| Source::Snapshot(*vol, nth)));
         snapshots.chain(state.bases.keys().map(|b| Source::Base(*b))).collect()
     }
@@ -339,6 +341,11 @@ impl Control {
             _ => None,
         };
         match op {
+            // `VolumeManager::place`: a named volume is adopted by attach, never created.
+            Op::Create { on } if matches!(v.life, Life::Retired) && run.up(on).is_some() => {
+                v.life = Life::Detached;
+                self.place(run, v, on);
+            }
             Op::Create { on } if matches!(v.life, Life::Absent) && run.up(on).is_some() => {
                 let Some((token, _)) = self.claim(run, on) else { return };
                 *v = Volume { bytes: BYTES, home: on, ..Volume::default() };
@@ -477,6 +484,7 @@ impl Control {
                         (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code })
                     }
                     Request::Snapshot => (Answer::Snapshot(v["sequence"].as_u64().expect("a snapshot has a sequence")), Got::Ok(v)),
+                    Request::Detach => (v["dropped_blocks"].as_u64().map_or(Answer::Ok, Answer::Dropped), Got::Ok(v)),
                     _ => (Answer::Ok, Got::Ok(v)),
                 }
             }
@@ -758,8 +766,10 @@ impl Control {
         let (path, record) = named.split_once('?').expect("a record");
         let uri = format!("{path}?purge=true&generation={generation}&lease_revision={lease}&{record}");
         let got = self.call(run, v.home, Request::Purge, v.token, Method::DELETE, uri, vec![], COMMAND);
-        if got.ok() || got.is("fenced") {
+        if got.ok() {
             *v = Volume::default();
+        } else if got.is("fenced") {
+            v.life = Life::Retired;
         }
     }
 }

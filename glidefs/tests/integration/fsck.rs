@@ -368,3 +368,26 @@ async fn a_key_the_layout_does_not_know_is_reported() {
     let found = check(&objects, &meta, DB, Depth::References).await.unwrap();
     assert_eq!(found.findings.iter().map(|f| (f.severity, f.family.as_str())).collect::<Vec<_>>(), vec![(Severity::Unreachable, "unknown"); 3]);
 }
+
+/// A pack the volume's writer may still name is held, not garbage: the collector keeps it for as long as the head stands where it is.
+#[tokio::test]
+async fn a_pack_its_writer_may_still_name_is_told_from_garbage_and_so_is_a_creating_head() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let meta: Arc<dyn MetaStore> = Arc::new(Meta::default());
+    let heads = HeadRegister::new(Arc::new(Scoped::new(Arc::clone(&meta), "exports/p")));
+    let empty: Bytes = VolumeManifest::new(1 << 30, BLOCK as u32).serialize().unwrap().into();
+    heads.create_unheld("v", 5, HeadLife::Live, Bytes::from_static(b"{}"), empty.clone()).await.unwrap();
+    heads.create_unheld("half", 5, HeadLife::Creating, Bytes::from_static(b"{}"), empty).await.unwrap();
+    let h = heads.read("v").await.unwrap().unwrap().head().clone();
+    let pack = |inc: u128, tok: u128, seq: u64| glidefs::block::pack_ref::PackRef::vol("v", inc, tok, seq, 1).key("db/exports/p", 0);
+    let held = [pack(h.inc, h.tok, h.published), pack(h.inc, h.tok + 1, 0)];
+    let dead = [pack(h.inc, h.tok - 1, h.published + 9), pack(h.inc + 1, h.tok, h.published)];
+    for key in held.iter().chain(&dead) {
+        objects.put(&Path::from(key.as_str()), PutPayload::from_static(b"x")).await.unwrap();
+    }
+    let found = check(&objects, &meta, DB, Depth::References).await.unwrap().findings;
+    let family = |key: &str| found.iter().find(|f| f.key.trim_start_matches('/') == key).map(|f| f.family.as_str());
+    assert_eq!(held.each_ref().map(|k| family(k.trim_start_matches('/'))), [Some("pending-pack"); 2], "{found:?}");
+    assert_eq!(dead.each_ref().map(|k| family(k.trim_start_matches('/'))), [Some("pack"); 2], "{found:?}");
+    assert_eq!(found.iter().filter(|f| f.family == "creating-head").map(|f| f.name.as_str()).collect::<Vec<_>>(), ["volume:p/half"], "{found:?}");
+}

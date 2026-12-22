@@ -262,6 +262,7 @@ impl Data {
             Request::Rollback => Some(Ask::Rollback),
             _ => None,
         };
+        v.owner.asked(token);
         if let Some(ask) = ask {
             v.owner.mark.send(key, on.node, ask);
         }
@@ -275,7 +276,7 @@ impl Data {
         let step = key.0;
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
-        if !matches!(answer, Answer::Ok | Answer::Snapshot(_)) {
+        if !matches!(answer, Answer::Ok | Answer::Snapshot(_) | Answer::Dropped(_)) {
             // A refusal below 500 did nothing; anything else may have.
             if let (Request::Create, Control::Fork { .. }, Answer::Refused { status: ..500, .. }, Some(f)) = (request, op, answer, &mut v.forking) {
                 f.open = f.open.saturating_sub(1);
@@ -292,7 +293,12 @@ impl Data {
             };
             return Ok(());
         }
-        let publishes = matches!(request, Request::Detach | Request::Drain | Request::Snapshot | Request::Tag);
+        if matches!(answer, Answer::Dropped(_)) && !v.owner.may_be_superseded(on.node) {
+            let text = format!("step {step}: node {} dropped unpublished writes of volume {vol}, which nobody took from it; {}", on.node, story(v));
+            return Err(broken("ownership", "owner_dropped_writes", text));
+        }
+        // A superseded holder's detach that says what it dropped promises nothing.
+        let publishes = matches!(request, Request::Detach | Request::Drain | Request::Snapshot | Request::Tag) && !matches!(answer, Answer::Dropped(_));
         if publishes && v.owner.published_stale(on, at) {
             let text = format!("step {step}: node {} answered {request:?} of volume {vol} Ok, owing a write acknowledged after it was superseded; {}", on.node, story(v));
             return Err(broken("ownership", "old_owner_published", text));
@@ -320,7 +326,7 @@ impl Data {
             }
             Request::Detach => {
                 // The handler is closed before the last drain, so every write answered before this answer is published.
-                if v.owner.detached(key, disk) && v.owner.reign == reign {
+                if v.owner.detached(key, disk) && v.owner.reign == reign && publishes {
                     v.cover(now, true);
                 }
             }
