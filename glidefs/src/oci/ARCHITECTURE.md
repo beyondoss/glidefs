@@ -137,6 +137,8 @@ BlockHandler A (base)      BlockHandler B (target)
           OCI manifest: layer 0 = full base, layer 1 = delta
 ```
 
+The delta compares content wherever metadata is equal (`ext4/ARCHITECTURE.md`, Delta). `BlockHandler::blocks_differing_from` spares the unchanged bytes: a chunk whose pack list is the base's is equal, one whose list only gained packs differs at most in the blocks those packs name (`kernels/src/chunk_delta.rs`), and anything else is read.
+
 `push_delta_image()` exports base and delta in parallel. Layer 0 upload is idempotent — `push_blob` skips it if the digest already exists in the registry.
 
 ### Error Paths

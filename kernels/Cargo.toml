@@ -152,6 +152,8 @@ mut_expired_cut_writes = []
 mut_store_config_unchecked = []
 
 # A block not present locally is read from the local file:.
+# mut_delta_any_longer_list_is_appended: see kernels/src/chunk_delta.rs
+mut_delta_any_longer_list_is_appended = []
 mut_absent_block_reads_local = []
 # A block the pack index names, not in the clean cache, reads as zeros.
 mut_named_block_reads_zero = []

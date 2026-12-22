@@ -201,6 +201,8 @@ pub fn export_delta_layer(
     let (temp_file, writer_chain) = new_writer_chain()?;
 
     let rt = tokio::runtime::Handle::current();
+    // Blocks both snapshots read from the same packs are not fetched to compare them.
+    let differing = rt.block_on(target_handler.blocks_differing_from(&base_handler)).map_err(io::Error::other)?;
     let base_adapter = crate::oci::BlockAdapter::new(&base_handler, rt.clone());
     let target_adapter = crate::oci::BlockAdapter::new(&target_handler, rt);
 
@@ -208,7 +210,7 @@ pub fn export_delta_layer(
     let mut target_reader = ext4::reader::Reader::new(target_adapter)?;
 
     let writer_chain =
-        ext4::diff_to_tar(&mut base_reader, &mut target_reader, writer_chain)?;
+        ext4::diff_to_tar(&mut base_reader, &mut target_reader, writer_chain, &|offset| differing.same(offset))?;
 
     finish_layer(temp_file, writer_chain)
 }
