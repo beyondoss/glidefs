@@ -22,7 +22,7 @@
 //! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
 //! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`) |
-//! | 500 `detaching` | the node may hold a claim on the volume or its source |
+//! | 500 `detaching` | the node may hold a claim on the volume or its source. A node that started with the files of a volume whose purge may have happened withholds it and retries the recovery, and each try claims the name |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
 //! | 400, 507, anything else | never: an honest caller sends nothing malformed, and there is no ublk to fill |
@@ -169,6 +169,8 @@ struct State {
     /// Nodes that may keep a claim on the name (`detach_handoff`: a teardown that runs or is stranded), or still run a resize.
     held: BTreeSet<NodeId>,
     resizing: BTreeSet<NodeId>,
+    /// Nodes that stopped with the volume's files still on their disk: their next start recovers it.
+    kept: BTreeSet<NodeId>,
     snapshots: u32,
     deleted: BTreeSet<u8>,
     closed: bool,
@@ -352,6 +354,9 @@ impl Progress {
             if disk == DiskLeft::Nothing {
                 v.lost |= v.mark.contains(&boot.node);
                 v.may_hold.remove(&boot.node);
+                v.kept.remove(&boot.node);
+            } else if v.may_hold.contains(&boot.node) {
+                v.kept.insert(boot.node);
             }
         }
     }
@@ -455,6 +460,7 @@ impl Progress {
         // A latched cache cannot drain (`ARCHITECTURE.md`, `SyncLatch`), and only a drain that emptied it clears the mark.
         let latched = matches!(c.request, Request::Detach | Request::Purge) && self.latched.remove(&(c.on.node, c.vol));
         if claims(c.request) {
+            v.kept.remove(&c.on.node);
             v.held.remove(&c.on.node);
             v.resizing.remove(&c.on.node);
         }
@@ -554,7 +560,10 @@ impl Progress {
         // The volume, and the one a fork reads.
         let touched = || [Some(c.vol), source_vol].into_iter().flatten();
         let any = |fits: &dyn Fn(Vol, &State) -> bool| touched().any(|vol| self.vols.get(&vol).is_some_and(|s| fits(vol, s)));
-        let detaching = any(&|vol, s| s.held.contains(&node) || self.pending(vol, |o| o.on == c.on && claims(o.request)));
+        // A start that cannot recover a volume (its head is claimed by a purge) retries it, and each try claims the name.
+        let detaching = any(&|vol, s| {
+            s.held.contains(&node) || s.purging && s.kept.contains(&node) || self.pending(vol, |o| o.on == c.on && claims(o.request))
+        });
         let resizing = any(&|vol, s| s.resizing.contains(&node) || self.pending(vol, |o| o.on == c.on && matches!(o.op, Control::Resize { .. })));
         let unfinished = any(&|vol, s| {
             // Once all is healed, a create's own retry adopts the head it left.
@@ -1289,6 +1298,21 @@ mod tests {
         let detach = h.step;
         h.io(N0, W, Answer::IoError("Io".into())).late(detach, Answer::Ok);
         assert_eq!(h.judge(), None, "a detach in flight");
+    }
+
+    #[test]
+    fn a_start_that_cannot_recover_a_purged_volume_holds_its_name_for_each_try() {
+        let again = Boot { node: 0, boot: 2 };
+        let mut h = made();
+        h.failed(PURGE, 1, Answer::TimedOut);
+        h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(again));
+        h.call(again, 0, PURGE.0, PURGE.1, 1).refused(500, "detaching");
+        assert_eq!(h.judge(), None);
+
+        let mut h = made();
+        h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(again));
+        h.call(again, 0, DETACH.0, DETACH.1, 1).refused(500, "detaching");
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "no purge: the recovery has no reason to fail");
     }
 
     #[test]
