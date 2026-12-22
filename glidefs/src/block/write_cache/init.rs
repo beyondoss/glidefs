@@ -421,6 +421,7 @@ impl WriteCache<Initializing> {
             #[cfg(test)]
             punch_fault: AtomicBool::new(false),
             slot_unemptied: AtomicBool::new(false),
+            restamp: tokio::sync::watch::Sender::new(None),
             sequence,
             wal,
             export_name,
@@ -684,6 +685,7 @@ impl WriteCache<Initializing> {
             #[cfg(test)]
             punch_fault: AtomicBool::new(false),
             slot_unemptied: AtomicBool::new(false),
+            restamp: tokio::sync::watch::Sender::new(None),
             sequence,
             wal,
             export_name,

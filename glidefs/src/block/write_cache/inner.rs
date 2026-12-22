@@ -748,6 +748,10 @@ pub(crate) struct CacheInner {
     /// Latched when a failed write's slot could not be emptied (`discard_failed_write`): writes are refused until a restart.
     pub(super) slot_unemptied: AtomicBool,
 
+    /// The writer's name this open found on the head and has not yet replaced (`(mark, mark_since)`, `head_kernel::owes_restamp`): `None` owes
+    /// nothing. Set before the flush scheduler starts; the scheduler settles it (`WriteCache::restamp`).
+    pub(super) restamp: tokio::sync::watch::Sender<Option<(u128, u64)>>,
+
     /// Monotonic sequence counter for WAL replay ordering and snapshot versioning.
     /// Lock-free AtomicU64.
     pub(super) sequence: SequenceNumber,
