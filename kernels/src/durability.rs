@@ -1340,7 +1340,7 @@ pub open spec fn g_after_checkpoint(g: G, dir_ok: bool, quiet: bool, handoff: bo
 pub open spec fn truncates(g: G, dir_ok: bool, quiet: bool, handoff: bool) -> bool {
     let g1 = g_after_checkpoint_rename(g);
     let g2 = g_after_checkpoint_sync(g, dir_ok);
-    checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, quiet, handoff) == Ckpt::Truncate
+    checkpoint_spec(true, g1.dir_epoch, g2.dir_synced, quiet, handoff, false) == Ckpt::Truncate
 }
 
 pub closed spec fn recover_plan_of(g: G) -> RecoverPlan {
@@ -1799,6 +1799,12 @@ pub proof fn thm_w_no_write_is_acknowledged_on_a_fenced_or_degraded_export(v: Vo
 }
 
 } // verus!
+
+impl Default for SyncLatch {
+    fn default() -> Self {
+        SyncLatch::new()
+    }
+}
 
 impl Default for GroupState {
     fn default() -> Self {
