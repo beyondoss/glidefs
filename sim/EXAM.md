@@ -23,7 +23,10 @@ nothing in the compiler stops a person passing `--features glidefs/mut_x` to a r
 
 ## Scoreboard
 
-8 of 44 put-back bugs found. In the build without any bug (the control): 20 of 1000 seeds fail without any bug, in 129 s on 4 cores: 1 copies/copy_missed_write 7 data/future_or_foreign_write 4
+8 of 44 put-back bugs found.
+
+The control, the build with no bug put back, fails 20 of 1000 seeds (129 s on 4 cores):
+1 copies/copy_missed_write 7 data/future_or_foreign_write 4
 data/lost_flushed_write 1 data/unsettled 4 storage/leak_pack 3 storage/missing_snapshot
 
 | bug | what was wrong | what a customer saw | put back by | found by random stories | covering test |
@@ -73,7 +76,8 @@ data/lost_flushed_write 1 data/unsettled 4 storage/leak_pack 3 storage/missing_s
 | f19 | #170 F19: recovery read zeros for a block written before a rotation | acknowledged writes lost after a crash | `mut_f19_today` | **Found**: `data/lost_flushed_write`, 81 seeds | `test_a_crash_after_a_rotation_and_before_a_checkpoint_recovers_both_sides_of_it` |
 | failed-sync | #444: after a failed fsync the next FLUSH succeeded | flushed writes lost on power loss | `mut_failed_sync_forgotten` | **Found**: `data/lost_flushed_write`, 878 seeds `guest`/`gen`: FailSyncs, two flushes, then power loss | `a_failed_sync_is_never_forgotten` |
 
-"kernels tests" are `glidefs-kernels`'s own, run with the feature. Rows that ask for `progress.rs` to be registered come from one gap: `check::rules()` holds `Data` and `Storage` only, so no `progress/*` key can show.
+"kernels tests" are `glidefs-kernels`'s own, run with the feature. 
+Rows that ask for `progress.rs` to be registered come from one gap: `check::rules()` holds `Data` and `Storage` only, so no `progress/*` key can show.
 
 ## Listed bugs the simulator does not put back
 
