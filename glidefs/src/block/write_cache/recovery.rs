@@ -30,6 +30,9 @@ impl WriteCache<Recovering> {
 
         if dirty_count == 0 {
             info!("no dirty blocks, recovery complete");
+        } else if self.inner.local_sync.failed() {
+            // A metadata snapshot claims its blocks' data is durable: the record of the failed sync keeps the WAL instead.
+            info!(dirty_blocks = dirty_count, "recovery complete without a checkpoint: a sync of the local cache failed");
         } else {
             info!(dirty_blocks = dirty_count, "starting recovery");
 

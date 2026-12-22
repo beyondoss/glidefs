@@ -791,3 +791,35 @@ async fn a_boot_over_a_clean_leftover_with_no_head_touches_nothing() {
     assert_eq!(n0.router.withheld_count(), 1);
     assert_eq!(files(&n0.dir), before);
 }
+
+/// A torn record after a failed sync refuses the open until the machine restarts. The way out on this node: the operator accepts the loss
+/// (`/rollback`), and the attach at the new token removes the directory (`cache_loss::superseded`) and opens the volume. No file is removed by hand.
+#[tokio::test]
+async fn a_rollback_gets_a_volume_out_of_the_refusal_a_torn_record_after_a_failed_sync_makes() {
+    let s3 = bucket();
+    let n0 = node(1, &s3).await;
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    n0.router.stop_flush_schedulers().await;
+    drop(n0.router);
+
+    let boot_record = n0.dir.path().join("vol.boot");
+    let mut record = std::fs::read(&boot_record).unwrap();
+    record.truncate(36);
+    record.extend_from_within(..); // a sync failed in the boot the cache was opened in
+    std::fs::write(&boot_record, record).unwrap();
+    let wal = std::fs::OpenOptions::new().append(true).open(n0.dir.path().join("vol.wal")).unwrap();
+    std::io::Write::write_all(&mut &wal, &[0xFF; 10]).unwrap();
+
+    let n0 = Node { id: n0.id, router: router(&n0.dir, &s3).await, dir: n0.dir };
+    let (status, body) = n0.put("attach", Some(&vol), 1).await;
+    assert!(!status.is_success() && body.to_string().contains("refusing to open"), "{status} {body}");
+
+    let (status, body) = n0.rollback(&s3, &vol).await;
+    assert_eq!((status, &body["rollbacks"]), (StatusCode::OK, &serde_json::json!(1)), "{body}");
+    n0.attach(&vol, 2).await;
+    assert_eq!(n0.read(2).await, 0, "the write the rollback gave up");
+    n0.write(3, 0xA3).await;
+    n0.drain(&vol).await;
+    assert_eq!(n0.read(3).await, 0xA3);
+}

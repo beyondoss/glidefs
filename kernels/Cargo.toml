@@ -259,6 +259,13 @@ mut_d7b_today = []
 mut_w1_today = []
 # A failed sync of the data files or the WAL leaves no trace (origin/main): the next FLUSH answers Ok.
 mut_failed_sync_forgotten = []
+mut_restart_is_power_loss = []
+mut_restart_forgets_failed_sync = []
+mut_latched_open_rewrites_wal = []
+mut_open_recorded_after_failed_sync = []
+mut_unmarked_record_kept = []
+mut_successor_ignores_failed_sync = []
+mut_takeover_never_looks = []
 # Theorem G (`gc_liveness`): Verus red on `gc_liveness::lemma_every_event_keeps_the_invariant` each.
 # A dedup hit proceeds whatever the slot says (the collector's claim and a writer's hit race).
 mut_g1_today = []
