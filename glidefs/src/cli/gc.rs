@@ -4103,7 +4103,7 @@ mod tests {
         assert!(!crate::oci::blob_pool::marked_blobs(&s3, oci).await.unwrap().contains("layer"));
         // A publish that crashed leaves its marker; the operator's abandon removes it and the blob is collectable again.
         s3.delete(&ObjectPath::from(blob_claim_key(oci, "layer", 7))).await.unwrap();
-        hold_blob(&s3, oci, "layer", "crashed", crate::oci::blob_pool::fresh_owner(), 1).await.unwrap();
+        let _ = hold_blob(&s3, oci, "layer", "crashed", crate::oci::blob_pool::fresh_owner(), 1).await.unwrap();
         // The passes above are over: the leases they left are the ones an operator waits out (`an_abandon_refuses_while_a_collector_lease_stands`
         // is the refusal while one stands), so the abandon runs on a pool whose collectors have expired.
         let past = format!("7 {}", now_ms() - gc_liveness::REAP_MARGIN_MS - 1);
@@ -6219,7 +6219,7 @@ mod tests {
         let owner = Owner::fresh();
         assert!(hold_layer_for_publish(&s3, "test", &layer, "img", owner).await.is_err(), "the stale claim blocks the bless");
         assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (1, 0));
-        hold_layer_for_publish(&s3, "test", &layer, "img", owner).await.unwrap();
+        let _ = hold_layer_for_publish(&s3, "test", &layer, "img", owner).await.unwrap();
     }
 
     /// NEW-5: sidecars of a manifest (`.boot-set.meta`, `.runspec`) are not manifests: they do not stop the collector.
@@ -6534,8 +6534,8 @@ mod tests {
         let s3: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let layer = format!("sha256:{}", "ab".repeat(32));
         let o5 = Owner::fresh();
-        hold_layer_for_publish(&s3, "test", &layer, "img", o5).await.unwrap();
-        hold_layer_for_publish(&s3, "test", &layer, "img2", o5).await.unwrap();
+        let _ = hold_layer_for_publish(&s3, "test", &layer, "img", o5).await.unwrap();
+        let _ = hold_layer_for_publish(&s3, "test", &layer, "img2", o5).await.unwrap();
         let old = ObjectPath::from(format!("test/layer-pending/{}/img.mk", "ab".repeat(32)));
         s3.put(&old, object_store::PutPayload::from_static(b"")).await.unwrap();
         assert_eq!(abandon_bless_markers(&s3, "test", "img", &crate::block::content_store::test_cond_delete(&s3)).await.unwrap(), (2, 0));

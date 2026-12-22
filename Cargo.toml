@@ -23,6 +23,8 @@ lto = false
 codegen-units = 16
 
 [workspace.lints.rust]
+# A dropped `Result` is a swallowed error (four `read_exact` calls once lost their `?` with only a warning): it does not compile.
+unused_must_use = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
 # Workspace-wide lints. Restriction-level rules below are intentionally `warn`,
