@@ -1,0 +1,10 @@
+{
+  "seed": 14156012662050252037,
+  "nodes": 1,
+  "steps": [
+    {"id":5,"gap_ms":0,"act":{"Control":[1,{"Create":{"on":0}}]}},
+    {"id":11,"gap_ms":67035,"act":{"Control":[1,"Snapshot"]}},
+    {"id":12,"gap_ms":67483,"act":{"Chaos":{"Link":{"node":0,"store":"Both","what":"Down","for_ms":1993}}}},
+    {"id":14,"gap_ms":0,"act":{"Control":[1,{"DeleteSnapshot":{"nth":0}}]}}
+  ]
+}

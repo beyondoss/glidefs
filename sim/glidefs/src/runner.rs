@@ -3,7 +3,7 @@ use crate::check::Violation;
 use crate::history::Event;
 use crate::plan::Plan;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,8 @@ pub struct Done {
     pub virtual_time: Duration,
     pub panics: u64,
     pub reach: BTreeMap<String, u32>,
+    /// What the plan asked for and the world did not do.
+    pub unbuilt: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -277,7 +279,9 @@ fn differ(a: &Outcome, b: &Outcome) -> Option<String> {
 /// A plan as a person edits it: a step to a line.
 pub fn plan_json(plan: &Plan) -> String {
     let steps: Vec<String> = plan.steps.iter().map(|s| format!("\n    {}", serde_json::to_string(s).expect("a step is JSON"))).collect();
-    format!("{{\n  \"seed\": {},\n  \"nodes\": {},\n  \"steps\": [{}\n  ]\n}}", plan.seed, plan.nodes, steps.join(","))
+    let setup = serde_json::to_string(&plan.setup).expect("a setup is JSON");
+    let steps = steps.join(",");
+    format!("{{\n  \"seed\": {},\n  \"nodes\": {},\n  \"setup\": {setup},\n  \"steps\": [{steps}\n  ]\n}}", plan.seed, plan.nodes)
 }
 
 /// A saved failure.
@@ -330,6 +334,7 @@ struct Tally {
     simulated: Duration,
     groups: BTreeMap<(String, String), Group>,
     reach: BTreeMap<String, u32>,
+    unbuilt: BTreeSet<String>,
 }
 
 impl Tally {
@@ -340,6 +345,7 @@ impl Tally {
             for (what, n) in &done.reach {
                 *self.reach.entry(what.clone()).or_default() += n;
             }
+            self.unbuilt.extend(done.unbuilt.iter().cloned());
         }
         let Some(v) = outcome.violation else { return };
         std::fs::create_dir_all(dir).expect("a directory for failures");
@@ -367,7 +373,13 @@ impl Tally {
         for ((rule, kind), g) in &self.groups {
             println!("  {rule}/{kind}: {} stories, shortest {} steps (seed {}) {}", g.count, g.steps, g.seed, g.file.display());
         }
-        for (what, n) in &self.reach {
+        // The holes come before the counts.
+        let (waiting, never): (Vec<_>, Vec<_>) = self.reach.iter().filter(|(_, n)| **n == 0).partition(|(what, _)| self.unbuilt.contains(crate::r#gen::needs(what)));
+        println!("never reached: {}", if never.is_empty() { "nothing".into() } else { never.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>().join(", ") });
+        for (what, _) in waiting {
+            println!("not simulated yet ({}): {what}", crate::r#gen::needs(what));
+        }
+        for (what, n) in self.reach.iter().filter(|(_, n)| **n > 0) {
             println!("  reached {what}: {n}");
         }
     }

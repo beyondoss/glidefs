@@ -68,6 +68,8 @@ fn main() {
         }
     };
     for s in SCENARIOS {
+        // A run of it is seconds of real time, not milliseconds.
+        let seeds = if s.name == "behind_a_chain" { seeds.min(20) } else { seeds };
         for schedule in [RANDOM, PCT] {
             report(&format!("{} {schedule:?}", s.name), repeats(s, schedule, seeds));
         }

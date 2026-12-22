@@ -154,6 +154,11 @@ impl Cloud {
         lock(&self.net).lines.values_mut().for_each(|l| (l.faults, l.denied) = ([None; 2], [false; 2]));
     }
 
+    /// How many uploads the bucket has put together from parts.
+    pub fn multipart_uploads(&self) -> u64 {
+        lock(&self.bucket).multipart
+    }
+
     /// What is stored, with no latency and no faults: for fsck and settle only.
     pub fn truth(self: &Arc<Self>) -> (Arc<dyn ObjectStore>, Arc<dyn MetaStore>) {
         let link = Link { cloud: Arc::clone(self), who: None };
