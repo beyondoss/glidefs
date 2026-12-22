@@ -130,6 +130,7 @@ impl Register {
             pool: pool.to_string(),
             turn: Mutex::new(None),
             started: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             held: AtomicUsize::new(0),
         })
     }
@@ -206,6 +207,8 @@ pub(super) struct PoolRegister {
     /// The pool's turn to work, given up while it waits for a listing.
     turn: Mutex<Option<OwnedSemaphorePermit>>,
     started: AtomicBool,
+    /// Counted in `Round::paused`: a pool dropped while it waits for room leaves that count too.
+    paused: AtomicBool,
     /// The keys this pool is charged.
     held: AtomicUsize,
 }
@@ -254,7 +257,7 @@ impl PoolRegister {
     pub(super) async fn hold(&self, keys: usize) -> Result<()> {
         let register = &*self.register;
         let charge = keys.saturating_add(POOL_KEYS);
-        let mut paused = false;
+        let mut waited = false;
         loop {
             let room = register.room.notified();
             tokio::pin!(room);
@@ -275,11 +278,12 @@ impl PoolRegister {
                             r.peak = r.peak.max(r.held);
                         }
                     }
-                    r.paused -= usize::from(paused);
+                    r.paused -= usize::from(self.paused.swap(false, Ordering::Relaxed));
                     break;
                 }
-                if !paused {
-                    paused = true;
+                // Both change under the round's lock.
+                if !self.paused.swap(true, Ordering::Relaxed) {
+                    waited = true;
                     r.paused += 1;
                 }
             }
@@ -288,7 +292,7 @@ impl PoolRegister {
             room.await;
         }
         register.changed.notify_waiters();
-        if paused {
+        if waited {
             self.take_turn().await?;
         }
         Ok(())
@@ -299,6 +303,10 @@ impl Drop for PoolRegister {
     fn drop(&mut self) {
         let mut r = self.register.round.lock();
         if *self.started.get_mut() {
+            // Mutation `mut_gc_dropped_pool_stays_paused`: a pool dropped while it waits stays counted as paused, so `live - paused` underflows.
+            if !cfg!(feature = "mut_gc_dropped_pool_stays_paused") {
+                r.paused -= usize::from(*self.paused.get_mut());
+            }
             r.live -= 1;
             r.held -= *self.held.get_mut();
             r.over.take_if(|over| *over == self.pool);
@@ -379,6 +387,21 @@ pub(super) mod tests {
             more.await.unwrap();
         }
         assert_eq!(register.round.lock().peak, 5_000 + 2 * POOL_KEYS);
+    }
+
+    /// A pool dropped while it waits for room (an abandoned run) leaves every count: a listing is still answered. Red under
+    /// `mut_gc_dropped_pool_stays_paused`.
+    #[tokio::test(start_paused = true)]
+    async fn a_pool_dropped_while_it_waits_for_room_is_counted_no_more() {
+        let register = Register::with_budget(Arc::new(MemMetaStore::default()), 1_000);
+        let (large, other) = (register.join("p"), register.join("q"));
+        large.take_turn().await.unwrap();
+        other.take_turn().await.unwrap();
+        large.hold(5_000).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), other.hold(500)).await.is_err(), "no room");
+        drop(other);
+        assert_eq!(register.round.lock().paused, 0);
+        large.list(HEADS).await.unwrap();
     }
 
     /// A pool's second listing sees a head created after its first: an older listing never answers. Red under `mut_gc_listing_reused`.
