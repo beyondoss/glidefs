@@ -3,8 +3,8 @@
 //! Each scenario runs in its own process, as there is one simulation per process.
 use super::*;
 use crate::check;
-use crate::history::{Event, What};
-use crate::plan::{Control as Op, Step};
+use crate::history::{Answer, Event, Page, What};
+use crate::plan::{Control as Op, Source, Step};
 use crate::world::lanes;
 use futures::TryStreamExt;
 use object_store::ObjectStore;
@@ -29,6 +29,11 @@ impl Stage {
 
     fn control(&mut self, op: Op) {
         self.run(Act::Control(0, op));
+    }
+
+    fn write(&mut self, vol: Vol, page: u32) -> Page {
+        self.run(Act::Guest(vol, Io::Write { page, pages: 4, fua: false, fill: Fill::Noise }));
+        Page::Written(self.plan.steps.len() as StepId)
     }
 
     fn write_and_drain(&mut self) {
@@ -128,5 +133,44 @@ fn a_lost_pack_of_a_base_is_seen() {
         s.write_and_drain();
         s.control(Op::DeleteSnapshot { nth: 0 });
         s.look_without(&lost);
+    });
+}
+
+/// A copy the look makes is a copy to the rules: here of a snapshot of a fork of a base, which holds the base's page and the fork's own. The same
+/// history, but for one read that returns a write made after the snapshot, breaks the copies rule.
+#[test]
+fn a_copy_the_look_makes_is_judged_as_one() {
+    in_sim("a_copy_the_look_makes_is_judged_as_one", |s| {
+        s.control(Op::Create { on: 0 });
+        let of_base = s.write(0, 8);
+        s.control(Op::Snapshot);
+        s.control(Op::Promote { nth: 0, base: 0 });
+        s.run(Act::Control(1, Op::Fork { on: 0, from: Source::Base(0) }));
+        let own = s.write(1, 64);
+        s.run(Act::Control(1, Op::Snapshot));
+        let later = s.write(1, 8);
+        s.world.quiet();
+        s.world.look(&s.plan);
+        let mut history = s.world.history.events();
+        assert_eq!(check::judge(&history), Ok(()));
+        // The look's forks are numbered from the top. Its reads of the fork's snapshot are those that show the fork's own write.
+        let copy: BTreeSet<StepId> = history
+            .iter()
+            .filter_map(|e| match e.what {
+                What::Io { step, vol, io: Io::Read { .. }, .. } if vol > 1 => Some(step),
+                _ => None,
+            })
+            .collect();
+        let pages = |e: &Event| match &e.what {
+            What::Answer { step, answer: Answer::Pages(p), .. } if copy.contains(step) => Some(p.clone()),
+            _ => None,
+        };
+        assert!(history.iter().filter_map(pages).any(|p| p.contains(&own)), "the fork of the snapshot was read");
+        let at = history.iter().rposition(|e| pages(e).is_some_and(|p| p.contains(&of_base))).expect("the base's page was read");
+        let What::Answer { answer: Answer::Pages(read), .. } = &mut history[at].what else { unreachable!("found by its pages") };
+        read.iter_mut().filter(|p| **p == of_base).for_each(|p| *p = later);
+        let found = check::judge(&history).expect_err("a write after the snapshot");
+        assert_eq!(found.rule, "copies", "{}", found.text);
+        println!("the look found {}/{}: {}", found.rule, found.kind, found.text);
     });
 }
