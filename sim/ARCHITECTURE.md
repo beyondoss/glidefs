@@ -77,7 +77,9 @@ hooked call (no file, sleep, log line or channel send); otherwise a killed node 
 * **Control plane** (`world/control.rs`): the caller GlideFS is built for: one record per volume (pool, incarnation, placement generation, lease), as Beyond's
   orchestrator and instd keep it. It is an honest caller: a story it cannot produce is not a bug. Honest is not tidy, and each of these is a plan's step:
   * The network keeps a request (`Hold`): its caller stops waiting (instd's client gives up, `command_timeout_secs`), and it may arrive much later (`Deliver`).
-  * A request arrives a second time, or after later requests of its volume (`Deliver`): instd sends a create, detach or purge again when it did not record the answer.
+  * A request arrives a second time, or after later requests of its volume (`Deliver`): instd sends a create, detach or purge again when it did not record the answer. It may go out beside the caller's next request, so that two are
+    in flight at once.
+  * A node loses its cache's disk and keeps instd's state, and with it the name it gives GlideFS (`holder=`), in half of the lost disks.
   * instd dies for good, or the row is deleted (`GiveUp`): an unfinished create, cut, detach or purge is never asked again.
   * A failed detach is asked again later, by the next detach or a restarted instd's recovery (`compute/instd/src/volume/recovery.rs`).
 
