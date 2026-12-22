@@ -319,6 +319,13 @@ async fn run_protocol(
         send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.into()))).await?;
         return Ok(HandoffOutcome::Aborted { reason: reason.into(), duration: started.elapsed() });
     }
+    // A successor takes over writers that never stopped and owes no restamp, so one owed here would be forgotten, with the rollback it should
+    // refuse still accepted and no gauge saying so (`ExportRouter::await_restamps`). Refused: this process keeps serving and keeps trying.
+    if coord.router().restamps_owed() != 0 {
+        let reason = "a re-opened writer's restamp has not landed on predecessor (the metadata store is not taking head writes)";
+        send_one(sock, &HandoffMessage::Abort(AbortReason::Other(reason.into()))).await?;
+        return Ok(HandoffOutcome::Aborted { reason: reason.into(), duration: started.elapsed() });
+    }
     let fence_ms = fence_started.elapsed().as_millis() as u64;
     let cut_started = Instant::now();
     coord.prepare_snapshot().await?;
@@ -1134,6 +1141,28 @@ mod tests {
         assert_eq!(successor.reap_calls, 1);
         let _mutation = tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap();
         router.resize_export("resized", 0.02).await.unwrap();
+    }
+
+    /// A restamp owed here would be forgotten by a successor: the handoff is refused and this process keeps serving.
+    #[tokio::test]
+    async fn a_handoff_is_refused_while_a_restamp_is_owed() {
+        let (router, coord) = router_with_vol().await;
+        router.exports_map().get("vol").unwrap().cache.owe_restamp(1, 1);
+        let (pred, succ) = seqpacket_pair();
+        let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
+        let strategy = StubCutover { ran: AtomicBool::new(false) };
+        let mut fence = None;
+        let script = async {
+            send_one(&succ, &HandoffMessage::Hello {
+                protocol_version: PROTOCOL_VERSION, capabilities: Capabilities::current(), successor_pid: 1, dry_run: false,
+            }).await.unwrap();
+            assert!(matches!(recv_one(&succ).await.unwrap(), HandoffMessage::Abort(_)));
+        };
+        let (result, ()) = tokio::join!(
+            run_protocol(&pred, Arc::clone(&coord), &strategy, HandoffTimeouts::default(), std::time::Instant::now(), &mut successor, &mut fence),
+            script,
+        );
+        assert!(matches!(&result, Ok(HandoffOutcome::Aborted { reason, .. }) if reason.contains("restamp")), "{result:?}");
     }
 
     /// A flush owns this guard from before data-file rotation until it

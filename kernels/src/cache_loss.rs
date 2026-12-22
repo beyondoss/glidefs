@@ -676,6 +676,7 @@ pub open spec fn leaves_the_writer_standing(ev: TEv, held: u128) -> bool {
         TEv::Fresh(FreshEvent::Claim { .. }) => false,
         TEv::Fresh(FreshEvent::Clear { .. }) => true,
         TEv::Fresh(FreshEvent::Resize { .. }) => true,
+        TEv::Fresh(FreshEvent::Restamp { .. }) => true,
         TEv::Owned(OwnedEvent::Commit { held: h2, .. }) => h2 <= held,
         TEv::Owned(OwnedEvent::Live { .. }) => true,
     }
