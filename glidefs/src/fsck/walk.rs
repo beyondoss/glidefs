@@ -15,6 +15,7 @@ use crate::metastore::MetaStore;
 use crate::oci::layer_store::ImageDescriptor;
 use bytes::Bytes;
 use futures::StreamExt;
+use glidefs_kernels::key_grammar::parse_p;
 use glidefs_kernels::attempts::{Site, bound};
 use glidefs_kernels::head_kernel::Manifest;
 use object_store::{ObjectStore, path::Path as ObjectPath};
@@ -74,7 +75,7 @@ pub(super) struct Walk<'a> {
     /// `(pool, vol, inc)` of every head that is not being purged.
     live: BTreeSet<(String, String, u128)>,
     /// `(pool, vol, inc)` of every head.
-    heads: BTreeSet<(String, String, u128)>,
+    heads: BTreeMap<(String, String, u128), (u128, u64)>,
     /// Each pack is read once.
     packs: BTreeMap<String, Option<Fault>>,
     out: Findings,
@@ -84,7 +85,7 @@ impl<'a> Walk<'a> {
     pub(super) fn new(objects: &'a Arc<dyn ObjectStore>, meta: &'a Arc<dyn MetaStore>, db_path: &str, depth: Depth) -> Self {
         let db = db_path.trim_matches('/');
         let db = if db.is_empty() { String::new() } else { format!("{db}/") };
-        Self { objects, meta, db, depth, keys: BTreeMap::new(), reached: BTreeSet::new(), purged: BTreeSet::new(), live: BTreeSet::new(), heads: BTreeSet::new(), packs: BTreeMap::new(), out: Findings::default() }
+        Self { objects, meta, db, depth, keys: BTreeMap::new(), reached: BTreeSet::new(), purged: BTreeSet::new(), live: BTreeSet::new(), heads: BTreeMap::new(), packs: BTreeMap::new(), out: Findings::default() }
     }
 
     pub(super) async fn run(mut self) -> anyhow::Result<Findings> {
@@ -277,7 +278,12 @@ impl<'a> Walk<'a> {
             Err(e) => return w.findings.push(fault(Severity::Corrupt, e.to_string())),
         };
         let h = fresh.head();
-        self.heads.insert((pool.into(), vol.into(), h.inc));
+        self.heads.insert((pool.into(), vol.into(), h.inc), (h.tok, h.published));
+        // Still a root below, for what it names; but once no create is running, a head in this state is one its create left behind.
+        if h.life == HeadLife::Creating {
+            let via = "its create has not finished".into();
+            w.findings.push(Finding { severity: Severity::Unreachable, family: "creating-head".into(), key: key.into(), name: name.into(), via });
+        }
         if h.life != HeadLife::Purging {
             self.live.insert((pool.into(), vol.into(), h.inc));
         }
@@ -429,6 +435,17 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Whether the volume's writer may still name the pack or spill at `rel`: the head is of the key's incarnation, and the key's token is above
+    /// the head's, or is the head's with a slot at or above `published` (`ARCHITECTURE.md`, the slot rule). No collector may take such a key, so a
+    /// volume that stops writing keeps the pack of a flush that did not commit until it is attached again, commits twice or is purged.
+    fn held(&self, rel: &str) -> bool {
+        let Some((pool, key)) = rel.strip_prefix("exports/").and_then(|r| r.split_once('/')) else { return false };
+        let k = parse_p(key.as_bytes());
+        let vol = String::from_utf8_lossy(k.vol_of(key.as_bytes())).into_owned();
+        let head = self.heads.get(&(pool.to_string(), vol, k.inc));
+        head.is_some_and(|&(tok, published)| k.tok > tok || (k.tok == tok && k.seq >= published))
+    }
+
     /// Everything listed that no root needed. Heads say which incarnations' bookkeeping is still in use.
     fn unreachable(&mut self) {
         let mut found = Vec::new();
@@ -439,11 +456,13 @@ impl<'a> Walk<'a> {
             }
             let family = match kind {
                 Kind::Infra => continue,
+                Kind::Data("pack") if self.held(rel) => "pending-pack",
+                Kind::Data("spill") if self.held(rel) => "pending-spill",
                 Kind::Data(f) => f,
                 Kind::Snapshot(_) => "snapshot",
                 Kind::Tomb(_) => "snapshot-tomb",
                 Kind::IncTomb(_) => "incarnation-tomb",
-                Kind::Owner(s) if self.heads.contains(&(s.pool.clone(), s.vol.clone(), s.inc)) => continue,
+                Kind::Owner(s) if self.heads.contains_key(&(s.pool.clone(), s.vol.clone(), s.inc)) => continue,
                 Kind::Owner(_) => "owner-marker",
                 Kind::Manifest { pool, name } => match keys::sidecar_of(name) {
                     Some(base) if self.keys.contains_key(&format!("exports/{pool}/manifests/{base}")) => continue,
