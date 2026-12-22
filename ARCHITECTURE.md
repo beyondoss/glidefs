@@ -860,8 +860,12 @@ Theorem G (`kernels/src/gc_liveness.rs`, proven in Verus, no clock): with every 
 
 ```
 Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedup hit, multipart):
-  1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.mk      (before the first byte of the pack)
-     Create-only (`object_owner::marker_put_fate`): the key names the owner, so "already exists" is the upload's own marker (held, never deleted:
+  1. PUT the marker  chunks/{c}/{pack}.pack.{hex(volume)}@{gen}.{lease}.{try}.mk   (before the first byte of the pack)
+     A marker is one try's: `try` is 16 hex digits fresh for each PUT (`marker_release::try_segment`), so no delete of one upload's marker (its
+     release, or a DELETE the client gave up on and the store applies later) takes another's (`mut_marker_try_dropped`). The collector reads the
+     token with or without a try (`marker_release::fence_len`, `mut_marker_try_unread`, `mut_marker_try_strips_lease`); a marker from a release
+     before tries reads as before, and that release's collector cannot read a key with a try, so it keeps the pack.
+     Create-only (`object_owner::marker_put_fate`): "already exists" is this PUT, landed and re-sent by the client (held, never deleted:
      `mut_marker_exists_taken_back`); a PUT that failed may have landed and is taken back at once (`mut_marker_put_failed_forgotten`).
   2. upload the pack, then LIST {pack}.pack.claim.*: gc_liveness::upload_verdict: any claim on the key -> the key is retired for
      this writer: its marker is removed and the same bytes go under a fresh id (PackId + attempt * golden), which the caller names;
@@ -879,11 +883,15 @@ Writer (ContentStore::stream_chunk_pack), for every pack it uploads (fresh, dedu
      Red under mut_skip_post_claim_head (Verus ev_whead; test a_pack_deleted_between_its_upload_and_its_claims_listing_is_uploaded_again).
   3. the manifest naming the pack is PUT (flush, compaction's sync, bless, layer store): only then the marker is removed
      (begin_publish before the manifest is serialized, end_publish after the PUT, only for packs the manifest names)
+     A bless that is answered publishes nothing further, so its markers go whatever the answer (`marker_release::run_releases`): written, already
+     there (the base that stands names the same packs) or taken by another base (nothing will ever name them). Without this a bless run again
+     leaves one marker per pack for ever (`mut_marker_kept_when_bless_settled`). A bless that failed with no answer keeps them: its PUT may
+     still land. A `bless --image` that dies after its uploads leaves them until a later bless of the base WRITES it (a higher token) or
+     `glidefs gc --abandon-bless`; once the base stands no later run writes it, so only the abandon removes them.
      A marker whose upload failed (the pack PUT, the claim listing, a retired key) is deleted at once; a delete the store did not
      confirm leaves the marker OWED (`object_owner::marker_fate`, `ContentStore::release_marker`): it stays in `stranded_markers`, is
-     logged at error level and deleted again by the next `end_publish`, never forgotten (`mut_marker_forgets_failed`). An upload that puts an owed
-     key again (the same pack, the same key: it is answered "already exists" and held) first takes it off the list, waiting out a retry in flight
-     (`object_owner::still_owed`, `mut_marker_put_leaves_owed`). Not covered: a DELETE that was given up and lands after that PUT; the process total is the gauge `glidefs_owed_markers`. The list is in memory:
+     logged at error level and deleted again by the next `end_publish`, never forgotten (`mut_marker_forgets_failed`).
+     A retry of an owed delete can never meet a later upload's marker: no key is put twice; the process total is the gauge `glidefs_owed_markers`. The list is in memory:
      a crash with a marker owed leaves it standing, and `gc_liveness::marker_reclaimable` frees it only when a newer token holds the volume
      or the volume is gone.
 
