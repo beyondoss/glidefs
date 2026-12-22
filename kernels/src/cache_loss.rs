@@ -39,6 +39,7 @@
 //! [`may_make_head`], [`map_still_current`].
 
 #[cfg_attr(not(verus_only), allow(unused_imports))] // used inside `verus!` only: a build without Verus strips the proofs that name them
+use crate::handoff_phase::WritesEnded;
 use crate::head_kernel::{self as hk, FreshEvent, Head, OwnedEvent};
 use vstd::prelude::*;
 
@@ -241,12 +242,12 @@ pub struct ClearGo {
     sealed: (),
 }
 
-/// `Some` exactly when [`may_clear_mark`] allows the detach teardown's clear.
-pub fn clear_go(quiesced: bool, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> (r: Option<ClearGo>)
+/// `Some` exactly when [`may_clear_mark`] allows the teardown's clear. The export is quiesced by proof: the [`WritesEnded`] of its write gate.
+pub fn clear_go(_ended: &WritesEnded, remaining: u64, skip_drain: bool, fenced_out: bool, drained: bool, manifest_ahead: bool) -> (r: Option<ClearGo>)
     ensures
-        r is Some <==> may_clear_mark_spec(quiesced, remaining, skip_drain, fenced_out, drained, manifest_ahead),
+        r is Some <==> may_clear_mark_spec(true, remaining, skip_drain, fenced_out, drained, manifest_ahead),
 {
-    if may_clear_mark(quiesced, remaining, skip_drain, fenced_out, drained, manifest_ahead) {
+    if may_clear_mark(true, remaining, skip_drain, fenced_out, drained, manifest_ahead) {
         Some(ClearGo { sealed: () })
     } else {
         None
@@ -254,11 +255,11 @@ pub fn clear_go(quiesced: bool, remaining: u64, skip_drain: bool, fenced_out: bo
 }
 
 /// `Some` exactly when [`may_clear_failed_create`] allows a failed create's clear.
-pub fn clear_go_failed_create(quiesced: bool, drained: bool, fenced_out: bool, manifest_ahead: bool) -> (r: Option<ClearGo>)
+pub fn clear_go_failed_create(_ended: &WritesEnded, drained: bool, fenced_out: bool, manifest_ahead: bool) -> (r: Option<ClearGo>)
     ensures
-        r is Some <==> may_clear_failed_create_spec(quiesced, drained, fenced_out, manifest_ahead),
+        r is Some <==> may_clear_failed_create_spec(true, drained, fenced_out, manifest_ahead),
 {
-    if may_clear_failed_create(quiesced, drained, fenced_out, manifest_ahead) {
+    if may_clear_failed_create(true, drained, fenced_out, manifest_ahead) {
         Some(ClearGo { sealed: () })
     } else {
         None
