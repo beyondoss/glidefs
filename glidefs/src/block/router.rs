@@ -6042,32 +6042,40 @@ impl ExportRouter {
         }
         let _ = transport;
 
-        // `create_export` may have just replayed a WAL of acked, unflushed writes into this cache, and the teardown below skips the drain: the
-        // local files go only when the cache owes the store nothing (`export_lifecycle::unwind_removes_local_files`, theorem D). Read before
-        // the teardown consumes the state, after the device is gone so no write can land in between.
+        // `create_export` may have just replayed a WAL of acked, unflushed writes into this cache, and the teardown below skips the drain: a cache
+        // that owes the store a block keeps its files (`export_lifecycle::unwind_removes_local_files`, theorem D). Read before the teardown
+        // consumes the state, after the device is gone so no write can land in between.
         let (dirty, syncing) = (state.cache.dirty_block_count(), state.cache.syncing_block_count());
-        let mut removes = glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing);
-        // The head stays (this is a retry's to find) and holds this writer's mark, whose id lives in the local files: a cache that owes nothing clears
-        // the mark before its files go, or the retry would meet a mark its empty directory does not own (`CacheLost`, bug 22). The clear is the kernel's
-        // decision (`cache_loss::clear_go_failed_create`: quiesced, drained, not superseded, manifest not ahead of the store): a manifest ahead of the store
-        // is covered only by the mark, so the mark and the files both stay for the retry. A superseded writer's mark is the new owner's: nothing to clear,
-        // the files go. A clear that fails keeps the files.
-        if removes {
+        let drained = glidefs_kernels::export_lifecycle::unwind_removes_local_files(dirty, syncing);
+        // The head stays (this is a retry's to find) and may hold this writer's mark, whose id lives in the local files: the clear is attempted
+        // first (`cache_loss::clear_go_failed_create`), then the head is read, and the files go only if it is known not to carry this directory's
+        // mark (`cache_loss::may_remove_failed_create`). A clear's answer proves nothing: with no head handle, or with a handle older than a
+        // seize that landed and was never installed, it clears nothing.
+        let mut removes = false;
+        if drained {
             let quiesced = quiesce(Some(state.handler.clone()));
             let fenced_out = state.cache.is_fenced();
             let ahead = state.cache.manifest_ahead(&state.volume_manifest);
-            match clear_go_failed_create(&quiesced, removes, fenced_out, ahead) {
-                Some(go) => {
-                    if let Err(e) = state.cache.clear_writer_mark(go).await {
-                        self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
-                        removes = false;
-                    }
-                }
-                None if fenced_out => {}
-                None => {
-                    self.fail_cleanup(name, "the manifest is ahead of the store: the writer mark and the local files stay for the retry");
-                    removes = false;
-                }
+            if let Some(go) = clear_go_failed_create(&quiesced, drained, fenced_out, ahead)
+                && let Err(e) = state.cache.clear_writer_mark(go).await
+            {
+                self.fail_cleanup(name, &format!("clearing the writer mark: {e}"));
+            }
+            let head = match state.content_store.heads() {
+                Ok(heads) => heads.read_raw(name).await.map(|r| r.map(|r| *r.head())).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let local = state.cache.local_attach_id().map_err(|e| e.to_string());
+            removes = glidefs_kernels::cache_loss::may_remove_failed_create(drained, fenced_out, ahead, head.as_ref().ok().copied().flatten(), state.inc, local.as_ref().ok().copied());
+            if !removes {
+                let why = match (head, local) {
+                    (Err(e), _) => format!("the head could not be read ({e})"),
+                    (_, Err(e)) => format!("the directory's attach id could not be read ({e})"),
+                    _ if ahead && !fenced_out => "the manifest is ahead of the store".to_string(),
+                    (Ok(None), _) => "the head is absent".to_string(),
+                    _ => "the head still holds this directory's writer mark".to_string(),
+                };
+                self.fail_cleanup(name, &format!("{why}: the local files stay for the retry"));
             }
         }
 
@@ -6081,12 +6089,7 @@ impl ExportRouter {
             self.remove_local_files_counted(name);
             info!(export = %name, "cleanup_failed_create: in-memory state and local files cleared");
         } else {
-            warn!(
-                export = %name,
-                dirty,
-                syncing,
-                "cleanup_failed_create: local files kept, they hold acked writes the store lacks; a retry replays them"
-            );
+            warn!(export = %name, dirty, syncing, "cleanup_failed_create: local files kept; a retry replays them");
         }
     }
 
@@ -8490,6 +8493,84 @@ mod tests {
         let handler = router.get_handler("vol1").await.unwrap();
         let back = handler.read(0, 4096).await.unwrap();
         assert_eq!(&back[..], &[0xAB; 4096][..], "the acked write survived the unwind");
+    }
+
+    /// A node `b` that opened `name` over a head another node detached, then failed its attach at `(5, 2)` where the seize landed and the token's
+    /// install did not (`{name}.token.tmp` is a directory, so the write fails as a full or broken disk does).
+    async fn seized_but_not_installed(s3: &Arc<dyn ObjectStore>, db: &TempDir, name: &str) -> ExportRouter {
+        let a = create_test_router_on(&TempDir::new().unwrap(), Arc::clone(s3)).await;
+        a.create_export(test_export_config(name), false, None, None).await.unwrap();
+        a.detach_export(name).await.unwrap();
+        let b = create_test_router_on(db, Arc::clone(s3)).await;
+        b.create_export(test_export_config(name), false, None, None).await.unwrap();
+        let block = db.path().join(format!("{name}.token.tmp"));
+        std::fs::create_dir(&block).unwrap();
+        b.enforce_attach_fence(name, 5, 2, None).await.expect_err("the token cannot be installed");
+        std::fs::remove_dir(&block).unwrap();
+        let head = head_of(&b, name).await;
+        assert!(head.mark != 0 && head.tok == crate::block::fence::compose_token(5, 2), "the seize landed: {head:?}");
+        b
+    }
+
+    /// The same attach, repeated: it is granted, and a clean detach leaves no mark.
+    async fn attaches_again_and_detaches(router: &ExportRouter, name: &str) {
+        router.create_export(test_export_config(name), false, None, None).await.expect("the directory still owns the head's mark");
+        assert_eq!(router.enforce_attach_fence(name, 5, 2, None).await.expect("the repeated attach"), crate::block::fence::Fence::Grant);
+        router.detach_export(name).await.unwrap();
+        assert_eq!(head_of(router, name).await.mark, 0);
+    }
+
+    /// The unwind of that attach keeps the only proof that the head's mark is this directory's (`cache_loss::may_remove_failed_create`,
+    /// `mut_unwind_removes_own_mark`): the writer's clear is refused `Fenced` by its own newer seize, which says nothing about the mark.
+    #[tokio::test]
+    async fn the_unwind_of_a_seize_that_was_not_installed_keeps_its_own_mark_proof() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let db = TempDir::new().unwrap();
+        let b = seized_but_not_installed(&s3, &db, "vol-unwind").await;
+        b.cleanup_failed_create("vol-unwind", "nbd").await;
+        assert!(db.path().join("vol-unwind.attach").exists());
+        assert_eq!(b.cleanup_failures(), 1, "kept files are counted");
+        attaches_again_and_detaches(&b, "vol-unwind").await;
+    }
+
+    /// A process that dies between the seize and the install: the restart opens at the old token, so the cache is latched fenced and holds no
+    /// head handle. An attach at the old token is refused and its unwind keeps the files; the attach at the new token is granted.
+    #[tokio::test]
+    async fn a_crash_between_the_seize_and_the_install_keeps_the_mark_proof() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let db = TempDir::new().unwrap();
+        let b = seized_but_not_installed(&s3, &db, "vol-crash").await;
+        b.forget_export("vol-crash", false).await;
+        drop(b);
+        let again = create_test_router_on(&db, Arc::clone(&s3)).await;
+        again.create_export(test_export_config("vol-crash"), false, None, None).await.expect("the restart opens it");
+        assert_eq!(again.enforce_attach_fence("vol-crash", 0, 1, None).await.unwrap(), crate::block::fence::Fence::Reject);
+        again.cleanup_failed_create("vol-crash", "nbd").await;
+        assert!(db.path().join("vol-crash.attach").exists());
+        attaches_again_and_detaches(&again, "vol-crash").await;
+    }
+
+    /// A head the unwind cannot read says nothing about the mark: the files stay (`mut_unwind_removes_unread`).
+    #[tokio::test]
+    async fn an_unwind_that_cannot_read_the_head_keeps_the_files() {
+        let store = Arc::new(ManifestFailingStore {
+            inner: object_store::memory::InMemory::new(),
+            fail_manifest: std::sync::atomic::AtomicBool::new(false),
+            manifest_puts: std::sync::atomic::AtomicUsize::new(0),
+            fail_from: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        });
+        let s3: Arc<dyn ObjectStore> = store.clone();
+        let dir = TempDir::new().unwrap();
+        let router = create_test_router_on(&dir, s3).await;
+        router.create_export(test_export_config("vol-unread"), false, None, None).await.unwrap();
+        store.fail_manifest.store(true, Ordering::SeqCst);
+        router.cleanup_failed_create("vol-unread", "nbd").await;
+        assert!(dir.path().join("vol-unread.attach").exists());
+        assert!(router.cleanup_failures() >= 1);
+        store.fail_manifest.store(false, Ordering::SeqCst);
+        router.create_export(test_export_config("vol-unread"), false, None, None).await.expect("the directory still owns the head's mark");
+        router.cleanup_failed_create("vol-unread", "nbd").await;
+        assert!(!dir.path().join("vol-unread.attach").exists(), "a clear that landed lets the files go");
     }
 
     /// Theorem W, the claim (`export_lifecycle::thm_no_attach_after_a_purge_claim`): once a purge claimed the volume, no attach or promote is

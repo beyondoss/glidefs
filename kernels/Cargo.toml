@@ -916,6 +916,10 @@ mut_reread_not_judged = []
 mut_drain_alone_clears_mark = []
 # `mut_failed_create_clears_ahead`: a failed create's unwind clears the writer mark although the manifest is ahead of the store.
 mut_failed_create_clears_ahead = []
+# `mut_unwind_removes_own_mark`: a failed create's unwind removes the local files although the head holds the mark their attach id owns.
+mut_unwind_removes_own_mark = []
+# `mut_unwind_removes_unread`: a failed create's unwind removes the local files although the head was not read.
+mut_unwind_removes_unread = []
 # Bug 26 liveness: `cache_loss::drain_rank` counts a write before the clear as no step, so the bound `k` is too small (`lemma_every_write_before_the_clear_lowers_the_drain_rank` and `lemma_a_delivered_drain_clears_the_mark_in_rank_steps` fail in Verus).
 mut_drain_rank_flat = []
 # A seize overwrites another attach's mark (its unpublished writes are forgotten).
