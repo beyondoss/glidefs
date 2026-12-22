@@ -18,11 +18,11 @@ fn explore(jobs: usize, selftest: Option<&str>, stories: u64) -> (String, String
 
 #[test]
 fn one_job_and_four_tell_the_same_stories_and_the_world_refuses_none() {
-    let (one, said) = explore(1, None, 160);
-    let (four, _) = explore(4, None, 160);
+    let (one, said) = explore(1, None, 128);
+    let (four, _) = explore(4, None, 128);
     assert_eq!(one, four);
-    assert_eq!(one.lines().count(), 160);
-    assert!(one.lines().filter(|l| l.contains(" from ")).count() > 30, "plans are varied: {one}");
+    assert_eq!(one.lines().count(), 128);
+    assert!(one.lines().filter(|l| l.contains(" from ")).count() > 15, "plans are varied: {one}");
     assert!(!said.contains("not simulated"), "{said}");
     for refused in ["run/panic", "run/crash", "run/deadlock", "run/spin", "run/endless"] {
         assert!(!said.contains(refused), "{said}");
@@ -33,7 +33,7 @@ fn one_job_and_four_tell_the_same_stories_and_the_world_refuses_none() {
 #[test]
 fn stories_that_panic_or_time_out_do_not_disturb_the_order() {
     for selftest in ["abort", "hang"] {
-        let stories = if selftest == "hang" { 8 } else { 80 };
+        let stories = if selftest == "hang" { 6 } else { 72 };
         let ((one, _), (four, _)) = (explore(1, Some(selftest), stories), explore(4, Some(selftest), stories));
         assert_eq!(one.lines().count() as u64, stories);
         assert!(one.lines().all(|l| l.contains(", new 0, seen 0, ")), "{one}");

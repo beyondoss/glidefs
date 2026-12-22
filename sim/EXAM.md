@@ -10,6 +10,8 @@
 
 A script, not a subcommand: a bug is a cargo feature, so each is another binary, and the binary cannot build itself.
 
+`SEED=S` picks which stories are asked, and `EXPLORE=1` asks `explore` for them instead of `run` (`ARCHITECTURE.md`, layer 5), with the same budget.
+
 A bug counts as found at a seed that (1) breaks a promise of the bug's `(rule, kind)`, (2) breaks nothing in the build without the bug, and
 (3) whose plan, under 20 other schedules, the build without the bug does not break that way. A mutant reorders a story, so (2) alone would
 credit a bug both builds have. A failure under another key is not a find.

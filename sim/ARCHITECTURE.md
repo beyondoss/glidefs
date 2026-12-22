@@ -118,10 +118,28 @@ does. A bug that needs the ublk driver, the NBD wire or an interleaving of bare 
 
 ```
 glidefs-sim run --seeds 0..1000 [--jobs N]   # each seed in its own process; prints failures, writes them to failures/
+glidefs-sim explore --seed S --stories N     # stories that learn from each other (below); failures named by their place in the campaign
 glidefs-sim replay <file|seed>               # same story, readable
 glidefs-sim shrink <file>                    # the shortest plan with the same violation key
 glidefs-sim exam                             # every reintroduced bug must be found
 ```
+
+### `explore`: a story that reached something new is varied
+
+`run` draws every plan blind. `explore` (`explore.rs`, `gen/vary.rs`) keeps a pool of plans whose stories showed something no story of the
+campaign had. Half of each round's plans are fresh from `gen`, half are the pool's, varied.
+
+* **What a story showed** (`gen::signal`), from its history alone: each `gen::reach` situation with its count bucketed (1, 2, 3-4, 5-8, ...),
+  and each ordered pair "B happened after A on the same volume or node". A collector run or the setup is about the whole story, so it pairs with
+  everything. No line coverage, nothing in GlideFS. A story that did not end shows nothing: where it was cut off is the clock's doing.
+* **The pool** holds 128 plans at most. A parent is the one of two drawn that showed the rarest thing. A plan whose last 32 variations showed
+  nothing new leaves; a full pool drops the one that has gone longest without paying.
+* **Variations** (one to three of: drop, repeat or swap steps; take a stretch or a lane of another pool plan; move a fault or collector run;
+  change a gap, a node or a volume; change the schedule seed) are pure functions of two plans and an rng. A step is moved or copied whole.
+* **Determinism.** Same seed, stories and build: the same stories in the same order for any `--jobs`. A round is 64 plans, all drawn before any
+  runs, and taken in by their place in it. A shorter campaign is a longer one's beginning. Nothing is kept between campaigns.
+* Campaign S draws its fresh plans from seeds S million on, so it can be compared with `run --seeds` of the same range (`sim/exam.sh`, `SEED` and
+  `EXPLORE`).
 
 A failure file is the plan, the seed and the violation. A seed alone replays only on the same build; the plan is what a regression test keeps.
 Every failure is one of three things, and the triage says which: a GlideFS bug (fix it, keep the shrunk plan as a test), a simulator bug (fix the layer that
