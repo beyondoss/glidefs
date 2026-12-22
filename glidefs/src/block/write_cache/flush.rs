@@ -2273,14 +2273,11 @@ impl WriteCache<Active> {
                                 // Invariant violation: every non-zero hash in
                                 // computed must have its first occurrence in
                                 // to_upload (and thus hash_to_compressed).
-                                // Treat as skipped to prevent silent data loss.
-                                warn!(
-                                    block_index,
-                                    "BUG: non-zero hash missing from hash_to_compressed, \
-                                     treating as skipped to prevent data loss"
-                                );
-                                self.inner.transition_to_dirty(block_index);
-                                continue;
+                                // The flush fails: its failure path copies every claimed block back from the rotated file and logs it
+                                // (`requeue_claimed`), so nothing is left DIRTY with its bytes only in that file.
+                                return Err(CacheError::Io(std::io::Error::other(format!(
+                                    "BUG: block {block_index} has a non-zero hash with no compressed bytes"
+                                ))));
                             }
                         }
                     };
