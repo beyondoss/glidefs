@@ -257,6 +257,7 @@ fn one() -> ! {
         virtual_time: report.virtual_time,
         panics: glidefs::task::panic_count(),
         reach: r#gen::reach(&history).into_iter().map(|(k, n)| (k.to_owned(), n)).collect(),
+        unbuilt: r#gen::unbuilt(&plan, &history).into_iter().map(str::to_owned).collect(),
     }));
     std::process::exit(0)
 }
