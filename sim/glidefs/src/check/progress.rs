@@ -457,6 +457,8 @@ impl Progress {
         let another_head = |&(on, op): &(Boot, Control)| (on, op) != (c.on, c.op);
         match status {
             409 if code == "cache_lost" => v.lost || other_attach || v.mark.iter().any(|&n| n != node),
+            // The writer a rollback names took a new name since: another attach, or its own re-open.
+            409 if code == "mark_moved" => c.request == Request::Rollback,
             409 if code == "superseded" => superseded,
             409 if code == "fenced" => fenced || superseded,
             409 if code == "stale_record" || code == "expect_mismatch" => self.purged(c.vol),

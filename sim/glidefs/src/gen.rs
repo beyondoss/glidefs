@@ -346,7 +346,7 @@ impl Gen {
             Control::Snapshot => g.snapshots += 1,
             Control::Promote { base, .. } => self.bases = self.bases.max(base + 1),
             Control::Resize { grow_pages } => g.grown += grow_pages,
-            Control::Drain | Control::DeleteSnapshot { .. } => {}
+            Control::Drain | Control::DeleteSnapshot { .. } | Control::RollbackLate => {}
         }
     }
 
@@ -861,6 +861,7 @@ mod tests {
                 Control::Promote { .. } => "promote",
                 Control::Resize { .. } => "resize",
                 Control::Purge => "purge",
+                Control::RollbackLate => "late rollback",
             },
             Act::Stale(_, Stale::Io(_)) => "stale io",
             Act::Stale(_, Stale::Drain) => "stale drain",

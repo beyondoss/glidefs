@@ -133,6 +133,8 @@ pub enum Control {
     Drain,
     /// The holder is taken for dead: attach elsewhere at a newer token without its cooperation. Accepts a cache loss (`rollback`) if told to.
     Takeover { to: NodeId, accept_loss: bool },
+    /// The operator accepts, only now, the loss the last `cache_lost` refusal of this volume named: the rollback he was given then.
+    RollbackLate,
     Snapshot,
     DeleteSnapshot { nth: u8 },
     Promote { nth: u8, base: u8 },

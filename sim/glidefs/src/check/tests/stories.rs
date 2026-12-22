@@ -1239,6 +1239,25 @@ fn a_rollback_nobody_heard_of_may_have_dropped_the_holders_writes() {
     h.illegal("stale_read");
 }
 
+#[test]
+fn a_rollback_named_before_the_writer_came_back_may_not_be_accepted() {
+    let history = |comes_back: bool| {
+        let mut h = H::new();
+        h.write(0);
+        h.refused(1, attach(1), 2, "cache_lost");
+        if comes_back {
+            h.push(What::Fault { step: 90, fault: Fault::Kill { node: 0, down_ms: 0 } });
+            h.down(0, DiskLeft::Whole);
+        }
+        h.write(0);
+        let s = h.request(1, 0, Control::RollbackLate, Request::Rollback, 2);
+        h.answer(s, Answer::Ok);
+        h
+    };
+    history(false).legal();
+    history(true).illegal("rolled_back_a_returned_writer");
+}
+
 /// A fork of volume 0 is asked for and not answered; the volume is written and `then` happens; the create is sent again and answered.
 fn retried_fork(h: &mut H, then: impl FnOnce(&mut H) -> NodeId) {
     let fork = Control::Fork { on: 0, from: Source::Volume(0) };

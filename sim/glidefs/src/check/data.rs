@@ -18,7 +18,7 @@ use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Fault, Io, NodeId, READS_FAIL, Source, StepId, Vol};
+use crate::plan::{Control, Fault, Io, NodeId, READS_FAIL, Source, StepId, Store, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -26,6 +26,10 @@ use std::time::Duration;
 #[derive(Default)]
 struct Volume {
     owner: Owner,
+    /// The node of the writer the last `cache_lost` refusal named, and whether its process has crashed since.
+    named: Option<(NodeId, bool)>,
+    /// That writer crashed, came back and acknowledged a write: the refusal's rollback is out of date.
+    returned: bool,
     pages: BTreeMap<u32, Content>,
     origin: Option<Rc<Cut>>,
     /// The fork that may have made it, while none is answered Ok.
@@ -115,6 +119,8 @@ pub struct Data {
     /// by `LocalSync` before the failure is returned"). Of the others, the one killed in between is not covered (#451, failure modes).
     latched: BTreeSet<Boot>,
     at: Duration,
+    /// Nodes whose link to the heads was ever faulted: a re-opened writer may still owe its new name there.
+    heads_faulted: BTreeSet<NodeId>,
 }
 
 fn broken(rule: &str, kind: &str, text: String) -> Violation {
@@ -170,6 +176,18 @@ impl Rule for Data {
             What::Fault { fault: Fault::FailReads { node, .. }, .. } => {
                 self.excuses.entry(*node).or_default().reads_failed = Some(event.at);
                 self.reopens_loose(*node);
+            }
+            What::Fault { fault: Fault::Kill { node, .. } | Fault::PowerLoss { node, .. }, .. } => {
+                for v in self.volumes.values_mut() {
+                    if let Some((n, crashed)) = &mut v.named
+                        && n == node
+                    {
+                        *crashed = true;
+                    }
+                }
+            }
+            What::Fault { fault: Fault::Link { node, store, .. }, .. } if *store != Store::Objects => {
+                self.heads_faulted.insert(*node);
             }
             _ => {}
         }
@@ -249,6 +267,9 @@ impl Data {
         let here = v.owner.holds(on.node) && v.owner.reign == reign;
         if matches!(io, Io::Flush | Io::Write { fua: true, .. }) && matches!(answer, Answer::IoError(_)) && self.excuses.get(&on.node).is_some_and(|e| e.failed_syncs > 0) {
             self.latched.insert(on);
+        }
+        if ok && matches!(io, Io::Write { .. }) && v.named == Some((on.node, true)) && !self.heads_faulted.contains(&on.node) {
+            v.returned = true;
         }
         match (io, answer) {
             (Io::Write { page, pages, fua, .. }, _) if *answer != Answer::TimedOut => {
@@ -391,6 +412,12 @@ impl Data {
                     v.forking = None;
                 }
             }
+            if let Answer::Refused { code, .. } = answer
+                && code == "cache_lost"
+            {
+                v.named = v.owner.holder.map(|d| (d.node, false));
+                v.returned = false;
+            }
             if request == Request::Rollback && matches!(answer, Answer::Refused { status: ..500, .. }) {
                 v.owner.rollback_refused(key);
             }
@@ -406,6 +433,10 @@ impl Data {
         if matches!(answer, Answer::Dropped(_)) && !v.owner.may_be_superseded(on.node) {
             let text = format!("step {step}: node {} dropped unpublished writes of volume {vol}, which nobody took from it; {}", on.node, story(v));
             return Err(broken("ownership", "owner_dropped_writes", text));
+        }
+        if op == Control::RollbackLate && request == Request::Rollback && v.returned {
+            let text = format!("step {step}: the rollback a refusal named was accepted after its writer crashed, came back and acknowledged a write to volume {vol}; {}", story(v));
+            return Err(broken("ownership", "rolled_back_a_returned_writer", text));
         }
         // A superseded holder's detach that says what it dropped promises nothing.
         let publishes = matches!(request, Request::Detach | Request::Drain | Request::Snapshot | Request::Tag) && !matches!(answer, Answer::Dropped(_));

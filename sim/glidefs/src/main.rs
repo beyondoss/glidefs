@@ -304,6 +304,7 @@ fn control_text(op: Control) -> String {
         Control::Detach => "detach".into(),
         Control::Drain => "drain".into(),
         Control::Takeover { to, accept_loss } => format!("takeover to node{to}{}", if accept_loss { ", accepting a lost cache" } else { "" }),
+        Control::RollbackLate => "send the rollback a refusal named earlier".into(),
         Control::Snapshot => "snapshot".into(),
         Control::DeleteSnapshot { nth } => format!("delete snapshot {nth}"),
         Control::Promote { nth, base } => format!("promote snapshot {nth} to base {base}"),

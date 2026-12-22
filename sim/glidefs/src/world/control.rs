@@ -67,6 +67,8 @@ struct State {
     leases: BTreeMap<(NodeId, u32), u64>,
     /// Who each volume was last taken from and not given back to.
     former: BTreeMap<Vol, Former>,
+    /// The writer each volume's last `cache_lost` refusal named, as a rollback sends it back.
+    refused: BTreeMap<Vol, String>,
 }
 
 /// The holder a takeover replaced, with what it knew then.
@@ -406,6 +408,12 @@ impl Control {
                 }
                 self.takeover(run, v, to, accept_loss);
             }
+            // Sent to the node that was refused.
+            Op::RollbackLate if run.up(v.home).is_some() => {
+                let Some(named) = self.state().refused.get(&run.vol).cloned() else { return };
+                let uri = format!("{}{named}", run.named("/rollback", v));
+                self.put(run, v.home, Request::Rollback, v.token, uri, vec![]);
+            }
             Op::Snapshot => {
                 if let Some(on) = attached {
                     self.snapshot(run, v, on);
@@ -654,6 +662,11 @@ impl Control {
             self.state().former.insert(run.vol, Former { on, volume: v.clone(), guest, since });
         }
         let mut got = self.attach(run, v, to, token, v.bytes);
+        if let Got::Refused { code, named: Some(named), .. } = &got
+            && code == "cache_lost"
+        {
+            self.state().refused.insert(run.vol, named.clone());
+        }
         if let Got::Refused { code, named: Some(named), .. } = &got
             && code == "cache_lost"
             && accept_loss

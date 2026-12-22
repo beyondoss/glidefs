@@ -1,0 +1,12 @@
+{
+  "seed": 4600,
+  "nodes": 2,
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":5,"gap_ms":500,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":false}}]}},
+    {"id":9,"gap_ms":1000,"act":{"Chaos":{"Kill":{"node":0,"down_ms":0}}}},
+    {"id":13,"gap_ms":5000,"act":{"Stale":[0,{"Io":{"Write":{"page":7,"pages":1,"fua":true,"fill":"Own"}}}]}},
+    {"id":17,"gap_ms":8000,"act":{"Control":[0,"RollbackLate"]}},
+    {"id":21,"gap_ms":1000,"act":{"Control":[0,{"Attach":{"on":0}}]}}
+  ]
+}

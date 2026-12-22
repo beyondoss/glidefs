@@ -46,6 +46,7 @@ impl H {
             Control::DeleteSnapshot { .. } => Request::DeleteSnapshot,
             Control::Promote { .. } => Request::Promote,
             Control::Purge => Request::Purge,
+            Control::RollbackLate => Request::Rollback,
         };
         self.request(node, vol, op, request, generation)
     }
