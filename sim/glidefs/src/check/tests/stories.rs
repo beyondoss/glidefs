@@ -670,6 +670,30 @@ fn a_fork_outlives_a_source_purged_before_it_answered() {
 }
 
 #[test]
+fn a_plain_create_after_a_fork_that_failed_may_be_blank_or_the_copy() {
+    let history = |refused: bool| {
+        let mut h = H::new();
+        let (old, copied) = (h.write(0), h.write(0));
+        let fork = h.call(0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, 1);
+        h.answer(fork, Answer::Refused { status: if refused { 409 } else { 500 }, code: "unnamed".into() });
+        h.ctl(0, 1, Control::Create { on: 0 }, 1);
+        (h, old, copied)
+    };
+    for blank in [true, false] {
+        let (mut h, _, copied) = history(false);
+        h.read_at(0, 1, if blank { ZERO } else { w(copied) });
+        h.legal();
+    }
+    let (mut h, old, _) = history(false);
+    h.read_at(0, 1, w(old));
+    h.illegal("copy_missed_write");
+    // A fork that certainly did nothing leaves nothing.
+    let (mut h, _, copied) = history(true);
+    h.read_at(0, 1, w(copied));
+    h.illegal("future_or_foreign_write");
+}
+
+#[test]
 fn a_fork_of_a_volume_purged_before_it_was_asked_for_is_refused() {
     let mut h = H::new();
     h.write(0);

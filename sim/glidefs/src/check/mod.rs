@@ -3,7 +3,7 @@ mod content;
 mod copies;
 mod data;
 mod ownership;
-mod progress;
+pub(crate) mod progress;
 mod storage;
 #[cfg(test)]
 mod tests;

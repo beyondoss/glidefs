@@ -51,6 +51,17 @@ impl Cut {
         self
     }
 
+    /// This copy, or a blank volume. Its cells are its own: a snapshot's other forks are still copies for certain.
+    pub fn or_blank(&self) -> Rc<Cut> {
+        let zero = BTreeSet::from([Page::Zero]);
+        let cell = |c: &Rc<RefCell<Cell>>| {
+            let c = c.borrow();
+            Rc::new(RefCell::new(Cell { values: &c.values | &zero, cut: &c.cut | &zero }))
+        };
+        let pages = self.pages.iter().map(|(p, c)| (*p, cell(c))).collect();
+        Rc::new(Cut { answered: self.answered, of: self.of, pages, origin: self.origin.as_ref().map(|o| o.or_blank()) })
+    }
+
     /// Whether what `vol` holds is in this copy's ancestry.
     pub fn descends(&self, vol: Vol) -> bool {
         self.of == vol || self.origin.as_ref().is_some_and(|o| o.descends(vol))

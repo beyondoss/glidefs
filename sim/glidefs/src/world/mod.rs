@@ -4,11 +4,12 @@ mod cloud;
 mod control;
 mod gc;
 mod lanes;
+mod look;
 mod node;
 mod stale;
 
 use crate::history::{Answer, History, What};
-use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};
+use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
 use std::sync::atomic::AtomicU32;
@@ -20,15 +21,14 @@ use std::time::Duration;
 const DB: &str = "sim";
 /// How long a caller waits for any one answer.
 const DEADLINE: Duration = Duration::from_secs(120);
-/// The most one read of the final look asks for, and how much it writes first.
-const LOOK_PAGES: u32 = 256;
-const LOOK_WRITE: u32 = 4;
 
 pub struct World {
     pub history: Arc<History>,
     cloud: Arc<Cloud>,
     collector: gc::Collector,
     pub nodes: Vec<Arc<Node>>,
+    /// The final look's machine, off until then.
+    spare: Arc<Node>,
     /// Each node's network, and after them the collector's.
     lines: Vec<Line>,
     /// The threads that end the faults still running.
@@ -64,18 +64,21 @@ impl World {
         let dir = std::env::temp_dir().join("nodes");
         let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: Default::default() }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());
+        // The collector's link is number `nodes`.
+        let spare_id = nodes + 1;
         let nodes: Vec<_> = (0..nodes)
             .map(|n| Node::new(n, dir.join(format!("node{n}")), lines[usize::from(n)].link.clone(), Arc::clone(&history)))
             .collect();
+        let spare = Node::new(spare_id, dir.join("spare"), cloud.link(spare_id), Arc::clone(&history));
         for n in &nodes {
             n.start();
             assert!(n.wait_up(DEADLINE), "a healthy node starts");
         }
-        World { history, cloud, collector, nodes, lines, healers: Mutex::default(), control: control::Control::new() }
+        World { history, cloud, collector, nodes, spare, lines, healers: Mutex::default(), control: control::Control::new() }
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
-        self.nodes.get(usize::from(id)).map(|n| &**n)
+        self.nodes.get(usize::from(id)).or_else(|| (id == self.spare.id).then_some(&self.spare)).map(|n| &**n)
     }
 
     fn step(self: &Arc<Self>, s: &Step) {
@@ -107,9 +110,14 @@ impl World {
         self.history.push(What::Answer { step, call: 0, answer });
     }
 
-    /// Heal everything, let owed work finish and collect the garbage. Then each attached volume takes a write, a flush and a read of it, and every
-    /// range the plan wrote on it is read, so the rules see that it still works, what it ended up holding and what the collector took from it.
+    /// Make the world quiet, then look at what there is ([`look`]).
     fn settle(&self, plan: &Plan) {
+        let step = self.quiet(plan);
+        self.look(plan, step);
+    }
+
+    /// Heal everything, let owed work finish and collect the garbage. Returns the first step id still free.
+    fn quiet(&self, plan: &Plan) -> StepId {
         self.healed();
         self.cloud.heal();
         for n in &self.nodes {
@@ -119,44 +127,11 @@ impl World {
             n.wait_up(DEADLINE);
         }
         std::thread::sleep(RECOVERY);
-        let mut step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
-        gc::until_quiet(self);
+        let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
+        gc::until_quiet(self, 0);
         self.history.push(What::Settled);
-        for vol in self.control.live() {
-            let Some(node) = self.control.attached(vol).and_then(|id| self.node(id)) else { continue };
-            let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
-            let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false, fill: Fill::Own };
-            let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
-            ios.extend(looked_at(plan, vol, size).into_iter().map(|(page, pages)| Io::Read { page, pages }));
-            for io in ios {
-                self.guest(node, step, vol, io);
-                step += 1;
-            }
-        }
+        step
     }
-}
-
-/// What the final look reads of a volume of `size` pages: each range the plan wrote to it, and its last pages, which most plans leave untouched
-/// and which must still read zeros. The whole volume would cost a scheduling step for every block of it.
-fn looked_at(plan: &Plan, vol: Vol, size: u32) -> Vec<(u32, u32)> {
-    let mut wrote: Vec<(u32, u32)> = plan
-        .steps
-        .iter()
-        .filter_map(|s| match s.act {
-            Act::Guest(v, Io::Write { page, pages, .. } | Io::Zero { page, pages, .. }) if v == vol => Some((page, page.saturating_add(pages))),
-            _ => None,
-        })
-        .chain([(size.saturating_sub(LOOK_WRITE), size)])
-        .collect();
-    wrote.sort_unstable();
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for (from, to) in wrote.into_iter().map(|(from, to)| (from, to.min(size))).filter(|(from, to)| from < to) {
-        match ranges.last_mut() {
-            Some((_, end)) if from <= *end => *end = to.max(*end),
-            _ => ranges.push((from, to)),
-        }
-    }
-    ranges.into_iter().flat_map(|(from, to)| (from..to).step_by(LOOK_PAGES as usize).map(move |p| (p, LOOK_PAGES.min(to - p)))).collect()
 }
 
 /// Whether an answer says the thing was done.
