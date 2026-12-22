@@ -1029,8 +1029,6 @@ pub fn purge_reaches(found: Option<u128>, asked: Option<u128>) -> (r: bool)
 
 /// A purge of one incarnation reaches nothing of another; nothing else is refused.
 pub proof fn thm_a_purge_reaches_no_other_incarnation(found: u128, asked: u128)
-    requires
-        !cfg!(feature = "mut_purge_reaches_any_inc"),
     ensures
         reaches_spec(Some(found), Some(asked)) <==> found == asked,
         reaches_spec(None, Some(asked)),
