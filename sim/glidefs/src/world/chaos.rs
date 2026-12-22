@@ -2,7 +2,7 @@
 //! off, stopped or full, and the last to end heals.
 use super::World;
 use crate::history::{DiskLeft, What};
-use crate::plan::{Fault, NodeId, StepId};
+use crate::plan::{Fault, LinkFault, NodeId, StepId, Store};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -39,13 +39,17 @@ pub fn inject(world: &Arc<World>, step: StepId, fault: Fault) {
             record();
             node.fail_syncs(u32::from(n));
         }
+        Fault::Stop { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => world.history.push(What::NotSimulated { step }),
         Fault::ClockSkew { node: id, ms } => {
             let Some(n) = node(id) else { return skipped() };
             record();
             n.skew_clock(ms);
         }
+        Fault::Link { store: Store::Objects | Store::Heads, .. } | Fault::Link { what: LinkFault::Damaged { .. }, .. } => {
+            world.history.push(What::NotSimulated { step });
+        }
         // The newest fault on a link is the one it has; an older one's end does not heal it.
-        Fault::Link { node: id, what, for_ms } => {
+        Fault::Link { node: id, store: _, what, for_ms } => {
             let Some(line) = world.lines.get(usize::from(id)) else { return skipped() };
             record();
             let mine = line.newest.fetch_add(1, Ordering::Relaxed) + 1;

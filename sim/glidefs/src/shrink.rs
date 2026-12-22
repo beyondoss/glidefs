@@ -7,7 +7,7 @@
 //! The answer does not depend on how many run at once: of the trials of a round, the first that fails in their fixed order wins, and every trial
 //! before it has run.
 use crate::check::Violation;
-use crate::plan::{Act, Control, Fault, Io, LinkFault, NodeId, Plan, Step};
+use crate::plan::{Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Step};
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,8 +173,8 @@ impl<T: Fn(&Plan) -> Option<Violation> + Sync> Shrinker<'_, T> {
 
 fn volume(act: &Act) -> Option<u8> {
     match act {
-        Act::Guest(v, _) | Act::Control(v, _) => Some(*v),
-        Act::Gc | Act::Chaos(_) => None,
+        Act::Guest(v, _) | Act::Control(v, _) | Act::Stale(v, _) => Some(*v),
+        Act::Gc { .. } | Act::Chaos(_) => None,
     }
 }
 
@@ -189,6 +189,9 @@ fn node_of(act: &mut Act) -> Option<&mut NodeId> {
             | Fault::Handoff { node }
             | Fault::DiskFull { node, .. }
             | Fault::FailSyncs { node, .. }
+            | Fault::FailReads { node, .. }
+            | Fault::FlipBits { node, .. }
+            | Fault::Stop { node }
             | Fault::ClockSkew { node, .. }
             | Fault::Link { node, .. },
         ) => Some(node),
@@ -225,9 +228,10 @@ fn smaller(act: &Act) -> Vec<Act> {
     match *act {
         Act::Guest(v, io) => {
             let ios = match io {
-                Io::Write { page, pages, fua } => {
-                    let fewer = one(pages).map(|pages| Io::Write { page, pages, fua });
-                    [fewer, fua.then_some(Io::Write { page, pages, fua: false })].into_iter().flatten().collect()
+                Io::Write { page, pages, fua, fill } => {
+                    let fewer = one(pages).map(|pages| Io::Write { page, pages, fua, fill });
+                    let plain = (fill != Fill::Own).then_some(Io::Write { page, pages, fua, fill: Fill::Own });
+                    [fewer, fua.then_some(Io::Write { page, pages, fua: false, fill }), plain].into_iter().flatten().collect()
                 }
                 Io::Zero { page, pages, trim } => one(pages).map(|pages| Io::Zero { page, pages, trim }).into_iter().collect(),
                 Io::Read { page, pages } => one(pages).map(|pages| Io::Read { page, pages }).into_iter().collect(),
@@ -236,27 +240,30 @@ fn smaller(act: &Act) -> Vec<Act> {
             ios.into_iter().map(|io| Act::Guest(v, io)).collect()
         }
         Act::Control(v, Control::Resize { grow_pages }) => one(grow_pages).map(|grow_pages| Act::Control(v, Control::Resize { grow_pages })).into_iter().collect(),
-        Act::Control(..) | Act::Gc => Vec::new(),
+        Act::Control(..) | Act::Stale(..) => Vec::new(),
+        Act::Gc { grace_ms } => down(grace_ms).map(|grace_ms| Act::Gc { grace_ms }).collect(),
         Act::Chaos(fault) => {
             let faults: Vec<Fault> = match fault {
                 Fault::Kill { node, down_ms } => down(down_ms).map(|down_ms| Fault::Kill { node, down_ms }).collect(),
                 Fault::PowerLoss { node, down_ms } => down(down_ms).map(|down_ms| Fault::PowerLoss { node, down_ms }).collect(),
                 Fault::LoseDisk { node, down_ms } => down(down_ms).map(|down_ms| Fault::LoseDisk { node, down_ms }).collect(),
                 Fault::Stall { node, for_ms } => down(for_ms).map(|for_ms| Fault::Stall { node, for_ms }).collect(),
-                Fault::Handoff { .. } => Vec::new(),
+                Fault::Handoff { .. } | Fault::Stop { .. } => Vec::new(),
                 Fault::DiskFull { node, for_ms } => down(for_ms).map(|for_ms| Fault::DiskFull { node, for_ms }).collect(),
                 Fault::FailSyncs { node, n } => (n > 1).then_some(Fault::FailSyncs { node, n: 1 }).into_iter().collect(),
+                Fault::FailReads { node, n } => (n > 1).then_some(Fault::FailReads { node, n: 1 }).into_iter().collect(),
+                Fault::FlipBits { node, n } => (n > 1).then_some(Fault::FlipBits { node, n: 1 }).into_iter().collect(),
                 Fault::ClockSkew { node, ms } => {
                     let toward_zero = down(ms.unsigned_abs()).map(|m| m.cast_signed() * ms.signum());
                     toward_zero.map(|ms| Fault::ClockSkew { node, ms }).collect()
                 }
-                Fault::Link { node, what, for_ms } => {
+                Fault::Link { node, store, what, for_ms } => {
                     let slower = match what {
                         LinkFault::Slow { ms } => down(ms).map(|ms| LinkFault::Slow { ms }).collect(),
-                        LinkFault::Down | LinkFault::Errors { .. } | LinkFault::LostReplies { .. } => Vec::new(),
+                        LinkFault::Down | LinkFault::Errors { .. } | LinkFault::LostReplies { .. } | LinkFault::Damaged { .. } => Vec::new(),
                     };
-                    let shorter = down(for_ms).map(|for_ms| Fault::Link { node, what, for_ms });
-                    shorter.chain(slower.into_iter().map(|what| Fault::Link { node, what, for_ms })).collect()
+                    let shorter = down(for_ms).map(|for_ms| Fault::Link { node, store, what, for_ms });
+                    shorter.chain(slower.into_iter().map(|what| Fault::Link { node, store, what, for_ms })).collect()
                 }
             };
             faults.into_iter().map(Act::Chaos).collect()
@@ -267,6 +274,7 @@ fn smaller(act: &Act) -> Vec<Act> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::Setup;
 
     fn never() -> bool {
         false
@@ -279,11 +287,11 @@ mod tests {
         let steps = (0..50).map(|id| {
             let act = match id {
                 25 => Act::Chaos(Fault::Kill { node: 2, down_ms: 900 }),
-                _ => Act::Guest((id % 2) as u8, Io::Write { page: id, pages: 8, fua: true }),
+                _ => Act::Guest((id % 2) as u8, Io::Write { page: id, pages: 8, fua: true, fill: Fill::Own }),
             };
             Step { id, gap_ms: 7, act }
         });
-        Plan { seed: 1, nodes: 3, steps: steps.collect() }
+        Plan { seed: 1, nodes: 3, setup: Setup::default(), steps: steps.collect() }
     }
 
     fn broken(yes: bool) -> Option<Violation> {

@@ -2,7 +2,7 @@
 use super::H;
 use crate::check::judge;
 use crate::history::{Answer, DiskLeft, Page};
-use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
 
 const ZERO: Page = Page::Zero;
 fn w(step: StepId) -> Page {
@@ -32,10 +32,10 @@ impl H {
         self.answer(s, Answer::Refused { status: 409, code: code.into() });
     }
     fn open(&mut self, node: NodeId) -> StepId {
-        self.send(node, 0, Io::Write { page: 0, pages: 1, fua: false })
+        self.send(node, 0, Io::Write { page: 0, pages: 1, fua: false, fill: Fill::Own })
     }
     fn write_at(&mut self, node: NodeId, vol: Vol) -> StepId {
-        let s = self.send(node, vol, Io::Write { page: 0, pages: 1, fua: false });
+        let s = self.send(node, vol, Io::Write { page: 0, pages: 1, fua: false, fill: Fill::Own });
         self.answer(s, Answer::Ok);
         s
     }
@@ -257,7 +257,7 @@ fn fua_covers_itself_and_what_came_before() {
     for lose_first in [false, true] {
         let mut h = H::new();
         let a = h.write(0);
-        let s = h.send(0, 0, Io::Write { page: 1, pages: 1, fua: true });
+        let s = h.send(0, 0, Io::Write { page: 1, pages: 1, fua: true, fill: Fill::Own });
         h.answer(s, Answer::Ok);
         h.down(0, DiskLeft::SyncedAtLeast);
         if lose_first {
@@ -269,7 +269,7 @@ fn fua_covers_itself_and_what_came_before() {
         }
     }
     let h = story(|h| {
-        let s = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: true });
+        let s = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: true, fill: Fill::Own });
         h.answer(s, Answer::Ok);
         h.down(0, DiskLeft::Whole);
         h.read(0, ZERO);

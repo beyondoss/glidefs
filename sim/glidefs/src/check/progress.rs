@@ -206,7 +206,7 @@ impl Progress {
 
     fn fault(&mut self, at: Duration, fault: Fault) {
         let (node, lasts) = match fault {
-            Fault::Link { node, what, for_ms } => {
+            Fault::Link { node, what, for_ms, .. } => {
                 let lasts = Duration::from_millis(u64::from(for_ms));
                 let extra = match what {
                     LinkFault::Slow { ms } if ms < 10_000 => Duration::from_millis(u64::from(ms)),
@@ -215,9 +215,9 @@ impl Progress {
                 (node, lasts + extra)
             }
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
-            Fault::Handoff { node } => (node, RECOVERY),
+            Fault::Handoff { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => return self.failing.entry(node).or_default().push((at, Duration::MAX)),
-            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } => return,
+            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } | Fault::FailReads { .. } | Fault::FlipBits { .. } => return,
         };
         self.sick.entry(node).or_default().push((at, at + lasts));
     }
@@ -591,7 +591,7 @@ mod tests {
 
     const N0: Boot = Boot { node: 0, boot: 1 };
     const N1: Boot = Boot { node: 1, boot: 1 };
-    const W: Io = Io::Write { page: 0, pages: 1, fua: false };
+    const W: Io = Io::Write { page: 0, pages: 1, fua: false, fill: crate::plan::Fill::Own };
     const R: Io = Io::Read { page: 0, pages: 1 };
 
     /// A history written by hand: each line is a tick of 1 ms after the one before, unless `wait` passes more.
@@ -657,7 +657,7 @@ mod tests {
         h.push(What::Settled).io(N0, W, Answer::Ok).io(N0, Io::Flush, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
     }
 
-    const LINK_DOWN: Fault = Fault::Link { node: 0, what: LinkFault::Down, for_ms: 100 };
+    const LINK_DOWN: Fault = Fault::Link { node: 0, store: crate::plan::Store::Both, what: LinkFault::Down, for_ms: 100 };
 
     #[test]
     fn a_quiet_story_passes() {
@@ -691,7 +691,7 @@ mod tests {
         h.fault(LINK_DOWN).wait(61).io(N0, W, Answer::TimedOut);
         assert_eq!(h.judge().as_deref(), Some("no_answer"), "long healed");
         let mut h = made();
-        h.fault(Fault::Link { node: 1, what: LinkFault::Down, for_ms: 100 }).io(N0, W, Answer::TimedOut);
+        h.fault(Fault::Link { node: 1, store: crate::plan::Store::Both, what: LinkFault::Down, for_ms: 100 }).io(N0, W, Answer::TimedOut);
         assert_eq!(h.judge().as_deref(), Some("no_answer"), "another node's link excuses nothing");
     }
 
@@ -712,7 +712,7 @@ mod tests {
         h.io(N0, W, eio());
         assert_eq!(h.judge().as_deref(), Some("unexplained_error"));
         let mut h = made();
-        h.io(N0, Io::Write { page: VOLUME_PAGES, pages: 1, fua: false }, eio());
+        h.io(N0, Io::Write { page: VOLUME_PAGES, pages: 1, fua: false, fill: crate::plan::Fill::Own }, eio());
         assert_eq!(h.judge(), None, "past the end");
         let mut h = made();
         h.call(N1, 0, Control::Takeover { to: 1, accept_loss: false }, Request::Attach, 2).ok().io(N0, W, eio());

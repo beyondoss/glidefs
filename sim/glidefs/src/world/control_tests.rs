@@ -57,7 +57,7 @@ impl Stage {
 
     /// Write one page and flush it, and say what was written.
     fn write(&self, node: NodeId, vol: Vol) -> Page {
-        assert_eq!(self.io(node, vol, Io::Write { page: 3, pages: 1, fua: false }), Answer::Ok);
+        assert_eq!(self.io(node, vol, Io::Write { page: 3, pages: 1, fua: false, fill: plan::Fill::Own }), Answer::Ok);
         let wrote = Page::Written(self.step.get());
         assert_eq!(self.io(node, vol, Io::Flush), Answer::Ok);
         wrote

@@ -13,7 +13,7 @@
 //! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
 //! answer a slot the caller watches.
 use super::cloud::Link;
-use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What, read_stamp, stamp};
+use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What, fill, read_stamp};
 use crate::plan::{Io, NodeId, StepId, Vol};
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -475,8 +475,8 @@ fn set_skew(proc: simos::Proc, ms: i32) {
 async fn guest(h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {
     let at = |page: u32| u64::from(page) * PAGE as u64;
     let r = match io {
-        Io::Write { page, pages, fua } => {
-            let data: Vec<u8> = (page..page + pages).flat_map(|p| stamp(step, p)).collect();
+        Io::Write { page, pages, fua, fill: with } => {
+            let data: Vec<u8> = (page..page + pages).flat_map(|p| fill(step, p, with)).collect();
             h.write(at(page), &data, fua).await
         }
         Io::Zero { page, pages, trim: true } => h.trim(at(page), pages * PAGE as u32, false).await,

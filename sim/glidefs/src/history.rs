@@ -1,5 +1,5 @@
 //! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
-use crate::plan::{Control, Fault, Io, NodeId, StepId, Vol};
+use crate::plan::{Control, Fault, Fill, Io, NodeId, StepId, Vol};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -136,11 +136,37 @@ pub fn stamp(step: StepId, page: u32) -> [u8; PAGE] {
     b
 }
 
+/// The bytes page `page` gets from the write of `step`.
+pub fn fill(step: StepId, page: u32, fill: Fill) -> [u8; PAGE] {
+    match fill {
+        Fill::Own => stamp(step, page),
+        Fill::Like(other) => stamp(other, page),
+        Fill::Noise => noise(step, page),
+    }
+}
+
+fn noise(step: StepId, page: u32) -> [u8; PAGE] {
+    let mut b = stamp(step, page);
+    let mut rng = simos::Rng::new(u64::from(step) << 32 | u64::from(page));
+    for c in b[16..].chunks_exact_mut(8) {
+        c.copy_from_slice(&rng.next().to_le_bytes());
+    }
+    b
+}
+
+/// What the pages of `step`'s write hold afterwards.
+pub fn holds(step: StepId, fill: Fill) -> Page {
+    match fill {
+        Fill::Own | Fill::Noise => Page::Written(step),
+        Fill::Like(other) => Page::Written(other),
+    }
+}
+
 /// What `bytes`, read at `page`, hold.
 pub fn read_stamp(bytes: &[u8], page: u32) -> Page {
     if bytes.iter().all(|b| *b == 0) {
         return Page::Zero;
     }
     let step = StepId::from_le_bytes(bytes[4..8].try_into().expect("a page"));
-    if bytes == stamp(step, page) { Page::Written(step) } else { Page::Garbage }
+    if bytes == stamp(step, page) || bytes == noise(step, page) { Page::Written(step) } else { Page::Garbage }
 }

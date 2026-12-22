@@ -7,7 +7,7 @@ mod lanes;
 mod node;
 
 use crate::history::{Answer, History, What};
-use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
+use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
 use std::sync::atomic::AtomicU32;
@@ -81,7 +81,8 @@ impl World {
                 None => self.history.push(What::Skipped { step: s.id }),
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
-            Act::Gc => {
+            Act::Stale(..) => self.history.push(What::NotSimulated { step: s.id }),
+            Act::Gc { .. } => {
                 let answer = gc::pass(self, s.id);
                 self.history.push(What::Answer { step: s.id, call: 0, answer });
             }
@@ -120,7 +121,7 @@ impl World {
         for vol in self.control.live() {
             let Some(node) = self.control.attached(vol).and_then(|id| self.node(id)) else { continue };
             let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
-            let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false };
+            let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false, fill: Fill::Own };
             let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
             ios.extend(looked_at(plan, vol, size).into_iter().map(|(page, pages)| Io::Read { page, pages }));
             for io in ios {

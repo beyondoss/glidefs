@@ -10,10 +10,11 @@ mod reach;
 
 pub use reach::reach;
 
-use crate::plan::{Act, Control, Fault, Io, Lane, LinkFault, NodeId, Plan, Source, Step, VOLUME_PAGES, Vol};
+use crate::plan::{Act, Control, Fault, Fill, Io, Lane, LinkFault, NodeId, Plan, Setup, Source, Stale, Step, Store, VOLUME_PAGES, Vol};
 use simos::Rng;
 use std::collections::BTreeMap;
 
+const GRACE_MS: u32 = 600_000;
 const BLOCK_PAGES: u32 = 32;
 const CHUNK_PAGES: u32 = 32 * 1024;
 
@@ -92,7 +93,9 @@ fn takes(act: &Act) -> u32 {
         Act::Guest(_, Io::Read { .. }) => 20,
         Act::Guest(..) => 1,
         Act::Control(..) => 200,
-        Act::Gc => 300,
+        Act::Stale(_, Stale::Io(_)) => 1,
+        Act::Stale(..) => 200,
+        Act::Gc { .. } => 300,
         Act::Chaos(_) => 0,
     }
 }
@@ -155,7 +158,7 @@ impl Gen {
                     2 => LinkFault::LostReplies { one_in: 2 + self.below(8) as u8 },
                     _ => LinkFault::Slow { ms: if self.chance(20) { 12_000 } else { 50 + self.below(3000) } },
                 };
-                Fault::Link { node, what, for_ms: 100 + self.below(40_000) }
+                Fault::Link { node, store: Store::Both, what, for_ms: 100 + self.below(40_000) }
             }
         }
     }
@@ -195,7 +198,7 @@ impl Gen {
             12..20 if self.on(1) => Io::Zero { page, pages, trim: true },
             20..25 if self.on(2) => Io::Zero { page, pages, trim: false },
             25..55 => Io::Read { page, pages },
-            _ => Io::Write { page, pages, fua: self.on(3) && self.chance(10) },
+            _ => Io::Write { page, pages, fua: self.on(3) && self.chance(10), fill: Fill::Own },
         }
     }
 
@@ -309,7 +312,7 @@ impl Gen {
     fn write(&mut self, vol: Vol, n: u32) {
         for _ in 0..n {
             let (page, pages) = self.range(vol);
-            self.emit(Act::Guest(vol, Io::Write { page, pages, fua: false }));
+            self.emit(Act::Guest(vol, Io::Write { page, pages, fua: false, fill: Fill::Own }));
             self.now += self.below(5);
         }
     }
@@ -336,14 +339,14 @@ impl Gen {
                 self.write(vol, 3);
                 self.call(vol, Control::Snapshot);
                 self.settle_calls();
-                self.emit(Act::Gc);
+                self.emit(Act::Gc { grace_ms: GRACE_MS });
                 if other != vol && self.vols[usize::from(other)].home == Home::Absent {
                     self.call(other, Control::Fork { on: node, from: Source::Snapshot(vol, nth) });
-                    self.emit(Act::Gc);
+                    self.emit(Act::Gc { grace_ms: GRACE_MS });
                     self.settle_calls();
                     self.call(vol, Control::DeleteSnapshot { nth });
                     self.write(vol, 3);
-                    self.emit(Act::Gc);
+                    self.emit(Act::Gc { grace_ms: GRACE_MS });
                     self.settle_calls();
                     self.read(other);
                 }
@@ -357,7 +360,7 @@ impl Gen {
                     self.now += self.below(100);
                     let gone = if self.chance(70) { Control::DeleteSnapshot { nth } } else { Control::Purge };
                     self.call(vol, gone);
-                    self.emit(Act::Gc);
+                    self.emit(Act::Gc { grace_ms: GRACE_MS });
                     self.settle_calls();
                     self.read(other);
                 }
@@ -464,7 +467,7 @@ pub fn plan(seed: u64) -> Plan {
             let node = g.node();
             g.trouble(node, 100);
         } else if roll < control + fault + gc {
-            g.emit(Act::Gc);
+            g.emit(Act::Gc { grace_ms: GRACE_MS });
         } else if roll < control + fault + gc + 6 {
             if let Some(shape) = g.pick(&g.profile.shapes.clone()) {
                 g.shape(shape);
@@ -477,7 +480,7 @@ pub fn plan(seed: u64) -> Plan {
         g.now += if g.chance(1) { 30_000 + g.below(90_000) } else { g.below(20) };
     }
     g.steps.truncate(150);
-    Plan { seed, nodes, steps: g.steps }
+    Plan { seed, nodes, setup: Setup::default(), steps: g.steps }
 }
 
 #[cfg(test)]
@@ -526,7 +529,8 @@ mod tests {
                 Control::Resize { .. } => "resize",
                 Control::Purge => "purge",
             },
-            Act::Gc => "gc",
+            Act::Stale(..) => "stale holder",
+            Act::Gc { .. } => "gc",
             Act::Chaos(f) => match f {
                 Fault::Kill { .. } => "kill",
                 Fault::PowerLoss { .. } => "power loss",
@@ -540,6 +544,10 @@ mod tests {
                 Fault::Link { what: LinkFault::Errors { .. }, .. } => "link errors",
                 Fault::Link { what: LinkFault::LostReplies { .. }, .. } => "lost replies",
                 Fault::Link { what: LinkFault::Slow { .. }, .. } => "slow link",
+                Fault::Link { what: LinkFault::Damaged { .. }, .. } => "damaged replies",
+                Fault::Stop { .. } => "stop",
+                Fault::FailReads { .. } => "failed reads",
+                Fault::FlipBits { .. } => "flipped bits",
             },
         }
     }
@@ -574,7 +582,7 @@ mod tests {
                     }
                 }
                 Act::Control(v, Control::Snapshot) => {
-                    let mut rest = later.map(|(_, b)| b).skip_while(|b| **b != Act::Gc);
+                    let mut rest = later.map(|(_, b)| b).skip_while(|b| !matches!(b, Act::Gc { .. }));
                     if rest.any(|b| matches!(b, Act::Control(_, Control::Fork { from: Source::Snapshot(s, _), .. }) if s == v)) {
                         found.insert("gc between a snapshot and its fork");
                     }
@@ -641,6 +649,9 @@ mod tests {
                         | Fault::Handoff { node }
                         | Fault::DiskFull { node, .. }
                         | Fault::FailSyncs { node, .. }
+                        | Fault::FailReads { node, .. }
+                        | Fault::FlipBits { node, .. }
+                        | Fault::Stop { node }
                         | Fault::ClockSkew { node, .. },
                     ) => assert!(*node < p.nodes),
                     _ => {}

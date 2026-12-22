@@ -27,7 +27,7 @@ fn create() -> Value {
     json!([0, {"Control": [0, {"Create": {"on": 0}}]}])
 }
 fn write(gap: u32) -> Value {
-    json!([gap, {"Guest": [0, {"Write": {"page": 0, "pages": PAGES, "fua": false}}]}])
+    json!([gap, {"Guest": [0, {"Write": {"page": 0, "pages": PAGES, "fua": false, "fill": "Own"}}]}])
 }
 fn flush(gap: u32) -> Value {
     json!([gap, {"Guest": [0, "Flush"]}])

@@ -10,7 +10,7 @@ use super::content::{Content, Time};
 use super::copies::Cut;
 use super::ownership::{Disk, Mark, Owner, Served};
 use super::{Rule, Violation};
-use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What};
+use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
 use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -108,7 +108,7 @@ impl Data {
         let (now, disk) = (self.now, self.disk(on.node));
         self.calls.insert((step, 0), Call::Io { vol, on, io, at: now });
         let (page, pages, value) = match io {
-            Io::Write { page, pages, .. } => (page, pages, Page::Written(step)),
+            Io::Write { page, pages, fill, .. } => (page, pages, holds(step, fill)),
             Io::Zero { page, pages, .. } => (page, pages, Page::Zero),
             _ => return,
         };
@@ -135,7 +135,7 @@ impl Data {
             return Err(broken("ownership", "served_a_lost_cache", format!("step {step}: node {} lost its disk and still serves volume {vol}; {}", on.node, story(v))));
         }
         match (io, answer) {
-            (Io::Write { page, pages, fua }, _) if *answer != Answer::TimedOut => {
+            (Io::Write { page, pages, fua, .. }, _) if *answer != Answer::TimedOut => {
                 for p in page..page + pages {
                     v.page(p).answered(step, ok, now);
                 }

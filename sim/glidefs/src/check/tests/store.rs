@@ -3,7 +3,7 @@
 use super::H;
 use crate::check::judge;
 use crate::history::{Answer, DiskLeft, Page};
-use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
 use std::collections::BTreeMap;
 
 const PAGES: u32 = 3;
@@ -218,7 +218,7 @@ impl Store {
             kind @ 0..5 => {
                 let fua = kind == 0;
                 let zero = kind == 4;
-                let io = if zero { Io::Zero { page, pages: 1, trim: true } } else { Io::Write { page, pages: 1, fua } };
+                let io = if zero { Io::Zero { page, pages: 1, trim: true } } else { Io::Write { page, pages: 1, fua, fill: Fill::Own } };
                 let step = self.h.send(node, vol, io);
                 let value = if zero { Page::Zero } else { Page::Written(step) };
                 self.open.push(Open::Write { step, vol, page, value, fua, applied: false });
@@ -240,7 +240,7 @@ impl Store {
         let Some((vol, node)) = self.vols.iter().find_map(|(v, x)| x.stale.as_ref().map(|s| (*v, s.0))) else { return };
         let page = self.below(PAGES as usize) as u32;
         if self.chance(2) {
-            let step = self.h.send(node, vol, Io::Write { page, pages: 1, fua: false });
+            let step = self.h.send(node, vol, Io::Write { page, pages: 1, fua: false, fill: Fill::Own });
             let stale = self.vols.get_mut(&vol).and_then(|v| v.stale.as_mut()).expect("found above");
             stale.1[page as usize] = Page::Written(step);
             stale.2 = true;
