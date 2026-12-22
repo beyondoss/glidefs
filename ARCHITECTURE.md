@@ -828,6 +828,13 @@ Which pools a run visits (`cli/gc.rs::discover_pools`, `gc_liveness::pool_visite
 `exports/{pool}/`, and those the metadata store holds a head for. A head is not an object of its pool, so a pool can hold a head and nothing else
 (a fork's child never written, its source purged); without the second set its `Creating` head is never reaped. Either listing failing fails the run.
 
+How often a run lists the heads (`cli/gc/register.rs`). A listing reads the whole register (a DynamoDB `Scan` is billed for the whole table,
+whatever it filters), so it is not made per pool. Discovery lists once; the total-wipe guard, the `Creating` reaper and the first root scan read
+that. The reads a delete rests on (the `chunks/` second scan, each `p/` pass's `h/`) need a listing begun after the pool's claims, record and pack
+listing: a pool asks and waits, and one listing answers every pool waiting (`gc_scan::listing_answers`, `gc_scan::listing_due`: it starts when
+every running pool waits, or one has waited 5 minutes). So a run lists at most 4 times unless a pool works for longer than that. All pools are in
+flight at once, 16 working; a waiting pool holds its pack listing in memory. A failed listing keeps everything that waited on it and fails the run.
+
 Collector, per export prefix, one pass (it takes a token from the collector lease `{prefix}/gc.lease`, advanced by a
 conditional PUT and seeded from the clock, so tokens never repeat):
   List     every *.pack and *.pack.*.mk under chunks/
