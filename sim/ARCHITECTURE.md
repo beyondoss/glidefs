@@ -43,7 +43,7 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
 * **Entropy** is the seed's: `HashMap` order and `rand` repeat.
 * **A `Proc`** is what a crash kills together, with its own wall-clock skew. `kill` never schedules its threads again: no destructor runs, like `SIGKILL`.
 * **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded
-  subset of the unsynced ones (torn at 512 bytes), and a directory entry only if its directory was synced or the seed says it survived.
+  subset of the unsynced ones (torn at 512 bytes, in order within a sector), and a directory entry only if its directory was synced or the seed says it survived.
 
 **What a run may learn from the machine is simulated, constant or refused.** A leak here shows as two plays of one seed that differ, and only when the
 machine differs between them: the kernel's process number goes into a lockfile, so stories differed when the numbers gained a digit. So: a process

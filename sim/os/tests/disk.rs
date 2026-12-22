@@ -16,6 +16,7 @@ type Story = fn() -> String;
 
 const STORIES: &[(&str, Story)] = &[
     ("unsynced_data", unsynced_data),
+    ("a_sector_keeps_its_order", a_sector_keeps_its_order),
     ("synced_data", synced_data),
     ("name_needs_its_directory", name_needs_its_directory),
     ("rename_over", rename_over),
@@ -157,6 +158,29 @@ fn unsynced_data() -> String {
         }
     });
     assert_eq!(seen, set(["kept", "lost", "torn"]));
+    String::new()
+}
+
+/// Two writes to one sector: the later one never survives without the earlier. In two sectors it may.
+fn a_sector_keeps_its_order() -> String {
+    let two_writes = |second: u64| {
+        over_disks(128, move |dir, disk| {
+            let f = durable(&dir.join("f"), &[0; 1024]);
+            f.write_all_at(&[1; 8], 0).expect("writes");
+            f.write_all_at(&[2; 8], second).expect("writes");
+            disk.power_loss();
+            let got = read(&dir.join("f")).expect("a synced name");
+            match (got[0], got[second as usize]) {
+                (0, 0) => "neither",
+                (1, 0) => "first",
+                (0, 2) => "second",
+                (1, 2) => "both",
+                other => panic!("{other:?}"),
+            }
+        })
+    };
+    assert_eq!(two_writes(8), set(["both", "first", "neither"]));
+    assert_eq!(two_writes(512), set(["both", "first", "neither", "second"]));
     String::new()
 }
 

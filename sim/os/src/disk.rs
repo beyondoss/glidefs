@@ -12,7 +12,8 @@
 //!   `Documentation/filesystems/ext4/journal.rst`, `xfs-delayed-logging-design.rst`). After a power cut a prefix of them happened, and a directory
 //!   `fsync` commits every change up to the last one of that directory.
 //! * A rename over an existing name is one change: afterwards the name holds the old file or the new one, never neither (`rename(2)`).
-//! * Of the writes not yet synced any subset survives, each torn at 512 bytes, the only size a disk writes whole.
+//! * Of the writes not yet synced any subset survives, each torn at 512 bytes, the only size a disk writes whole. The page cache hands the disk a
+//!   sector as it is then, with every earlier write to it: a write that survives in a sector is never there without the ones before it.
 //! * A file's size changes also reach the disk in order, apart from its data: a size that survived without its data reads zeros, and data beyond the
 //!   size that survived is gone (delayed allocation, ext4 `delalloc`).
 //! * A failed sync answers `EIO`, and the data it covered is no longer dirty: it stays readable and no later sync writes it (the PostgreSQL
@@ -535,6 +536,18 @@ fn survive(image: &mut Image, pending: &[(u64, Change)], rng: &mut Rng) {
     let kept = rng.below(sizes.len() + 1);
     let size = if kept == 0 { image.len } else { sizes[kept - 1].1 };
     let last_size_change = if kept == 0 { None } else { Some(sizes[kept - 1].0) };
+    // The last change of each sector that reached the disk.
+    let mut landed: BTreeMap<u64, usize> = BTreeMap::new();
+    for (i, (_, change)) in pending.iter().enumerate() {
+        let Some((from, to)) = change.range() else { continue };
+        // Lost, whole, or torn: each sector on its own.
+        let fate = rng.below(3);
+        for (sector, ..) in sectors(from, to) {
+            if fate == 1 || (fate == 2 && rng.below(2) == 1) {
+                landed.insert(sector, i);
+            }
+        }
+    }
     for (i, (_, change)) in pending.iter().enumerate() {
         if let Change::Resize(to) = change
             && last_size_change.is_some_and(|last| i <= last)
@@ -542,18 +555,18 @@ fn survive(image: &mut Image, pending: &[(u64, Change)], rng: &mut Rng) {
             image.resize(*to);
         }
         let Some((from, to)) = change.range() else { continue };
-        // Lost, whole, or torn: each sector on its own.
-        let fate = rng.below(3);
-        let mut at = from;
-        while at < to {
-            let next = to.min((at / SECTOR + 1) * SECTOR);
-            if fate == 1 || (fate == 2 && rng.below(2) == 1) {
-                change.land(image, at, next);
+        for (sector, from, to) in sectors(from, to) {
+            if landed.get(&sector).is_some_and(|&last| i <= last) {
+                change.land(image, from, to);
             }
-            at = next;
         }
     }
     image.resize(size);
+}
+
+/// The sectors a range touches, with the part of the range in each.
+fn sectors(from: u64, to: u64) -> impl Iterator<Item = (u64, u64, u64)> {
+    (from / SECTOR..to.div_ceil(SECTOR)).map(move |s| (s, from.max(s * SECTOR), to.min((s + 1) * SECTOR)))
 }
 
 /// Remove everything under `dir`.
