@@ -1,0 +1,19 @@
+{
+  "seed": 7570542752640664709,
+  "commit": "unknown",
+  "violation": {"rule":"data","kind":"stale_read","text":"step 94 read page 32799 of volume 0 and found Zero, never written; it could hold {Written(30)}; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | step 5 Attach on node 0: Ok | step 29 Attach on node 1: Refused { status: 409, code: \"cache_lost\" } | step 90 Attach on node 0: Ok"},
+  "plan": {
+    "seed": 7570542752640664709,
+    "nodes": 2,
+    "setup": {"heads":"S3","path":"ZeroCopy","flush_blocks":4},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":5,"gap_ms":0,"act":{"Control":[0,{"Attach":{"on":0}}]}},
+      {"id":29,"gap_ms":232,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}},
+      {"id":30,"gap_ms":437,"act":{"Guest":[0,{"Write":{"page":32799,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":32,"gap_ms":694,"act":{"Chaos":{"LoseDisk":{"node":1,"down_ms":0}}}},
+      {"id":90,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":0,"accept_loss":true}}]}}
+    ]
+  }
+}
+

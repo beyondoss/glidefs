@@ -85,11 +85,16 @@ impl Way {
 pub struct Mark {
     ways: BTreeSet<Way>,
     pending: BTreeMap<Call, (NodeId, Ask)>,
+    /// More ways than this are not told apart: see [`Mark::blur`].
+    most: usize,
 }
+
+/// Seed 40597: calls that set the mark and calls that clear it, all in flight, have one way for each order of each subset.
+const MOST_WAYS: usize = 2000;
 
 impl Default for Mark {
     fn default() -> Mark {
-        Mark { ways: BTreeSet::from([Way::default()]), pending: BTreeMap::new() }
+        Mark { ways: BTreeSet::from([Way::default()]), pending: BTreeMap::new(), most: MOST_WAYS }
     }
 }
 
@@ -103,6 +108,11 @@ impl Mark {
     fn close(&mut self) {
         let mut todo: Vec<Way> = std::mem::take(&mut self.ways).into_iter().collect();
         while let Some(mut way) = todo.pop() {
+            if self.ways.len() >= self.most {
+                todo.push(way);
+                self.ways.extend(todo);
+                return self.blur();
+            }
             let open: Vec<(Call, Ask)> = self.pending.iter().filter(|(c, _)| !way.ran.contains_key(c)).map(|(c, (_, a))| (*c, *a)).collect();
             for &(call, ask) in &open {
                 for (ran, mark) in ask.over(way.mark) {
@@ -125,6 +135,31 @@ impl Mark {
                 }
             }
         }
+    }
+
+    /// One way for each mark, in which a call in flight may have run any number of times. That allows every order there is and some there are not,
+    /// so the rule may miss a loss here and never invents one.
+    fn blur(&mut self) {
+        let mut could: BTreeMap<Option<Disk>, BTreeMap<Call, u8>> = BTreeMap::new();
+        for way in std::mem::take(&mut self.ways) {
+            let at = could.entry(way.mark).or_default();
+            way.could.iter().for_each(|(call, bits)| *at.entry(*call).or_default() |= bits);
+            way.ran.iter().for_each(|(call, ran)| *at.entry(*call).or_default() |= 1 << *ran as u8);
+        }
+        let mut before = None;
+        while before.as_ref() != Some(&could) {
+            before = Some(could.clone());
+            for (&mark, had) in before.iter().flatten() {
+                for (&call, (_, ask)) in &self.pending {
+                    for (ran, next) in ask.over(mark) {
+                        let at = could.entry(next).or_default();
+                        had.iter().for_each(|(call, bits)| *at.entry(*call).or_default() |= bits);
+                        *at.entry(call).or_default() |= 1 << ran as u8;
+                    }
+                }
+            }
+        }
+        self.ways = could.into_iter().map(|(mark, could)| Way { mark, ran: BTreeMap::new(), could }).collect();
     }
 
     /// The call was answered: only the orders in which it `fits` are left. `false`: no order does, and all are kept.
@@ -167,6 +202,8 @@ pub struct Owner {
     pub reign: u32,
     /// A rollback fenced the holder.
     fenced: bool,
+    /// Rollbacks sent and neither answered Ok nor refused, that may have run since the holder last opened.
+    rollbacks: BTreeSet<Call>,
     /// The newest token attached, and when its attach was first answered.
     token: Token,
     token_at: Time,
@@ -216,13 +253,15 @@ impl Owner {
     fn serve(&mut self, disk: Disk) -> Served {
         let served = match self.holder {
             Some(was) if was != disk => Served::Reloaded { same_disk: false },
-            Some(_) if self.fenced => Served::Reloaded { same_disk: true },
+            Some(_) if self.fenced || !self.rollbacks.is_empty() => Served::Reloaded { same_disk: true },
             _ => Served::Same,
         };
         if served != Served::Same || self.holder != Some(disk) {
             self.reign += 1;
         }
         (self.holder, self.fenced) = (Some(disk), false);
+        // One still in its node may run after this.
+        self.rollbacks.retain(|c| self.mark.pending.contains_key(c));
         served
     }
 
@@ -232,8 +271,19 @@ impl Owner {
         self.holder == Some(disk) && !self.fenced
     }
 
+    pub fn send_rollback(&mut self, call: Call, node: NodeId) {
+        self.rollbacks.insert(call);
+        self.mark.send(call, node, Ask::Rollback);
+    }
+
+    /// The rollback was refused, so it never ran.
+    pub fn rollback_refused(&mut self, call: Call) {
+        self.rollbacks.remove(&call);
+    }
+
     /// The rollback was answered Ok: the loss is accepted and the old writer fenced.
     pub fn rolled_back(&mut self, call: Call) {
+        self.rollbacks.remove(&call);
         self.mark.answer(call, |ran| ran == Some(Ran::Did));
         self.fenced = true;
     }
@@ -322,23 +372,31 @@ mod tests {
                 x ^= x << 17;
                 x % n
             };
-            let (mut mark, mut plain) = (Mark::default(), Plain::default());
+            let (mut mark, mut plain) = (Mark { most: usize::MAX, ..Mark::default() }, Plain::default());
+            // The one that never tells ways apart allows whatever is so, as long as nothing was wrong.
+            let (mut blurred, mut legal) = (Mark { most: 1, ..Mark::default() }, true);
             plain.ways.insert((None, BTreeMap::new()));
             for step in 0..24u32 {
                 if below(2) == 0 && plain.pending.len() < 6 {
                     let d = disk(below(3) as NodeId);
                     let ask = [Ask::Attach(d), Ask::Attach(d), Ask::Resize(d), Ask::Release(d), Ask::Rollback][below(5) as usize];
                     mark.send((step, 0), d.node, ask);
+                    blurred.send((step, 0), d.node, ask);
                     plain.pending.insert((step, 0), (d.node, ask));
                     plain.close();
                 } else if let Some(&call) = plain.pending.keys().nth(below(6) as usize) {
                     let want = [None, Some(Ran::Did), Some(Ran::Half), Some(Ran::Lost)];
                     let allowed = 1 + below(15);
                     let fits = |r| (0..4).any(|i| want[i] == r && allowed & (1 << i) != 0);
-                    assert_eq!(mark.answer(call, fits), plain.answer(call, fits), "seed {seed} step {step}");
+                    let fit = plain.answer(call, fits);
+                    assert_eq!(mark.answer(call, fits), fit, "seed {seed} step {step}");
+                    legal &= fit;
+                    assert!(blurred.answer(call, fits) || !legal, "seed {seed} step {step}");
                 }
                 for m in [None, Some(disk(0)), Some(disk(1)), Some(disk(2))] {
-                    assert_eq!(mark.may_be(m), plain.ways.iter().any(|w| w.0 == m), "seed {seed} step {step} {m:?}");
+                    let may = plain.ways.iter().any(|w| w.0 == m);
+                    assert_eq!(mark.may_be(m), may, "seed {seed} step {step} {m:?}");
+                    assert!(blurred.may_be(m) || !may || !legal, "seed {seed} step {step} {m:?}");
                 }
             }
         }
@@ -354,5 +412,17 @@ mod tests {
         assert!(mark.answer((7, 0), |ran| ran == Some(Ran::Did)));
         mark.ended(0);
         assert!(mark.may_be(Some(d)) && !mark.may_be(None));
+    }
+    /// Seed 40597: attaches and detaches in flight together.
+    #[test]
+    fn calls_in_flight_that_set_and_clear_the_mark_are_judged_at_once() {
+        let mut mark = Mark::default();
+        for step in 0..40 {
+            let d = Disk { node: (step % 3) as NodeId, epoch: 0 };
+            mark.send((step, 0), d.node, if step % 2 == 0 { Ask::Attach(d) } else { Ask::Release(d) });
+            assert!(mark.ways.len() <= MOST_WAYS + 1);
+        }
+        assert!(mark.may_be(None) && mark.may_be(Some(Disk { node: 1, epoch: 0 })));
+        assert!(mark.answer((6, 0), |ran| ran == Some(Ran::Did)));
     }
 }

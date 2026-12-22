@@ -1,0 +1,15 @@
+{
+  "seed": 1,
+  "nodes": 2,
+  "setup": {"heads":"Dynamo","path":"Handler","flush_blocks":7},
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":2,"gap_ms":500,"act":{"Guest":[0,{"Write":{"page":0,"pages":2,"fua":false,"fill":"Own"}}]}},
+    {"id":3,"gap_ms":100,"act":{"Guest":[0,"Flush"]}},
+    {"id":4,"gap_ms":500,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}},
+    {"id":5,"gap_ms":30000,"act":{"Control":[0,"Detach"]}},
+    {"id":6,"gap_ms":30000,"act":{"Control":[0,{"Attach":{"on":1}}]}},
+    {"id":7,"gap_ms":62000,"act":{"Chaos":{"FailSyncs":{"node":1,"n":1}}}},
+    {"id":8,"gap_ms":120000,"act":{"Control":[0,{"Attach":{"on":1}}]}}
+  ]
+}

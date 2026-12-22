@@ -2,7 +2,7 @@
 use super::H;
 use crate::check::judge;
 use crate::history::{Answer, Boot, DiskLeft, Page, Request, What};
-use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fault, Fill, Io, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
 
 const ZERO: Page = Page::Zero;
@@ -207,35 +207,212 @@ fn garbage_and_foreign_values_are_named() {
 }
 
 #[test]
-fn a_crash_may_lose_what_no_flush_covered() {
+fn a_power_loss_may_lose_what_no_flush_covered() {
     for keeps in [false, true] {
         let mut h = H::new();
         let a = h.write(0);
         h.flush(0);
         let b = h.write(0);
-        h.down(0, DiskLeft::Whole);
+        h.down(0, DiskLeft::SyncedAtLeast);
         h.read(0, w(if keeps { b } else { a }));
         h.legal();
     }
 }
 
 #[test]
-fn a_crash_keeps_what_a_flush_covered() {
-    let h = story(|h| {
-        h.write(0);
+fn a_kill_keeps_every_answered_write() {
+    story(|h| {
+        let a = h.write(0);
         h.flush(0);
+        h.write(0);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, w(a));
+    })
+    .illegal("lost_acked_write");
+    story(|h| {
+        h.write(0);
         h.down(0, DiskLeft::Whole);
         h.read(0, ZERO);
-    });
-    h.illegal("lost_flushed_write");
-    let h = story(|h| {
-        let a = h.write(0);
+    })
+    .illegal("lost_acked_write");
+    story(|h| {
         h.write(0);
+        h.down(0, DiskLeft::Whole);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+    })
+    .illegal("lost_acked_write");
+    // A handoff: the successor is up when its predecessor goes, and holds what was answered.
+    story(|h| {
+        h.write(0);
+        h.push(What::Up(Boot { node: 0, boot: 2 }));
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+    })
+    .illegal("lost_acked_write");
+}
+
+#[test]
+fn a_write_a_kill_left_unanswered_is_there_or_not() {
+    for found in [false, true] {
+        for read_before in [false, true] {
+            let mut h = H::new();
+            let a = h.write(0);
+            let b = h.open(0);
+            if read_before {
+                h.read(0, w(b));
+            }
+            h.down(0, DiskLeft::Whole);
+            let got = if found { b } else { a };
+            h.read(0, w(got));
+            h.read(0, w(got));
+            h.legal();
+            // And then settled.
+            h.read(0, w(if found { a } else { b }));
+            h.illegal("stale_read");
+        }
+    }
+    // Nor does it take anything with it.
+    story(|h| {
+        h.write(0);
+        h.open(0);
+        h.down(0, DiskLeft::Whole);
+        h.read(0, ZERO);
+    })
+    .illegal("lost_acked_write");
+}
+
+#[test]
+fn what_a_kill_kept_is_not_durable_until_a_flush() {
+    let lost = |flush: bool| {
+        story(|h| {
+            h.write(0);
+            h.down(0, DiskLeft::Whole);
+            if flush {
+                h.flush(0);
+            }
+            h.down(0, DiskLeft::SyncedAtLeast);
+            h.read(0, ZERO);
+        })
+    };
+    lost(false).legal();
+    lost(true).illegal("lost_flushed_write");
+    // What was replayed unanswered is covered by a flush after the restart, whether read before the flush or after it.
+    for read_first in [false, true] {
+        let mut h = H::new();
+        let a = h.write(0);
         h.flush(0);
+        let b = h.open(0);
+        h.down(0, DiskLeft::Whole);
+        if read_first {
+            h.read(0, w(b));
+            h.flush(0);
+        } else {
+            h.flush(0);
+            h.read(0, w(b));
+        }
         h.down(0, DiskLeft::SyncedAtLeast);
         h.read(0, w(a));
-    });
-    h.illegal("lost_flushed_write");
+        h.illegal("lost_flushed_write");
+    }
+    // Flushed and never read: either may be what the flush found.
+    for found in [false, true] {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.flush(0);
+        let b = h.open(0);
+        h.down(0, DiskLeft::Whole);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, w(if found { b } else { a }));
+        h.legal();
+    }
+}
+
+#[test]
+fn a_volume_served_elsewhere_after_a_kill_has_only_what_was_uploaded() {
+    story(|h| {
+        h.write(0);
+        h.down(0, DiskLeft::Whole);
+        h.takeover();
+        h.read(1, ZERO);
+    })
+    .legal();
+    story(|h| {
+        h.write(0);
+        h.ctl(0, 0, DRAIN, 1);
+        h.down(0, DiskLeft::Whole);
+        h.takeover();
+        h.read(1, ZERO);
+    })
+    .illegal("lost_flushed_write");
+}
+
+#[test]
+fn after_a_failed_sync_a_kill_still_keeps_what_was_answered() {
+    // A write, a failed sync (`told`: a FLUSH answered the error), a kill.
+    let failed = |n: u8, told: bool| {
+        let mut h = H::new();
+        h.write(0);
+        h.push(What::Fault { step: 0, fault: Fault::FailSyncs { node: 0, n } });
+        if told {
+            let f = h.send(0, 0, Io::Flush);
+            h.answer(f, Answer::IoError("EIO".into()));
+        }
+        h.down(0, DiskLeft::Whole);
+        h
+    };
+    // Readable in this boot, never durable.
+    for told in [false, true] {
+        let mut h = failed(1, told);
+        h.read(0, ZERO);
+        h.illegal("lost_acked_write");
+        let mut h = failed(1, told);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, ZERO);
+        h.legal();
+    }
+    // With two syncs failing, the record's may be the second: the next open trusts only durable markers.
+    let mut h = failed(2, true);
+    h.read(0, ZERO);
+    h.legal();
+    // Killed before it could say so: the next open may not know, and its flush claims nothing of what was there. One that had said so knew:
+    // its flush after the restart must not answer Ok and drop it.
+    for told in [false, true] {
+        let mut h = failed(1, told);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, ZERO);
+        if told { h.illegal("lost_flushed_write") } else { h.legal() }
+    }
+}
+
+#[test]
+fn a_flipped_wal_or_boot_record_may_cost_what_was_not_flushed() {
+    let hit = |vol: Vol, file: &str, before: bool, flushed: bool| {
+        let rot = What::Rotted { node: 0, file: file.into(), vol: Some(vol), page: None };
+        let mut h = H::new();
+        h.write(0);
+        if flushed {
+            h.flush(0);
+        }
+        if before {
+            h.push(rot.clone());
+        }
+        h.down(0, DiskLeft::Whole);
+        if !before {
+            h.push(rot);
+        }
+        h.read(0, ZERO);
+        h
+    };
+    for before in [false, true] {
+        hit(0, "vol-0.wal", before, false).legal();
+        hit(0, "vol-0.boot", before, false).legal();
+        hit(0, "vol-0.wal", before, true).illegal("lost_flushed_write");
+        hit(1, "vol-1.wal", before, false).illegal("lost_acked_write");
+        hit(0, "vol-0.meta", before, false).illegal("lost_acked_write");
+    }
 }
 
 #[test]
@@ -245,17 +422,36 @@ fn a_flush_covers_only_what_was_answered_before_it_was_sent() {
     let f = h.send(0, 0, Io::Flush);
     h.answer(a, Answer::Ok);
     h.answer(f, Answer::Ok);
-    h.down(0, DiskLeft::Whole);
+    h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, ZERO);
     h.legal();
     let h = story(|h| {
         h.write(0);
         let f = h.send(0, 0, Io::Flush);
         h.answer(f, Answer::IoError("EIO".into()));
-        h.down(0, DiskLeft::Whole);
+        h.down(0, DiskLeft::SyncedAtLeast);
         h.read(0, ZERO);
     });
     h.legal();
+}
+
+#[test]
+fn a_power_loss_keeps_what_a_flush_covered() {
+    story(|h| {
+        h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, ZERO);
+    })
+    .illegal("lost_flushed_write");
+    story(|h| {
+        let a = h.write(0);
+        h.write(0);
+        h.flush(0);
+        h.down(0, DiskLeft::SyncedAtLeast);
+        h.read(0, w(a));
+    })
+    .illegal("lost_flushed_write");
 }
 
 #[test]
@@ -277,19 +473,19 @@ fn fua_covers_itself_and_what_came_before() {
     let h = story(|h| {
         let s = h.send(0, 0, Io::Write { page: 0, pages: 1, fua: true, fill: Fill::Own });
         h.answer(s, Answer::Ok);
-        h.down(0, DiskLeft::Whole);
+        h.down(0, DiskLeft::SyncedAtLeast);
         h.read(0, ZERO);
     });
     h.illegal("lost_flushed_write");
 }
 
 #[test]
-fn the_first_read_after_a_crash_settles_the_page() {
+fn the_first_read_after_a_power_loss_settles_the_page() {
     let mut h = H::new();
     let a = h.write(0);
     h.flush(0);
     let b = h.write(0);
-    h.down(0, DiskLeft::Whole);
+    h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, w(b));
     h.read(0, w(a));
     h.illegal("unsettled");
@@ -297,13 +493,13 @@ fn the_first_read_after_a_crash_settles_the_page() {
 
 #[test]
 fn an_unread_page_stays_open_through_a_flush_and_is_then_covered() {
-    // Flushed after the crash and never read: whichever is there is there for good.
+    // Flushed after the power loss and never read: whichever is there is there for good.
     for found_a in [true, false] {
         let mut h = H::new();
         let a = h.write(0);
         h.flush(0);
         let b = h.write(0);
-        h.down(0, DiskLeft::Whole);
+        h.down(0, DiskLeft::SyncedAtLeast);
         h.flush(0);
         h.down(0, DiskLeft::SyncedAtLeast);
         h.read(0, w(if found_a { a } else { b }));
@@ -316,25 +512,35 @@ fn an_unread_page_stays_open_through_a_flush_and_is_then_covered() {
     let a = h.write(0);
     h.flush(0);
     let b = h.write(0);
-    h.down(0, DiskLeft::Whole);
+    h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, w(a));
     h.flush(0);
-    h.down(0, DiskLeft::Whole);
+    h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, w(b));
     h.illegal("unsettled");
 }
 
 #[test]
-fn a_second_crash_may_undo_an_uncovered_survivor() {
+fn a_second_power_loss_may_undo_an_uncovered_survivor() {
     let mut h = H::new();
     let a = h.write(0);
     h.flush(0);
     let b = h.write(0);
-    h.down(0, DiskLeft::Whole);
+    h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, w(b));
     h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, w(a));
     h.legal();
+    // A kill undoes nothing.
+    let mut h = H::new();
+    let a = h.write(0);
+    h.flush(0);
+    let b = h.write(0);
+    h.down(0, DiskLeft::SyncedAtLeast);
+    h.read(0, w(b));
+    h.down(0, DiskLeft::Whole);
+    h.read(0, w(a));
+    h.illegal("unsettled");
 }
 
 #[test]
@@ -719,7 +925,7 @@ fn a_crash_of_the_disk_does_not_take_from_the_store() {
     let a = h.write(0);
     h.ctl(0, 0, DRAIN, 1);
     let b = h.write(0);
-    h.down(0, DiskLeft::Whole);
+    h.down(0, DiskLeft::SyncedAtLeast);
     h.read(0, w(a));
     h.down(0, DiskLeft::Nothing);
     h.takeover();
@@ -1002,6 +1208,35 @@ fn only_a_rollback_still_in_its_node_lands_late() {
     h.refused(1, attach(1), 3, "cache_lost");
     h.ctl(1, 0, attach(1), 4);
     h.illegal("served_a_lost_cache");
+}
+
+#[test]
+fn a_rollback_nobody_heard_of_may_have_dropped_the_holders_writes() {
+    let history = |answer: Option<Answer>| {
+        let mut h = H::new();
+        h.write(0);
+        h.refused(1, attach(1), 2, "cache_lost");
+        let s = h.request(1, 0, takeover_to(1), Request::Rollback, 2);
+        if let Some(answer) = answer {
+            h.answer(s, answer);
+        }
+        h.down(1, DiskLeft::Nothing);
+        h.ctl(0, 0, attach(0), 3);
+        h
+    };
+    for answer in [None, Some(Answer::TimedOut), Some(Answer::Refused { status: 500, code: "unnamed".into() })] {
+        let mut h = history(answer);
+        h.read(0, Page::Zero);
+        h.legal();
+        // It ran once at most: the next attach finds what is written from here on.
+        h.write(0);
+        h.ctl(0, 0, attach(0), 4);
+        h.read(0, Page::Zero);
+        h.illegal("stale_read");
+    }
+    let mut h = history(Some(Answer::Refused { status: 409, code: "mark_moved".into() }));
+    h.read(0, Page::Zero);
+    h.illegal("stale_read");
 }
 
 /// A fork of volume 0 is asked for and not answered; the volume is written and `then` happens; the create is sent again and answered.
