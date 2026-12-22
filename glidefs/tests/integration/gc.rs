@@ -539,7 +539,7 @@ async fn test_gc_collects_with_a_promoted_base_present() {
     let manifest = volume_manifest.read().serialize().unwrap();
     let nonce = derived_nonce("pool", "bases/img", "r1");
     let source = Source { vol: "vm1".into(), inc: 1, seq: 1 };
-    assert!(matches!(cs.create_base("bases/img", &manifest, &nonce, &source).await.unwrap(), BaseCreate::Landed(_)));
+    assert!(matches!(cs.create_base("bases/img", &glidefs::block::volume_manifest::VerifiedManifest::new(manifest).unwrap(), &nonce, &source).await.unwrap(), BaseCreate::Landed(_)));
 
     let mut state = new_gc_state_for_test();
     let report = reconcile_prefix_for_test(&cs, &mut state, Duration::ZERO, 10000, false).await.unwrap();

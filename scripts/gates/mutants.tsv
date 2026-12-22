@@ -368,6 +368,7 @@ mut_nbd_shutdown_forgives_map_removal	y	glidefs:an_nbd_shutdown_whose_device_map
 mut_nbd_tuning_set_drops_scheduler	y	glidefs:an_nbd_device_is_tuned_with_the_throttle_off_and_no_scheduler	-
 mut_never_claims	-	kernels+glidefs:test_an_unnamed_pack_is_claimed	-
 mut_new4_today	-	kernels+glidefs:a_failed_manifest_put_is_retried_before_any_block_is_evicted	-
+mut_manifest_crc_unchecked	y	kernels+glidefs:a_damaged_snapshot_is_never_promoted	-
 mut_new7_today	-	kernels	-
 mut_new8_today	-	kernels	-
 mut_nonce_dropped_from_key	y	kernels	-
