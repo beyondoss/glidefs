@@ -174,6 +174,11 @@ impl ClaimSet {
         }
     }
 
+    /// Whether this set made `idx`'s CLEAN.
+    pub fn owns(&self, idx: usize) -> bool {
+        self.owned.iter().any(|&(i, _)| i == idx)
+    }
+
     /// Claim `idx` for S3 materialization: the CLEAN and the promote claim with its identity token.
     pub(super) fn claim_materialization(&mut self, idx: usize) -> Option<ClaimToken> {
         let token = self.inner.promote_claim.try_claim_token(idx)?;
