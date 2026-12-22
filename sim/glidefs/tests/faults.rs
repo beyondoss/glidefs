@@ -136,6 +136,71 @@ fn a_cut_link_fails_the_create_that_needs_it() {
     assert_ne!(answer(&h, 1).expect("an answer").0, "Ok");
 }
 
+fn gc(gap: u32) -> Value {
+    json!([gap, {"Gc": {"grace_ms": 0}}])
+}
+
+/// A fork in its source's pool writes, is cut, detached and purged: its pack is named by nothing and nothing can name it again. Seven steps.
+fn garbage() -> Vec<Value> {
+    let fork = |gap: u32, op: Value| json!([gap, {"Control": [1, op]}]);
+    vec![
+        create(),
+        write(10_000),
+        fork(12_000, json!({"Fork": {"on": 0, "from": {"Volume": 0}}})),
+        json!([17_000, {"Guest": [1, {"Write": {"page": 64, "pages": PAGES, "fua": false, "fill": "Own"}}]}]),
+        fork(8000, json!("Snapshot")),
+        fork(4000, json!("Detach")),
+        fork(3000, json!("Purge")),
+    ]
+}
+
+fn deleted(events: &[Value], step: u64) -> Option<u64> {
+    events.iter().find(|e| e["what"]["GcPass"]["step"] == step).and_then(|e| e["what"]["GcPass"]["deleted"].as_u64())
+}
+
+/// A story of the collector: nothing in it breaks a promise, and it repeats.
+fn collects(name: &str, seed: u64, steps: &[Value]) -> Vec<Value> {
+    let (events, bytes) = history(name, seed, steps);
+    assert!(events.iter().all(|e| e["what"]["Stored"]["gc_error"].is_null()), "{name}: {events:?}");
+    assert_eq!(bytes, history(name, seed, steps).1, "{name} does not repeat");
+    // The exit status of a replay is its verdict.
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let out = Command::new(env!("CARGO_BIN_EXE_glidefs-sim")).arg("replay").arg(dir.join(format!("{name}-{seed}.json"))).current_dir(dir).output();
+    let out = out.expect("the simulator runs");
+    assert!(out.status.success(), "{name} broke a promise: {}", String::from_utf8_lossy(&out.stdout));
+    events
+}
+
+#[test]
+fn a_collector_with_no_grace_takes_the_garbage_of_a_volume_in_use() {
+    let mut steps = garbage();
+    steps.extend([gc(40_000), write(30_000), flush(0), read(10)]);
+    let h = collects("gc-garbage", 1, &steps);
+    // Its pack, its snapshot and the snapshot's tomb.
+    assert!(deleted(&h, 8).is_some_and(|n| n >= 3), "{h:?}");
+    assert_eq!(answer(&h, 11).expect("a read").0, &written(9));
+}
+
+#[test]
+fn a_killed_collector_answers_nobody_and_the_next_run_finishes_its_work() {
+    let mut steps = garbage();
+    // The collector's lane and the chaos lane both count from the story's start, so the kill lands 30 ms into the run.
+    steps.extend([gc(40_000), chaos(40_030, json!({"Kill": {"node": 1, "down_ms": 0}})), gc(30_000)]);
+    let h = collects("gc-kill", 1, &steps);
+    assert_eq!((deleted(&h, 8), answer(&h, 8)), (None, None), "{h:?}");
+    assert!(deleted(&h, 10).is_some_and(|n| n >= 3), "{h:?}");
+}
+
+#[test]
+fn a_second_collector_runs_while_the_first_is_stalled() {
+    let mut steps = garbage();
+    let stall = json!({"Stall": {"node": 1, "for_ms": 120_000}});
+    steps.extend([gc(40_000), gc(1000), chaos(40_030, stall)]);
+    let h = collects("gc-two", 1, &steps);
+    let at = |step| seconds(answer(&h, step).expect("a run that ends").1);
+    assert!(at(9) + 60.0 < at(8), "the second run waited for the first: {h:?}");
+}
+
 /// What the plan's reads of volume `vol` got, those answered.
 fn reads(events: &[Value], vol: u64) -> Vec<Value> {
     let asked = events.iter().take_while(|e| e["what"] != "Settled");
@@ -212,6 +277,22 @@ fn a_rotten_wal_record_that_a_sync_covered_is_refused() {
     let steps = [create(), write(10_000), flush(10), far, flush(10), attach, chaos(10_200, flip), chaos(0, kill)];
     let refused = (0..100).filter(|&seed| answer(&history("wal-rot", seed, &steps).0, 6).is_some_and(|a| a.0["Refused"]["status"] == 500)).count();
     assert!(refused > 0, "no restart refused a rotten record");
+}
+
+/// The daemon dies between the tomb and the index delete of the cut it forked from. The collector takes the snapshot and the tomb, which leaves an
+/// index entry naming nothing: the leftover `ARCHITECTURE.md` documents, not lost data. Red when `check/storage.rs` excuses no leftover.
+#[test]
+fn an_index_entry_left_by_a_delete_that_died_is_not_lost_data() {
+    let fork = json!([12_000, {"Control": [1, {"Fork": {"on": 0, "from": {"Volume": 0}}}]}]);
+    let kill = json!({"Kill": {"node": 0, "down_ms": 1000}});
+    let dangling = |f: &Value| f["via"].as_str().is_some_and(|v| v.starts_with("snapshot-index:"));
+    // When the two deletes happen moves with every change to what a story does first, so the kill looks for them.
+    let landed = (12_400..13_000).step_by(10).any(|at| {
+        let h = collects("gc-leftover", 1, &[create(), write(10_000), fork.clone(), chaos(at, kill.clone())]);
+        let settled = h.iter().rev().find_map(|e| e["what"]["Stored"]["findings"].as_array()).expect("a last look");
+        settled.iter().any(dangling)
+    });
+    assert!(landed, "no kill lands between the two");
 }
 
 /// Every fault at once on a busy volume, over 500 seeds, each run twice.

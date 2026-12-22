@@ -187,6 +187,8 @@ fn a_caller_that_was_overtaken_lets_go() {
         let calls = s.run(c, 0, Op::Purge);
         assert!(refused(&calls, Purge, "fenced"), "{calls:?}");
         assert!(c.live().is_empty());
+        // The volume still exists, and instd still has its reference: a create of that name attaches it, and never makes a second one.
+        assert!(!s.run(c, 0, Op::Create { on: 0 }).iter().any(|call| call.0 == Create));
 
         // Nothing unpublished: the drain has nothing to do, and the tag is refused.
         s.ok(c, 1, Op::Create { on: 0 });
