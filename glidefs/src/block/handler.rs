@@ -11,7 +11,7 @@
 
 use super::block_map::phase_of_raw;
 use super::cache::BlockCache;
-use super::content_store::ContentStore;
+use super::content_store::{ContentStore, ContentStoreError};
 use super::error::{CommandError, CommandResult};
 use crate::task;
 use super::write_cache::CacheError;
@@ -24,8 +24,9 @@ use super::write_cache::WriteCache;
 use super::write_trace::WriteTracer;
 use super::write_cache::ClaimSet;
 use bytes::{Bytes, BytesMut};
-use glidefs_kernels::backfill_kernel;
+use glidefs_kernels::{backfill_kernel, chunk_delta};
 use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -167,6 +168,23 @@ impl ZcWriteHold {
 
     pub fn claims(&self) -> &ClaimSet {
         &self.claims
+    }
+}
+
+/// What [`BlockHandler::blocks_differing_from`] found.
+pub struct Differing {
+    block_size: u64,
+    blocks_per_chunk: u64,
+    all: bool,
+    chunks: HashSet<u32>,
+    blocks: HashSet<u64>,
+}
+
+impl Differing {
+    /// Whether the block holding device byte `offset` is the same in both volumes. `false`: not known.
+    pub fn same(&self, offset: u64) -> bool {
+        let block = offset / self.block_size;
+        !self.all && !self.blocks.contains(&block) && !self.chunks.contains(&((block / self.blocks_per_chunk) as u32))
     }
 }
 
@@ -376,6 +394,35 @@ impl BlockHandler {
     pub fn with_backfill_sync(mut self, sync: Arc<BackfillSyncPoints>) -> Self {
         self.backfill_sync = Some(sync);
         self
+    }
+
+    /// The blocks of this volume that may hold other bytes than `base`'s, read off the two manifests (`chunk_delta`): a delta push skips
+    /// the rest without reading it. A writable handler, another store or another layout answers "any block".
+    pub async fn blocks_differing_from(&self, base: &BlockHandler) -> Result<Differing, ContentStoreError> {
+        let (old, new) = (base.volume_manifest.read().clone(), self.volume_manifest.read().clone());
+        let block_size = u64::from(new.block_size);
+        let mut differing = Differing { block_size, blocks_per_chunk: u64::from(new.blocks_per_chunk()), all: false, chunks: HashSet::new(), blocks: HashSet::new() };
+        // A local write is in neither manifest.
+        let settled = |h: &BlockHandler| h.is_readonly() && h.cache.dirty_block_count() == 0 && h.cache.syncing_block_count() == 0;
+        if !settled(self) || !settled(base) || !Arc::ptr_eq(&self.content_store, &base.content_store)
+            || (old.block_size, old.chunk_size) != (new.block_size, new.chunk_size)
+        {
+            differing.all = true;
+            return Ok(differing);
+        }
+        for chunk in old.chunks.keys().chain(new.chunks.keys()).copied().collect::<std::collections::BTreeSet<u32>>() {
+            let (was, is) = (old.chunk_pack_ids(chunk).unwrap_or_default(), new.chunk_pack_ids(chunk).unwrap_or_default());
+            let common = was.iter().zip(is).take_while(|(a, b)| a == b).count();
+            let Some(from) = chunk_delta::appended_from(was.len(), is.len(), common) else {
+                differing.chunks.insert(chunk);
+                continue;
+            };
+            for &pack in &is[from..] {
+                let first = u64::from(chunk) * differing.blocks_per_chunk;
+                differing.blocks.extend(self.content_store.get_pack_index(chunk, pack).await?.iter().map(|e| first + u64::from(e.chunk_offset)));
+            }
+        }
+        Ok(differing)
     }
 
     /// Check if this handler is readonly.
@@ -2052,6 +2099,58 @@ pub(crate) mod tests {
         );
 
         (handler, temp_dir)
+    }
+
+    /// A delta push may skip a block only when both manifests read it from the same pack, or neither has it.
+    #[tokio::test]
+    async fn a_delta_skips_only_what_both_manifests_hold() {
+        let (writer, _temp) = test_handler().await;
+        writer.cache.hold_blank_head(&writer.content_store, &writer.volume_manifest).await;
+        let block = |i: u64| i * 4096;
+        let flush = || writer.cache.flush_to_s3(&writer.content_store, &writer.pack_index_cache, &writer.volume_manifest);
+        writer.write(block(0), &[1u8; 4096], false).await.unwrap();
+        writer.write(block(1), &[2u8; 4096], false).await.unwrap();
+        flush().await.unwrap();
+        let first = writer.volume_manifest.read().chunks[&0].packs.clone();
+        writer.write(block(1), &[3u8; 4096], false).await.unwrap();
+        flush().await.unwrap();
+        let both = writer.volume_manifest.read().chunks[&0].packs.clone();
+        assert!(both.len() == first.len() + 1 && both.starts_with(&first), "{first:?} {both:?}");
+
+        // Read-only handlers over one store, as a push opens them, with these packs for chunk 0.
+        let mut temps = Vec::new();
+        let mut open = async |packs: &[crate::block::pack_ref::PackRef]| {
+            let temp = TempDir::new().unwrap();
+            let config = WriteCacheConfig { cache_dir: temp.path().to_path_buf(), device_name: "push".into(), device_size: 1024 * 1024, block_size: 4096 };
+            let cache = WriteCache::open(config).unwrap().skip_recovery_for_test();
+            let mut manifest = writer.volume_manifest.read().clone();
+            manifest.chunks.get_mut(&0).unwrap().packs = packs.to_vec();
+            let handler = BlockHandler::new(
+                Arc::new(cache),
+                Arc::clone(&writer.content_store),
+                Arc::new(SimpleBlockCache::new(1024 * 1024)),
+                Arc::new(PackIndexCache::open(temp.path()).await.unwrap()),
+                Arc::new(parking_lot::RwLock::new(manifest)),
+                1024 * 1024,
+                true,
+                Arc::new(ExportMetrics::new()),
+                Arc::new(AtomicU64::new(0f64.to_bits())),
+                Arc::new(Notify::const_new()),
+                DEFAULT_FLUSH_THRESHOLD,
+                None,
+            );
+            temps.push(temp);
+            handler
+        };
+        let (base, target) = (open(&first).await, open(&both).await);
+        let differing = target.blocks_differing_from(&base).await.unwrap();
+        assert!(differing.same(block(0)) && differing.same(block(2)), "only the appended pack's block can differ");
+        assert!(!differing.same(block(1)));
+        // A compaction put other packs in the base's place: nothing is known.
+        let compacted = open(&both[first.len()..]).await;
+        assert!(!compacted.blocks_differing_from(&base).await.unwrap().same(block(0)));
+        // A writable handler may hold writes its manifest does not have.
+        assert!(!writer.blocks_differing_from(&base).await.unwrap().same(block(0)));
     }
 
     #[tokio::test]

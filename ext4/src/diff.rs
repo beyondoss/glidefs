@@ -1,19 +1,19 @@
 /// Incremental export: diff two ext4 snapshots → OCI delta tar layer.
 ///
-/// Compares two ext4 filesystems by walking both and diffing by path + metadata.
-/// Produces a tar containing:
+/// Compares two ext4 filesystems by walking both and diffing by path, metadata,
+/// hardlink names and file content. Produces a tar containing:
 /// - Full file data for added/modified entries
 /// - `.wh.<name>` whiteout entries for deletions (per OCI image spec)
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Seek, Write};
 
-use crate::format::{self, InodeNumber, TYPE_MASK};
+use crate::format::{self, BLOCK_SIZE, InodeNumber, TYPE_MASK};
 use crate::reader::{Reader, WalkEntry};
 
-/// Returns true if two entries have identical metadata (same file state).
+/// Returns true if two entries have identical metadata.
 ///
-/// Ignores atime/ctime (volatile), inode_number (internal), and links_count
-/// (hard link topology tracked separately by write_entry_to_tar).
+/// Ignores atime/ctime (volatile), inode_number (internal) and links_count
+/// (the hardlink names are compared as a set).
 fn metadata_equal(a: &WalkEntry, b: &WalkEntry) -> bool {
     a.mode == b.mode
         && a.uid == b.uid
@@ -26,44 +26,113 @@ fn metadata_equal(a: &WalkEntry, b: &WalkEntry) -> bool {
         && a.xattrs == b.xattrs
 }
 
+/// What a tar layer can carry of a walk: it has no entry type for a socket, so one counts as not there.
+fn layer_entries(mut entries: Vec<WalkEntry>) -> Vec<WalkEntry> {
+    entries.retain(|e| e.mode & TYPE_MASK != format::S_IFSOCK);
+    entries
+}
+
+/// Every name of each inode that has several.
+fn hardlinks(entries: &[WalkEntry]) -> HashMap<InodeNumber, Vec<&str>> {
+    let mut names: HashMap<InodeNumber, Vec<&str>> = HashMap::new();
+    for e in entries.iter().filter(|e| e.links_count > 1 && e.mode & TYPE_MASK != format::S_IFDIR) {
+        names.entry(e.inode_number).or_default().push(&e.path);
+    }
+    names.values_mut().for_each(|n| n.sort_unstable());
+    names
+}
+
+/// Whether two regular files of one size hold the same bytes. Equal metadata says nothing about it: a write can keep the size, within
+/// one mtime second or with the mtime set back. Where both lay the file out on the same device blocks, a block `same_block` vouches for is
+/// not read.
+fn same_content<R1: Read + Seek, R2: Read + Seek>(
+    base: &mut Reader<R1>,
+    target: &mut Reader<R2>,
+    (b, t): (&WalkEntry, &WalkEntry),
+    bufs: &mut [Vec<u8>; 2],
+    same_block: &dyn Fn(u64) -> bool,
+) -> io::Result<bool> {
+    let (b_inode, t_inode) = (base.read_inode(b.inode_number)?, target.read_inode(t.inode_number)?);
+    if let (Some(was), Some(is)) = (base.extents(&b_inode)?, target.extents(&t_inode)?)
+        && was == is
+    {
+        // Holes and unwritten runs are zeros in both.
+        for run in is.iter().filter(|run| run.written) {
+            for i in 0..run.blocks {
+                let at = (run.logical + i) * BLOCK_SIZE;
+                let block = run.physical + i;
+                if at >= t.size || same_block(block * BLOCK_SIZE) {
+                    continue;
+                }
+                let n = (t.size - at).min(BLOCK_SIZE) as usize;
+                if base.read_block(block)?[..n] != target.read_block(block)?[..n] {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+    let (mut b_data, mut t_data) = (base.data_reader(&b_inode)?, target.data_reader(&t_inode)?);
+    let [b_buf, t_buf] = bufs;
+    let mut left = t.size;
+    while left > 0 {
+        let n = usize::try_from(left).unwrap_or(usize::MAX).min(b_buf.len());
+        b_data.read_exact(&mut b_buf[..n])?;
+        t_data.read_exact(&mut t_buf[..n])?;
+        if b_buf[..n] != t_buf[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 /// Diff two ext4 snapshots and write an OCI-compatible delta tar.
 ///
 /// The delta contains:
 /// - Added files (in target but not base): full tar entries with data
-/// - Modified files (metadata changed): full tar entries with data
+/// - Modified files (metadata, content or hardlink names changed): full tar entries with data
 /// - Deleted files (in base but not target): `.wh.<name>` whiteout markers
 ///
 /// For deleted directories, a single `.wh.<dirname>` entry is emitted —
 /// child entries are suppressed since the whiteout removes the entire subtree.
 ///
 /// File data is streamed from `target` on demand (not buffered in full).
+///
+/// `same_block(offset)` answers whether the 4 KiB at device byte `offset` are known to be identical in both images, from what the caller
+/// knows of their storage; `&|_| false` when it knows nothing. It must never guess: what it vouches for is not read.
 pub fn diff_to_tar<R1, R2, W>(
     base: &mut Reader<R1>,
     target: &mut Reader<R2>,
     w: W,
+    same_block: &dyn Fn(u64) -> bool,
 ) -> io::Result<W>
 where
     R1: Read + Seek,
     R2: Read + Seek,
     W: Write,
 {
-    let base_entries = base.walk()?;
-    let target_entries = target.walk()?;
+    let base_entries = layer_entries(base.walk()?);
+    let target_entries = layer_entries(target.walk()?);
 
     let base_map: BTreeMap<&str, &WalkEntry> =
         base_entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let target_map: BTreeMap<&str, &WalkEntry> =
         target_entries.iter().map(|e| (e.path.as_str(), e)).collect();
+    let (base_links, target_links) = (hardlinks(&base_entries), hardlinks(&target_entries));
 
     let mut builder = tar::Builder::new(w);
     let mut seen_inodes: BTreeMap<InodeNumber, String> = BTreeMap::new();
+    let mut bufs = [vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]];
 
-    // Added and modified entries: iterate target, skip unchanged.
+    // Added and modified entries: iterate target, skip unchanged. The names of one inode are unchanged together or not at all, so a
+    // link in the delta always points at an entry of the delta.
     for entry in &target_entries {
-        let unchanged = base_map
-            .get(entry.path.as_str())
-            .is_some_and(|base_entry| metadata_equal(base_entry, entry));
-        if unchanged {
+        if let Some(&old) = base_map.get(entry.path.as_str())
+            && metadata_equal(old, entry)
+            && base_links.get(&old.inode_number) == target_links.get(&entry.inode_number)
+            && (entry.mode & TYPE_MASK != format::S_IFREG || same_content(base, target, (old, entry), &mut bufs, same_block)?)
+        {
             continue;
         }
         target.write_entry_to_tar(entry, &mut builder, &mut seen_inodes)?;
@@ -192,7 +261,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&image)).unwrap();
         let mut target = Reader::new(Cursor::new(&image)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
         assert!(entries.is_empty(), "no changes should produce empty tar");
     }
@@ -208,7 +277,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -230,7 +299,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -249,7 +318,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -274,7 +343,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -302,7 +371,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -325,7 +394,7 @@ mod tests {
         let mut base = Reader::new(Cursor::new(&base_img)).unwrap();
         let mut target = Reader::new(Cursor::new(&target_img)).unwrap();
 
-        let delta = diff_to_tar(&mut base, &mut target, Vec::new()).unwrap();
+        let delta = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false).unwrap();
         let entries = tar_entries(&delta);
 
         let paths: Vec<&str> = entries.iter().map(|(p, _)| p.as_str()).collect();
@@ -333,5 +402,43 @@ mod tests {
             paths.contains(&"a/b/.wh.c.txt"),
             "nested whiteout should have correct path: {paths:?}"
         );
+    }
+
+    fn delta(base: &[u8], target: &[u8]) -> io::Result<Vec<String>> {
+        let mut base = Reader::new(Cursor::new(base))?;
+        let mut target = Reader::new(Cursor::new(target))?;
+        let tar = diff_to_tar(&mut base, &mut target, Vec::new(), &|_| false)?;
+        Ok(tar_entries(&tar).into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// GLIDE-007: a change that keeps every attribute, size and mtime included, is in the delta.
+    #[test]
+    fn glide_007_a_change_the_metadata_does_not_show_is_in_the_delta() {
+        // Short enough to be in the inode, several blocks long, and different in the last byte only.
+        for len in [4, 3 * 4096 + 7, 200 * 1024] {
+            let old = vec![b'A'; len];
+            let mut new = old.clone();
+            new[len - 1] = b'B';
+            let base = make_image(&[("config.bin", format::S_IFREG | 0o644, &old)]);
+            let target = make_image(&[("config.bin", format::S_IFREG | 0o644, &new)]);
+            assert_eq!(delta(&base, &target).unwrap(), ["config.bin"], "{len}");
+            assert!(delta(&target, &target).unwrap().is_empty(), "{len}");
+        }
+    }
+
+    /// A tar has no socket entry, so a socket over a file is that file's deletion.
+    #[test]
+    fn a_socket_over_a_file_deletes_it() {
+        let base = make_image(&[("run/s", format::S_IFREG | 0o644, b"x")]);
+        let target = make_image(&[("run/s", format::S_IFSOCK | 0o644, b"")]);
+        assert_eq!(delta(&base, &target).unwrap(), ["run/.wh.s"]);
+        assert!(delta(&target, &target).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_named_like_a_whiteout_is_refused() {
+        let base = make_image(&[("keep", format::S_IFREG | 0o644, b"x")]);
+        let target = make_image(&[("keep", format::S_IFREG | 0o644, b"x"), (".wh.keep", format::S_IFREG | 0o644, b"")]);
+        assert_eq!(delta(&base, &target).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 }
