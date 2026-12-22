@@ -59,11 +59,25 @@ impl Ask {
     }
 }
 
-/// One order so far: the mark it left, and which of the calls still unanswered have run in it.
+/// Orders so far that left one mark. A call still unanswered that changed the mark in them is in `ran`. Any other may have run at a point where it
+/// changed nothing, in any way `could` says, or not at all, each independently of the rest: so it is not split into one way for each choice, which
+/// with a lane's retries in flight (seed 1103: 18 attaches) is millions of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Way {
     mark: Option<Disk>,
     ran: BTreeMap<Call, Ran>,
+    could: BTreeMap<Call, u8>,
+}
+
+impl Way {
+    /// Whether some order of it has `call` as `fits` says.
+    fn fits(&self, call: Call, fits: &impl Fn(Option<Ran>) -> bool) -> bool {
+        if let Some(&ran) = self.ran.get(&call) {
+            return fits(Some(ran));
+        }
+        let could = self.could.get(&call).copied().unwrap_or(0);
+        fits(None) || [Ran::Did, Ran::Half, Ran::Lost].into_iter().any(|r| could & (1 << r as u8) != 0 && fits(Some(r)))
+    }
 }
 
 /// Every order the history allows, as a register the calls in flight act on.
@@ -87,16 +101,25 @@ impl Mark {
 
     /// Run every call in flight at every point it could.
     fn close(&mut self) {
-        let mut todo: Vec<Way> = self.ways.iter().cloned().collect();
-        while let Some(way) = todo.pop() {
-            for (call, (_, ask)) in &self.pending {
-                if way.ran.contains_key(call) {
-                    continue;
-                }
+        let mut todo: Vec<Way> = std::mem::take(&mut self.ways).into_iter().collect();
+        while let Some(mut way) = todo.pop() {
+            let open: Vec<(Call, Ask)> = self.pending.iter().filter(|(c, _)| !way.ran.contains_key(c)).map(|(c, (_, a))| (*c, *a)).collect();
+            for &(call, ask) in &open {
                 for (ran, mark) in ask.over(way.mark) {
-                    let mut next = Way { mark, ran: way.ran.clone() };
-                    next.ran.insert(*call, ran);
-                    if self.ways.insert(next.clone()) {
+                    if mark == way.mark {
+                        *way.could.entry(call).or_default() |= 1 << ran as u8;
+                    }
+                }
+            }
+            if !self.ways.insert(way.clone()) {
+                continue;
+            }
+            for &(call, ask) in &open {
+                for (ran, mark) in ask.over(way.mark) {
+                    if mark != way.mark {
+                        let mut next = Way { mark, ..way.clone() };
+                        next.could.remove(&call);
+                        next.ran.insert(call, ran);
                         todo.push(next);
                     }
                 }
@@ -109,12 +132,13 @@ impl Mark {
         if self.pending.remove(&call).is_none() {
             return true;
         }
-        let fit = self.ways.iter().any(|w| fits(w.ran.get(&call).copied()));
+        let fit = self.ways.iter().any(|w| w.fits(call, &fits));
         self.ways = std::mem::take(&mut self.ways)
             .into_iter()
-            .filter(|w| !fit || fits(w.ran.get(&call).copied()))
+            .filter(|w| !fit || w.fits(call, &fits))
             .map(|mut w| {
                 w.ran.remove(&call);
+                w.could.remove(&call);
                 w
             })
             .collect();
@@ -243,5 +267,92 @@ impl Owner {
 
     pub fn superseded(&self, node: NodeId) -> bool {
         self.held.get(&node).is_some_and(|t| *t < self.token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The definition: every order, one way for each.
+    #[derive(Default)]
+    struct Plain {
+        ways: BTreeSet<(Option<Disk>, BTreeMap<Call, Ran>)>,
+        pending: BTreeMap<Call, (NodeId, Ask)>,
+    }
+
+    impl Plain {
+        fn close(&mut self) {
+            let mut todo: Vec<_> = self.ways.iter().cloned().collect();
+            while let Some((mark, had)) = todo.pop() {
+                for (call, (_, ask)) in self.pending.iter().filter(|(c, _)| !had.contains_key(c)) {
+                    for (ran, mark) in ask.over(mark) {
+                        let mut next = (mark, had.clone());
+                        next.1.insert(*call, ran);
+                        if self.ways.insert(next.clone()) {
+                            todo.push(next);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn answer(&mut self, call: Call, fits: impl Fn(Option<Ran>) -> bool) -> bool {
+            if self.pending.remove(&call).is_none() {
+                return true;
+            }
+            let fit = self.ways.iter().any(|w| fits(w.1.get(&call).copied()));
+            let ways = std::mem::take(&mut self.ways).into_iter().filter(|w| !fit || fits(w.1.get(&call).copied()));
+            self.ways = ways.map(|mut w| {
+                w.1.remove(&call);
+                w
+            }).collect();
+            fit
+        }
+    }
+
+    #[test]
+    fn the_mark_says_what_every_order_says() {
+        let disk = |n| Disk { node: n, epoch: 0 };
+        for seed in 0..4000u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut below = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x % n
+            };
+            let (mut mark, mut plain) = (Mark::default(), Plain::default());
+            plain.ways.insert((None, BTreeMap::new()));
+            for step in 0..24u32 {
+                if below(2) == 0 && plain.pending.len() < 6 {
+                    let d = disk(below(3) as NodeId);
+                    let ask = [Ask::Attach(d), Ask::Attach(d), Ask::Resize(d), Ask::Release(d), Ask::Rollback][below(5) as usize];
+                    mark.send((step, 0), d.node, ask);
+                    plain.pending.insert((step, 0), (d.node, ask));
+                    plain.close();
+                } else if let Some(&call) = plain.pending.keys().nth(below(6) as usize) {
+                    let want = [None, Some(Ran::Did), Some(Ran::Half), Some(Ran::Lost)];
+                    let allowed = 1 + below(15);
+                    let fits = |r| (0..4).any(|i| want[i] == r && allowed & (1 << i) != 0);
+                    assert_eq!(mark.answer(call, fits), plain.answer(call, fits), "seed {seed} step {step}");
+                }
+                for m in [None, Some(disk(0)), Some(disk(1)), Some(disk(2))] {
+                    assert_eq!(mark.may_be(m), plain.ways.iter().any(|w| w.0 == m), "seed {seed} step {step} {m:?}");
+                }
+            }
+        }
+    }
+
+    /// Seed 1103: more calls in flight than one way for each order can hold.
+    #[test]
+    fn forty_attaches_in_flight_are_judged_at_once() {
+        let d = Disk { node: 0, epoch: 0 };
+        let mut mark = Mark::default();
+        (0..40).for_each(|step| mark.send((step, 0), 0, Ask::Attach(d)));
+        assert!(mark.ways.len() <= 41, "{}", mark.ways.len());
+        assert!(mark.answer((7, 0), |ran| ran == Some(Ran::Did)));
+        mark.ended(0);
+        assert!(mark.may_be(Some(d)) && !mark.may_be(None));
     }
 }
