@@ -29,6 +29,8 @@ struct Mem {
     /// The caller of a delayed write never gets an answer at all (its future is dropped by a deadline).
     hang: Mutex<bool>,
     delayed: Mutex<Vec<(String, String, Bytes)>>,
+    /// The first delayed write is delivered just ahead of the next conditional write.
+    land_ahead: Mutex<bool>,
 }
 
 impl Mem {
@@ -82,6 +84,9 @@ impl MetaStore for Mem {
                 std::future::pending::<()>().await;
             }
             return Err(Failure::Ambiguous("delayed".into()));
+        }
+        if std::mem::take(&mut *self.land_ahead.lock().unwrap()) {
+            assert!(self.land(0), "the delayed write lands");
         }
         if let Some(f) = self.faulted(false) {
             return Err(f);
@@ -438,6 +443,18 @@ async fn our_commit_that_lands_late_is_our_own() {
     let c = h.commit(commit("m3", 10)).await.unwrap();
     assert_eq!(c.published, 3, "over the landed commit");
     assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m3"));
+}
+
+/// A CAS times out, the re-read still shows the old head, and the first lands ahead of the second, which is refused: the head is the writer's own,
+/// and the call that sent it answers that it landed.
+#[tokio::test]
+async fn our_commit_that_lands_ahead_of_its_retry_is_our_own() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    *m.delay.lock().unwrap() = true;
+    *m.land_ahead.lock().unwrap() = true;
+    assert_eq!(h.commit(commit("m2", 10)).await.unwrap().published, 2);
+    assert_eq!(h.commit(commit("m3", 10)).await.unwrap().published, 3);
 }
 
 /// The same when the caller's deadline drops the commit part way: nothing ran after the write was sent.
