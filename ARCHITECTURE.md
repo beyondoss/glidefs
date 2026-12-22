@@ -1016,9 +1016,9 @@ Every small file GlideFS writes for itself carries a CRC32C and is checked befor
 | SSD data file between flush cycles | Once a block is flushed, it's evicted from SSD (NOT_PRESENT). Reads go through CleanCache or S3. Only dirty blocks (not yet flushed) are on SSD. |
 | PackIndexCache SSD files | Derived data — rebuildable from S3 pack objects. Foyer corruption falls back to S3 on cache miss. |
 
-An append that ends short (a full disk or a quota between two pages) leaves part of a record. The write fails, and the WAL cuts that part off
-before its next append, under the lock every append holds (`durability::wal_partial_bytes`); a handoff successor does the same before its first
-append. So no acknowledged record ever lands off the record grid. A previous release's records (an 8-byte `.rotation`, a 36-byte `.boot`, a WAL
+An append that ends short (a full disk or a quota between two pages) leaves part of a record, and later appends, by this process or a
+handoff successor, land behind it, off the record grid. Replay passes over less than one record to the next intact one
+(`durability::wal_step`), so every acknowledged record is read; the append path is unchanged. A previous release's records (an 8-byte `.rotation`, a 36-byte `.boot`, a WAL
 with no header) read as damaged, never as unwritten. The deferred-cleanup journal (`owed/`) is sealed like the rest: an entry that does not
 check is counted and left for an operator, and nothing is purged on its word.
 
@@ -1289,7 +1289,7 @@ An operation either happened or failed visibly and was cleaned up; a cleanup tha
 | `block/write_cache/recovery.rs` | Crash recovery: Syncing→Dirty on startup |
 | `block/state.rs` | Typestate marker structs: `Initializing`, `Recovering`, `Active`, `Draining` (compile-time I/O gating) |
 | `block/flush_scheduler.rs` | Per-export flush scheduling: event-driven (dirty count threshold), demand-driven checkpoint (5s interval, armed at the flush threshold, by recovered blocks or by a pending manifest — idle exports consume zero timer resources) |
-| `block/wal.rs` | Append-only WAL with CRC32 per entry; O_APPEND; one lock over every append and truncation |
+| `block/wal.rs` | Append-only WAL with CRC32 per entry; O_APPEND for lock-free concurrent appends; RwLock for truncation |
 
 ### Storage Formats
 

@@ -1,4 +1,4 @@
-//! A WAL append that ends short (a full disk, a quota) is never followed by an acknowledged record behind the part it left.
+//! A record acknowledged behind what a short WAL append (a full disk, a quota) left is read back.
 //!
 //! The short write is Linux's own: `RLIMIT_FSIZE` ends a write at the limit. The limit and the handoff flag are process-global, so these
 //! tests run one at a time and have a test binary to themselves.
@@ -62,7 +62,7 @@ async fn a_write_acknowledged_after_a_short_append_survives_a_restart() {
 }
 
 #[tokio::test]
-async fn a_successor_cuts_a_short_append_before_its_first() {
+async fn a_successors_write_behind_a_short_append_survives_a_restart() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::TempDir::new().unwrap();
     // The predecessor dies with the part of a record at the end of the file.
