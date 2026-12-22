@@ -55,6 +55,7 @@ mut_adopt_foreign = []
 mut_ambiguous_not_landed = []
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
+mut_latched_fence_says_superseded = []
 # cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
 mut_cache_serves_without_revalidation = []
 mut_cache_keeps_on_200 = []

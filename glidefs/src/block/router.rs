@@ -235,6 +235,10 @@ pub enum RouterError {
     #[error("Export '{0}' is being detached")]
     Detaching(String),
 
+    /// The cut a fork of a live volume takes of its source failed: `cause` is about `of`, never about the volume the request names.
+    #[error("the cut of fork source '{of}' failed: {cause}")]
+    ForkCut { of: String, cause: Box<RouterError> },
+
     #[error("base '{0}' already exists and holds a different manifest")]
     BaseConflict(String),
 
@@ -932,6 +936,9 @@ pub struct ExportRouter {
     /// Test seam: a create's PUT stops after its read of the map, before it reads the going-live hold, until released (`after_map_lookup`).
     #[cfg(any(test, feature = "test-utils"))]
     lookup_gate: parking_lot::Mutex<Option<Arc<LookupGate>>>,
+    /// Test seam: a detach stops after its first drain, before it takes the export from the map, until released.
+    #[cfg(test)]
+    drained_gate: parking_lot::Mutex<Option<Arc<LookupGate>>>,
     /// Failed-create unwinds that left a kernel device or an owed teardown behind (`glidefs_cleanup_failures_total`).
     cleanup_failures: AtomicU64,
     /// Background OCI blesses that failed (`glidefs_bless_failures_total`).
@@ -1379,6 +1386,8 @@ impl ExportRouter {
             purge_gate: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             lookup_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            drained_gate: parking_lot::Mutex::new(None),
             cleanup_failures: AtomicU64::new(0),
             bless_failures: AtomicU64::new(0),
             pressure_flush_timeouts: AtomicU64::new(0),
@@ -1919,7 +1928,7 @@ impl ExportRouter {
             let a = crate::block::fence::attach_seize((head.tok >> 64) as u64, head.tok as u64, head.holder, my_gen, my_lease, who.map_or(head.holder, |w| w.id), true);
             if a.fence == Fence::Grant && !a.write {
                 cache.install_held_token(my_gen, my_lease)?;
-                cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
+                cache.clear_fence();
                 return Ok(Fence::Grant);
             }
         }
@@ -1972,7 +1981,7 @@ impl ExportRouter {
             Ok(handle) => {
                 // Durable before the grant is reported: a restart recovers this token (`WriteCache::install_held_token`).
                 cache.install_held_token(my_gen, my_lease)?;
-                cache.inner.fenced.store(false, std::sync::atomic::Ordering::Release);
+                cache.clear_fence();
                 cache.set_head(Arc::new(handle)).await;
                 info!(export = %name, generation = my_gen, lease_revision = my_lease, "attach fence: attached to the head");
                 Ok(Fence::Grant)
@@ -2613,6 +2622,11 @@ impl ExportRouter {
     #[inline(always)]
     pub async fn after_map_lookup(&self) {}
 
+    #[cfg(test)]
+    pub(crate) fn set_drained_gate(&self, gate: Option<Arc<LookupGate>>) {
+        *self.drained_gate.lock() = gate;
+    }
+
     /// Hold (`Some`) or clear (`None`) the lookup gate.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_lookup_gate(&self, gate: Option<Arc<LookupGate>>) {
@@ -2743,7 +2757,7 @@ impl ExportRouter {
         if !self.exports.contains_key(source) {
             return Err(RouterError::SourceNotHeld(source.to_string()));
         }
-        let snap = self.snapshot_export(source, None).await?;
+        let snap = self.snapshot_export(source, None).await.map_err(|e| RouterError::ForkCut { of: source.to_string(), cause: Box::new(e) })?;
         if !snap.snapshot_persisted {
             return Err(RouterError::Manifest(format!("fork of '{source}': its cut (sequence {}) was not persisted; nothing was forked", snap.sequence)));
         }
@@ -3351,7 +3365,7 @@ impl ExportRouter {
                     // export serves its reads, the latch refuses every guest write (a restart of a node that was superseded).
                     // `stored_vm` is `Some` only for a head that was read, so the verdict was decided on it above.
                     if superseded && passive {
-                        cache.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
+                        cache.latch_fenced_by_newer_owner();
                     } else {
                         found = Some((read.head().mark, read.head().mark_since));
                         cache.attach_head_marked(&heads, read).await?;
@@ -6810,6 +6824,14 @@ impl ExportRouter {
                     };
                 }
                 pre_drained = true;
+                #[cfg(test)]
+                {
+                    let gate = self.drained_gate.lock().clone();
+                    if let Some(g) = gate {
+                        g.reached.notify_one();
+                        g.release.notified().await;
+                    }
+                }
             }
         }
         // Remove the kernel block device before the export leaves the map (a device that is gone admits no write).
@@ -6885,11 +6907,25 @@ impl ExportRouter {
             .map_err(|e| RouterError::Io(std::io::Error::other(format!("teardown of '{name}' did not finish: {e}"))))?;
 
         if !crate::block::detach::detach_reported(remaining) {
-            return Err(RouterError::DrainIncomplete {
-                name: name.to_string(),
-                remaining,
-                iterations: max_drain_iterations(),
-            });
+            let owes = RouterError::DrainIncomplete { name: name.to_string(), remaining, iterations: max_drain_iterations() };
+            // The rule of the drain before the device was removed, for what landed since: the mark's drop puts the export back as stranded,
+            // and one a newer owner superseded is closed now rather than by the next request.
+            drop(_held);
+            let stranded = match self.detaching.lock().get(name) {
+                Some(Detaching::Stranded(s)) if !purge => Some((Arc::clone(&s.cache), Arc::clone(&s.content_store))),
+                _ => None,
+            };
+            let Some((cache, content_store)) = stranded else { return Err(owes) };
+            let superseded = self.superseded_now(name, &cache, &content_store, None).await;
+            drop(cache);
+            return match superseded {
+                Ok(true) => self.close_superseded(name).await,
+                Ok(false) => Err(owes),
+                Err(e) => {
+                    warn!(export = %name, error = %e, "the head could not be read to judge whether the export is superseded");
+                    Err(owes)
+                }
+            };
         }
 
         if let Some((cs, pool)) = snapshot_cs {
