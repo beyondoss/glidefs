@@ -843,6 +843,10 @@ pub(crate) struct CacheInner {
     /// stops. Self-contained so the cache fences itself without reaching for the
     /// handler/router.
     pub(crate) fenced: AtomicBool,
+
+    /// Set with `fenced` when what latched it was another owner seen (`latch_fenced_by_newer_owner`); read only into the refusal's
+    /// `CacheError::Fenced { newer_owner }`.
+    pub(crate) newer_owner: AtomicBool,
     /// This cache's unpublished blocks were already counted as dropped (`ExportRouter::report_stranded`).
     pub(crate) stranded_counted: AtomicBool,
 
