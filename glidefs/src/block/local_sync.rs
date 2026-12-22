@@ -92,8 +92,9 @@ impl LocalSync {
         (opened, holds(FAILED_AT))
     }
 
-    /// A handoff has begun: until [`Self::take_over`], a sync also asks the record whether the other process failed one. A descriptor need not
-    /// report an error another process's descriptor already saw.
+    /// A handoff has begun: until [`Self::take_over`], a sync also asks the record whether the other process failed one. Linux tells a failed
+    /// write-back to every file description open at the time, not to one opened after it was reported (`errseq_t`): a successor that opens
+    /// after the predecessor's failure hears nothing from its own syncs.
     pub fn share(&self) {
         self.peer.store(true, Ordering::Release);
     }
