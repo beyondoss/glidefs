@@ -41,7 +41,7 @@
 //! |---|---|---|
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
-//! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | its node's `Down`; an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
+//! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | a power cut or a new disk on its node (a restart of the daemon keeps the latch); an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
 //! | the same, a volume held back: guest I/O finds no export | `Up` | `RECOVERY`; `Settled` |
 //! | a cache latched by a handoff's look at its `.boot` record (`ARCHITECTURE.md`, "A restart is not a power loss"): errors of syncs, as above | a handoff while a read may fail | as a latch |
@@ -335,8 +335,10 @@ impl Progress {
         if disk == DiskLeft::Nothing {
             self.damaged.retain(|&(node, _)| node != boot.node);
         }
-        // A new process opens every cache anew.
-        self.latched.retain(|&(node, _)| node != boot.node);
+        // A failed sync latches until the machine restarts, across restarts of the daemon (`ARCHITECTURE.md`, "A failed sync").
+        if disk != DiskLeft::Whole {
+            self.latched.retain(|&(node, _)| node != boot.node);
+        }
         self.ios.retain(|_, g| g.on != boot);
         for c in self.calls.values().filter(|c| c.on == boot) {
             self.vols.entry(c.vol).or_default().may_have(c);
@@ -1380,6 +1382,15 @@ mod tests {
         h.call(N0, 0, Control::Detach, Request::Detach, 1).ok().call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).ok();
         h.io(N0, Io::Flush, eio());
         assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "opened anew");
+        let restarted = |disk| {
+            let mut h = latched();
+            h.push(What::Down { boot: N0, disk }).push(What::Up(Boot { node: 0, boot: 2 })).wait(3600);
+            let back = Boot { node: 0, boot: 2 };
+            h.io(back, W, Answer::Ok).io(back, R, Answer::Pages(vec![])).io(back, Io::Flush, eio());
+            h.judge()
+        };
+        assert_eq!(restarted(DiskLeft::Whole), None, "a restart keeps the latch");
+        assert_eq!(restarted(DiskLeft::SyncedAtLeast).as_deref(), Some("unexplained_error"), "a new boot clears it");
         let mut h = latched();
         h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).ok().io_of(1, N0, Io::Flush, Answer::Ok).io_of(1, N0, Io::Flush, eio());
         assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "another volume, which has flushed since");

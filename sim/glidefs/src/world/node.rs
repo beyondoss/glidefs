@@ -241,6 +241,13 @@ struct Devices {
 }
 
 impl Devices {
+    /// The map as the last process left it: a name stays in it until it has a device again or is detached or purged (`ARCHITECTURE.md`, "An export
+    /// the node was serving is served again with no request"). An unreadable one names nothing.
+    fn open(map: PathBuf) -> Devices {
+        let held = std::fs::read(&map).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Devices { map, held: tokio::sync::Mutex::new(held) }
+    }
+
     /// Register what is served and has no device, one at a time, and forget what is served no more, writing the map after each change as the
     /// device server does (`block/nbd/mod.rs:420`). A stop removes no device (`router.rs`, `shutdown`), so once it has begun the map stands:
     /// `stopping` is asked after the listing, which a stop may have emptied.
@@ -258,7 +265,7 @@ impl Devices {
             return;
         }
         served.sort();
-        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n)).cloned().collect();
+        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n) && !router.owes_export(n)).cloned().collect();
         for name in gone {
             held.remove(&name);
             self.write(&held).await;
@@ -643,7 +650,7 @@ impl Node {
             }
         });
         // A device for every export that serves.
-        let devices = Devices { map: self.dir.join("ublk_devices.json"), held: Default::default() };
+        let devices = Devices::open(self.dir.join("ublk_devices.json"));
         devices.sync(&router, || false).await;
         let transport = dispatch.map_or(Transport::Handler, Transport::ZeroCopy);
         Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default() })
