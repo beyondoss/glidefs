@@ -580,6 +580,8 @@ fn kill_every_wait() -> String {
             loop {
                 let c = Arc::clone(&c);
                 std::thread::spawn(move || beat(&c)).join().unwrap();
+                // A real thread each time: without a pause this one scenario takes longer than all the others together.
+                std::thread::sleep(Duration::from_micros(20));
             }
         }));
         // joins a sibling
@@ -795,10 +797,15 @@ fn many_threads() -> String {
     "1700 threads".into()
 }
 
+/// The most memory this process has held. The machine's own figure, which a simulated thread cannot read from `/proc`.
 fn resident_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    let line = status.lines().find(|l| l.starts_with("VmRSS:")).expect("VmRSS");
-    line.split_whitespace().nth(1).expect("a number").parse().expect("a number")
+    // SAFETY: zero is a valid `rusage`, which the call fills.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &raw mut usage), 0);
+        usage
+    };
+    usage.ru_maxrss as u64
 }
 
 /// A parked thread costs the pages of its stack it has touched, not the stack it was promised.

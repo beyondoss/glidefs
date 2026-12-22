@@ -50,6 +50,11 @@ impl H {
         self.request(node, vol, op, request, generation)
     }
 
+    /// What follows of the next step is a replaced holder's.
+    fn stale(&mut self) {
+        self.push(What::Stale { step: self.step + 1 });
+    }
+
     /// The rollback a takeover makes.
     fn rollback(&mut self, node: NodeId, vol: Vol, generation: u64) {
         let s = self.request(node, vol, Control::Takeover { to: node, accept_loss: true }, Request::Rollback, generation);

@@ -2775,6 +2775,11 @@ impl ExportRouter {
                 // retry whose create landed (reply lost, or a crash after it) finds that head by its definition, which is the request: the same
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
+                // `mut_fork_keeps_stamp` (#136): the child is born at its source's token, which refuses a child placed below it.
+                let tok = match manifest_name {
+                    source if cfg!(feature = "mut_fork_keeps_stamp") => heads.read(source).await.ok().flatten().map_or(tok, |r| tok.max(r.head().tok)),
+                    _ => tok,
+                };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                 // `create_kernel::step` decides how the child is born (DESIGN-v5.2 T1.2): a fork of a Base entry's manifest needs no recheck (a base is
                 // immutable by name), so its head is PUT `Live` in one create; a snapshot, tag or volume source is `Creating` until its recheck commits.
@@ -2814,7 +2819,15 @@ impl ExportRouter {
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
                         // The retry attaches through the verdict as every writer does (bug 26): a mark this directory does not own refuses it.
-                        cache.seize_marked(&heads, *read, Some(tok), who).await?
+                        if cfg!(feature = "mut_fork_retry_unjudged") {
+                            let unmarked = |_: &crate::head::KernelHead| {
+                                let go = glidefs_kernels::cache_loss::attach_go(0, glidefs_kernels::cache_loss::Local::Absent, birth);
+                                Ok::<_, std::convert::Infallible>(go.expect("a head with no mark refuses no one"))
+                            };
+                            heads.attach_marked(&name, tok, Some(*read), who, unmarked).await.map_err(|e| RouterError::ContentStore(crate::head::Decided::head(e).into()))?
+                        } else {
+                            cache.seize_marked(&heads, *read, Some(tok), who).await?
+                        }
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.
@@ -4519,6 +4532,8 @@ impl ExportRouter {
                 let state = entry.value();
                 let block_size = state.cache.block_size() as u64;
                 let manifest = state.volume_manifest.read();
+                // The token this writer holds: the head carries it, never the manifest.
+                let (generation, lease_revision) = state.cache.held_token();
                 let info = ExportInfo {
                     name: entry.key().clone(),
                     size: state.handler.device_size(),
@@ -4531,8 +4546,8 @@ impl ExportRouter {
                     dirty_bytes: state.cache.dirty_block_count() * block_size,
                     stored_bytes: manifest.stored_bytes(),
                     fs_used_bytes: None,
-                    generation: manifest.generation,
-                    lease_revision: manifest.lease_revision,
+                    generation,
+                    lease_revision,
                 };
                 (info, (Arc::clone(&state.handler), StoredSource::of(state)))
             })
@@ -5132,12 +5147,14 @@ impl ExportRouter {
         let block_size = s.cache.block_size() as u64;
         let dirty_blocks = s.cache.dirty_block_count();
         let manifest = s.volume_manifest.read();
-        s.metrics.snapshot().with_cache_state(
+        let mut snapshot = s.metrics.snapshot().with_cache_state(
             dirty_blocks,
             s.cache.syncing_block_count(),
             dirty_blocks * block_size,
             manifest.stored_bytes(),
-        )
+        );
+        snapshot.local_sync_failed = s.cache.local_sync_failed();
+        snapshot
     }
 
     /// Drain an export's dirty blocks to S3.
@@ -6698,7 +6715,13 @@ impl ExportRouter {
             glidefs_kernels::detach_kernel::drained(0, cache.dirty_block_count(), cache.syncing_block_count()),
             cache.manifest_ahead(&volume_manifest),
         ) {
-            match cache.clear_writer_mark(go).await {
+            // Before the mark goes: a drained cache whose local sync failed leaves no state behind for a later open to replay over the store.
+            let discarded = if cache.local_sync_failed() { cache.discard_unsynced_state().map_err(CacheError::Io) } else { Ok(()) };
+            let cleared = match discarded {
+                Ok(()) => cache.clear_writer_mark(go).await,
+                Err(e) => Err(e),
+            };
+            match cleared {
                 Ok(()) => 0,
                 Err(e) => {
                     warn!("Clearing the writer mark of '{}' failed: {} — the detach is not reported", name, e);
@@ -6784,9 +6807,13 @@ impl ExportRouter {
     /// [`Self::new_for_test`] over a given store: a second node of the same bucket.
     #[cfg(test)]
     pub(crate) async fn new_for_test_with_store(s3: Arc<dyn ObjectStore>) -> Self {
-        use crate::block::cache::SimpleBlockCache;
         let temp_dir = tempfile::tempdir().expect("Failed to create test cache dir");
-        let cache_dir = temp_dir.path().to_path_buf();
+        Self::new_for_test_in(s3, temp_dir.path().to_path_buf(), Some(temp_dir)).await
+    }
+
+    #[cfg(test)]
+    async fn new_for_test_in(s3: Arc<dyn ObjectStore>, cache_dir: std::path::PathBuf, temp_dir: Option<tempfile::TempDir>) -> Self {
+        use crate::block::cache::SimpleBlockCache;
 
         let mut router = Self::new(RouterConfig {
             object_store: s3,
@@ -6808,8 +6835,22 @@ impl ExportRouter {
         .await
         .expect("failed to create test router");
 
-        router._test_temp_dir = Some(temp_dir);
+        router._test_temp_dir = temp_dir;
         router
+    }
+
+    /// A second router over `store` and `of`'s cache directory: a handoff successor, which finds the token file its predecessor wrote.
+    #[cfg(test)]
+    pub(crate) async fn new_for_test_beside(s3: Arc<dyn ObjectStore>, of: &Self) -> Self {
+        Self::new_for_test_in(s3, of.cache_dir.clone(), None).await
+    }
+
+    /// Create and attach at token (1, 1), as instd's `PUT` does: every handoff test hands off volumes attached with a token.
+    #[cfg(test)]
+    pub(crate) async fn create_attached_for_test(&self, config: crate::config::ExportConfig) {
+        let name = config.name.clone();
+        self.create_export(config, false, None, None).await.unwrap();
+        assert_eq!(self.enforce_attach_fence(&name, 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
     }
 }
 
@@ -7776,6 +7817,41 @@ mod tests {
         assert!(result.is_ok(), "Remove should succeed");
 
         assert_eq!(router.list_exports().await.len(), 0);
+    }
+
+    /// Red under `mut_failed_sync_forgotten`: after a failed sync no FLUSH succeeds, the drain still publishes, the detach leaves no local state
+    /// behind, and the volume opened again serves what was drained and flushes.
+    #[tokio::test]
+    async fn a_failed_sync_still_drains_and_detaches_and_reopens_from_the_store() {
+        use crate::block::local_sync::SyncOf;
+        for of in [SyncOf::Data, SyncOf::Wal] {
+            let temp_dir = TempDir::new().unwrap();
+            let router = create_test_router(&temp_dir).await;
+            router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+            let handler = router.get_handler("vol1").await.unwrap();
+            handler.write(0, &[0xAA; 4096], false).await.unwrap();
+            handler.flush().unwrap();
+            handler.write(128 * 1024, &[0xBB; 4096], false).await.unwrap();
+            router.exports_map().get("vol1").unwrap().cache.fail_next_sync(of);
+            assert!(handler.flush().is_err(), "{of:?}");
+            assert!(handler.flush().is_err(), "{of:?}");
+            assert!(handler.write(4096, &[0xCC; 4096], true).await.is_err(), "{of:?}: a FUA write");
+            drop(handler);
+
+            router.drain_export("vol1").await.expect("the drain publishes");
+            router.drain_export("vol1").await.expect("and can be repeated with nothing left to flush");
+            router.detach_export("vol1").await.expect("the detach is reported");
+            for ext in ["cache", "meta", "wal", "flushing"] {
+                assert!(!temp_dir.path().join(format!("vol1.{ext}")).exists(), "{of:?}: {ext} is older than the store and is gone");
+            }
+
+            router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
+            let handler = router.get_handler("vol1").await.unwrap();
+            for (offset, byte) in [(0, 0xAA), (4096, 0xCC), (128 * 1024, 0xBB)] {
+                assert_eq!(handler.read(offset, 4096).await.unwrap().as_ref(), &[byte; 4096][..], "{of:?} at {offset}");
+            }
+            handler.flush().expect("opened anew, the cache flushes");
+        }
     }
 
     #[tokio::test]

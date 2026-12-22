@@ -1,4 +1,5 @@
 use super::*;
+use crate::block::local_sync::SyncOf;
 use crate::spawn_gate::StdGated;
 use crate::block::block_map::SparseBlockState;
 use crate::block::pack_index_cache::PackIndexCache;
@@ -357,7 +358,7 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
         cache.write(0, &[0xAA; 4096]).unwrap();
         cache.flush().unwrap(); // the marker covers block 0's record
         cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
-        cache.inner.wal.sync().unwrap(); // a later WAL sync makes its record durable; no marker covers it
+        cache.inner.wal.sync(&cache.inner.local_sync).unwrap(); // a later WAL sync makes its record durable; no marker covers it
     }
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
@@ -4259,6 +4260,29 @@ async fn test_cross_flush_dedup_cold_read_from_s3() {
     assert!(data.iter().all(|&b| b == 0x42), "cold read from S3 after dedup must return correct data");
 }
 
+/// A block that fails its hash drops the cached index that named it, and the read is made once more: a healed store path (or a damaged local
+/// copy of an index) does not leave the block unreadable until the daemon restarts.
+#[tokio::test]
+async fn a_block_that_fails_its_hash_drops_the_cached_index_and_is_read_again() {
+    const BS: usize = 128 * 1024;
+    let h = V2Harness::with_config(BS as u64 * 4, BS).await;
+    let written: Vec<u8> = (0..2 * BS).map(|i| (i / 7) as u8).collect();
+    h.cache.write(0, &written).unwrap();
+    h.flush().await;
+    let pack = h.manifest().chunk_pack_ids(0).expect("chunk 0 has a pack")[0];
+    let good = h.content_store.get_pack_index(0, pack).await.unwrap();
+    let mut bad = good.clone();
+    for e in &mut bad {
+        e.hash.0[0] ^= 1;
+    }
+    for len in [BS, 2 * BS] {
+        h.pack_index_cache.insert_entries(pack, &bad);
+        assert_eq!(h.pack_index_cache.get_entries(pack).await.as_deref(), Some(&bad[..]), "the damaged index is the cached one");
+        assert!(h.read(0, len).await[..] == written[..len], "read of {len} bytes");
+        assert_eq!(h.pack_index_cache.get_entries(pack).await.as_deref(), Some(&good[..]), "the cached index is the store's again");
+    }
+}
+
 /// End-to-end zstd: the production flush path compresses with zstd, uploads to
 /// S3, the block is evicted, and a cold read resolves pack-index → S3 →
 /// `decompress_block`. Asserts BOTH that the stored pack is actually zstd-framed
@@ -5265,7 +5289,7 @@ async fn a_wal_tail_entry_over_a_syncing_block_moves_both_counters() {
     crate::block::wal::serialize_entry(&mut buf, 0, 1_000_000);
     let wal = &cache.inner.wal;
     wal.append_batch(&mut buf).unwrap();
-    wal.sync().unwrap();
+    wal.sync(&cache.inner.local_sync).unwrap();
 
     assert_eq!(cache.replay_wal_tail().unwrap(), 1);
     assert_eq!(blocks_in(&cache, SparseBlockState::SYNCING), 0);
@@ -6227,4 +6251,54 @@ async fn test_close_owner_sweeps_closed_markers_under_the_flush_lock() {
     cache.close_owner(&content_store, "cap-a").await.unwrap();
     assert_eq!(probe.deletes_held.load(O::SeqCst), 1, "the closed marker is swept while flush_lock is held");
     assert_eq!(probe.deletes_unheld.load(O::SeqCst), 0, "and never after it is released");
+}
+
+/// A cache that failed one sync, with the WAL's length at that point.
+async fn open_small(dir: &Path) -> WriteCache<Active> {
+    let cache = WriteCache::<Initializing>::open(test_config(dir)).unwrap();
+    cache.finish_recovery().await.unwrap()
+}
+
+/// Red under `mut_failed_sync_forgotten` (origin/main): Linux reports a write-back error once, so after a failed data or WAL sync the next one
+/// succeeds without having written those bytes. No later FLUSH (every FUA write is one) or checkpoint of this cache succeeds, and the WAL is
+/// not truncated.
+#[tokio::test]
+async fn a_failed_sync_in_a_flush_fails_every_later_flush_and_checkpoint() {
+    for of in [SyncOf::Data, SyncOf::Wal] {
+        let dir = TempDir::new().unwrap();
+        let cache = open_small(dir.path()).await;
+        cache.write(0, b"covered by the failed flush").unwrap();
+        cache.fail_next_sync(of);
+        assert!(cache.flush().is_err(), "{of:?}");
+        assert!(cache.flush().is_err(), "{of:?}: the next FLUSH must not claim what the failed one covered");
+        cache.write(4096, b"a FUA write after it").unwrap();
+        assert!(cache.flush().is_err(), "{of:?}");
+        let wal = std::fs::read(dir.path().join("test.wal")).unwrap();
+        assert!(cache.checkpoint().await.is_err(), "{of:?}");
+        assert_eq!(std::fs::read(dir.path().join("test.wal")).unwrap(), wal, "{of:?}: the WAL is kept as it was");
+        assert!(!dir.path().join("test.meta").exists(), "{of:?}: no metadata recovery would trust");
+    }
+}
+
+/// Red under `mut_failed_sync_forgotten`: a background sync (a checkpoint) takes the one report, and the guest's FLUSH must fail all the same.
+#[tokio::test]
+async fn a_failed_sync_in_the_background_fails_the_guests_flush() {
+    let dir = TempDir::new().unwrap();
+    let cache = open_small(dir.path()).await;
+    cache.write(0, b"dirty").unwrap();
+    cache.fail_next_sync(SyncOf::Data);
+    assert!(cache.checkpoint().await.is_err());
+    assert!(cache.flush().is_err(), "the FLUSH after the checkpoint took the error");
+}
+
+/// Red under `mut_failed_sync_forgotten`: the rotated file is owed too.
+#[tokio::test]
+async fn a_failed_sync_of_the_rotated_file_fails_every_later_flush() {
+    let dir = TempDir::new().unwrap();
+    let cache = open_small(dir.path()).await;
+    cache.write(0, b"rotated").unwrap();
+    cache.rotate_data_file().unwrap();
+    cache.fail_next_sync(SyncOf::Rotated);
+    assert!(cache.flush().is_err());
+    assert!(cache.flush().is_err());
 }

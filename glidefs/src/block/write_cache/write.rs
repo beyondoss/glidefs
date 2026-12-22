@@ -193,8 +193,8 @@ impl WriteCache<Active> {
     /// commit (the manifest sync is fenced), so they are refused rather than acknowledged. Every cache-level write path calls it, so none
     /// acknowledges a write the others refuse. `Ok(None)` is an empty write; `Ok(Some(end))` is the write's end offset.
     ///
-    /// The fence is not decided here: `fenced` is the latch (`CacheInner::fenced`) that the fence kernel sets (`fence_kernel::fence_latch` and
-    /// `sync_stamp`, which compare the held token with the store's). This admission only reads it, so there is one fence decision, in one place.
+    /// The fence is not decided here: `fenced` is the latch (`CacheInner::fenced`) that the fence kernel sets (`fence_kernel::fence_latch`, a
+    /// refused attach or commit: each compares the held token with the store's). This admission only reads it, so there is one fence decision, in one place.
     fn admit_write(&self, offset: u64, len: u64) -> Result<Option<u64>, CacheError> {
         use glidefs_kernels::durability::{Admit, Refusal, WriteFacts, write_admit};
         let end = offset.checked_add(len);
@@ -608,7 +608,9 @@ impl WriteCache<Active> {
         //   `pwrite_and_commit` does (require_promotion=true) and
         //   `backfill_and_write` retries on.
         let fully_covers = offset % block_size == 0 && length % block_size == 0;
-        super::order::Promoted::promote(&self.inner, df, start_block, end_block, !fully_covers)
+        // `mut_zc_partial_ignores_eviction` (#77): a sub-block write goes on over a block the flush evicted, whose other bytes are then zeros.
+        let require = !fully_covers && !cfg!(feature = "mut_zc_partial_ignores_eviction");
+        super::order::Promoted::promote(&self.inner, df, start_block, end_block, require)
     }
 
     /// Step 2 of ublk zero-copy write: WAL append + state transition,

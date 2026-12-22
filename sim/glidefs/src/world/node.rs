@@ -70,6 +70,7 @@ struct Machine {
     off: u32,
     stopped: u32,
     full: u32,
+    unreadable: u32,
     /// How far this machine's wall clock is off, in milliseconds. A new process reads the same clock.
     skew_ms: i32,
     /// The processes that have not been killed, oldest first. Nothing of a killed one is ever dropped: its destructors never run.
@@ -306,6 +307,26 @@ impl Node {
 
     pub fn fail_syncs(&self, n: u32) {
         self.disk.fail_syncs(n);
+    }
+
+    pub fn fail_reads(&self, n: u32) {
+        self.machine().unreadable += 1;
+        self.disk.fail_reads(n);
+    }
+
+    pub fn end_failing_reads(&self) {
+        let left = {
+            let mut m = self.machine();
+            m.unreadable -= 1;
+            m.unreadable
+        };
+        if left == 0 {
+            self.disk.fail_reads(0);
+        }
+    }
+
+    pub fn flip_bits(&self, n: u32) {
+        self.disk.flip_bits(n);
     }
 
     pub fn skew_clock(&self, ms: i32) {

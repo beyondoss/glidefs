@@ -209,14 +209,15 @@ epoll_ctl : hooked
 eventfd : harmless does not wait
 socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command
-read : harmless a regular file or a non-blocking descriptor
+read : hooked
 
 # files that only read: they change nothing a disk must record, and name nothing of the machine's
 dirfd : harmless a file operation
 fdopendir : harmless a file operation
 getcwd : harmless the same in every run of one command
 lseek64 : harmless a file operation
-pread64 : harmless a file operation
+pread64 : hooked
+readv : hooked
 readlink : harmless a file operation
 realpath : harmless a file operation
 
@@ -247,6 +248,8 @@ gmtime_r : harmless reads or writes the caller's memory
 gai_strerror : harmless reads or writes the caller's memory
 
 # stdio, opened through `fopen` above. It reaches the kernel past the hooks: vendored C reads its configuration through it, and a write to a simulated disk would be caught at power loss
+fprintf : harmless buffered files and the standard streams
+vfprintf : harmless buffered files and the standard streams
 __fprintf_chk : harmless buffered files and the standard streams
 __vfprintf_chk : harmless buffered files and the standard streams
 fclose : harmless buffered files and the standard streams
@@ -302,12 +305,12 @@ setsockopt : harmless does not wait
 shutdown : harmless does not wait
 
 # stacks within one thread, which keeps the baton
+_setjmp : harmless switches stacks, not threads
+_longjmp : harmless switches stacks, not threads
 getcontext : harmless switches stacks, not threads
+setcontext : harmless switches stacks, not threads
 makecontext : harmless switches stacks, not threads
 swapcontext : harmless switches stacks, not threads
-
-# files
-readv : harmless reads a file or its attributes
 
 # file attributes the disk does not model and nothing in a run reads back
 chmod : harmless permissions, owners and times
