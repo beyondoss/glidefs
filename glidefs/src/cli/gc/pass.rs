@@ -112,7 +112,9 @@ pub(super) async fn collect(
             let names: usize = memo.lock().unwrap().values().map(|(_, d)| dec_names(d)).sum();
             let keys = io.listed.lock().unwrap().len() + names;
             if let Err(e) = meter.hold(keys).await {
-                warn!(prefix = %base, error = %e, "the pool's keys could not be charged to the run");
+                error!(prefix = %base, error = %e, "the pool's keys could not be charged to the run: no further pass");
+                stats.pass_no_verdict += 1;
+                return;
             }
         }
         stats.pass_budget_denied += io.counts.budget_denied.load(Ordering::Relaxed);
@@ -253,7 +255,8 @@ impl Io<'_> {
         let s = format!("{}/s/", self.base).into_bytes();
         let keys = if prefix == h {
             // `p/` and `m/` are listed by now, and held while this listing is waited for.
-            if !self.charge().await {
+            if let Err(e) = self.charge().await {
+                warn!(error = %e, "the pass's keys could not be charged to the run");
                 return err(prefix);
             }
             match self.heads.names().await {
@@ -290,7 +293,10 @@ impl Io<'_> {
                         let key = m.location.to_string().into_bytes();
                         self.listed.lock().unwrap().insert(key.clone(), m.e_tag);
                         out.push(Listed { key, size: m.size });
-                        if out.len() % HOLD_EVERY == 0 && !self.charge().await {
+                        if out.len() % HOLD_EVERY == 0
+                            && let Err(e) = self.charge().await
+                        {
+                            warn!(error = %e, "the pass's keys could not be charged to the run");
                             return err(prefix);
                         }
                     }
@@ -308,11 +314,11 @@ impl Io<'_> {
         Obs::Page { prefix, keys, next: None }
     }
 
-    /// Charge the run's budget with the keys this pass holds; past it, wait. `false`: the run takes no more turns.
-    async fn charge(&self) -> bool {
-        let Some(meter) = self.meter else { return true };
+    /// Charge the run's budget with the keys this pass holds; past it, wait. An error: the run takes no more turns.
+    async fn charge(&self) -> crate::metastore::Result<()> {
+        let Some(meter) = self.meter else { return Ok(()) };
         let keys = self.listed.lock().unwrap().len();
-        meter.hold(keys).await.is_ok()
+        meter.hold(keys).await
     }
 
     /// Does the pool still hold an old-layout snapshot object?
