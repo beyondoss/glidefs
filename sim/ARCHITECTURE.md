@@ -41,9 +41,12 @@ remembers to use it, and leave the libraries (tokio, parking_lot, rayon, foyer) 
   who is next. Tokio runs its normal multi-threaded runtime on top.
 * **Time** is virtual: it creeps at each hooked call and jumps to the next deadline when every thread sleeps. Hours of leases and backoff cost milliseconds.
 * **Entropy** is the seed's: `HashMap` order and `rand` repeat.
-* **TCP** (`hooks_net.rs`) is loopback only and never reaches the kernel's network. A socket is an eventfd, so epoll is the kernel's own; the seed
-  says when a connection is made, how long bytes are on the way and how much one call moves. `kill` closes a process's sockets as the kernel would.
-  Another address, a name lookup, a blocking call that must wait, and any call or option not needed yet end the run by name. Cutting or slowing a link is the world's job, not this layer's.
+* **Stream sockets** (`hooks_net.rs`), loopback TCP and Unix, never reach the kernel's network. A socket is an eventfd, so epoll is the kernel's own; the
+  seed says when a TCP connection is made, how long bytes are on the way and how much one call moves. A Unix socket's name is a real socket node, so
+  `stat`, `unlink`, `rename` and path resolution are the kernel's, and it is reached only from its own machine; all machines still share one file system,
+  so two that bind one path collide. `kill` closes a process's sockets as the kernel would; the path stays. Another address, an abstract or datagram
+  socket, fd passing, a name lookup, a blocking call that must wait, a Unix socket on a simulated disk, and any call or option not needed yet end the run
+  by name. Cutting or slowing a link is the world's job, not this layer's.
 * **A `Proc`** is what a crash kills together, with its own wall-clock skew. `kill` never schedules its threads again: no destructor runs, like `SIGKILL`.
 * **Disk** (`disk.rs`). The files are real (tmpfs); the layer records what was synced. After a power loss a directory holds every synced byte, any seeded
   subset of the unsynced ones (torn at 512 bytes, in order within a sector), and a directory entry only if its directory was synced or the seed says it survived.

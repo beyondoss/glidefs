@@ -1,16 +1,21 @@
-//! Loopback TCP, inside the run: no byte leaves the process, and the seed says when a connection is made, how long bytes are on the way and how
-//! much one call moves.
+//! Stream sockets, loopback TCP and Unix, inside the run: no byte leaves the process, and the seed says when a TCP connection is made, how long bytes are
+//! on the way and how much one call moves.
+//!
+//! A Unix socket's name is a real socket node in the file system, so `stat`, `unlink` and `rename` are the kernel's and a path is resolved by it. The
+//! listener is found by the node's device and inode, on the caller's machine alone: a socket is its kernel's, whoever else sees the file.
 //!
 //! A socket's descriptor is an eventfd, so the kernel's epoll does the registering, and forgets a closed one. Writing its counter raises the edge: it
 //! always reads as readable (a spurious wake, which a poller allows for), and as writable while the counter is small.
 //!
 //! What is on the way arrives when somebody looks: every call here and every `epoll_wait` first delivers what is due, and a poller sleeps no
 //! longer than until the next arrival.
-use crate::hooks::{digest, unsimulated};
+use crate::hooks::{PID_BASE, digest, unsimulated};
+use crate::hooks_fs;
 use crate::raw::{self, errno_result};
 use crate::sched::{Ctx, Event, Proc, Wait, door_of, enter, simulated};
-use libc::{c_int, c_void, size_t, sockaddr, sockaddr_in, socklen_t, ssize_t};
+use libc::{c_int, c_void, size_t, sockaddr, sockaddr_in, sockaddr_un, socklen_t, ssize_t};
 use std::collections::VecDeque;
+use std::ffi::{CStr, CString};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Mutex, MutexGuard};
 
@@ -21,13 +26,22 @@ const MAX_BACKLOG: usize = 4096;
 const FIRST_PORT: u16 = 32_768;
 const UNBOUND: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
 
+#[derive(Clone, PartialEq)]
+enum Addr {
+    Inet(SocketAddrV4),
+    /// The path as bound; empty for a socket with no name.
+    Unix(Vec<u8>),
+}
+
 struct Sock {
     proc: Proc,
     /// None until accepted, and once closed.
     fd: Option<c_int>,
     /// Whether the eventfd's counter holds something.
     raised: bool,
-    local: SocketAddrV4,
+    local: Addr,
+    /// The device and inode of the node a Unix socket is bound at, until another bind is given the same.
+    file: Option<(u64, u64)>,
     /// When the last thing it sent arrives: nothing sent after may arrive before.
     sent: u64,
     role: Role,
@@ -44,7 +58,7 @@ enum Role {
 struct Stream {
     /// None until the connection request arrives.
     peer: Option<usize>,
-    remote: SocketAddrV4,
+    remote: Addr,
     connecting: bool,
     /// Sent to this end and not yet read; the first `arrived` are here, the rest on the way.
     rx: VecDeque<u8>,
@@ -58,7 +72,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(peer: Option<usize>, remote: SocketAddrV4) -> Self {
+    fn new(peer: Option<usize>, remote: Addr) -> Self {
         Self { peer, remote, connecting: peer.is_none(), rx: VecDeque::new(), arrived: 0, eof: false, error: None, reset: false, write_shut: false }
     }
 
@@ -102,10 +116,15 @@ fn nonblocking(fd: c_int) -> bool {
     sys(libc::SYS_fcntl, [i64::from(fd), i64::from(libc::F_GETFL), 0, 0, 0, 0]) as c_int & libc::O_NONBLOCK != 0
 }
 
+/// The machine a process is on.
+fn machine(proc: Proc) -> u32 {
+    proc.0 / 1000
+}
+
 /// The call has to wait. A blocking socket's wait is one the scheduler does not see.
 fn would_block(blocking: bool) -> i64 {
     if blocking {
-        unsimulated(format_args!("a TCP call that must wait on a blocking socket"));
+        unsimulated(format_args!("a socket call that must wait on a blocking socket"));
     }
     i64::from(-libc::EAGAIN)
 }
@@ -128,8 +147,8 @@ impl Net {
         self.fds.binary_search_by_key(&fd, |e| e.0).ok().map(|i| self.fds[i].1)
     }
 
-    fn add(&mut self, proc: Proc, local: SocketAddrV4, role: Role) -> usize {
-        self.socks.push(Sock { proc, fd: None, raised: false, local, sent: 0, role });
+    fn add(&mut self, proc: Proc, local: Addr, role: Role) -> usize {
+        self.socks.push(Sock { proc, fd: None, raised: false, local, file: None, sent: 0, role });
         self.socks.len() - 1
     }
 
@@ -156,6 +175,10 @@ impl Net {
             Role::Stream(s) => Some(s),
             _ => None,
         }
+    }
+
+    fn is_unix(&self, id: usize) -> bool {
+        matches!(self.socks[id].local, Addr::Unix(_))
     }
 
     fn writable(&self, id: usize) -> bool {
@@ -235,20 +258,30 @@ impl Net {
         if matches!(self.socks[from].role, Role::Closed) {
             return;
         }
-        let Some(listener) = self.socks.iter().position(|s| s.local == to && matches!(s.role, Role::Listener { .. })) else {
+        let Some(listener) = self.socks.iter().position(|s| s.local == Addr::Inet(to) && matches!(s.role, Role::Listener { .. })) else {
             self.post(c, from, Packet::Rst { to: from, errno: libc::ECONNREFUSED });
             return;
         };
-        let (proc, remote) = (self.socks[listener].proc, self.socks[from].local);
-        let server = self.add(proc, to, Role::Stream(Stream::new(Some(from), remote)));
-        let Role::Listener { backlog, queue } = &mut self.socks[listener].role else { unreachable!("just matched") };
-        if queue.len() > *backlog {
+        if self.backlog_full(listener) {
             unsimulated(format_args!("a connection to a full accept backlog"));
         }
-        queue.push_back(server);
+        let server = self.queue(listener, from);
         self.stream(from).expect("a connecting socket is a stream").peer = Some(server);
         self.post(c, server, Packet::SynAck { to: from });
         self.signal(c, listener);
+    }
+
+    fn backlog_full(&self, listener: usize) -> bool {
+        matches!(&self.socks[listener].role, Role::Listener { backlog, queue } if queue.len() > *backlog)
+    }
+
+    /// The server's end of a connection from `from`, waiting to be accepted.
+    fn queue(&mut self, listener: usize, from: usize) -> usize {
+        let (proc, local, remote) = (self.socks[listener].proc, self.socks[listener].local.clone(), self.socks[from].local.clone());
+        let server = self.add(proc, local, Role::Stream(Stream::new(Some(from), remote)));
+        let Role::Listener { queue, .. } = &mut self.socks[listener].role else { unreachable!("the caller found a listener") };
+        queue.push_back(server);
+        server
     }
 
     /// What the kernel does when the last descriptor of `id` goes: the peer reads an end of file, or a reset if something here was never read.
@@ -257,10 +290,13 @@ impl Net {
             let i = self.fds.binary_search_by_key(&fd, |e| e.0).expect("an open socket is listed");
             self.fds.remove(i);
         }
+        let unix = self.is_unix(id);
         match std::mem::replace(&mut self.socks[id].role, Role::Closed) {
             Role::Listener { queue, .. } => queue.into_iter().for_each(|q| self.close(c, q, true)),
-            Role::Stream(Stream { peer: Some(peer), arrived, write_shut, .. }) => {
-                if reset || arrived > 0 {
+            Role::Stream(Stream { peer: Some(peer), rx, arrived, write_shut, .. }) => {
+                // A Unix socket's bytes are in the receiver's queue as soon as they are sent; TCP's on the way are reset when they arrive.
+                let unread = if unix { !rx.is_empty() } else { arrived > 0 };
+                if reset || unread {
                     self.post(c, id, Packet::Rst { to: peer, errno: libc::ECONNRESET });
                 } else if !write_shut {
                     self.post(c, id, Packet::Fin { to: peer });
@@ -271,7 +307,7 @@ impl Net {
     }
 
     fn port_taken(&self, port: u16) -> bool {
-        self.socks.iter().any(|s| s.local.port() == port && !matches!(s.role, Role::Closed))
+        self.socks.iter().any(|s| matches!(s.local, Addr::Inet(a) if a.port() == port) && !matches!(s.role, Role::Closed))
     }
 
     fn ephemeral(&mut self) -> u16 {
@@ -286,22 +322,42 @@ impl Net {
     }
 
     fn bind(&mut self, id: usize, mut at: SocketAddrV4) -> i64 {
-        if !matches!(self.socks[id].role, Role::Idle) || self.socks[id].local != UNBOUND {
+        if !matches!(self.socks[id].role, Role::Idle) || self.socks[id].local != Addr::Inet(UNBOUND) {
             return i64::from(-libc::EINVAL);
         }
         if at.port() == 0 {
             at.set_port(self.ephemeral());
-        } else if self.socks.iter().any(|s| s.local == at && matches!(s.role, Role::Idle | Role::Listener { .. })) {
+        } else if self.socks.iter().any(|s| s.local == Addr::Inet(at) && matches!(s.role, Role::Idle | Role::Listener { .. })) {
             // Connections on a port do not hold it: every listener here is made with `SO_REUSEADDR`, and there is no `TIME_WAIT`.
             unsimulated(format_args!("bind of an address already bound"));
         }
-        self.socks[id].local = at;
+        self.socks[id].local = Addr::Inet(at);
+        0
+    }
+
+    fn bind_unix(&mut self, id: usize, path: &CStr) -> i64 {
+        if !matches!(self.socks[id].role, Role::Idle) || self.socks[id].local != Addr::Unix(Vec::new()) {
+            return i64::from(-libc::EINVAL);
+        }
+        if hooks_fs::parent(libc::AT_FDCWD, path).is_some() {
+            unsimulated(format_args!("bind of a Unix socket on a simulated disk"));
+        }
+        let made = sys(libc::SYS_mknodat, [i64::from(libc::AT_FDCWD), path.as_ptr() as i64, i64::from(libc::S_IFSOCK | 0o777), 0, 0, 0]);
+        if made != 0 {
+            return if made == i64::from(-libc::EEXIST) { i64::from(-libc::EADDRINUSE) } else { made };
+        }
+        hooks_fs::made(libc::AT_FDCWD, path, 0);
+        let node = hooks_fs::real_stat(libc::AT_FDCWD, path, 0).expect("the node just made");
+        let file = Some((node.st_dev, node.st_ino));
+        // The file system gave a freed inode out again: whoever was bound at it has lost its name.
+        self.socks.iter_mut().filter(|s| s.file == file).for_each(|s| s.file = None);
+        (self.socks[id].local, self.socks[id].file) = (Addr::Unix(path.to_bytes().to_vec()), file);
         0
     }
 
     fn listen(&mut self, id: usize, backlog: c_int) -> i64 {
         let max = (backlog as u32 as usize).min(MAX_BACKLOG);
-        let bound = self.socks[id].local != UNBOUND;
+        let bound = !matches!(&self.socks[id].local, Addr::Inet(UNBOUND)) && self.socks[id].local != Addr::Unix(Vec::new());
         match &mut self.socks[id].role {
             role @ Role::Idle if bound => *role = Role::Listener { backlog: max, queue: VecDeque::new() },
             _ => unsimulated(format_args!("listen on a socket that is not bound and idle")),
@@ -316,18 +372,44 @@ impl Net {
         if !self.socks[id].fd.is_some_and(nonblocking) {
             unsimulated(format_args!("a blocking connect"));
         }
-        if self.socks[id].local == UNBOUND {
+        if self.socks[id].local == Addr::Inet(UNBOUND) {
             let port = self.ephemeral();
-            self.socks[id].local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            self.socks[id].local = Addr::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         }
-        self.socks[id].role = Role::Stream(Stream::new(None, to));
+        self.socks[id].role = Role::Stream(Stream::new(None, Addr::Inet(to)));
         self.post(c, id, Packet::Syn { from: id, to });
         // Not writable until the answer is here.
         self.signal(c, id);
         i64::from(-libc::EINPROGRESS)
     }
 
-    fn accept(&mut self, c: &mut Ctx, id: usize, flags: c_int) -> Result<(i64, SocketAddrV4), i64> {
+    /// As Linux, a Unix connection is made by the call, not on a wire, and waits only for room in the backlog.
+    fn connect_unix(&mut self, c: &mut Ctx, id: usize, path: &CStr) -> i64 {
+        if !matches!(self.socks[id].role, Role::Idle) {
+            unsimulated(format_args!("connect on a socket already in use"));
+        }
+        // SAFETY: zero is a valid `stat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let r = sys(libc::SYS_newfstatat, [i64::from(libc::AT_FDCWD), path.as_ptr() as i64, &raw mut st as i64, 0, 0, 0]);
+        if r != 0 {
+            return r;
+        }
+        let (file, here) = (Some((st.st_dev, st.st_ino)), machine(self.socks[id].proc));
+        let found = |s: &Sock| s.file == file && machine(s.proc) == here && matches!(s.role, Role::Listener { .. });
+        let Some(listener) = self.socks.iter().position(found).filter(|_| st.st_mode & libc::S_IFMT == libc::S_IFSOCK) else {
+            return i64::from(-libc::ECONNREFUSED);
+        };
+        if self.backlog_full(listener) {
+            return would_block(!self.socks[id].fd.is_some_and(nonblocking));
+        }
+        let server = self.queue(listener, id);
+        self.socks[id].role = Role::Stream(Stream::new(Some(server), self.socks[listener].local.clone()));
+        self.signal(c, listener);
+        self.signal(c, id);
+        0
+    }
+
+    fn accept(&mut self, c: &mut Ctx, id: usize, flags: c_int) -> Result<(i64, Addr), i64> {
         let blocking = !self.socks[id].fd.is_some_and(nonblocking);
         let Role::Listener { queue, .. } = &mut self.socks[id].role else { return Err(i64::from(-libc::EINVAL)) };
         let Some(&next) = queue.front() else { return Err(would_block(blocking)) };
@@ -338,12 +420,16 @@ impl Net {
         let Role::Listener { queue, .. } = &mut self.socks[id].role else { unreachable!("just matched") };
         queue.pop_front();
         self.signal(c, next);
-        let remote = self.stream(next).expect("a queued connection").remote;
+        let remote = self.stream(next).expect("a queued connection").remote.clone();
         Ok((fd, remote))
     }
 
     fn send(&mut self, c: &mut Ctx, id: usize, parts: &[&[u8]]) -> i64 {
         let blocking = !self.socks[id].fd.is_some_and(nonblocking);
+        // A closed Unix peer is known at once; a TCP one only by the reset it answers with.
+        if self.is_unix(id) && self.stream(id).and_then(|s| s.peer).is_some_and(|p| matches!(self.socks[p].role, Role::Closed)) {
+            return i64::from(-libc::EPIPE);
+        }
         let Some(s) = self.stream(id) else { return i64::from(-libc::EPIPE) };
         if let Some(e) = s.error.take() {
             return i64::from(-e);
@@ -379,10 +465,11 @@ impl Net {
         n as i64
     }
 
-    fn recv(&mut self, c: &mut Ctx, id: usize, out: &mut [u8]) -> i64 {
+    fn recv(&mut self, c: &mut Ctx, id: usize, out: &mut [&mut [u8]]) -> i64 {
         let blocking = !self.socks[id].fd.is_some_and(nonblocking);
         let Some(s) = self.stream(id) else { return i64::from(-libc::ENOTCONN) };
-        if out.is_empty() {
+        let room: usize = out.iter().map(|p| p.len()).sum();
+        if room == 0 {
             return 0;
         }
         if s.arrived == 0 {
@@ -396,9 +483,9 @@ impl Net {
                 None => would_block(blocking),
             };
         }
-        let n = part(c, out.len().min(s.arrived));
+        let n = part(c, room.min(s.arrived));
         let was_full = s.rx.len() >= BUFFER;
-        out.iter_mut().zip(s.rx.drain(..n)).for_each(|(to, from)| *to = from);
+        out.iter_mut().flat_map(|p| p.iter_mut()).zip(s.rx.drain(..n)).for_each(|(to, from)| *to = from);
         s.arrived -= n;
         let (more, peer) = (s.readable(), s.peer);
         // A short read tells a poller there is no more; while there is, say so again.
@@ -437,7 +524,7 @@ fn on_socket(fd: c_int, f: impl FnOnce(&mut Net, &mut Ctx, usize) -> i64) -> Opt
     .flatten()
 }
 
-fn is_socket(fd: c_int) -> bool {
+pub(crate) fn is_socket(fd: c_int) -> bool {
     enter(|_| net().id(fd).is_some()).unwrap_or(false)
 }
 
@@ -488,7 +575,17 @@ pub(crate) fn send_parts(fd: c_int, parts: &[&[u8]], flags: c_int) -> Option<i64
         check_flags("send", flags);
         let n = net.send(c, id, parts);
         let sum = parts.iter().fold(0, |h: u64, p| h.rotate_left(1) ^ digest(p));
-        door_of(c, format_args!("tcp send {fd} = {n} {sum:x}"));
+        door_of(c, format_args!("socket send {fd} = {n} {sum:x}"));
+        n
+    })
+}
+
+/// `recv` on a socket of the run's into `out`, for `recv`, `read` and `readv`.
+pub(crate) fn recv_parts(fd: c_int, out: &mut [&mut [u8]], flags: c_int) -> Option<i64> {
+    on_socket(fd, |net, c, id| {
+        check_flags("recv", flags);
+        let n = net.recv(c, id, out);
+        door_of(c, format_args!("socket recv {fd} = {n}"));
         n
     })
 }
@@ -496,7 +593,7 @@ pub(crate) fn send_parts(fd: c_int, parts: &[&[u8]], flags: c_int) -> Option<i64
 /// A door to a socket that nothing here goes through. The kernel would read or write the eventfd.
 pub(crate) fn refuse_socket(fd: c_int, call: &str) {
     if is_socket(fd) {
-        unsimulated(format_args!("{call} on a TCP socket"));
+        unsimulated(format_args!("{call} on a socket"));
     }
 }
 
@@ -515,20 +612,55 @@ unsafe fn loopback(call: &str, addr: *const sockaddr, len: socklen_t) -> Result<
     Ok(SocketAddrV4::new(ip, u16::from_be(a.sin_port)))
 }
 
+/// The path a `sockaddr_un` names.
+///
+/// # Safety
+/// `addr` holds `len` live bytes.
+unsafe fn unix_path(call: &str, addr: *const sockaddr, len: socklen_t) -> Result<CString, i64> {
+    let start = std::mem::offset_of!(sockaddr_un, sun_path);
+    if (len as usize) <= start || (len as usize) > size_of::<sockaddr_un>() {
+        return Err(i64::from(-libc::EINVAL));
+    }
+    // SAFETY: the caller's, and within a `sockaddr_un`.
+    let bytes = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), len as usize) };
+    if c_int::from(u16::from_ne_bytes([bytes[0], bytes[1]])) != libc::AF_UNIX {
+        return Err(i64::from(-libc::EINVAL));
+    }
+    let path = bytes[start..].split(|b| *b == 0).next().expect("a split has a first part");
+    if path.is_empty() {
+        unsimulated(format_args!("{call} of an abstract Unix address"));
+    }
+    Ok(CString::new(path).expect("cut at the first nul"))
+}
+
 /// Answer with an address, cut to the room given, as the kernel does.
 ///
 /// # Safety
 /// `len` is null, or names the room at `out`.
-unsafe fn answer(at: SocketAddrV4, out: *mut sockaddr, len: *mut socklen_t) {
+unsafe fn answer(at: &Addr, out: *mut sockaddr, len: *mut socklen_t) {
     if out.is_null() || len.is_null() {
         return;
     }
-    // SAFETY: zero is a valid `sockaddr_in`.
-    let mut a: sockaddr_in = unsafe { std::mem::zeroed() };
-    a.sin_family = libc::AF_INET as libc::sa_family_t;
-    a.sin_port = at.port().to_be();
-    a.sin_addr.s_addr = u32::from(*at.ip()).to_be();
-    let full = size_of::<sockaddr_in>();
+    // SAFETY: zero is a valid `sockaddr_un`, which has room for either family.
+    let mut a: sockaddr_un = unsafe { std::mem::zeroed() };
+    let full = match at {
+        Addr::Inet(at) => {
+            // SAFETY: as above, for a `sockaddr_in`.
+            let mut i: sockaddr_in = unsafe { std::mem::zeroed() };
+            i.sin_family = libc::AF_INET as libc::sa_family_t;
+            i.sin_port = at.port().to_be();
+            i.sin_addr.s_addr = u32::from(*at.ip()).to_be();
+            // SAFETY: a `sockaddr_in` is smaller than a `sockaddr_un`.
+            unsafe { std::ptr::write_unaligned((&raw mut a).cast::<sockaddr_in>(), i) };
+            size_of::<sockaddr_in>()
+        }
+        Addr::Unix(path) => {
+            a.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            a.sun_path.iter_mut().zip(path).for_each(|(to, from)| *to = *from as libc::c_char);
+            let nul = usize::from(!path.is_empty() && path.len() < a.sun_path.len());
+            std::mem::offset_of!(sockaddr_un, sun_path) + path.len() + nul
+        }
+    };
     // SAFETY: the caller's.
     unsafe {
         std::ptr::copy_nonoverlapping((&raw const a).cast::<u8>(), out.cast::<u8>(), full.min(*len as usize));
@@ -554,11 +686,16 @@ unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_in
             return i64::from(-libc::EPERM);
         }
         let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-        if domain != libc::AF_INET || kind & !flags != libc::SOCK_STREAM || ![0, libc::IPPROTO_TCP].contains(&protocol) {
-            unsimulated(format_args!("socket of domain {domain} type {kind:#x} protocol {protocol}"));
-        }
+        let local = match (domain, protocol) {
+            (libc::AF_INET, 0 | libc::IPPROTO_TCP) => Some(Addr::Inet(UNBOUND)),
+            (libc::AF_UNIX, 0) => Some(Addr::Unix(Vec::new())),
+            _ => None,
+        };
+        let Some(local) = local.filter(|_| kind & !flags == libc::SOCK_STREAM) else {
+            unsimulated(format_args!("socket of domain {domain} type {kind:#x} protocol {protocol}"))
+        };
         let mut net = net();
-        let id = net.add(c.proc(), UNBOUND, Role::Idle);
+        let id = net.add(c.proc(), local, Role::Idle);
         let fd = net.open(id, kind);
         drop(net);
         c.preempt(Event::Net, fd as u64);
@@ -570,7 +707,13 @@ unsafe extern "C" fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_in
 #[unsafe(no_mangle)]
 unsafe extern "C" fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
     // SAFETY: the caller's address, as libc's contract.
-    let r = on_socket(fd, |net, _, id| unsafe { loopback("bind", addr, len) }.map_or_else(|e| e, |at| net.bind(id, at)));
+    let r = on_socket(fd, |net, _, id| unsafe {
+        if net.is_unix(id) {
+            unix_path("bind", addr, len).map_or_else(|e| e, |path| net.bind_unix(id, &path))
+        } else {
+            loopback("bind", addr, len).map_or_else(|e| e, |at| net.bind(id, at))
+        }
+    });
     or_kernel("bind", r, libc::SYS_bind, [i64::from(fd), addr as i64, i64::from(len), 0, 0, 0]) as c_int
 }
 
@@ -583,7 +726,13 @@ unsafe extern "C" fn listen(fd: c_int, backlog: c_int) -> c_int {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int {
     // SAFETY: the caller's address, as libc's contract.
-    let r = on_socket(fd, |net, c, id| unsafe { loopback("connect", addr, len) }.map_or_else(|e| e, |to| net.connect(c, id, to)));
+    let r = on_socket(fd, |net, c, id| unsafe {
+        if net.is_unix(id) {
+            unix_path("connect", addr, len).map_or_else(|e| e, |path| net.connect_unix(c, id, &path))
+        } else {
+            loopback("connect", addr, len).map_or_else(|e| e, |to| net.connect(c, id, to))
+        }
+    });
     or_kernel("connect", r, libc::SYS_connect, [i64::from(fd), addr as i64, i64::from(len), 0, 0, 0]) as c_int
 }
 
@@ -594,7 +743,7 @@ unsafe extern "C" fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t
             |e| e,
             |(new, remote)| {
                 // SAFETY: the caller's room for an address, as libc's contract.
-                unsafe { answer(remote, addr, len) };
+                unsafe { answer(&remote, addr, len) };
                 new
             },
         )
@@ -606,7 +755,7 @@ unsafe extern "C" fn accept4(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t
 unsafe extern "C" fn getsockname(fd: c_int, addr: *mut sockaddr, len: *mut socklen_t) -> c_int {
     let r = on_socket(fd, |net, _, id| {
         // SAFETY: the caller's room for an address, as libc's contract.
-        unsafe { answer(net.socks[id].local, addr, len) };
+        unsafe { answer(&net.socks[id].local, addr, len) };
         0i64
     });
     errno_result(r.unwrap_or_else(|| sys(libc::SYS_getsockname, [i64::from(fd), addr as i64, len as i64, 0, 0, 0]))) as c_int
@@ -617,7 +766,7 @@ unsafe extern "C" fn getpeername(fd: c_int, addr: *mut sockaddr, len: *mut sockl
     let r = on_socket(fd, |net, _, id| match net.stream(id).filter(|s| !s.connecting && !s.reset) {
         Some(s) => {
             // SAFETY: the caller's room for an address, as libc's contract.
-            unsafe { answer(s.remote, addr, len) };
+            unsafe { answer(&s.remote, addr, len) };
             0
         }
         None => i64::from(-libc::ENOTCONN),
@@ -629,14 +778,31 @@ unsafe extern "C" fn getpeername(fd: c_int, addr: *mut sockaddr, len: *mut sockl
 unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut socklen_t) -> c_int {
     let r = on_socket(fd, |net, _, id| {
         // SAFETY: the caller's room for the option, as libc's contract.
-        if (level, name) != (libc::SOL_SOCKET, libc::SO_ERROR) || (unsafe { *len } as usize) < size_of::<c_int>() {
-            unsimulated(format_args!("getsockopt {level} {name} of a TCP socket"));
-        }
-        let error = net.stream(id).and_then(|s| s.error.take()).unwrap_or(0);
-        // SAFETY: room for an int, as checked.
-        unsafe {
-            std::ptr::write_unaligned(value.cast::<c_int>(), error);
-            *len = size_of::<c_int>() as socklen_t;
+        let room = unsafe { *len } as usize;
+        match (level, name) {
+            (libc::SOL_SOCKET, libc::SO_ERROR) if room >= size_of::<c_int>() => {
+                let error = net.stream(id).and_then(|s| s.error.take()).unwrap_or(0);
+                // SAFETY: room for an int, as checked.
+                unsafe {
+                    std::ptr::write_unaligned(value.cast::<c_int>(), error);
+                    *len = size_of::<c_int>() as socklen_t;
+                }
+            }
+            (libc::SOL_SOCKET, libc::SO_PEERCRED) if net.is_unix(id) && room >= size_of::<libc::ucred>() => {
+                let Some(peer) = net.stream(id).and_then(|s| s.peer) else { unsimulated(format_args!("SO_PEERCRED of a socket with no peer")) };
+                // Every simulated process runs as this one does.
+                let cred = libc::ucred {
+                    pid: PID_BASE + net.socks[peer].proc.0 as libc::pid_t,
+                    uid: sys(libc::SYS_geteuid, [0; 6]) as libc::uid_t,
+                    gid: sys(libc::SYS_getegid, [0; 6]) as libc::gid_t,
+                };
+                // SAFETY: room for a `ucred`, as checked.
+                unsafe {
+                    std::ptr::write_unaligned(value.cast::<libc::ucred>(), cred);
+                    *len = size_of::<libc::ucred>() as socklen_t;
+                }
+            }
+            _ => unsimulated(format_args!("getsockopt {level} {name} of a socket")),
         }
         0i64
     });
@@ -650,7 +816,7 @@ unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *co
         match (level, name) {
             (libc::SOL_SOCKET, libc::SO_REUSEADDR | libc::SO_KEEPALIVE) => {}
             (libc::IPPROTO_TCP, libc::TCP_NODELAY | libc::TCP_KEEPIDLE | libc::TCP_KEEPINTVL | libc::TCP_KEEPCNT) => {}
-            _ => unsimulated(format_args!("setsockopt {level} {name} of a TCP socket")),
+            _ => unsimulated(format_args!("setsockopt {level} {name} of a socket")),
         }
         0i64
     });
@@ -691,17 +857,16 @@ unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: size_t, flags: c_i
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int, addr: *mut sockaddr, alen: *mut socklen_t) -> ssize_t {
-    let got = on_socket(fd, |net, c, id| {
-        check_flags("recv", flags);
+    let got = if is_socket(fd) {
         if !addr.is_null() {
-            unsimulated(format_args!("recvfrom asking who sent, on a TCP socket"));
+            unsimulated(format_args!("recvfrom asking who sent, on a stream socket"));
         }
         // SAFETY: the caller's buffer, as libc's contract.
         let out = if len == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len) } };
-        let n = net.recv(c, id, out);
-        door_of(c, format_args!("tcp recv {fd} = {n}"));
-        n
-    });
+        recv_parts(fd, &mut [out], flags)
+    } else {
+        None
+    };
     errno_result(got.unwrap_or_else(|| sys(libc::SYS_recvfrom, [i64::from(fd), buf as i64, len as i64, i64::from(flags), addr as i64, alen as i64]))) as ssize_t
 }
 
@@ -729,13 +894,13 @@ unsafe extern "C" fn recvmsg(fd: c_int, msg: *mut libc::msghdr, flags: c_int) ->
 /// On a socket pair too, the peer reads end of file from here on, as when the process at this end dies: pollers look again.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
-    let tcp = on_socket(fd, |net, c, id| {
+    let ours = on_socket(fd, |net, c, id| {
         if how != libc::SHUT_WR {
-            unsimulated(format_args!("shutdown {how} of a TCP socket"));
+            unsimulated(format_args!("shutdown {how} of a socket"));
         }
         net.shutdown(c, id)
     });
-    if let Some(r) = tcp {
+    if let Some(r) = ours {
         return errno_result(r) as c_int;
     }
     let r = sys(libc::SYS_shutdown, [i64::from(fd), i64::from(how), 0, 0, 0, 0]);

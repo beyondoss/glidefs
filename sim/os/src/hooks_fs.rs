@@ -25,7 +25,7 @@ fn refuse(what: &str) -> ! {
     std::process::abort()
 }
 
-fn real_stat(dirfd: c_int, path: &CStr, flags: c_int) -> Option<libc::stat> {
+pub(crate) fn real_stat(dirfd: c_int, path: &CStr, flags: c_int) -> Option<libc::stat> {
     // SAFETY: zero is a valid `stat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let r = sys(libc::SYS_newfstatat, [i64::from(dirfd), path.as_ptr() as i64, &raw mut st as i64, i64::from(flags), 0, 0]);
@@ -45,7 +45,7 @@ fn status_flags(fd: c_int) -> c_int {
 }
 
 /// The last component of a path and the directory of a disk that holds it, if one does.
-fn parent<'a>(dirfd: c_int, path: &'a CStr) -> Option<(At, &'a OsStr)> {
+pub(crate) fn parent<'a>(dirfd: c_int, path: &'a CStr) -> Option<(At, &'a OsStr)> {
     let mut bytes = path.to_bytes();
     while let [rest @ .., b'/'] = bytes {
         bytes = rest;
@@ -178,7 +178,7 @@ fn name_file(seen: &mut (Numbered<u64>, u64), file: (u64, u64)) -> u64 {
 }
 
 /// A file the run just made is a new file, whatever number the filesystem gave it: a deleted one may have had it.
-fn made(dirfd: c_int, path: &CStr, flags: c_int) {
+pub(crate) fn made(dirfd: c_int, path: &CStr, flags: c_int) {
     if let Some(st) = real_stat(dirfd, path, flags) {
         name_file(&mut INODES.lock().expect("no panic"), (st.st_dev, st.st_ino));
     }
@@ -584,7 +584,13 @@ fn read_call(fd: c_int, buf: *const c_void, call: impl Fn() -> i64) -> ssize_t {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn read(fd: c_int, buf: *mut c_void, len: size_t) -> ssize_t {
-    hooks_net::refuse_socket(fd, "read");
+    if hooks_net::is_socket(fd) {
+        // SAFETY: the caller's buffer, as libc's contract.
+        let out = if len == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len) } };
+        if let Some(r) = hooks_net::recv_parts(fd, &mut [out], 0) {
+            return errno_result(r) as ssize_t;
+        }
+    }
     read_call(fd, buf, || sys(libc::SYS_read, [i64::from(fd), buf as i64, len as i64, 0, 0, 0]))
 }
 
@@ -595,7 +601,16 @@ unsafe extern "C" fn pread64(fd: c_int, buf: *mut c_void, len: size_t, off: off_
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn readv(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
-    hooks_net::refuse_socket(fd, "readv");
+    if hooks_net::is_socket(fd) {
+        // SAFETY: the caller's `n` vectors, each a buffer of its own, as libc's contract.
+        let mut parts: Vec<&mut [u8]> = unsafe { std::slice::from_raw_parts(iov, n as usize) }
+            .iter()
+            .map(|v| if v.iov_len == 0 { &mut [][..] } else { unsafe { std::slice::from_raw_parts_mut(v.iov_base.cast::<u8>(), v.iov_len) } })
+            .collect();
+        if let Some(r) = hooks_net::recv_parts(fd, &mut parts, 0) {
+            return errno_result(r) as ssize_t;
+        }
+    }
     read_call(fd, std::ptr::null(), || sys(libc::SYS_readv, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]))
 }
 

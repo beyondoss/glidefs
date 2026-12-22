@@ -2,14 +2,16 @@
 //! a scenario must repeat, event for event, under every seed, and different seeds must reach different interleavings (or nothing is explored);
 //! a run that must not go on must end with the verdict that says why; and each schedule must find the order bugs it is there to find.
 use simos::{Config, Proc, Schedule};
-use std::io::{ErrorKind, IoSlice, Write};
+use std::io::{ErrorKind, IoSlice, IoSliceMut, Write};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 const RANDOM: Schedule = Schedule::Random { one_in: 2 };
 const PCT: Schedule = Schedule::Pct { depth: 3 };
@@ -31,7 +33,8 @@ const SCENARIOS: &[Scenario] = scenarios![
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
     detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
     machine_facts: false,
-    tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true,
+    tcp_echo: true, tcp_large: true, tcp_refused: false, tcp_peer_killed: true, tcp_rebind: false,
+    unix_echo: true, unix_names: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -134,7 +137,8 @@ fn start(name: &str, seed: u64, schedule: Schedule, trace: &str) -> Output {
         Schedule::Pct { depth } => format!("pct:{depth}"),
     };
     let me = std::env::current_exe().expect("this program");
-    let o = Command::new(me).args(["--child", name, &seed.to_string(), &schedule, trace]).env("TMPDIR", &tmp).output().expect("spawn");
+    let mut command = Command::new(me);
+    let o = command.args(["--child", name, &seed.to_string(), &schedule, trace]).env("TMPDIR", &tmp).current_dir(&tmp).output().expect("spawn");
     std::fs::remove_dir_all(&tmp).expect("a run's directory goes");
     o
 }
@@ -1222,6 +1226,134 @@ fn tcp_peer_killed() -> String {
     std::thread::sleep(Duration::from_micros(simos::random() % 10_000));
     simos::kill(Proc(1));
     format!("{reads} {}", client.join())
+}
+
+/// A server restarts on its port, its connections still open when it dies.
+fn tcp_rebind() -> String {
+    echo_server(1);
+    node(2, || async {
+        let mut old = dial().await;
+        exchange(&mut old, b"one").await;
+        simos::kill(Proc(1));
+        echo_server(3);
+        exchange(&mut dial().await, b"two").await;
+    })
+    .join();
+    "rebound".into()
+}
+
+// --- Unix sockets ---
+
+const SOCK: &str = "api.sock";
+
+/// Run an echo server on [`SOCK`] in `proc`; returns once it listens.
+fn unix_server(proc: u32) {
+    let (up, listening) = std::sync::mpsc::channel();
+    node(proc, || async move {
+        let listener = UnixListener::bind(SOCK).unwrap();
+        up.send(()).unwrap();
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut read, mut write) = s.split();
+                tokio::io::copy(&mut read, &mut write).await.unwrap();
+            });
+        }
+    });
+    listening.recv().unwrap();
+}
+
+async fn hear(s: &mut UnixStream, said: &[u8]) {
+    s.write_all(said).await.unwrap();
+    let mut heard = vec![0; said.len()];
+    s.read_exact(&mut heard).await.unwrap();
+    assert_eq!(heard, said);
+}
+
+/// Echo over a path, through each call a stream is used by, and dialled as instd dials a VM's socket.
+fn unix_echo() -> String {
+    unix_server(1);
+    let took = node(2, || async {
+        let mut s = UnixStream::connect(SOCK).await.unwrap();
+        assert_eq!(s.peer_addr().unwrap().as_pathname(), Some(std::path::Path::new(SOCK)));
+        assert!(s.local_addr().unwrap().is_unnamed());
+        assert_eq!(s.peer_cred().unwrap().pid(), Some(100_001));
+        for i in 0..8 {
+            hear(&mut s, format!("message {i}").as_bytes()).await;
+        }
+        // `writev`, `readv` and `read(2)`, each of which may move a part.
+        let said = b"by vectors";
+        assert!(s.write_vectored(&[IoSlice::new(&said[..3]), IoSlice::new(&said[3..])]).await.unwrap() > 0);
+        s.readable().await.unwrap();
+        let (mut a, mut b) = ([0; 2], [0; 16]);
+        let n = loop {
+            match s.try_read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]) {
+                Ok(n) => break n,
+                Err(e) => assert_eq!(e.kind(), ErrorKind::WouldBlock),
+            }
+            s.readable().await.unwrap();
+        };
+        assert_eq!([&a[..], &b[..]].concat()[..n], said[..n]);
+        // The node's own descriptor, dialled through `/proc/self/fd` by a blocking connect.
+        let node = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_PATH).open(SOCK).unwrap();
+        let std = std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}", node.as_raw_fd())).unwrap();
+        std.set_nonblocking(true).unwrap();
+        let mut s = UnixStream::from_std(std).unwrap();
+        hear(&mut s, b"by descriptor").await;
+        s.write_all(b"x").await.unwrap();
+        s.readable().await.unwrap();
+        let mut one = [0u8; 1];
+        // SAFETY: a live byte of this thread's.
+        while unsafe { libc::read(s.as_raw_fd(), one.as_mut_ptr().cast(), 1) } != 1 {
+            tokio::time::sleep(Duration::from_micros(50)).await;
+        }
+        assert_eq!(&one, b"x");
+        simos::now()
+    })
+    .join();
+    format!("{took:?}")
+}
+
+/// What a path answers as it is bound, its listener killed, unlinked and bound again.
+fn unix_names() -> String {
+    let refused = |want: ErrorKind| async move { assert_eq!(UnixStream::connect(SOCK).await.unwrap_err().kind(), want) };
+    node(2, move || async move {
+        refused(ErrorKind::NotFound).await;
+        std::fs::write(SOCK, b"").unwrap();
+        refused(ErrorKind::ConnectionRefused).await;
+        std::fs::remove_file(SOCK).unwrap();
+    })
+    .join();
+    unix_server(1);
+    // Another machine's kernel has no listener there.
+    node(1001, move || refused(ErrorKind::ConnectionRefused)).join();
+    node(2, move || async move {
+        let mut s = UnixStream::connect(SOCK).await.unwrap();
+        hear(&mut s, b"one").await;
+        simos::kill(Proc(1));
+        assert_eq!(s.read(&mut [0; 8]).await.unwrap(), 0);
+        assert_eq!(s.write_all(b"two").await.unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert!(std::fs::metadata(SOCK).unwrap().file_type().is_socket());
+        refused(ErrorKind::ConnectionRefused).await;
+        assert_eq!(UnixListener::bind(SOCK).unwrap_err().kind(), ErrorKind::AddrInUse);
+    })
+    .join();
+    node(3, move || async move {
+        std::fs::remove_file(SOCK).unwrap();
+        let listener = UnixListener::bind(SOCK).unwrap();
+        // Bound aside and renamed over, as instd publishes its sockets.
+        std::fs::rename(SOCK, "moved.sock").unwrap();
+        refused(ErrorKind::NotFound).await;
+        let mut client = UnixStream::connect("moved.sock").await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        std::fs::remove_file("moved.sock").unwrap();
+        client.write_all(b"still up").await.unwrap();
+        let mut heard = [0; 8];
+        server.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"still up");
+    })
+    .join();
+    "names".into()
 }
 
 // --- order bugs ---

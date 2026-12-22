@@ -408,7 +408,13 @@ unsafe extern "C" fn write(fd: c_int, buf: *const c_void, len: size_t) -> ssize_
             _ => say(format_args!("write {fd} {len} {:x}", digest(b))),
         }
     });
-    hooks_net::refuse_socket(fd, "write");
+    if hooks_net::is_socket(fd) {
+        // SAFETY: the caller's buffer, as libc's contract.
+        let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) } };
+        if let Some(r) = hooks_net::send_parts(fd, &[bytes], 0) {
+            return errno_result(r) as ssize_t;
+        }
+    }
     // SAFETY: the caller's arguments, unchanged.
     if let Some(r) = unsafe { hooks_fs::write(fd, buf, len) } {
         return errno_result(r) as ssize_t;

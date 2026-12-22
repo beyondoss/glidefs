@@ -1,7 +1,7 @@
 //! A deterministic Linux for one process.
 //!
 //! Code under simulation is the production code, unmodified: it calls libc, and in a binary that links this crate libc's thread, futex, clock,
-//! entropy, file and loopback TCP functions are ours ([`hooks`], [`hooks_fs`], [`hooks_net`]). One thread runs at a time and a seed decides which ([`sched`]), so a run is a function of its seed.
+//! entropy, file and stream socket (loopback TCP, Unix) functions are ours ([`hooks`], [`hooks_fs`], [`hooks_net`]). One thread runs at a time and a seed decides which ([`sched`]), so a run is a function of its seed.
 //!
 //! What a seed explores: every order of threads at the points where they can be descheduled here (a hooked call). What it cannot: two threads
 //! interleaving between hooked calls (a race on bare atomics; loom's job).
