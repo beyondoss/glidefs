@@ -1,4 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+use crate::block::local_sync::{LocalSync, SyncOf};
 use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, recovered_phase, wal_open_verdict};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -57,6 +58,7 @@ impl WriteCache<Initializing> {
         // Open or create data file for positional I/O (pread/pwrite)
         let data_path = config.data_path();
         let data_file = super::inner::SyncFile::open(&data_path, true, config.device_size)?;
+        let local_sync = LocalSync::new(&config.device_name);
 
         // Load block states (or create fresh)
         let num_blocks = config.num_blocks();
@@ -186,7 +188,7 @@ impl WriteCache<Initializing> {
             // The kept entries are the ones recovery trusts (below a durable marker, or from a previous release's WAL, whose rule this is), and
             // their data is made durable now: the rewrite carries a marker over them, so a crash before the next checkpoint trusts them again.
             if let Some(kept_max) = wal_entries.iter().map(|e| e.sequence).max() {
-                data_file.sync_all()?;
+                data_file.sync_all(&local_sync, SyncOf::Data)?;
                 serialize_entry(&mut records, crate::block::wal::MARKER_BLOCK, kept_max + 1);
             }
             crate::block::wal::seal_records_without_witness(&mut records);
@@ -317,7 +319,7 @@ impl WriteCache<Initializing> {
             }
             drop(flushing_file);
             // The copied blocks are the only copy of data the guest was told is durable: sync them and the directory, then unlink.
-            super::inner::finish_copy_back(&plan, &data_file, &config.cache_dir, &flushing_path)?;
+            super::inner::finish_copy_back(&plan, &data_file, &config.cache_dir, &flushing_path, &local_sync)?;
             info!(
                 recovered_blocks = recovered,
                 skipped_blocks = skipped,
@@ -366,6 +368,7 @@ impl WriteCache<Initializing> {
         // "newest wins" semantics for forks.
 
         let inner = Arc::new(CacheInner {
+            local_sync,
             config,
             // Default codec: zstd-1, or GLIDEFS_COMPRESSION_LEVEL if set. bless
             // overrides to a high level via WriteCache::set_compression_level.
@@ -564,6 +567,7 @@ impl WriteCache<Initializing> {
             Err(e) => return Err(CacheError::Io(e)),
         }
 
+        let local_sync = LocalSync::new(&config.device_name);
         let data_file =
             super::inner::SyncFile::open(&config.data_path(), true, config.device_size)?;
         let num_blocks = config.num_blocks();
@@ -576,6 +580,7 @@ impl WriteCache<Initializing> {
         let rotation_file = Self::open_rotation_file(&config)?;
 
         let inner = Arc::new(CacheInner {
+            local_sync,
             config,
             // Default codec: zstd-1, or GLIDEFS_COMPRESSION_LEVEL if set. bless
             // overrides to a high level via WriteCache::set_compression_level.
