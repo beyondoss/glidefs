@@ -10,11 +10,15 @@ const SEEDS: Range<u64> = 0..24;
 
 /// A process holds one simulation, so each story gets one of its own: this test binary again, told which seed to run. What each seed answered.
 fn story<F: Future<Output = String>>(test: &str, seeds: Range<u64>, f: impl FnOnce(Arc<Cloud>) -> F) -> Vec<String> {
+    story_on(Heads::Dynamo, test, seeds, f)
+}
+
+fn story_on<F: Future<Output = String>>(heads: Heads, test: &str, seeds: Range<u64>, f: impl FnOnce(Arc<Cloud>) -> F) -> Vec<String> {
     if let Ok(seed) = std::env::var("SIM_STORY_SEED") {
         let seed = seed.parse().expect("a seed");
         let (out, _) = simos::run(simos::Config { seed, schedule: simos::Schedule::Random { one_in: 2 }, trace: None, limit: Duration::from_secs(24 * 3600) }, || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
-            rt.block_on(f(Cloud::new(seed)))
+            rt.block_on(f(Cloud::new(seed, heads)))
         });
         println!("\nOUT {out}");
         std::process::exit(0);
@@ -95,7 +99,7 @@ fn racing_head_writes_have_one_winner_and_either_may_be_it() {
 fn what_a_killed_sender_sent_may_still_land() {
     let got = story("what_a_killed_sender_sent_may_still_land", SEEDS, async |cloud| {
         let link = cloud.link(0);
-        link.set(Some(LinkFault::Slow { ms: 1_000 }));
+        link.set(Store::Both, Some(LinkFault::Slow { ms: 1_000 }));
         let sender = link.clone();
         simos::spawn_in(Proc(7), move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
@@ -118,7 +122,7 @@ fn down_loses_requests_until_healed() {
     story("down_loses_requests_until_healed", 0..1, async |cloud| {
         let link = cloud.link(0);
         let heads = link.metastore().await;
-        link.set(Some(LinkFault::Down));
+        link.set(Store::Both, Some(LinkFault::Down));
         let sent = simos::now();
         assert!(matches!(heads.create("h/k", "v".into()).await, Err(Failure::Ambiguous(_))));
         assert!(simos::now() - sent >= HEAD_WRITE_TIMEOUT, "only the timeout ends the wait");
@@ -129,18 +133,114 @@ fn down_loses_requests_until_healed() {
     });
 }
 
+/// A failed request applies nothing, and reads two ways: one GlideFS may retry, and a refusal it may not (credentials that stop being good).
 #[test]
 fn errors_apply_nothing() {
-    story("errors_apply_nothing", 0..4, async |cloud| {
+    let got = story("errors_apply_nothing", SEEDS, async |cloud| {
         let link = cloud.link(0);
         let (heads, objects) = (link.metastore().await, link.objects());
-        link.set(Some(LinkFault::Errors { one_in: 1 }));
-        assert!(matches!(heads.create("h/k", "v".into()).await, Err(Failure::Ambiguous(_))));
-        assert!(matches!(create(&objects, "k", "v").await, Err(Error::Generic { .. })), "object_store gives up after its retries");
+        link.set(Store::Both, Some(LinkFault::Errors { one_in: 1 }));
+        let head = match heads.create("h/k", "v".into()).await {
+            Err(Failure::Ambiguous(_)) => "head ambiguous",
+            Err(Failure::Refused(_)) => "head refused",
+            other => panic!("{other:?}"),
+        };
+        let object = match create(&objects, "k", "v").await {
+            Err(Error::Generic { .. }) => "object gave up",
+            Err(Error::PermissionDenied { .. }) => "object refused",
+            other => panic!("{other:?}"),
+        };
         let (truth, table) = cloud.truth();
         assert_eq!((read(&truth, "k").await, table.get("h/k").await.unwrap()), (None, None));
+        format!("{head},{object}")
+    });
+    let words: BTreeSet<String> = got.iter().flat_map(|o| o.split(',')).map(ToString::to_string).collect();
+    assert_eq!(words, set(&["head ambiguous", "head refused", "object gave up", "object refused"]));
+}
+
+/// A fault on one side leaves the other working: with DynamoDB two services, with S3 heads two sets of keys.
+fn one_side_at_a_time(cloud: Arc<Cloud>) -> impl Future<Output = String> {
+    async move {
+        let link = cloud.link(0);
+        let (heads, objects) = (link.metastore().await, link.objects());
+        link.set(Store::Heads, Some(LinkFault::Errors { one_in: 1 }));
+        assert!(heads.create("h/a", "v".into()).await.is_err(), "the heads fail");
+        create(&objects, "a", "v").await.expect("the objects work");
+        link.set(Store::Heads, None);
+        link.set(Store::Objects, Some(LinkFault::Errors { one_in: 1 }));
+        assert!(create(&objects, "b", "v").await.is_err(), "the objects fail");
+        assert!(matches!(heads.create("h/b", "v".into()).await, Ok(Created::Created(_))), "the heads work");
+        "ok".into()
+    }
+}
+
+#[test]
+fn dynamo_heads_fail_apart_from_objects() {
+    story_on(Heads::Dynamo, "dynamo_heads_fail_apart_from_objects", 0..4, one_side_at_a_time);
+}
+
+#[test]
+fn s3_heads_fail_apart_from_objects() {
+    story_on(Heads::S3, "s3_heads_fail_apart_from_objects", 0..4, one_side_at_a_time);
+}
+
+/// S3 heads are objects under the storage URL's `metastore/`.
+#[test]
+fn s3_heads_are_keys_of_the_bucket() {
+    story_on(Heads::S3, "s3_heads_are_keys_of_the_bucket", 0..1, async |cloud| {
+        let heads = cloud.link(0).metastore().await;
+        heads.create("h/k", "v".into()).await.unwrap();
+        assert_eq!(read(&cloud.truth().0, "sim/metastore/h/k").await.as_deref(), Some(b"v".as_slice()));
         "ok".into()
     });
+}
+
+/// A body cut short is asked for again from where it ended; a reader gets the bytes or an error, never fewer bytes.
+#[test]
+fn a_cut_body_is_asked_for_again_or_is_an_error() {
+    let got = story("a_cut_body_is_asked_for_again_or_is_an_error", SEEDS, async |cloud| {
+        let link = cloud.link(0);
+        let (heads, objects) = (link.metastore().await, link.objects());
+        create(&objects, "k", "0123456789").await.unwrap();
+        heads.create("h/k", "v".into()).await.unwrap();
+        link.set(Store::Both, Some(LinkFault::Damaged { one_in: 2 }));
+        let head = match heads.get("h/k").await {
+            Ok(Some(v)) if v.value == "v" => "head whole",
+            Err(Failure::Ambiguous(_)) => "head error",
+            other => panic!("a damaged DynamoDB reply was believed: {other:?}"),
+        };
+        let listed = match objects.list(Some(&path("sim"))).try_collect::<Vec<_>>().await {
+            Ok(_) => "list whole",
+            Err(_) => "list error",
+        };
+        format!("{head},{listed}")
+    });
+    let words: BTreeSet<String> = got.iter().flat_map(|o| o.split(',')).map(ToString::to_string).collect();
+    assert_eq!(words, set(&["head whole", "head error", "list whole", "list error"]));
+}
+
+/// What the real client does with a damaged object: it asks again for what a short body lacks, and hands a flipped bit to its caller.
+#[test]
+fn a_damaged_object_is_whole_an_error_or_one_bit_off() {
+    let got = story("a_damaged_object_is_whole_an_error_or_one_bit_off", SEEDS, async |cloud| {
+        let link = cloud.link(0);
+        let objects = link.objects();
+        create(&objects, "k", "0123456789").await.unwrap();
+        link.set(Store::Objects, Some(LinkFault::Damaged { one_in: 2 }));
+        let first = objects.get(&path("k")).await.expect("headers arrive whole");
+        match first.bytes().await {
+            Ok(b) if b == "0123456789" => "whole",
+            Ok(b) => {
+                let bits: u32 = b.iter().zip(b"0123456789").map(|(a, b)| (a ^ b).count_ones()).sum();
+                assert_eq!((b.len(), bits), (10, 1), "{b:?}");
+                "flipped"
+            }
+            Err(_) => "error",
+        }
+        .into()
+    });
+    let got = distinct(got);
+    assert!(got.contains("flipped") && got.contains("whole"), "{got:?}");
 }
 
 /// The write lands. `object_store` resends after a 500 and is refused by its own object; after silence it does not resend a conditional write.
@@ -149,7 +249,7 @@ fn a_lost_reply_leaves_the_write_applied() {
     let got = story("a_lost_reply_leaves_the_write_applied", SEEDS, async |cloud| {
         let link = cloud.link(0);
         let (heads, objects) = (link.metastore().await, link.objects());
-        link.set(Some(LinkFault::LostReplies { one_in: 1 }));
+        link.set(Store::Both, Some(LinkFault::LostReplies { one_in: 1 }));
         assert!(matches!(heads.create("h/k", "v".into()).await, Err(Failure::Ambiguous(_))));
         // The link heals once the write has landed, so only the reply to that first attempt is lost.
         let healed = async {
@@ -178,7 +278,7 @@ fn a_slow_link_delays_and_answers() {
     story("a_slow_link_delays_and_answers", 0..1, async |cloud| {
         let link = cloud.link(0);
         let heads = link.metastore().await;
-        link.set(Some(LinkFault::Slow { ms: 8_000 }));
+        link.set(Store::Both, Some(LinkFault::Slow { ms: 8_000 }));
         let sent = simos::now();
         assert_eq!(heads.get("h/k").await.unwrap(), None);
         assert!(simos::now() - sent >= Duration::from_secs(8));
@@ -187,9 +287,8 @@ fn a_slow_link_delays_and_answers() {
 }
 
 /// The clauses of the store contract (`glidefs/tests/store_contract/spec.rs`), one call after another, through the production DynamoDB store.
-#[test]
-fn the_metadata_store_keeps_its_contract() {
-    story("the_metadata_store_keeps_its_contract", 0..2, async |cloud| {
+fn keeps_the_contract(cloud: Arc<Cloud>) -> impl Future<Output = String> {
+    async move {
         let heads = cloud.link(0).metastore().await;
         let get = async |k: &str| heads.get(k).await.unwrap().map(|v| (v.value, v.etag));
         // C1
@@ -216,14 +315,29 @@ fn the_metadata_store_keeps_its_contract() {
         assert_eq!(get("h/k").await, None);
         // C15: the same bytes again are another incarnation
         let Ok(Created::Created(e3)) = heads.create("h/k", "v2".into()).await else { panic!("a create") };
-        assert_eq!(heads.put_if("h/k", &e2, "x".into()).await, Ok(Cas::Precondition));
-        assert_ne!(e3, e2);
-        // C13
-        // (an item is at most 400 KB, key and attributes included)
-        let big = bytes::Bytes::from(vec![0; 400 << 10]);
+        // S3's ETag names content, so there the stale version lands (ABA): GlideFS's heads never write the same bytes twice.
+        match cloud.heads() {
+            Heads::Dynamo => {
+                assert_eq!(heads.put_if("h/k", &e2, "x".into()).await, Ok(Cas::Precondition));
+                assert_ne!(e3, e2);
+            }
+            Heads::S3 => assert_eq!(e3, e2),
+        }
+        // C13 (a DynamoDB item is at most 400 KB, key and attributes included)
+        let big = bytes::Bytes::from(vec![0; heads.max_value_bytes() + 4096]);
         assert!(matches!(heads.create("h/big", big).await, Err(Failure::Refused(_))));
         "ok".into()
-    });
+    }
+}
+
+#[test]
+fn the_dynamo_store_keeps_its_contract() {
+    story_on(Heads::Dynamo, "the_dynamo_store_keeps_its_contract", 0..2, keeps_the_contract);
+}
+
+#[test]
+fn the_s3_store_keeps_its_contract() {
+    story_on(Heads::S3, "the_s3_store_keeps_its_contract", 0..2, keeps_the_contract);
 }
 
 #[test]

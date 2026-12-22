@@ -579,6 +579,8 @@ fn kill_every_wait() -> String {
             loop {
                 let c = Arc::clone(&c);
                 std::thread::spawn(move || beat(&c)).join().unwrap();
+                // A real thread each time: without a pause this one scenario takes longer than all the others together.
+                std::thread::sleep(Duration::from_micros(20));
             }
         }));
         // joins a sibling

@@ -1,11 +1,12 @@
-//! S3 and DynamoDB: one bucket, one table, and between them and each node a network that takes its time.
+//! S3 and DynamoDB: one bucket, one table, and between them and each node a network that takes its time. The heads are in the table or, as S3
+//! Standard keeps them, under the bucket's `metastore/` prefix.
 //!
 //! A request has three moments, each its own virtual time: it is sent, it lands (its condition is checked and its effect applied in one step) and
 //! it is answered. So two nodes' requests land in any order. A landing runs on the cloud's own thread, never the sender's, so what a sender gave up
 //! on, or was killed after sending, still lands: the production metadata store's contract, clause C10 (`glidefs/tests/store_contract/spec.rs`).
 //!
 //! Everything above the wire is production code: `object_store`'s S3 client with its retries, GlideFS's `S3CreateOnly` and `S3Delete`, and the
-//! `DdbMetaStore` with its pairing and startup probe. Each bound on an answer is the one `cli/server.rs` gives that client.
+//! `DdbMetaStore` with its pairing or the `ObjectMetaStore` of S3 heads, each with the startup probe. Each bound on an answer is the one `cli/server.rs` gives that client.
 mod s3;
 #[cfg(test)]
 mod tests;
@@ -15,16 +16,17 @@ mod tests;
 #[allow(dead_code)]
 mod mem_ddb;
 
-use crate::plan::LinkFault;
+use crate::plan::{Heads, LinkFault, Store};
 use async_trait::async_trait;
 use glidefs::config::StorageConfig;
 use glidefs::metastore::dynamo::{DdbApi, DdbMetaStore};
 use glidefs::metastore::objects::ObjectMetaStore;
 use glidefs::metastore::{CondDelete, HEAD_WRITE_TIMEOUT, MetaStore, probe};
 use glidefs::parse_object_store::{S3CreateOnly, S3Delete};
-use http_body_util::BodyExt;
 use mem_ddb::MemDdb;
 use object_store::aws::{AmazonS3, AmazonS3Builder};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::body::{Bytes, Frame};
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpResponseBody, HttpService};
 use object_store::path::Path;
 use object_store::{ClientOptions, ObjectStore, RetryConfig};
@@ -46,7 +48,16 @@ const REGION: &str = "us-west-2";
 const TABLE: &str = "glidefs-meta";
 const POOL: &str = "sim";
 
+/// What a fault can hit apart from the rest: the heads, and everything else. With DynamoDB heads these are two services; with S3 heads, two sets
+/// of keys on one.
+#[derive(Clone, Copy)]
+enum Side {
+    Objects,
+    Heads,
+}
+
 pub struct Cloud {
+    heads: Heads,
     runtime: tokio::runtime::Handle,
     bucket: Mutex<s3::Bucket>,
     table: MemDdb,
@@ -65,7 +76,10 @@ struct Net {
 
 #[derive(Clone, Copy, Default)]
 struct Line {
-    fault: Option<LinkFault>,
+    /// By [`Side`].
+    faults: [Option<LinkFault>; 2],
+    /// By [`Side`]: an error fault that is the credentials having stopped being good, so every request is refused until it ends.
+    denied: [bool; 2],
     /// How often the process at this end has died.
     deaths: u32,
 }
@@ -77,6 +91,8 @@ enum Fate {
     Lands,
     /// It lands and takes effect, and the sender is not told so.
     ReplyLost,
+    /// It lands, and the reply's body does not arrive as it left.
+    Damaged,
 }
 
 impl Net {
@@ -99,8 +115,8 @@ pub struct Link {
 }
 
 impl Cloud {
-    /// An empty bucket and a paired table. Call inside a simulation, from the world.
-    pub fn new(seed: u64) -> Arc<Cloud> {
+    /// An empty bucket and, for DynamoDB heads, a paired table. Call inside a simulation, from the world.
+    pub fn new(seed: u64, heads: Heads) -> Arc<Cloud> {
         let (up, ready) = mpsc::channel();
         simos::spawn_in(Proc::WORLD, move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
@@ -108,11 +124,15 @@ impl Cloud {
             rt.block_on(std::future::pending::<()>());
         });
         let cloud = Arc::new(Cloud {
+            heads,
             runtime: ready.recv().expect("the cloud came up"),
             bucket: Mutex::default(),
             table: MemDdb::clean(seed),
             net: Mutex::new(Net { rng: Rng::new(seed ^ 0x636c_6f75_64), lines: BTreeMap::new() }),
         });
+        if heads == Heads::S3 {
+            return cloud;
+        }
         // `glidefs metastore pair`, the operator's one act before any daemon starts.
         let store = Link { cloud: Arc::clone(&cloud), who: None }.ddb();
         let (up, paired) = mpsc::channel();
@@ -121,32 +141,42 @@ impl Cloud {
         cloud
     }
 
+    pub fn heads(&self) -> Heads {
+        self.heads
+    }
+
     pub fn link(self: &Arc<Self>, who: LinkId) -> Link {
         Link { cloud: Arc::clone(self), who: Some(who) }
     }
 
     /// Every link works again.
     pub fn heal(&self) {
-        lock(&self.net).lines.values_mut().for_each(|l| l.fault = None);
+        lock(&self.net).lines.values_mut().for_each(|l| (l.faults, l.denied) = ([None; 2], [false; 2]));
     }
 
     /// What is stored, with no latency and no faults: for fsck and settle only.
     pub fn truth(self: &Arc<Self>) -> (Arc<dyn ObjectStore>, Arc<dyn MetaStore>) {
         let link = Link { cloud: Arc::clone(self), who: None };
-        (link.objects(), Arc::new(link.ddb()))
+        let heads: Arc<dyn MetaStore> = match self.heads {
+            Heads::S3 => Arc::new(link.s3_meta()),
+            Heads::Dynamo => Arc::new(link.ddb()),
+        };
+        (link.objects(), heads)
     }
 
     fn line(&self, who: LinkId) -> Line {
         lock(&self.net).lines.get(&who).copied().unwrap_or_default()
     }
 
-    /// Carry one request: `land` runs on the cloud's thread when the request gets there, told what the bucket had seen when it was sent.
+    /// Carry one request: `land` runs on the cloud's thread when the request gets there, told what the bucket had seen when it was sent. `failed`
+    /// is the store's error answer (`true`: its refusal of the sender's credentials), `damaged` what a reply becomes on a bad path.
     /// `None`: no answer within `bound`, which says nothing about whether it landed, or still will.
     async fn carry<T, F>(
         self: &Arc<Self>,
-        who: Option<LinkId>,
+        (who, side): (Option<LinkId>, Side),
         bound: Duration,
-        failed: impl FnOnce(bool) -> T + Send + 'static,
+        failed: impl FnOnce(&mut Rng, bool) -> T + Send + 'static,
+        damaged: impl FnOnce(&mut Rng, T) -> T + Send + 'static,
         land: impl FnOnce(Arc<Cloud>, u64) -> F + Send + 'static,
     ) -> Option<T>
     where
@@ -162,36 +192,42 @@ impl Cloud {
         self.runtime.spawn(async move {
             let sent = lock(&cloud.bucket).seq();
             let from = cloud.line(who);
-            let slow = match from.fault {
+            let slow = match from.faults[side as usize] {
                 Some(LinkFault::Slow { ms }) => Duration::from_millis(ms.into()),
                 _ => Duration::ZERO,
             };
             let out = slow + lock(&cloud.net).delay();
             tokio::time::sleep(out).await;
             let at = cloud.line(who);
-            // Which of the two ways a failure reads (`kind`), and whether a lost reply is silence or an error.
-            let (fate, kind, silent) = {
+            // Whether a lost reply is silence or an error.
+            let denied = at.denied[side as usize];
+            let (fate, silent) = {
                 let mut net = lock(&cloud.net);
-                let fate = match at.fault {
+                let fate = match at.faults[side as usize] {
                     // A process that died may not have got the request out of its buffers.
                     _ if at.deaths != from.deaths && net.one_in(2) => Fate::Lost,
                     Some(LinkFault::Down) => Fate::Lost,
-                    Some(LinkFault::Errors { one_in }) if net.one_in(one_in.into()) => Fate::Refused,
+                    Some(LinkFault::Errors { one_in }) if denied || net.one_in(one_in.into()) => Fate::Refused,
                     Some(LinkFault::LostReplies { one_in }) if net.one_in(one_in.into()) => Fate::ReplyLost,
+                    Some(LinkFault::Damaged { one_in }) if net.one_in(one_in.into()) => Fate::Damaged,
                     _ => Fate::Lands,
                 };
-                (fate, net.one_in(2), net.one_in(2))
+                (fate, net.one_in(2))
             };
             let answer = match fate {
                 Fate::Lost => return,
-                Fate::Refused => failed(kind),
+                Fate::Refused => failed(&mut lock(&cloud.net).rng, denied),
                 Fate::Lands => land(Arc::clone(&cloud), sent).await,
+                Fate::Damaged => {
+                    let answer = land(Arc::clone(&cloud), sent).await;
+                    damaged(&mut lock(&cloud.net).rng, answer)
+                }
                 Fate::ReplyLost => {
                     land(Arc::clone(&cloud), sent).await;
                     if silent {
                         return;
                     }
-                    failed(kind)
+                    failed(&mut lock(&cloud.net).rng, false)
                 }
             };
             let back = lock(&cloud.net).delay();
@@ -216,9 +252,17 @@ fn request_timeout() -> Duration {
 }
 
 impl Link {
-    pub fn set(&self, fault: Option<LinkFault>) {
+    pub fn set(&self, store: Store, fault: Option<LinkFault>) {
         let who = self.who.expect("the truth has no faults");
-        lock(&self.cloud.net).lines.entry(who).or_default().fault = fault;
+        let mut net = lock(&self.cloud.net);
+        // Of the error faults, one in three is credentials: an expiry outlasts every retry, a server's 500s do not.
+        let denied = matches!(fault, Some(LinkFault::Errors { .. })) && net.one_in(3);
+        let line = net.lines.entry(who).or_default();
+        for (side, apart) in [(Side::Objects, Store::Heads), (Side::Heads, Store::Objects)] {
+            if store != apart {
+                (line.faults[side as usize], line.denied[side as usize]) = (fault, denied);
+            }
+        }
     }
 
     /// The process at this end was killed: each request it has in flight may or may not have left, and one that has may land later.
@@ -261,24 +305,53 @@ impl Link {
         self.delete(request_timeout())
     }
 
-    /// The DynamoDB backend as `metastore::open` builds it, with the S3 side of its pairing as `ObjectMetaStore::s3` builds that.
-    fn ddb(&self) -> DdbMetaStore {
+    /// S3 Standard's metadata store as `ObjectMetaStore::s3` builds it (the daemon's default, and the S3 side of a DynamoDB table's pairing): head
+    /// writes are one bounded attempt, reads keep the client's retries.
+    fn s3_meta(&self) -> ObjectMetaStore {
         let once = RetryConfig { max_retries: 0, ..RetryConfig::default() };
         let base = Path::from(format!("{DB_PATH}/metastore"));
-        let sentinel = ObjectMetaStore::new(self.store(HEAD_WRITE_TIMEOUT, once), self.delete(HEAD_WRITE_TIMEOUT), base)
-            .with_reader(self.store(request_timeout(), RetryConfig::default()));
-        // `HttpApi::new` bounds every DynamoDB request as a head write, reads too.
-        let api = Arc::new(Table { link: self.clone(), bound: HEAD_WRITE_TIMEOUT });
-        DdbMetaStore::with_api(api, TABLE, POOL, Arc::new(sentinel))
+        ObjectMetaStore::new(self.store(HEAD_WRITE_TIMEOUT, once), self.delete(HEAD_WRITE_TIMEOUT), base)
+            .with_reader(self.store(request_timeout(), RetryConfig::default()))
     }
 
-    /// The metadata store as the daemon opens it: connected, paired and probed, waiting out a store that does not answer.
+    /// The DynamoDB backend as `metastore::open` builds it.
+    fn ddb(&self) -> DdbMetaStore {
+        // `HttpApi::new` bounds every DynamoDB request as a head write, reads too.
+        let api = Arc::new(Table { link: self.clone(), bound: HEAD_WRITE_TIMEOUT });
+        DdbMetaStore::with_api(api, TABLE, POOL, Arc::new(self.s3_meta()))
+    }
+
+    /// The metadata store as the daemon opens it: connected, paired and probed, waiting out a store that does not answer. A daemon whose store
+    /// refuses it (credentials that expired) exits, and systemd starts it again.
     pub async fn metastore(&self) -> Arc<dyn MetaStore> {
-        let store = self.ddb();
         let (first, max) = (Duration::from_secs(1), Duration::from_secs(30));
-        store.connect(first, max).await.expect("the daemon accepts the table");
-        probe::startup(&store, ".glidefs_probe", first, max).await.expect("the daemon accepts the store");
-        Arc::new(store)
+        loop {
+            let opened: Result<Arc<dyn MetaStore>, Box<dyn std::error::Error + Send + Sync>> = async {
+                let store: Arc<dyn MetaStore> = match self.cloud.heads {
+                    Heads::S3 => Arc::new(self.s3_meta()),
+                    Heads::Dynamo => {
+                        let store = self.ddb();
+                        store.connect(first, max).await?;
+                        Arc::new(store)
+                    }
+                };
+                probe::startup(store.as_ref(), ".glidefs_probe", first, max).await?;
+                Ok(store)
+            }
+            .await;
+            if let Ok(store) = opened {
+                return store;
+            }
+            tokio::time::sleep(first).await;
+        }
+    }
+
+    /// Which side of this link a request for the bucket is on.
+    fn side(&self, r: &s3::Request) -> Side {
+        // A LIST names its keys by prefix.
+        let key = if r.key.is_empty() { r.query.get("prefix").map_or("", String::as_str) } else { &r.key };
+        let head = key.strip_prefix(DB_PATH).is_some_and(|k| k.starts_with("/metastore/"));
+        if self.cloud.heads == Heads::S3 && head { Side::Heads } else { Side::Objects }
     }
 }
 
@@ -333,23 +406,54 @@ impl HttpService for Wire {
             headers: parts.headers,
             body: body.collect().await?.to_bytes().to_vec(),
         };
-        // S3 answers a failure it did not apply with 500 InternalError or 503 SlowDown.
-        let failed = |kind| if kind { s3::error(500, "InternalError") } else { s3::error(503, "SlowDown") };
+        // S3 answers a failure it did not apply with 500 InternalError or 503 SlowDown, which `object_store` retries, and credentials that stopped
+        // being good with 403 AccessDenied, which it reports as `PermissionDenied` and GlideFS reads as a refusal no retry fixes. A lost reply is
+        // never a 403. A bucket that answers 404 `NoSuchBucket` for a while and comes back is not a thing S3 does, and `object_store` could not
+        // tell it from an absent key.
+        let failed = |rng: &mut Rng, denied| {
+            let (status, code) = if denied { (403, "AccessDenied") } else { [(500, "InternalError"), (503, "SlowDown")][rng.below(2)] };
+            (s3::error(status, code), None)
+        };
+        // A body ends early when the connection closes before `Content-Length`, which hyper reports and `object_store` answers by asking for the
+        // rest. A flipped bit reaches GlideFS as sent: TLS would refuse one made on the wire, but `object_store` checks no checksum, so one made
+        // by an `http://` endpoint's path, or before the bytes were encrypted, is handed over. Only an object's own bytes are flipped.
+        let object = request.method == hyper::http::Method::GET && !request.key.is_empty();
+        let damaged = move |rng: &mut Rng, (mut r, _): (s3::Response, Option<usize>)| {
+            if r.body.is_empty() {
+                return (r, None);
+            }
+            if object && r.status < 300 && rng.below(2) == 0 {
+                let bit = rng.below(r.body.len() * 8);
+                r.body[bit / 8] ^= 1 << (bit % 8);
+                return (r, None);
+            }
+            let cut = rng.below(r.body.len());
+            (r, Some(cut))
+        };
+        let to = (self.link.who, self.link.side(&request));
         let land = |cloud: Arc<Cloud>, sent| async move {
             // The cloud's clock: `last_modified` is S3's, never a node's, and to the second as the HTTP date carries it.
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).expect("after 1970").as_secs();
             let now = chrono::DateTime::from_timestamp(now as i64, 0).expect("a date");
             let conflict = lock(&cloud.net).one_in(2);
-            lock(&cloud.bucket).apply(&request, sent, now, conflict)
+            (lock(&cloud.bucket).apply(&request, sent, now, conflict), None)
         };
-        let Some(r) = self.link.cloud.carry(self.link.who, self.bound, failed, land).await else {
+        let Some((r, cut)) = self.link.cloud.carry(to, self.bound, failed, damaged, land).await else {
             return Err(HttpError::new(HttpErrorKind::Timeout, std::io::Error::from(std::io::ErrorKind::TimedOut)));
         };
         let mut response = hyper::http::Response::builder().status(r.status);
         for (name, value) in r.headers {
             response = response.header(name, value);
         }
-        Ok(response.body(HttpResponseBody::from(r.body)).expect("a response"))
+        let body = match cut {
+            None => HttpResponseBody::from(r.body),
+            Some(at) => {
+                let closed = HttpError::new(HttpErrorKind::Interrupted, std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                let frames = [Ok(Frame::data(Bytes::from(r.body).slice(..at))), Err(closed)];
+                HttpResponseBody::new(StreamBody::new(futures::stream::iter(frames)))
+            }
+        };
+        Ok(response.body(body).expect("a response"))
     }
 }
 
@@ -362,13 +466,18 @@ struct Table {
 #[async_trait]
 impl DdbApi for Table {
     async fn call(&self, target: &str, body: Value) -> Result<(u16, Value), String> {
-        // A failure that did not apply: a throttle is a 400, a server error a 500.
-        let failed = |kind| {
-            let (status, kind) = if kind { (500, "InternalServerError") } else { (400, "ThrottlingException") };
+        // A throttle is a 400, a server error a 500, and credentials that stopped being good a 400 `AccessDeniedException`, which GlideFS refuses
+        // without a retry (`dynamo.rs`, `refused`).
+        let failed = |rng: &mut Rng, denied| {
+            let errors = [(500, "InternalServerError"), (400, "ThrottlingException")];
+            let (status, kind) = if denied { (400, "AccessDeniedException") } else { errors[rng.below(2)] };
             Ok((status, json!({ "__type": kind })))
         };
+        // DynamoDB is only reached over TLS (`HttpApi::new`), so a damaged reply never parses: the read of the body fails.
+        let damaged = |_: &mut Rng, _| Err("connection closed before message completed".to_string());
         let target = target.to_string();
         let land = |cloud: Arc<Cloud>, _| async move { cloud.table.call(&target, body).await };
-        self.link.cloud.carry(self.link.who, self.bound, failed, land).await.unwrap_or_else(|| Err("no answer within the request timeout".into()))
+        let to = (self.link.who, Side::Heads);
+        self.link.cloud.carry(to, self.bound, failed, damaged, land).await.unwrap_or_else(|| Err("no answer within the request timeout".into()))
     }
 }
