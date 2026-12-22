@@ -330,7 +330,10 @@ fn control_text(op: Control) -> String {
         Control::Purge => "purge".into(),
         Control::GiveUp => "the caller gives up".into(),
         Control::Hold { nth } => format!("the network keeps a request ({nth} go first)"),
-        Control::Deliver { back } => format!("the network delivers a request again ({back} back)"),
+        Control::Deliver { back, with_next } => {
+            let when = if with_next { " with the next one" } else { "" };
+            format!("the network delivers a request again ({back} back){when}")
+        }
     }
 }
 
@@ -343,7 +346,10 @@ fn fault_text(fault: Fault, nodes: NodeId) -> String {
     match fault {
         Fault::Kill { node, down_ms } => format!("kill {}, down {down_ms} ms", party(node, nodes)),
         Fault::PowerLoss { node, down_ms } => format!("power loss on node{node}, down {down_ms} ms"),
-        Fault::LoseDisk { node, down_ms } => format!("node{node} is replaced with an empty disk, down {down_ms} ms"),
+        Fault::LoseDisk { node, down_ms, keeps_holder } => {
+            let name = if keeps_holder { ", under the name it had" } else { "" };
+            format!("node{node} is replaced with an empty disk{name}, down {down_ms} ms")
+        }
         Fault::Stall { node, for_ms } => format!("stall node{node} for {for_ms} ms"),
         Fault::Handoff { node } => format!("hand off to a new daemon on node{node}"),
         Fault::Stop { node } => format!("SIGTERM to node{node}"),

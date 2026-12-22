@@ -87,7 +87,7 @@ fn refused(calls: &Calls, request: Request, code: &str) -> bool {
 
 /// A second caller that knows what `of` knows, to do to GlideFS what `of` has not heard about.
 fn rival(of: &Control) -> Control {
-    Control { state: Mutex::new(of.state().clone()), lose: Mutex::default() }
+    Control { state: Mutex::new(of.state().clone()), flying: Mutex::default(), lose: Mutex::default() }
 }
 
 fn lose(control: &Control, requests: &[Request]) {
@@ -319,7 +319,7 @@ fn a_cut_the_network_kept_arrives_after_its_tag_closed() {
         assert_eq!(calls, [(Snapshot, Some(Answer::TimedOut))]);
         // The caller pays what it owes, then the cut arrives.
         assert_eq!(s.ok(c, 0, Op::Drain), [CloseOwner, ListOwned, ListOwned, Drain]);
-        let calls = delivered(s, c, 0, Op::Deliver { back: 0 });
+        let calls = delivered(s, c, 0, Op::Deliver { back: 0, with_next: false });
         assert!(calls.len() == 1 && refused(&calls, Snapshot, "owner_closed"), "{calls:?}");
         crate::check::judge(&s.world.history.events()).expect("no promise is broken");
     });
@@ -333,16 +333,16 @@ fn a_request_arrives_a_second_time_and_after_later_ones() {
         s.ok(c, 0, Op::Detach);
         s.ok(c, 0, Op::Attach { on: 0 });
         // The attach again, at once: the same placement.
-        let calls = delivered(s, c, 0, Op::Deliver { back: 0 });
+        let calls = delivered(s, c, 0, Op::Deliver { back: 0, with_next: false });
         assert_eq!(calls, [(Attach, Some(Answer::Ok))]);
         // And again after the volume moved on: the fence refuses it.
         s.ok(c, 0, Op::Detach);
         s.ok(c, 0, Op::Attach { on: 1 });
         // Behind: that attach, then the detach's drain, tag and delete.
-        let calls = delivered(s, c, 0, Op::Deliver { back: 4 });
+        let calls = delivered(s, c, 0, Op::Deliver { back: 4, with_next: false });
         // The writer mark is looked at before the token (`block/router.rs`, `attach_go_on`), so it names that.
         assert!(refused(&calls, Attach, "cache_lost") || refused(&calls, Attach, "fenced"), "{calls:?}");
-        assert!(delivered(s, c, 1, Op::Deliver { back: 0 }).is_empty(), "nothing was ever sent of it");
+        assert!(delivered(s, c, 1, Op::Deliver { back: 0, with_next: false }).is_empty(), "nothing was ever sent of it");
         crate::check::judge(&s.world.history.events()).expect("no promise is broken");
     });
 }
@@ -389,5 +389,24 @@ fn a_restarted_instd_finishes_a_failed_detach_and_a_failed_abort_is_asked_again(
         lose(c, &[Snapshot, Purge]);
         s.run(c, 2, Op::Create { on: 0 });
         assert_eq!(s.ok(c, 2, Op::Drain), [Purge]);
+    });
+}
+
+#[test]
+fn a_delivery_goes_out_beside_the_next_request() {
+    in_sim("a_delivery_goes_out_beside_the_next_request", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        s.ok(c, 0, Op::Detach);
+        s.ok(c, 0, Op::Attach { on: 0 });
+        assert!(delivered(s, c, 0, Op::Deliver { back: 0, with_next: true }).is_empty(), "nothing has left yet");
+        let from = s.world.history.events().len();
+        s.ok(c, 0, Op::Snapshot);
+        c.network_heals();
+        let events = s.world.history.events().split_off(from);
+        let late = events.iter().position(|e| matches!(e.what, What::Late { .. })).expect("delivered");
+        let answered = events.iter().position(|e| matches!(e.what, What::Answer { .. })).expect("answered");
+        assert!(late < answered, "both were in flight: {events:?}");
+        crate::check::judge(&s.world.history.events()).expect("no promise is broken");
     });
 }

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 /// Every situation, so a zero shows, with the part of the world it cannot happen without, as [`unbuilt`] names it (empty: none).
-const SITUATIONS: [(&str, &str); 55] = [
+const SITUATIONS: [(&str, &str); 58] = [
     // Guests write over ublk.
     ("guest write through the handler", ""),
     ("guest write through zero-copy", "zero copy"),
@@ -74,6 +74,9 @@ const SITUATIONS: [(&str, &str); 55] = [
     ("request delivered late or twice", ""),
     ("caller gave up", ""),
     ("guest request given to a successor", "handoff"),
+    ("two attaches of a volume in flight on two nodes", ""),
+    ("two attaches of a volume in flight on one node", ""),
+    ("fork sent again by a node that lost its cache and kept its name", ""),
 ];
 
 /// The part a situation that never happened may be waiting for.
@@ -147,6 +150,8 @@ struct Seen {
     handoff: BTreeSet<NodeId>,
     stopping: BTreeSet<NodeId>,
     purged: BTreeSet<Vol>,
+    /// The fork creates sent, by step, with the node; and whether that node has lost its cache since and kept its name.
+    forks: BTreeMap<StepId, (NodeId, bool)>,
     /// The collector run going on, and its grace.
     gc: Option<(StepId, u32)>,
     failed_flush: BTreeSet<Vol>,
@@ -370,7 +375,13 @@ impl Seen {
                 }
             }
             // A node that dies first restarts for that, not because it was handed over.
-            Fault::Kill { node, .. } | Fault::PowerLoss { node, .. } | Fault::LoseDisk { node, .. } => {
+            Fault::LoseDisk { node, keeps_holder, .. } => {
+                self.handoff.remove(&node);
+                for f in self.forks.values_mut().filter(|f| f.0 == node) {
+                    f.1 = keeps_holder;
+                }
+            }
+            Fault::Kill { node, .. } | Fault::PowerLoss { node, .. } => {
                 self.handoff.remove(&node);
             }
             Fault::KillSuccessor { .. } => {}
@@ -396,6 +407,22 @@ impl Seen {
                 }
                 if self.calls.values().any(|c| c.1 == *vol && c.0.node != on.node && c.4 != *token) {
                     self.hit("old holder's call during the new one's");
+                }
+                if *request == Request::Attach {
+                    let others = self.calls.values().filter(|c| c.1 == *vol && c.3 == Request::Attach);
+                    let (two, one) = others.fold((false, false), |(two, one), c| (two || c.0.node != on.node, one || c.0 == *on));
+                    if two {
+                        self.hit("two attaches of a volume in flight on two nodes");
+                    }
+                    if one {
+                        self.hit("two attaches of a volume in flight on one node");
+                    }
+                }
+                if *request == Request::Create && matches!(op, Control::Fork { .. }) {
+                    if self.forks.get(step).is_some_and(|&(node, lost)| lost && node == on.node) {
+                        self.hit("fork sent again by a node that lost its cache and kept its name");
+                    }
+                    self.forks.insert(*step, (on.node, false));
                 }
                 if *request == Request::Purge && self.gc.is_some() {
                     self.hit("purge during a gc pass");

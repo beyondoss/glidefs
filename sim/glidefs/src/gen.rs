@@ -215,7 +215,7 @@ impl Gen {
         match kind {
             Kind::Kill => Fault::Kill { node, down_ms },
             Kind::PowerLoss => Fault::PowerLoss { node, down_ms },
-            Kind::LoseDisk => Fault::LoseDisk { node, down_ms },
+            Kind::LoseDisk => Fault::LoseDisk { node, down_ms, keeps_holder: self.below(2) == 0 },
             Kind::Stall => Fault::Stall { node, for_ms: stall_ms },
             Kind::Handoff => Fault::Handoff { node },
             Kind::Stop => Fault::Stop { node },
@@ -368,7 +368,8 @@ impl Gen {
 
     fn deliver(&mut self, vol: Vol) {
         let back = self.below(8) as u8;
-        self.emit(Act::Control(vol, Control::Deliver { back }));
+        let with_next = self.below(2) == 0;
+        self.emit(Act::Control(vol, Control::Deliver { back, with_next }));
     }
 
     /// What the replaced holder's guest and instd do, several at once, while the new holder is at work.

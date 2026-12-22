@@ -46,7 +46,7 @@ use std::future::Future;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -104,6 +104,8 @@ pub struct Node {
     history: Arc<History>,
     machine: Mutex<Machine>,
     disk: Disk,
+    /// Which of the names this node has gone by it goes by now: instd keeps it beside its own state, not in the cache.
+    holder: AtomicU32,
 }
 
 #[derive(Default)]
@@ -293,7 +295,7 @@ impl Node {
     pub fn new(id: NodeId, dir: PathBuf, setup: Setup, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
         let disk = Disk::mount(&dir);
-        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk })
+        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk, holder: AtomicU32::new(1) })
     }
 
     fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
@@ -455,6 +457,15 @@ impl Node {
         for p in procs {
             self.gone(&p, disk);
         }
+    }
+
+    /// The disk instd keeps its name on is gone too.
+    pub fn new_holder(&self) {
+        self.holder.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn holder(&self) -> u32 {
+        self.holder.load(Ordering::Relaxed)
     }
 
     /// How often the machine has restarted. A daemon that restarts alone leaves it, and the guests run on.

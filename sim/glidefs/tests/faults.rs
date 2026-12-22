@@ -95,6 +95,14 @@ fn a_lost_disk_takes_the_volume_with_it() {
     assert_eq!(answer(&h, 4), None, "the new machine knows no volume, so there is no device to read");
 }
 
+/// Only the cache's disk is gone: the node asks under the name the head still holds, over an empty cache, and is refused.
+#[test]
+fn a_node_that_kept_its_name_over_a_lost_cache_is_refused() {
+    let lose = json!({"LoseDisk": {"node": 0, "down_ms": 500, "keeps_holder": true}});
+    let (h, _) = history("kept-name", 1, &[create(), write(10_000), chaos(20_000, lose), read(30_000)]);
+    assert!(format!("{h:?}").contains("cache_lost"), "{h:?}");
+}
+
 #[test]
 fn a_stalled_node_answers_when_it_goes_on() {
     let stall = json!({"Stall": {"node": 0, "for_ms": 30_000}});

@@ -39,13 +39,15 @@
 //! never sent.
 //!
 //! Left out: the `fsync` itself (there is no page cache here), and `GET`s that only fill instd's caches.
+use super::node::Node;
 use super::{Reply, World};
-use crate::history::{Answer, Boot, DiskLeft, PAGE, Request, Token, What};
+use crate::history::{Answer, Boot, History, PAGE, Request, Token, What};
 use crate::plan::{self, NodeId, Source, StepId, VOLUME_PAGES, Vol};
 use hyper::Method;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// instd's `command_timeout_secs` and `snapshot_timeout_secs` (`config.rs`).
@@ -62,12 +64,14 @@ const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
 pub struct Control {
     /// Locked only to read or write it: never around a call.
     state: Mutex<State>,
+    /// The deliveries on their way beside the caller's own requests.
+    flying: Mutex<Vec<JoinHandle<()>>>,
     /// Requests whose next reply is lost after the node has handled them.
     #[cfg(test)]
     pub lose: Mutex<Vec<Request>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default, Clone)]
 struct State {
     vols: BTreeMap<Vol, Volume>,
     /// The size of each base that a promote was answered OK for.
@@ -83,6 +87,8 @@ struct State {
     sent: BTreeMap<Vol, Vec<Sent>>,
     /// How many more requests about a volume leave before the one the network keeps.
     holding: BTreeMap<Vol, u8>,
+    /// What the network delivers as the next request about the volume leaves.
+    armed: BTreeMap<Vol, Sent>,
 }
 
 /// More than any `Deliver` of a generated plan reaches back.
@@ -103,6 +109,57 @@ struct Sent {
     within: Duration,
     /// The network keeps it: it has not reached its node yet.
     held: bool,
+}
+
+/// The network gives a request to its node on a connection of its own.
+fn arrive(node: &Node, history: &History, vol: Vol, sent: &Sent) {
+    if node.boot().is_none() {
+        return;
+    }
+    history.push(What::Late { step: sent.step, call: sent.call });
+    record(node, history, vol, sent);
+    let reply = node.http(sent.method.clone(), sent.uri.clone(), sent.body.clone(), sent.within);
+    if let Some((answer, _)) = heard(sent.request, reply) {
+        history.push(What::Answer { step: sent.step, call: sent.call, answer });
+    }
+}
+
+fn record(node: &Node, history: &History, vol: Vol, sent: &Sent) {
+    let Some(on) = node.boot() else { return };
+    let Sent { step, call, op, request, token, .. } = *sent;
+    history.push(What::Control { step, call, vol, on, op, request, token });
+    // A capture's cut names its step in its tag (`Control::snapshot`).
+    let tag = |text: &str| text.split_once("cut-").and_then(|(_, t)| StepId::from_str_radix(t.get(..16)?, 16).ok());
+    if let Some(cut) = tag(&sent.uri).or_else(|| tag(&String::from_utf8_lossy(&sent.body))) {
+        history.push(What::Owner { step, call, cut });
+    }
+}
+
+/// The answer as the history has it and as its caller takes it. `None`: the node died, and there is none.
+fn heard(request: Request, reply: Reply) -> Option<(Answer, Got)> {
+    Some(match reply {
+        Reply::Died => return None,
+        Reply::TimedOut => (Answer::TimedOut, Got::Lost),
+        Reply::Answered(status, said) if (200..300).contains(&status) => {
+            let v: Value = serde_json::from_str(&said).unwrap_or_default();
+            match request {
+                Request::Snapshot if v["snapshot_persisted"] == false => {
+                    let code = "unpersisted".to_string();
+                    (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named: None })
+                }
+                Request::Snapshot => (Answer::Snapshot(v["sequence"].as_u64().expect("a snapshot has a sequence")), Got::Ok(v)),
+                Request::ListOwned => (Answer::Listed(v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect()), Got::Ok(v)),
+                Request::Detach => (v["dropped_blocks"].as_u64().map_or(Answer::Ok, Answer::Dropped), Got::Ok(v)),
+                _ => (Answer::Ok, Got::Ok(v)),
+            }
+        }
+        Reply::Answered(status, said) => {
+            let code = code(status, &said);
+            let v: Value = serde_json::from_str(&said).unwrap_or_default();
+            let named = v["mark"].as_str().zip(v["since"].as_u64()).map(|(mark, since)| format!("&mark={mark}&since={since}"));
+            (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named })
+        }
+    })
 }
 
 /// The holder a takeover replaced, with what it knew then.
@@ -232,8 +289,8 @@ impl Run<'_> {
     }
     /// Who a PUT says it is. The incarnation is that of the node's disk, where instd keeps it.
     fn who(&self, node: NodeId, class: &str) -> String {
-        let wiped = self.world.history.events().iter().filter(|e| matches!(e.what, What::Down { boot, disk: DiskLeft::Nothing } if boot.node == node)).count();
-        format!("holder={}:{}&class={class}", u32::from(node) + 1, wiped + 1)
+        let incarnation = self.world.node(node).map_or(1, |n| n.holder());
+        format!("holder={}:{incarnation}&class={class}", u32::from(node) + 1)
     }
 }
 
@@ -277,6 +334,7 @@ impl Control {
     pub fn new() -> Control {
         Control {
             state: Mutex::default(),
+            flying: Mutex::default(),
             #[cfg(test)]
             lose: Mutex::default(),
         }
@@ -347,7 +405,7 @@ impl Control {
         // The network's and the caller's own end: nothing of instd's sweep comes first.
         match op {
             plan::Control::Hold { nth } => return drop(self.state().holding.insert(vol, nth)),
-            plan::Control::Deliver { back } => return self.deliver(&mut run, back),
+            plan::Control::Deliver { back, with_next } => return self.deliver(&mut run, back, with_next),
             plan::Control::GiveUp => return self.give_up(&mut run),
             _ => {}
         }
@@ -375,23 +433,28 @@ impl Control {
 
     /// The network delivers a request again, or one it kept, on a connection of its own: a daemon that is up takes it, whatever became of the
     /// caller. Nobody acts on the answer. The history names it by the step that sent it, so that the rules know what it was.
-    fn deliver(&self, run: &mut Run, back: u8) {
+    fn deliver(&self, run: &mut Run, back: u8, with_next: bool) {
         let found = {
             let state = self.state();
             let sent = state.sent.get(&run.vol).map_or(&[][..], Vec::as_slice);
             let i = sent.iter().position(|s| s.held).or_else(|| sent.len().checked_sub(1 + usize::from(back)));
             i.map(|i| (i, sent[i].clone()))
         };
-        let Some((i, sent)) = found.filter(|(_, s)| run.up(s.node).is_some()) else {
+        let Some((i, sent)) = found else {
             return run.world.history.push(What::Skipped { step: run.step });
         };
         if let Some(s) = self.state().sent.get_mut(&run.vol).and_then(|all| all.get_mut(i)) {
             s.held = false;
         }
         // No other call of that step has this number: a plan's step ids are its own.
-        let call = 1000 + run.step;
-        run.world.history.push(What::Late { step: sent.step, call });
-        self.send(run, &Sent { call, ..sent });
+        let late = Sent { call: 1000 + run.step, ..sent };
+        if with_next {
+            self.state().armed.insert(run.vol, late);
+        } else if run.up(late.node).is_some() {
+            arrive(&run.world.nodes[usize::from(late.node)], &run.world.history, run.vol, &late);
+        } else {
+            run.world.history.push(What::Skipped { step: run.step });
+        }
     }
 
     /// Nothing is kept back any more: what the network still holds is never delivered.
@@ -399,6 +462,12 @@ impl Control {
         let mut state = self.state();
         state.holding.clear();
         state.sent.clear();
+        state.armed.clear();
+        drop(state);
+        let flying = std::mem::take(&mut *self.flying.lock().expect("no thread dies holding it"));
+        for delivery in flying {
+            delivery.join().expect("a delivery does not panic");
+        }
     }
 
     /// What instd's sweep does when nobody asks for anything: what [`Self::resume`] owes each volume, until it owes nothing or has tried enough.
@@ -624,8 +693,17 @@ impl Control {
                 all.remove(0);
             }
         }
+        // What the network had ready goes beside it.
+        if !matches!(request, Request::Get | Request::ListOwned) {
+            let late = self.state().armed.remove(&run.vol);
+            if let Some(late) = late.filter(|l| run.up(l.node).is_some()) {
+                let (node, history, vol) = (Arc::clone(&run.world.nodes[usize::from(late.node)]), Arc::clone(&run.world.history), run.vol);
+                let delivery = std::thread::spawn(move || arrive(&node, &history, vol, &late));
+                self.flying.lock().expect("no thread dies holding it").push(delivery);
+            }
+        }
         if held {
-            self.record(run, &sent);
+            record(run.world.node(node).expect("it was up"), &run.world.history, run.vol, &sent);
             // The caller gives up.
             std::thread::sleep(within.min(COMMAND));
             run.world.history.push(What::Answer { step, call, answer: Answer::TimedOut });
@@ -634,48 +712,15 @@ impl Control {
         self.send(run, &sent)
     }
 
-    fn record(&self, run: &Run, sent: &Sent) {
-        let Some(on) = run.up(sent.node) else { return };
-        let Sent { step, call, op, request, token, .. } = *sent;
-        run.world.history.push(What::Control { step, call, vol: run.vol, on, op, request, token });
-        // A capture's cut names its step in its tag (`Self::snapshot`).
-        let tag = |text: &str| text.split_once("cut-").and_then(|(_, t)| StepId::from_str_radix(t.get(..16)?, 16).ok());
-        if let Some(cut) = tag(&sent.uri).or_else(|| tag(&String::from_utf8_lossy(&sent.body))) {
-            run.world.history.push(What::Owner { step, call, cut });
-        }
-    }
-
     /// Give a request to its node, which is up, and write down both ends of it.
     fn send(&self, run: &Run, sent: &Sent) -> Got {
-        let Sent { node, step, call, request, .. } = *sent;
-        self.record(run, sent);
-        let reply = run.world.node(node).expect("it was up").http(sent.method.clone(), sent.uri.clone(), sent.body.clone(), sent.within);
+        let node = run.world.node(sent.node).expect("it was up");
+        record(node, &run.world.history, run.vol, sent);
+        let reply = node.http(sent.method.clone(), sent.uri.clone(), sent.body.clone(), sent.within);
         #[cfg(test)]
-        let reply = self.lost(request, reply);
-        let (answer, got) = match reply {
-            Reply::Died => return Got::Lost,
-            Reply::TimedOut => (Answer::TimedOut, Got::Lost),
-            Reply::Answered(status, said) if (200..300).contains(&status) => {
-                let v: Value = serde_json::from_str(&said).unwrap_or_default();
-                match request {
-                    Request::Snapshot if v["snapshot_persisted"] == false => {
-                        let code = "unpersisted".to_string();
-                        (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named: None })
-                    }
-                    Request::Snapshot => (Answer::Snapshot(v["sequence"].as_u64().expect("a snapshot has a sequence")), Got::Ok(v)),
-                    Request::ListOwned => (Answer::Listed(v.as_array().into_iter().flatten().filter_map(Value::as_u64).collect()), Got::Ok(v)),
-                    Request::Detach => (v["dropped_blocks"].as_u64().map_or(Answer::Ok, Answer::Dropped), Got::Ok(v)),
-                    _ => (Answer::Ok, Got::Ok(v)),
-                }
-            }
-            Reply::Answered(status, said) => {
-                let code = code(status, &said);
-                let v: Value = serde_json::from_str(&said).unwrap_or_default();
-                let named = v["mark"].as_str().zip(v["since"].as_u64()).map(|(mark, since)| format!("&mark={mark}&since={since}"));
-                (Answer::Refused { status, code: code.clone() }, Got::Refused { status, code, named })
-            }
-        };
-        run.world.history.push(What::Answer { step, call, answer });
+        let reply = self.lost(sent.request, reply);
+        let Some((answer, got)) = heard(sent.request, reply) else { return Got::Lost };
+        run.world.history.push(What::Answer { step: sent.step, call: sent.call, answer });
         got
     }
 
