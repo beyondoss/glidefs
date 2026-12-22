@@ -14,7 +14,6 @@ use crate::block::metrics::prometheus_header;
 use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
 use crate::block::router::{ExportInfo, ExportRouter, PendingLive, RouterError, UnsavedAttempt};
-use crate::block::write_cache::CacheError;
 use crate::config::{ExportConfig, ExportKind};
 use crate::task;
 use bytes::Bytes;
