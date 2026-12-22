@@ -56,6 +56,10 @@ pub enum What {
     /// A collector run of the plan's began, with the grace it in fact runs with: what happens until its answer happens during it.
     GcBegan { step: StepId, grace_ms: u32 },
     GcPass { step: StepId, deleted: u64 },
+    /// `glidefs bless --image` of `image` as `base-{base}` started. Its `Answer` has call 0; a bless that was killed has none.
+    Bless { step: StepId, base: u8, image: u8 },
+    /// `glidefs gc --abandon-bless base-{base}` started. Its `Answer` has call 0.
+    Abandon { step: StepId, base: u8 },
     /// Uploads the store took in parts, over the whole story.
     Multipart { uploads: u64 },
     /// What `glidefs::fsck` says of the store, after a collector run and at settle (`settled`: what stays). `gc_error`: a settle's run failed.
@@ -137,6 +141,17 @@ impl History {
     pub fn events(&self) -> Vec<Event> {
         self.0.lock().expect("no thread dies holding the history").clone()
     }
+}
+
+/// The id of every page an image holds: no step's.
+pub const IMAGE: StepId = 0x4000_0000;
+/// The raw images that can be blessed.
+pub const IMAGES: u8 = 3;
+/// The pages image `image` holds that are not zero: a few in two of its blocks. Two images share the content of a block they both fill.
+pub fn image_pages(image: u8) -> impl Iterator<Item = u32> {
+    let blocks: [u32; 2] = [[0, 32], [0, 0], [32, 64]][usize::from(image % IMAGES)];
+    let second = (blocks[1] != blocks[0]).then_some(blocks[1]);
+    [Some(blocks[0]), second].into_iter().flatten().flat_map(|at| at..at + 4)
 }
 
 /// The bytes of page `page` of write `step`.

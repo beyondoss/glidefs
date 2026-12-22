@@ -463,6 +463,8 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                     Some(Act::Stale(v, op)) => (Some(*v), format!("stale {op:?}").to_lowercase()),
                     Some(Act::Control(v, op)) => (Some(*v), control_text(*op)),
                     Some(Act::Gc { .. }) => (None, "gc".into()),
+                    Some(Act::Bless { base, .. }) => (None, format!("bless base-{base}")),
+                    Some(Act::AbandonBless { base }) => (None, format!("abandon the bless of base-{base}")),
                     Some(Act::Chaos(f)) => (None, fault_text(*f, plan.nodes)),
                     None => (None, String::new()),
                 };
@@ -485,6 +487,8 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line(boot(*b), None, None, format!("down; its disk {disk}"))
             }
             What::Built(setup) => line("", None, None, format!("built with {setup:?}")),
+            What::Bless { step, base, image } => line("op", None, Some(*step), format!("bless image {image} as base-{base}")),
+            What::Abandon { step, base } => line("op", None, Some(*step), format!("abandon the bless of base-{base}")),
             What::GcBegan { step, grace_ms } => line("gc", None, Some(*step), format!("collector run, grace {grace_ms} ms")),
             What::Multipart { uploads } => line("", None, None, format!("{uploads} uploads in parts")),
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),

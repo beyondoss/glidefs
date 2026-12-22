@@ -284,6 +284,11 @@ impl Control {
         self.state().vols.iter().filter(|(_, v)| !matches!(v.life, Life::Absent | Life::Purging | Life::Retired)).map(|(vol, _)| *vol).collect()
     }
 
+    /// A bless of `base` answered: a fork of it is a volume of the caller's usual size.
+    pub(super) fn blessed(&self, base: u8) {
+        self.state().bases.entry(base).or_insert(BYTES);
+    }
+
     /// Every snapshot not deleted and every base: what a fork can be made of besides a volume.
     pub fn copies(&self) -> Vec<Source> {
         let state = self.state();

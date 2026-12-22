@@ -1,4 +1,5 @@
 //! The world a plan runs in: nodes, their disks, the cloud and the control plane. It does what the plan says and writes down what happened.
+mod bless;
 mod chaos;
 mod cloud;
 mod control;
@@ -96,6 +97,8 @@ impl World {
                 }
             }
             Act::Control(vol, op) => self.control.step(self, s, *vol, *op),
+            Act::Bless { base, image, kill_ms } => bless::bless(self, s.id, *base, *image, *kill_ms),
+            Act::AbandonBless { base } => bless::abandon(self, s.id, *base),
         }
     }
 
@@ -132,6 +135,7 @@ impl World {
         }
         std::thread::sleep(RECOVERY);
         let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
+        let step = bless::clean_up(self, step);
         gc::until_quiet(self, 0);
         self.history.push(What::Settled);
         step

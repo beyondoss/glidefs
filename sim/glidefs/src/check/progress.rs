@@ -96,6 +96,8 @@ pub struct Progress {
     ios: BTreeMap<StepId, Guest>,
     vols: BTreeMap<Vol, State>,
     promoted: BTreeSet<u8>,
+    /// The blesses not yet answered, and the base each names.
+    blessing: BTreeMap<StepId, u8>,
     /// Bases a promote may have made.
     taken: BTreeSet<u8>,
     settled: bool,
@@ -597,6 +599,11 @@ impl Rule for Progress {
                 self.ios.insert(*step, Guest { at, on: *on, vol: *vol, io: *io, moves });
             }
             What::Answer { step, call, answer } => {
+                if let Some(base) = self.blessing.remove(step)
+                    && matches!(answer, Answer::Ok)
+                {
+                    self.promoted.insert(base);
+                }
                 if let Some(c) = self.calls.remove(&(*step, *call)) {
                     self.judge_call(at, *step, &c, answer)?;
                     if self.settled && matches!(answer, Answer::Refused { code, .. } if code == "cache_lost") {
@@ -616,6 +623,8 @@ impl Rule for Progress {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
+            What::Bless { step, base, .. } => drop(self.blessing.insert(*step, *base)),
+            What::Abandon { .. } => {}
             What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
             What::Rotted { node, vol, .. } => self.rotted(*node, *vol),
         }

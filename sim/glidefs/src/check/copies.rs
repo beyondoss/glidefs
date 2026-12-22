@@ -20,8 +20,8 @@ pub struct Cell {
 pub struct Cut {
     /// Nothing written after this can be in the copy.
     pub answered: Time,
-    /// The volume it was cut from.
-    of: Vol,
+    /// The volume it was cut from; `None` for a blessed image.
+    of: Option<Vol>,
     pages: BTreeMap<u32, Rc<RefCell<Cell>>>,
     /// The pages of it whose flipped bits may have been uploaded before it was cut.
     rot: BTreeSet<u32>,
@@ -36,7 +36,29 @@ impl Cut {
             let values = c.cut(sent);
             Rc::new(RefCell::new(Cell { cut: values.clone(), values }))
         };
-        Rc::new(Cut { answered: now, of, pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), rot, origin: origin.cloned() })
+        Rc::new(Cut { answered: now, of: Some(of), pages: pages.iter().map(|(p, c)| (*p, cell(c))).collect(), rot, origin: origin.cloned() })
+    }
+
+    /// A base blessed from an image that holds `pages`, answered at `now`: every other page reads zeros.
+    pub fn image(pages: impl Iterator<Item = u32>, now: Time) -> Rc<Cut> {
+        let value = BTreeSet::from([Page::Written(crate::history::IMAGE)]);
+        let cell = || Rc::new(RefCell::new(Cell { cut: value.clone(), values: value.clone() }));
+        Rc::new(Cut { answered: now, of: None, pages: pages.map(|p| (p, cell())).collect(), rot: BTreeSet::new(), origin: None })
+    }
+
+    /// Whether two copies hold the same pages.
+    pub fn same(&self, other: &Cut) -> bool {
+        let zero = BTreeSet::from([Page::Zero]);
+        let at = |c: &Cut, page| c.cell(page).map_or_else(|| zero.clone(), |c| c.borrow().values.clone());
+        self.named().union(&other.named()).all(|&page| at(self, page) == at(other, page))
+    }
+
+    fn named(&self) -> BTreeSet<u32> {
+        let mut pages: BTreeSet<u32> = self.pages.keys().copied().collect();
+        if let Some(origin) = &self.origin {
+            pages.extend(origin.named());
+        }
+        pages
     }
 
     /// `self` also holds what the source held at each of `had`: moments of the same request, whose values something has since removed. A page
@@ -67,7 +89,7 @@ impl Cut {
 
     /// Whether what `vol` holds is in this copy's ancestry.
     pub fn descends(&self, vol: Vol) -> bool {
-        self.of == vol || self.origin.as_ref().is_some_and(|o| o.descends(vol))
+        self.of == Some(vol) || self.origin.as_ref().is_some_and(|o| o.descends(vol))
     }
 
     /// Whether the page's bytes in this copy may carry a flipped bit, its own or an ancestor's.

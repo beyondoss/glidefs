@@ -1591,3 +1591,51 @@ fn a_read_tells_a_flipped_page_from_the_rest() {
     torn[..512].copy_from_slice(&fill(8, 3, Fill::Own)[..512]);
     assert_eq!(read_stamp(&torn, 3), Page::Garbage);
 }
+
+impl H {
+    /// The operator's `glidefs bless`, answered or not.
+    fn bless(&mut self, base: u8, image: u8, answer: Option<Answer>) {
+        self.step += 1;
+        let step = self.step;
+        self.push(What::Bless { step, base, image });
+        if let Some(answer) = answer {
+            self.answer(step, answer);
+        }
+    }
+}
+
+/// `ARCHITECTURE.md`, "A bless never replaces another writer's base" and "a fork reads them via the parent manifest".
+#[test]
+fn a_fork_of_a_blessed_base_reads_the_image_and_nothing_else() {
+    let forked = |page| {
+        let mut h = H::new();
+        h.bless(0, 1, Some(Answer::Ok));
+        h.fork(1, Source::Base(0));
+        h.read_at(0, 1, page);
+        h
+    };
+    forked(w(crate::history::IMAGE)).legal();
+    forked(ZERO).illegal("copy_missed_write");
+}
+
+#[test]
+fn a_base_answered_published_is_never_answered_with_other_content() {
+    let twice = |image| {
+        let mut h = H::new();
+        h.bless(0, 1, Some(Answer::Ok));
+        h.bless(0, image, Some(Answer::Ok));
+        h
+    };
+    twice(1).legal();
+    twice(2).illegal("base_replaced");
+}
+
+#[test]
+fn a_bless_that_was_refused_or_killed_promises_nothing() {
+    for answer in [None, Some(Answer::Refused { status: 500, code: "x".into() }), Some(Answer::TimedOut)] {
+        let mut h = H::new();
+        h.bless(0, 1, answer);
+        h.bless(0, 2, Some(Answer::Ok));
+        h.legal();
+    }
+}

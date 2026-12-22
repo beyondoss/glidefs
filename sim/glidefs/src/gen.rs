@@ -6,6 +6,7 @@
 //!
 //! The generator keeps its own guess of where each volume is, so most steps find their target. Nothing relies on the guess: a wrong one is a step
 //! the world skips.
+mod bless;
 mod reach;
 
 pub use reach::{needs, reach, unbuilt};
@@ -125,6 +126,8 @@ struct Profile {
     control: usize,
     fault: usize,
     gc: usize,
+    /// Out of 100, per beat, beside the rest ([`bless`]).
+    bless: usize,
     /// Which of the optional guest and control acts happen at all, one bit each.
     acts: u64,
     /// The first pages of the blocks most I/O goes to.
@@ -155,6 +158,7 @@ fn takes(act: &Act) -> u32 {
         Act::Stale(..) => 200,
         Act::Gc { .. } => 300,
         Act::Chaos(_) => 0,
+        Act::Bless { .. } | Act::AbandonBless { .. } => 200,
     }
 }
 
@@ -751,6 +755,7 @@ fn profile(rng: &mut Rng) -> Profile {
         control: 8 + rng.below(25),
         fault: 2 + rng.below(10),
         gc: if rng.below(10) < 6 { 2 + rng.below(8) } else { 0 },
+        bless: 0,
         // Each act on in two stories of three.
         acts: (0..17).filter(|_| rng.below(3) != 0).fold(0, |m, b| m | 1 << b),
         hot,
@@ -765,7 +770,8 @@ pub fn plan(seed: u64) -> Plan {
     // Three stories in four are short: a second of CPU finds more planted bugs in them, and they shrink well. The rest run long, for what takes long.
     let longest = if rng.below(4) == 0 { 131 } else { 31 };
     let len = 20 + rng.below(longest);
-    let profile = profile(&mut rng);
+    let mut profile = profile(&mut rng);
+    profile.bless = bless::rate(seed);
     let setup = setup(&mut rng);
     let absent = Guess { home: Home::Absent, snapshots: 0, grown: 0, replaced: false };
     let (free, steps, written) = (BTreeMap::new(), Vec::new(), Vec::new());
@@ -773,6 +779,10 @@ pub fn plan(seed: u64) -> Plan {
     g.call(0, Control::Create { on: 0 });
     g.settle_calls();
     while g.steps.len() < len {
+        // Nothing is drawn for this in a story that blesses nothing.
+        if g.profile.bless > 0 && g.chance(g.profile.bless) {
+            g.publish();
+        }
         let roll = g.below(100) as usize;
         let p = &g.profile;
         let (control, fault, gc) = (p.control, p.fault, p.gc);
@@ -869,6 +879,9 @@ mod tests {
             Act::Stale(_, Stale::Detach) => "stale detach",
             Act::Gc { grace_ms: 0 } => "gc with no grace",
             Act::Gc { .. } => "gc",
+            Act::Bless { kill_ms: None, .. } => "bless",
+            Act::Bless { .. } => "killed bless",
+            Act::AbandonBless { .. } => "abandon a bless",
             Act::Chaos(f) => match f {
                 Fault::Kill { .. } => "kill",
                 Fault::PowerLoss { .. } => "power loss",
@@ -984,7 +997,7 @@ mod tests {
             "detach", "drain", "takeover accepting loss", "takeover refusing loss", "snapshot", "delete snapshot", "promote", "resize", "purge", "gc",
             "kill", "power loss", "lose disk", "stall", "handoff", "disk full", "failed syncs", "clock skew", "link down", "link errors",
             "lost replies", "slow link", "damaged replies", "stop", "failed reads", "flipped bits", "stale io", "stale drain", "stale snapshot",
-            "stale detach", "gc with no grace",
+            "stale detach", "gc with no grace", "bless", "killed bless", "abandon a bless",
         ];
         let drawn = [
             "s3 heads", "dynamodb heads", "zero copy", "handler", "small flush threshold", "default flush threshold", "write of noise",
@@ -1018,11 +1031,11 @@ mod tests {
                     Act::Control(v, Control::Create { on } | Control::Fork { on, .. } | Control::Attach { on } | Control::Takeover { to: on, .. }) => {
                         assert!(*v < 4 && *on < p.nodes, "{seed}: {s:?}");
                     }
-                    Act::Chaos(Fault::Link { node, .. } | Fault::Kill { node, .. }) => assert!(*node <= p.nodes),
+                    // The one past the last node is the collector's machine.
+                    Act::Chaos(Fault::Link { node, .. } | Fault::Kill { node, .. } | Fault::Stall { node, .. }) => assert!(*node <= p.nodes),
                     Act::Chaos(
                         Fault::PowerLoss { node, .. }
                         | Fault::LoseDisk { node, .. }
-                        | Fault::Stall { node, .. }
                         | Fault::Handoff { node }
                         | Fault::KillSuccessor { node }
                         | Fault::DiskFull { node, .. }
