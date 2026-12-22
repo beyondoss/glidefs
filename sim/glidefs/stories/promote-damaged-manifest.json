@@ -1,0 +1,17 @@
+{
+  "seed": 13382597144351190498,
+  "commit": "unknown",
+  "violation": {"rule":"storage","kind":"corrupt_manifest","text":"at 6.253018081s: sim/exports/vol-0/manifests/bases/base-0 (needed by \"base:vol-0/base-0\"; base:vol-0/base-0: CRC32 mismatch: stored=0xbd82b283, computed=0x7ce833d0)"},
+  "plan": {
+    "seed": 13382597144351190498,
+    "nodes": 2,
+    "setup": {"heads":"S3","path":"Handler","flush_blocks":3},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":6,"gap_ms":0,"act":{"Control":[0,"Snapshot"]}},
+      {"id":10,"gap_ms":107,"act":{"Gc":{"grace_ms":0}}},
+      {"id":14,"gap_ms":507,"act":{"Chaos":{"Link":{"node":0,"store":"Both","what":{"Damaged":{"one_in":6}},"for_ms":4645}}}},
+      {"id":20,"gap_ms":0,"act":{"Control":[0,{"Promote":{"nth":0,"base":0}}]}}
+    ]
+  }
+}
