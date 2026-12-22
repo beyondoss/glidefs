@@ -823,16 +823,8 @@ async fn recover(router: &Arc<ExportRouter>) {
             .collect::<Vec<_>>()
             .await;
     }
-    // server.rs:289. The loop holds the export set steady while it retries (`export_set_changing`, private): only a handoff fences that set.
-    if router.withheld_count() > 0 {
-        let router = Arc::clone(router);
-        tokio::spawn(async move {
-            while router.withheld_count() > 0 {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                router.retry_withheld().await;
-            }
-        });
-    }
+    // server.rs:289. For as long as the daemon runs: a grow's reopen withholds an export long after boot.
+    tokio::spawn(Arc::clone(router).supervise_withheld());
     router.prefetch_chunk_metas().await;
 }
 
