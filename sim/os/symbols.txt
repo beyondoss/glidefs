@@ -176,7 +176,7 @@ epoll_ctl : hooked
 eventfd : harmless does not wait
 socketpair : harmless does not wait; `send` and `recv` on it are hooked
 isatty : harmless the same in every run of one command
-read : harmless a regular file or a non-blocking descriptor
+read : hooked
 
 # files that only read: they change nothing a disk must record. Times and inode numbers are the real machine's and differ from run to run.
 dirfd : harmless a file operation
@@ -187,7 +187,8 @@ getcwd : harmless the same in every run of one command
 lseek64 : harmless a file operation
 lstat64 : harmless a file operation
 opendir : harmless a file operation
-pread64 : harmless a file operation
+pread64 : hooked
+readv : hooked
 readdir64 : harmless a file operation
 readlink : harmless a file operation
 realpath : harmless a file operation
