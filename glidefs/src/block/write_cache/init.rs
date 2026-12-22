@@ -421,6 +421,7 @@ impl WriteCache<Initializing> {
             #[cfg(test)]
             punch_fault: AtomicBool::new(false),
             slot_unemptied: AtomicBool::new(false),
+            restamp: tokio::sync::watch::Sender::new(None),
             sequence,
             wal,
             export_name,
@@ -448,6 +449,7 @@ impl WriteCache<Initializing> {
             staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            newer_owner: std::sync::atomic::AtomicBool::new(false),
             stranded_counted: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
@@ -477,6 +479,8 @@ impl WriteCache<Initializing> {
             rotation_dir_sync_failures: AtomicU64::new(0),
             flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
             flush_group_cv: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            meta_write_fails: AtomicBool::new(false),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),
@@ -682,6 +686,7 @@ impl WriteCache<Initializing> {
             #[cfg(test)]
             punch_fault: AtomicBool::new(false),
             slot_unemptied: AtomicBool::new(false),
+            restamp: tokio::sync::watch::Sender::new(None),
             sequence,
             wal,
             export_name,
@@ -709,6 +714,7 @@ impl WriteCache<Initializing> {
             staged_keys: parking_lot::Mutex::new(std::collections::HashMap::new()),
             chunk_packs: std::sync::atomic::AtomicBool::new(false),
             fenced: std::sync::atomic::AtomicBool::new(false),
+            newer_owner: std::sync::atomic::AtomicBool::new(false),
             stranded_counted: std::sync::atomic::AtomicBool::new(false),
             flush_gate: {
                 let gate = crate::handoff::gate::WriteGate::flush();
@@ -738,6 +744,8 @@ impl WriteCache<Initializing> {
             rotation_dir_sync_failures: AtomicU64::new(0),
             flush_group: parking_lot::Mutex::new(glidefs_kernels::durability::GroupState::new()),
             flush_group_cv: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            meta_write_fails: AtomicBool::new(false),
             #[cfg(test)]
             dir_sync_fails: AtomicBool::new(false),
             ckpt_lock: parking_lot::Mutex::new(()),

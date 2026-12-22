@@ -55,6 +55,7 @@ mut_adopt_foreign = []
 mut_ambiguous_not_landed = []
 # A refusal under the writer's own token is a conflict that abandons its work: `only_a_foreign_newer_token_or_a_purge_abandons`, glidefs `a_lost_response_then_newer_bytes_is_rebased_not_fenced`.
 mut_own_conflict_ends_the_drain = []
+mut_latched_fence_says_superseded = []
 # cache_kernel: a cached base is used whatever the store answered / a body does not replace the entry (see kernels/src/cache_kernel.rs).
 mut_cache_serves_without_revalidation = []
 mut_cache_keeps_on_200 = []
@@ -85,6 +86,7 @@ mut_head_deleted_before_inc_tomb = []
 mut_purge_absent_creates_head = []
 # A head with cut_hw > 0 takes the fast path (no tomb): `a_cut_volume_takes_the_slow_path`.
 mut_fast_path_with_cut_hw = []
+mut_marker_before_any_cut = []
 # A purge of one incarnation admits another's head: `a_purge_of_an_absent_head_or_another_incarnation_writes_nothing`.
 mut_purge_plan_ignores_inc = []
 # A held head's version is dropped at admission: `a_held_head_is_deleted_at_the_version_held`.
@@ -116,6 +118,7 @@ mut_n4_today = []
 mut_resize_drops_the_token = []
 mut_reopen_discards_unsynced = []
 mut_unwind_keeps_manifest = []
+mut_unwind_deletes_adopted = []
 # Mutations of the snapshot-owner decisions (`snapshot_owner`): `cargo verus verify --features mut_x` (see
 # `scripts/verify-kernels.sh`) must go red under each, and the named glidefs test must fail.
 # `list_snapshots_owned` lists every owner's markers: router `test_owned_snapshot_is_listed_by_owner_and_idempotent`.
@@ -171,6 +174,8 @@ mut_attach_keeps_deviceless = []
 mut_attach_answers_before_live = []
 # A registration still running when the attach is dropped counts as registered at the guard's decision: Verus red on `attach_kernel::lemma_every_registration_event_keeps_the_invariant`.
 mut_drop_counts_inflight_registration = []
+# A second attach of a name is admitted while the first is in progress: Verus red on `attach_kernel::lemma_every_name_event_keeps_the_invariant`.
+mut_attach_no_hold = []
 
 # A named pack past its grace period is reclaimed; only snapshots name a pack: Verus red on `pack_liveness::pack_verdict`.
 mut_gc_reclaims_named = []
@@ -519,6 +524,10 @@ mut_run_file_always_removed = []
 mut_scan_ignores_ownership = []
 # The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
 mut_scan_skips_dead = []
+# The startup scan deletes the parked device of a withheld export: Verus red on `ublk_ctrl_kernel::scan_verdict`.
+mut_scan_reclaims_owed = []
+# A detach gives up a withheld export a retry can still serve: Verus red on `export_lifecycle::thm_a_detach_drops_only_what_can_never_serve`.
+mut_detach_forgets_withheld = []
 # A device with no ownership marker (the old `none` name, which every device read as) is taken for glidefs's: Verus red and `the_scan_never_touches_a_device_without_glidefss_mark`.
 mut_scan_unmarked_is_owned = []
 # The sweep deletes the id the scan probed without re-reading the device: Verus red and `the_sweep_rechecks_the_device_before_it_deletes_it`.
@@ -701,6 +710,8 @@ mut_f14_today = []
 mut_f15_today = []
 # The flushing file is unlinked with a copy from it not yet synced (recovery's copy-back, a failed flush's give-back): `thm_f_the_flushing_file_stays_until_its_copies_are_synced`.
 mut_f16_today = []
+# The rotated file's handle is let go while the file stays for recovery, so no later FLUSH syncs it: `close_rotated`.
+mut_rotated_closed_while_kept = []
 # Recovery ignores the WAL's marks: a write acknowledged after the last `.meta` is read from the store: `thm_f_every_block_is_recoverable`.
 mut_f17_today = []
 # Recovery copies a block the WAL names after the rotation over from the flushing file: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
@@ -926,6 +937,12 @@ mut_create_ignores_what_is_owed = []
 mut_reread_not_judged = []
 # Bug 29. `mut_drain_alone_clears_mark`: the mark's clear needs no quiesced export (a drain of a writable export clears it).
 mut_drain_alone_clears_mark = []
+# A write acknowledged after the writer mark was cleared. A teardown closes the export's write gate and clears only with `handoff_phase::WritesEnded`.
+# `mut_teardown_leaves_gate_open`: the close does nothing. `mut_writes_ended_ignores_inflight`: the proof is built with writes running.
+# `mut_closed_gate_reopens`: an aborted handoff's unfreeze reopens a closed gate.
+mut_teardown_leaves_gate_open = []
+mut_writes_ended_ignores_inflight = []
+mut_closed_gate_reopens = []
 # `mut_failed_create_clears_ahead`: a failed create's unwind clears the writer mark although the manifest is ahead of the store.
 mut_failed_create_clears_ahead = []
 # `mut_unwind_removes_own_mark`: a failed create's unwind removes the local files although the head holds the mark their attach id owns.
@@ -949,6 +966,9 @@ mut_rollback_no_fence = []
 mut_rollback_ignores_name = []
 # `mut_seize_keeps_mark_since`: a later attach of the same cache keeps the earlier attach's name.
 mut_seize_keeps_mark_since = []
+# A writer that re-opens the same cache. `mut_restamp_keeps_name`: the restamp leaves `mark_since`. `mut_reopen_owes_nothing`: an open that wrote nothing owes no restamp.
+mut_restamp_keeps_name = []
+mut_reopen_owes_nothing = []
 # An attach whose token is equal but whose holder differs writes nothing (write == seize): `reconcile` cannot see a holder change.
 mut_attach_skips_holder_change = []
 mut_slot_lost_abandons = []
