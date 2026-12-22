@@ -1,8 +1,8 @@
 //! Hand-written histories. Volume 0, page 0 unless said otherwise; node 0 holds it first, at generation 1.
 use super::H;
 use crate::check::judge;
-use crate::history::{Answer, DiskLeft, Page};
-use crate::plan::{Control, Fill, Io, NodeId, Source, StepId, Vol};
+use crate::history::{Answer, DiskLeft, Page, What};
+use crate::plan::{Control, Fault, Fill, Io, NodeId, Source, StepId, Vol};
 
 const ZERO: Page = Page::Zero;
 fn w(step: StepId) -> Page {
@@ -191,6 +191,11 @@ fn zeros_are_one_value_from_many_writes() {
 #[test]
 fn garbage_and_foreign_values_are_named() {
     story(|h| h.read(0, Page::Garbage)).illegal("garbage");
+    story(|h| {
+        h.push(What::Fault { step: 0, fault: Fault::FlipBits { node: 0, n: 1 } });
+        h.read(0, Page::Garbage);
+    })
+    .illegal("damaged_bytes");
     story(|h| {
         h.ctl(0, 1, Control::Create { on: 0 }, 1);
         let other = h.write_at(0, 1);

@@ -11,7 +11,7 @@ use super::copies::Cut;
 use super::ownership::{Disk, Mark, Owner, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fault, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -71,6 +71,8 @@ pub struct Data {
     /// Every write sent, for what a foreign value was.
     written: BTreeMap<StepId, (Vol, Time)>,
     epochs: BTreeMap<NodeId, u32>,
+    /// A disk has had a bit flipped, so bytes that are no write's are told apart from a torn write's.
+    flipped: bool,
 }
 
 fn broken(rule: &str, kind: &str, text: String) -> Violation {
@@ -93,6 +95,7 @@ impl Rule for Data {
                 None => {}
             },
             What::Down { boot, disk } => self.down(*boot, *disk),
+            What::Fault { fault: Fault::FlipBits { .. }, .. } => self.flipped = true,
             _ => {}
         }
         Ok(())
@@ -198,7 +201,9 @@ impl Data {
                         return Err(broken("copies", kind, text()));
                     }
                 }
-                Err(broken("data", bad.kind, text()))
+                // Never an excuse: damage is answered with the true value or an error.
+                let kind = if self.flipped && got == Page::Garbage { "damaged_bytes" } else { bad.kind };
+                Err(broken("data", kind, text()))
             }
         }
     }
