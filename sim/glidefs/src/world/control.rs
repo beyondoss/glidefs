@@ -7,7 +7,7 @@
 //!
 //! | Action | Requests | What an answer makes the caller do |
 //! |---|---|---|
-//! | Create, fork of a base (`G:2173`) | `PUT ?intent=create&who` `{size_gb, kind, ublk_queues, from?, tok}`; `POST /snapshot {tag: name}` | PUT 4xx: nothing was made. PUT 5xx or none: the record stays `Creating` and the same PUT is sent again (`volume/recovery.rs:138`). Tag refused: purge with no token (`volume/recovery.rs:336`), which GlideFS refuses of a stamped volume, so the create is sent again |
+//! | Create, fork of a base (`G:2173`) | `PUT ?intent=create&who` `{size_gb, kind, ublk_queues, from?, tok}`; `POST /snapshot {tag: name}` | PUT 4xx: nothing was made. PUT 5xx or none: the record stays `Creating` and the same PUT is sent again (`volume/recovery.rs`, `ReplayCreate`). A replay that fails, or a tag that does: the volume is purged at the create's token and no PUT is sent again (`abort_failed_fork`, the sweep's `sweep_record`). So a create whose node lost its disk, and with it the holder's incarnation (`409 name_exists`), ends |
 //! | Fork of a snapshot (`G:2552`, `M:1233`) | `PUT` with `from: snapshot:v@inc@seq`, no token; `POST /snapshot {tag}`; `DELETE ?ref`; then an attach | As above |
 //! | Fork of a volume (`G:1841`) | on the source's node: `PUT ?intent=create&from_pool&from_inc` with `from: volume:v`, class `instance`, no token; then an attach | As above |
 //! | `503 retry_later` on any PUT (`G:947`) | the same PUT, six times at most, after 1 s or more | Spent: a refused call |
@@ -553,9 +553,11 @@ impl Control {
                 let field = |f: &str| reply[f].as_str().expect("a create's reply names its head").to_string();
                 v.record = Some((field("pool"), field("inc")));
             }
+            // A create GlideFS had answered Ok was cut short and cannot be done again: what it made goes.
+            _ if v.record.is_some() => return self.abort(run, v, m.token),
             // A refusal of the first try left nothing under the name.
             _ => {
-                if got.definite() && v.record.is_none() {
+                if got.definite() {
                     v.life = Life::Absent;
                 }
                 return;
@@ -572,17 +574,21 @@ impl Control {
                 _ => true,
             };
         if !done {
-            // `abort_failed_fork`: a purge with no token.
-            let uri = format!("{}&purge=true&generation=0&lease_revision=0", run.named("", v));
-            if self.call(run, on, Request::Purge, Token::default(), Method::DELETE, uri, vec![], COMMAND).ok() {
-                *v = Volume::default();
-            }
+            self.abort(run, v, m.token);
         } else if matches!(m.from, Origin::Snapshot(_)) {
             v.life = Life::Detached;
             self.place(run, v, on);
         } else {
             (v.life, v.token) = (Life::Attached { on, boot }, token);
         }
+    }
+
+    /// instd's `abort_failed_fork`: nobody was told of the volume, so it is purged at the token its create stamped (a fork of a snapshot or a
+    /// volume has none), and the purge is sent again until answered. instd finds a head whose reply it no longer holds by listing its node's
+    /// (`purge_failed_fork_child`), whatever the incarnation; here the record is kept.
+    fn abort(&self, run: &mut Run, v: &mut Volume, token: Token) {
+        (v.life, v.token) = (Life::Purging, token);
+        self.purge(run, v);
     }
 
     /// `PUT ?intent=attach` of a volume of `bytes`.
