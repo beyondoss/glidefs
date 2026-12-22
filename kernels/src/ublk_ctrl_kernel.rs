@@ -2,10 +2,19 @@
 //! Called by `ublk/mod.rs` (`add_device`, `recover_quiesced_devices`) and by `ublk-core`'s `ctrl.rs` (`ublk_err_to_result`, `start_user_recover`).
 //!
 //! Ownership is the [`OWNER_MARK`] glidefs writes into the device's `ublksrv_flags` at `ADD_DEV`; a device without it is never touched.
-//! * [`add_verdict`]: `add_device` recovers a parked device in place only if it carries the mark, is `QUIESCED`, and its recorded export is the export being added. Anything else registers a new device.
-//! * [`scan_verdict`]: the startup scan reports a device without the mark `Foreign` and leaves it alone, skips one that is `LIVE` (a daemon serves it), or whose export is already registered;
-//!   it kills (stop, then delete) every other marked device, `DEAD` or `QUIESCED`, that it cannot place (`DEAD`; or no recorded
-//!   export, or one with no handler), and recovers a `QUIESCED` one onto the export it records only if that export is not registered and has a handler.
+//! A parked (`QUIESCED`) device is the disk a running guest holds open: it is deleted only on a positive fact, that its run file names an export
+//! this node neither serves nor owes (purged, detached, or never this node's). "It cannot be read" and "it could not be recovered now" are not
+//! that fact.
+//!
+//! * [`add_verdict`]: `add_device` recovers a parked device in place only if it carries the mark, is `QUIESCED`, and its recorded export is the export
+//!   being added. A marked `QUIESCED` device whose record cannot be read is `Hold`: nothing is added beside it, the add fails. Anything else
+//!   registers a new device.
+//! * [`scan_verdict`]: the startup scan reports a device without the mark `Foreign` and leaves it alone, skips one that is `LIVE` (a daemon serves it),
+//!   or whose export is already registered, deletes a `DEAD` one (it has no disk), recovers a `QUIESCED` one onto the export it records when that
+//!   export has a handler, leaves one whose export is owed, answers `Unknown` (left alone, an error) for one whose record cannot be read, and
+//!   deletes the rest.
+//! * [`reclaim_verdict`]: the delete's re-check. It never deletes a device this process is building, whatever the scan saw.
+//! * [`after_failed_build`]: a failed register deletes the device it added; a failed recovery never deletes the device it was recovering.
 //! * [`ctrl_verdict`]: a control command's result is `Done` only when non-negative. `-EBUSY` is `Retry` only for a command that may retry and
 //!   only while its wait is under budget; it is never success.
 //!
@@ -102,10 +111,20 @@ pub enum Add {
     Recover,
     /// No device to take over: register a new one.
     Register,
+    /// A parked glidefs device is at the id and its record cannot be read: neither recovered nor replaced.
+    Hold,
 }
 
 pub open spec fn add_verdict_spec(mark: u64, state: u32, recorded: Option<Seq<u8>>, wanted: Seq<u8>) -> Add {
-    if owned_spec(mark) && state == QUIESCED && recorded == Some(wanted) { Add::Recover } else { Add::Register }
+    if !(owned_spec(mark) && state == QUIESCED) {
+        Add::Register
+    } else if recorded == Some(wanted) {
+        Add::Recover
+    } else if recorded is None && !cfg!(feature = "mut_add_replaces_unnamed") {
+        Add::Hold
+    } else {
+        Add::Register
+    }
 }
 
 /// `mark`, `state`: the kernel device at the export's persisted id; `recorded`: the export its run-dir JSON names (none if unreadable);
@@ -122,7 +141,8 @@ pub fn add_verdict(mark: u64, state: u32, recorded: Option<&[u8]>, wanted: &[u8]
             Some(x) => {
                 if bytes_eq(x, wanted) { Add::Recover } else { Add::Register }
             },
-            None => Add::Register,
+            // Today (`mut_add_replaces_unnamed`): a second device is added beside the one the guest holds.
+            None => if cfg!(feature = "mut_add_replaces_unnamed") { Add::Register } else { Add::Hold },
         }
     } else {
         Add::Register
@@ -153,6 +173,8 @@ pub proof fn thm_a_device_is_recovered_onto_an_export_only_when_it_is_glidefs_qu
         },
         // Liveness partner: the device that is glidefs's, parked, and records this export is recovered.
         (owned_spec(mark) && state == QUIESCED && recorded == Some(wanted)) ==> add_verdict_spec(mark, state, recorded, wanted) == Add::Recover,
+        // Only a parked glidefs device holds an add back; a readable record never does (the hold ends once the record can be read).
+        add_verdict_spec(mark, state, recorded, wanted) == Add::Hold ==> owned_spec(mark) && state == QUIESCED && recorded is None,
 {
 }
 
@@ -162,63 +184,74 @@ pub proof fn thm_a_device_is_recovered_onto_an_export_only_when_it_is_glidefs_qu
 pub enum Scan {
     /// Not provably glidefs's (no [`OWNER_MARK`]): never touched; the shell logs and counts it.
     Foreign,
-    /// Leave the device alone: glidefs's, but `LIVE` or already held by a registered export.
+    /// Leave the device alone: glidefs's, but `LIVE`, already held by a registered export, or parked for an export the node owes.
     Skip,
-    /// A parked glidefs device nothing can serve: delete it.
+    /// A parked glidefs device whose record cannot be read: whose disk it is is not known. Left alone; the shell logs an error and counts it.
+    Unknown,
+    /// A device nothing will ever serve: delete it.
     Kill,
     /// Recover it onto the export it records.
     Recover,
 }
 
-pub open spec fn scan_verdict_spec(mark: u64, state: u32, placed: bool, registered: bool, owed: bool) -> Scan {
+pub open spec fn scan_verdict_spec(mark: u64, state: u32, placed: bool, registered: bool, named: bool, owed: bool) -> Scan {
     if !owned_spec(mark) {
         Scan::Foreign
     } else if registered || !(state == DEAD || state == QUIESCED) {
         Scan::Skip
-    } else if state == QUIESCED && placed {
+    } else if state == DEAD {
+        Scan::Kill
+    } else if placed {
         Scan::Recover
-    } else if state == QUIESCED && owed {
+    } else if !named {
+        Scan::Unknown
+    } else if owed {
         Scan::Skip
     } else {
         Scan::Kill
     }
 }
 
-/// `placed`: the run-dir JSON names an export and the router has a handler for it; `registered`: that export already has a device; `owed`: the
-/// node owes that export and does not serve it yet (withheld). A parked device of an owed export is left for the retry that places it: its guest
-/// holds it open, and deleting it takes the disk away for good.
-/// A leftover glidefs device is `DEAD` (added, never started, or stopped: a reservation dropped at shutdown) or `QUIESCED` (its daemon died under
-/// `UBLK_F_USER_RECOVERY`); `LIVE` has a daemon serving it and is skipped.
+/// `placed`: the run file names an export and the router has a handler for it; `registered`: that export already has a device (or this process
+/// holds one for it); `named`: the run file was read and names an export; `owed`: the node still owes that export (withheld, resizing, or in its
+/// device map, which a detach or a purge removes it from).
+/// A `DEAD` device (added, never started, or stopped: a reservation dropped at shutdown) has no disk anyone holds. A `QUIESCED` one (its daemon
+/// died under `UBLK_F_USER_RECOVERY`) is a guest's open disk: it is deleted only when it names an export nobody here owes.
 #[cfg(not(feature = "mut_scan_ignores_ownership"))]
 #[cfg(not(feature = "mut_scan_skips_dead"))]
 #[cfg(not(feature = "mut_scan_reclaims_owed"))]
-pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, owed: bool) -> (r: Scan)
+#[cfg(not(feature = "mut_scan_reclaims_unnamed"))]
+pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, named: bool, owed: bool) -> (r: Scan)
     ensures
-        r == scan_verdict_spec(mark, state, placed, registered, owed),
+        r == scan_verdict_spec(mark, state, placed, registered, named, owed),
         (r is Foreign) == !owned_spec(mark),
-        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && !(state == QUIESCED && owed),
+        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && (state == QUIESCED ==> named && !owed && !placed),
         r is Recover ==> owned_spec(mark) && state == QUIESCED && placed && !registered,
 {
     if !owned(mark) {
         Scan::Foreign
     } else if registered || !(state == DEAD || state == QUIESCED) {
         Scan::Skip
-    } else if state == QUIESCED && placed {
+    } else if state == DEAD {
+        Scan::Kill
+    } else if placed {
         Scan::Recover
-    } else if state == QUIESCED && owed {
+    } else if !named {
+        Scan::Unknown
+    } else if owed {
         Scan::Skip
     } else {
         Scan::Kill
     }
 }
 
-/// Bite-test mutation (the scan before this row's widening skipped a non-QUIESCED device: a `DEAD` one a dropped reservation left is never reclaimed).
+/// Bite-test mutation: a non-QUIESCED device is skipped, so a `DEAD` one a dropped reservation left is never reclaimed.
 #[cfg(feature = "mut_scan_skips_dead")]
-pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, owed: bool) -> (r: Scan)
+pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, named: bool, owed: bool) -> (r: Scan)
     ensures
-        r == scan_verdict_spec(mark, state, placed, registered, owed),
+        r == scan_verdict_spec(mark, state, placed, registered, named, owed),
         (r is Foreign) == !owned_spec(mark),
-        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && !(state == QUIESCED && owed),
+        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && (state == QUIESCED ==> named && !owed && !placed),
         r is Recover ==> owned_spec(mark) && state == QUIESCED && placed && !registered,
 {
     if !owned(mark) {
@@ -227,6 +260,8 @@ pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, owed:
         Scan::Skip
     } else if placed {
         Scan::Recover
+    } else if !named {
+        Scan::Unknown
     } else if owed {
         Scan::Skip
     } else {
@@ -236,93 +271,127 @@ pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, owed:
 
 /// Bite-test mutation: a device is judged on its recorded export alone.
 #[cfg(feature = "mut_scan_ignores_ownership")]
-pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, owed: bool) -> (r: Scan)
+pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, named: bool, owed: bool) -> (r: Scan)
     ensures
-        r == scan_verdict_spec(mark, state, placed, registered, owed),
+        r == scan_verdict_spec(mark, state, placed, registered, named, owed),
         (r is Foreign) == !owned_spec(mark),
-        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && !(state == QUIESCED && owed),
+        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && (state == QUIESCED ==> named && !owed && !placed),
         r is Recover ==> owned_spec(mark) && state == QUIESCED && placed && !registered,
 {
     if registered || !(state == DEAD || state == QUIESCED) {
         Scan::Skip
-    } else if state == QUIESCED && placed {
+    } else if state == DEAD {
+        Scan::Kill
+    } else if placed {
         Scan::Recover
-    } else if state == QUIESCED && owed {
+    } else if !named {
+        Scan::Unknown
+    } else if owed {
         Scan::Skip
     } else {
         Scan::Kill
     }
 }
 
-/// Bite-test mutation (the scan before this: a parked device whose export is withheld is deleted).
+/// Bite-test mutation: a parked device whose export is owed is deleted.
 #[cfg(feature = "mut_scan_reclaims_owed")]
-pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, owed: bool) -> (r: Scan)
+pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, named: bool, owed: bool) -> (r: Scan)
     ensures
-        r == scan_verdict_spec(mark, state, placed, registered, owed),
+        r == scan_verdict_spec(mark, state, placed, registered, named, owed),
         (r is Foreign) == !owned_spec(mark),
-        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && !(state == QUIESCED && owed),
+        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && (state == QUIESCED ==> named && !owed && !placed),
         r is Recover ==> owned_spec(mark) && state == QUIESCED && placed && !registered,
 {
     if !owned(mark) {
         Scan::Foreign
     } else if registered || !(state == DEAD || state == QUIESCED) {
         Scan::Skip
-    } else if state == QUIESCED && placed {
+    } else if state == DEAD {
+        Scan::Kill
+    } else if placed {
         Scan::Recover
+    } else if !named {
+        Scan::Unknown
     } else {
         Scan::Kill
     }
 }
 
-pub proof fn thm_a_scan_reclaims_every_unheld_glidefs_device_and_touches_no_other(
+/// Today: a parked device whose run file cannot be read is deleted as if nobody owned it.
+#[cfg(feature = "mut_scan_reclaims_unnamed")]
+pub fn scan_verdict(mark: u64, state: u32, placed: bool, registered: bool, named: bool, owed: bool) -> (r: Scan)
+    ensures
+        r == scan_verdict_spec(mark, state, placed, registered, named, owed),
+        (r is Foreign) == !owned_spec(mark),
+        r is Kill ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && (state == QUIESCED ==> named && !owed && !placed),
+        r is Recover ==> owned_spec(mark) && state == QUIESCED && placed && !registered,
+{
+    if !owned(mark) {
+        Scan::Foreign
+    } else if registered || !(state == DEAD || state == QUIESCED) {
+        Scan::Skip
+    } else if state == DEAD {
+        Scan::Kill
+    } else if placed {
+        Scan::Recover
+    } else if owed {
+        Scan::Skip
+    } else {
+        Scan::Kill
+    }
+}
+
+pub proof fn thm_a_scan_deletes_a_parked_device_only_when_it_names_an_export_nobody_owes(
     mark: u64,
     state: u32,
     placed: bool,
     registered: bool,
+    named: bool,
     owed: bool,
 )
     ensures
-        scan_verdict_spec(mark, state, placed, registered, owed) == Scan::Kill
-            ==> owned_spec(mark) && !registered && (state == DEAD || state == QUIESCED) && !(state == QUIESCED && owed),
-        scan_verdict_spec(mark, state, placed, registered, owed) == Scan::Recover ==> {
+        scan_verdict_spec(mark, state, placed, registered, named, owed) == Scan::Kill
+            ==> owned_spec(mark) && !registered && (state == DEAD || (state == QUIESCED && named && !owed && !placed)),
+        scan_verdict_spec(mark, state, placed, registered, named, owed) == Scan::Recover ==> {
             &&& owned_spec(mark)
             &&& state == QUIESCED
             &&& placed
             &&& !registered
         },
         // A device that does not carry glidefs's marker is reported foreign and nothing else (never stopped, deleted or recovered), and one that does is not.
-        (scan_verdict_spec(mark, state, placed, registered, owed) == Scan::Foreign) <==> !owned_spec(mark),
-        // Liveness partner: a glidefs device that is DEAD, or QUIESCED with nothing to recover it onto and nothing owed it, and that no export
-        // holds, is reclaimed; a QUIESCED one that records an unregistered export with a handler is recovered.
-        (owned_spec(mark) && !registered && (state == DEAD || (state == QUIESCED && !placed && !owed)))
-            ==> scan_verdict_spec(mark, state, placed, registered, owed) == Scan::Kill,
+        (scan_verdict_spec(mark, state, placed, registered, named, owed) == Scan::Foreign) <==> !owned_spec(mark),
+        // Liveness partner: a glidefs device that is DEAD, or parked for a named export that was purged or detached, and that no export holds,
+        // is reclaimed.
+        (owned_spec(mark) && !registered && (state == DEAD || (state == QUIESCED && named && !placed && !owed)))
+            ==> scan_verdict_spec(mark, state, placed, registered, named, owed) == Scan::Kill,
+        // Liveness partner of leaving it parked: every later scan that has a handler for its export and holds no device for it takes it again
+        // (fairness: the retry runs while the export is withheld, and a recovery that can succeed eventually does).
         (owned_spec(mark) && state == QUIESCED && placed && !registered)
-            ==> scan_verdict_spec(mark, state, placed, registered, owed) == Scan::Recover,
+            ==> scan_verdict_spec(mark, state, placed, registered, named, owed) == Scan::Recover,
 {
 }
 
 /// The sweep's re-check, run on a fresh `GET_DEV_INFO` immediately before `STOP_DEV`/`DEL_DEV`: a device id the scan chose to reclaim may since have been
-/// freed and reused. `mark`, `state`: the device now at that id; `ours_now`: its `ublksrv_pid` is this process (an add of ours is building it);
-/// `failed_recover`: this process recovered it and the recovery failed, so a pid that is ours is expected.
-pub open spec fn reclaim_verdict_spec(mark: u64, state: u32, ours_now: bool, failed_recover: bool) -> bool {
-    owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover)
+/// freed and reused. `mark`, `state`: the device now at that id; `ours_now`: its `ublksrv_pid` is this process (an add of ours is building it).
+pub open spec fn reclaim_verdict_spec(mark: u64, state: u32, ours_now: bool) -> bool {
+    owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now
 }
 
 #[cfg(not(feature = "mut_reclaim_skips_recheck"))]
-pub fn reclaim_verdict(mark: u64, state: u32, ours_now: bool, failed_recover: bool) -> (r: bool)
+pub fn reclaim_verdict(mark: u64, state: u32, ours_now: bool) -> (r: bool)
     ensures
-        r == reclaim_verdict_spec(mark, state, ours_now, failed_recover),
-        r ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover),
+        r == reclaim_verdict_spec(mark, state, ours_now),
+        r ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now,
 {
-    owned(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover)
+    owned(mark) && (state == DEAD || state == QUIESCED) && !ours_now
 }
 
 /// Mutation: the sweep deletes the id it probed without looking again.
 #[cfg(feature = "mut_reclaim_skips_recheck")]
-pub fn reclaim_verdict(mark: u64, state: u32, ours_now: bool, failed_recover: bool) -> (r: bool)
+pub fn reclaim_verdict(mark: u64, state: u32, ours_now: bool) -> (r: bool)
     ensures
-        r == reclaim_verdict_spec(mark, state, ours_now, failed_recover),
-        r ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover),
+        r == reclaim_verdict_spec(mark, state, ours_now),
+        r ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now,
 {
     true
 }
@@ -331,13 +400,48 @@ pub proof fn thm_a_reclaim_deletes_only_a_device_that_is_still_glidefss_and_not_
     mark: u64,
     state: u32,
     ours_now: bool,
-    failed_recover: bool,
 )
     ensures
-        reclaim_verdict_spec(mark, state, ours_now, failed_recover) ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && (!ours_now || failed_recover),
+        reclaim_verdict_spec(mark, state, ours_now) ==> owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now,
         // Liveness partner: a marked DEAD or QUIESCED device another process left is reclaimed.
-        (owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now) ==> reclaim_verdict_spec(mark, state, ours_now, failed_recover),
+        (owned_spec(mark) && (state == DEAD || state == QUIESCED) && !ours_now) ==> reclaim_verdict_spec(mark, state, ours_now),
 {
+}
+
+// ---- a build that failed ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// The device this build added: stop and delete it.
+    Delete,
+    /// A parked device this build was recovering: never stopped or deleted.
+    Keep,
+}
+
+pub open spec fn after_failed_build_spec(recovering: bool) -> Undo {
+    if recovering { Undo::Keep } else { Undo::Delete }
+}
+
+/// `recovering`: the build that failed (or panicked) was the recovery of a parked device, not an `ADD_DEV`.
+#[cfg(not(feature = "mut_failed_recover_deletes"))]
+pub fn after_failed_build(recovering: bool) -> (r: Undo)
+    ensures
+        r == after_failed_build_spec(recovering),
+        recovering ==> r == Undo::Keep,
+        !recovering ==> r == Undo::Delete,
+{
+    if recovering { Undo::Keep } else { Undo::Delete }
+}
+
+/// Today: a recovery that failed after `START_USER_RECOVERY` deletes the running guest's disk, as a failed add does.
+#[cfg(feature = "mut_failed_recover_deletes")]
+pub fn after_failed_build(recovering: bool) -> (r: Undo)
+    ensures
+        r == after_failed_build_spec(recovering),
+        recovering ==> r == Undo::Keep,
+        !recovering ==> r == Undo::Delete,
+{
+    Undo::Delete
 }
 
 // ---- a control command's result ----

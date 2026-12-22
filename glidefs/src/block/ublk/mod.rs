@@ -66,6 +66,12 @@ pub static SCAN_SKIPPED_UNOWNED: AtomicU64 = AtomicU64::new(0);
 /// this process): `reclaim_verdict` refused it. Each is a `warn` log; nothing was stopped or deleted.
 pub static SCAN_RECLAIM_CHANGED: AtomicU64 = AtomicU64::new(0);
 
+/// Parked glidefs devices the scan could not identify (their run file or control device cannot be read): left alone. Each is an `error` log.
+pub static SCAN_UNKNOWN_DEVICES: AtomicU64 = AtomicU64::new(0);
+
+/// Recoveries of a parked device that failed: the device stays parked and its export is withheld and retried. Each is an `error` log.
+pub static RECOVER_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 /// Default number of I/O queues per device.
 const DEFAULT_NR_QUEUES: u16 = 1;
 
@@ -103,6 +109,97 @@ struct ProbedDev {
     nr_queues: u16,
 }
 
+/// What the scan does with the probed devices. `kill` is the only list a device is deleted from, and it is complete before any recovery runs.
+struct ScanPlan<H> {
+    /// `(dev_id, export, handler, queues)`
+    recover: Vec<(i32, String, H, u16)>,
+    kill: Vec<i32>,
+}
+
+/// Ask `ublk_ctrl_kernel::scan_verdict` about every probed device. `held`: this process has or is building a device for the export;
+/// `owed`: the node still owes it.
+fn plan_scan<H>(
+    probed: Vec<ProbedDev>,
+    get_handler: impl Fn(&str) -> Option<H>,
+    held: impl Fn(&str) -> bool,
+    owed: impl Fn(&str) -> bool,
+) -> ScanPlan<H> {
+    use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
+    let mut plan = ScanPlan { recover: Vec::new(), kill: Vec::new() };
+    for p in probed {
+        let name = p.export_name.as_deref();
+        // A device is placed when its JSON records an export that has a handler.
+        let placed = p.export_name.clone().zip(name.and_then(&get_handler));
+        match scan_verdict(p.mark, p.state, placed.is_some(), name.is_some_and(&held), name.is_some(), name.is_some_and(&owed)) {
+            Scan::Foreign => {
+                // No glidefs mark: another consumer's device, or one whose owner cannot be proven. Never stopped or deleted.
+                SCAN_SKIPPED_UNOWNED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(dev_id = p.dev_id, state = p.state, mark = p.mark, "ublk device does not carry glidefs's ownership mark; left alone");
+            }
+            Scan::Skip => {
+                tracing::debug!(dev_id = p.dev_id, state = p.state, "skipping ublk device (LIVE, its export has a device, or the node owes it)");
+            }
+            Scan::Unknown => {
+                SCAN_UNKNOWN_DEVICES.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(dev_id = p.dev_id, "a parked glidefs device has no readable record of its export: left alone");
+            }
+            Scan::Kill => {
+                tracing::warn!(
+                    dev_id = p.dev_id, state = p.state, export = ?p.export_name,
+                    "glidefs device is DEAD, or parked for an export this node does not own; queuing for reclaim"
+                );
+                plan.kill.push(p.dev_id);
+            }
+            Scan::Recover => {
+                // `scan_verdict` answers Recover only for a placed device.
+                let (export_name, handler) = placed.expect("Recover implies placed");
+                plan.recover.push((p.dev_id, export_name, handler, p.nr_queues));
+            }
+        }
+    }
+    plan
+}
+
+/// Recover each planned device, [`RECOVERY_CONCURRENCY`] at a time. A failure leaves its device parked: counted, logged, and returned by
+/// name so the router withholds the export and tries again. Nothing here can delete.
+async fn run_recoveries<H, D, E, F>(
+    list: Vec<(i32, String, H, u16)>,
+    recover: impl Fn(i32, String, H, u16) -> F,
+) -> (Vec<(String, D)>, Vec<(String, E)>)
+where
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<D, E>>,
+{
+    use futures::stream::{self, StreamExt};
+    let outcomes: Vec<(i32, String, Result<D, E>)> = stream::iter(list)
+        .map(|(dev_id, export_name, handler, nr_queues)| {
+            let built = recover(dev_id, export_name.clone(), handler, nr_queues);
+            async move { (dev_id, export_name, built.await) }
+        })
+        .buffer_unordered(RECOVERY_CONCURRENCY)
+        .collect()
+        .await;
+    let (mut recovered, mut parked) = (Vec::new(), Vec::new());
+    for (dev_id, export_name, outcome) in outcomes {
+        match outcome {
+            Ok(device) => recovered.push((export_name, device)),
+            Err(e) => {
+                RECOVER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(dev_id, export = %export_name, error = %e, "recovery failed: the device stays parked and is tried again");
+                parked.push((export_name, e));
+            }
+        }
+    }
+    (recovered, parked)
+}
+
+/// What a recovery pass did: the devices now served, and the exports whose parked device it could not take (with why).
+#[derive(Debug, Default)]
+pub struct Recovered {
+    pub recovered: usize,
+    pub parked: Vec<(String, String)>,
+}
+
 /// The server holds as many queues as its pool has slots for. Returned (inside the `anyhow::Error`
 /// from [`UblkServer::add_device`]) before any kernel device exists, so a caller can tell "full"
 /// from "failed" with `downcast_ref`.
@@ -125,6 +222,8 @@ pub struct UblkServer {
     max_devices: Option<usize>,
     features: KernelFeatures,
     devices: HashMap<String, device::UblkDevice>,
+    /// Parked devices a failed recovery could not let go of: never served, deleted only by a purge or detach of the name.
+    halted: HashMap<String, device::UblkDevice>,
     /// Directory for persisting device ID mapping (enables stable device paths).
     cache_dir: Option<PathBuf>,
     /// The device-id map's file, written off this server's mutex (`device_map`).
@@ -193,6 +292,8 @@ pub struct Reservation {
     features: KernelFeatures,
     pool: Arc<WorkerPool>,
     /// The kernel device id the register placed (`-1` until it has one): a register that panics leaves the device up, and this names it.
+    /// The register is recovering a parked device, so a panic must not delete it.
+    recovering: std::sync::atomic::AtomicBool,
     placed: Arc<std::sync::atomic::AtomicI32>,
     /// Cleared by `commit_device`; a reservation dropped while still armed was abandoned (its future was cancelled) and is released.
     armed: std::sync::atomic::AtomicBool,
@@ -270,6 +371,7 @@ impl UblkServer {
             max_devices: None,
             features,
             devices: HashMap::new(),
+            halted: HashMap::new(),
             cache_dir: None,
             device_map: device_map::DeviceMap::new(None),
             startup_ids: None,
@@ -338,17 +440,17 @@ impl UblkServer {
         if self.features.zero_copy {
             // The pool already counts the queues a running register has placed, so adding every pending slot counts those twice: this
             // never admits past the pool, and is exact whenever no register is running.
-            let registered: usize = self.devices.values().map(|d| usize::from(d.nr_queues())).sum();
+            let registered: usize = self.devices.values().chain(self.halted.values()).map(|d| usize::from(d.nr_queues())).sum();
             registered.max(self.pool.zc_queues_in_use() + pending)
         } else {
-            let registered: usize = self.devices.values().map(|d| usize::from(d.nr_queues())).sum();
+            let registered: usize = self.devices.values().chain(self.halted.values()).map(|d| usize::from(d.nr_queues())).sum();
             registered + pending
         }
     }
 
     /// What the table holds for `name`.
     fn entry(&self, name: &str) -> Entry {
-        if self.devices.contains_key(name) {
+        if self.devices.contains_key(name) || self.halted.contains_key(name) {
             Entry::Live
         } else if self.closing.contains(name) {
             Entry::Closing
@@ -596,6 +698,7 @@ impl UblkServer {
             features: self.features.clone(),
             pool: Arc::clone(&self.pool),
             placed: Arc::new(std::sync::atomic::AtomicI32::new(-1)),
+            recovering: std::sync::atomic::AtomicBool::new(false),
             armed: std::sync::atomic::AtomicBool::new(true),
             abandoned: Arc::clone(&self.abandoned),
             settled: Arc::clone(settled),
@@ -628,11 +731,15 @@ impl UblkServer {
             }
             (reserve_kernel::Settle::Release, Err(e)) => {
                 self.pending.remove(export_name);
+                self.hold_half_recovered(export_name, &e);
                 RESERVATION_RELEASES.fetch_add(1, Ordering::Relaxed);
                 Err(e)
             }
             // `settle` is `Publish` or `TearDown` only for a built device, `Release` or `Nothing` only for a failed register.
-            (_, Err(e)) => Err(e),
+            (_, Err(e)) => {
+                self.hold_half_recovered(export_name, &e);
+                Err(e)
+            }
             (_, Ok(device)) => Ok(Committed::TearDown(device)),
         }
     }
@@ -748,22 +855,19 @@ impl Reservation {
         let handler = Arc::clone(&self.handler);
         let name = self.name.clone();
         let placed = Some(Arc::clone(&self.placed));
-        // A device the previous run parked for this export is recovered in place when it has the queues asked for; one with another count is
-        // deleted (it is ours, QUIESCED and recorded for this export: nothing serves it) and the device added fresh.
+        // A device the previous run parked for this export is recovered in place, with the queues it has: its guest holds it open, so another
+        // queue count waits for a detach.
         // The preferred id is claimed from the probe to the end of the register: the startup sweep never acts on an id a register holds. An id the sweep
         // holds is taken: nothing is probed or recovered there and the device is added at any id.
         let _claim = self.preferred_id.and_then(crate::block::ublk_id_claim::try_claim_id);
         let parked = match self.preferred_id.filter(|_| _claim.is_some()) {
-            Some(dev_id) => probe_quiesced_glidefs(dev_id, &name).await.map(|q| (dev_id, q)),
+            Some(dev_id) => probe_quiesced_glidefs(dev_id, &name).await?.map(|q| (dev_id, q)),
             None => None,
         };
         if let Some((dev_id, nr_queues)) = parked {
-            if nr_queues == self.need {
-                tracing::info!(export = %name, dev_id, nr_queues, "preferred dev_id is QUIESCED glidefs device — recovering in place");
-                return device::UblkDevice::recover_placed(dev_id, handler, nr_queues, name, &self.features, self.preferred_node, &self.pool, placed).await;
-            }
-            tracing::info!(export = %name, dev_id, parked_queues = nr_queues, wanted_queues = self.need, "QUIESCED glidefs device has another queue count — deleting it, adding fresh");
-            kill_dev_by_id(dev_id).await?;
+            tracing::info!(export = %name, dev_id, nr_queues, wanted_queues = self.need, "preferred dev_id is QUIESCED glidefs device — recovering in place");
+            self.recovering.store(true, Ordering::Release);
+            return device::UblkDevice::recover_placed(dev_id, handler, nr_queues, name, &self.features, self.preferred_node, &self.pool, placed).await;
         }
         device::UblkDevice::register_placed(handler, self.need, name, &self.features, self.preferred_id, self.preferred_node, &self.pool, placed).await
     }
@@ -779,6 +883,13 @@ impl Reservation {
         let Err(e) = built else { return built };
         if e.downcast_ref::<device::RegisterPanicked>().is_none() {
             return Err(e);
+        }
+        {
+            use glidefs_kernels::ublk_ctrl_kernel::{Undo, after_failed_build};
+            if after_failed_build(self.recovering.load(Ordering::Acquire)) == Undo::Keep {
+                RECOVER_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return Err(anyhow::anyhow!("ublk recovery for '{}' panicked; its device stays parked", self.name));
+            }
         }
         let dev_id = self.placed.load(Ordering::Acquire);
         if dev_id < 0 {
@@ -815,20 +926,24 @@ pub async fn kill_dev_by_id(dev_id: i32) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("kill_dev_by_id task: {e}"))?
 }
 
-/// Probe a kernel ublk device by id. Returns `Some(nr_hw_queues)` iff
-/// `ublk_ctrl_kernel::add_verdict` takes it over for `export_name`: the device is ours
-/// (it carries `OWNER_MARK`), is `UBLK_S_DEV_QUIESCED`, and its run-dir JSON records
-/// this export (a device recorded for another export, or none, is never recovered onto this one). Returns `None` for anything else (missing, LIVE, STOPPED, or
-/// owned by a different ublk consumer).
+/// Probe a kernel ublk device by id. `Some(nr_hw_queues)` iff `ublk_ctrl_kernel::add_verdict` takes it over for `export_name`: the
+/// device is ours (it carries `OWNER_MARK`), is `UBLK_S_DEV_QUIESCED`, and its run-dir JSON records this export (a device recorded for
+/// another export is never recovered onto this one). `None`: there is no device at the id, or it is not one to take over.
 ///
-/// Used by `add_device` to detect "the dev_id we want is parked from a
-/// previous run" and switch to the recover path instead of letting
+/// An error when what is there cannot be read (the control device fails, or a parked glidefs device has no readable record): adding a
+/// device beside it would give the export a disk its running guest does not have.
+///
+/// Used by `add_device` to detect "the dev_id we want is parked from a previous run" and switch to the recover path instead of letting
 /// `UBLK_CMD_ADD_DEV` fail with `-EEXIST`.
-async fn probe_quiesced_glidefs(dev_id: i32, export_name: &str) -> Option<u16> {
+async fn probe_quiesced_glidefs(dev_id: i32, export_name: &str) -> anyhow::Result<Option<u16>> {
     let wanted = export_name.to_string();
-    tokio::task::spawn_blocking(move || -> Option<u16> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u16>> {
         use glidefs_kernels::ublk_ctrl_kernel::{add_verdict, Add};
-        let ctrl = ublk_core::ctrl::UblkCtrl::new_simple(dev_id).ok()?;
+        let ctrl = match ublk_core::ctrl::UblkCtrl::new_simple(dev_id) {
+            Ok(c) => c,
+            Err(e) if glidefs_kernels::ublk_admit_kernel::gone_errno(teardown::errno(&e)) => return Ok(None),
+            Err(e) => anyhow::bail!("cannot read ublk device {dev_id}, so no device is added beside it: {e:?}"),
+        };
         let recorded = ctrl
             .get_target_data_from_json()
             .and_then(|v| v.get("export_name")?.as_str().map(String::from));
@@ -838,13 +953,13 @@ async fn probe_quiesced_glidefs(dev_id: i32, export_name: &str) -> Option<u16> {
             recorded.as_deref().map(str::as_bytes),
             wanted.as_bytes(),
         ) {
-            Add::Recover => Some(ctrl.dev_info().nr_hw_queues),
-            Add::Register => None,
+            Add::Recover => Ok(Some(ctrl.dev_info().nr_hw_queues)),
+            Add::Register => Ok(None),
+            Add::Hold => anyhow::bail!("ublk device {dev_id} is parked and has no readable record of its export: nothing is added beside it"),
         }
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|e| anyhow::anyhow!("probe of ublk device {dev_id}: {e}"))?
 }
 
 /// Whether the kernel no longer has the ublk device `dev_id` (its number is free): a teardown that failed and was handed to the background is
@@ -877,30 +992,49 @@ pub async fn unregister_device(
 
 impl UblkServer {
 
+    /// The half-recovered device held for `name`, for a purge or detach to take down.
+    pub(crate) fn take_halted(&mut self, name: &str) -> Option<device::UblkDevice> {
+        self.halted.remove(name)
+    }
+
+    /// Keep the device a failed recovery could not let go of.
+    fn hold_half_recovered(&mut self, name: &str, e: &anyhow::Error) {
+        if let Some(d) = e.downcast_ref::<device::HalfRecovered>().and_then(device::HalfRecovered::take) {
+            self.halted.insert(name.to_string(), d);
+        }
+    }
+
+    /// Publish what a recovery pass built and keep what it could not.
+    fn settle_recoveries(&mut self, recovered: Vec<(String, device::UblkDevice)>, parked: Vec<(String, anyhow::Error)>) -> Recovered {
+        let mut out = Recovered { recovered: recovered.len(), parked: Vec::with_capacity(parked.len()) };
+        for (name, dev) in recovered {
+            self.published(&name);
+            self.devices.insert(name, dev);
+        }
+        for (name, e) in parked {
+            self.hold_half_recovered(&name, &e);
+            out.parked.push((name, format!("{e:#}")));
+        }
+        out
+    }
+
     /// Scan for ublk devices left behind by a previous crash and
-    /// recover them. After the scan, any **unrecoverable** glidefs-owned
-    /// device (`DEAD` or `QUIESCED`, carrying `OWNER_MARK` — orphan from a mid-startup crash
-    /// where JSON wasn't persisted, no matching export handler, etc.)
-    /// is killed. This prevents kernel-state-damage loops where a
-    /// crash-restarting daemon accumulates orphans across iterations.
+    /// recover them. After the scan a glidefs-owned device (`OWNER_MARK`) is
+    /// deleted only when `ublk_ctrl_kernel::scan_verdict` says so: it is
+    /// `DEAD`, or it is parked for an export that has no handler and that the
+    /// node does not owe (not in `owed`, not in the device map).
     ///
     /// `get_handler` resolves an export name to its `BlockHandler`.
-    /// Devices whose export has no matching handler are killed (not
-    /// just skipped) — if the daemon's config doesn't include the
-    /// export, the kernel device is by definition garbage from this
-    /// daemon's POV.
-    ///
-    /// Returns the number of successfully recovered devices.
     pub async fn recover_quiesced_devices(
         &mut self,
         get_handler: impl Fn(&str) -> Option<Arc<BlockHandler>>,
         owed: impl Fn(&str) -> bool,
-    ) -> usize {
+    ) -> Recovered {
         self.scan_devices(None, get_handler, owed).await
     }
 
     /// The scan for `name`'s device alone, while others are being added: recovers it onto `handler`, or reclaims it when there is none.
-    pub(crate) async fn recover_quiesced_devices_of(&mut self, name: &str, handler: Option<Arc<BlockHandler>>) -> usize {
+    pub(crate) async fn recover_quiesced_devices_of(&mut self, name: &str, handler: Option<Arc<BlockHandler>>) -> Recovered {
         self.scan_devices(Some(name), |_| handler.clone(), |_| false).await
     }
 
@@ -909,10 +1043,10 @@ impl UblkServer {
         only: Option<&str>,
         get_handler: impl Fn(&str) -> Option<Arc<BlockHandler>>,
         owed: impl Fn(&str) -> bool,
-    ) -> usize {
+    ) -> Recovered {
         if !self.features.recovery {
             tracing::debug!("kernel does not support UBLK_F_USER_RECOVERY, skipping scan");
-            return 0;
+            return Recovered::default();
         }
 
         // Scan + probe every candidate in one spawn_blocking. CTRL_URING
@@ -939,7 +1073,10 @@ impl UblkServer {
                 let ctrl = match ublk_core::ctrl::UblkCtrl::new_simple(dev_id) {
                     Ok(c) => c,
                     Err(e) => {
-                        tracing::debug!(dev_id, error = %e, "cannot open ublk ctrl, skipping");
+                        if !glidefs_kernels::ublk_admit_kernel::gone_errno(teardown::errno(&e)) {
+                            SCAN_UNKNOWN_DEVICES.fetch_add(1, Ordering::Relaxed);
+                            tracing::error!(dev_id, error = %e, "cannot read a ublk device: left alone");
+                        }
                         continue;
                     }
                 };
@@ -960,54 +1097,28 @@ impl UblkServer {
         .unwrap_or_default();
 
         if probed.is_empty() {
-            return 0;
+            return Recovered::default();
         }
 
         tracing::info!(count = probed.len(), "scanning ublk devices for QUIESCED state");
 
-        // Classify probed devices into (recover, orphan). Both
-        // categorisation and `get_handler` are cheap and have to run on
-        // the calling task anyway (`get_handler` isn't required to be
-        // Send/Sync).
-        let mut to_recover: Vec<(i32, String, Arc<BlockHandler>, u16)> = Vec::new();
-        // (dev id, whether this process's recovery of it failed)
-        let mut orphans_to_kill: Vec<(i32, bool)> = Vec::new();
-        for p in probed.into_iter().filter(|p| only.is_none_or(|n| p.export_name.as_deref() == Some(n))) {
-            use glidefs_kernels::ublk_ctrl_kernel::{scan_verdict, Scan};
-            // A device is placed when its JSON records an export that has a handler.
-            let placed = p
-                .export_name
-                .as_deref()
-                .and_then(|e| get_handler(e))
-                .zip(p.export_name.clone());
-            let registered = p
-                .export_name
-                .as_deref()
-                .is_some_and(|e| !reserve_kernel::recover_may_insert(self.entry(e)));
-            let owed = p.export_name.as_deref().is_some_and(&owed);
-            match scan_verdict(p.mark, p.state, placed.is_some(), registered, owed) {
-                Scan::Foreign => {
-                    // No glidefs mark: another consumer's device, or one whose owner cannot be proven. Never stopped or deleted.
-                    SCAN_SKIPPED_UNOWNED.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(dev_id = p.dev_id, state = p.state, mark = p.mark, "ublk device does not carry glidefs's ownership mark; left alone");
-                }
-                Scan::Skip => {
-                    tracing::debug!(dev_id = p.dev_id, state = p.state, "skipping ublk device (LIVE, its export has a device, or it is held for a withheld export)");
-                }
-                Scan::Kill => {
-                    tracing::warn!(
-                        dev_id = p.dev_id, state = p.state, export = ?p.export_name,
-                        "leftover glidefs device is DEAD or has no export or handler to recover onto; queuing for reclaim"
-                    );
-                    orphans_to_kill.push((p.dev_id, false));
-                }
-                Scan::Recover => {
-                    // `scan_verdict` answers Recover only for a placed device (thm_a_scan_reclaims_every_unheld_glidefs_device_and_touches_no_other).
-                    let (handler, export_name) = placed.expect("Recover implies placed");
-                    to_recover.push((p.dev_id, export_name, handler, p.nr_queues));
-                }
+        // What the node owes: the caller's list, and every name the device map keeps (a detach or a purge takes it out before it asks
+        // for this scan). A map that cannot be read proves nothing was purged.
+        let kept: Option<std::collections::HashSet<String>> = match self.kept() {
+            Ok(k) => Some(k.keys().cloned().collect()),
+            Err(e) => {
+                tracing::error!(error = %e, "the ublk device map cannot be read: no parked device is reclaimed");
+                None
             }
-        }
+        };
+        let probed = probed.into_iter().filter(|p| only.is_none_or(|n| p.export_name.as_deref() == Some(n))).collect();
+        let plan = plan_scan(
+            probed,
+            get_handler,
+            |name| !reserve_kernel::recover_may_insert(self.entry(name)),
+            |name| owed(name) || kept.as_ref().is_none_or(|k| k.contains(name)),
+        );
+        let orphans_to_kill = plan.kill;
 
         // Run `recover()` concurrently. Each call wraps its kernel ops
         // in its own `spawn_blocking` (separate CTRL_URING per thread),
@@ -1015,62 +1126,16 @@ impl UblkServer {
         // plane ioctls. Worker pool absorbs concurrent `AddQueue` since
         // dispatch hashes by `(export, qid)` across K workers.
         let preferred_node = self.preferred_node();
-        let recovered_devices: Vec<Result<(String, device::UblkDevice), i32>> = {
-            use futures::stream::{self, StreamExt};
-            stream::iter(to_recover)
-                .map(|(dev_id, export_name, handler, nr_queues)| {
-                    let features = self.features.clone();
-                    let pool = &self.pool;
-                    async move {
-                        tracing::info!(
-                            dev_id, export = %export_name, nr_queues,
-                            "recovering QUIESCED ublk device"
-                        );
-                        match device::UblkDevice::recover(
-                            dev_id,
-                            handler,
-                            nr_queues,
-                            export_name.clone(),
-                            &features,
-                            preferred_node,
-                            pool,
-                        )
-                        .await
-                        {
-                            Ok(dev) => {
-                                tracing::info!(
-                                    dev_id, export = %export_name,
-                                    path = %dev.dev_path().display(),
-                                    "ublk device recovered"
-                                );
-                                Ok((export_name, dev))
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    dev_id, export = %export_name, error = %e,
-                                    "recover failed; queuing for kill"
-                                );
-                                Err(dev_id)
-                            }
-                        }
-                    }
-                })
-                .buffer_unordered(RECOVERY_CONCURRENCY)
-                .collect()
-                .await
-        };
-
-        let mut recovered = 0usize;
-        for outcome in recovered_devices {
-            match outcome {
-                Ok((name, dev)) => {
-                    self.published(&name);
-                    self.devices.insert(name, dev);
-                    recovered += 1;
-                }
-                Err(dev_id) => orphans_to_kill.push((dev_id, true)),
+        let (recovered, parked) = run_recoveries(plan.recover, |dev_id, export_name, handler, nr_queues| {
+            let features = self.features.clone();
+            let pool = &self.pool;
+            async move {
+                tracing::info!(dev_id, export = %export_name, nr_queues, "recovering QUIESCED ublk device");
+                device::UblkDevice::recover(dev_id, handler, nr_queues, export_name, &features, preferred_node, pool).await
             }
-        }
+        })
+        .await;
+        let out = self.settle_recoveries(recovered, parked);
 
         // Detach the orphan sweep into a background task so daemon
         // startup isn't blocked on it.
@@ -1086,8 +1151,8 @@ impl UblkServer {
         // systemd's `TimeoutStartSec` would expire, the restart loop
         // would kick in, and the host would be effectively offline.
         //
-        // Correctness argument for backgrounding: orphans by definition
-        // have no matching export in the daemon's config. They serve no
+        // Correctness argument for backgrounding: a reclaimed device is DEAD,
+        // or parked for an export this node does not own. They serve no
         // live I/O. While they sit unreaped, they consume kernel state
         // (a `ublk_device` struct + cdev fd) but nothing serves data
         // through them — recovery already classified them as orphan
@@ -1103,7 +1168,7 @@ impl UblkServer {
             tokio::task::spawn(async move {
                 use futures::stream::{self, StreamExt};
                 let deleted = stream::iter(orphans_to_kill)
-                    .map(|(dev_id, failed_recover)| async move {
+                    .map(|dev_id| async move {
                         tokio::task::spawn_blocking(move || {
                             // Held to the end of the STOP and DEL: a register that wants this id leaves it (and adds at another) while it is held, and
                             // one that holds it first makes the sweep leave it.
@@ -1123,7 +1188,7 @@ impl UblkServer {
                             // The id was chosen at probe time and may have been freed and reused since: `new_simple` has just read the device at
                             // that id afresh, and `reclaim_verdict` judges that device, not the probed one.
                             let ours_now = ctrl.dev_info().ublksrv_pid == std::process::id() as i32;
-                            if !glidefs_kernels::ublk_ctrl_kernel::reclaim_verdict(ctrl.dev_info().ublksrv_flags, u32::from(ctrl.dev_info().state), ours_now, failed_recover) {
+                            if !glidefs_kernels::ublk_ctrl_kernel::reclaim_verdict(ctrl.dev_info().ublksrv_flags, u32::from(ctrl.dev_info().state), ours_now) {
                                 SCAN_RECLAIM_CHANGED.fetch_add(1, Ordering::Relaxed);
                                 tracing::warn!(dev_id, state = ctrl.dev_info().state, mark = ctrl.dev_info().ublksrv_flags, ours_now, "the ublk device at a reclaim id changed since the scan; left alone");
                                 return 0usize;
@@ -1161,7 +1226,7 @@ impl UblkServer {
         }
 
         self.persist_devices();
-        recovered
+        out
     }
 
     /// Recover a known list of QUIESCED ublk devices identified by
@@ -1194,21 +1259,22 @@ impl UblkServer {
         &mut self,
         ids: &[(i32, String)],
         get_handler: impl Fn(&str) -> Option<std::sync::Arc<BlockHandler>>,
-    ) -> usize {
+    ) -> Recovered {
         if !self.features.recovery {
             tracing::warn!(
                 "kernel does not support UBLK_F_USER_RECOVERY; cannot recover handoff devices"
             );
-            return 0;
+            return Recovered::default();
         }
         if ids.is_empty() {
-            return 0;
+            return Recovered::default();
         }
 
         // Poll for QUIESCED state before recovery. Faster than
         // having `UblkDevice::recover` retry `start_user_recover` on
         // -EBUSY (each ioctl is ~1ms; hammering it 100x = 100ms+
         // worth of kernel work per device). Bounded 1s budget.
+        let mut unready: Vec<(String, String)> = Vec::new();
         let probed: Vec<(i32, String, u16)> = {
             let ids = ids.to_vec();
             tokio::task::spawn_blocking(move || {
@@ -1265,8 +1331,8 @@ impl UblkServer {
             .unwrap_or_default()
         };
 
-        if probed.is_empty() {
-            return 0;
+        for (_, name) in ids.iter().filter(|(_, n)| !probed.iter().any(|(_, p, _)| p == n)) {
+            unready.push((name.clone(), "its device could not be read or never reached QUIESCED".to_string()));
         }
 
         // Resolve handlers. Missing handler = caller bug (successor's
@@ -1289,6 +1355,7 @@ impl UblkServer {
                     dev_id, export = %export_name,
                     "handoff: no handler for known export — successor's router is incomplete"
                 );
+                unready.push((export_name, "the successor has no handler for it".to_string()));
                 continue;
             };
             to_recover.push((dev_id, export_name, handler, nr_queues));
@@ -1299,55 +1366,16 @@ impl UblkServer {
         // Parallel recover() loop — same machinery as the crash-recovery
         // path, just without scan-then-classify.
         let preferred_node = self.preferred_node();
-        let outcomes: Vec<Result<(String, device::UblkDevice), (i32, String)>> = {
-            use futures::stream::{self, StreamExt};
-            stream::iter(to_recover)
-                .map(|(dev_id, export_name, handler, nr_queues)| {
-                    let features = self.features.clone();
-                    let pool = &self.pool;
-                    async move {
-                        match device::UblkDevice::recover(
-                            dev_id,
-                            handler,
-                            nr_queues,
-                            export_name.clone(),
-                            &features,
-                            preferred_node,
-                            pool,
-                        )
-                        .await
-                        {
-                            Ok(dev) => {
-                                tracing::info!(
-                                    dev_id, export = %export_name,
-                                    path = %dev.dev_path().display(),
-                                    "handoff: device recovered"
-                                );
-                                Ok((export_name, dev))
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    dev_id, export = %export_name, error = %e,
-                                    "handoff: device recovery failed"
-                                );
-                                Err((dev_id, export_name))
-                            }
-                        }
-                    }
-                })
-                .buffer_unordered(RECOVERY_CONCURRENCY)
-                .collect()
-                .await
-        };
-
-        let mut recovered = 0usize;
-        for (name, dev) in outcomes.into_iter().flatten() {
-            self.devices.insert(name, dev);
-            recovered += 1;
-        }
-
+        let (recovered, parked) = run_recoveries(to_recover, |dev_id, export_name, handler, nr_queues| {
+            let features = self.features.clone();
+            let pool = &self.pool;
+            async move { device::UblkDevice::recover(dev_id, handler, nr_queues, export_name, &features, preferred_node, pool).await }
+        })
+        .await;
+        let mut out = self.settle_recoveries(recovered, parked);
+        out.parked.append(&mut unready);
         self.persist_devices();
-        recovered
+        out
     }
 
     /// Shutdown the ublk transport without removing kernel devices.
@@ -1479,5 +1507,49 @@ impl UblkServer {
             "ublk transport shut down (kernel devices left QUIESCED for recovery)"
         );
         pool_result.map_err(|e| anyhow::anyhow!("ublk worker pool shutdown failed: {e}"))
+    }
+}
+
+/// The scan's decision and its recovery step, with a fake in place of the kernel.
+#[cfg(test)]
+mod scan_shell_tests {
+    use super::*;
+
+    const QUIESCED: u32 = 2;
+
+    fn parked(dev_id: i32, export: Option<&str>) -> ProbedDev {
+        let mark = glidefs_kernels::ublk_ctrl_kernel::OWNER_MARK;
+        ProbedDev { dev_id, mark, state: QUIESCED, export_name: export.map(String::from), nr_queues: 1 }
+    }
+
+    /// A device whose recovery fails is on no list a delete reads, is returned by name, and the next pass takes it.
+    #[tokio::test]
+    async fn a_failed_recovery_leaves_the_device_parked_and_the_next_pass_recovers_it() {
+        let failures = RECOVER_FAILURES.load(Ordering::Relaxed);
+        for attempt in 0..2 {
+            let plan = plan_scan(vec![parked(7, Some("vol"))], |_| Some(()), |_| false, |_| true);
+            assert!(plan.kill.is_empty());
+            let (recovered, left) =
+                run_recoveries(plan.recover, |id, _, (), _| async move { if attempt == 0 { Err("ring setup failed") } else { Ok(id) } }).await;
+            if attempt == 0 {
+                assert!(recovered.is_empty());
+                assert_eq!(left, vec![("vol".to_string(), "ring setup failed")]);
+            } else {
+                assert_eq!(recovered, vec![("vol".to_string(), 7)]);
+                assert!(left.is_empty());
+            }
+        }
+        assert!(RECOVER_FAILURES.load(Ordering::Relaxed) > failures);
+    }
+
+    /// `mut_scan_reclaims_unnamed`: only a parked device naming an export nobody owes is deleted.
+    #[test]
+    fn only_a_parked_device_of_an_export_nobody_owes_is_deleted() {
+        let unknown = SCAN_UNKNOWN_DEVICES.load(Ordering::Relaxed);
+        let probed = vec![parked(1, None), parked(2, Some("owed")), parked(3, Some("purged")), parked(4, Some("held"))];
+        let plan = plan_scan(probed, |_| None::<()>, |n| n == "held", |n| n == "owed");
+        assert_eq!(plan.kill, vec![3]);
+        assert!(plan.recover.is_empty());
+        assert!(SCAN_UNKNOWN_DEVICES.load(Ordering::Relaxed) > unknown);
     }
 }
