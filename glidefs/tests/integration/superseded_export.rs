@@ -581,7 +581,7 @@ async fn a_device_map_entry_with_no_head_is_withheld() {
     let (s3, wrong) = (bucket(), bucket());
     let n0 = node(1, &s3).await;
     n0.create(1).await;
-    std::fs::write(n0.dir.path().join("nbd_devices.json"), r#"{"vol":0}"#).unwrap();
+    std::fs::write(n0.dir.path().join("nbd_devices.json"), glidefs::block::local_record::seal(br#"{"vol":0}"#)).unwrap();
 
     let n0 = n0.restart(&wrong).await;
     let local = n0.router.discover_local_exports().await.unwrap();

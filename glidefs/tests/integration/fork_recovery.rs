@@ -92,7 +92,7 @@ fn crash_copy(from: &Path, to: &Path) {
 async fn boot_recover(r: &ExportRouter, cache_dir: &Path, names: &[&str]) -> Vec<(String, Result<(), RouterError>)> {
     let map: serde_json::Map<String, serde_json::Value> =
         names.iter().map(|n| (n.to_string(), 1.into())).collect();
-    std::fs::write(cache_dir.join("ublk_devices.json"), serde_json::to_vec(&map).unwrap()).unwrap();
+    std::fs::write(cache_dir.join("ublk_devices.json"), glidefs::block::local_record::seal(&serde_json::to_vec(&map).unwrap())).unwrap();
     let mut out = Vec::new();
     for config in r.discover_local_exports().await.unwrap().configs {
         let name = config.name.clone();

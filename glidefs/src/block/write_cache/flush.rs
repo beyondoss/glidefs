@@ -542,17 +542,11 @@ impl WriteCache<Active> {
     /// directory id the head never held, which no verdict reads against a clear head (`mut_attach_dir_ahead_refused`) and a foreign mark refuses either way.
     /// An attach that re-reads after a lost CAS decides again (`HeadRegister::attach_marked`), so it persists again over the id the lost attempt left.
     fn persist_attach_id(&self, go: glidefs_kernels::cache_loss::AttachGo) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
-        use std::io::Write;
         let mark = go.mark();
         // `mut_attach_mark_not_persisted`: the seize sets the mark but the directory keeps the id it held, so a later attach finds a mark it does not own.
         if mark != 0 && !cfg!(feature = "mut_attach_mark_not_persisted") {
             let path = self.inner.config.attach_path();
-            let tmp = path.with_extension("attach.tmp");
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&mark.to_le_bytes())?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &path)?;
-            std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
+            crate::block::local_record::write(&path, &path.with_extension("attach.tmp"), &mark.to_le_bytes())?;
         }
         Ok(go)
     }
@@ -701,17 +695,11 @@ impl WriteCache<Active> {
     /// the old one, the directory synced), then in memory. A grant is reported only after this returns, so a process that dies right after
     /// still recovers the token the store carries; a failure holds nothing and the attach fails visibly.
     pub fn install_held_token(&self, generation: u64, lease_revision: u64) -> Result<(), CacheError> {
-        use std::io::Write;
         let path = self.inner.config.token_path();
-        let tmp = path.with_extension("token.tmp");
         let mut bytes = [0u8; 16];
         bytes[..8].copy_from_slice(&generation.to_le_bytes());
         bytes[8..].copy_from_slice(&lease_revision.to_le_bytes());
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
-        std::fs::File::open(&self.inner.config.cache_dir)?.sync_all()?;
+        crate::block::local_record::write(&path, &path.with_extension("token.tmp"), &bytes)?;
         *self.inner.current_generation.lock() = generation;
         *self.inner.current_lease_revision.lock() = lease_revision;
         Ok(())
@@ -954,7 +942,7 @@ impl WriteCache<Active> {
 
         let min_seq = self.inner.sequence.current();
         let wal_path = self.inner.config.wal_path();
-        let entries = Wal::replay(&wal_path, min_seq).map_err(|e| {
+        let entries = Wal::replay_settled(&wal_path, min_seq).map_err(|e| {
             super::CacheError::Io(std::io::Error::other(format!(
                 "WAL tail replay failed: {e}"
             )))
@@ -1079,7 +1067,7 @@ impl WriteCache<Active> {
         let meta_phases: std::collections::HashMap<usize, u8> = on_disk.iter_present().collect();
         let floor = glidefs_kernels::durability::replay_floor(meta_seq, rotation_seq);
         // Refuses a WAL with a corrupt record, as a cold open does.
-        let wal = crate::block::wal::Wal::replay(&self.inner.config.wal_path(), floor)?;
+        let wal = crate::block::wal::Wal::replay_settled(&self.inner.config.wal_path(), floor)?;
         if meta_seq > self.inner.sequence.current() {
             self.inner.sequence.advance_to(meta_seq);
         }
@@ -1594,7 +1582,7 @@ impl WriteCache<Active> {
             use std::os::unix::fs::FileExt;
             self.inner
                 .rotation_file
-                .write_all_at(&rotation_seq.to_le_bytes(), 0)
+                .write_all_at(&crate::block::local_record::seal(&rotation_seq.to_le_bytes()), 0)
                 .and_then(|()| self.inner.rotation_file.sync_data())?;
         }
         self.inner

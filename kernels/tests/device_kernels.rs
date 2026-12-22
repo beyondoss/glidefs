@@ -342,17 +342,17 @@ fn dm3_a_failed_write_marks_nothing_written() {
 fn dm4_a_file_that_does_not_parse_is_quarantined() {
     assert_eq!(load_verdict(true, false), Load::Fresh);
     assert_eq!(load_verdict(false, true), Load::Use);
-    assert!(matches!(load_verdict(false, false), Load::Quarantine(_)));
+    assert_eq!(load_verdict(false, false), Load::Refuse);
 }
 
-/// The go-ahead types are built only by the kernel's decision: `load_verdict` carries a `SetAside` in `Quarantine` alone, `del_command` carries the
-/// mode `del_mode` picks. Red under `mut_corrupt_is_fresh` (no `Quarantine` verdict, no go-ahead) and `mut_del_mode_ignores_support`.
+/// The go-ahead types are built only by the kernel's decision: `del_command` carries the
+/// mode `del_mode` picks. Red under `mut_corrupt_is_fresh`  and `mut_del_mode_ignores_support`.
 #[test]
 fn the_go_ahead_types_follow_the_kernels_verdict() {
     use glidefs_kernels::ublk_admit_kernel::{del_command, DelMode};
-    assert!(matches!(load_verdict(false, false), Load::Quarantine(_)), "an unusable file is set aside");
-    assert!(!matches!(load_verdict(true, false), Load::Quarantine(_)));
-    assert!(!matches!(load_verdict(false, true), Load::Quarantine(_)));
+    assert_eq!(load_verdict(false, false), Load::Refuse, "an unusable file refuses the boot");
+    assert_ne!(load_verdict(true, false), Load::Refuse);
+    assert_ne!(load_verdict(false, true), Load::Refuse);
     assert_eq!(del_command(true).mode(), DelMode::Async);
     assert_eq!(del_command(false).mode(), DelMode::Sync);
 }

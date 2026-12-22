@@ -1,0 +1,114 @@
+//! What a small file GlideFS wrote for itself says, before it decides anything: the WAL header, `.meta`, `.token`, `.rotation`, `.attach`, `.pool`,
+//! `.boot`, `.node-holder` and the device maps. Called by `glidefs`'s `block/local_record.rs`, which reads and seals them, and by the router.
+//!
+//! Absent and damaged are two different answers, and a damaged file is never read as absent or as an older format.
+//!
+//! * [`replaced_verdict`]: a file written whole beside its name, synced and renamed over it (every one but the two below) is read only when it
+//!   has its length and checks. A crash leaves the old file or the new one, so nothing else is a state the writer can leave.
+//! * [`slot_verdict`]: a record written in place (the WAL header, the rotation boundary, a `.boot` slot) may also be left unwritten by a crash:
+//!   short of its end, or all zeros where the length reached the disk and the bytes did not. Assumption E-sector-atomic: a record inside one
+//!   512-byte sector is otherwise written whole or not at all.
+//! * [`damaged_open`]: a directory with a damaged file holds nothing the store lacks when the head has no writer mark, and is dropped. With a
+//!   mark it may hold acknowledged writes: it is a lost cache, which only a rollback gives up.
+//!
+//! Completeness (what our own code wrote, cut where a crash can cut it, is accepted): [`lemma_a_slot_a_crash_left_is_never_damaged`] and the
+//! `ensures` of [`replaced_verdict`].
+//!
+//! Mutations (`scripts/verify-kernels.sh --features <m>` must go red, and the glidefs test named beside it fail): `mut_damaged_record_accepted`
+//! (a record that does not check is read: `local_bits::a_flipped_token_over_an_undrained_volume_is_a_lost_cache_not_fenced`),
+//! `mut_damaged_slot_unwritten` (a damaged record is taken for one never written: `local_bits::a_flipped_boot_record_is_refused`),
+//! `mut_damaged_dir_dropped_under_mark` (a directory is dropped although the head holds a mark:
+//! `local_bits::a_flipped_token_over_an_undrained_volume_is_a_lost_cache_not_fenced`).
+
+use vstd::prelude::*;
+
+verus! {
+
+/// What an in-place record is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// Never written, or a crash left it unwritten.
+    Unwritten,
+    /// The writer's record.
+    Value,
+    /// Neither: something else changed it.
+    Damaged,
+}
+
+pub open spec fn slot_spec(present: u64, len: u64, all_zero: bool, checks: bool) -> Slot {
+    if present < len {
+        Slot::Unwritten
+    } else if checks {
+        Slot::Value
+    } else if all_zero {
+        Slot::Unwritten
+    } else {
+        Slot::Damaged
+    }
+}
+
+/// `present`: the bytes of the record the file holds, of its `len`; `all_zero`: every one of them is zero; `checks`: they are a sealed record.
+pub fn slot_verdict(present: u64, len: u64, all_zero: bool, checks: bool) -> (r: Slot)
+    ensures
+        r == slot_spec(present, len, all_zero, checks),
+        r == Slot::Value ==> present >= len && checks,
+        present >= len && !checks && !all_zero ==> r == Slot::Damaged,
+{
+    if present < len {
+        Slot::Unwritten
+    } else if checks {
+        Slot::Value
+    } else if all_zero || cfg!(feature = "mut_damaged_slot_unwritten") {
+        Slot::Unwritten
+    } else {
+        Slot::Damaged
+    }
+}
+
+/// Liveness partner (completeness): what an in-place write leaves at any crash point, a prefix of the record, zeros, or the record, is never
+/// damaged.
+pub proof fn lemma_a_slot_a_crash_left_is_never_damaged(present: u64, len: u64, all_zero: bool, checks: bool)
+    requires
+        present < len || all_zero || checks,
+    ensures
+        slot_spec(present, len, all_zero, checks) != Slot::Damaged,
+{
+}
+
+/// Whether a replaced file is read. `len_ok`: it has the length its record has; `checks`: its checksum matches. The row's text: a replaced file
+/// is read exactly when it has its length and checks, so the writer's own file always is (completeness) and no other is.
+pub fn replaced_verdict(len_ok: bool, checks: bool) -> (r: bool)
+    ensures
+        r == (len_ok && (checks || cfg!(feature = "mut_damaged_record_accepted"))),
+{
+    len_ok && (checks || cfg!(feature = "mut_damaged_record_accepted"))
+}
+
+/// What an open does with a directory that holds a damaged file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Damaged {
+    /// The store holds every write: the files are removed and the volume is read from the store.
+    Discard,
+    /// The directory may hold the only copy of acknowledged writes: a lost cache (`cache_lost`), nothing touched.
+    Lost,
+}
+
+pub open spec fn damaged_open_spec(mark: u128, passive: bool) -> Damaged {
+    if (mark == 0 || cfg!(feature = "mut_damaged_dir_dropped_under_mark")) && !passive { Damaged::Discard } else { Damaged::Lost }
+}
+
+/// `mark`: the head's writer mark; `passive`: a handoff successor, whose predecessor still holds the files. The row's text: a damaged directory
+/// is removed only when the head holds no writer mark and no predecessor holds it.
+/// Liveness partner: with no mark and no predecessor it is removed, and a rollback clears the mark (`cache_loss`), so no refusal lasts.
+pub fn damaged_open(mark: u128, passive: bool) -> (r: Damaged)
+    ensures
+        r == damaged_open_spec(mark, passive),
+{
+    if (mark == 0 || cfg!(feature = "mut_damaged_dir_dropped_under_mark")) && !passive {
+        Damaged::Discard
+    } else {
+        Damaged::Lost
+    }
+}
+
+} // verus!

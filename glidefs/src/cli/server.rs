@@ -226,9 +226,6 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             for (name, message) in local.load_failed {
                 router.withhold_unreadable(&name, message);
             }
-            if local.map_unreadable > 0 {
-                warn!("{} local device map(s) unreadable: exports they list cannot be recovered until the map is readable", local.map_unreadable);
-            }
             let total = discovered.len();
             info!("Found {} local export(s), recovering in parallel...", total);
 
@@ -245,10 +242,8 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
 
             count
         }
-        Err(e) => {
-            warn!("Failed to discover this node's exports: {}", e);
-            0
-        }
+        // A device map that cannot be used: which exports this node serves is unknown, so the daemon does not come up serving none of them.
+        Err(e) => anyhow::bail!("cannot tell which exports this node serves: {e}"),
     };
     recovered += discovered_count;
 

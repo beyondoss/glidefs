@@ -314,38 +314,6 @@ async fn test_a_failed_rotation_rename_resets_the_rotation_flags() {
     assert!(cache.inner.flushing_active.load(Ordering::Acquire));
 }
 
-/// Red under `mut_d5c_today`: an export whose WAL is the previous release's (20-byte records, no header: a cold boot on its files, or a handoff
-/// from its predecessor) recovers, its dirty marks replayed, and the next open reads the V2 rewrite.
-#[tokio::test]
-async fn test_a_previous_release_wal_recovers() {
-    let dir = TempDir::new().unwrap();
-    let config = test_config(dir.path());
-    // The previous release's WAL: blocks 0, 1 and 2 dirtied, sequences 1..=3.
-    let mut old = Vec::new();
-    for i in 0..3u64 {
-        let mut h = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
-        let (b, q) = (i.to_le_bytes(), (i + 1).to_le_bytes());
-        h.update(&b);
-        h.update(&q);
-        old.extend_from_slice(&b);
-        old.extend_from_slice(&q);
-        old.extend_from_slice(&(h.finalize() as u32).to_le_bytes());
-    }
-    std::fs::write(config.wal_path(), &old).unwrap();
-    {
-        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap();
-        let cache = cache.finish_recovery().await.unwrap();
-        assert_eq!(cache.dirty_block_count(), 3, "every dirty mark of the previous release's WAL is replayed");
-        let wal = std::fs::read(config.wal_path()).unwrap();
-        assert_eq!(&wal[..crate::block::wal::WAL_HEADER_BYTES], &crate::block::wal::WAL_HEADER, "rewritten as V2");
-        cache.write(3 * 4096, b"after the upgrade").unwrap();
-        cache.flush().unwrap();
-    }
-    let cache = WriteCache::<Initializing>::open(config).unwrap();
-    let cache = cache.finish_recovery().await.unwrap();
-    assert_eq!(cache.dirty_block_count(), 4, "the V2 WAL recovers too");
-}
-
 /// Red under `mut_h2_today`: a WAL sync that made a record durable without a marker covering it (a write that landed after a FLUSH's data
 /// syncs began) must not mark its block after a power loss: its data may not be durable, and a DIRTY block over zeros hides the store's value.
 #[tokio::test]
@@ -368,9 +336,9 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
     assert_eq!(cache.dirty_block_count(), 1);
 }
 
-/// The next open is another boot's, as after a power loss: the `.boot` record names one that is not running.
+/// The next open is another boot's, as after a power loss: the `.boot` record is gone, so it names no running boot.
 fn power_cycle(config: &WriteCacheConfig) {
-    std::fs::write(config.boot_path(), [b'0'; 72]).unwrap();
+    std::fs::remove_file(config.boot_path()).unwrap();
 }
 
 /// Red under `mut_restart_is_power_loss`: a restart in the same boot replays every record, and the next FLUSH covers them.
@@ -476,7 +444,7 @@ async fn test_a_freeze_flush_covers_every_acknowledged_write_across_a_power_loss
         cache.write(b * 4096, &[b as u8 + 1; 4096]).unwrap();
     }
     cache.flush().unwrap(); // the freeze's FLUSH
-    let out = crate::block::wal::Wal::replay_outcome(&config.wal_path(), 0, true).unwrap();
+    let out = crate::block::wal::Wal::replay_outcome(&config.wal_path(), 0, true, false).unwrap();
     assert_eq!(out.entries.len(), 5, "every acknowledged write replays after a power loss");
     assert_eq!(out.untrusted_records, 0);
     assert!(out.trusted_below > out.max_seq_seen);
@@ -808,7 +776,7 @@ async fn test_a_torn_token_file_fails_the_open() {
     let dir = TempDir::new().unwrap();
     let config = WriteCacheConfig { cache_dir: dir.path().to_path_buf(), device_name: "torn".to_string(), device_size: 1024 * 1024, block_size: 4096 };
     std::fs::write(config.token_path(), [1u8; 7]).unwrap();
-    assert!(matches!(WriteCache::<Initializing>::open(config), Err(CacheError::InvalidMetadata)));
+    assert!(matches!(WriteCache::<Initializing>::open(config), Err(CacheError::LocalDamaged { .. })));
 }
 
 /// NEW-5: another writer's version under a LOWER token (a version at the writer's own token is its own lineage: it rebases, see
@@ -2479,7 +2447,7 @@ async fn test_bottomless_crash_recovery_with_flushing_file() {
 
         // Simulate crash mid-flush: the rotation marker (written before the rename), then rename the active file to the flushing
         // file. The active file has our data. The next open() will see the flushing file and recover.
-        std::fs::write(config.rotation_path(), cache.last_persisted_seq().to_le_bytes()).unwrap();
+        std::fs::write(config.rotation_path(), crate::block::local_record::seal(&cache.last_persisted_seq().to_le_bytes())).unwrap();
         let active_path = config.data_path();
         let flushing_path = config.flushing_path();
         std::fs::rename(&active_path, &flushing_path).unwrap();

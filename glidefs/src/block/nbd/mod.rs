@@ -151,19 +151,12 @@ impl NbdDeviceManager {
             return Ok(HashMap::new());
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        // The ublk map's load (`device_map::load`): sweeps the stray temporary files of a crashed write, and sets a map that exists and cannot be read or
-        // parsed aside as `.corrupt`, counted (`glidefs_ublk_device_map_quarantined_total`) and logged at error; the ids are re-derived. When it cannot be set
-        // aside the error is returned: the next write would destroy the evidence.
+        // The ublk map's load (`device_map::load`): sweeps the stray temporary files of a crashed write; a map that exists and cannot be used is an
+        // error, left where it is.
         #[cfg(feature = "mut_nbd_corrupt_map_ignored")]
         {
-            // origin/main: `let Ok(map) = serde_json::from_str(..) else { warn!("corrupt {DEVICE_MAP_FILE}, ignoring"); return HashMap::new(); }`
-            crate::block::device_map::remove_stray_tmps(&path, &crate::block::device_map::STRAY_TMP_FAILURES);
-            let Ok(data) = std::fs::read_to_string(&path) else { return Ok(HashMap::new()) };
-            let Ok(map): Result<HashMap<String, i32>, _> = serde_json::from_str(&data) else {
-                warn!("corrupt {DEVICE_MAP_FILE}, ignoring");
-                return Ok(HashMap::new());
-            };
-            return Ok(map);
+            // origin/main before the load verdict: an unusable map read as empty.
+            Ok(crate::block::device_map::load(&path).unwrap_or_default())
         }
         #[cfg(not(feature = "mut_nbd_corrupt_map_ignored"))]
         {
@@ -956,24 +949,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("scheduler")).unwrap(), "none");
     }
 
-    /// `mut_nbd_corrupt_map_ignored`: a map that exists and does not parse is set aside as `.corrupt` (the evidence survives the next write), not ignored
-    /// with a warning; the ids are re-derived (an empty map). One that cannot be set aside fails the load.
+    /// `mut_nbd_corrupt_map_ignored`: a map that exists and does not check fails the load and stays; it is never taken for an empty one.
     #[test]
-    fn a_corrupt_nbd_map_is_set_aside_not_ignored() {
+    fn a_corrupt_nbd_map_fails_the_load_not_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager().with_cache_dir(dir.path().to_path_buf());
         std::fs::write(dir.path().join(DEVICE_MAP_FILE), "torn{").unwrap();
-        assert!(mgr.load_persisted_indices().unwrap().is_empty(), "the ids are re-derived");
-        assert!(!dir.path().join(DEVICE_MAP_FILE).exists(), "the unusable map is gone from its name");
-        assert_eq!(std::fs::read_to_string(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt"))).unwrap(), "torn{", "and kept as evidence");
-        // It cannot be set aside: the load fails and the map stays.
-        std::fs::write(dir.path().join(DEVICE_MAP_FILE), "torn2{").unwrap();
-        // A non-empty directory at the `.corrupt` name: the rename over it fails.
-        std::fs::remove_file(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt"))).unwrap();
-        std::fs::create_dir(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt"))).unwrap();
-        std::fs::write(dir.path().join(format!("{DEVICE_MAP_FILE}.corrupt/x")), "y").unwrap();
-        assert!(mgr.load_persisted_indices().is_err());
-        assert_eq!(std::fs::read_to_string(dir.path().join(DEVICE_MAP_FILE)).unwrap(), "torn2{");
+        let e = mgr.load_persisted_indices().expect_err("refused");
+        assert!(e.to_string().contains("local_file_damaged:"), "{e}");
+        assert_eq!(std::fs::read_to_string(dir.path().join(DEVICE_MAP_FILE)).unwrap(), "torn{");
     }
 
     /// `mut_nbd_shutdown_forgives_map_removal`: a device map that cannot be removed fails the shutdown, named in the error.

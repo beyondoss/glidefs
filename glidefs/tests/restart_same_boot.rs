@@ -20,9 +20,9 @@ async fn open(dir: &Path) -> WriteCache<Active> {
     WriteCache::<Initializing>::open(config(dir)).unwrap().finish_recovery().await.unwrap()
 }
 
-/// The next open is another boot's: the record names one that is not running.
+/// The next open is another boot's: with no record, the running boot is not named.
 fn power_cycle(dir: &Path) {
-    std::fs::write(dir.join("v.boot"), [b'0'; 72]).unwrap();
+    std::fs::remove_file(dir.join("v.boot")).unwrap();
 }
 
 fn holds(cache: &WriteCache<Active>, block: usize, byte: u8) {
