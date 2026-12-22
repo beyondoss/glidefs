@@ -159,8 +159,8 @@ pub enum CacheError {
     /// must stop the flush loop and tear the export down (the guest's writes
     /// since the last successful sync are dropped, which is correct: this node
     /// was partitioned and those writes were never durably committed).
-    #[error("fenced: volume taken by generation {superseded_by} (this writer holds {held})")]
-    Fenced { held: u64, superseded_by: u64 },
+    #[error("fenced: volume taken by generation {superseded_by} lease {superseded_by_lease} (this writer holds generation {held} lease {held_lease})")]
+    Fenced { held: u64, held_lease: u64, superseded_by: u64, superseded_by_lease: u64 },
 }
 
 impl CacheError {

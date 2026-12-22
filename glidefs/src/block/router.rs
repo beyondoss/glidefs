@@ -1329,7 +1329,8 @@ impl ExportRouter {
             resize_gate: parking_lot::Mutex::new(None),
             detaching: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             max_exports: config.max_exports,
-            object_store: config.object_store,
+            // Every request of every export is waited for by the bytes it carries (`bounded_store`): uploads run under a `flush_lock` an attach takes.
+            object_store: Arc::new(crate::block::bounded_store::BoundedStore::new(config.object_store)),
             db_path: config.db_path,
             cache_dir: config.cache_dir,
             block_size: config.block_size,
@@ -7647,6 +7648,144 @@ mod tests {
         })
         .await
         .expect("failed to create test router")
+    }
+
+    // ---- a lost reply holds no attach up (`request_bound`) ------------------------------------------------------------------------------------------------
+
+    /// An in-memory store whose PUTs or GETs of keys containing `needle` stall: the first `times` of them, for `for_secs` (`None`: never answered).
+    #[derive(Debug, Default)]
+    struct StallStore {
+        inner: object_store::memory::InMemory,
+        stall: parking_lot::Mutex<Option<Stall>>,
+        stalled: tokio::sync::Notify,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Stall {
+        verb: &'static str,
+        needle: &'static str,
+        times: u32,
+        for_secs: Option<u64>,
+    }
+
+    impl StallStore {
+        async fn gate(&self, verb: &'static str, key: &object_store::path::Path) {
+            let hit = {
+                let mut stall = self.stall.lock();
+                match stall.as_mut() {
+                    Some(s) if s.verb == verb && s.times > 0 && key.as_ref().contains(s.needle) => {
+                        s.times -= 1;
+                        Some(s.for_secs)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(for_secs) = hit {
+                self.stalled.notify_one();
+                match for_secs {
+                    Some(n) => tokio::time::sleep(std::time::Duration::from_secs(n)).await,
+                    None => std::future::pending().await,
+                }
+            }
+        }
+    }
+
+    impl std::fmt::Display for StallStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("StallStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for StallStore {
+        async fn put_opts(&self, l: &object_store::path::Path, p: object_store::PutPayload, o: object_store::PutOptions) -> object_store::Result<object_store::PutResult> {
+            self.gate("put", l).await;
+            self.inner.put_opts(l, p, o).await
+        }
+        async fn put_multipart_opts(&self, l: &object_store::path::Path, o: object_store::PutMultipartOptions) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(l, o).await
+        }
+        async fn get_opts(&self, l: &object_store::path::Path, o: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
+            self.gate("get", l).await;
+            self.inner.get_opts(l, o).await
+        }
+        async fn delete(&self, l: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.delete(l).await
+        }
+        fn list(&self, p: Option<&object_store::path::Path>) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+            self.inner.list(p)
+        }
+        async fn list_with_delimiter(&self, p: Option<&object_store::path::Path>) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(p).await
+        }
+        async fn copy(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy(a, b).await
+        }
+        async fn copy_if_not_exists(&self, a: &object_store::path::Path, b: &object_store::path::Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(a, b).await
+        }
+    }
+
+    /// A router holding `src` with one dirty block, over a store that stalls as `stall` says from here on.
+    async fn stalling_setup(temp: &TempDir, stall: Stall) -> (Arc<ExportRouter>, Arc<StallStore>) {
+        let store = Arc::new(StallStore::default());
+        let router = Arc::new(create_test_router_on(temp, store.clone()).await);
+        router.create_export(test_export_config("src"), false, None, None).await.unwrap();
+        router.get_handler("src").await.unwrap().write(0, &[0xAA; 4096], false).await.unwrap();
+        *store.stall.lock() = Some(stall);
+        (router, store)
+    }
+
+    /// The reply to a pack PUT made under the flush lock never comes. An attach, which takes that lock, is answered inside the 30 s its caller
+    /// waits; the flush fails visibly and the next one publishes the block.
+    #[tokio::test]
+    async fn an_attach_is_answered_while_a_pack_put_is_never_answered() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: 1, for_secs: None }).await;
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move { router.drain_export("src").await }
+        });
+        store.stalled.notified().await;
+        tokio::time::pause();
+        let attach = tokio::time::timeout(std::time::Duration::from_secs(30), router.enforce_attach_fence("src", 1, 1, None)).await;
+        assert_eq!(attach.expect("the attach waited past its caller").unwrap(), crate::block::fence::Fence::Grant);
+        assert!(drain.await.unwrap().is_err(), "a flush whose upload was given up fails visibly");
+        router.drain_export("src").await.expect("the next flush publishes the block");
+        assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
+    }
+
+    /// A link on which a pack PUT takes 25 s, past the bound of its first try: the tries that follow wait longer, and one lands.
+    #[tokio::test]
+    async fn an_upload_slower_than_its_bound_lands_on_a_later_try() {
+        let temp = TempDir::new().unwrap();
+        let (router, store) = stalling_setup(&temp, Stall { verb: "put", needle: "/p/", times: u32::MAX, for_secs: Some(25) }).await;
+        let drain = tokio::spawn({
+            let router = Arc::clone(&router);
+            async move {
+                let mut failed = 0;
+                while router.drain_export("src").await.is_err() {
+                    failed += 1;
+                    assert!(failed < 4, "the upload never lands");
+                }
+                failed
+            }
+        });
+        store.stalled.notified().await;
+        tokio::time::pause();
+        let failed = drain.await.unwrap();
+        assert!(failed >= 1, "the first try is given up before 25 s");
+        assert_eq!(router.exports.get("src").unwrap().cache.dirty_block_count(), 0);
+    }
+
+    /// The reply to the head read an attach makes never comes: the read is sent again, and the attach is answered.
+    #[tokio::test]
+    async fn an_attach_whose_head_read_is_never_answered_reads_again() {
+        let temp = TempDir::new().unwrap();
+        let (router, _store) = stalling_setup(&temp, Stall { verb: "get", needle: "/h/", times: 1, for_secs: None }).await;
+        tokio::time::pause();
+        let attach = tokio::time::timeout(std::time::Duration::from_secs(30), router.enforce_attach_fence("src", 1, 1, None)).await;
+        assert_eq!(attach.expect("the attach waited past its caller").unwrap(), crate::block::fence::Fence::Grant);
     }
 
     fn test_export_config(name: &str) -> ExportConfig {
