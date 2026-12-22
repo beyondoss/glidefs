@@ -104,7 +104,8 @@ pub struct Head {
     /// opens the writer, cleared by the drain that publishes everything (`FreshEvent::Clear`) or by the operator's rollback. A fresh cache that
     /// finds a mark it does not own has lost acknowledged writes (`cache_loss::attach_verdict`).
     pub mark: u128,
-    /// The head `ver` the mark was set at (what a refusal reports); 0 with no mark.
+    /// The head `ver` of the last attach that wrote the marked head; 0 with no mark. With `mark` it names one writer attach: what a `cache_lost`
+    /// refusal reports and what the operator's rollback must name.
     pub mark_since: u64,
     /// How many times an operator accepted a cache loss (`FreshEvent::Rollback`): the volume's identity for consumers that must not trust older state.
     pub rollbacks: u64,
@@ -188,8 +189,9 @@ pub enum FreshEvent {
     /// The drain that published every dirty block clears the writer mark; the held token only has to pass the fence.
     Clear { inc: u128, held: u128 },
     /// The operator accepts a cache loss: clear the mark, count it (`rollbacks`) and raise the token by one, which fences the writer that held the old
-    /// one (live on any node): its next commit is `Fenced`. The operator holds no token of its own.
-    Rollback { inc: u128 },
+    /// one (live on any node): its next commit is `Fenced`. The operator holds no token of its own. `mark` and `since` are the writer attach the
+    /// refusal reported: a head that names another one is left (`MarkMoved`), so a rollback that lands late accepts no loss nobody was told of.
+    Rollback { inc: u128, mark: u128, since: u64 },
     /// The purge claim: `Purging`, token `MAX`.
     Claim { inc: u128 },
     /// Owns `def`; the held token only has to pass the fence.
@@ -219,6 +221,8 @@ pub enum Refusal {
     MarkHeld,
     /// A rollback of a head with no writer mark: nothing to accept.
     NoMark,
+    /// A rollback that names another writer attach than the one whose mark stands: its loss was not the one accepted.
+    MarkMoved,
     /// `rollbacks` is at the top of its range (2^64 - 1 operator rollbacks).
     RollbacksFull,
     /// A delete of a head that still has an index or snapshots to clean, or a fresh delete of a `Purging` head.
@@ -247,7 +251,7 @@ pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
         FreshEvent::Claim { inc } => inc,
         FreshEvent::Resize { inc, .. } => inc,
         FreshEvent::Clear { inc, .. } => inc,
-        FreshEvent::Rollback { inc } => inc,
+        FreshEvent::Rollback { inc, .. } => inc,
     }
 }
 
@@ -287,7 +291,7 @@ pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
         FreshEvent::Claim { .. } => FreshEvent::Claim { inc },
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
         FreshEvent::Clear { held, .. } => FreshEvent::Clear { inc, held },
-        FreshEvent::Rollback { .. } => FreshEvent::Rollback { inc },
+        FreshEvent::Rollback { mark, since, .. } => FreshEvent::Rollback { inc, mark, since },
     }
 }
 
@@ -428,7 +432,7 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         holder,
                         class,
                         mark: if mark == 0 { pred.mark } else { mark },
-                        mark_since: if mark != 0 && mark != pred.mark { (pred.ver + 1) as u64 } else { pred.mark_since },
+                        mark_since: if (mark != 0 || pred.mark != 0) && !(cfg!(feature = "mut_seize_keeps_mark_since") && (mark == 0 || mark == pred.mark)) { (pred.ver + 1) as u64 } else { pred.mark_since },
                         ..pred
                     }, pred.ver))
             },
@@ -441,10 +445,12 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         ..pred
                     }, pred.ver)),
             },
-            FreshEvent::Rollback { .. } => if pred.life != Life::Live {
+            FreshEvent::Rollback { mark, since, .. } => if pred.life != Life::Live {
                 Err(Refusal::BadLife)
             } else if pred.mark == 0 {
                 Err(Refusal::NoMark)
+            } else if (mark != pred.mark || since != pred.mark_since) && !cfg!(feature = "mut_rollback_ignores_name") {
+                Err(Refusal::MarkMoved)
             } else if pred.rollbacks == u64::MAX {
                 Err(Refusal::RollbacksFull)
             } else if pred.tok + 1 >= TOK_MAX && !cfg!(feature = "mut_rollback_no_fence") {
@@ -1035,7 +1041,7 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                         indexed: pred.indexed,
                         manifest: pred.manifest,
                         mark: if *mark == 0 { pred.mark } else { *mark },
-                        mark_since: if *mark != 0 && *mark != pred.mark { pred.ver + 1 } else { pred.mark_since },
+                        mark_since: if (*mark != 0 || pred.mark != 0) && !(cfg!(feature = "mut_seize_keeps_mark_since") && (*mark == 0 || *mark == pred.mark)) { pred.ver + 1 } else { pred.mark_since },
                         rollbacks: pred.rollbacks,
                     },
                     // `mut_seize_unconditioned`: the seize's CAS names no version, so it lands over a head that moved since the read.
@@ -1125,12 +1131,14 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                 }),
             },
         },
-        FreshEvent::Rollback { inc } => match gate(pred, *inc) {
+        FreshEvent::Rollback { inc, mark, since } => match gate(pred, *inc) {
             Some(x) => Err(x),
             None => if !life_eq(pred.life, Life::Live) {
                 Err(Refusal::BadLife)
             } else if pred.mark == 0 {
                 Err(Refusal::NoMark)
+            } else if (*mark != pred.mark || *since != pred.mark_since) && !cfg!(feature = "mut_rollback_ignores_name") {
+                Err(Refusal::MarkMoved)
             } else if pred.rollbacks == u64::MAX {
                 Err(Refusal::RollbacksFull)
             } else if pred.tok >= TOK_MAX - 1 && !cfg!(feature = "mut_rollback_no_fence") {
@@ -2154,13 +2162,15 @@ pub proof fn thm_a_seize_never_overwrites_a_foreign_mark(pred: Head, ev: FreshEv
 {
 }
 
-/// A seize that is admitted sets the mark it carries (0 leaves the head's), and stamps the version it was set at.
+/// A seize that is admitted sets the mark it carries (0 leaves the head's), and one that leaves a marked head stamps the version it wrote, a
+/// replay of the same cache's included: every writer attach that writes the head has its own name.
 pub proof fn thm_a_seize_sets_its_mark(pred: Head, ev: FreshEvent)
     requires
         ev is Seize,
         step_fresh_spec(pred, ev) is Ok,
     ensures
         made_f(pred, ev).mark == (if ev->Seize_mark == 0 { pred.mark } else { ev->Seize_mark }),
+        ((ev->Seize_mark != 0 || pred.mark != 0) && pred.ver < u64::MAX) ==> made_f(pred, ev).mark_since == pred.ver + 1,
 {
 }
 
@@ -2250,9 +2260,26 @@ pub proof fn thm_a_rollback_clears_the_mark_and_is_counted(pred: Head, ev: Fresh
         step_fresh_spec(pred, ev) is Ok,
     ensures
         pred.mark != 0,
+        ev->Rollback_mark == pred.mark,
+        ev->Rollback_since == pred.mark_since,
         made_f(pred, ev).mark == 0,
         made_f(pred, ev).rollbacks == pred.rollbacks + 1,
 {
+}
+
+/// A rollback that lands late: it names a writer attach reported at or before `pred.ver`, and another attach (any node's, the same cache's
+/// included) has seized since. It is refused `MarkMoved`, so that writer keeps its mark and its token.
+pub proof fn thm_a_rollback_named_before_a_later_attach_is_refused(pred: Head, ev: FreshEvent, mark: u128, since: u64)
+    requires
+        ev is Seize,
+        ev->Seize_mark != 0 || pred.mark != 0,
+        step_fresh_spec(pred, ev) is Ok,
+        since <= pred.ver,
+        pred.ver + 1 < u64::MAX,
+    ensures
+        step_fresh_spec(made_f(pred, ev), FreshEvent::Rollback { inc: pred.inc, mark, since }) == Err::<Checked, Refusal>(Refusal::MarkMoved),
+{
+    thm_a_seize_sets_its_mark(pred, ev);
 }
 
 /// The rollback fences: the token rises, so the writer that held the head's token before (live on any node) fails its fence at its next commit, and

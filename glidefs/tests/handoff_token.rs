@@ -176,7 +176,7 @@ async fn a_volume_a_newer_holder_took_is_served_fenced() {
         let snapshot = pred.snapshot().await;
         let other = node(&store, &other_dir).await;
         if !taken_after_adoption {
-            assert_eq!(other.rollback_export("taken", "taken").await.unwrap(), (1, true));
+            assert_eq!(other.rollback_standing_for_test("taken", "taken").await.unwrap(), 1);
         }
 
         pred.freeze_all().await.unwrap();
@@ -185,7 +185,7 @@ async fn a_volume_a_newer_holder_took_is_served_fenced() {
         let succ = HandoffCoordinator::new(Arc::clone(&new));
         assert_eq!(succ.adopt_snapshot(&snapshot).await, Vec::<String>::new(), "a superseded volume does not stop the handoff");
         if taken_after_adoption {
-            assert_eq!(other.rollback_export("taken", "taken").await.unwrap(), (1, true));
+            assert_eq!(other.rollback_standing_for_test("taken", "taken").await.unwrap(), 1);
         }
         take_over(&succ, &snapshot).await;
 
