@@ -442,7 +442,7 @@ macro_rules! refused {
 
 refused!(exit _exit kill fork execvp posix_spawnp pidfd_spawnp waitpid waitid pause poll select bind connect accept sendmsg recvmsg getaddrinfo pipe2
     chdir chroot setuid setgid setgroups setpgid setsid mount umount2 fanotify_init fanotify_mark shmget shmat shmdt symlink setxattr lsetxattr
-    dlopen pthread_cond_wait pthread_cond_timedwait);
+    dlopen pthread_cond_wait pthread_cond_timedwait mlock munlock pread pwrite);
 
 fn unsimulated(what: std::fmt::Arguments) -> ! {
     raw::complain(&format!("simos: a simulated thread made {what}, which is not simulated\n"));

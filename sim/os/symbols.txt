@@ -57,6 +57,11 @@ rmdir : hooked
 mkdir : hooked
 mkdirat : hooked
 
+# the ublk device's own buffers and `USER_COPY` arms, which only a ublk worker reaches
+mlock : refused
+munlock : refused
+pread : refused
+pwrite : refused
 exit : refused
 _exit : refused
 kill : refused
