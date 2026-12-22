@@ -264,6 +264,30 @@ Each flush cycle produces one delta pack per dirty chunk and appends its ID to t
 
 Old packs are NOT deleted inline. After `replace_packs`, the old pack_ids are absent from the live manifest. GC identifies them as dead and deletes them after the grace period. This design keeps the flush path simple (no snapshot scanning inline) and leverages GC's existing safety mechanisms (grace period, max-delete cap, snapshot pinning). (`write_cache/compact.rs`)
 
+### One attach of a name at a time
+
+A daemon runs at most one attach of a volume name at once. `ExportRouter::hold_attach` takes the name's `AttachHold` in one map entry, before the
+`PUT` reads the export map, and the hold lives until the attach has ended, its unwind included (a failed step, or a dropped future: `AttachGuard`
+moves the hold into the unwind it spawns). A second `PUT` of a held name is answered `503 retry_later:` with nothing read or written; instd
+repeats it. `cleanup_failed_create` takes the hold, not a name, so an unwind removes only the export its own attach installed. Decided by
+`attach_kernel::attach_admit`, proven over two attaches and a detach (`thm_an_unwind_removes_only_what_its_attach_installed`, mutant
+`mut_attach_no_hold`).
+
+Why: without it two `PUT`s both find no export, one installs it and is answered, and the other's failure removes it by name (and, for a new
+volume, its unwind can purge the head as its own).
+
+What else installs or removes an export by name:
+
+* boot recovery and its retry (`boot_recover`) take the hold; a held name is left for the next pass. It unwinds nothing: a create that fails installs nothing.
+* a resize (`close_for_reopen` and reopen) runs inside its `PUT`'s hold.
+* a detach or purge only removes, so it takes no hold: nothing can install behind it while an attach holds the name.
+* the handoff successor opens and forgets exports before it serves the API; shutdown removes all as the process exits.
+* fork, snapshot, drain, promote and bless install no export under an existing name.
+
+**Progress.** The hold ends with the attach. Every store request of one is bounded (`request_bound`, below; head writes 10 s), a failed step ends
+the attach, and a ublk register is waited for at most `ublk_reserve_kernel::WAIT_DEADLINE_MS`; a panic or a runtime teardown drops the hold. A
+fork's head being `Creating` marks the hold going-live, and then every route of the name is refused.
+
 ### Request bounds: no lost reply holds an attach
 
 An export's `flush_lock` is held across its uploads, snapshot and manifest writes, and an attach takes it (the new head handle must not swap under a commit, and two attaches must not interleave their token writes). So no request the daemon makes is waited for by a fixed long timeout. `block::bounded_store::BoundedStore` wraps the daemon's data store and the S3 head reads; `glidefs_kernels::request_bound` (Verus) decides how long a try is waited for:
