@@ -11,10 +11,15 @@
 //! **Zeros repeat** (a trim, a write of zeros, a page never written), so a read of zeros may belong to any of several clusters. A [`Content`] is the
 //! set of [`World`]s, one per way of assigning the reads so far; a read keeps the assignments that stay legal and fails when none does.
 //!
-//! **A crash that keeps the disk** keeps a page's newest covered write or any write not certainly older than it (`ARCHITECTURE.md`, "What an
+//! **A death of the process alone** (a kill, `SIGTERM`, a handoff's predecessor) loses nothing that was answered Ok: the machine and its page cache
+//! run on (`ARCHITECTURE.md`, "A restart is not a power loss"). So it changes nothing a page may hold, but for what it left unanswered: a write
+//! never answered Ok is there or not, whatever was read of it before, and once it is read, or a flush is sent after the death, that is settled.
+//! Kept is not durable: only a cover makes it so, and a power loss before one may still lose it.
+//!
+//! **A power loss** keeps a page's newest covered write or any write not certainly older than it (`ARCHITECTURE.md`, "What an
 //! acknowledged FLUSH makes durable"). Covered: answered before a successful flush, drain, snapshot or detach was sent, or a FUA write itself.
 //! Unread, the page stays open: each survivor is what the disk may hold. The first read chooses one, and the rest may only come back through
-//! another crash (they are *shadowed*) if the chosen one is still uncovered. A flush after the crash covers whichever is there.
+//! another power loss (they are *shadowed*) if the chosen one is still uncovered. A flush after the crash covers whichever is there.
 //!
 //! **Another disk** (moved, or lost and rolled back) reads the store, which holds any value not certainly older than a *published* one (answered
 //! before a drain, snapshot or detach). The background flush may publish anything, in any order, so nothing more is known of the store.
@@ -64,11 +69,17 @@ struct Cluster {
     in_store: bool,
     /// Came with the copy this volume was forked from.
     origin: bool,
+    /// When the process that held it died with it never answered Ok, else never.
+    died: Time,
+    /// When the first cover after that death was sent, else never.
+    swept: Time,
+    /// Answered Ok, and a death may have left a failed sync of it unrecorded: a flush no longer covers it.
+    unclaimed: bool,
 }
 
 impl Cluster {
     fn held(value: Page, at: Time) -> Cluster {
-        Cluster { value, step: None, sent: at, s: at, done: at, happened: true, ok: NEVER, place: Place::Initial, durable: true, on_disk: true, in_store: true, origin: false }
+        Cluster { value, step: None, sent: at, s: at, done: at, happened: true, ok: NEVER, place: Place::Initial, durable: true, on_disk: true, in_store: true, origin: false, died: NEVER, swept: NEVER, unclaimed: false }
     }
     /// The finish that reads must respect: a write that may never have happened forces nothing.
     fn f(&self) -> Time {
@@ -81,6 +92,8 @@ struct World {
     clusters: Vec<Cluster>,
     /// A cover succeeded since the disk was last lost track of, so what the first read finds is covered too (`true`: and published).
     covered: Option<bool>,
+    /// The last death of a process that left the machine running.
+    killed: Option<Time>,
 }
 
 impl World {
@@ -139,6 +152,18 @@ impl World {
                 }
             }
         }
+        if before.place == Place::Write {
+            // What a death left unanswered and a cover came after is, once read, what was on the disk when that cover ran.
+            if c.swept != NEVER {
+                w.supersede(i, false);
+            }
+            // And an answered write read, which that cover claimed, says such a write was not there.
+            for (j, x) in w.clusters.iter_mut().enumerate() {
+                if j != i && !c.unclaimed && x.swept != NEVER && c.ok < x.swept {
+                    x.on_disk = false;
+                }
+            }
+        }
         Some(w)
     }
 
@@ -150,17 +175,33 @@ impl World {
         if publish {
             self.clusters.iter_mut().filter(|c| matches!(c.place, Place::Initial | Place::Chosen) && c.on_disk).for_each(|c| c.in_store = true);
         }
+        self.clusters.iter_mut().filter(|c| c.died < before && c.swept == NEVER).for_each(|c| c.swept = before);
         for i in 0..self.clusters.len() {
             let c = self.clusters[i];
             let there = c.place == Place::Chosen || (sole && c.place == Place::Initial);
-            if there || (c.place == Place::Write && (c.ok < before || (fua.is_some() && c.step == fua))) {
+            let answered = c.ok < before && (publish || !c.unclaimed);
+            // One a death left unanswered and that was read since is there too.
+            let found = c.died < before && c.happened;
+            if there || (c.place == Place::Write && (answered || found || (fua.is_some() && c.step == fua))) {
                 self.supersede(i, publish);
+            }
+        }
+    }
+
+    fn kill(&mut self, now: Time, unrecorded: bool) {
+        self.killed = Some(now);
+        for c in self.clusters.iter_mut().filter(|c| c.place == Place::Write && c.died == NEVER) {
+            if c.ok == NEVER {
+                (c.died, c.done, c.s, c.happened) = (now, c.done.min(now), c.sent, false);
+            } else if unrecorded && !c.durable {
+                c.unclaimed = true;
             }
         }
     }
 
     fn crash(&mut self, now: Time, torn: bool) {
         for c in &mut self.clusters {
+            (c.died, c.swept, c.unclaimed) = (NEVER, NEVER, false);
             if c.place == Place::Lost || !c.on_disk {
                 (c.place, c.on_disk) = (Place::Lost, false);
             } else {
@@ -168,7 +209,7 @@ impl World {
                 c.done = c.done.min(now);
             }
         }
-        self.covered = None;
+        (self.covered, self.killed) = (None, None);
         // Power loss may tear unsynced bytes at 512 (`E-powerloss`, `kernels/src/durability.rs`): a page with an uncovered write may be a mix.
         if torn && self.clusters.iter().any(|c| c.place == Place::Initial && !c.durable && c.step.is_some()) {
             // The background flush publishes what the disk holds, a torn page too.
@@ -178,7 +219,9 @@ impl World {
 
     fn reload(&mut self, now: Time, same_disk: bool) {
         // What neither holds is kept as lost: it still says what a later read of it was.
+        self.killed = None;
         for c in &mut self.clusters {
+            (c.died, c.swept, c.unclaimed) = (NEVER, NEVER, false);
             let alive = c.in_store || (same_disk && c.place != Place::Lost && c.on_disk);
             c.place = if alive { Place::Initial } else { Place::Lost };
             c.on_disk = alive;
@@ -213,13 +256,13 @@ pub struct Content(Vec<World>);
 impl Content {
     /// A page nobody wrote.
     pub fn blank() -> Content {
-        Content(vec![World { clusters: vec![Cluster::held(Page::Zero, 0)], covered: None }])
+        Content(vec![World { clusters: vec![Cluster::held(Page::Zero, 0)], covered: None, killed: None }])
     }
 
     /// A page of a fork, holding one of `values` in the store.
     pub fn forked(values: &BTreeSet<Page>) -> Content {
         let clusters = values.iter().map(|v| Cluster { origin: true, ..Cluster::held(*v, 0) }).collect();
-        Content(vec![World { clusters, covered: Some(true) }])
+        Content(vec![World { clusters, covered: Some(true), killed: None }])
     }
 
     /// Another fork of the same copy has read it: the copy holds only `values`.
@@ -257,7 +300,12 @@ impl Content {
         self.0.iter_mut().for_each(|w| w.cover(before, false, Some(step)));
     }
 
-    /// The process holding the disk died. `torn`: by power loss.
+    /// The process holding the disk died and the machine runs on. `unrecorded`: a sync failed in it that it may not have recorded.
+    pub fn kill(&mut self, now: Time, unrecorded: bool) {
+        self.0.iter_mut().for_each(|w| w.kill(now, unrecorded));
+    }
+
+    /// The machine lost power, or the daemon restarted as after that. `torn`: by power loss.
     pub fn crash(&mut self, now: Time, torn: bool) {
         self.0.iter_mut().for_each(|w| w.crash(now, torn));
     }
@@ -299,7 +347,11 @@ impl Content {
             .flat_map(|w| w.clusters.iter().enumerate().filter(|(i, c)| w.readable(c) && w.read(*i, sent, now).is_some()).map(|(_, c)| c.value))
             .collect();
         let found: Vec<usize> = (0..w.clusters.len()).filter(|i| w.clusters[*i].value == value).collect();
-        let kind = if found.is_empty() {
+        // An answered write over what was found, and a death of the process since its answer: the death lost it.
+        let lost = w.killed.and_then(|k| w.clusters.iter().find(|c| c.place == Place::Write && c.ok < k && found.iter().any(|i| w.clusters[*i].done < c.sent)));
+        let kind = if let Some(c) = lost {
+            if c.durable { "lost_flushed_write" } else { "lost_acked_write" }
+        } else if found.is_empty() {
             if matches!(value, Page::Garbage | Page::Flipped(_)) { "garbage" } else { "future_or_foreign_write" }
         } else if found.iter().any(|i| w.readable(&w.clusters[*i])) {
             "stale_read"
