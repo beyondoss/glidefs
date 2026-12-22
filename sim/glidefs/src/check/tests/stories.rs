@@ -900,7 +900,7 @@ fn a_fork_takes_nothing_of_a_source_made_anew_while_it_ran() {
         // The request names the incarnation it was sent for.
         let (mut h, _, new) = history();
         h.read_at(0, 1, w(new));
-        h.illegal("future_or_foreign_write");
+        h.illegal("copy_changed");
     }
 }
 

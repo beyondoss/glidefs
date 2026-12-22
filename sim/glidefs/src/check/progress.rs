@@ -1409,7 +1409,8 @@ mod tests {
             if unreadable {
                 h.fault(Fault::FailReads { node: 0, n: 3 });
             }
-            h.fault(Fault::Handoff { node: 0 }).wait(3600).push(What::Settled).io(N0, Io::Flush, Answer::IoError("IoError".into()));
+            h.fault(Fault::Handoff { node: 0 }).wait(3600).push(What::Settled).io(N0, W, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+            h.io(N0, Io::Flush, Answer::IoError("IoError".into()));
             h.judge()
         };
         assert_eq!(flush(true), None);
