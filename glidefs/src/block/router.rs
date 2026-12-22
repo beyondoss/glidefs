@@ -121,6 +121,8 @@ fn holder_of(who: Option<crate::head::Holder>) -> Result<crate::head::Holder, Ro
 
 /// The file holding this node's holder identity (16 bytes, little-endian). Its name starts with a `.`, which no export's name does.
 const NODE_HOLDER_FILE: &str = ".node-holder";
+/// How long an open waits for the restamp of a writer it re-opened before the export serves anyway ([`ExportRouter::await_restamps`]).
+const RESTAMP_WAIT: Duration = Duration::from_secs(1);
 
 fn read_node_holder(cache_dir: &std::path::Path) -> Result<u128, RouterError> {
     match std::fs::read(cache_dir.join(NODE_HOLDER_FILE)) {
@@ -589,13 +591,12 @@ pub struct Intake {
 }
 
 /// A fork's head that `create_export_deferred` left `Creating`: the caller makes it `Live` (`go_live`) beside its local io and answers success only
-/// once that is acknowledged (`attach_kernel::attach_fate`). Holds the name in `going_live` until dropped.
+/// once that is acknowledged (`attach_kernel::attach_fate`). The attach's [`AttachHold`] is marked going-live for as long as it is held.
 pub struct PendingLive {
     handle: Arc<crate::head::HeadHandle>,
     /// Milliseconds the create-only head PUT and the source recheck took (the `Live` PUT is timed by the caller, beside its io).
     pub head_create_ms: u64,
     pub recheck_ms: u64,
-    _hold: LiveHold,
 }
 
 impl PendingLive {
@@ -610,15 +611,30 @@ impl PendingLive {
     }
 }
 
-/// RAII membership of a name in `going_live`: the name leaves when the create's attach ends (acknowledged, unwound, or dropped).
-struct LiveHold {
-    set: Arc<dashmap::DashSet<String>>,
+/// The one attach of a volume name in progress on this daemon (`attach_kernel::attach_admit`): held from before the export map is read until
+/// the attach has ended, its unwind included, and released on drop. What installs an export for an attach, and what unwinds one, takes it, so an
+/// unwind removes only what its own attach installed.
+pub struct AttachHold {
+    held: Arc<dashmap::DashMap<String, bool>>,
     name: String,
 }
 
-impl Drop for LiveHold {
+impl AttachHold {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The attach's head is `Creating` and its export about to be visible: every other request for the name is refused too (`is_going_live`).
+    fn going_live(&self) {
+        if let Some(mut live) = self.held.get_mut(&self.name) {
+            *live = true;
+        }
+    }
+}
+
+impl Drop for AttachHold {
     fn drop(&mut self) {
-        self.set.remove(&self.name);
+        self.held.remove(&self.name);
     }
 }
 
@@ -900,9 +916,9 @@ pub struct ExportRouter {
     unlive_creates: AtomicU64,
     /// Device-map names whose `{name}.pool` record is missing (`glidefs_pool_record_missing_total`): not served, never treated as purged.
     pool_record_missing: AtomicU64,
-    /// Names whose fork head is `Creating` while its `Live` PUT runs beside the attach's io: a re-PUT of the name is told to retry, never handed the
-    /// export (`LiveHold`).
-    going_live: Arc<dashmap::DashSet<String>>,
+    /// Names an attach holds ([`AttachHold`]). `true`: its fork head is `Creating` while the `Live` PUT runs beside the attach's io, so every
+    /// request for the name is told to retry, never handed the export.
+    attaching: Arc<dashmap::DashMap<String, bool>>,
     /// Bases a refused promote left unindexed (`glidefs_unindexed_bases_total`).
     unindexed_bases: AtomicU64,
     /// The store's conditional DELETE (S3 `If-Match`): a refused promote removes the base its own PUT wrote with it, and with nothing else. `None`
@@ -1355,7 +1371,7 @@ impl ExportRouter {
             fork_rollback_failures: AtomicU64::new(0),
             unlive_creates: AtomicU64::new(0),
             pool_record_missing: AtomicU64::new(0),
-            going_live: Arc::new(dashmap::DashSet::new()),
+            attaching: Arc::new(dashmap::DashMap::new()),
             unindexed_bases: AtomicU64::new(0),
             cond_delete,
             meta: None,
@@ -2346,18 +2362,45 @@ impl ExportRouter {
         }
     }
 
-    /// Recover one export at boot or on a retry, and decide its fate (`export_lifecycle::boot_fate`): it serves only when `create_export` succeeded.
-    /// Its definition is its head's, which `create_export` reads or writes, so there is no separate definition to save. Otherwise it is withheld:
-    /// out of the map (its local files kept while they hold acked writes, `cleanup_failed_create`), recorded with its typed error, and retried by
-    /// [`Self::retry_withheld`]. Never affects another export.
-    pub async fn boot_recover(&self, config: ExportConfig) -> glidefs_kernels::export_lifecycle::Fate {
-        self.recover_export(config, false).await
+    /// Wait, at most [`RESTAMP_WAIT`] for all of them together, for the restamps owed by `name` (`None`: every export). Past it the exports serve
+    /// and their schedulers keep trying: no open fails for one. Call before an export that was just opened starts to serve.
+    pub async fn await_restamps(&self, name: Option<&str>) {
+        let owing: Vec<(String, Arc<WriteCache<Active>>)> = self
+            .exports
+            .iter()
+            .filter(|e| name.is_none_or(|n| e.key() == n) && e.value().cache.restamp_owed())
+            .map(|e| (e.key().clone(), Arc::clone(&e.value().cache)))
+            .collect();
+        if owing.is_empty() {
+            return;
+        }
+        let all = futures::future::join_all(owing.iter().map(|(_, cache)| cache.restamp_settled()));
+        if let Err(waited) = tokio::time::timeout(RESTAMP_WAIT, all).await {
+            let still: Vec<&str> = owing.iter().filter(|(_, c)| c.restamp_owed()).map(|(n, _)| n.as_str()).collect();
+            warn!(exports = ?still, %waited, "serving before the writer's restamp landed: the store has not answered");
+        }
     }
 
-    async fn recover_export(&self, config: ExportConfig, readonly: bool) -> glidefs_kernels::export_lifecycle::Fate {
+    /// Exports whose restamp has not landed (`glidefs_restamp_owed`).
+    pub fn restamps_owed(&self) -> usize {
+        self.exports.iter().filter(|e| e.value().cache.restamp_owed()).count()
+    }
+
+    /// Recover one export at boot or on a retry, and decide its fate (`export_lifecycle::boot_fate`): it serves only when `create_export` succeeded.
+    /// Its definition is its head's, which `create_export` reads or writes, so there is no separate definition to save. Otherwise it is withheld:
+    /// not in the map (a create that fails installs nothing), recorded with its typed error, and retried by [`Self::retry_withheld`]. It holds the
+    /// name like any attach; a name an attach holds is left to that attach and tried again on the next pass. Never affects another export.
+    pub async fn boot_recover(&self, config: ExportConfig) -> glidefs_kernels::export_lifecycle::Fate {
+        let Some(hold) = self.hold_attach(&config.name) else {
+            return glidefs_kernels::export_lifecycle::Fate::Withhold503;
+        };
+        self.recover_export(config, false, &hold).await
+    }
+
+    async fn recover_export(&self, config: ExportConfig, readonly: bool, hold: &AttachHold) -> glidefs_kernels::export_lifecycle::Fate {
         use glidefs_kernels::export_lifecycle::{Fate, Recovery, boot_fate};
         let name = config.name.clone();
-        let transport = config.transport.clone().unwrap_or_else(|| "nbd".to_string());
+        debug_assert_eq!(hold.name(), name);
         let (rec, message) = match self.create_export(config.clone(), readonly, None, None).await {
             Ok(()) => (Recovery::Recovered, String::new()),
             Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, e.to_string()),
@@ -2370,9 +2413,6 @@ impl ExportRouter {
             return fate;
         }
         warn!(export = %name, fate = ?fate, error = %message, "export withheld: not served until its recovery succeeds");
-        if self.exports.contains_key(&name) {
-            self.cleanup_failed_create(&name, &transport).await;
-        }
         self.withheld.insert(name, Withheld { fate, message, config: Some(config), readonly });
         fate
     }
@@ -2405,21 +2445,22 @@ impl ExportRouter {
     }
 
     /// One retry pass over the withheld exports (FA-supervisor-retry: [`Self::supervise_withheld`] runs it on a timer for as long as any is
-    /// withheld). Each attempt holds the name as a resize does, so no request runs on it meanwhile (they are answered "retry").
+    /// withheld). Each attempt holds the name as a resize and as an attach do, so no request runs on it meanwhile (they are answered "retry").
     pub async fn retry_withheld(self: &Arc<Self>) {
         let pending: Vec<String> = self.withheld.iter().map(|e| e.key().clone()).collect();
         for name in pending {
             // Held by a request: the next pass.
             let Ok(_claim) = self.claim_for_resize(&name) else { continue };
+            let Some(hold) = self.hold_attach(&name) else { continue };
             // Read under the claim: a request may have served, detached or purged it since the list was taken.
             let Some(w) = self.withheld.get(&name).map(|e| e.value().clone()) else { continue };
-            RESIZING.scope(name.clone(), self.retry_one(&name, w)).await;
+            RESIZING.scope(name.clone(), self.retry_one(&name, w, &hold)).await;
         }
     }
 
     /// One attempt on a withheld export: finish a close that could not end, open the export, give it back its device. It leaves the withheld
     /// list only when all of it is done.
-    async fn retry_one(self: &Arc<Self>, name: &str, w: Withheld) {
+    async fn retry_one(self: &Arc<Self>, name: &str, w: Withheld, hold: &AttachHold) {
         let keep = |message: String| {
             warn!(export = %name, error = %message, "export still withheld: not served until its recovery succeeds");
             self.withheld.insert(name.to_string(), Withheld { message, ..w.clone() });
@@ -2439,10 +2480,11 @@ impl ExportRouter {
                 },
             };
             // `recover_export` records a withheld export with its error.
-            if self.recover_export(config, w.readonly).await != glidefs_kernels::export_lifecycle::Fate::Serve {
+            if self.recover_export(config, w.readonly, hold).await != glidefs_kernels::export_lifecycle::Fate::Serve {
                 return;
             }
         }
+        self.await_restamps(Some(name)).await;
         // Owed a device only if the node's device maps name it: a static export with none gets none.
         let device = match self.keep_device(name).await {
             Ok(true) => self.restore_device(name).await,
@@ -2640,7 +2682,21 @@ impl ExportRouter {
 
     /// The name's fork head is `Creating`, its `Live` PUT not yet acknowledged: a re-PUT must not be answered with the export.
     pub fn is_going_live(&self, name: &str) -> bool {
-        self.going_live.contains(name)
+        self.attaching.get(name).is_some_and(|live| *live)
+    }
+
+    /// Take `name`'s attach hold. `None`: another attach of it is in progress, and the caller is told to retry. One in-memory map entry, no await.
+    pub fn hold_attach(&self, name: &str) -> Option<AttachHold> {
+        use dashmap::mapref::entry::Entry;
+        use glidefs_kernels::attach_kernel::{Admit, attach_admit};
+        match self.attaching.entry(name.to_string()) {
+            Entry::Vacant(slot) if attach_admit(false) == Admit::Admit => {
+                slot.insert(false);
+            }
+            Entry::Occupied(_) if attach_admit(true) == Admit::Admit => {}
+            _ => return None,
+        }
+        Some(AttachHold { held: Arc::clone(&self.attaching), name: name.to_string() })
     }
 
     /// A fork failed with `cause` after it sent `sent` as the child's manifest (or tried to): remove what the fork wrote, and nothing else.
@@ -2801,12 +2857,12 @@ impl ExportRouter {
             Some(image) => self.resolve_source(&FromRef::Image(image.to_string()), None).await?.base,
             None => None,
         };
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake { base, head: None, grant: None }, attempt, false, who).await.map(|_| ())
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, Intake { base, head: None, grant: None }, attempt, None, who).await.map(|_| ())
     }
 
     /// [`Self::create_export_for`] that leaves a fork's `Creating -> Live` PUT to the caller (`PendingLive`): the export is in the map with its head
     /// `Creating`, and the caller must make it `Live` before it answers success (`attach_kernel`: a kept export is live) or unwind it. Order of
-    /// store transitions is unchanged: `Creating` PUT, source recheck, `Live` PUT.
+    /// store transitions is unchanged: `Creating` PUT, source recheck, `Live` PUT. The caller holds the name (`hold`) until its attach has ended.
     pub async fn create_export_deferred(
         &self,
         config: ExportConfig,
@@ -2816,8 +2872,10 @@ impl ExportRouter {
         intake: Intake,
         attempt: Option<&UnsavedAttempt>,
         who: Option<crate::head::Holder>,
+        hold: &AttachHold,
     ) -> Result<Option<PendingLive>, RouterError> {
-        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, intake, attempt, true, who).await
+        debug_assert_eq!(hold.name(), config.name);
+        self.create_export_with(config, readonly, manifest_name, snapshot_sequence, intake, attempt, Some(hold), who).await
     }
 
     async fn create_export_with(
@@ -2828,7 +2886,7 @@ impl ExportRouter {
         snapshot_sequence: Option<(u128, u64)>,
         intake: Intake,
         attempt: Option<&UnsavedAttempt>,
-        defer_live: bool,
+        defer_live: Option<&AttachHold>,
         who: Option<crate::head::Holder>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let stamp = attempt.map(|a| (a.intent.generation, a.intent.lease_revision, a.intent.nonce));
@@ -2850,12 +2908,14 @@ impl ExportRouter {
         snapshot_sequence: Option<(u128, u64)>,
         mut intake: Intake,
         stamp: Option<(u64, u64, u128)>,
-        defer_live: bool,
+        defer_live: Option<&AttachHold>,
         who: Option<crate::head::Holder>,
         cut: &mut Option<u64>,
     ) -> Result<Option<PendingLive>, RouterError> {
         let name = config.name.clone();
         let mut pending: Option<PendingLive> = None;
+        // The writer's name (`mark`, `mark_since`) on a head this open found, for the restamp decision below.
+        let mut found: Option<(u128, u64)> = None;
         self.admit_lifecycle(&name, glidefs_kernels::export_lifecycle::LifeOp::Create)?;
         validate_export_name(&name)?;
         // D29: refused before anything is read or written, whether or not the export is attached here.
@@ -3114,6 +3174,7 @@ impl ExportRouter {
                 let handle = match created {
                     Ok(crate::head::Created::Created(h)) => h,
                     Ok(crate::head::Created::Exists(read)) => {
+                        found = Some((read.head().mark, read.head().mark_since));
                         let life = match read.head().life {
                             crate::head::HeadLife::Creating => create_kernel::HLife::Creating,
                             crate::head::HeadLife::Live => create_kernel::HLife::Live,
@@ -3175,11 +3236,11 @@ impl ExportRouter {
                         let changed = RouterError::ForkSourceChanged { name: name.clone(), source_name: manifest_name.to_string() };
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, changed).await);
                     }
-                    if defer_live {
+                    if let Some(hold) = defer_live {
                         // The recheck passed. The head stays `Creating` here: the caller runs `Live` beside its local io and answers success only
-                        // after it is acknowledged. The name is held out of a re-PUT's reach from before the export is visible (`LiveHold`).
-                        self.going_live.insert(name.clone());
-                        pending = Some(PendingLive { handle: Arc::clone(&handle), head_create_ms, recheck_ms, _hold: LiveHold { set: Arc::clone(&self.going_live), name: name.clone() } });
+                        // after it is acknowledged. The name is held out of every request's reach from before the export is visible.
+                        hold.going_live();
+                        pending = Some(PendingLive { handle: Arc::clone(&handle), head_create_ms, recheck_ms });
                     } else if let Err(e) = handle.live().await {
                         return Err(self.rollback_fork_child(&content_store, &name, child.inc, RouterError::ContentStore(e.into())).await);
                     }
@@ -3199,6 +3260,7 @@ impl ExportRouter {
                 if source_version.as_deref() != Some(read.etag.as_str()) {
                     return Err(CacheError::HeadMoved.into());
                 }
+                found = Some((read.head().mark, read.head().mark_since));
                 let handle = cache.seize_marked(&heads, read, None, None).await?;
                 cache.set_head(Arc::new(handle)).await;
                 cache.publish_live(&content_store, &volume_manifest).await?;
@@ -3337,6 +3399,7 @@ impl ExportRouter {
                     if superseded && passive {
                         cache.inner.fenced.store(true, std::sync::atomic::Ordering::Release);
                     } else {
+                        found = Some((read.head().mark, read.head().mark_since));
                         cache.attach_head_marked(&heads, read).await?;
                     }
                     // `fork_from=None` in "Creating export" is not a missing
@@ -3372,6 +3435,7 @@ impl ExportRouter {
                         // A head stands: it is this create's own (a retry whose first put landed) only when it records this definition and is not
                         // being purged (`create_kernel::retry_of`); anything else is another writer's volume.
                         Ok(crate::head::Created::Exists(read)) => {
+                            found = Some((read.head().mark, read.head().mark_since));
                             let life = match read.head().life {
                                 crate::head::HeadLife::Creating => create_kernel::HLife::Creating,
                                 crate::head::HeadLife::Live => create_kernel::HLife::Live,
@@ -3395,6 +3459,19 @@ impl ExportRouter {
 
             (Arc::new(cache), volume_manifest)
         };
+
+        // An open that found its own writer's name on the head and wrote nothing owes that name a replacement (`head_kernel::owes_restamp`), or a
+        // rollback issued while this node was away would still be accepted and drop what the writer acknowledges from now on. The flush scheduler
+        // settles it, started below; the caller waits for it, bounded, before the export serves (`await_restamps`). A handoff successor takes over a
+        // writer that never stopped: it owes nothing, and a write by a warming one would stale the head its predecessor commits against.
+        if let (Some((mark, since)), Some(handle)) = (found, cache.head_handle())
+            && !crate::block::write_cache::successor_passive()
+        {
+            let head = handle.current().await.0;
+            if glidefs_kernels::head_kernel::owes_restamp(mark, since, head.mark, head.mark_since) {
+                cache.owe_restamp(mark, since);
+            }
+        }
 
         // Runtime exports keep the cache's default codec (zstd-1, or whatever
         // GLIDEFS_COMPRESSION_LEVEL sets fleet-wide); only bless overrides it.
@@ -3754,15 +3831,15 @@ impl ExportRouter {
     pub async fn close_snapshot_owner(&self, name: &str, owner: &str) -> Result<(), RouterError> {
         validate_export_name(name)?;
         validate_owner_name(owner)?;
-        let (cache, content_store) = {
+        let (cache, content_store, volume_manifest) = {
             let entry = self
                 .exports
                 .get(name)
                 .ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
             let s = entry.value();
-            (Arc::clone(&s.cache), Arc::clone(&s.content_store))
+            (Arc::clone(&s.cache), Arc::clone(&s.content_store), Arc::clone(&s.volume_manifest))
         };
-        cache.close_owner(&content_store, owner).await.map_err(RouterError::Cache)
+        cache.close_owner(&content_store, &volume_manifest, owner).await.map_err(RouterError::Cache)
     }
 
     async fn snapshot_export_owned_inner(
@@ -6105,8 +6182,11 @@ impl ExportRouter {
             Ok(()) => {
                 self.resize_step(3).await;
                 match self.create_export(config.clone(), readonly, None, None).await {
-                    Ok(()) if had_device => self.restore_device(name).await,
-                    other => other,
+                    Ok(()) => {
+                        self.await_restamps(Some(name)).await;
+                        if had_device { self.restore_device(name).await } else { Ok(()) }
+                    }
+                    Err(e) => Err(e),
                 }
             }
             Err(e) => Err(e),
@@ -6203,7 +6283,8 @@ impl ExportRouter {
     /// `export.json` never lands in S3 — the export silently disappears
     /// on next daemon restart. `skip_drain=true`: no S3 manifest to stay
     /// consistent with, and the orchestrator already saw 503.
-    pub async fn cleanup_failed_create(&self, name: &str, transport: &str) {
+    pub async fn cleanup_failed_create(&self, hold: &AttachHold, transport: &str) {
+        let name = hold.name();
         let Some((_k, state)) = self.exports.remove(name) else {
             return;
         };
@@ -6293,9 +6374,9 @@ impl ExportRouter {
     /// then stays for the purge instd sends (`purge_absent_export`).
     ///
     /// **Idempotent**: an export that is gone and a manifest already deleted are `Ok`.
-    pub async fn unwind_failed_create(&self, name: &str, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
+    pub async fn unwind_failed_create(&self, hold: &AttachHold, transport: &str, attempt: Option<&UnsavedAttempt>) -> Result<(), RouterError> {
         use glidefs_kernels::object_owner::Owed;
-        self.cleanup_failed_create(name, transport).await;
+        self.cleanup_failed_create(hold, transport).await;
         match attempt {
             Some(a) => {
                 let settled = self.decide_unsaved(&a.intent).await;
@@ -8097,6 +8178,119 @@ mod tests {
         assert_ne!(head_of(&c, "vol-lost").await.mark, 0, "the attach after the rollback sets its own mark");
     }
 
+    // ---- a writer that re-opens its cache takes a new name --------------------------------------------------------------------------------------------
+
+    /// A node's daemon dies with `names` attached (no drain, no clear: each head keeps its writer's mark): a new router over its directory.
+    async fn crashed_and_restarted(router: ExportRouter, dir: &TempDir, s3: &Arc<dyn ObjectStore>) -> ExportRouter {
+        router.stop_flush_schedulers().await;
+        drop(router);
+        create_test_router_on(dir, Arc::clone(s3)).await
+    }
+
+    /// The operator is told of writer `(M, S)`, that writer comes back with its cache intact, and the rollback he then sends is refused: what the
+    /// writer acknowledges from then on is not dropped. Red under `mut_reopen_owes_nothing` and `mut_restamp_keeps_name` (the rollback is accepted).
+    #[tokio::test]
+    async fn a_rollback_named_before_the_writer_came_back_is_refused() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let (da, db) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let a = create_test_router_on(&da, Arc::clone(&s3)).await;
+        a.create_export(test_export_config("vol-back"), false, None, None).await.unwrap();
+        assert!(!a.exports.get("vol-back").unwrap().cache.restamp_owed(), "a create owes nothing");
+        // Another node is refused, and names the writer.
+        let b = create_test_router_on(&db, Arc::clone(&s3)).await;
+        let err = b.create_export(test_export_config("vol-back"), false, None, None).await.unwrap_err();
+        let RouterError::Cache(CacheError::CacheLost { attach_id, since_version }) = err else { panic!("{err}") };
+
+        let a = crashed_and_restarted(a, &da, &s3).await;
+        a.create_export(test_export_config("vol-back"), false, None, None).await.unwrap();
+        a.await_restamps(None).await;
+        assert_eq!(a.restamps_owed(), 0);
+        let back = head_of(&a, "vol-back").await;
+        assert_eq!(back.mark, attach_id, "the same writer");
+        assert!(back.mark_since > since_version, "under a new name: {back:?}");
+
+        let late = b.rollback_export("vol-back", "vol-back", attach_id, since_version).await;
+        assert!(matches!(late, Err(RouterError::MarkMoved(_))), "{late:?}");
+        // The writer is not fenced: what it writes now is published.
+        a.get_handler("vol-back").await.unwrap().write(0, &[7; 4096], false).await.unwrap();
+        a.drain_export("vol-back").await.unwrap();
+        assert_eq!(head_of(&a, "vol-back").await.mark_since, back.mark_since, "a commit keeps the name");
+    }
+
+    /// A store that takes no head write fails no open: every volume serves after one shared wait, is counted as owing, and lands once the store
+    /// answers. Its own commit afterwards is not stale.
+    #[tokio::test]
+    async fn a_restart_over_a_store_that_takes_no_head_write_serves_and_restamps_later() {
+        let store = Arc::new(StallStore::default());
+        let s3: Arc<dyn ObjectStore> = store.clone();
+        let dir = TempDir::new().unwrap();
+        let a = create_test_router_on(&dir, Arc::clone(&s3)).await;
+        let names = ["r0", "r1", "r2"];
+        let mut before = Vec::new();
+        for name in names {
+            a.create_export(test_export_config(name), false, None, None).await.unwrap();
+            before.push(head_of(&a, name).await);
+        }
+        let a = crashed_and_restarted(a, &dir, &s3).await;
+        *store.stall.lock() = Some(Stall { verb: "put", needle: "/h/", times: u32::MAX, for_secs: None });
+        let started = std::time::Instant::now();
+        for name in names {
+            a.create_export(test_export_config(name), false, None, None).await.unwrap();
+        }
+        a.await_restamps(None).await;
+        let waited = started.elapsed();
+        assert!(waited < RESTAMP_WAIT * 2, "one bound for all of them, not one each: {waited:?}");
+        assert_eq!(a.restamps_owed(), names.len());
+        a.get_handler("r0").await.unwrap().write(0, &[9; 4096], false).await.expect("it serves");
+
+        *store.stall.lock() = None;
+        let settled = async {
+            while a.restamps_owed() != 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        // The hung tries are given up at `HEAD_WRITE_TIMEOUT` and tried again.
+        tokio::time::timeout(Duration::from_secs(60), settled).await.expect("the restamps land once the store answers");
+        for (name, old) in names.iter().zip(before) {
+            let now = head_of(&a, name).await;
+            assert_eq!(now.mark, old.mark);
+            assert!(now.mark_since > old.mark_since, "{name}: {now:?}");
+        }
+        a.drain_export("r0").await.expect("the writer's commit after its restamp lands");
+    }
+
+    /// A restart adds exactly one head write per marked volume, and its added time is printed (n=30) with the measurement's store.
+    #[tokio::test]
+    #[ignore = "measurement"]
+    async fn measure_restart_restamp() {
+        for volumes in [1usize, 100] {
+            let mut ms = Vec::new();
+            for _ in 0..30 {
+                let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+                let dir = TempDir::new().unwrap();
+                let a = create_test_router_on(&dir, Arc::clone(&s3)).await;
+                for i in 0..volumes {
+                    a.create_export(test_export_config(&format!("m{i}")), false, None, None).await.unwrap();
+                }
+                let a = crashed_and_restarted(a, &dir, &s3).await;
+                let started = std::time::Instant::now();
+                futures::stream::StreamExt::collect::<Vec<_>>(futures::stream::StreamExt::buffer_unordered(
+                    futures::stream::iter((0..volumes).map(|i| a.create_export(test_export_config(&format!("m{i}")), false, None, None))),
+                    16,
+                ))
+                .await
+                .into_iter()
+                .for_each(|r| r.unwrap());
+                a.await_restamps(None).await;
+                assert_eq!(a.restamps_owed(), 0);
+                ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                a.stop_flush_schedulers().await;
+            }
+            ms.sort_by(f64::total_cmp);
+            println!("MEASURE volumes={volumes} n={} restart_ms p50={:.2} p95={:.2}", ms.len(), ms[14], ms[28]);
+        }
+    }
+
     /// Bug 29 (finding: not a bug, the refusal is the safe one). `POST /drain` publishes what is dirty and leaves the export attached and writable, so
     /// the head cannot say a later fresh cache lost nothing: a write acked after the drain is unpublished and the head is not touched to say so.
     /// A drain without a detach therefore keeps the writer mark, and a fresh cache over it is refused `CacheLost`; the write below is exactly what the
@@ -8650,7 +8844,7 @@ mod tests {
 
         // Simulate "save_export failed" by directly calling cleanup_failed_create.
         // (In real life this is called from api.rs after save_export returns Err.)
-        router.cleanup_failed_create("vol1", "nbd").await;
+        router.cleanup_failed_create(&router.hold_attach("vol1").unwrap(), "nbd").await;
 
         // Export must be gone from in-memory state. The bug it fixes:
         // without this, the entry stays in self.exports, create_export's
@@ -8678,7 +8872,7 @@ mod tests {
 
         // Calling cleanup on an export that was never created should be a no-op.
         // (e.g., create_export itself failed before reaching the exports map insert.)
-        router.cleanup_failed_create("never-existed", "nbd").await;
+        router.cleanup_failed_create(&router.hold_attach("never-existed").unwrap(), "nbd").await;
 
         assert_eq!(router.list_exports().await.len(), 0);
     }
@@ -8707,7 +8901,7 @@ mod tests {
         handler.write(0, &[0xAB; 4096], false).await.unwrap();
         drop(handler);
 
-        router.cleanup_failed_create("vol1", "nbd").await;
+        router.cleanup_failed_create(&router.hold_attach("vol1").unwrap(), "nbd").await;
         assert_eq!(router.list_exports().await.len(), 0);
 
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
@@ -8748,7 +8942,7 @@ mod tests {
         let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let db = TempDir::new().unwrap();
         let b = seized_but_not_installed(&s3, &db, "vol-unwind").await;
-        b.cleanup_failed_create("vol-unwind", "nbd").await;
+        b.cleanup_failed_create(&b.hold_attach("vol-unwind").unwrap(), "nbd").await;
         assert!(db.path().join("vol-unwind.attach").exists());
         assert_eq!(b.cleanup_failures(), 1, "kept files are counted");
         attaches_again_and_detaches(&b, "vol-unwind").await;
@@ -8766,7 +8960,7 @@ mod tests {
         let again = create_test_router_on(&db, Arc::clone(&s3)).await;
         again.create_export(test_export_config("vol-crash"), false, None, None).await.expect("the restart opens it");
         assert_eq!(again.enforce_attach_fence("vol-crash", 0, 1, None).await.unwrap(), crate::block::fence::Fence::Reject);
-        again.cleanup_failed_create("vol-crash", "nbd").await;
+        again.cleanup_failed_create(&again.hold_attach("vol-crash").unwrap(), "nbd").await;
         assert!(db.path().join("vol-crash.attach").exists());
         attaches_again_and_detaches(&again, "vol-crash").await;
     }
@@ -8785,12 +8979,12 @@ mod tests {
         let router = create_test_router_on(&dir, s3).await;
         router.create_export(test_export_config("vol-unread"), false, None, None).await.unwrap();
         store.fail_manifest.store(true, Ordering::SeqCst);
-        router.cleanup_failed_create("vol-unread", "nbd").await;
+        router.cleanup_failed_create(&router.hold_attach("vol-unread").unwrap(), "nbd").await;
         assert!(dir.path().join("vol-unread.attach").exists());
         assert!(router.cleanup_failures() >= 1);
         store.fail_manifest.store(false, Ordering::SeqCst);
         router.create_export(test_export_config("vol-unread"), false, None, None).await.expect("the directory still owns the head's mark");
-        router.cleanup_failed_create("vol-unread", "nbd").await;
+        router.cleanup_failed_create(&router.hold_attach("vol-unread").unwrap(), "nbd").await;
         assert!(!dir.path().join("vol-unread.attach").exists(), "a clear that landed lets the files go");
     }
 
@@ -9070,7 +9264,7 @@ mod tests {
         router.create_export(test_export_config("dev-unwind"), false, None, None).await.unwrap();
         router.device_fault.store(true, Ordering::Relaxed);
         assert_eq!(router.cleanup_failures(), 0);
-        router.cleanup_failed_create("dev-unwind", "nbd").await;
+        router.cleanup_failed_create(&router.hold_attach("dev-unwind").unwrap(), "nbd").await;
         assert_eq!(router.cleanup_failures(), 1, "a device the unwind could not remove is counted");
         router.device_fault.store(false, Ordering::Relaxed);
     }
@@ -9632,6 +9826,34 @@ mod tests {
         router.snapshot_export_owned("exp-vol", None, Some("cap-new")).await.unwrap();
     }
 
+    /// A volume that was never cut, closed and then purged, leaves no object under `so/`: the close takes one W-cut, so the purge lists
+    /// the markers and does not delete only the head. Both purges: of the attached volume and of the detached one. Red under
+    /// `mut_marker_before_any_cut`.
+    #[tokio::test]
+    async fn test_a_purge_leaves_no_closed_marker_of_a_volume_never_cut() {
+        use futures::TryStreamExt;
+        let dir = TempDir::new().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_on(&dir, store.clone()).await;
+        let markers = || async {
+            let all: Vec<String> = store.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+            all.into_iter().filter(|k| k.ends_with("/closed")).collect::<Vec<_>>()
+        };
+        for (name, detach) in [("attached-vol", false), ("detached-vol", true)] {
+            router.create_export(test_export_config(name), false, None, None).await.unwrap();
+            router.close_snapshot_owner(name, "cap-a").await.unwrap();
+            router.close_snapshot_owner(name, "cap-b").await.unwrap();
+            assert_eq!(markers().await.len(), 2, "{name}: both tags are closed");
+            let late = router.snapshot_export_owned(name, None, Some("cap-a")).await;
+            assert!(matches!(late, Err(RouterError::Cache(CacheError::OwnerClosed(_)))), "{name}: {late:?}");
+            if detach {
+                router.detach_export(name).await.unwrap();
+            }
+            router.purge_export(name, 0, 0).await.unwrap();
+            assert_eq!(markers().await, Vec::<String>::new(), "{name}: the purge left a closed marker");
+        }
+    }
+
     /// A closed marker goes only when older than the request bound, and goes with its export.
     #[tokio::test]
     async fn test_a_closed_marker_is_removed_only_when_older_than_the_request_bound() {
@@ -9668,7 +9890,7 @@ mod tests {
             .unwrap();
         let cs = Arc::clone(&router.exports.get("high-vol").unwrap().value().content_store);
         for seq in [3u64, 9, 5] {
-            cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
+            cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "high-vol", router.export_inc("high-vol").unwrap(), "cap-a", seq).await.unwrap();
             cs.put_snapshot(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "high-vol", router.export_inc("high-vol").unwrap(), seq, vec![1, 2, 3]).await.unwrap();
             // An indexed snapshot passed its cut's recheck: the retry answers it as it stands (one with no entry is rechecked first, `cut_plan::retry_plan`).
             let inc = router.export_inc("high-vol").unwrap();
@@ -9743,7 +9965,7 @@ mod tests {
             .await
             .unwrap();
         let cs = Arc::clone(&router.exports.get("crash-vol").unwrap().value().content_store);
-        cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
+        cs.put_snapshot_owner(&crate::block::cut_hold::CutLock::new().lock().await.hold(), glidefs_kernels::purge_plan::markers_swept(1).unwrap(), "crash-vol", router.export_inc("crash-vol").unwrap(), "cap-a", 7).await.unwrap();
         assert!(cs.list_snapshots("crash-vol", router.export_inc("crash-vol").unwrap()).await.unwrap().is_empty(), "no manifest was written");
         assert_eq!(router.list_export_snapshots_owned("crash-vol", Some("cap-a")).await.unwrap(), vec![7]);
 
@@ -12405,14 +12627,15 @@ mod tests {
             crate::head::decode(&crate::head::key_of("child"), &bytes).unwrap().0.head().life
         };
 
-        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, Default::default(), None, None).await.unwrap().expect("a fork into a new name is deferred");
+        let hold = router.hold_attach("child").unwrap();
+        let pending = router.create_export_deferred(fork_child_config(), false, Some("src"), src_cut(&router).await, Default::default(), None, None, &hold).await.unwrap().expect("a fork into a new name is deferred");
         assert!(router.is_going_live("child"), "the name is held from before the export is visible");
         assert!(router.get_handler("child").await.is_some(), "the export is in the map");
         assert_eq!(stored_life().await, crate::head::HeadLife::Creating, "the recheck passed and the head is still Creating");
         pending.go_live().await.expect("the Live PUT");
         assert_eq!(stored_life().await, crate::head::HeadLife::Live);
         assert!(router.is_going_live("child"), "released by the attach's end, not by the PUT");
-        drop(pending);
+        drop((pending, hold));
         assert!(!router.is_going_live("child"));
     }
 

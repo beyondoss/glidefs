@@ -271,6 +271,8 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             .await;
         recovered += fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
     }
+    // Every re-opened writer's restamp, concurrently and under one bound, before anything serves them.
+    router.await_restamps(None).await;
     info!("{} export(s) serving, {} withheld", recovered, router.withheld_count());
 
     // Prefetch chunk metadata from S3.
