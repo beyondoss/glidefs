@@ -364,7 +364,7 @@ pub proof fn thm_a_rollback_supersedes_every_cache_attached_before_it(pred: Head
 {
     let ev = FreshEvent::Rollback { inc: pred.inc };
     hk::thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(pred, ev);
-    assert(hk::made_f(pred, ev).mark == 0);
+    hk::thm_a_rollback_clears_the_mark_and_is_counted(pred, ev);
 }
 
 /// A write that cannot hand the head back to the node `me` whose directory holds `id`: any write but a seize as `me` or one carrying `id`.
