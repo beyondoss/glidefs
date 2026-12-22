@@ -2151,6 +2151,17 @@ mod tests {
     }
 
     /// Red under `mut_latched_open_rewrites_wal`.
+    /// Red under `mut_failed_sync_forgotten`.
+    #[test]
+    fn a_latch_stays_set_after_a_failed_sync() {
+        let mut latch = SyncLatch::new();
+        latch.record(true);
+        assert!(!latch.failed());
+        latch.record(false);
+        latch.record(true);
+        assert!(latch.failed());
+    }
+
     #[test]
     fn a_record_that_lost_a_failed_sync_mark_is_dropped_and_not_written_again() {
         assert!(record_is_dropped(true, false), "a failed sync that could not be marked");

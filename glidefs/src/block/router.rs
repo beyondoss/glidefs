@@ -189,6 +189,10 @@ pub enum RouterError {
     #[error("still_attached: '{0}' is attached on this node; detach it before accepting a cache loss")]
     StillAttached(String),
 
+    /// A rollback named a writer attach whose mark no longer stands: another writer has attached since the refusal it answers.
+    #[error("mark_moved: another writer of '{0}' attached since the cache loss was reported; nothing was rolled back (attach again to read the mark that stands)")]
+    MarkMoved(String),
+
     /// The export resident here was superseded (`cache_loss::superseded`): it is closed and the volume opened again, never re-attached.
     #[error("superseded_export: another node attached '{0}' since this node's cache held it")]
     Superseded(String),
@@ -2922,8 +2926,9 @@ impl ExportRouter {
             let source: StoreObject<Arc<VolumeManifest>> = if let Some((snap_inc, seq)) = snapshot_sequence {
                 match content_store.get_snapshot_object(manifest_name, snap_inc, seq).await {
                     Ok(Some(fetched)) => fetched,
+                    // The index entry stands but its object is gone (a snapshot delete's leftover): no retry finds it.
                     Ok(None) => {
-                        return Err(RouterError::Manifest(format!("snapshot '{}' seq={} not found", manifest_name, seq)));
+                        return Err(RouterError::SourceNotFound(format!("snapshot '{manifest_name}' seq={seq} is gone")));
                     }
                     Err(e) => {
                         return Err(RouterError::Manifest(format!("snapshot '{}' seq={} fetch error: {}", manifest_name, seq, e)));
@@ -4111,26 +4116,36 @@ impl ExportRouter {
 
     /// Accept a cache loss (bug 22, the operator's override): the volume `name` of `pool`, not attached here, has a writer mark whose acknowledged writes
     /// were lost with their cache. Recovery is from the last published head, which is a ROLLBACK of the volume; this clears the mark by CAS and counts the
-    /// acceptance (`rollbacks`), so the next attach proceeds and a consumer that reads `rollbacks` sees a new identity. Returns `(rollbacks, cleared)`;
-    /// idempotent: a head with no mark answers `(rollbacks, false)` and writes nothing.
-    pub async fn rollback_export(&self, name: &str, pool: &str) -> Result<(u64, bool), RouterError> {
+    /// acceptance (`rollbacks`), so the next attach proceeds and a consumer that reads `rollbacks` sees a new identity. Only the writer attach
+    /// `(mark, since)`, as the `cache_lost` refusal reported it, is accepted: another one standing is `MarkMoved` and nothing is written. Returns
+    /// `rollbacks`; idempotent: a head with no mark answers it and writes nothing, so a repeat reads as the first did.
+    pub async fn rollback_export(&self, name: &str, pool: &str, mark: u128, since: u64) -> Result<u64, RouterError> {
         validate_export_name(name)?;
         if self.exports.contains_key(name) {
             return Err(RouterError::StillAttached(name.to_string()));
         }
         let heads = self.content_store_for_prefix(pool).heads()?;
-        match heads.rollback(name).await {
+        match heads.rollback(name, mark, since).await {
             Ok(rollbacks) => {
-                warn!(export = %name, pool, rollbacks, "operator accepted a cache loss: the volume rolls back to its last published head");
-                Ok((rollbacks, true))
+                warn!(export = %name, pool, rollbacks, mark = %format_args!("{mark:032x}"), since, "operator accepted a cache loss: the volume rolls back to its last published head");
+                Ok(rollbacks)
             }
+            Err(crate::head::Error::Refused(crate::head::Refusal::MarkMoved)) => Err(RouterError::MarkMoved(name.to_string())),
             Err(crate::head::Error::Refused(crate::head::Refusal::NoMark)) => {
                 let read = heads.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?.ok_or_else(|| RouterError::ExportNotFound(name.to_string()))?;
-                Ok((read.head().rollbacks, false))
+                Ok(read.head().rollbacks)
             }
             Err(crate::head::Error::NotFound) => Err(RouterError::ExportNotFound(name.to_string())),
             Err(e) => Err(RouterError::ContentStore(e.into())),
         }
+    }
+
+    /// [`Self::rollback_export`] of the writer attach that stands now: what an operator sends straight after a refusal.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn rollback_standing_for_test(&self, name: &str, pool: &str) -> Result<u64, RouterError> {
+        let head = self.content_store_for_prefix(pool).heads()?.read(name).await.map_err(|e| RouterError::ContentStore(e.into()))?;
+        let (mark, since) = head.map_or((0, 0), |r| (r.head().mark, r.head().mark_since));
+        self.rollback_export(name, pool, mark, since).await
     }
 
     /// The create grant (CE-D1) of the head register, asked for beside a create's source read (`Intake::grant`). The gate is the metadata
@@ -7615,9 +7630,9 @@ mod tests {
         assert!(c.list_exports().await.is_empty(), "nothing was opened");
         assert!(!dc.path().join("vol-lost.attach").exists() && !dc.path().join("vol-lost.cache").exists(), "a refusal touches nothing");
         // The operator accepts the loss: one CAS, idempotent, counted. A live attach elsewhere is not an operator's to roll back.
-        assert!(matches!(b.rollback_export("vol-lost", "vol-lost").await, Err(RouterError::StillAttached(_))));
-        assert_eq!(c.rollback_export("vol-lost", "vol-lost").await.unwrap(), (1, true));
-        assert_eq!(c.rollback_export("vol-lost", "vol-lost").await.unwrap(), (1, false), "a second rollback finds nothing to accept");
+        assert!(matches!(b.rollback_standing_for_test("vol-lost", "vol-lost").await, Err(RouterError::StillAttached(_))));
+        assert_eq!(c.rollback_standing_for_test("vol-lost", "vol-lost").await.unwrap(), 1);
+        assert_eq!(c.rollback_standing_for_test("vol-lost", "vol-lost").await.unwrap(), 1, "a second rollback finds nothing to accept");
         let after = head_of(&c, "vol-lost").await;
         assert_eq!((after.mark, after.mark_since, after.rollbacks), (0, 0, 1));
         // The rollback raised the head's token by one (it fences the writer that held the old one): the next placement's attach holds a token at least
@@ -7841,7 +7856,7 @@ mod tests {
         let b = attached_marked(&s3, &db, "vol-race").await;
         let live = head_of(&b, "vol-race").await;
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
-        assert_eq!(c.rollback_export("vol-race", "vol-race").await.unwrap(), (1, true), "c cannot see b's attach");
+        assert_eq!(c.rollback_standing_for_test("vol-race", "vol-race").await.unwrap(), 1, "c cannot see b's attach");
         let after = head_of(&c, "vol-race").await;
         assert_eq!((after.mark, after.tok), (0, live.tok + 1), "the rollback cleared the mark and raised the token");
         // b is still attached and acknowledges a write it can never publish: the rollback gave its session up, so the detach releases the export
@@ -7862,7 +7877,7 @@ mod tests {
         let a = create_test_router_on(&da, Arc::clone(&s3)).await;
         a.create_export(test_export_config("vol-reput"), false, None, None).await.unwrap();
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
-        assert_eq!(c.rollback_export("vol-reput", "vol-reput").await.unwrap(), (1, true), "the operator accepts a's undrained session");
+        assert_eq!(c.rollback_standing_for_test("vol-reput", "vol-reput").await.unwrap(), 1, "the operator accepts a's undrained session");
         let rolled = head_of(&c, "vol-reput").await;
         // Node B attaches the rolled-back head at the token the rollback raised it to, and sets its own mark.
         let mut token = [0u8; 16];
@@ -7888,7 +7903,7 @@ mod tests {
         let a = create_test_router_on(&da, Arc::clone(&s3)).await;
         a.create_export(test_export_config("vol-clr"), false, None, None).await.unwrap();
         let c = create_test_router_on(&dc, Arc::clone(&s3)).await;
-        assert_eq!(c.rollback_export("vol-clr", "vol-clr").await.unwrap(), (1, true));
+        assert_eq!(c.rollback_standing_for_test("vol-clr", "vol-clr").await.unwrap(), 1);
         let rolled = head_of(&c, "vol-clr").await;
         let mut token = [0u8; 16];
         token[8..].copy_from_slice(&(rolled.tok as u64).to_le_bytes());
