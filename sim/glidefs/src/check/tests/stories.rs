@@ -881,6 +881,30 @@ fn a_purged_name_starts_again_blank() {
 }
 
 #[test]
+fn a_fork_takes_nothing_of_a_source_made_anew_while_it_ran() {
+    for from in [Source::Volume(0), Source::Snapshot(0, 0)] {
+        let history = || {
+            let mut h = H::new();
+            let old = h.write(0);
+            h.snapshot();
+            let fork = h.call(0, 1, Control::Fork { on: 0, from }, 1);
+            h.ctl(0, 0, Control::Purge, 1);
+            h.ctl(0, 0, Control::Create { on: 0 }, 2);
+            let new = h.write(0);
+            h.answer(fork, Answer::Ok);
+            (h, old, new)
+        };
+        let (mut h, old, _) = history();
+        h.read_at(0, 1, w(old));
+        h.legal();
+        // The request names the incarnation it was sent for.
+        let (mut h, _, new) = history();
+        h.read_at(0, 1, w(new));
+        h.illegal("future_or_foreign_write");
+    }
+}
+
+#[test]
 fn a_fork_outlives_a_source_purged_before_it_answered() {
     for from in [Source::Volume(0), Source::Snapshot(0, 0)] {
         let history = || {

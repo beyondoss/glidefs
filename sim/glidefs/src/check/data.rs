@@ -48,6 +48,9 @@ struct Forking {
     /// The source as it was before each event since `sent` that removed values from it. The create's cut may be that old: a retry adopts
     /// the child an unanswered attempt stored.
     had: Vec<Rc<Cut>>,
+    /// The volume it names has been purged since `sent`. The request names it by incarnation (`from_inc`), so a volume made anew
+    /// under the name is never its source.
+    purged: bool,
     /// A plain create was sent too, so an Ok does not say that the fork ever ran: the volume may as well be blank.
     or_blank: bool,
 }
@@ -370,7 +373,7 @@ impl Data {
             let v = self.volumes.entry(vol).or_default();
             match op {
                 Control::Fork { from, .. } if v.owner.holder.is_none() => {
-                    v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), or_blank: false }).open += 1;
+                    v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), purged: false, or_blank: false }).open += 1;
                 }
                 Control::Fork { .. } => {}
                 _ => v.forking.iter_mut().for_each(|f| f.or_blank = true),
@@ -465,8 +468,9 @@ impl Data {
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
                 self.serve(vol, served);
-                if let Some(Forking { from, sent, had, or_blank, .. }) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
-                    let Some(origin) = self.source(from, sent, &had, or_blank) else {
+                if let Some(f) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
+                    let from = f.from;
+                    let Some(origin) = self.source(&f) else {
                         let text = format!("step {step}: node {} answered a fork of {from:?} Ok, which was purged before the fork was asked for", on.node);
                         return Err(broken("data", "fork_of_nothing", text));
                     };
@@ -499,6 +503,9 @@ impl Data {
                 self.keep(vol);
                 self.volumes.remove(&vol);
                 self.hits.retain(|h| h.vol != vol);
+                for f in self.volumes.values_mut().filter_map(|v| v.forking.as_mut()) {
+                    f.purged |= matches!(f.from, Source::Volume(from) | Source::Snapshot(from, _) if from == vol);
+                }
             }
             _ => {}
         }
@@ -537,14 +544,13 @@ impl Data {
         }
     }
 
-    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`], `or_blank`: [`Forking::or_blank`]. `None`: it was gone before
-    /// `sent`.
-    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>], or_blank: bool) -> Option<Rc<Cut>> {
-        let now = self.now;
+    /// What the fork answered now was made from. `None`: it was gone before it was asked for.
+    fn source(&mut self, f: &Forking) -> Option<Rc<Cut>> {
+        let (now, from, sent, had, or_blank) = (self.now, f.from, f.sent, &f.had[..], f.or_blank);
         let copy = match from {
             Source::Volume(of) => {
                 let rot = self.uploaded(of);
-                match self.volumes.get_mut(&of) {
+                match self.volumes.get_mut(&of).filter(|_| !f.purged) {
                     Some(v) => {
                         // A fork of a live volume is a snapshot of it, which publishes it.
                         if !or_blank {
@@ -556,7 +562,7 @@ impl Data {
                 }
             }
             Source::Snapshot(of, nth) => {
-                let copy = || self.volumes.get(&of)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
+                let copy = || self.volumes.get(&of).filter(|_| !f.purged)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
                 had.first().or_else(copy).cloned()
             }
             Source::Base(base) => Some(Rc::clone(&self.bases[&base])),
