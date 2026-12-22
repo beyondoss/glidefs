@@ -398,13 +398,17 @@ With ublk user recovery the guest is not reset when glidefs dies: it believes ev
 
 | the cache was last opened | replay marks | claims | latch |
 |---|---|---|---|
-| in this boot, no failed sync (or by a live handoff predecessor) | every intact record | the rewrite syncs the data and marks the kept records | clear |
+| in this boot (or by a live handoff predecessor), no failed sync | every intact record | the rewrite syncs the data and marks the kept records | clear |
 | in another boot, or the record or the boot id is absent or unreadable | what a durable marker covers | over what it kept | clear |
-| in this boot, and a sync failed in it | every intact record | none: the WAL is not rewritten, no marker, no `.meta` | set |
+| in this boot (or by a live handoff predecessor), and a sync failed in it | every intact record | none: the WAL is not rewritten, no marker, no `.meta` | set |
 
 The `.boot` file holds two boot ids (`/proc/sys/kernel/random/boot_id`, 36 bytes each): the boot the cache was last opened in, written after recovery (not synced: a power cut that takes it changes the boot too), and the boot a sync last failed in, written and synced by `LocalSync` before the failure is returned; if that write or sync fails the file is removed, so the next open is the second row, and nothing writes it again while the latch is set (`durability::record_is_dropped`, `record_open_due`). After a failed sync a WAL record that does not read back cannot be told from one the disk never got, so the open refuses (`Recover::Refuse`) until the machine restarts. The WAL holds no checksum of a block's data, so nothing can be verified or made durable again after a failed sync: a restart keeps the latch rather than guess.
 
 The ordering the first row rests on: every write path (copy, zero-copy, zeroes, pre-image promotion) lands the data in the data file, then appends the record with one `write(2)`, then acknowledges (`write_order`, the `Landed` token). A kill between data and record, or inside an append, leaves a write that was never acknowledged (a short record is a torn tail).
+
+**A handoff** puts two processes on these files, and a descriptor need not report a write-back error another process's descriptor already saw. So a successor opens by the same table, and from the predecessor's freeze (the successor: from its open) until the other process is gone or stopped, every sync also reads the record after its syscall (`LocalSync::share`); the takeover, or the predecessor's revival, looks once more before any FLUSH is answered (`take_over`, `SyncLatch::look_again`). A record that no longer says "opened in this boot" was dropped by a sync that could not mark it, and latches too.
+
+A record that cannot be marked is unlinked, or emptied if the directory refuses the unlink; a disk that refuses the write, the unlink and the truncation is not covered. A purge and a detach's discard remove the record after every other file. A volume the third row refuses (a torn record) gets out on this node by the operator's `/rollback` of the named loss and an attach at the new token, which removes the directory (`cache_loss::superseded`).
 
 **A restart of the machine** is the second row: the guest is reset, and loses what it had not flushed, as with any disk. **A remount of the cache filesystem** without a reboot is taken for the same boot: a clean unmount writes everything back first; an unmount that lost pages (a failing device) is not detected.
 

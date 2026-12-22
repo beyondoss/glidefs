@@ -379,7 +379,9 @@ impl WriteCache<Initializing> {
 
         // After the recovery's own syncs: an earlier failure keeps the latch set. A passive successor records nothing until its takeover.
         local_sync.reopen(trust);
-        if !in_successor_passive_mode {
+        if in_successor_passive_mode {
+            local_sync.share();
+        } else {
             local_sync.record_open()?;
         }
 

@@ -459,7 +459,12 @@ impl WriteCache<Active> {
                 .store(phase as u8, std::sync::atomic::Ordering::Release);
             // A successor's cache is born with its flush gate frozen (`init.rs`, passive); the takeover that makes it
             // Idle thaws it. A gate already cut stays cut: only the handoff coordinator reopens that.
-            if phase == super::inner::HandoffPhase::Idle {
+            if phase != super::inner::HandoffPhase::Idle {
+                inner.local_sync.share();
+            } else {
+                // The other process is gone or stopped (a takeover, or an aborted handoff): a sync it failed latches this cache before any
+                // FLUSH here is answered, and the record is not written over it.
+                inner.local_sync.take_over();
                 inner.flush_gate.unfreeze(false);
                 // A successor's takeover (its open recorded nothing). A failure leaves the record of an earlier open: the next one trusts less.
                 if let Err(e) = inner.local_sync.record_open() {
