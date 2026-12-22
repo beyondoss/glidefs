@@ -1695,9 +1695,6 @@ where
                     StatusCode::BAD_REQUEST,
                     "Invalid export or base name",
                 ),
-                Err(RouterError::Manifest(m)) => {
-                    error_response(StatusCode::NOT_FOUND, &m)
-                }
                 Err(e) => refusal(name, e),
             }
         }
@@ -4559,7 +4556,7 @@ mod tests {
         assert_eq!(again.owed_cleanups(), 0, "and its journal entry");
     }
 
-    /// A purge whose manifest DELETE fails answers an error and leaves the export's definition (the retry handle); if the caller never retries,
+    /// A purge whose head DELETE fails answers an error and leaves the head; for a name nothing serves, if the caller never retries,
     /// the owed purge is finished by a later pass with the token it was admitted with.
     #[tokio::test]
     async fn a_failed_purge_is_owed_and_a_later_pass_finishes_it() {
@@ -4570,6 +4567,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
+        // Served here, the head's refusal leaves it served and owes nothing: the caller repeats the purge.
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
+        assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
+        assert!(router.get_handler("vol1").await.is_some());
+        assert_eq!(router.owed_cleanups(), 0);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
         assert_eq!(router.owed_cleanups(), 1);
@@ -5292,6 +5298,48 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Every refusal a promote's copy verdict can give, and the status it is answered with.
+    #[test]
+    fn a_refused_promote_source_is_answered_by_its_cause() {
+        use glidefs_kernels::copy_verdict::Why;
+        for why in [Why::SourceGone, Why::SourceChanged, Why::SourceTombed, Why::HeadOfAnotherInc, Why::HeadPurging, Why::IncTombed, Why::HeadAbsent, Why::CutHeadGone, Why::CutHeadMoved] {
+            let want = match why {
+                Why::SourceGone | Why::SourceTombed | Why::HeadAbsent | Why::CutHeadGone => 404,
+                Why::HeadOfAnotherInc => 409,
+                Why::HeadPurging | Why::IncTombed => 410,
+                Why::SourceChanged | Why::CutHeadMoved => 503,
+            };
+            let got = refusal("v", crate::block::router::promote_refused(why, "v", 1, "base")).status().as_u16();
+            assert_eq!(got, want, "{why:?}");
+        }
+    }
+
+    /// A read that failed in passing (a damaged reply: the object is flipped and put back) is not "no such snapshot": 503 `retry_later`, and
+    /// the repeat promotes.
+    #[tokio::test]
+    async fn a_promote_that_gave_up_is_answered_retryable() {
+        use futures::TryStreamExt;
+        let temp = TempDir::new().unwrap();
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_with_store(&temp, Arc::clone(&store)).await;
+        request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await;
+        let snap: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let body = format!(r#"{{"base_name": "b", "sequence": {}}}"#, snap["sequence"]);
+        let all: Vec<object_store::ObjectMeta> = store.list(None).try_collect().await.unwrap();
+        let key = all.into_iter().map(|m| m.location).find(|k| k.as_ref().contains("/s/")).expect("the snapshot's object");
+        let good = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut bad = good.to_vec();
+        bad[24] ^= 1;
+        store.put(&key, bytes::Bytes::from(bad).into()).await.unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote-base", Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("Retry-After"));
+        store.put(&key, good.into()).await.unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote-base", Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -7465,6 +7513,8 @@ mod tests {
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
         assert_eq!(put_vol1(Arc::clone(&router), 1, 1).await.0, StatusCode::CREATED);
+        // Detached first: a purge of a served export that the head does not answer changes nothing and owes nothing.
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
         store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success());
