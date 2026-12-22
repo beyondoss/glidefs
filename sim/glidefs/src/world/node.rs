@@ -148,8 +148,18 @@ impl Process {
 /// What a daemon's main thread is told.
 enum Order {
     Run(Job),
+    /// A signal the loop takes; `done` is set when what it began is over.
+    Signal(Signal, Arc<AtomicBool>),
     /// The signal loop ends and `main` returns: the runtime is dropped, the process exits, and after `restart` another starts.
     Exit { restart: Option<Duration> },
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    /// `systemctl reload`.
+    Hup,
+    /// `systemctl restart`, the first half.
+    Term,
 }
 
 /// A request on its way into a daemon.
@@ -481,6 +491,18 @@ impl Node {
         for order in &inbox {
             match order {
                 Order::Run(job) => drop(rt.spawn(job(Arc::clone(&daemon)))),
+                // Production runs these on the main task, which the requests do not wait for: here, on a thread of the process's own.
+                Order::Signal(signal, done) => {
+                    let (node, me, d, rt) = (Arc::clone(self), Arc::clone(me), Arc::clone(&daemon), rt.handle().clone());
+                    std::thread::spawn(move || {
+                        match signal {
+                            Signal::Hup => rt.block_on(node.hand_off(&me, &d)),
+                            Signal::Term => rt.block_on(shut_down(&me, &d)),
+                        }
+                        done.store(true, Ordering::Relaxed);
+                        me.bell.ring();
+                    });
+                }
                 Order::Exit { restart } => {
                     drop(daemon);
                     rt.shutdown_timeout(Duration::from_secs(10));
@@ -569,47 +591,39 @@ impl Node {
         Arc::new(Daemon { router, devices, handoff: Default::default(), held: Mutex::default() })
     }
 
-    /// `systemctl reload`: the serving daemon hands over to a new one (`server.rs`, `run_predecessor_handoff_with_opts`). Returns when the
-    /// attempt is over, however it ended.
-    pub fn handoff(self: &Arc<Self>) {
-        let (node, Some(me)) = (Arc::clone(self), self.serving()) else { return };
-        drop(self.call(Duration::from_secs(600), move |d| async move {
-            let Ok(_one) = d.handoff.try_lock() else { return Some(()) };
-            let (ours, theirs) = socket_pair();
-            me.holds(&ours);
-            let mut child = Child { process: node.succeed(&me, theirs), node };
-            let coord = Arc::new(HandoffCoordinator::new(Arc::clone(&d.router)));
-            let restart = match run_predecessor_on(coord, &socket(ours), &mut child, HandoffTimeouts::default()).await {
-                Ok(HandoffOutcome::Succeeded { .. }) => None,
-                // It serves nothing and exits non-zero.
-                Ok(HandoffOutcome::NotServed { .. }) => Some(RESTART_AFTER),
-                _ => return Some(()),
-            };
-            drop(me.jobs.send(Order::Exit { restart }));
-            None
-        }));
+    /// Deliver a signal to the serving daemon and wait until what it began is over, or the process is.
+    fn signal(&self, signal: Signal) {
+        let Some(p) = self.serving() else { return };
+        let done = Arc::new(AtomicBool::new(false));
+        if p.jobs.send(Order::Signal(signal, Arc::clone(&done))).is_ok() {
+            drop(p.bell.wait(Duration::from_secs(600), || done.load(Ordering::Relaxed).then_some(())));
+        }
     }
 
-    /// `systemctl restart`: `SIGTERM` as the signal loop takes it, step by step, then a new process. The listeners close, the exports drain and
-    /// close within `shutdown_timeout`, and the process exits whether or not they could. The guests' devices go on meanwhile.
-    pub fn stop(self: &Arc<Self>) {
-        let Some(me) = self.serving() else { return };
-        drop(self.call(Duration::from_secs(600), move |d| async move {
-            if me.stopping.swap(true, Ordering::Relaxed) {
-                return Some(());
-            }
-            let mut held = BTreeMap::new();
-            for name in d.router.list_export_names().await {
-                if let Some(h) = d.router.get_handler(&name).await {
-                    held.insert(name, h);
-                }
-            }
-            *d.held.lock().expect("no thread dies holding the devices") = Some(held);
-            drop(tokio::time::timeout(nbd_config().shutdown_timeout(), d.router.shutdown()).await);
-            glidefs::block::pack::drain_drop_aborts(Duration::from_secs(10)).await;
-            drop(me.jobs.send(Order::Exit { restart: Some(Duration::ZERO) }));
-            None::<()>
-        }));
+    /// `systemctl reload`: the serving daemon hands over to a new one.
+    pub fn handoff(&self) {
+        self.signal(Signal::Hup);
+    }
+
+    /// `systemctl restart`: the daemon stops and another starts.
+    pub fn stop(&self) {
+        self.signal(Signal::Term);
+    }
+
+    /// `server.rs`, `run_predecessor_handoff_with_opts`, and what the signal loop makes of the outcome.
+    async fn hand_off(self: &Arc<Self>, me: &Arc<Process>, d: &Daemon) {
+        let Ok(_one) = d.handoff.try_lock() else { return };
+        let (ours, theirs) = socket_pair();
+        me.holds(&ours);
+        let mut child = Child { process: self.succeed(me, theirs), node: Arc::clone(self) };
+        let coord = Arc::new(HandoffCoordinator::new(Arc::clone(&d.router)));
+        let restart = match run_predecessor_on(coord, &socket(ours), &mut child, HandoffTimeouts::default()).await {
+            Ok(HandoffOutcome::Succeeded { .. }) => None,
+            // It serves nothing and exits non-zero.
+            Ok(HandoffOutcome::NotServed { .. }) => Some(RESTART_AFTER),
+            _ => return,
+        };
+        drop(me.jobs.send(Order::Exit { restart }));
     }
 
     /// Send `f` to the serving process and wait for what it returns. `None` from `f`: it gave no answer.
@@ -679,6 +693,24 @@ impl Node {
         let size = self.call(within, move |d| async move { Some(d.handler(&name(vol)).await.map(|h| h.device_size())) });
         size.ok().flatten().map(|bytes| (bytes / PAGE as u64) as u32)
     }
+}
+
+/// `SIGTERM` as the signal loop takes it, step by step: the listeners close, the exports drain and close within `shutdown_timeout`, and the
+/// process exits whether or not they could; then the next one starts. The guests' devices go on meanwhile (`router.rs`, `shutdown`).
+async fn shut_down(me: &Process, d: &Daemon) {
+    if me.stopping.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut held = BTreeMap::new();
+    for name in d.router.list_export_names().await {
+        if let Some(h) = d.router.get_handler(&name).await {
+            held.insert(name, h);
+        }
+    }
+    *d.held.lock().expect("no thread dies holding the devices") = Some(held);
+    drop(tokio::time::timeout(nbd_config().shutdown_timeout(), d.router.shutdown()).await);
+    glidefs::block::pack::drain_drop_aborts(Duration::from_secs(10)).await;
+    drop(me.jobs.send(Order::Exit { restart: Some(Duration::ZERO) }));
 }
 
 /// The predecessor's child, as `handoff::predecessor` puts it down.
