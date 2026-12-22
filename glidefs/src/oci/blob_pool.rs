@@ -164,17 +164,17 @@ pub fn manifest_blob_digests(bytes: &[u8]) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
     Some((config, layers))
 }
 
-/// The hex names of the blobs stored under `oci/blobs/sha256/`.
-pub async fn list_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str) -> Result<Vec<String>> {
+/// The blobs stored under `oci/blobs/sha256/`: each one's hex name and when it was written.
+pub async fn list_blobs(store: &Arc<dyn ObjectStore>, oci_base: &str) -> Result<Vec<(String, chrono::DateTime<chrono::Utc>)>> {
     let prefix = blobs_prefix(oci_base);
     let mut stream = store.list(Some(&ObjectPath::from(prefix.clone())));
     let mut out = Vec::new();
     while let Some(meta) = stream.next().await {
-        let key = meta?.location.to_string();
-        if let Some(hex) = key.strip_prefix(&prefix)
+        let meta = meta?;
+        if let Some(hex) = meta.location.as_ref().strip_prefix(&prefix)
             && !hex.contains('/')
         {
-            out.push(hex.to_string());
+            out.push((hex.to_string(), meta.last_modified));
         }
     }
     Ok(out)
