@@ -245,9 +245,11 @@ impl Owner {
         Ok(self.serve(disk))
     }
 
-    /// `disk` answered a request. With no attach ever answered, that shows it serves.
+    /// `disk` answered a request. With no attach ever answered, that shows it serves. So it does of the disk that replaced the holder's own: that
+    /// one is gone, and a device answers its guest before its attach is answered (seed 94251).
     pub fn proved(&mut self, disk: Disk) -> Served {
-        if self.token == Token::default() && self.mark.may_be(Some(disk)) { self.serve(disk) } else { Served::Same }
+        let replaced = self.holder.is_some_and(|was| was.node == disk.node && was != disk);
+        if (self.token == Token::default() || replaced) && self.mark.may_be(Some(disk)) { self.serve(disk) } else { Served::Same }
     }
 
     fn serve(&mut self, disk: Disk) -> Served {

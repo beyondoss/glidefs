@@ -603,6 +603,25 @@ fn a_lost_disk_must_be_refused() {
     .illegal("served_a_lost_cache");
 }
 
+/// Seed 94251: a stop cleared the mark of a volume that owed nothing, the disk was lost, and the guest read before the attach was answered.
+#[test]
+fn a_replaced_disk_may_serve_while_its_attach_is_in_flight() {
+    let served = |stopped: bool| {
+        let mut h = H::new();
+        if stopped {
+            h.push(What::Fault { step: 90, fault: Fault::Stop { node: 0 } });
+        }
+        h.down(0, DiskLeft::Nothing);
+        let s = h.call(0, 0, attach(0), 2);
+        h.read(0, ZERO);
+        h.answer(s, Answer::Ok);
+        h.read(0, ZERO);
+        h
+    };
+    served(true).legal();
+    served(false).illegal("served_a_lost_cache");
+}
+
 /// Seed 6010: the answer of a machine that was being replaced arrived just after it.
 #[test]
 fn an_answer_of_the_machine_that_was_replaced_is_not_its_successors() {

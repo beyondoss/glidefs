@@ -1,0 +1,22 @@
+{
+  "seed": 800670471389834314,
+  "nodes": 2,
+  "setup": {"heads":"Dynamo","path":"ZeroCopy","flush_blocks":6},
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":2,"gap_ms":200,"act":{"Guest":[0,"Flush"]}},
+    {"id":3,"gap_ms":214,"act":{"Control":[1,{"Create":{"on":0}}]}},
+    {"id":6,"gap_ms":270,"act":{"Guest":[0,{"Read":{"page":63,"pages":3}}]}},
+    {"id":8,"gap_ms":518,"act":{"Chaos":{"Stop":{"node":0}}}},
+    {"id":26,"gap_ms":700,"act":{"Gc":{"grace_ms":0}}},
+    {"id":27,"gap_ms":7009,"act":{"Guest":[0,{"Read":{"page":35,"pages":2}}]}},
+    {"id":40,"gap_ms":7449,"act":{"Chaos":{"Stall":{"node":1,"for_ms":48936}}}},
+    {"id":41,"gap_ms":71,"act":{"Guest":[0,{"Zero":{"page":37,"pages":4,"trim":false}}]}},
+    {"id":44,"gap_ms":7799,"act":{"Control":[0,"Snapshot"]}},
+    {"id":45,"gap_ms":7,"act":{"Chaos":{"LoseDisk":{"node":0,"down_ms":630}}}},
+    {"id":47,"gap_ms":246,"act":{"Guest":[0,{"Write":{"page":32743,"pages":4,"fua":false,"fill":"Noise"}}]}},
+    {"id":56,"gap_ms":101887,"act":{"Guest":[0,{"Read":{"page":65509,"pages":2}}]}},
+    {"id":59,"gap_ms":102006,"act":{"Control":[0,{"Promote":{"nth":0,"base":1}}]}},
+    {"id":60,"gap_ms":223,"act":{"Guest":[0,{"Read":{"page":7641,"pages":4}}]}}
+  ]
+}
