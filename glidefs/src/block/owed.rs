@@ -34,7 +34,8 @@ pub struct Cleanup {
     pub pool: String,
     pub generation: u64,
     pub lease_revision: u64,
-    /// The create attempt's writer nonce; `0` for a purge.
+    /// The writer nonce of the head this is to delete: the create attempt's, or the one the head carried when a purge of it failed (`0`: no head
+    /// was read). A replay deletes only a head still carrying it.
     /// Stored as `writer`. An entry that says `nonce` was booked by a daemon whose attaches did not take an owed head over, so the head may be
     /// someone else's with that nonce still on it: it does not parse (counted, left for an operator), never replayed.
     #[serde(rename = "writer", with = "dec")]
