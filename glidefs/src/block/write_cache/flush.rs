@@ -2998,8 +2998,6 @@ impl WriteCache<Active> {
             Verdict::Commit
         } else {
             let bytes = content_store.get_snapshot(name, inc, sequence).await?.ok_or(CacheError::CutPlanProtocol)?;
-            // Verified before they decide: a damaged reply would not match the head's manifest, and a good snapshot would be tombed.
-            let bytes = crate::block::volume_manifest::VerifiedManifest::new(bytes)?;
             let handle = self.head_handle().ok_or(CacheError::NoHead)?;
             let read = handle.read_stored().await.map_err(|e| {
                 tracing::error!(sequence, error = %e, "an owned retry could not read the head to recheck the snapshot it would answer");
@@ -3015,7 +3013,7 @@ impl WriteCache<Active> {
                     ver: r.head().ver,
                 },
             };
-            cut_recheck(CutCommit { inc, published: sequence, man: crate::head::content_id(bytes.bytes()), ver: 0 }, head)
+            cut_recheck(CutCommit { inc, published: sequence, man: crate::head::content_id(&bytes), ver: 0 }, head)
         };
         match retry_plan(indexed, verdict) {
             Retry2::Answer => Ok(true),

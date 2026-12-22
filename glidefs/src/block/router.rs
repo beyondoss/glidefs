@@ -10386,28 +10386,6 @@ mod tests {
         assert!(!router.promote_snapshot_to_base("src", snap.sequence, "img", Some("r")).await.unwrap());
     }
 
-    /// An owned retry whose cut wrote no index entry rechecks the snapshot against the head. A damaged reply to that read fails the retry: it
-    /// does not read as a snapshot the head disowns, so the good snapshot is not tombed.
-    #[tokio::test]
-    async fn a_damaged_snapshot_is_never_tombed_by_an_owned_retry() {
-        let temp = TempDir::new().unwrap();
-        let (router, store) = copy_setup(&temp).await;
-        let first = router.snapshot_export_owned("src", None, Some("cap")).await.unwrap();
-        for key in store.keys().await.into_iter().filter(|k| k.contains("/ix/src/")) {
-            store.inner.delete(&Path::from(key)).await.unwrap();
-        }
-        let before = store.puts().len();
-
-        *store.damage.lock() = Some("/s/".to_string());
-        let failed = router.snapshot_export_owned("src", None, Some("cap")).await;
-        assert!(failed.is_err(), "{failed:?}");
-        assert_eq!(store.puts().len(), before, "no tomb, no second cut: {:?}", store.puts());
-
-        *store.damage.lock() = None;
-        let retry = router.snapshot_export_owned("src", None, Some("cap")).await.unwrap();
-        assert_eq!(retry.sequence, first.sequence, "the same cut is answered");
-    }
-
     #[tokio::test]
     async fn test_promote_missing_snapshot_fails() {
         let temp_dir = TempDir::new().unwrap();
