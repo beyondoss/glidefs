@@ -33,8 +33,6 @@
 //! * [`owed_purge_runs`]: the replay of an owed purge deletes a standing head only when it carries the writer nonce it carried when the purge
 //!   failed; an attach since then has put another on it ([`thm_an_owed_purge_never_takes_anothers_head`]; liveness
 //!   [`lemma_an_owed_purge_of_its_own_head_runs`]; `mut_owed_purge_by_token`).
-//! * [`still_owed`]: a marker key an upload puts again leaves the owed list, so no retry of the old delete takes the marker that upload relies on
-//!   ([`thm_a_marker_put_again_is_not_deleted`]; liveness [`lemma_another_owed_marker_stays_owed`]; `mut_marker_put_leaves_owed`).
 //! * [`orphan_purge`]: a purge of a name with no definition reads the pool a blank create uses (the name): [`thm_a_purge_never_forgives_an_unread_pool`],
 //!   liveness [`thm_a_manifest_with_no_definition_is_swept`].
 
@@ -301,13 +299,13 @@ pub proof fn thm_a_failed_claim_is_retracted_and_a_landed_one_held(p: ClaimPut)
 {
 }
 
-/// What the store answered to a writer's create-if-absent PUT of its pending-publish marker `{pack}.pack.{owner token}.mk` (the owner token is in the
-/// key, so an object already there is this owner's own marker: an earlier try of the same upload, or this PUT landed and the client re-sent it).
+/// What the store answered to a writer's create-if-absent PUT of its pending-publish marker `{pack}.pack.{owner token}.{try}.mk` (the try is this
+/// PUT's alone, `marker_release::try_segment`, so an object already there is this PUT's own: it landed and the client re-sent it).
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum MarkerPut {
     /// Created: the marker stands, and it is the upload's.
     Created,
-    /// "Already exists": this owner's own marker (the key names the owner) stands, and it is the upload's.
+    /// "Already exists": this try's own marker stands, and it is the upload's.
     Exists,
     /// The PUT failed: the marker may or may not have landed, and the writer never learns the key if it returns the error.
     Failed,
@@ -337,8 +335,8 @@ pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
     MarkerPutFate::Hold
 }
 
-/// Mutation (a marker that cannot tell whose it is): a marker already standing is deleted, so a second upload of the same pack by the same owner
-/// removes the marker the first one's pack depends on.
+/// Mutation (a marker that cannot tell whose it is): a marker already standing is deleted, so an upload whose PUT was re-sent removes the marker
+/// its own pack depends on.
 #[cfg(feature = "mut_marker_exists_taken_back")]
 pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
     match p {
@@ -613,45 +611,6 @@ pub proof fn thm_an_owed_purge_never_takes_anothers_head(h: OwedHead)
 pub proof fn lemma_an_owed_purge_of_its_own_head_runs(h: OwedHead)
     ensures
         h != (OwedHead::Standing { recorded_writer: false }) ==> owed_purge_runs_spec(h),
-{
-}
-
-// ---- an owed marker whose key is put again ----
-
-pub open spec fn still_owed_spec(put_again: bool) -> bool {
-    !put_again || cfg_marker_put_leaves_owed()
-}
-
-#[cfg(not(feature = "mut_marker_put_leaves_owed"))]
-pub open spec fn cfg_marker_put_leaves_owed() -> bool {
-    false
-}
-
-/// Mutation: the key stays owed under the new upload.
-#[cfg(feature = "mut_marker_put_leaves_owed")]
-pub open spec fn cfg_marker_put_leaves_owed() -> bool {
-    true
-}
-
-/// Whether an owed marker delete stays owed when an upload puts a marker: not when it is the upload's own key.
-pub fn still_owed(put_again: bool) -> (r: bool)
-    ensures
-        r == still_owed_spec(put_again),
-{
-    !put_again || cfg!(feature = "mut_marker_put_leaves_owed")
-}
-
-/// Safety: the key an upload holds is owed no delete.
-pub proof fn thm_a_marker_put_again_is_not_deleted()
-    ensures
-        !still_owed_spec(true),
-{
-}
-
-/// Liveness partner: every other owed delete stays owed.
-pub proof fn lemma_another_owed_marker_stays_owed()
-    ensures
-        still_owed_spec(false),
 {
 }
 

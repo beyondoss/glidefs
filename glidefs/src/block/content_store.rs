@@ -283,7 +283,8 @@ pub async fn put_claim(store: &Arc<dyn ObjectStore>, path: &ObjectPath, token: u
 }
 
 /// Who a pack upload is for: the volume (or base, or layer pool) whose manifest will name it, under the fence token it holds. Its marker
-/// (`{pack}.pack.{volume}@{gen}.{lease}.mk`) stands from before the upload until that manifest is published.
+/// (`{pack}.pack.{volume}@{gen}.{lease}.{try}.mk`, the try fresh for each upload) stands from before the upload until that manifest is
+/// published.
 #[derive(Clone, Debug)]
 pub struct PublishOwner {
     pub volume: String,
@@ -620,9 +621,6 @@ pub struct ContentStore {
     /// Markers of uploads that failed whose delete failed too: a writer that cannot remove its marker keeps it here and deletes it again at
     /// the next publish (`object_owner::marker_fate`), so a marker never outlives its failed upload by more than the store's outage.
     stranded_markers: Arc<parking_lot::Mutex<Vec<ObjectPath>>>,
-    /// Held by [`Self::retry_stranded_markers`] from taking the owed list to its last DELETE's answer, and by [`Self::put_marker`] while it takes
-    /// its key off that list: a retry never deletes a marker a later upload holds.
-    marker_retry: Arc<tokio::sync::RwLock<()>>,
     /// The store's conditional DELETE (S3's `If-Match` DELETE): the pool's head register (`heads`) and a base claim (`drop_base_claim`) need it. Every
     /// constructor passes one: a store without it is refused where it is built, not at its first use.
     cond_delete: Arc<dyn crate::metastore::CondDelete>,
@@ -727,7 +725,6 @@ impl ContentStore {
             pending_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
             owed_takebacks: Arc::new(parking_lot::Mutex::new(Vec::new())),
             stranded_markers: Arc::new(parking_lot::Mutex::new(Vec::new())),
-            marker_retry: Arc::default(),
             cond_delete,
             #[cfg(any(test, feature = "test-utils"))]
             meta: Some(Arc::new(crate::metastore::objects::ObjectMetaStore::new(
@@ -996,8 +993,14 @@ impl ContentStore {
         let slot = slot_of(&existing, &data);
         let etag = existing.and_then(|(_, etag)| etag);
         let seen = match bless_put(slot, scratch_token) {
-            Put::AlreadyThere => return Ok((Promote::AlreadyThere, etag)),
-            Put::Conflict => return Ok((Promote::Conflict, None)),
+            Put::AlreadyThere => {
+                self.release_answered(Promote::AlreadyThere, self.begin_publish(), &named_packs(&data)?).await;
+                return Ok((Promote::AlreadyThere, etag));
+            }
+            Put::Conflict => {
+                self.release_answered(Promote::Conflict, self.begin_publish(), &named_packs(&data)?).await;
+                return Ok((Promote::Conflict, None));
+            }
             // The claim is gone: the collector reaped it (the scratch's markers may be reclaimed, its packs deleted). Nothing is written.
             Put::Refused => return Err(claim_gone(name, "its claim on the name is gone: the collector reaped it; run it again")),
             Put::CreateOnly => Some(ManifestSeen::Absent),
@@ -1043,11 +1046,23 @@ impl ContentStore {
         };
         match published {
             Ok(done) => {
-                self.end_publish(ticket, &named).await;
+                self.release_answered(Promote::Publish, ticket, &named).await;
                 Ok((Promote::Publish, done.etag().map(str::to_string)))
             }
-            Err(ContentStoreError::PreconditionFailed(_)) => Ok((Promote::Conflict, None)),
+            Err(ContentStoreError::PreconditionFailed(_)) => {
+                self.release_answered(Promote::Conflict, ticket, &named).await;
+                Ok((Promote::Conflict, None))
+            }
             Err(e) => Err(e),
+        }
+    }
+
+    /// A bless was answered `verdict`: it publishes nothing further, so the markers of the packs `named` (its own manifest's) go
+    /// (`marker_release::run_releases`): the base that stands names them, or nothing of this run ever will. A bless that failed with no answer
+    /// keeps them: its PUT may still land.
+    async fn release_answered(&self, verdict: glidefs_kernels::promote_base::Promote, ticket: PublishTicket, named: &[(u32, PackRef)]) {
+        if marker_release::run_releases(verdict) {
+            self.end_publish(ticket, named).await;
         }
     }
 
@@ -2582,7 +2597,6 @@ impl ContentStore {
         if self.stranded_markers.lock().is_empty() {
             return;
         }
-        let _one = self.marker_retry.write().await;
         let owed = std::mem::take(&mut *self.stranded_markers.lock());
         // Each one is counted again by `release_marker` if the store still will not delete it.
         OWED_MARKERS.fetch_sub(owed.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2596,22 +2610,16 @@ impl ContentStore {
         self.stranded_markers.lock().len()
     }
 
-    /// Put the pending-publish marker of an upload (idempotent: the same owner and pack give the same key). Create-if-absent: the key names the owner
-    /// (`PublishOwner::token`), so an object already there is this owner's own marker (an earlier try of the same upload, or this PUT landed and the
-    /// client re-sent it) and is held, never overwritten and never deleted (`object_owner::marker_put_fate`). A PUT that failed may have landed, and the
-    /// caller never learns the key, so nothing else would delete it: it is taken back here, and a delete that fails too is owed (`release_marker`:
-    /// `stranded_markers`, `glidefs_owed_markers`), logged at error.
+    /// Put the pending-publish marker of one upload. Its key is this call's alone (the owner, then a try no other call writes:
+    /// `marker_release::try_segment`), so no delete of another upload's marker, however late it lands, takes this one. Create-if-absent: an
+    /// object already there is this PUT's own (it landed and the client re-sent it) and is held (`object_owner::marker_put_fate`). A PUT that
+    /// failed may have landed, and the caller never learns the key, so nothing else would delete it: it is taken back here, and a delete that
+    /// fails too is owed (`release_marker`: `stranded_markers`, `glidefs_owed_markers`), logged at error.
     async fn put_marker(&self, chunk_idx: u32, pack_id: super::pack::PackId, owner: &PublishOwner) -> Result<ObjectPath, ContentStoreError> {
         use glidefs_kernels::object_owner::{marker_put_fate, MarkerPut, MarkerPutFate};
-        let path = ObjectPath::from(format!("{}{}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
-        // The key may be owed a delete from an earlier failed upload of this pack: this upload holds it now.
-        {
-            let _no_retry = self.marker_retry.read().await;
-            let mut owed = self.stranded_markers.lock();
-            let before = owed.len();
-            owed.retain(|k| glidefs_kernels::object_owner::still_owed(*k == path));
-            OWED_MARKERS.fetch_sub((before - owed.len()) as u64, std::sync::atomic::Ordering::Relaxed);
-        }
+        let segment = marker_release::try_segment(glidefs_kernels::gc_liveness::Owner::fresh().token());
+        let this_try: String = segment.iter().map(|&b| char::from(b)).collect();
+        let path = ObjectPath::from(format!("{}{}.{this_try}.mk", self.pack_prefix(chunk_idx, pack_id), owner.token()));
         let result = self.object_store.put_opts(&path, PutPayload::from_static(b""), PutOptions::from(PutMode::Create)).await;
         self.record_s3_result(&result);
         let (put, failed) = match result {
@@ -3424,8 +3432,8 @@ mod tests {
         assert!(after.len() > keys.len() - 2, "only the manifest and the owner marker went; the tomb arrived");
     }
 
-    /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and `purge_s3_state` reaches nothing else. A
-    /// delete without its gate, an extra step in `purge_s3_state` or a direct store call there turns this red.
+    /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and the purge reaches nothing else. A delete
+    /// without its gate, or a direct store call in the purge, turns this red.
     #[test]
     fn purge_gate_structure() {
         fn body<'a>(src: &'a str, head: &str) -> &'a str {
@@ -3434,11 +3442,15 @@ mod tests {
             &rest[..rest.find("\n    }\n").unwrap_or_else(|| panic!("no end of {head}"))]
         }
         let router = include_str!("router.rs");
-        let purge = body(router, "async fn purge_s3_state");
+        // The purge's requests are all performed by `purge_step`; `accept_purge` and `finish_purge` only drive it.
+        let purge = body(router, "async fn purge_step");
         for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry("] {
-            assert!(purge.contains(call), "purge_s3_state must call {call}");
+            assert!(purge.contains(call), "purge_step must call {call}");
         }
-        assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
+        for head in ["async fn purge_step", "async fn accept_purge", "async fn finish_purge", "async fn purge_s3_state"] {
+            let b = body(router, head);
+            assert!(!b.contains("object_store") && !b.contains(".delete(") && !b.contains("chunk"), "{head} reaches only the gated deleters");
+        }
         let store = include_str!("content_store.rs");
         // `delete_all_snapshots` deletes through `delete_purge_target`, which takes the gate's `PurgeTarget` and nothing else: its body is part of the deleter.
         let helper = body(store, "async fn delete_purge_target(");
@@ -4575,8 +4587,8 @@ mod tests {
         inner: InMemory,
         fail_pack_puts: std::sync::atomic::AtomicU32,
         fail_mk_deletes: std::sync::atomic::AtomicU32,
-        /// The next marker delete stops here until released.
-        hold_mk_delete: parking_lot::Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
+        /// The keys of the marker deletes that failed: the store may still apply them.
+        given_up: parking_lot::Mutex<Vec<ObjectPath>>,
     }
 
     impl MarkerFaultStore {
@@ -4608,12 +4620,8 @@ mod tests {
         }
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
             if location.as_ref().ends_with(".mk") && Self::take(&self.fail_mk_deletes) {
+                self.given_up.lock().push(location.clone());
                 return Err(object_store::Error::Generic { store: "MarkerFaultStore", source: Box::new(std::io::Error::other("500 InternalError")) });
-            }
-            let hold = if location.as_ref().ends_with(".mk") { self.hold_mk_delete.lock().take() } else { None };
-            if let Some(hold) = hold {
-                hold.0.notify_one();
-                hold.1.notified().await;
             }
             self.inner.delete(location).await
         }
@@ -4631,13 +4639,17 @@ mod tests {
         }
     }
 
+    /// Held by the tests that leave a marker owed: the gauge is the process's.
+    static OWED_GAUGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// A pack upload fails and so does the delete of its marker: the marker is owed (`object_owner::marker_fate`), counted and logged, and
     /// the next publish deletes it. `mut_marker_forgets_failed` (today's `let _ = delete(..)`) drops it, so the marker stands for as long as
     /// the volume holds its token and pins the pack (`gc_liveness::marker_reclaimable`).
     #[tokio::test]
     async fn a_marker_whose_delete_failed_is_deleted_by_the_next_publish() {
         use futures::TryStreamExt;
-        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into(), hold_mk_delete: Default::default() });
+        let _gauge = OWED_GAUGE.lock().await;
+        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into(), given_up: Default::default() });
         let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
         let chunk_size: u32 = 128 * 1024;
         let data = vec![7u8; chunk_size as usize];
@@ -4664,43 +4676,70 @@ mod tests {
         assert_eq!(owed_markers(), 0, "and the gauge drains with it");
     }
 
-    /// A failed upload left its marker owed; the same pack is uploaded again under the same key. No retry of the old delete takes the marker the
-    /// new upload relies on, whether it runs after the upload or is in flight when it starts.
+    /// One block to upload, as `stream_chunk_pack` takes it.
+    fn one_block() -> Vec<(crate::block::block_map::Blake3Hash, u32, bytes::Bytes)> {
+        let data = vec![7u8; 128 * 1024];
+        vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))]
+    }
+
+    /// A try that failed releases its own marker only: another upload of the same pack by the same owner holds its marker until its manifest is
+    /// published (red under `mut_marker_try_dropped`: one key for both, and the collector may take the pack the next manifest names).
     #[tokio::test]
-    async fn a_retried_uploads_marker_is_not_deleted_by_the_retry_of_an_old_delete() {
-        for in_flight in [false, true] {
-            let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into(), hold_mk_delete: Default::default() });
-            let store = Arc::new(ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol"));
-            let chunk_size: u32 = 128 * 1024;
-            let data = vec![7u8; chunk_size as usize];
-            let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
-            let owner = PublishOwner::new("vol", 1, 1);
-            store.stream_chunk_pack(0, 0xabc, blocks.clone(), chunk_size, &owner).await.expect_err("the pack PUT was refused");
-            assert_eq!(store.stranded_marker_count(), 1);
-            // A publish that does not name the pack: its ticket is taken before the upload.
-            let ticket = store.begin_publish();
-            let upload = {
-                let (store, owner) = (Arc::clone(&store), owner.clone());
-                async move { store.stream_chunk_pack(0, 0xabc, blocks, chunk_size, &owner).await }
-            };
-            if in_flight {
-                let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
-                *fault.hold_mk_delete.lock() = Some(Arc::clone(&hold));
-                let publisher = Arc::clone(&store);
-                let publish = tokio::spawn(async move { publisher.end_publish(ticket, &[]).await });
-                hold.0.notified().await;
-                let upload = tokio::spawn(upload);
-                for _ in 0..100 {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                }
-                hold.1.notify_one();
-                publish.await.unwrap();
-                upload.await.unwrap().unwrap();
-            } else {
-                upload.await.unwrap();
-                store.end_publish(ticket, &[]).await;
+    async fn a_failed_upload_leaves_another_tries_marker() {
+        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 0.into(), fail_mk_deletes: 0.into(), given_up: Default::default() });
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let owner = PublishOwner::new("vol", 1, 1);
+        store.stream_chunk_pack(0, 0xabc, one_block(), 128 * 1024, &owner).await.unwrap();
+        fault.fail_pack_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        store.stream_chunk_pack(0, 0xabc, one_block(), 128 * 1024, &owner).await.expect_err("the pack PUT was refused");
+        assert_eq!(store.list_markers(0, 0xabc).await.unwrap().len(), 1, "the first upload's marker stands");
+    }
+
+    /// A marker DELETE the client gave up on may still be applied by the store, after a later try has put its marker (red under
+    /// `mut_marker_try_dropped`).
+    #[tokio::test]
+    async fn a_delete_that_lands_late_leaves_a_later_tries_marker() {
+        let _gauge = OWED_GAUGE.lock().await;
+        let fault = Arc::new(MarkerFaultStore { inner: InMemory::new(), fail_pack_puts: 1.into(), fail_mk_deletes: 1.into(), given_up: Default::default() });
+        let store = ContentStore::new_for_test(Arc::clone(&fault) as Arc<dyn ObjectStore>, "db/exports/vol");
+        let owner = PublishOwner::new("vol", 1, 1);
+        store.stream_chunk_pack(0, 0xabc, one_block(), 128 * 1024, &owner).await.expect_err("the pack PUT was refused");
+        store.stream_chunk_pack(0, 0xabc, one_block(), 128 * 1024, &owner).await.unwrap();
+        let late = std::mem::take(&mut *fault.given_up.lock());
+        assert_eq!(late.len(), 1, "one DELETE was given up");
+        for key in late {
+            match fault.inner.delete(&key).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => panic!("{e}"),
             }
-            assert_eq!(store.list_markers(0, 0xabc).await.unwrap().len(), 1, "in_flight={in_flight}: the pack the next manifest names has no marker");
+        }
+        assert_eq!(store.list_markers(0, 0xabc).await.unwrap().len(), 1, "the pack the next manifest names keeps its marker");
+        // The store's own retry of the owed key, at the next publish, finds nothing and leaves the later marker.
+        let ticket = store.begin_publish();
+        store.end_publish(ticket, &[]).await;
+        assert_eq!((store.stranded_marker_count(), store.list_markers(0, 0xabc).await.unwrap().len()), (0, 1));
+    }
+
+    /// A bless run again, with the same image or another, leaves no marker: the base that stands names its packs, or nothing ever will (red
+    /// under `mut_marker_kept_when_bless_settled`: one marker per pack for ever, and a refused run's markers pin its packs).
+    #[tokio::test]
+    async fn a_bless_run_again_leaves_no_marker() {
+        use glidefs_kernels::promote_base::Promote;
+        let raw = Arc::new(InMemory::new());
+        let base_path = "db/exports/p";
+        for (token, byte, want) in [(1u64, 7u8, Promote::Publish), (2, 7, Promote::AlreadyThere), (3, 8, Promote::Conflict)] {
+            // Each run is its own process: its own store.
+            let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, base_path);
+            let data = vec![byte; 128 * 1024];
+            let blocks = vec![(crate::block::block_map::blake3_128(&data), 0u32, bytes::Bytes::from(crate::block::block_map::lz4_compress(&data)))];
+            let pack = crate::block::pack::content_pack_id(&blocks);
+            let (pack, _) = store.stream_chunk_pack(0, pack, blocks, 128 * 1024, &PublishOwner::new("bases/x", token, 0)).await.unwrap();
+            let mut vm = VolumeManifest::new(1 << 30, 128 * 1024);
+            vm.generation = token;
+            vm.append_pack(0, PackRef::Chunk(pack), Some(1));
+            assert_eq!(store.publish_base("bases/x", vm.serialize().unwrap()).await.unwrap().0, want);
+            let left: Vec<_> = raw.list(None).filter(|m| futures::future::ready(m.as_ref().is_ok_and(|m| m.location.as_ref().ends_with(".mk")))).collect().await;
+            assert!(left.is_empty(), "run {token} ({want:?}) left {} marker(s)", left.len());
         }
     }
 
@@ -4918,18 +4957,13 @@ mod tests {
         assert!(!store.head_chunk_pack(0, PackRef::Chunk(fresh_pack_id(0xabc, bound))).await.unwrap(), "no id past the bound was tried");
     }
 
-    /// A marker that already stands under the owner's key (a second try of the same upload, or a PUT that landed and was re-sent by the client) is
-    /// the upload's own: held and left, never overwritten, never taken back (`object_owner::marker_put_fate`; red under `mut_marker_exists_taken_back`).
+    /// A marker that already stands under a PUT's own key (the PUT landed and was re-sent by the client) is the upload's: held and left, never
+    /// overwritten, never taken back (`object_owner::marker_put_fate`; red under `mut_marker_exists_taken_back`).
     #[tokio::test]
     async fn a_marker_that_already_stands_under_the_owners_key_is_held_and_left() {
         let raw = EffectThenErr::new();
         let store = ContentStore::new_for_test(Arc::clone(&raw) as Arc<dyn ObjectStore>, "db");
         let owner = PublishOwner::new("vol", 1, 1);
-        let first = store.put_marker(0, 0xabc, &owner).await.unwrap();
-        let again = store.put_marker(0, 0xabc, &owner).await.expect("the owner's own marker stands: held");
-        assert_eq!(first, again);
-        assert_eq!(store.list_markers(0, 0xabc).await.unwrap().len(), 1, "one marker, left standing");
-        assert_eq!(store.stranded_marker_count(), 0, "nothing is owed: the marker is the upload's");
         // A PUT that landed, answered 503 and was re-sent by the client answers "already exists": the marker is held.
         arm(&raw.landed_then_resent);
         store.put_marker(0, 0xdef, &owner).await.expect("the marker landed under a retried PUT: it is ours");

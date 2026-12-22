@@ -94,6 +94,10 @@ pub enum CacheError {
     #[error("flush could not rotate (an earlier flushing file is in the way); not publishing")]
     FlushBlocked,
 
+    /// [`Self::FlushBlocked`] or [`Self::FlushStranded`] that no later pass can lift (`flushing_file::rotation_stuck`): a drain ends on it.
+    #[error("a sync of the local cache failed earlier and the flushing file cannot be retired: nothing more is uploaded until glidefs is restarted")]
+    FlushStuck,
+
     #[error("a materialization step was taken out of order")]
     MaterializationOrder,
 
