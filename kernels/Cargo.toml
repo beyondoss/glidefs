@@ -576,14 +576,10 @@ mut_h_incomplete_revival_revived = []
 mut_h_partial_recovery_serves = []
 mut_h_unreaped_finish_ok = []
 
-# `fence_kernel` sync and latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
-# Every sync stamps the writer's token, a lower one included: Verus red on `fence_kernel::thm_the_stored_token_never_falls`.
-mut_w3_sync_stamps_held_always = []
+# `fence_kernel` latch (area W, W-3): each red in Verus on the named lemma and in the glidefs `block::fence` test.
 # A writer holding token 0 never latches fenced: Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
 mut_w3_zero_held_never_latches = []
-# A writer whose token equals the stored one is refused at sync (liveness): Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
-mut_w3_sync_fences_its_own_token = []
-# A writer whose token equals the store's latches fenced (liveness): the same.
+# A writer whose token equals the store's latches fenced (liveness): Verus red on `fence_kernel::thm_a_writer_below_the_store_latches_when_it_observes`.
 mut_w3_latches_an_equal_token = []
 
 # N9/N3/N10/seed (area W follow-up): each red in Verus on the named item and in a kernel test.
@@ -591,8 +587,10 @@ mut_w3_latches_an_equal_token = []
 mut_n9_flush_ungated = []
 # A granted attach installs its token before its stamp's CAS is known: Verus red on `fence_kernel::thm_an_installed_token_was_stamped`.
 mut_n3_install_before_cas = []
-# A handoff successor adopts any token the snapshot carries: the same theorem.
+# A handoff successor adopts any token the snapshot carries: Verus red on `fence_kernel::thm_an_installed_token_was_stamped`.
 mut_w3_adopts_any_token = []
+# A volume a newer holder took aborts the whole handoff (liveness): Verus red on `fence_kernel::adopt_seed`.
+mut_handoff_fenced_is_refused = []
 # A takeover ignores the WAL sequence: Verus red on `handoff_phase::thm_a_successor_serves_only_a_current_cache_and_manifest`.
 mut_n10_ignores_replay_seq = []
 # A takeover keeps the pre-handoff manifest after a failed fetch: the same.

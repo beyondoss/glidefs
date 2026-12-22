@@ -268,6 +268,8 @@ mut_h_succ_serves_today	y	kernels+models:h2_an_alive_timeout_never_revives_over_
 mut_h_succeeded_reopens	-	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_h_unreaped_finish_ok	y	models:a_handoff_keeps_one_writer_and_loses_no_acked_write	-
 mut_halt_without_fence	y	kernels+glidefs:test_a_raced_publish_latches_the_fence_and_the_next_write_is_refused	-
+mut_handoff_fenced_is_refused	y	kernels+glidefs:a_volume_a_newer_holder_took_is_served_fenced	-
+mut_handoff_reads_the_body_token	-	glidefs:a_handoff_takes_over_a_fenced_volume	-
 mut_handoff_ctl_failure_uncounted	-	glidefs:a_control_socket_that_cannot_bind_is_counted	-
 mut_head_before_content	y	kernels	head_kernel
 mut_head_deleted_before_inc_tomb	y	kernels	-
@@ -563,8 +565,6 @@ mut_w2_serving_refuses	claimed	kernels	GATES-1
 mut_w2_today	claimed	kernels+models:a_handoff_keeps_one_writer_and_loses_no_acked_write	GATES-1
 mut_w3_adopts_any_token	-	kernels	-
 mut_w3_latches_an_equal_token	-	kernels	-
-mut_w3_sync_fences_its_own_token	claimed	kernels	GATES-1
-mut_w3_sync_stamps_held_always	claimed	kernels	GATES-1
 mut_w3_zero_held_never_latches	claimed	kernels	GATES-1
 mut_wait_ignores_deadline	y	kernels+glidefs:ublk_reserve_a_late_register_holds_its_name_until_it_returns	-
 mut_wait_never_gives_up	y	kernels	-
