@@ -205,6 +205,7 @@ fstat : harmless a file operation
 fstat64 : harmless a file operation
 getcwd : harmless the same in every run of one command
 lseek64 : harmless a file operation
+lseek : harmless a file operation; SEEK_DATA and SEEK_HOLE follow what the program itself wrote and punched
 lstat64 : harmless a file operation
 opendir : harmless a file operation
 pread64 : hooked
