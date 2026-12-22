@@ -5,6 +5,10 @@ use crate::block::content_store::ContentStoreError;
 /// Errors that can occur during cache operations.
 #[derive(Error, Debug)]
 pub enum CacheError {
+    /// The head was written after this writer's map was read (`cache_loss::map_still_current`): nothing was seized. The attach is run again.
+    #[error("retry_later: another writer wrote the volume's head during this attach; nothing was seized")]
+    HeadMoved,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 

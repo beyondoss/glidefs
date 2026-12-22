@@ -5,18 +5,26 @@
 //! Run with: `cargo test --features test-utils --test integration superseded_export`
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use bytes::Bytes;
+use futures::stream::BoxStream;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
-use object_store::ObjectStore;
 use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 use glidefs::block::api::handle_request_for_test;
 use glidefs::block::base_cache::DEFAULT_BASE_CACHE_BYTES;
 use glidefs::block::cache::SimpleBlockCache;
 use glidefs::block::router::{ExportRouter, RouterConfig};
+use glidefs::config::ExportConfig;
 use glidefs::handoff::HandoffCoordinator;
 use glidefs::handoff::protocol::ExportSnapshot;
 
@@ -58,6 +66,72 @@ async fn router(dir: &TempDir, s3: &Arc<dyn ObjectStore>) -> Arc<ExportRouter> {
         .await
         .unwrap(),
     )
+}
+
+/// Stops the next conditional update of the head until released: the window between an attach's read and its CAS.
+#[derive(Debug)]
+struct PausedStore {
+    inner: Arc<dyn ObjectStore>,
+    armed: AtomicBool,
+    /// Every write is refused while set.
+    failing: AtomicBool,
+    reached: Notify,
+    release: Notify,
+}
+
+impl std::fmt::Display for PausedStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PausedStore({})", self.inner)
+    }
+}
+
+impl PausedStore {
+    fn over(inner: &Arc<dyn ObjectStore>) -> Arc<PausedStore> {
+        Arc::new(PausedStore { inner: Arc::clone(inner), armed: AtomicBool::new(false), failing: AtomicBool::new(false), reached: Notify::new(), release: Notify::new() })
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PausedStore {
+    async fn put_opts(&self, location: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic { store: "PausedStore", source: "the store refuses writes".into() });
+        }
+        let head = location.as_ref().ends_with(&glidefs::head::key_of("vol"));
+        if head && matches!(opts.mode, PutMode::Update(_)) && self.armed.swap(false, Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(&self, location: &Path, opts: PutMultipartOptions) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        self.inner.delete(location).await
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy(from, to).await
+    }
+
+    async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+        self.inner.copy_if_not_exists(from, to).await
+    }
 }
 
 async fn node(id: u64, s3: &Arc<dyn ObjectStore>) -> Node {
@@ -122,6 +196,22 @@ impl Node {
         let (status, body) = self.call(Method::POST, r, "/rollback", "").await;
         assert_eq!(status, StatusCode::OK, "{body}");
         self.attach(r, generation).await;
+    }
+
+    fn files_kept(&self) -> bool {
+        self.dir.path().join("vol.cache").exists() && self.dir.path().join("vol.wal").exists()
+    }
+
+    /// The purge `DELETE`: the explicit release of a volume's files, which answers how many unpublished blocks went with them.
+    async fn purge(&self, r: &Record, generation: u64, dropped: u64) {
+        let (status, body) = self.call(Method::DELETE, r, "", &format!("&purge=true&generation={generation}")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dropped_blocks"].as_u64().unwrap_or(0), dropped, "{body}");
+        assert!(!self.dir.path().join("vol.cache").exists() && !self.dir.path().join("vol.wal").exists(), "its files are gone");
+    }
+
+    async fn config(&self, r: &Record) -> ExportConfig {
+        self.router.read_definition("vol", &r.pool).await.unwrap().expect("a definition")
     }
 
     async fn write(&self, block: u64, byte: u8) {
@@ -209,24 +299,117 @@ async fn a_superseded_dirty_export_is_released_and_says_what_it_dropped() {
     assert_eq!(head(&s3, &vol).await, owner, "the old node wrote nothing");
 }
 
-/// A dirty export nobody else attached still refuses to be released, whatever fenced it, and a re-attach on the same node keeps its writes.
-#[tokio::test]
+/// A dirty export nobody superseded still refuses to be released, and a re-attach on the same node keeps its writes. The clock is paused: the
+/// drain's backoff is what it would otherwise wait out.
+#[tokio::test(start_paused = true)]
 async fn a_dirty_export_that_is_not_superseded_is_not_released() {
+    let s3 = bucket();
+    let paused = PausedStore::over(&s3);
+    let as_store: Arc<dyn ObjectStore> = paused.clone();
+    let n0 = node(1, &as_store).await;
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+
+    paused.failing.store(true, Ordering::SeqCst);
+    let (status, body) = n0.call(Method::DELETE, &vol, "", "").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(n0.router.superseded_dropped_blocks(), 0);
+    paused.failing.store(false, Ordering::SeqCst);
+
+    n0.attach(&vol, 2).await;
+    assert_eq!(n0.read(1).await, 0xA1);
+}
+
+/// The operator accepted the loss of node0's unpublished writes and the rollback answered Ok, but node1's attach never completed, so node0 is
+/// still the head's holder. node0 gets the volume back: the rollback stands. On the branch before, node0 served its old cache.
+#[tokio::test]
+async fn a_rollback_is_not_undone_by_the_node_it_rolled_back() {
+    let s3 = bucket();
+    let (n0, n1, n2) = (node(1, &s3).await, node(2, &s3).await, node(3, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+    let (status, body) = n1.put("attach", Some(&vol), 2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
+    assert_eq!((status, &body["rolled_back"]), (StatusCode::OK, &serde_json::Value::Bool(true)), "{body}");
+
+    n0.attach(&vol, 3).await;
+    assert_eq!(n0.read(1).await, 0, "a write the rollback gave up");
+    n0.write(2, 0xA2).await;
+    // The dirty block the rollback left behind never drained (`OutsideSlot`); nothing of it is left.
+    n0.detach(&vol).await;
+    n2.attach(&vol, 4).await;
+    assert_eq!((n2.read(1).await, n2.read(2).await), (0, 0xA2));
+}
+
+/// The same across a restart, and a released export says what the rollback cost.
+#[tokio::test]
+async fn a_rollback_is_not_undone_by_a_restart_and_the_delete_releases_the_export() {
     let s3 = bucket();
     let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
     let vol = n0.create(1).await;
     n0.write(1, 0xA1).await;
     let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-
     assert_eq!(n0.drain(&vol).await.0, StatusCode::CONFLICT, "the rollback's token fences the drain");
     let (status, body) = n0.call(Method::DELETE, &vol, "", "").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert_eq!(n0.router.superseded_dropped_blocks(), 0);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["dropped_blocks"], 1, "{body}");
 
+    n0.attach(&vol, 3).await;
+    n0.write(2, 0xA2).await;
+    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let n0 = n0.restart(&s3).await;
+    n0.attach(&vol, 5).await;
+    assert_eq!((n0.read(1).await, n0.read(2).await), (0, 0));
+}
+
+/// Nothing was owed, so the rollback writes nothing and supersedes nothing.
+#[tokio::test]
+async fn a_rollback_that_cleared_nothing_supersedes_nothing() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+    n0.detach(&vol).await;
+    let owner = head(&s3, &vol).await;
+    let (status, body) = n1.call(Method::POST, &vol, "/rollback", "").await;
+    assert_eq!((status, &body["rolled_back"]), (StatusCode::OK, &serde_json::Value::Bool(false)), "{body}");
+    assert_eq!(head(&s3, &vol).await, owner, "nothing written");
+    n0.attach(&vol, 1).await;
+    assert_eq!(n0.read(1).await, 0xA1);
+    assert_eq!(n0.router.superseded_dropped_blocks(), 0);
+}
+
+/// The same node's next session after a clean detach: a higher token, then another detach. Nothing is superseded and nothing is owed.
+#[tokio::test(start_paused = true)]
+async fn a_second_session_on_the_same_node_detaches_clean() {
+    let s3 = bucket();
+    let n0 = node(1, &s3).await;
+    let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
+    n0.detach(&vol).await;
     n0.attach(&vol, 2).await;
-    // No detach after it: the drain of a write that was staged before the rollback is refused `OutsideSlot` (the same before this change).
-    assert_eq!(n0.read(1).await, 0xA1, "a rollback with nobody in between keeps the cache");
+    n0.detach(&vol).await;
+}
+
+/// A directory written before `.node-holder` existed: a takeover that raised the token still supersedes it at the restart.
+#[tokio::test]
+async fn a_restart_without_a_recorded_node_holder_does_not_reopen_a_directory_taken_over() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let config = n0.config(&vol).await;
+    n1.take_over(&vol, 2).await;
+    n1.write(5, 0xB5).await;
+    n1.detach(&vol).await;
+
+    std::fs::remove_file(n0.dir.path().join(".node-holder")).unwrap();
+    let n0 = n0.restart(&s3).await;
+    n0.router.boot_recover(config).await;
+    assert_eq!((n0.read(2).await, n0.read(5).await), (0, 0xB5));
 }
 
 #[tokio::test]
@@ -274,19 +457,22 @@ async fn a_resident_export_of_an_older_incarnation_is_superseded() {
     assert_eq!(n0.read(5).await, 0xB5);
 }
 
-/// A resident export of a volume that was purged elsewhere answers as a node that never had it: `lineage_lost`, not a 500.
+/// A resident export of a volume that was purged elsewhere answers `lineage_lost`, not a 500, and removes nothing: a head that is not there
+/// says nothing about who wrote. The purge `DELETE` is what releases the files, and it says what it dropped.
 #[tokio::test]
-async fn a_resident_export_of_a_purged_volume_is_closed() {
+async fn a_resident_export_of_a_purged_volume_keeps_its_files_until_a_purge() {
     let s3 = bucket();
     let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
     let vol = n0.create(1).await;
+    n0.write(1, 0xA1).await;
     let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
     let (status, body) = n0.put("attach", Some(&vol), 10).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(body["error"].as_str().unwrap().starts_with("lineage_lost:"), "{body}");
-    assert!(n0.router.get_export_info("vol").await.is_none());
+    assert!(n0.files_kept(), "an absent head costs no file");
+    n0.purge(&vol, 11, 1).await;
 }
 
 /// The same, after a restart: the directory node0 reopens holds dirty blocks of a volume node1 has attached since.
@@ -350,4 +536,132 @@ async fn a_handoff_successor_leaves_a_superseded_export_fenced() {
     assert_eq!(head(&s3, &vol).await, owner, "the successor wrote nothing");
     n0.attach(&vol, 3).await;
     assert_eq!(n0.read(5).await, 0xB5);
+}
+
+/// A node restarted with a wrong bucket, prefix or pool reads no head for a volume whose acknowledged writes are only on its disk. Absence is
+/// not evidence: no file goes, no head is made, and the export is withheld until the store that holds it is back.
+#[tokio::test]
+async fn a_restart_over_a_store_with_no_head_touches_nothing_and_creates_nothing() {
+    let (s3, wrong) = (bucket(), bucket());
+    let n0 = node(1, &s3).await;
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let config = n0.config(&vol).await;
+
+    let n0 = n0.restart(&wrong).await;
+    n0.router.boot_recover(config.clone()).await;
+    assert!(n0.router.get_export_info("vol").await.is_none(), "no blank disk is served under the volume's name");
+    let (_, message) = n0.router.withheld_answer("vol").expect("withheld");
+    assert!(message.starts_with("head_absent:"), "{message}");
+    n0.router.retry_withheld().await;
+    assert_eq!(n0.router.withheld_count(), 1);
+    // An attach, and a create of the name, find no head either.
+    let (status, body) = n0.put("attach", Some(&vol), 2).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, body) = n0.put("create", None, 2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().starts_with("head_absent:"), "{body}");
+    assert!(n0.files_kept());
+    assert!(wrong.list_with_delimiter(Some(&Path::from("test/exports"))).await.unwrap().common_prefixes.is_empty(), "nothing was created");
+
+    let n0 = n0.restart(&s3).await;
+    n0.router.boot_recover(config).await;
+    assert_eq!(n0.read(2).await, 0xA2, "the acknowledged write");
+}
+
+/// The boot's own list (the device map) finds no head: withheld with the same message, not skipped as purged.
+#[tokio::test]
+async fn a_device_map_entry_with_no_head_is_withheld() {
+    let (s3, wrong) = (bucket(), bucket());
+    let n0 = node(1, &s3).await;
+    n0.create(1).await;
+    std::fs::write(n0.dir.path().join("nbd_devices.json"), r#"{"vol":0}"#).unwrap();
+
+    let n0 = n0.restart(&wrong).await;
+    let local = n0.router.discover_local_exports().await.unwrap();
+    assert!(local.configs.is_empty());
+    assert_eq!(local.load_failed.len(), 1, "{:?}", local.load_failed);
+    assert!(local.load_failed[0].1.starts_with("head_absent:"), "{:?}", local.load_failed);
+}
+
+/// A volume purged on another node: its files here are kept until the purge `DELETE`, which says what it drops and ends the withholding.
+/// After it the name is free again.
+#[tokio::test]
+async fn a_purge_releases_the_files_of_a_volume_purged_elsewhere() {
+    let s3 = bucket();
+    let (n0, n1) = (node(1, &s3).await, node(2, &s3).await);
+    let vol = n0.create(1).await;
+    n0.write(2, 0xA2).await;
+    let config = n0.config(&vol).await;
+    let (status, body) = n1.call(Method::DELETE, &vol, "", "&purge=true&generation=9").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let n0 = n0.restart(&s3).await;
+    n0.router.boot_recover(config).await;
+    assert_eq!(n0.router.withheld_count(), 1);
+    // The retaining DELETE (instd's detach) keeps the files.
+    let (status, body) = n0.call(Method::DELETE, &vol, "", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(n0.files_kept());
+
+    n0.purge(&vol, 10, 1).await;
+    assert_eq!(n0.router.withheld_count(), 0);
+    n0.router.retry_withheld().await;
+    let new = n0.create(11).await;
+    assert_ne!(new.inc, vol.inc);
+    assert_eq!(n0.read(2).await, 0, "none of the purged volume's blocks");
+}
+
+/// An attach whose CAS loses to another node's attach reads again, and that head is judged too: its cache was opened from the older one. The
+/// attach fails visibly, and the next one opens the other node's writes.
+#[tokio::test]
+async fn an_attach_that_loses_its_cas_to_a_writer_does_not_seize_over_it() {
+    let s3 = bucket();
+    let paused = PausedStore::over(&s3);
+    let as_store: Arc<dyn ObjectStore> = paused.clone();
+    let (na, n0, n1) = (node(1, &s3).await, node(2, &as_store).await, node(3, &s3).await);
+    let vol = na.create(1).await;
+    na.detach(&vol).await;
+
+    paused.armed.store(true, Ordering::SeqCst);
+    let ((status, body), ()) = tokio::join!(n0.put("attach", Some(&vol), 10), async {
+        tokio::time::timeout(Duration::from_secs(60), paused.reached.notified()).await.expect("the attach reaches its CAS");
+        n1.attach(&vol, 3).await;
+        n1.write(5, 0xB5).await;
+        n1.detach(&vol).await;
+        paused.release.notify_one();
+    });
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{status} {body}");
+    assert!(body["error"].as_str().unwrap().starts_with("retry_later:"), "{body}");
+
+    n0.attach(&vol, 10).await;
+    assert_eq!(n0.read(5).await, 0xB5, "node1's acknowledged, drained write");
+}
+
+/// The same window on a restart's open, where the directory is the older head's: nothing is seized, the export is withheld, and the retry
+/// judges it against the head as it then is.
+#[tokio::test]
+async fn a_boot_that_loses_its_cas_to_a_writer_does_not_seize_over_it() {
+    let s3 = bucket();
+    let paused = PausedStore::over(&s3);
+    let as_store: Arc<dyn ObjectStore> = paused.clone();
+    let (n0, n1) = (node(1, &as_store).await, node(2, &s3).await);
+    let vol = n0.create(5).await;
+    n0.write(0, 0xA0).await;
+    let config = n0.config(&vol).await;
+    n0.router.shutdown().await.unwrap();
+    let n0 = n0.restart(&as_store).await;
+
+    paused.armed.store(true, Ordering::SeqCst);
+    tokio::join!(n0.router.boot_recover(config), async {
+        tokio::time::timeout(Duration::from_secs(60), paused.reached.notified()).await.expect("the attach reaches its CAS");
+        n1.attach(&vol, 5).await;
+        n1.write(5, 0xB5).await;
+        n1.detach(&vol).await;
+        paused.release.notify_one();
+    });
+    assert!(n0.router.get_export_info("vol").await.is_none(), "not served from the older head's map");
+
+    n0.router.retry_withheld().await;
+    assert_eq!((n0.read(0).await, n0.read(5).await), (0xA0, 0xB5));
 }

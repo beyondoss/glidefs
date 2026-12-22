@@ -531,6 +531,16 @@ impl WriteCache<Active> {
         }
     }
 
+    /// [`Self::decide_attach`] for a seize whose map was read from `basis`: a `head` written since is refused [`CacheError::HeadMoved`], after the
+    /// verdict (a lost cache stays `CacheLost`) and before anything is persisted.
+    fn decide_over(&self, basis: &crate::head::KernelHead, head: &crate::head::KernelHead) -> Result<glidefs_kernels::cache_loss::AttachGo, CacheError> {
+        let go = Self::attach_go_on(&self.inner.export_name, &self.inner.config, head)?;
+        if !glidefs_kernels::cache_loss::map_still_current(basis, head) {
+            return Err(CacheError::HeadMoved);
+        }
+        self.persist_attach_id(go)
+    }
+
     /// The verdict on an attach over `head` and the mark its seize carries, persisted (`persist_attach_id`): what every writer attach decides before its CAS,
     /// on every read the seize is conditioned on (`HeadRegister::attach_marked` calls it again after a lost CAS). A `CacheLost` is refused here (counted,
     /// typed) and persists nothing.
@@ -552,7 +562,8 @@ impl WriteCache<Active> {
     pub async fn seize_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read, at: Option<u128>, who: Option<crate::head::Holder>) -> Result<crate::head::HeadHandle, CacheError> {
         // `at`: the token of an attempt that stamps its own (a create retry); `None`: the one this cache holds. `who`: the holder an API attach stamps (a create retry); `None` keeps the stored one.
         let held = at.unwrap_or_else(|| self.held_composite());
-        heads.attach_marked(&self.inner.export_name, held, Some(read), who, |h| self.decide_attach(h)).await.map_err(|e| match e {
+        let basis = *read.head();
+        heads.attach_marked(&self.inner.export_name, held, Some(read), who, |h| self.decide_over(&basis, h)).await.map_err(|e| match e {
             crate::head::Decided::Head(e) => CacheError::ContentStore(e.into()),
             crate::head::Decided::Refused(e) => e,
         })
@@ -560,9 +571,11 @@ impl WriteCache<Active> {
 
     /// [`Self::attach_head`] that sets this attach's writer mark, as `cache_loss::mark_to_set` decides (`id` when the verdict is `Proceed`, `0`: leave the
     /// head's). A fenced seize latches the cache (reads serve, writes are refused) instead of failing.
-    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: Option<crate::head::Read>) -> Result<(), CacheError> {
-        // The verdict is decided on every read the seize is conditioned on, under the token the cache holds (the fence).
-        self.attach_head_with(heads, read, self.held_composite(), |h| self.decide_attach(h)).await.map_err(|e| match e {
+    pub async fn attach_head_marked(&self, heads: &crate::head::HeadRegister, read: crate::head::Read) -> Result<(), CacheError> {
+        // The verdict is decided on every read the seize is conditioned on, under the token the cache holds (the fence). `read` is the one the
+        // map was loaded from: a read made after a lost CAS is seized over only while it still carries that volume.
+        let basis = *read.head();
+        self.attach_head_with(heads, Some(read), self.held_composite(), |h| self.decide_over(&basis, h)).await.map_err(|e| match e {
             crate::head::Decided::Head(e) => CacheError::ContentStore(e.into()),
             crate::head::Decided::Refused(e) => e,
         })

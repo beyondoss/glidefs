@@ -597,6 +597,12 @@ impl HandoffCoordinator {
                                 }
                             }
                         }
+                        // The head was written between the read and the seize: nothing was seized; fenced until a re-attach judges it.
+                        Err(crate::block::write_cache::CacheError::HeadMoved) => {
+                            cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                            tracing::warn!(export = %snap.name, "handoff: another writer wrote the head; the export stays fenced");
+                            continue;
+                        }
                         Err(e) => {
                             tracing::warn!(export = %snap.name, error = %e, "handoff: the head fetch failed");
                             (Fetch::Failed, None)

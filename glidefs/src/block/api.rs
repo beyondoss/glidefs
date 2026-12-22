@@ -644,6 +644,8 @@ async fn create_or_attach_volume(
                     }
                 }
                 Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => return record_error(name, e),
+                // No head of a resident export: answered as an attach of a volume with none, and nothing of the export is touched.
+                Err(e @ RouterError::HeadAbsent(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: {e}")),
                 Err(e) => {
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -856,6 +858,9 @@ async fn create_or_attach_volume(
                 Err(e) => {
                     attach.finish();
                     unwind_unsaved(router, name, &transport, attach.attempt.as_ref()).await;
+                    if matches!(e, RouterError::Cache(CacheError::HeadMoved)) {
+                        return retry_later_response(&CacheError::HeadMoved.to_string());
+                    }
                     return error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         &format!("attach fence failed for '{name}': {e}"),
@@ -967,6 +972,10 @@ async fn create_or_attach_volume(
         Err(e @ RouterError::NameExists(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: the name's own head is claimed by a purge that ends within its retry (T4.2).
         Err(e @ RouterError::RetryLater(_)) => retry_later_response(&e.to_string()),
+        // 503: the head was written under the attach (`cache_loss::map_still_current`); the retry reads it afresh.
+        Err(RouterError::Cache(e @ CacheError::HeadMoved)) => retry_later_response(&e.to_string()),
+        // 409: a create over files this node served of a volume the store has no head of: only a purge DELETE releases them.
+        Err(e @ RouterError::HeadAbsent(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 409: restore in place is refused (D29); the caller forks the snapshot to a new name.
         Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: the fork's source volume has a head its create has not made Live; the retry reads it once acknowledged.
@@ -1761,7 +1770,7 @@ where
                 _ => return Ok(error_response(StatusCode::BAD_REQUEST, "invalid_expect: expect_ver and expect_inc come together")),
             };
             let removed = if purge {
-                router.purge_export_at(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await.map(|()| 0)
+                router.purge_releasing(name, pool, generation, lease_revision, expect, record.as_ref().map(|r| r.1)).await
             } else {
                 router.release_export(name).await
             };
@@ -1771,7 +1780,8 @@ where
                     &ApiResponse::success(format!("Export '{}' removed", name)),
                 ),
                 Ok(dropped) => {
-                    let mut body = ApiResponse::success(format!("Export '{name}' removed: superseded, {dropped} unpublished blocks dropped"));
+                    let why = if purge { "purged" } else { "superseded" };
+                    let mut body = ApiResponse::success(format!("Export '{name}' removed: {why}, {dropped} unpublished blocks dropped"));
                     body.dropped_blocks = Some(dropped);
                     json_response(StatusCode::OK, &body)
                 }

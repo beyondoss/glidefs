@@ -1,7 +1,7 @@
 //! `glidefs_kernels::cache_loss` (bug 22): the attach's verdict over the head's writer mark and the cache directory's own attach id, called as the
 //! router calls it. Each test states a theorem of the module; `mut_cache_loss_today` turns the first three red.
 
-use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark, superseded};
+use glidefs_kernels::cache_loss::{Local, Verdict, attach_verdict, clear_go, clear_go_failed_create, mark_to_set, may_clear_failed_create, may_clear_mark, may_make_head, map_still_current, superseded};
 use glidefs_kernels::head_kernel::{Class, Head, Life, Manifest, create};
 
 #[test]
@@ -106,19 +106,44 @@ fn head(inc: u128, holder: u128, mark: u128) -> Head {
 #[test]
 fn a_cache_another_node_attached_over_is_superseded() {
     let (me, other) = (1u128, 2u128);
-    assert!(superseded(Some(head(9, other, 0)), Some(9), Local::Attached(7), Some(me)), "another node attached, drained and detached");
-    assert!(superseded(Some(head(9, other, 8)), Some(9), Local::Attached(7), Some(me)), "another node is attached");
-    assert!(superseded(Some(head(10, me, 0)), Some(9), Local::Attached(7), Some(me)), "purged and created again");
-    assert!(superseded(None, Some(9), Local::Attached(7), Some(me)), "purged");
+    assert!(superseded(head(9, other, 0), Some(9), Local::Attached(7), Some(me), 5), "another node attached, drained and detached");
+    assert!(superseded(head(9, other, 8), Some(9), Local::Attached(7), Some(me), 5), "another node is attached");
+    assert!(superseded(head(10, me, 0), Some(9), Local::Attached(7), Some(me), 5), "purged and created again");
+}
+
+/// `mut_rollback_leaves_cache`: a rollback keeps the holder; its token is what says the cache was given up.
+#[test]
+fn a_cache_the_token_has_passed_is_superseded() {
+    let me = 1u128;
+    assert!(superseded(head(9, me, 0), Some(9), Local::Attached(7), Some(me), 4), "rolled back on its own node");
+    assert!(superseded(head(9, me, 0), None, Local::Attached(7), None, 4), "with no recorded identity too");
+    assert!(!superseded(head(9, me, 7), Some(9), Local::Attached(7), Some(me), 4), "its own mark stands");
 }
 
 #[test]
 fn the_same_node_coming_back_is_not_superseded() {
     let (me, other) = (1u128, 2u128);
-    assert!(!superseded(Some(head(9, me, 7)), Some(9), Local::Attached(7), Some(me)), "its own mark");
-    assert!(!superseded(Some(head(9, me, 0)), Some(9), Local::Attached(7), Some(me)), "a clean detach or a rollback, nobody since");
-    assert!(!superseded(Some(head(9, me, 8)), Some(9), Local::Attached(7), Some(me)), "a lost directory is the verdict's `CacheLost`, not this");
-    assert!(!superseded(Some(head(9, other, 7)), Some(9), Local::Attached(7), Some(me)), "its own mark stands, whatever the node calls itself now");
-    assert!(!superseded(Some(head(9, other, 0)), None, Local::Attached(7), None), "a node that does not know its identity judges no holder");
-    assert!(!superseded(None, Some(9), Local::Absent, Some(me)), "a cache that never held a head");
+    assert!(!superseded(head(9, me, 7), Some(9), Local::Attached(7), Some(me), 5), "its own mark");
+    assert!(!superseded(head(9, me, 0), Some(9), Local::Attached(7), Some(me), 5), "a clean detach, nobody since");
+    assert!(!superseded(head(9, me, 8), Some(9), Local::Attached(7), Some(me), 5), "a lost directory is the verdict's `CacheLost`, not this");
+    assert!(!superseded(head(9, other, 7), Some(9), Local::Attached(7), Some(me), 5), "its own mark stands, whatever the node calls itself now");
+    assert!(!superseded(head(9, other, 0), None, Local::Attached(7), None, 5), "a node that does not know its identity judges no holder");
+}
+
+/// `mut_absent_head_makes_blank`: a directory that has served may hold the only copy of acknowledged writes.
+#[test]
+fn no_head_is_made_over_a_directory_that_served() {
+    assert!(!may_make_head(true));
+    assert!(may_make_head(false));
+}
+
+/// `mut_reread_not_judged`: the head a lost CAS reads again is not seized over when it was written since the map was read.
+#[test]
+fn a_head_written_since_the_map_was_read_is_not_current() {
+    let basis = head(9, 1, 0);
+    assert!(map_still_current(&basis, &basis));
+    assert!(!map_still_current(&basis, &head(9, 2, 0)), "another holder");
+    assert!(!map_still_current(&basis, &head(10, 1, 0)), "another incarnation");
+    assert!(!map_still_current(&basis, &Head { published: basis.published + 1, ..basis }), "a commit");
+    assert!(!map_still_current(&basis, &Head { tok: basis.tok + 1, ..basis }), "a rollback");
 }
