@@ -504,6 +504,13 @@ unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, len: size_t, off: o
     errno_result(write_parts(fd, &[part], Some(off as u64), call).unwrap_or_else(call)) as ssize_t
 }
 
+/// The ublk device's cold reads call it by this name (`block/ublk/device.rs`, `build_read_chunks_in_file`).
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pwrite(fd: c_int, buf: *const c_void, len: size_t, off: off_t) -> ssize_t {
+    // SAFETY: the caller's arguments, unchanged; `off_t` has 64 bits here.
+    unsafe { pwrite64(fd, buf, len, off) }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, n: c_int) -> ssize_t {
     let call = || sys(libc::SYS_writev, [i64::from(fd), iov as i64, i64::from(n), 0, 0, 0]);
@@ -569,11 +576,13 @@ fn sync(n: i64, fd: c_int) -> c_int {
     let call = || sys(n, [i64::from(fd), 0, 0, 0, 0, 0]);
     let r = on_fd(fd, |c, at| {
         c.preempt(Event::Sync, n as u64);
-        let (covers, takes, fails) = state().sync_begins(at.disk);
+        let (o, (covers, takes, fails)) = {
+            let mut s = state();
+            (s.fds[&fd], s.sync_begins(at.disk))
+        };
         let until = c.now() + takes;
         c.block(Wait::Sleep, Some(until));
-        state().sync_ends(at, covers, fails);
-        if fails { i64::from(-libc::EIO) } else { 0 }
+        if state().sync_ends(o, covers, fails) { i64::from(-libc::EIO) } else { 0 }
     });
     errno_result(r.unwrap_or_else(call)) as c_int
 }
@@ -817,7 +826,7 @@ pub(crate) fn by_number(n: i64, a: [i64; 6]) -> Option<c_int> {
 }
 
 pub(crate) fn assert_linked() {
-    let ours: [(usize, usize, &str); 19] = [
+    let ours: [(usize, usize, &str); 20] = [
         (readv as *const () as usize, libc::readv as *const () as usize, "readv"),
         (read as *const () as usize, libc::read as *const () as usize, "read"),
         (pread64 as *const () as usize, libc::pread64 as *const () as usize, "pread64"),
@@ -825,6 +834,7 @@ pub(crate) fn assert_linked() {
         (close as *const () as usize, libc::close as *const () as usize, "close"),
         (flock as *const () as usize, libc::flock as *const () as usize, "flock"),
         (pwrite64 as *const () as usize, libc::pwrite64 as *const () as usize, "pwrite64"),
+        (pwrite as *const () as usize, libc::pwrite as *const () as usize, "pwrite"),
         (ftruncate64 as *const () as usize, libc::ftruncate64 as *const () as usize, "ftruncate64"),
         (fallocate as *const () as usize, libc::fallocate as *const () as usize, "fallocate"),
         (fsync as *const () as usize, libc::fsync as *const () as usize, "fsync"),

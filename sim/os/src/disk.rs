@@ -15,8 +15,11 @@
 //! * Of the writes not yet synced any subset survives, each torn at 512 bytes, the only size a disk writes whole.
 //! * A file's size changes also reach the disk in order, apart from its data: a size that survived without its data reads zeros, and data beyond the
 //!   size that survived is gone (delayed allocation, ext4 `delalloc`).
-//! * A failed sync answers `EIO` once, and the data it covered is no longer dirty: it stays readable, the next sync succeeds and does not write
-//!   it (Linux 4.13 `errseq_t`; the PostgreSQL "fsyncgate" reports). Its size change is still journaled. A failed directory sync loses nothing.
+//! * A failed sync answers `EIO`, and the data it covered is no longer dirty: it stays readable and no later sync writes it (the PostgreSQL
+//!   "fsyncgate" reports). Its size change is still journaled. The error is the file's, not the caller's: every open file description that was open
+//!   when it happened is told once, at its next sync (Linux 6.12 `file_check_and_advance_wb_err`: "report wb error (if any) that was previously"
+//!   not reported to this `struct file`, "since the file was opened"). One opened after somebody was told hears nothing (`errseq_sample`: "If the
+//!   error has been \"seen\", new callers will not see an old error"). A failed directory sync loses nothing and is told to its caller alone.
 //!
 //! * A disk that cannot read answers `EIO` to some of the reads and not others, and the next read of the same bytes may succeed.
 //! * A disk that rots flips bits of what is on the medium, and says nothing. A reader sees it as soon as the page cache has let go of the good copy,
@@ -122,7 +125,7 @@ fn inside<R>(f: impl FnOnce() -> R) -> R {
 
 /// Every disk, and what the running processes hold open on them. Locked only between hooked calls: a thread parked or killed never holds it.
 static STATE: Mutex<State> =
-    Mutex::new(State { volumes: Vec::new(), dirs: BTreeMap::new(), fds: BTreeMap::new(), locks: Vec::new(), seq: 0, descriptions: 0 });
+    Mutex::new(State { volumes: Vec::new(), dirs: BTreeMap::new(), fds: BTreeMap::new(), locks: Vec::new(), seq: 0, descriptions: 0, told: BTreeMap::new() });
 
 pub(crate) fn state() -> MutexGuard<'static, State> {
     STATE.lock().expect("the disk's state is whole")
@@ -142,6 +145,8 @@ pub(crate) struct State {
     /// Orders changes, so a sync covers what was written before it began and nothing later.
     seq: u64,
     descriptions: u64,
+    /// The last write-back error each open file description was told of, or found when it opened.
+    told: BTreeMap<u64, u32>,
 }
 
 /// A file or directory of a disk.
@@ -155,7 +160,7 @@ pub(crate) struct At {
 pub(crate) struct Open {
     pub at: At,
     /// The open file description, shared by duplicates: what `flock` locks belong to.
-    description: u64,
+    pub description: u64,
 }
 
 struct Lock {
@@ -190,7 +195,39 @@ enum Node {
         pending: Vec<(u64, Change)>,
         /// A failed sync left the real file holding bytes that are recorded nowhere else.
         lost: bool,
+        errors: Errseq,
     },
+}
+
+/// Linux's `errseq_t` (`lib/errseq.c`): the write-back errors of one file, as each open file description is told them.
+#[derive(Clone, Copy, Default)]
+struct Errseq {
+    count: u32,
+    seen: bool,
+}
+
+impl Errseq {
+    fn record(&mut self) {
+        // Counted anew only once somebody has been told: until then whoever has not heard of the last one has not heard of this one.
+        if self.seen || self.count == 0 {
+            self.count += 1;
+        }
+        self.seen = false;
+    }
+
+    /// What a new description starts from: nothing, if no one has been told of the newest error yet.
+    fn sample(self) -> u32 {
+        if self.seen { self.count } else { 0 }
+    }
+
+    /// Whether there is an error `since` has not been told of; it is told now.
+    fn check_and_advance(&mut self, since: &mut u32) -> bool {
+        let news = *since != self.count;
+        if news {
+            (self.seen, *since) = (true, self.count);
+        }
+        news
+    }
 }
 
 #[derive(Clone)]
@@ -404,7 +441,7 @@ impl Volume {
                     assert!(real.iter().eq(live.keys()), "simos: {at} changed behind the disk's back: holds {real:?}, recorded {recorded:?}");
                     todo.extend(live.iter().map(|(name, n)| (path.join(name), *n)));
                 }
-                Node::File { durable, pending, lost } => {
+                Node::File { durable, pending, lost, .. } => {
                     let mut image = durable.clone();
                     pending.iter().for_each(|(_, c)| c.apply(&mut image));
                     let real = std::fs::read(&path).expect("a file of the disk reads");
@@ -425,10 +462,12 @@ impl Volume {
         for node in &mut self.nodes {
             match node {
                 Node::Dir { live, durable } => live.clone_from(durable),
-                Node::File { durable, pending, lost } => {
+                Node::File { durable, pending, lost, errors } => {
                     survive(durable, pending, rng);
                     pending.clear();
                     *lost = false;
+                    // The reboot forgets it: it is the page cache's, not the medium's.
+                    *errors = Errseq::default();
                 }
             }
         }
@@ -506,7 +545,7 @@ impl State {
                 change.apply(&mut self.volumes[id].nodes, true);
             }
         } else {
-            self.volumes[id].nodes.push(Node::File { durable: Image::read_from(dir), pending: Vec::new(), lost: false });
+            self.volumes[id].nodes.push(Node::File { durable: Image::read_from(dir), pending: Vec::new(), lost: false, errors: Errseq::default() });
         }
     }
 
@@ -555,7 +594,7 @@ impl State {
     }
 
     pub fn new_file(&mut self, disk: usize) -> usize {
-        self.push_node(disk, Node::File { durable: Image::default(), pending: Vec::new(), lost: false })
+        self.push_node(disk, Node::File { durable: Image::default(), pending: Vec::new(), lost: false, errors: Errseq::default() })
     }
 
     pub fn new_dir(&mut self, disk: usize) -> usize {
@@ -587,6 +626,9 @@ impl State {
     pub fn open(&mut self, fd: i32, at: At) {
         self.descriptions += 1;
         self.fds.insert(fd, Open { at, description: self.descriptions });
+        if let Node::File { errors, .. } = &self.volumes[at.disk].nodes[at.node] {
+            self.told.insert(self.descriptions, errors.sample());
+        }
     }
 
     /// `new` now names what `old` does (or nothing tracked).
@@ -601,6 +643,7 @@ impl State {
         let Some(o) = self.fds.remove(&fd) else { return };
         if !self.fds.values().any(|other| other.description == o.description) {
             self.locks.retain(|l| l.description != o.description);
+            self.told.remove(&o.description);
         }
     }
 
@@ -640,11 +683,17 @@ impl State {
         (self.seq, 100_000 + v.rng.next() % 9_900_000, fails)
     }
 
-    /// The sync that began at `covers` is over.
-    pub fn sync_ends(&mut self, at: At, covers: u64, fails: bool) {
+    /// The sync through `o` that began at `covers` is over; `fails` if writing back did. Whether it answers `EIO`.
+    pub fn sync_ends(&mut self, o: Open, covers: u64, fails: bool) -> bool {
+        let at = o.at;
+        let mut eio = fails;
         let v = &mut self.volumes[at.disk];
         match &mut v.nodes[at.node] {
-            Node::File { durable, pending, lost } => {
+            Node::File { durable, pending, lost, errors } => {
+                if fails {
+                    errors.record();
+                }
+                eio = errors.check_and_advance(self.told.entry(o.description).or_default());
                 let n = pending.partition_point(|(seq, _)| *seq <= covers);
                 if fails {
                     let mut size = durable.len;
@@ -668,5 +717,6 @@ impl State {
                 }
             }
         }
+        eio
     }
 }

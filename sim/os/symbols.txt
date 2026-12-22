@@ -53,6 +53,7 @@ ioctl : hooked
 mmap : hooked
 mmap64 : hooked
 pwrite64 : hooked
+pwrite : hooked
 writev : hooked
 ftruncate : hooked
 ftruncate64 : hooked
@@ -72,6 +73,10 @@ rmdir : hooked
 mkdir : hooked
 mkdirat : hooked
 
+# the ublk device's own buffers and `USER_COPY` arms, which only a ublk worker reaches
+mlock : refused
+munlock : refused
+pread : refused
 exit : refused
 _exit : refused
 kill : refused
