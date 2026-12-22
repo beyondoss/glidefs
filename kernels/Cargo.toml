@@ -105,6 +105,8 @@ mut_new4_today = []
 mut_new7_today = []
 # manifest_decode: a duplicate chunk entry is admitted and trailing bytes ignored: `volume_manifest::tests::a_malformed_manifest_body_is_refused`.
 mut_new8_today = []
+# The manifest decoder admits bytes whatever their checksum: a promote stores a damaged copy as a base.
+mut_manifest_crc_unchecked = []
 # resize_claim: every operation is admitted while a resize holds the name (the window between remove and recreate): glidefs `router::tests::test_no_operation_runs_inside_a_resize`.
 mut_n4_today = []
 mut_unwind_keeps_manifest = []
