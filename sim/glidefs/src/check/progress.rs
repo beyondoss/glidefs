@@ -11,16 +11,17 @@
 //! | Status, code | Legal when |
 //! |---|---|
 //! | 409 `cache_lost` | the writer mark may be on another node, or on a disk that was lost. Never for a node's own mark (#436) |
-//! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too) |
+//! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too). `superseded`: before the call was answered, even if the node has attached anew since |
 //! | 409 `stale_record`, `expect_mismatch`, 404/410 `lineage_lost` | the volume may be purged, or no create of it was answered Ok |
 //! | 409 `still_attached` | the node may hold the volume |
+//! | 409 `head_absent` | a create on a node that may still hold the files of a volume since purged elsewhere (`kernels/src/cache_loss.rs`, `may_make_head`: with no head, a directory that has served is left alone unless it owes nothing; a purge DELETE on that node releases it) |
 //! | 409 `name_exists` | a create of the name by another boot, or of another definition, may have made a head, or the volume was resized |
-//! | 409 `fork_source_not_held` | the node is not certain to hold the source |
+//! | 409 `fork_source_not_held` | the node is not certain to hold the source, or a resize of it ran there while the call did |
 //! | 409 `unnamed` | a fork of a volume's own snapshot (restore in place), or a promote to a base that may be taken |
 //! | 409 `owner_closed` | an owner's close may have happened |
-//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist |
-//! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist |
-//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished |
+//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
+//! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
+//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized) |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
@@ -30,7 +31,8 @@
 //!
 //! A guest I/O error is legal on an unhealthy node, on a superseded one, past the volume's size, while a call that moves the volume runs, or
 //! while a claim or an unfinished purge is left. After `Settled` every fault is healed, and every live volume must have been written, flushed
-//! and read.
+//! and read. Not one whose purge was refused `fenced` and that nothing attached since: instd drops its record then (`world/control.rs`,
+//! `Life::Retired`), and whether the refusal was right is judged by the table.
 //!
 //! **Every excuse ends with its cause.** A call whose node died is over; only what it may have left in the store or on a disk is kept.
 //! "May have happened" is an answer that is not a 4xx, or none because the node died.
@@ -107,6 +109,8 @@ pub struct Progress {
     said: Option<String>,
     /// The steps of a replaced holder: what they cut, no plan can name.
     stale: BTreeSet<StepId>,
+    /// Forks of a live volume not yet answered Ok or refused: how often the source had been purged at the first try.
+    forks: Vec<((Vol, Control), u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +122,13 @@ struct Call {
     request: Request,
     token: Token,
     stale: bool,
+    /// Its node was superseded, or was reopening a volume it reads for a resize, at some point since the call was sent.
+    superseded: bool,
+    reopened: bool,
+    /// Another step's call that writes the head was pending at some point while this attach was.
+    raced: bool,
+    /// A fork sent again after its first try was cut short and its source purged: it still names the source that was there then.
+    remade: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -159,9 +170,22 @@ struct State {
     moves: u32,
     grown: u32,
     refused_after_settle: bool,
+    /// Purges sent, over every life of the name.
+    purges: u32,
+    /// Its purge was refused `fenced` and nothing has attached it since: the caller's record is gone and it asks for the volume no more.
+    given_up: bool,
     wrote: bool,
     flushed: bool,
     read: bool,
+}
+
+/// The volume a call names, and the one a fork reads.
+fn touches(vol: Vol, op: Control) -> impl Iterator<Item = Vol> {
+    let source = match op {
+        Control::Fork { from: Source::Volume(s) | Source::Snapshot(s, _), .. } => Some(s),
+        _ => None,
+    };
+    [Some(vol), source].into_iter().flatten()
 }
 
 /// Whether the request attaches the volume where it is sent.
@@ -336,7 +360,34 @@ impl Progress {
             v.holder = None;
         }
         v.moves += u32::from(moves(c.request));
+        let mut c = c;
+        if c.request == Request::Purge {
+            v.purges += 1;
+            self.forks.retain(|&((vol, _), _)| vol != c.vol);
+        }
+        if let Control::Fork { from: Source::Volume(source), .. } = c.op
+            && c.request == Request::Create
+        {
+            let purges = self.vols.get(&source).map_or(0, |s| s.purges);
+            let first = self.forks.iter().find(|(fork, _)| *fork == (c.vol, c.op)).map(|&(_, at)| at);
+            if first.is_none() {
+                self.forks.push(((c.vol, c.op), purges));
+            }
+            c.remade = first.is_some_and(|at| at < purges);
+        }
         self.calls.insert((step, call), c);
+        let writes_head = |r: Request| !matches!(r, Request::Get | Request::ListOwned);
+        let writers: Vec<(StepId, Vol)> = self.calls.iter().filter(|(_, o)| writes_head(o.request)).map(|(&(step, _), o)| (step, o.vol)).collect();
+        for (&(step, _), o) in &mut self.calls {
+            o.raced |= attaches(o.request) && writers.iter().any(|&(other, vol)| other != step && vol == o.vol);
+        }
+        let resizes = |o: &Call| matches!(o.op, Control::Resize { .. });
+        let resizing: Vec<(Boot, Vol)> = self.calls.values().filter(|o| resizes(o)).map(|o| (o.on, o.vol)).collect();
+        for o in self.calls.values_mut() {
+            o.superseded |= self.vols.get(&o.vol).is_some_and(|v| v.sent.get(&o.on.node).is_some_and(|&mine| v.top > mine));
+            o.reopened |= !resizes(o)
+                && touches(o.vol, o.op).any(|vol| resizing.contains(&(o.on, vol)) || self.vols.get(&vol).is_some_and(|v| v.resizing.contains(&o.on.node)));
+        }
     }
 
     /// Whether the disk could have caused an error: a read that failed, or a flipped bit in a file of one of `vols`.
@@ -346,21 +397,33 @@ impl Progress {
 
     /// What a call's answer leaves of the volume.
     fn answered(&mut self, c: Call, answer: &Answer) {
+        if done(answer) || matches!(answer, Answer::Refused { status: ..500, .. }) {
+            self.forks.retain(|(fork, _)| *fork != (c.vol, c.op));
+        }
         let v = self.vols.entry(c.vol).or_default();
         v.moves += u32::from(moves(c.request));
+        if c.request == Request::Purge && matches!(answer, Answer::Refused { code, .. } if code == "fenced") {
+            v.given_up = true;
+        } else if attaches(c.request) && done(answer) {
+            v.given_up = false;
+        }
         if matches!(answer, Answer::Refused { status: ..500, .. }) {
             return;
         }
         let ok = done(answer);
         if ok && c.request == Request::Create && v.purged {
             // A new head: nothing of the purged volume is left in it.
-            *v = State { moves: v.moves, ..State::default() };
+            *v = State { moves: v.moves, purges: v.purges, ..State::default() };
         }
         v.may_have(&c);
         if let Control::Promote { base, .. } = c.op {
             self.taken.insert(base);
         }
         if !ok {
+            // A resize that failed may have left the export closed.
+            if matches!(c.op, Control::Resize { .. }) && v.holder == Some(c.on) {
+                v.holder = None;
+            }
             if claims(c.request) {
                 v.held.insert(c.on.node);
             }
@@ -475,7 +538,7 @@ impl Progress {
             s.purging || s.creating && !own_head || self.pending(vol, |o| matches!(o.request, Request::Create | Request::Purge))
         });
         let fenced = v.top > c.token || v.sent.iter().any(|(&n, &t)| n != node && t >= c.token);
-        let superseded = v.superseded(node);
+        let superseded = c.superseded || v.superseded(node);
         let gone = self.purged(c.vol) || !v.live;
         let other_attach = self.pending(c.vol, |o| o.on.node != node && attaches(o.request));
         let source_gone = source.is_some_and(|s| !self.source_stands(s));
@@ -485,22 +548,25 @@ impl Progress {
             409 if code == "superseded" => superseded,
             409 if code == "fenced" => fenced || superseded,
             409 if code == "stale_record" || code == "expect_mismatch" => self.purged(c.vol),
+            409 if code == "head_absent" => c.request == Request::Create && self.purged(c.vol) && v.may_hold.contains(&node),
             409 if code == "still_attached" => v.may_hold.contains(&node) || self.pending(c.vol, |o| o.on.node == node && attaches(o.request)),
             409 if code == "name_exists" => {
                 v.grown > 0 || v.made.iter().any(another_head) || self.pending(c.vol, |o| o.request == Request::Create && another_head(&(o.on, o.op)))
             }
-            409 if code == "fork_source_not_held" => source_vol.is_none_or(|s| self.vols.get(&s).is_none_or(|s| s.holder != Some(c.on))),
+            409 if code == "fork_source_not_held" => c.reopened || source_vol.is_none_or(|s| self.vols.get(&s).is_none_or(|s| s.holder != Some(c.on))),
             409 if code == "owner_closed" => v.closed || self.pending(c.vol, |o| o.request == Request::CloseOwner),
             409 if code == "unnamed" => {
                 matches!(source, Some(Source::Snapshot(s, _)) if s == c.vol)
                     || matches!(c.op, Control::Promote { base, .. } if self.taken.contains(&base))
             }
             404 if code == "not_found" => {
-                !holds || matches!(c.op, Control::Promote { nth, .. } | Control::DeleteSnapshot { nth } if !self.snapshot_stands(c.vol, nth))
+                !holds || c.reopened || matches!(c.op, Control::Promote { nth, .. } | Control::DeleteSnapshot { nth } if !self.snapshot_stands(c.vol, nth))
             }
-            404 if code == "source_not_found" || code == "manifest_missing" => source_gone,
+            404 if code == "source_not_found" => source_gone || c.remade,
+            404 if code == "manifest_missing" => source_gone,
             404 | 410 if code == "lineage_lost" => gone || source_gone,
-            503 if code == "retry_later" || code == "unnamed" => unfinished,
+            503 if code == "retry_later" => unfinished || c.raced,
+            503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
             500 if code == "resizing" => resizing,
             500 if code == "unnamed" => {
@@ -619,7 +685,8 @@ impl Rule for Progress {
             }
             What::Control { step, call, vol, on, op, request, token } => {
                 let stale = self.stale.contains(step);
-                self.control(*step, *call, Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale });
+                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, superseded: false, reopened: false, raced: false, remade: false };
+                self.control(*step, *call, c);
             }
             What::Io { step, vol, on, io } => {
                 let moves = self.vols.entry(*vol).or_default().moves;
@@ -672,7 +739,7 @@ impl Rule for Progress {
         for (vol, v) in &self.vols {
             let latched = self.latched.iter().any(|&(node, of)| of == *vol && v.may_hold.contains(&node));
             let rotten = self.damaged.iter().any(|&(node, of)| of == *vol && (v.may_hold.contains(&node) || v.mark.contains(&node)));
-            if self.settled && v.live && !v.refused_after_settle && !rotten && !(v.wrote && (v.flushed || latched) && v.read) {
+            if self.settled && v.live && !v.given_up && !v.refused_after_settle && !rotten && !(v.wrote && (v.flushed || latched) && v.read) {
                 let text = format!("volume {vol} after settle: written {}, flushed {}, read {}", v.wrote, v.flushed, v.read);
                 return broken("stuck_after_settle", text);
             }
@@ -754,6 +821,82 @@ mod tests {
 
     fn settle(h: &mut H) {
         h.push(What::Settled).io(N0, W, Answer::Ok).io(N0, Io::Flush, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+    }
+
+    #[test]
+    fn a_create_over_the_files_of_a_purged_volume_may_be_refused() {
+        let recreate = |held: bool, purged: bool| {
+            let mut h = made();
+            if held {
+                h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).ok();
+            } else {
+                h.call(N0, 0, Control::Detach, Request::Detach, 1).ok();
+            }
+            if purged {
+                h.call(N1, 0, Control::Purge, Request::Purge, 2).ok();
+            }
+            h.call(N0, 0, Control::Create { on: 0 }, Request::Create, 3).refused(409, "head_absent");
+            h.judge()
+        };
+        assert_eq!(recreate(true, true), None, "its files are there, and may hold writes");
+        assert_eq!(recreate(false, true).as_deref(), Some("wrong_refusal"), "a clean detach removed them");
+        assert_eq!(recreate(true, false).as_deref(), Some("wrong_refusal"), "nothing removed the head");
+    }
+
+    #[test]
+    fn an_attach_beside_a_head_write_may_be_told_to_retry() {
+        let attach = |beside: bool| {
+            let mut h = made();
+            h.call(N0, 0, Control::Detach, Request::Drain, 1);
+            let drain = h.step;
+            if !beside {
+                h.ok();
+            }
+            h.call(N1, 0, Control::Attach { on: 1 }, Request::Attach, 2);
+            let attach = h.step;
+            if beside {
+                h.step = drain;
+                h.ok();
+                h.step = attach;
+            }
+            h.refused(503, "retry_later");
+            h.judge()
+        };
+        assert_eq!(attach(true), None);
+        assert_eq!(attach(false).as_deref(), Some("wrong_refusal"), "the head write was over");
+    }
+
+    #[test]
+    fn a_fork_sent_again_may_name_a_source_since_made_anew() {
+        let fork = |purged: bool| {
+            let mut h = made();
+            let fork = Control::Fork { on: 0, from: Source::Volume(0) };
+            h.call(N0, 1, fork, Request::Create, 2);
+            h.push(What::Down { boot: N0, disk: DiskLeft::Whole });
+            let back = Boot { node: 0, boot: 2 };
+            if purged {
+                h.call(back, 0, Control::Purge, Request::Purge, 3).ok();
+                h.call(back, 0, Control::Create { on: 0 }, Request::Create, 4).ok();
+            }
+            h.call(back, 1, fork, Request::Create, 2).refused(404, "source_not_found");
+            h.judge()
+        };
+        assert_eq!(fork(true), None);
+        assert_eq!(fork(false).as_deref(), Some("wrong_refusal"), "the source is the one it was");
+    }
+
+    #[test]
+    fn a_volume_whose_purge_was_refused_fenced_is_asked_for_no_more() {
+        let after = |request| {
+            let mut h = made();
+            h.fault(Fault::FailSyncs { node: 1, n: 1 });
+            h.call(N1, 0, Control::Attach { on: 1 }, Request::Attach, 2).answer(0, server_error("unnamed"));
+            h.call(N0, 0, Control::Purge, request, 1).refused(409, "fenced");
+            h.push(What::Settled);
+            h.judge()
+        };
+        assert_eq!(after(Request::Purge), None);
+        assert_eq!(after(Request::Drain).as_deref(), Some("stuck_after_settle"), "only a purge gives the volume up");
     }
 
     #[test]
@@ -930,6 +1073,46 @@ mod tests {
         h.call(N0, 0, PURGE.0, PURGE.1, 1).ok().call(N1, 0, attach_on(1).0, Request::Attach, 2).refused(404, "lineage_lost");
         assert_eq!(h.judge(), None);
         assert_eq!(refused(DRAIN, N1, 1, 404, "not_found"), None, "node 1 never held it");
+    }
+
+    #[test]
+    fn a_call_overtaken_while_it_runs_may_be_superseded() {
+        let back = Control::Takeover { to: 0, accept_loss: true };
+        let mut h = made();
+        h.call(N0, 0, DRAIN.0, DRAIN.1, 1);
+        let drain = h.step;
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok().call(N0, 0, back, Request::Attach, 3).ok();
+        h.late(drain, Answer::Refused { status: 409, code: "superseded".into() });
+        assert_eq!(h.judge(), None);
+        let mut h = made();
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok().call(N0, 0, back, Request::Attach, 3).ok();
+        assert_eq!(h.then(DRAIN, 3, 409, "superseded").as_deref(), Some("wrong_refusal"), "it had attached anew before the call");
+    }
+
+    #[test]
+    fn a_resize_takes_the_export_away_while_it_runs() {
+        let fork = (Control::Fork { on: 0, from: Source::Volume(0) }, Request::Create);
+        for (during, code, status) in [(DRAIN, "not_found", 404), (fork, "fork_source_not_held", 409)] {
+            let vol = u8::from(during.1 == Request::Create);
+            let mut h = made();
+            h.call(N0, 0, RESIZE.0, RESIZE.1, 1);
+            let resize = h.step;
+            h.call(N0, vol, during.0, during.1, 1);
+            h.late(resize, Answer::Ok).refused(status, code);
+            // `late` answers the resize; `refused` answers the call made during it.
+            assert_eq!(h.judge(), None, "{code}");
+            let mut h = made();
+            h.call(N0, 0, RESIZE.0, RESIZE.1, 1).ok().call(N0, vol, during.0, during.1, 1).refused(status, code);
+            assert_eq!(h.judge().as_deref(), Some("wrong_refusal"), "{code}: the resize had ended");
+        }
+        let mut h = made();
+        h.failed(RESIZE, 1, server_error("unnamed"));
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found"), None, "it may have failed with the export closed");
+        h.call(N0, 0, attach_on(0).0, Request::Attach, 1).ok();
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found").as_deref(), Some("wrong_refusal"), "attached again");
+        let mut h = made();
+        h.failed(DRAIN, 1, server_error("unnamed"));
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found").as_deref(), Some("wrong_refusal"), "a drain closes nothing");
     }
 
     #[test]
