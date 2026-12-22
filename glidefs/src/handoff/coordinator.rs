@@ -696,8 +696,9 @@ impl HandoffCoordinator {
         let get_handler = |name: &str| -> Option<Arc<BlockHandler>> {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
         };
-        let recovered = server.recover_devices_by_id(ids, get_handler).await;
-        Ok(recovered)
+        let done = server.recover_devices_by_id(ids, get_handler).await;
+        self.router.withhold_parked(done.parked);
+        Ok(done.recovered)
     }
 
     /// Predecessor-side revival: the successor crashed after we already
@@ -719,7 +720,9 @@ impl HandoffCoordinator {
         let get_handler = |name: &str| -> Option<Arc<BlockHandler>> {
             exports.get(name).map(|e| Arc::clone(&e.value().handler))
         };
-        let recovered = server.recover_quiesced_devices(get_handler, |name| self.router.owes_export(name)).await;
+        let done = server.recover_quiesced_devices(get_handler, |name| self.router.owes_export(name)).await;
+        let recovered = done.recovered;
+        self.router.withhold_parked(done.parked);
         let back: Vec<String> = server.snapshot_dev_ids().into_iter().map(|(_, name)| name).collect();
         info!(recovered, "handoff: revival complete");
         Ok(back)

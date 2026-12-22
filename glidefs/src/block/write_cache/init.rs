@@ -129,10 +129,7 @@ impl WriteCache<Initializing> {
         // Open or create data file for positional I/O (pread/pwrite)
         let data_path = config.data_path();
         let data_file = super::inner::SyncFile::open(&data_path, true, config.device_size)?;
-        let local_sync = LocalSync::new(&config.device_name, config.boot_path());
-        // What happened to the machine since these files were written decides what of them is believed (`durability::open_trust`).
-        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot()?;
-        let trust = open_trust(in_successor_passive_mode, opened_this_boot, sync_failed_this_boot);
+        let (local_sync, trust) = Self::open_trust_of(&config, in_successor_passive_mode)?;
 
         // Load block states (or create fresh)
         let num_blocks = config.num_blocks();
@@ -160,9 +157,7 @@ impl WriteCache<Initializing> {
         } else {
             std::collections::HashMap::new()
         };
-        // With no power lost and no predecessor appending, no write of the WAL was cut: a complete bad record is damage.
-        let whole = !in_successor_passive_mode && trust == Trust::PageCache;
-        let replay = Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly, whole)?;
+        let replay = Self::replay_as_opened(&wal_path, wal_min_seq, trust, in_successor_passive_mode)?;
         if !replay.entries.is_empty() {
             info!(entries = replay.entries.len(), min_seq = wal_min_seq + 1, "replaying WAL entries");
         }
@@ -499,6 +494,20 @@ impl WriteCache<Initializing> {
         })
     }
 
+    /// What happened to the machine since this export's files were written decides what of them is believed (`durability::open_trust`).
+    fn open_trust_of(config: &WriteCacheConfig, passive: bool) -> Result<(LocalSync, Trust), CacheError> {
+        let local_sync = LocalSync::new(&config.device_name, config.boot_path());
+        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot()?;
+        Ok((local_sync, open_trust(passive, opened_this_boot, sync_failed_this_boot)))
+    }
+
+    /// The WAL's replay as an open under `trust` judges it: [`Self::open`] recovers it and [`Self::owed_blocks`] counts it.
+    fn replay_as_opened(wal_path: &std::path::Path, min_sequence: u64, trust: Trust, passive: bool) -> Result<crate::block::wal::Replay, CacheError> {
+        // With no power lost and no predecessor appending, no write of the WAL was cut: a complete bad record is damage.
+        let whole = !passive && trust == Trust::PageCache;
+        Wal::replay_outcome(wal_path, min_sequence, trust == Trust::DurableOnly, whole)
+    }
+
     /// The fencing token this export held when the process last ran (`WriteCacheConfig::token_path`), `0/0` when none was ever granted.
     /// A restarted writer is the same writer: it recovers its token, so its syncs are stamped when the store still carries it and refused
     /// when a newer holder took the volume. A file that cannot be read or does not check is an error, never `0/0`.
@@ -570,7 +579,9 @@ impl WriteCache<Initializing> {
             owed.extend(map.iter_present().filter(|(_, st)| matches!(crate::block::block_map::phase_of_raw(*st), Phase::Dirty | Phase::Syncing)).map(|(i, _)| i as u64));
         }
         let floor = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
-        let replay = Wal::replay_outcome(&config.wal_path(), floor, true, false)?;
+        // Judged as `open` judges it: after a crash of the process alone the page cache holds every write, so every record counts.
+        let (_, trust) = Self::open_trust_of(&config, false)?;
+        let replay = Self::replay_as_opened(&config.wal_path(), floor, trust, false)?;
         if replay.corrupt_records > 0 {
             return Err(crate::block::local_record::damaged(&config.wal_path(), CORRUPT_RECORD));
         }

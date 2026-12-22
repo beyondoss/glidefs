@@ -614,8 +614,33 @@ impl UblkDevice {
                 timings.start_dev_us = t.elapsed().as_micros();
 
                 if let Some(e) = failure {
-                    rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids, teardown_held_for_rollback);
-                    return Err(e);
+                    use glidefs_kernels::ublk_ctrl_kernel::{Undo, after_failed_build};
+                    match after_failed_build(matches!(mode, DeviceMode::Recover { .. })) {
+                        Undo::Delete => {
+                            rollback(&ctrl, dev, dev_id_i32, &worker_dispatch, &dispatched_qids, teardown_held_for_rollback);
+                            return Err(e);
+                        }
+                        // The guest holds this device open: no STOP, no DEL.
+                        Undo::Keep => {
+                            if release_queues(dev_id_i32, &worker_dispatch, &dispatched_qids) {
+                                drop(dev);
+                                return Err(e);
+                            }
+                            // A queue's FETCHes are armed and only STOP_DEV or this process's exit ends them: the handles stay, so a purge
+                            // can take the device down and a restart can recover it.
+                            let queues = u16::try_from(worker_dispatch.len()).unwrap_or(u16::MAX);
+                            let half = UblkDevice {
+                                dev_id: dev_id_i32,
+                                dev_path: PathBuf::from(ctrl.get_bdev_path()),
+                                nr_queues: queues,
+                                export_name: export_for_log.clone(),
+                                worker_handles: worker_dispatch.into_iter().map(|(_, snap)| snap).collect(),
+                                _dev: dev,
+                                teardown_held: teardown_held_for_rollback,
+                            };
+                            return Err(anyhow::Error::new(HalfRecovered(std::sync::Mutex::new(Some(half)), format!("{e:#}"))));
+                        }
+                    }
                 }
 
                 let dev_id = i32::try_from(ctrl.dev_info().dev_id)
@@ -941,6 +966,61 @@ fn rollback(
         unfinished.detach("registration rollback");
     }
 }
+
+/// How long a failed recovery waits for a worker to drop a queue before it holds the device instead.
+const RELEASE_QUEUE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ask the workers to drop the dispatched queues of a recovery that failed, without stopping the device. True when every one is gone, so
+/// closing the char device leaves it as parked as it was found. A queue whose FETCHes are armed does not answer.
+fn release_queues(dev_id: i32, dispatch: &[(usize, super::worker_pool::WorkerHandleSnapshot)], dispatched_qids: &[u16]) -> bool {
+    let waiting: Vec<_> = dispatched_qids
+        .iter()
+        .filter_map(|&qid| {
+            let snap = &dispatch[qid as usize].1;
+            let (done, gone) = tokio::sync::oneshot::channel();
+            let key = super::worker_pool::QueueKey { dev_id, qid };
+            snap.inbox.blocking_send(super::worker_pool::WorkerMsg::RemoveQueue { key, done }).ok()?;
+            signal_eventfd(snap.eventfd.fd());
+            Some(gone)
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + RELEASE_QUEUE_BUDGET;
+    waiting.into_iter().all(|mut gone| loop {
+        match gone.try_recv() {
+            Ok(()) => break true,
+            // A worker that is gone dropped its queues with it.
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break true,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break false,
+        }
+    })
+}
+
+/// A recovery that failed with queues it cannot let go of: the device, still parked and never deleted, held by this process.
+pub struct HalfRecovered(std::sync::Mutex<Option<UblkDevice>>, String);
+
+impl std::fmt::Debug for HalfRecovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HalfRecovered").field(&self.1).finish()
+    }
+}
+
+impl HalfRecovered {
+    /// The held device, once.
+    pub fn take(&self) -> Option<UblkDevice> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+}
+
+impl std::fmt::Display for HalfRecovered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "recovery failed with armed queues; the device stays parked and held until a purge or a restart: {}", self.1)
+    }
+}
+
+impl std::error::Error for HalfRecovered {}
 
 /// Write 1 to an eventfd, waking any io_uring PollAdd watching it.
 ///
@@ -1572,7 +1652,7 @@ impl ublk_core::zc::ZcTarget for GlidefsZcTarget {
                 let handle = handle.clone();
                 self.runtime.spawn(async move {
                     let mut guard = SubmitGuard::new(tag, handle);
-                    let res = run_mutating("ublk-zc-write-zeroes", &handler, || {
+                    let res = run_mutating("ublk-zc-write-zeroes", || {
                         handler.write_zeroes(offset, length, fua)
                     })
                     .await;
@@ -2503,18 +2583,11 @@ async fn io_task_user_copy(
     }
 }
 
-/// Run a mutating ublk handler call with panic isolation.
+/// Run a mutating ublk handler call with panic isolation: a panic answers `-EIO` and leaves the queue running. The export is marked
+/// degraded by the handler entry the panic unwound through (`BlockHandler::entered`), as on every transport.
 ///
-/// Mirrors the NBD-side `run_mutating_request` contract: a panic in
-/// `BlockHandler::write/trim/write_zeroes/flush` would otherwise leave
-/// `WriteCache` state poisoned (set_present called before pwrite + WAL
-/// append). Catching the panic here, marking the export degraded, and
-/// returning -EIO ensures peer ublk queues (or a re-attached device after
-/// next-daemon recovery) can't observe the poisoned state — every
-/// subsequent op short-circuits via `BlockHandler::check_not_degraded`.
-///
-/// `name` is the static op label used in logs/metrics (e.g. "ublk-write").
-async fn run_mutating<F, Fut>(name: &'static str, handler: &BlockHandler, op: F) -> i32
+/// `name` is the static op label used in logs (e.g. "ublk-write").
+async fn run_mutating<F, Fut>(name: &'static str, op: F) -> i32
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), crate::block::error::CommandError>>,
@@ -2531,7 +2604,6 @@ where
                 "ublk mutating handler panicked: {}",
                 task::panic_message(payload.as_ref()),
             );
-            handler.mark_degraded(name);
             -libc::EIO
         }
     }
@@ -2539,7 +2611,7 @@ where
 
 /// Synchronous variant for `BlockHandler::flush`. Same contract; uses
 /// `std::panic::catch_unwind` instead of the async `.catch_unwind()`.
-fn run_mutating_sync<F>(name: &'static str, handler: &BlockHandler, op: F) -> i32
+fn run_mutating_sync<F>(name: &'static str, op: F) -> i32
 where
     F: FnOnce() -> Result<(), crate::block::error::CommandError>,
 {
@@ -2554,7 +2626,6 @@ where
                 "ublk mutating handler panicked: {}",
                 task::panic_message(payload.as_ref()),
             );
-            handler.mark_degraded(name);
             -libc::EIO
         }
     }
@@ -2572,12 +2643,12 @@ async fn dispatch_cold(
     handler: &BlockHandler,
 ) -> i32 {
     match op {
-        sys::UBLK_IO_OP_FLUSH => run_mutating_sync("ublk-flush", handler, || handler.flush()),
+        sys::UBLK_IO_OP_FLUSH => run_mutating_sync("ublk-flush", || handler.flush()),
         sys::UBLK_IO_OP_DISCARD => {
-            run_mutating("ublk-trim", handler, || handler.trim(offset, length, fua)).await
+            run_mutating("ublk-trim", || handler.trim(offset, length, fua)).await
         }
         sys::UBLK_IO_OP_WRITE_ZEROES => {
-            run_mutating("ublk-write-zeroes", handler, || {
+            run_mutating("ublk-write-zeroes", || {
                 handler.write_zeroes(offset, length, fua)
             })
             .await
@@ -2613,9 +2684,9 @@ async fn handle_io(
             debug_assert_eq!(buf.len(), length as usize, "write buf/length mismatch");
             // Run through the panic-isolating wrapper so a write_cache
             // panic marks the export degraded instead of poisoning peer
-            // queues (parallel to NBD's run_mutating_request).
+            // queues (as NBD closes its connection).
             let result =
-                run_mutating("ublk-write", handler, || handler.write(offset, buf, fua)).await;
+                run_mutating("ublk-write", || handler.write(offset, buf, fua)).await;
             if result == 0 {
                 i32::try_from(length).unwrap_or(-libc::EIO)
             } else {
@@ -2834,51 +2905,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_mutating_catches_panic_and_marks_degraded() {
-        // Exercises the wrapper directly with an injected panic — verifies
-        // that a panic in a mutating ublk op (a) doesn't escape, (b) returns
-        // -EIO so the kernel sees a clean error, and (c) marks the export
-        // degraded so peer queues short-circuit on the next op.
-        let (handler, _dir) = make_handler(false).await;
-        assert!(!handler.is_degraded());
-
-        let result = run_mutating("ublk-test-panic", &handler, || async {
-            panic!("simulated ublk handler panic");
-            #[allow(unreachable_code)]
-            Ok(())
-        })
-        .await;
-
-        assert_eq!(result, -libc::EIO);
-        assert!(handler.is_degraded(), "panic must mark export degraded");
-
-        // Next mutating op short-circuits via check_not_degraded inside
-        // BlockHandler — confirms the protection actually fires for ublk
-        // requests, not just NBD.
-        let mut buf = vec![0x42u8; BLOCK_SIZE];
-        let next = handle_io(
-            ublk_core::sys::UBLK_IO_OP_WRITE,
-            0,
-            BLOCK_SIZE as u32,
-            false,
-            &mut buf,
-            &handler,
-        )
-        .await;
-        assert_eq!(next, -libc::EIO);
-    }
-
-    #[tokio::test]
-    async fn run_mutating_sync_catches_panic_and_marks_degraded() {
-        let (handler, _dir) = make_handler(false).await;
-        assert!(!handler.is_degraded());
-
-        let result = run_mutating_sync("ublk-test-panic-sync", &handler, || {
-            panic!("simulated sync flush panic");
-        });
-
-        assert_eq!(result, -libc::EIO);
-        assert!(handler.is_degraded());
+    async fn a_panic_in_a_ublk_op_answers_eio_and_the_export_refuses_the_next() {
+        for op in [ublk_core::sys::UBLK_IO_OP_WRITE, ublk_core::sys::UBLK_IO_OP_FLUSH, ublk_core::sys::UBLK_IO_OP_DISCARD] {
+            let (handler, _dir) = make_handler(false).await;
+            handler.panic_in_next_entry();
+            let mut buf = vec![0x42u8; BLOCK_SIZE];
+            assert_eq!(handle_io(op, 0, BLOCK_SIZE as u32, false, &mut buf, &handler).await, -libc::EIO, "op {op}");
+            assert!(handler.is_degraded(), "op {op}: the panic must mark the export degraded");
+            let next = handle_io(ublk_core::sys::UBLK_IO_OP_READ, 0, BLOCK_SIZE as u32, false, &mut buf, &handler).await;
+            assert_eq!(next, -libc::EIO, "op {op}: a degraded export answers no read");
+        }
     }
 
     #[tokio::test]
