@@ -1,0 +1,172 @@
+//! Each fault does what it says, seen where the rules see it: in the history of a hand-written plan.
+//!
+//! Lanes race, so a plan orders them by its gaps: virtual time, far longer than a healthy step takes.
+use serde_json::{Value, json};
+use std::process::Command;
+
+const PAGES: u32 = 4;
+
+/// The history of `steps` under `seed`: the events, and the bytes that said them.
+fn history(name: &str, seed: u64, steps: &[Value]) -> (Vec<Value>, Vec<u8>) {
+    let steps: Vec<Value> = steps.iter().zip(1..).map(|(s, id)| json!({"id": id, "gap_ms": s[0], "act": s[1]})).collect();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let file = dir.join(format!("{name}-{seed}.json"));
+    std::fs::write(&file, json!({"seed": seed, "nodes": 1, "steps": steps}).to_string()).expect("a plan file");
+    let out = Command::new(env!("CARGO_BIN_EXE_glidefs-sim"))
+        .args(["replay", file.to_str().expect("a name"), "--events"])
+        .current_dir(dir)
+        .output()
+        .expect("the simulator runs");
+    let events: Vec<Value> = String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).expect("an event")).collect();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(events.iter().any(|e| e["what"] == "Settled"), "{name}: the story did not end: {said}");
+    (events, out.stdout)
+}
+
+fn create() -> Value {
+    json!([0, {"Control": [0, {"Create": {"on": 0}}]}])
+}
+fn write(gap: u32) -> Value {
+    json!([gap, {"Guest": [0, {"Write": {"page": 0, "pages": PAGES, "fua": false, "fill": "Own"}}]}])
+}
+fn flush(gap: u32) -> Value {
+    json!([gap, {"Guest": [0, "Flush"]}])
+}
+fn read(gap: u32) -> Value {
+    json!([gap, {"Guest": [0, {"Read": {"page": 0, "pages": PAGES}}]}])
+}
+fn chaos(gap: u32, fault: Value) -> Value {
+    json!([gap, {"Chaos": fault}])
+}
+
+/// The answer to step `step`'s call, and when it came.
+fn answer(events: &[Value], step: u64) -> Option<(&Value, &Value)> {
+    events.iter().find(|e| e["what"]["Answer"]["step"] == step).map(|e| (&e["what"]["Answer"]["answer"], &e["at"]))
+}
+
+fn sent(events: &[Value], step: u64) -> Option<&Value> {
+    events.iter().find(|e| e["what"]["Io"]["step"] == step).map(|e| &e["at"])
+}
+
+fn seconds(at: &Value) -> f64 {
+    at["secs"].as_f64().expect("seconds") + at["nanos"].as_f64().expect("nanoseconds") / 1e9
+}
+
+fn written(step: u64) -> Value {
+    json!({"Pages": vec![json!({"Written": step}); PAGES as usize]})
+}
+
+fn downs(events: &[Value]) -> Vec<&str> {
+    events.iter().filter_map(|e| e["what"]["Down"]["disk"].as_str()).collect()
+}
+
+fn boots(events: &[Value]) -> Vec<u64> {
+    events.iter().filter_map(|e| e["what"]["Up"]["boot"].as_u64()).collect()
+}
+
+/// A crash of `kind` after a flush, then a read.
+fn crash_after_flush(kind: &str) -> Vec<Value> {
+    let fault = json!({kind: {"node": 0, "down_ms": 1000}});
+    history(kind, 1, &[create(), write(10_000), flush(10), read(40_000), chaos(20_000, fault)]).0
+}
+
+#[test]
+fn a_killed_node_restarts_on_its_disk_and_serves_what_was_flushed() {
+    let h = crash_after_flush("Kill");
+    assert_eq!((downs(&h), boots(&h)), (vec!["Whole"], vec![1, 2]));
+    assert_eq!(answer(&h, 4).expect("a read").0, &written(2));
+}
+
+#[test]
+fn a_power_loss_keeps_what_was_flushed() {
+    let h = crash_after_flush("PowerLoss");
+    assert_eq!((downs(&h), boots(&h)), (vec!["SyncedAtLeast"], vec![1, 2]));
+    assert_eq!(answer(&h, 4).expect("a read").0, &written(2));
+}
+
+#[test]
+fn a_lost_disk_takes_the_volume_with_it() {
+    let h = crash_after_flush("LoseDisk");
+    assert_eq!((downs(&h), boots(&h)), (vec!["Nothing"], vec![1, 2]));
+    assert_eq!(answer(&h, 4), None, "the new machine knows no volume, so there is no device to read");
+}
+
+#[test]
+fn a_stalled_node_answers_when_it_goes_on() {
+    let stall = json!({"Stall": {"node": 0, "for_ms": 30_000}});
+    let (h, _) = history("stall", 1, &[create(), write(10_000), read(11_000), chaos(20_000, stall)]);
+    let (got, at) = answer(&h, 3).expect("an answer, late");
+    assert_eq!(got, &written(2));
+    assert!(seconds(at) - seconds(sent(&h, 3).expect("sent")) > 8.0);
+}
+
+#[test]
+fn a_guest_call_into_a_node_that_dies_ends_without_an_answer() {
+    // The read is sent into a stalled node, which dies before it goes on: a kill during a stall.
+    let stall = json!({"Stall": {"node": 0, "for_ms": 30_000}});
+    let kill = json!({"Kill": {"node": 0, "down_ms": 1000}});
+    let (h, _) = history("died", 1, &[create(), write(10_000), read(11_000), chaos(20_000, stall), chaos(5000, kill)]);
+    assert!(sent(&h, 3).is_some() && answer(&h, 3).is_none());
+    assert_eq!(boots(&h), vec![1, 2]);
+}
+
+#[test]
+fn a_full_disk_refuses_writes_until_it_is_freed() {
+    let full = json!({"DiskFull": {"node": 0, "for_ms": 30_000}});
+    let (h, _) = history("full", 1, &[create(), write(20_000), write(30_000), chaos(10_000, full)]);
+    assert!(answer(&h, 2).expect("an answer").0["IoError"].is_string(), "{h:?}");
+    assert_eq!(answer(&h, 3).expect("an answer").0, "Ok");
+}
+
+#[test]
+fn a_failed_sync_fails_the_flush() {
+    let fail = json!({"FailSyncs": {"node": 0, "n": 1}});
+    let (h, _) = history("sync", 1, &[create(), write(10_000), flush(20_000), chaos(20_000, fail)]);
+    assert!(answer(&h, 3).expect("an answer").0["IoError"].is_string(), "{h:?}");
+}
+
+#[test]
+fn a_cut_link_fails_the_create_that_needs_it() {
+    let cut = json!({"Link": {"node": 0, "what": "Down", "for_ms": 200_000}});
+    let (h, _) = history("cut", 1, &[json!([10_000, {"Control": [0, {"Create": {"on": 0}}]}]), chaos(0, cut)]);
+    assert_ne!(answer(&h, 1).expect("an answer").0, "Ok");
+}
+
+/// Every fault at once on a busy volume, over 500 seeds, each run twice.
+#[test]
+fn every_fault_repeats() {
+    let link = |what: Value| json!({"Link": {"node": 0, "what": what, "for_ms": 2000}});
+    let faults = [
+        json!({"Stall": {"node": 0, "for_ms": 3000}}),
+        json!({"Kill": {"node": 0, "down_ms": 500}}),
+        json!({"PowerLoss": {"node": 0, "down_ms": 500}}),
+        json!({"DiskFull": {"node": 0, "for_ms": 1000}}),
+        json!({"FailSyncs": {"node": 0, "n": 2}}),
+        json!({"ClockSkew": {"node": 0, "ms": -60_000}}),
+        json!({"Handoff": {"node": 0}}),
+        link(json!({"Errors": {"one_in": 2}})),
+        link(json!({"LostReplies": {"one_in": 2}})),
+        link(json!({"Slow": {"ms": 500}})),
+        link(json!("Down")),
+        json!({"LoseDisk": {"node": 0, "down_ms": 500}}),
+    ];
+    let mut steps = vec![create()];
+    for _ in 0..faults.len() {
+        steps.extend([write(400), flush(100), read(400)]);
+    }
+    steps.extend(faults.into_iter().map(|f| chaos(1500, f)));
+    let next = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            s.spawn(|| {
+                loop {
+                    let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if seed >= 500 {
+                        break;
+                    }
+                    assert_eq!(history("every", seed, &steps).1, history("every", seed, &steps).1, "seed {seed}");
+                }
+            });
+        }
+    });
+}

@@ -16,6 +16,7 @@ pub mod handoff;
 
 #[cfg(feature = "test-utils")]
 pub mod cli;
+pub mod fsck;
 pub mod head;
 pub mod metastore;
 pub mod parse_object_store;

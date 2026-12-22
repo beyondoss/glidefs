@@ -5,7 +5,7 @@
 //! `AlreadyExists` (412 on `If-None-Match`, or a create-only 409: a delete won the race), `Precondition` (412 on `If-Match`) and `NotFound`
 //! are replies; anything else (a transport error, a timeout, a 5xx, a 503 SlowDown) is [`Failure::Ambiguous`], whatever `object_store`'s own
 //! retries did before it (C10).
-use super::{Cas, Created, Failure, MetaStore, OBJECT_MAX_VALUE_BYTES, Result, Versioned, ambiguous, check_value, parse_key, parse_prefix};
+use super::{Cas, Created, Failure, MetaStore, OBJECT_MAX_VALUE_BYTES, Result, Versioned, ambiguous, check_value, head_write_timeout, parse_key, parse_prefix};
 use crate::parse_object_store::{S3Delete, SharedHttp, parse_url_opts_retry_on, s3_conditional_delete_on};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -45,16 +45,8 @@ impl CreateOnlyMultipart for S3Delete {
     }
 }
 
-/// The request bound of a head write (create, put-if, delete-if), seconds. A head write is one small object: past this it is ambiguous (the caller re-reads).
-pub const HEAD_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The request bound a head write runs under, whatever the configured bound is.
-pub fn head_write_timeout(configured: Option<Duration>) -> Option<Duration> {
-    if cfg!(feature = "mut_head_write_unbounded") { configured } else { Some(HEAD_WRITE_TIMEOUT) }
-}
-
 pub struct ObjectMetaStore {
-    /// The head WRITES: one attempt, a 10 s request bound ([`HEAD_WRITE_TIMEOUT`]). A write that stalls past it is ambiguous, never retried here.
+    /// The head WRITES: one attempt, a 10 s request bound ([`HEAD_WRITE_TIMEOUT`](super::HEAD_WRITE_TIMEOUT)). A write that stalls past it is ambiguous, never retried here.
     store: Arc<dyn ObjectStore>,
     /// The head READS (get, head, list): the default retry policy. A read repeats safely; only a write must not.
     reader: Arc<dyn ObjectStore>,

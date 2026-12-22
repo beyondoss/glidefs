@@ -16,6 +16,7 @@ mod crash_under_load;
 mod data_safety;
 mod flush_ordering;
 mod failure_injection;
+mod fsck;
 mod flush_safety;
 mod fork_recovery;
 mod gc;

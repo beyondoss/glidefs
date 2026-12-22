@@ -1,6 +1,12 @@
 //! The promises. A rule sees the history, event by event, and nothing else, so it cannot excuse what it was not told.
+mod content;
+mod copies;
 mod data;
+mod ownership;
 mod progress;
+mod storage;
+#[cfg(test)]
+mod tests;
 
 use crate::history::Event;
 use serde::{Deserialize, Serialize};
@@ -31,7 +37,7 @@ pub trait Rule {
 }
 
 pub fn rules() -> Vec<Box<dyn Rule>> {
-    vec![Box::new(data::Data::default())]
+    vec![Box::new(data::Data::default()), Box::new(storage::Storage)]
 }
 
 /// The first broken promise, with every rule over the whole history.

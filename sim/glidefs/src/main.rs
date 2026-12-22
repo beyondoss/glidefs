@@ -10,7 +10,7 @@ mod world;
 use check::Violation;
 use clap::{Args, Parser, Subcommand};
 use history::{Answer, Boot, DiskLeft, Event, Page, What};
-use plan::{Act, Control, Fault, Io, LinkFault, NodeId, Plan, Source, StepId, Vol};
+use plan::{Act, Control, Fault, Fill, Io, LinkFault, NodeId, Plan, Source, Stale, StepId, Store, Vol};
 use runner::{Msg, Outcome, Runner};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -273,7 +273,14 @@ fn pages(page: u32, pages: u32) -> String {
 
 fn io_text(step: StepId, io: Io) -> String {
     match io {
-        Io::Write { page, pages: n, fua } => format!("write {} [w{step}]{}", pages(page, n), if fua { " fua" } else { "" }),
+        Io::Write { page, pages: n, fua, fill } => {
+            let what = match fill {
+                Fill::Own => format!("w{step}"),
+                Fill::Noise => format!("w{step} noise"),
+                Fill::Like(other) => format!("w{other} again"),
+            };
+            format!("write {} [{what}]{}", pages(page, n), if fua { " fua" } else { "" })
+        }
         Io::Zero { page, pages: n, trim } => format!("{} {}", if trim { "trim" } else { "write zeroes" }, pages(page, n)),
         Io::Read { page, pages: n } => format!("read {}", pages(page, n)),
         Io::Flush => "flush".into(),
@@ -310,22 +317,31 @@ fn party(node: NodeId, nodes: NodeId) -> String {
 
 fn fault_text(fault: Fault, nodes: NodeId) -> String {
     match fault {
-        Fault::Kill { node, down_ms } => format!("kill node{node}, down {down_ms} ms"),
+        Fault::Kill { node, down_ms } => format!("kill {}, down {down_ms} ms", party(node, nodes)),
         Fault::PowerLoss { node, down_ms } => format!("power loss on node{node}, down {down_ms} ms"),
         Fault::LoseDisk { node, down_ms } => format!("node{node} is replaced with an empty disk, down {down_ms} ms"),
         Fault::Stall { node, for_ms } => format!("stall node{node} for {for_ms} ms"),
         Fault::Handoff { node } => format!("hand off to a new daemon on node{node}"),
+        Fault::Stop { node } => format!("SIGTERM to node{node}"),
         Fault::DiskFull { node, for_ms } => format!("disk of node{node} full for {for_ms} ms"),
         Fault::FailSyncs { node, n } => format!("next {n} syncs on node{node} fail"),
+        Fault::FailReads { node, n } => format!("next {n} disk reads on node{node} fail"),
+        Fault::FlipBits { node, n } => format!("{n} bits flip on the disk of node{node}"),
         Fault::ClockSkew { node, ms } => format!("clock of node{node} skewed by {ms} ms"),
-        Fault::Link { node, what, for_ms } => {
+        Fault::Link { node, store, what, for_ms } => {
+            let store = match store {
+                Store::Both => "",
+                Store::Objects => " to the objects",
+                Store::Heads => " to the heads",
+            };
             let what = match what {
                 LinkFault::Down => "down".into(),
                 LinkFault::Errors { one_in } => format!("fails 1 request in {one_in}"),
                 LinkFault::LostReplies { one_in } => format!("loses 1 reply in {one_in}"),
                 LinkFault::Slow { ms } => format!("slow by {ms} ms"),
+                LinkFault::Damaged { one_in } => format!("damages 1 reply in {one_in}"),
             };
-            format!("link of {} {what} for {for_ms} ms", party(node, nodes))
+            format!("link of {}{store} {what} for {for_ms} ms", party(node, nodes))
         }
     }
 }
@@ -419,14 +435,17 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
             What::Skipped { step } => {
                 let (vol, what) = match act(*step) {
                     Some(Act::Guest(v, io)) => (Some(*v), io_text(*step, *io)),
+                    Some(Act::Stale(v, Stale::Io(io))) => (Some(*v), format!("stale {}", io_text(*step, *io))),
+                    Some(Act::Stale(v, op)) => (Some(*v), format!("stale {op:?}").to_lowercase()),
                     Some(Act::Control(v, op)) => (Some(*v), control_text(*op)),
-                    Some(Act::Gc) => (None, "gc".into()),
+                    Some(Act::Gc { .. }) => (None, "gc".into()),
                     Some(Act::Chaos(f)) => (None, fault_text(*f, plan.nodes)),
                     None => (None, String::new()),
                 };
                 line("", vol, Some(*step), format!("skipped, nothing to act on: {what}"))
             }
             What::Fault { step, fault } => line("", None, Some(*step), format!("FAULT {}", fault_text(*fault, plan.nodes))),
+            What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {
                 let disk = match disk {
@@ -437,6 +456,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line(boot(*b), None, None, format!("down; its disk {disk}"))
             }
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),
+            What::Stored { findings, gc_error, .. } => line("gc", None, None, format!("fsck: {} findings {findings:?}, collector error {gc_error:?}", findings.len())),
             What::Settled => line("", None, None, "---- settled: faults healed, nodes up, writers quiet ----".into()),
         };
         let mark = if broke == Some(i) { ">>" } else if l.step.is_some_and(|s| marked.contains(&s)) { "*" } else { "" };
@@ -470,6 +490,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::Setup;
     use history::Token;
 
     #[test]
@@ -478,7 +499,7 @@ mod tests {
         let history: Vec<Event> = [
             What::Control { step: 1, call: 0, vol: 0, on, op: Control::Create { on: 0 }, request: history::Request::Create, token: Token::default() },
             What::Answer { step: 1, call: 0, answer: Answer::Ok },
-            What::Io { step: 2, vol: 0, on, io: Io::Write { page: 12, pages: 3, fua: false } },
+            What::Io { step: 2, vol: 0, on, io: Io::Write { page: 12, pages: 3, fua: false, fill: Fill::Own } },
             What::Answer { step: 2, call: 0, answer: Answer::Ok },
             What::Io { step: 3, vol: 0, on, io: Io::Read { page: 12, pages: 3 } },
             What::Answer { step: 3, call: 0, answer: Answer::Pages(vec![Page::Written(2), Page::Written(2), Page::Zero]) },
@@ -489,12 +510,12 @@ mod tests {
         .collect();
         let violation = check::judge(&history).expect_err("page 14 was written");
         let outcome = Outcome { violation: Some(violation), history, ..Outcome::default() };
-        let told = tell(&Plan { seed: 9, nodes: 1, steps: Vec::new() }, &outcome);
+        let told = tell(&Plan { seed: 9, nodes: 1, setup: Setup::default(), steps: Vec::new() }, &outcome);
         let has = |mark: &str, text: &str| told.lines().any(|l| l.starts_with(mark) && l.ends_with(text));
         assert!(has("* ", "node0#1  vol-0   s3    read 3 pages at 12"), "{told}");
         assert!(has("  ", "node0#1  vol-0   s2    write 3 pages at 12 [w2]") || has("* ", "s2    write 3 pages at 12 [w2]"), "{told}");
         assert!(has(">>", "-> 12-13 w2, 14 zero   (read 3 pages at 12)"), "{told}");
         assert!(has("  ", "-> no answer   (flush)"), "{told}");
-        assert!(told.contains("VIOLATION data/wrong_read: "), "{told}");
+        assert!(told.contains("VIOLATION data/stale_read: "), "{told}");
     }
 }

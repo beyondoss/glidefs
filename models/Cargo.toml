@@ -45,6 +45,8 @@ mut_wal_live_pid = ["glidefs-kernels/mut_wal_live_pid"]
 mut_w2_frozen_never_cuts = ["glidefs-kernels/mut_w2_frozen_never_cuts"]
 mut_h_succ_serves_today = ["glidefs-kernels/mut_h_succ_serves_today"]
 mut_cache_loss_today = ["glidefs-kernels/mut_cache_loss_today"]
+# The fence attach keeps the route's read past the open's own seize (`fence_kernel::keep_first_read`): a wake is refused MarkHeld (`h6_a_wake_attaches_twice_and_is_never_refused`).
+mut_fence_decides_on_stale_read = ["glidefs-kernels/mut_fence_decides_on_stale_read"]
 mut_create_births_no_mark = ["glidefs-kernels/mut_create_births_no_mark"]
 mut_h_succ_releases_uncommitted = ["glidefs-kernels/mut_h_succ_releases_uncommitted"]
 mut_h_succ_commit_never_opens = ["glidefs-kernels/mut_h_succ_commit_never_opens"]

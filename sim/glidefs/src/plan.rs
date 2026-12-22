@@ -17,7 +17,36 @@ pub struct Plan {
     /// Decides the schedule, the latencies and every random byte. The steps are explicit.
     pub seed: u64,
     pub nodes: NodeId,
+    #[serde(default)]
+    pub setup: Setup,
     pub steps: Vec<Step>,
+}
+
+/// How every node is configured, for the whole story.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setup {
+    pub heads: Heads,
+    pub path: GuestPath,
+    /// `flush_threshold`, in blocks. `None`: production's default, which only a long story reaches.
+    pub flush_blocks: Option<u16>,
+}
+
+/// `[metastore] backend`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Heads {
+    #[default]
+    Dynamo,
+    S3,
+}
+
+/// How guest writes reach the cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GuestPath {
+    /// `BlockHandler::write`, as the NBD server calls it.
+    #[default]
+    Handler,
+    /// The steps of the ublk zero-copy device, which writes to the cache file itself (`block/ublk/device.rs`).
+    ZeroCopy,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,6 +62,7 @@ pub struct Step {
 pub enum Lane {
     Guest(Vol),
     Control(Vol),
+    Stale(Vol),
     Gc,
     Chaos,
 }
@@ -41,8 +71,10 @@ pub enum Lane {
 pub enum Act {
     Guest(Vol, Io),
     Control(Vol, Control),
-    /// One collector pass.
-    Gc,
+    /// What the volume's previous holder still does after a takeover: nobody told its guest or its instd.
+    Stale(Vol, Stale),
+    /// One collector pass that spares what is younger than the grace.
+    Gc { grace_ms: u32 },
     Chaos(Fault),
 }
 
@@ -51,7 +83,8 @@ impl Act {
         match self {
             Act::Guest(v, _) => Lane::Guest(*v),
             Act::Control(v, _) => Lane::Control(*v),
-            Act::Gc => Lane::Gc,
+            Act::Stale(v, _) => Lane::Stale(*v),
+            Act::Gc { .. } => Lane::Gc,
             Act::Chaos(_) => Lane::Chaos,
         }
     }
@@ -60,10 +93,30 @@ impl Act {
 /// Guest I/O, in 4 KiB pages, to wherever the volume is attached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Io {
-    Write { page: u32, pages: u32, fua: bool },
+    Write { page: u32, pages: u32, fua: bool, #[serde(default)] fill: Fill },
     Zero { page: u32, pages: u32, trim: bool },
     Read { page: u32, pages: u32 },
     Flush,
+}
+
+/// What a write's pages hold ([`crate::history::fill`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fill {
+    /// Its step's stamp, repeated: compresses to almost nothing.
+    #[default]
+    Own,
+    /// Its step's stamp, then bytes that do not compress.
+    Noise,
+    /// The bytes a write of `Own` by that step would put in the same pages: equal content is stored once.
+    Like(StepId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stale {
+    Io(Io),
+    Drain,
+    Snapshot,
+    Detach,
 }
 
 /// What the control plane does to a volume. `u8` ordinals name the volume's nth snapshot and the nth base.
@@ -105,14 +158,30 @@ pub enum Fault {
     Stall { node: NodeId, for_ms: u32 },
     /// A new daemon takes over from the running one.
     Handoff { node: NodeId },
+    /// `SIGTERM`: the daemon drains and exits, and systemd starts it again.
+    Stop { node: NodeId },
     DiskFull { node: NodeId, for_ms: u32 },
     /// The next `n` syncs fail with EIO.
     FailSyncs { node: NodeId, n: u8 },
+    /// The next `n` file reads fail with EIO.
+    FailReads { node: NodeId, n: u8 },
+    /// One bit flips in each of `n` places of what the disk holds.
+    FlipBits { node: NodeId, n: u8 },
     ClockSkew { node: NodeId, ms: i32 },
-    Link { node: NodeId, what: LinkFault, for_ms: u32 },
+    Link { node: NodeId, #[serde(default)] store: Store, what: LinkFault, for_ms: u32 },
 }
 
-/// What goes wrong between a node (or the collector: `node == Plan::nodes`) and the cloud.
+/// Which requests a link fault hits: S3 and DynamoDB fail apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Store {
+    #[default]
+    Both,
+    /// Layers, packs, manifests: everything but the heads.
+    Objects,
+    Heads,
+}
+
+/// What goes wrong between a node (or the collector: `node == Plan::nodes`, as in `Kill`) and the cloud.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinkFault {
     /// Requests do not arrive.
@@ -121,5 +190,7 @@ pub enum LinkFault {
     Errors { one_in: u8 },
     /// One in `n` lands, and its reply is lost.
     LostReplies { one_in: u8 },
+    /// One reply's body in `n` arrives cut short or with a bit flipped.
+    Damaged { one_in: u8 },
     Slow { ms: u32 },
 }

@@ -158,7 +158,7 @@ impl Seen {
             What::Fault { fault: Fault::Handoff { node }, .. } => {
                 self.handoff.insert(*node);
             }
-            What::Fault { .. } | What::Settled => {}
+            What::Fault { .. } | What::NotSimulated { .. } | What::Settled | What::Stored { .. } => {}
             What::Up(boot) => {
                 if self.handoff.remove(&boot.node) {
                     self.hit("handoff reached a new boot");
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn a_crash_is_counted_by_what_it_cut() {
         let boot = Boot { node: 0, boot: 1 };
-        let w = Io::Write { page: 0, pages: 1, fua: false };
+        let w = Io::Write { page: 0, pages: 1, fua: false, fill: crate::plan::Fill::Own };
         let history: Vec<Event> = [
             What::Io { step: 1, vol: 0, on: boot, io: w },
             What::Answer { step: 1, call: 0, answer: Answer::Ok },
