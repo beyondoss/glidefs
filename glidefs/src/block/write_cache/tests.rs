@@ -6470,3 +6470,31 @@ async fn test_a_takeover_with_no_rotation_boundary_refuses_and_keeps_the_flushin
     assert!(matches!(err, CacheError::RotationBoundaryLost(_)), "{err}");
     assert!(config.flushing_path().exists());
 }
+
+/// A stat that fails (a symlink to itself: ELOOP) is never read as "no such file".
+#[tokio::test]
+async fn test_a_failed_stat_is_not_an_absent_file() {
+    let looped = |path: std::path::PathBuf| {
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
+    };
+    // The `.meta`: no fresh map, and no fresh cache over it.
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    looped(config.metadata_path());
+    assert!(inner::CacheInner::load_metadata(&config).is_err(), "an unreadable .meta is not a fresh map");
+    assert!(WriteCache::<Initializing>::open_fresh_active(config).is_err());
+
+    // The flushing file: no open, no rotation over it, no takeover that says the predecessor finished.
+    let dir = TempDir::new().unwrap();
+    let (cache, p) = lifecycle_cache(dir.path(), 1).await;
+    looped(bottomless_config(dir.path()).flushing_path());
+    assert!(cache.rotate_and_snapshot().is_err(), "rotated over a path it could not stat");
+    assert!(cache.flush_packs(&p.content_store, &p.pack_index_cache, &p.volume_manifest, None).await.is_err());
+    assert!(cache.recover_pending_flush_file().is_err());
+    assert!(std::fs::symlink_metadata(bottomless_config(dir.path()).flushing_path()).unwrap().file_type().is_symlink(), "it was replaced");
+
+    let dir = TempDir::new().unwrap();
+    looped(test_config(dir.path()).flushing_path());
+    assert!(WriteCache::<Initializing>::open(test_config(dir.path())).is_err());
+    assert!(WriteCache::<Initializing>::open_fresh_active(test_config(dir.path())).is_err());
+}

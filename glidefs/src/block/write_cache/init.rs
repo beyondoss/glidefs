@@ -147,7 +147,9 @@ impl WriteCache<Initializing> {
         // A handoff successor opens while its predecessor is alive: no power was lost, so every record marks (its tail replay and the freeze's
         // FLUSH finish the job). Any other open may follow a power loss: only records below a durable marker mark their blocks.
         // The `.meta`'s phases before the WAL marks anything: recovery's copy-or-keep choice reads them (`flushing_file::recopy_verdict`).
-        let meta_phases: std::collections::HashMap<usize, u8> = if config.flushing_path().exists() {
+        // A stat that fails is an error, never "no flushing file": its blocks would be flushed again from a slot that does not hold them.
+        let flushing_exists = config.flushing_path().try_exists()?;
+        let meta_phases: std::collections::HashMap<usize, u8> = if flushing_exists {
             state_map.iter_present().collect()
         } else {
             std::collections::HashMap::new()
@@ -177,8 +179,6 @@ impl WriteCache<Initializing> {
 
         // One decision for the whole recovery (`durability::recover_plan`): refuse a corrupt WAL, copy back and sync before unlinking the
         // flushing file, the sequence counter's start.
-        let flushing_path = config.flushing_path();
-        let flushing_exists = flushing_path.exists();
         let plan = match glidefs_kernels::durability::recover_plan(glidefs_kernels::durability::RecoverFacts {
             flushing_exists,
             passive: in_successor_passive_mode,
@@ -567,8 +567,8 @@ impl WriteCache<Initializing> {
         // The entries the WAL holds (not its length: the file may carry a header), counted by the replay itself; a WAL that cannot be read is
         // a refusal.
         let wal_entries = Wal::replay(&config.wal_path(), 0).map_err(CacheError::Io)?.len() as u64;
-        let flushing = if config.flushing_path().exists() { Presence::Present } else { Presence::Absent };
-        let meta = if !config.metadata_path().exists() {
+        let flushing = if config.flushing_path().try_exists()? { Presence::Present } else { Presence::Absent };
+        let meta = if !config.metadata_path().try_exists()? {
             MetaFact::Absent
         } else {
             match CacheInner::load_metadata(config) {

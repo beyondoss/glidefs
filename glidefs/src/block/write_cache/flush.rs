@@ -1032,11 +1032,13 @@ impl WriteCache<Active> {
             .map(|(idx, _)| idx)
             .collect();
 
-        if syncing_blocks.is_empty() && !flushing_path.exists() {
+        // A stat that fails is an error (the takeover fails), never "the predecessor finished".
+        let flushing_exists = flushing_path.try_exists()?;
+        if syncing_blocks.is_empty() && !flushing_exists {
             return Ok(0);
         }
 
-        if !flushing_path.exists() {
+        if !flushing_exists {
             // The file's absence says nothing by itself: the predecessor either finished its flush (it evicted these blocks and checkpointed
             // the eviction before unlinking: `flushing_file::unlink_verdict`) or gave them back after a failed one (their bytes are in the
             // active file and the `.meta` still lists them). The `.meta` on disk, read now, tells which (`flushing_file::absent_flushing`).
@@ -1545,7 +1547,8 @@ impl WriteCache<Active> {
         // the path, read under the data-file write lock (a flush holds `flush_lock`, and only a rotation makes the file).
         {
             use glidefs_kernels::flushing_file::{Presence, Rotate, rotate_verdict};
-            let held = self.inner.flushing_file.lock().is_some() || flushing_path.exists();
+            // A stat that fails is an error, never "absent": the rename below would replace a flushing file that is there.
+            let held = self.inner.flushing_file.lock().is_some() || flushing_path.try_exists()?;
             // A directory change not yet covered by a directory fsync (the unlink of the last flushing file, a rename) is synced before the
             // marker below is rewritten: a crash that loses the unlink would leave the old flushing file beside the new marker (finding F1).
             // The directory fsync runs under the lock (a few ms, only when a change is pending); when it fails the rotation does not run:
@@ -1709,7 +1712,7 @@ impl WriteCache<Active> {
         // indistinguishable from "no dirty blocks existed". The flush scheduler
         // handles this via retry; direct callers of flush_to_s3 must not assume
         // packs_uploaded>0 implies all dirty blocks were flushed.
-        if self.inner.config.flushing_path().exists() {
+        if self.inner.config.flushing_path().try_exists()? {
             // A flushing file on disk is the way back for a block a flush claimed (SYNCING: its bytes are only there) and for an eviction
             // the `.meta` on disk does not yet show. It goes only when the kernel says nothing needs it (`flushing_file::unlink_verdict`):
             // no block is SYNCING and every eviction is in the `.meta`. Rotation would rename the active file over it, so a flush that

@@ -2050,7 +2050,8 @@ impl CacheInner {
         let path = config.metadata_path();
         let num_blocks = config.num_blocks();
 
-        if !path.exists() {
+        // A stat that fails is an error, never "no file": a fresh map would drop every unflushed write.
+        if !path.try_exists()? {
             // No metadata file -- all blocks are NOT_PRESENT
             debug!(path = %path.display(), "no metadata file, starting fresh");
             return Ok((SparseStateMap::new(num_blocks), 0, 0));
