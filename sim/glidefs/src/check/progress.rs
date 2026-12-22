@@ -22,7 +22,7 @@
 //! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
 //! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`) |
-//! | 500 `detaching` | the node may hold a claim on the volume or its source. A node that started with the files of a volume whose purge may have happened withholds it and retries the recovery, and each try claims the name |
+//! | 500 `detaching` | the node may hold a claim on the volume or its source, or another claiming call of the name ran there while this one did. A node that started with the files of a volume whose purge may have happened withholds it and retries the recovery, and each try claims the name |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
 //! | 400, 507, anything else | never: an honest caller sends nothing malformed, and there is no ublk to fill |
@@ -131,6 +131,8 @@ struct Call {
     reopened: bool,
     /// Another step's call that writes the head was pending at some point while this attach was.
     raced: bool,
+    /// Another step's claiming call of the name was pending on its node at some point while this one was.
+    claimed: bool,
     /// A fork sent again after its first try was cut short and its source purged: it still names the source that was there then.
     remade: bool,
 }
@@ -404,8 +406,10 @@ impl Progress {
         self.calls.insert((step, call), c);
         let writes_head = |r: Request| !matches!(r, Request::Get | Request::ListOwned);
         let writers: Vec<(StepId, Vol)> = self.calls.iter().filter(|(_, o)| writes_head(o.request)).map(|(&(step, _), o)| (step, o.vol)).collect();
+        let claimers: Vec<(StepId, Boot, Vol)> = self.calls.iter().filter(|(_, o)| claims(o.request)).map(|(&(step, _), o)| (step, o.on, o.vol)).collect();
         for (&(step, _), o) in &mut self.calls {
             o.raced |= attaches(o.request) && writers.iter().any(|&(other, vol)| other != step && vol == o.vol);
+            o.claimed |= claimers.iter().any(|&(other, on, vol)| other != step && on == o.on && vol == o.vol);
         }
         let resizes = |o: &Call| matches!(o.op, Control::Resize { .. });
         let resizing: Vec<(Boot, Vol)> = self.calls.values().filter(|o| resizes(o)).map(|o| (o.on, o.vol)).collect();
@@ -565,7 +569,7 @@ impl Progress {
         // A start that cannot recover a volume (its head is claimed by a purge) retries it, and each try claims the name.
         let detaching = any(&|vol, s| {
             s.held.contains(&node) || s.purging && s.kept.contains(&node) || self.pending(vol, |o| o.on == c.on && claims(o.request))
-        });
+        }) || c.claimed;
         let resizing = any(&|vol, s| s.resizing.contains(&node) || self.pending(vol, |o| o.on == c.on && matches!(o.op, Control::Resize { .. })));
         let unfinished = any(&|vol, s| {
             // Once all is healed, a create's own retry adopts the head it left.
@@ -731,7 +735,7 @@ impl Rule for Progress {
             }
             What::Control { step, call, vol, on, op, request, token } => {
                 let stale = self.stale.contains(step);
-                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, superseded: false, reopened: false, raced: false, remade: false };
+                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, superseded: false, reopened: false, raced: false, claimed: false, remade: false };
                 self.control(*step, *call, c);
             }
             What::Io { step, vol, on, io } => {
@@ -1330,6 +1334,25 @@ mod tests {
         h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(again));
         h.call(again, 0, DETACH.0, DETACH.1, 1).refused(500, "detaching");
         assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "no purge: the recovery has no reason to fail");
+    }
+
+    #[test]
+    fn a_claim_that_ran_beside_the_call_may_have_refused_it() {
+        let attach = |beside: bool| {
+            let mut h = made();
+            if beside {
+                h.call(N0, 0, DETACH.0, DETACH.1, 1);
+                h.call(N0, 0, attach_on(0).0, Request::Attach, 2);
+                h.push(What::Answer { step: h.step - 1, call: 0, answer: Answer::Ok });
+            } else {
+                h.call(N0, 0, DETACH.0, DETACH.1, 1).ok();
+                h.call(N0, 0, attach_on(0).0, Request::Attach, 2);
+            }
+            h.refused(500, "detaching");
+            h.judge()
+        };
+        assert_eq!(attach(true), None);
+        assert_eq!(attach(false).as_deref(), Some("unexplained_error"), "nothing else claimed the name");
     }
 
     #[test]
