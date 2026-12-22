@@ -31,7 +31,7 @@ impl Node {
                 let heads = link.metastore().await;
                 let config = RouterConfig {
                     object_store: objects,
-                    db_path: "sim".into(),
+                    db_path: super::DB.into(),
                     cache_dir,
                     block_size: 128 * 1024,
                     clean_cache: Arc::new(SimpleBlockCache::new(16 << 20)),

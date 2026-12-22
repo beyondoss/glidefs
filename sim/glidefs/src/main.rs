@@ -434,6 +434,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line(boot(*b), None, None, format!("down; its disk {disk}"))
             }
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),
+            What::Stored { findings, gc_error, .. } => line("gc", None, None, format!("fsck: {} findings {findings:?}, collector error {gc_error:?}", findings.len())),
             What::Settled => line("", None, None, "---- settled: faults healed, nodes up, writers quiet ----".into()),
         };
         let mark = if broke == Some(i) { ">>" } else if l.step.is_some_and(|s| marked.contains(&s)) { "*" } else { "" };

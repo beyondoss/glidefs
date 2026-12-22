@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 pub mod bless;
+pub mod fsck;
 pub mod gc;
 pub mod handoff_cmd;
 pub mod metastore;
@@ -152,6 +153,19 @@ pub enum Commands {
         /// every key under that root's own incarnation and goes on without its names. Repeatable. Asserts the root is unservable.
         #[arg(long)]
         quarantine: Vec<String>,
+    },
+    /// Check that every live name's data is there and intact, and list what nothing needs. Read-only. Exits non-zero on missing, damaged or
+    /// unreadable data.
+    Fsck {
+        /// Config file (storage URL, credentials and `[metastore]`)
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Read every pack and blob and check every hash, not only that they exist and are well formed
+        #[arg(long)]
+        contents: bool,
+        /// Print the findings as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Heads nothing has written to (leaks of a create that landed after its caller gave up): list them, purge one on the version read.
     Orphan {

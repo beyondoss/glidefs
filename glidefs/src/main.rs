@@ -3,6 +3,7 @@ use anyhow::Result;
 
 mod circuit_breaker;
 mod failloud;
+mod fsck;
 mod spawn_gate;
 mod cli;
 mod config;
@@ -172,6 +173,9 @@ async fn async_main() -> Result<()> {
             base_manifest,
         } => {
             cli::push::run_push(manifest, image, s3_prefix, config, base_manifest).await?;
+        }
+        cli::Commands::Fsck { config, contents, json } => {
+            cli::fsck::run_fsck(config, contents, json).await?;
         }
         cli::Commands::Orphan { config, list, purge, pool, ver } => {
             cli::orphan::run_orphan(config, list, purge, pool, ver).await?;
