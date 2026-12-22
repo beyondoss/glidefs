@@ -12,7 +12,8 @@
 //!
 //! * A kernel to make `/dev/nbdN`. A PUT takes the default transport, `nbd`; netlink refuses (the simulator runs unprivileged), and production
 //!   carries on without the device (`block/api.rs:880`). It then writes no `nbd_devices.json`, which is how a restart knows its volumes
-//!   (`block/router.rs:2234`), so [`Devices`] writes it where the daemon would.
+//!   (`block/router.rs:2234`), so [`Devices`] writes a map. It writes `ublk_devices.json`, which a boot reads too: the NBD server, whose every
+//!   registration fails here, rewrites `nbd_devices.json` from its own empty list on each removal.
 //! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
 //! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
 //! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
@@ -229,7 +230,7 @@ impl Daemon {
     }
 }
 
-/// The kernel's NBD devices, as far as the daemon's disk remembers them.
+/// The guests' devices, as far as the daemon's disk remembers them.
 struct Devices {
     map: PathBuf,
     /// The exports this process has a device for, and its index.
@@ -238,8 +239,9 @@ struct Devices {
 
 impl Devices {
     /// Register what is served and has no device, one at a time, and forget what is served no more, writing the map after each change as the
-    /// device server does (`block/nbd/mod.rs:420`).
-    async fn sync(&self, router: &ExportRouter) {
+    /// device server does (`block/nbd/mod.rs:420`). A stop removes no device (`router.rs`, `shutdown`), so once it has begun the map stands:
+    /// `stopping` is asked after the listing, which a stop may have emptied.
+    async fn sync(&self, router: &ExportRouter, stopping: impl Fn() -> bool) {
         let mut held = self.held.lock().await;
         let mut served: Vec<String> = router
             .list_exports()
@@ -249,6 +251,9 @@ impl Devices {
             .filter(|e| e.transport == "nbd")
             .map(|e| e.name)
             .collect();
+        if stopping() {
+            return;
+        }
         served.sort();
         let gone: Vec<String> = held.keys().filter(|n| !served.contains(n)).cloned().collect();
         for name in gone {
@@ -622,8 +627,8 @@ impl Node {
             }
         });
         // A device for every export that serves.
-        let devices = Devices { map: self.dir.join("nbd_devices.json"), held: Default::default() };
-        devices.sync(&router).await;
+        let devices = Devices { map: self.dir.join("ublk_devices.json"), held: Default::default() };
+        devices.sync(&router, || false).await;
         Arc::new(Daemon { router, devices, handoff: Default::default(), held: Mutex::default() })
     }
 
@@ -703,7 +708,7 @@ impl Node {
             let status = response.status().as_u16();
             let body = response.into_body().collect().await.ok()?.to_bytes();
             if changes {
-                d.devices.sync(&d.router).await;
+                d.devices.sync(&d.router, || d.held.lock().expect("no thread dies holding the devices").is_some()).await;
             }
             Some((status, String::from_utf8_lossy(&body).into_owned()))
         });
