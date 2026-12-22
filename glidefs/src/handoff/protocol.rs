@@ -128,11 +128,11 @@ pub enum AbortReason {
     VersionMismatch { ours: u32, theirs: u32 },
     /// No common cutover strategy in negotiated capabilities.
     NoCommonStrategy,
-    /// The successor could not warm some export the predecessor lists (its
-    /// head is missing or unreadable in S3). Exports created or
+    /// The successor could not adopt some export the predecessor lists: each
+    /// entry is `name: cause` ([`AbortReason::export_mismatch`]). Exports created or
     /// removed during the successor's warm-up are not a mismatch: the
     /// successor reconciles them (see `HandoffCoordinator::adopt_snapshot`).
-    ExportMismatch { missing: Vec<String> },
+    ExportMismatch { refused: Vec<String> },
     /// Successor failed to warm up (foyer open, WAL replay, etc.).
     WarmingFailed { detail: String },
     /// Predecessor failed to freeze (in-flight writes blocked, WAL fsync
@@ -140,6 +140,23 @@ pub enum AbortReason {
     FreezeFailed { detail: String },
     /// Generic catch-all; populated with a human-readable string.
     Other(String),
+}
+
+/// Bounds of an [`AbortReason::ExportMismatch`].
+const MISMATCH_NAMED: usize = 16;
+const MISMATCH_ENTRY_CHARS: usize = 300;
+
+impl AbortReason {
+    /// [`Self::ExportMismatch`] for `refused` (name, cause), cut to fit one `RECV_BUF_BYTES` datagram: the first
+    /// [`MISMATCH_NAMED`] exports, each entry at most [`MISMATCH_ENTRY_CHARS`] characters, then how many more.
+    pub fn export_mismatch(refused: &[(String, String)]) -> Self {
+        let mut named: Vec<String> =
+            refused.iter().take(MISMATCH_NAMED).map(|(name, cause)| format!("{name}: {cause}").chars().take(MISMATCH_ENTRY_CHARS).collect()).collect();
+        if refused.len() > MISMATCH_NAMED {
+            named.push(format!("and {} more", refused.len() - MISMATCH_NAMED));
+        }
+        Self::ExportMismatch { refused: named }
+    }
 }
 
 /// Wire messages. SEQPACKET-framed. Each is a single bincode payload.
@@ -325,5 +342,16 @@ mod tests {
         let r = a.intersect(b);
         assert!(r.crh);
         assert!(!r.piod);
+    }
+
+    /// A mismatch of every export of a full node, each with a long cause, still fits one datagram and names the first and the count.
+    #[test]
+    fn an_export_mismatch_of_every_export_fits_one_message() {
+        let refused: Vec<(String, String)> = (0..1000).map(|i| (format!("vol-{i}"), "é".repeat(1000))).collect();
+        let msg = HandoffMessage::Abort(AbortReason::export_mismatch(&refused));
+        assert!(bincode::serialize(&msg).unwrap().len() < 64 * 1024, "the receive buffer");
+        let HandoffMessage::Abort(AbortReason::ExportMismatch { refused }) = msg else { unreachable!() };
+        assert!(refused[0].starts_with("vol-0: "));
+        assert_eq!(refused.last().unwrap(), "and 984 more");
     }
 }

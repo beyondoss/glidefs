@@ -42,7 +42,7 @@
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
 //! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
-//! | damage: the same, and `cache_lost`, for a volume ever sent to that disk (and its forks) | `FlipBits` | the disk replaced, never otherwise |
+//! | damage: the same, and `cache_lost`, for a volume with a file hit (all sent there, if the node's) and its forks | `Rotted` | the disk replaced |
 //! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
 //! | a claim is left (`detaching`, guest EIO) | a claiming call that answered 500, or nothing in time | an Ok claiming call on that node; its `Down` |
 //! | a resize still runs (`resizing`, guest EIO) | a resize not answered in time | the same, or `Settled` |
@@ -254,13 +254,22 @@ impl Progress {
             Fault::Handoff { node } | Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
             Fault::FailSyncs { node, .. } => return self.failing.entry(node).or_default().push((at, Duration::MAX)),
             Fault::FailReads { node, .. } => return self.unreadable.entry(node).or_default().push((at, at + READS_FAIL + RECOVERY)),
-            Fault::FlipBits { node, .. } => {
-                let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&node));
-                return self.damaged.extend(there.map(|(&vol, _)| (node, vol)));
-            }
-            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } => return,
+            Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } | Fault::FlipBits { .. } => return,
         };
         self.sick.entry(node).or_default().push((at, at + lasts));
+    }
+
+    /// A flipped bit in a file of `vol`, or in one of the node's own, which every volume sent there depends on.
+    fn rotted(&mut self, node: NodeId, vol: Option<Vol>) {
+        match vol {
+            Some(vol) => {
+                self.damaged.insert((node, vol));
+            }
+            None => {
+                let there = self.vols.iter().filter(|(_, v)| v.sent.contains_key(&node));
+                self.damaged.extend(there.map(|(&vol, _)| (node, vol)));
+            }
+        }
     }
 
     /// No sync is left to fail of those asked for before `before`.
@@ -674,6 +683,7 @@ impl Rule for Progress {
                 self.stale.insert(*step);
             }
             What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
+            What::Rotted { node, vol, .. } => self.rotted(*node, *vol),
         }
         Ok(())
     }
@@ -852,7 +862,7 @@ mod tests {
     fn damage_excuses_what_was_on_the_disk_until_the_disk_is_replaced() {
         let flipped = || {
             let mut h = made();
-            h.fault(Fault::FlipBits { node: 0, n: 1 }).wait(3600);
+            h.push(What::Rotted { node: 0, file: "vol-0.meta".into(), vol: Some(0), page: None }).wait(3600);
             h
         };
         let eio = || Answer::IoError("Io".into());
@@ -866,6 +876,15 @@ mod tests {
         let mut h = flipped();
         h.call(N0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, Request::Create, 1).refused(500, "unnamed");
         assert_eq!(h.judge(), None, "a fork reads the damaged files");
+        let beside = |file: &str, vol| {
+            let mut h = made();
+            h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).ok();
+            h.push(What::Rotted { node: 0, file: file.into(), vol, page: None }).wait(3600);
+            h.io(N0, W, eio());
+            h.judge()
+        };
+        assert_eq!(beside("vol-1.meta", Some(1)).as_deref(), Some("unexplained_error"), "another volume's file");
+        assert_eq!(beside(".node-holder", None), None, "a file of the node's own");
         let mut h = flipped();
         h.push(What::Down { boot: N0, disk: DiskLeft::Nothing }).io(N0, W, eio());
         assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "a new disk");

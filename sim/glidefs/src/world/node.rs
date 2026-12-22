@@ -30,7 +30,7 @@ use futures::stream::{self, StreamExt};
 use glidefs::block::api::handle_request_for_test;
 use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
-use glidefs::block::write_cache::set_successor_passive;
+use glidefs::block::write_cache::{WriteCacheConfig, set_successor_passive};
 use glidefs::handoff::predecessor::{HandoffOutcome, Successor, run_predecessor_on};
 use glidefs::handoff::successor::run_successor_on;
 use glidefs::handoff::{HandoffCoordinator, HandoffTimeouts};
@@ -42,7 +42,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -481,7 +481,22 @@ impl Node {
     }
 
     pub fn flip_bits(&self, n: u32) {
-        self.disk.flip_bits(n);
+        for (path, at) in self.disk.flip_bits(n) {
+            self.history.push(self.rotted(&path, at));
+        }
+    }
+
+    /// What a flip of byte `at` of `path` hit, by GlideFS's own naming: a volume's files are `{name}.{kind}`, and its data is in the two that
+    /// [`WriteCacheConfig`] says, at the volume's own offsets (`write_cache/read.rs`).
+    fn rotted(&self, path: &Path, at: u64) -> What {
+        let file = path.strip_prefix(&self.dir).expect("a file of this disk").to_string_lossy().into_owned();
+        let vol: Option<Vol> = file.split_once('.').and_then(|(stem, _)| stem.strip_prefix("vol-")?.parse().ok());
+        let data = vol.is_some_and(|v| {
+            let config = WriteCacheConfig { cache_dir: self.dir.clone(), device_name: name(v), device_size: 0, block_size: 0 };
+            path == config.data_path() || path == config.flushing_path()
+        });
+        let page = data.then(|| u32::try_from(at / PAGE as u64).expect("a page of a volume"));
+        What::Rotted { node: self.id, file, vol, page }
     }
 
     pub fn skew_clock(&self, ms: i32) {

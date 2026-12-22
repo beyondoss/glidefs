@@ -451,3 +451,25 @@ fn every_fault_repeats() {
         }
     });
 }
+
+/// Each flip says what it hit: a page only in a volume's two data files.
+#[test]
+fn a_flipped_bit_names_the_file_it_hit() {
+    let flip = json!({"FlipBits": {"node": 0, "n": 64}});
+    let steps = [create(), write(10_000), flush(10), chaos(12_000, flip)];
+    let mut pages = 0;
+    let mut others = 0;
+    for seed in 0..5 {
+        let (h, _) = history("rotted", seed, &steps);
+        for hit in h.iter().map(|e| &e["what"]["Rotted"]).filter(|r| !r.is_null()) {
+            let file = hit["file"].as_str().expect("a file");
+            let data = file == "vol-0.cache" || file == "vol-0.flushing";
+            assert_eq!(!hit["page"].is_null(), data, "{hit}");
+            assert_eq!(hit["vol"] == 0, file.starts_with("vol-0."), "{hit}");
+            assert!(hit["page"].as_u64().is_none_or(|p| p < u64::from(PAGES)), "{hit}");
+            pages += usize::from(data);
+            others += usize::from(!data);
+        }
+    }
+    assert!(pages > 0 && others > 0, "{pages} flips in data, {others} elsewhere");
+}
