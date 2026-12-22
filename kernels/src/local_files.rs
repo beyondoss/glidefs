@@ -322,9 +322,9 @@ pub proof fn lemma_a_fair_absent_stat_then_probe_runs(waiting: bool, evs: Seq<Se
 } // verus!
 
 /// The extensions of the files an export owns in `cache_dir` as `{name}.{ext}`: the cache, the flushing file, metadata, the WAL and its lockfiles, the WAL's
-/// two rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary, the pool record with its temporary and the attach id (bug 22) with its temporary.
-pub const LOCAL_FILE_EXTS: [&str; 15] = [
-    "cache", "flushing", "meta", "wal", "wal.lock", "wal.handoff.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp", "attach", "attach.tmp",
+/// two rewrite temporaries (`init.rs`, `wal.rs`), the rotation marker, the token with its temporary, the pool record with its temporary, the attach id (bug 22) with its temporary and the boot record.
+pub const LOCAL_FILE_EXTS: [&str; 16] = [
+    "cache", "flushing", "meta", "wal", "wal.lock", "wal.handoff.lock", "wal.tmp", "wal.v2tmp", "rotation", "token", "token.tmp", "pool", "pool.tmp", "attach", "attach.tmp", "boot",
 ];
 
 /// The extensions of the two WAL lockfiles. A purge removes them last, under the WAL's purge lock (`WalPurge::finish`), never as a file of the sweep:

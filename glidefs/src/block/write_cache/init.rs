@@ -1,5 +1,6 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
 use crate::block::local_sync::{LocalSync, SyncOf};
+use glidefs_kernels::durability::{Trust, open_trust};
 use glidefs_kernels::flushing_file::{WalOpen, WalOpenResult, recovered_phase, wal_open_verdict};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -126,7 +127,10 @@ impl WriteCache<Initializing> {
         // Open or create data file for positional I/O (pread/pwrite)
         let data_path = config.data_path();
         let data_file = super::inner::SyncFile::open(&data_path, true, config.device_size)?;
-        let local_sync = LocalSync::new(&config.device_name);
+        let local_sync = LocalSync::new(&config.device_name, config.boot_path());
+        // What happened to the machine since these files were written decides what of them is believed (`durability::open_trust`).
+        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot();
+        let trust = open_trust(in_successor_passive_mode, opened_this_boot, sync_failed_this_boot);
 
         // Load block states (or create fresh)
         let num_blocks = config.num_blocks();
@@ -144,8 +148,8 @@ impl WriteCache<Initializing> {
         // in the active file (even zeros). Safe: already-DIRTY blocks from the
         // metadata are skipped (idempotent state transitions).
         let wal_min_seq = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
-        // A handoff successor opens while its predecessor is alive: no power was lost, so every record marks (its tail replay and the freeze's
-        // FLUSH finish the job). Any other open may follow a power loss: only records below a durable marker mark their blocks.
+        // While the machine has kept running (a restart, or a handoff successor beside its predecessor) the page cache holds every write, so
+        // every record marks. After a power loss only records below a durable marker mark their blocks.
         // The `.meta`'s phases before the WAL marks anything: recovery's copy-or-keep choice reads them (`flushing_file::recopy_verdict`).
         // A stat that fails is an error, never "no flushing file": its blocks would be flushed again from a slot that does not hold them.
         let flushing_exists = config.flushing_path().try_exists()?;
@@ -154,7 +158,7 @@ impl WriteCache<Initializing> {
         } else {
             std::collections::HashMap::new()
         };
-        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, !in_successor_passive_mode) {
+        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly) {
             Ok(replay) => {
                 if !replay.entries.is_empty() {
                     info!(
@@ -183,14 +187,17 @@ impl WriteCache<Initializing> {
             flushing_exists,
             passive: in_successor_passive_mode,
             wal_corrupt: replay.corrupt_records > 0,
+            wal_torn: replay.torn_tails > 0,
+            trust,
             persisted_max_seq,
             wal_max_seq: max_wal_seq_seen,
         }) {
             glidefs_kernels::durability::Recover::Go(plan) => plan,
             glidefs_kernels::durability::Recover::Refuse => {
                 return Err(CacheError::Io(std::io::Error::other(format!(
-                    "WAL has {} record(s) with a bad CRC that are not the tail: refusing to open (an acknowledged write may be lost)",
-                    replay.corrupt_records
+                    "refusing to open (an acknowledged write may be lost): the WAL has {} bad record(s) a completed sync covered and {} it did not; \
+                     trust {trust:?}",
+                    replay.corrupt_records, replay.torn_tails
                 ))));
             }
         };
@@ -377,6 +384,14 @@ impl WriteCache<Initializing> {
         // The write-path models identified this scenario. The zero-block tombstone mechanism ensures S3 data
         // is not silently overwritten with zeros — the tombstone preserves
         // "newest wins" semantics for forks.
+
+        // After the recovery's own syncs: an earlier failure keeps the latch set. A passive successor records nothing until its takeover.
+        local_sync.reopen(trust);
+        if in_successor_passive_mode {
+            local_sync.share();
+        } else {
+            local_sync.record_open()?;
+        }
 
         let inner = Arc::new(CacheInner {
             local_sync,
@@ -617,7 +632,15 @@ impl WriteCache<Initializing> {
             Err(e) => return Err(CacheError::Io(e)),
         }
 
-        let local_sync = LocalSync::new(&config.device_name);
+        // A record an earlier export of this name left is not this volume's.
+        match std::fs::remove_file(config.boot_path()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(CacheError::Io(e)),
+            _ => {}
+        }
+        let local_sync = LocalSync::new(&config.device_name, config.boot_path());
+        if !super::inner::successor_passive() {
+            local_sync.record_open()?;
+        }
         let data_file =
             super::inner::SyncFile::open(&config.data_path(), true, config.device_size)?;
         let num_blocks = config.num_blocks();

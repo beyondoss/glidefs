@@ -34,6 +34,9 @@ impl WriteCache<Recovering> {
             // A warming successor writes no `.meta`: it is the predecessor's until the takeover, and a map loaded before a rotation, stamped
             // with a later sequence, would read a block still in the flushing file as written since (`flushing_file::recopy_verdict`).
             info!(dirty_blocks = dirty_count, "recovery deferred to the handoff takeover");
+        } else if self.inner.local_sync.failed() {
+            // A metadata snapshot claims its blocks' data is durable: the record of the failed sync keeps the WAL instead.
+            info!(dirty_blocks = dirty_count, "recovery complete without a checkpoint: a sync of the local cache failed");
         } else {
             info!(dirty_blocks = dirty_count, "starting recovery");
 
