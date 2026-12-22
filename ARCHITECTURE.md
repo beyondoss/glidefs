@@ -541,7 +541,7 @@ A node **owes** a volume while its directory holds blocks the store may not have
 - **Who asks.** A detach of a name the process does not serve (`take_up`: it opens the export and runs the ordinary teardown before it answers Ok). Boot, and a handoff successor after COMMIT (`take_up_unlisted`): every `.attach` no device map or snapshot names. A create or attach whose pool differs from the record (`own_directory`: the other volume's directory is removed if it owes nothing, else refused). A rollback (refused while the node owes and can open the directory; a directory that cannot be opened keeps the rollback as its way out).
 - **Read-only** is in the record, so it survives a restart; `promote` rewrites it first.
 - **Proven.** `thm_done_only_when_nothing_is_owed`, `thm_what_cannot_be_told_is_never_done`, `thm_a_directory_that_owes_is_never_opened_as_another_volume`, `thm_a_node_that_owes_takes_no_rollback`; liveness `lemma_a_readable_directory_is_never_refused`, `thm_a_take_up_has_work_left_and_its_teardown_ends_it` (under FA-store-answers), `lemma_nothing_owed_reads_no_head`.
-- **Not covered.** A purge does not ask. A withheld export whose lineage is lost is dropped by a detach with its files left. A `GET` of a stranded or closing export answers 404 although the node owes it.
+- **Not covered.** A purge does not ask. A withheld export whose lineage is lost is dropped by a detach with its files left. A `GET` of a stranded or closing export answers as for a detached one, from the head, and does not say the node owes it.
 
 ### ublk Interaction
 
