@@ -21,7 +21,7 @@
 //! | 409 `owner_closed` | an owner's close may have happened |
 //! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
-//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized) |
+//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`) |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
@@ -567,7 +567,11 @@ impl Progress {
             404 if code == "source_not_found" => source_gone || c.remade,
             404 if code == "manifest_missing" => source_gone,
             404 | 410 if code == "lineage_lost" => gone || source_gone,
-            503 if code == "retry_later" => unfinished || c.raced,
+            // A fork cuts its live source, and a head another node has since written refuses the cut's recheck (`CutRefused`).
+            503 if code == "retry_later" => {
+                let taken = |s: &State| s.sent.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
+                unfinished || c.raced || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
+            }
             503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
             500 if code == "resizing" => resizing,
@@ -866,6 +870,20 @@ mod tests {
         };
         assert_eq!(attach(true), None);
         assert_eq!(attach(false).as_deref(), Some("wrong_refusal"), "the head write was over");
+    }
+
+    #[test]
+    fn a_fork_of_a_source_taken_from_the_node_may_be_told_to_retry() {
+        let fork = |taken: bool| {
+            let mut h = made();
+            if taken {
+                h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok();
+            }
+            h.call(N0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, Request::Create, 3).refused(503, "retry_later");
+            h.judge()
+        };
+        assert_eq!(fork(true), None);
+        assert_eq!(fork(false).as_deref(), Some("wrong_refusal"), "nothing wrote the source's head elsewhere");
     }
 
     #[test]
