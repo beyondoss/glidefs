@@ -443,7 +443,7 @@ impl UblkServer {
             return Ok(HashMap::new());
         };
         let path = cache_dir.join(DEVICE_MAP_FILE);
-        let map = device_map::load(&path).map_err(|e| anyhow::anyhow!("{}: unusable and not set aside: {e}", path.display()))?;
+        let map = device_map::load(&path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         for (name, dev_id) in &map {
             tracing::debug!(export = %name, dev_id, "loaded persisted ublk device id");
         }

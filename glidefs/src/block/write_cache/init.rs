@@ -16,6 +16,8 @@ use crate::block::wal::{Wal, WalLease};
 use super::inner::{CacheInner, SyncFile};
 use super::{CacheError, WriteCache, WriteCacheConfig};
 
+const CORRUPT_RECORD: &str = "a WAL record whose checksum does not match, in a file nothing has cut";
+
 fn checked_wal<T>(path: &std::path::Path, opened: std::io::Result<T>) -> Result<T, CacheError> {
     let result = match &opened {
         Ok(_) => WalOpenResult::Opened,
@@ -129,7 +131,7 @@ impl WriteCache<Initializing> {
         let data_file = super::inner::SyncFile::open(&data_path, true, config.device_size)?;
         let local_sync = LocalSync::new(&config.device_name, config.boot_path());
         // What happened to the machine since these files were written decides what of them is believed (`durability::open_trust`).
-        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot();
+        let (opened_this_boot, sync_failed_this_boot) = local_sync.this_boot()?;
         let trust = open_trust(in_successor_passive_mode, opened_this_boot, sync_failed_this_boot);
 
         // Load block states (or create fresh)
@@ -158,23 +160,12 @@ impl WriteCache<Initializing> {
         } else {
             std::collections::HashMap::new()
         };
-        let replay = match Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly) {
-            Ok(replay) => {
-                if !replay.entries.is_empty() {
-                    info!(
-                        entries = replay.entries.len(),
-                        min_seq = wal_min_seq + 1,
-                        "replaying WAL entries"
-                    );
-                }
-                replay
-            }
-            Err(e) => {
-                return Err(CacheError::Io(std::io::Error::other(
-                    format!("WAL replay failed, refusing to open cache: {e}"),
-                )));
-            }
-        };
+        // With no power lost and no predecessor appending, no write of the WAL was cut: a complete bad record is damage.
+        let whole = !in_successor_passive_mode && trust == Trust::PageCache;
+        let replay = Wal::replay_outcome(&wal_path, wal_min_seq, trust == Trust::DurableOnly, whole)?;
+        if !replay.entries.is_empty() {
+            info!(entries = replay.entries.len(), min_seq = wal_min_seq + 1, "replaying WAL entries");
+        }
         // Torn tail records dropped: the counted warning.
         let recovery_warning_count: u64 = replay.torn_tails + replay.untrusted_records;
         let wal_entries = &replay.entries;
@@ -193,6 +184,9 @@ impl WriteCache<Initializing> {
             wal_max_seq: max_wal_seq_seen,
         }) {
             glidefs_kernels::durability::Recover::Go(plan) => plan,
+            glidefs_kernels::durability::Recover::Refuse if replay.corrupt_records > 0 => {
+                return Err(crate::block::local_record::damaged(&wal_path, CORRUPT_RECORD));
+            }
             glidefs_kernels::durability::Recover::Refuse => {
                 return Err(CacheError::Io(std::io::Error::other(format!(
                     "refusing to open (an acknowledged write may be lost): the WAL has {} bad record(s) a completed sync covered and {} it did not; \
@@ -254,13 +248,13 @@ impl WriteCache<Initializing> {
         if plan.rewrite_wal() {
             use crate::block::wal::serialize_entry;
             use std::io::Write as IoWrite;
-            // The rewrite is V2 whatever the format it replays: the header, then the entries as records no sync is witnessed to cover (they are
+            // The header, then the entries as records no sync is witnessed to cover (they are
             // durable already: synced below, with the rename).
             let mut records = Vec::new();
             for entry in wal_entries {
                 serialize_entry(&mut records, entry.block_index, entry.sequence);
             }
-            // The kept entries are the ones recovery trusts (below a durable marker, or from a previous release's WAL, whose rule this is), and
+            // The kept entries are the ones recovery trusts (below a durable marker, or all of them with no power lost), and
             // their data is made durable now: the rewrite carries a marker over them, so a crash before the next checkpoint trusts them again.
             if let Some(kept_max) = wal_entries.iter().map(|e| e.sequence).max() {
                 data_file.sync_all(&local_sync, SyncOf::Data)?;
@@ -507,32 +501,34 @@ impl WriteCache<Initializing> {
 
     /// The fencing token this export held when the process last ran (`WriteCacheConfig::token_path`), `0/0` when none was ever granted.
     /// A restarted writer is the same writer: it recovers its token, so its syncs are stamped when the store still carries it and refused
-    /// when a newer holder took the volume. A file that cannot be read whole is an error, never `0/0`.
+    /// when a newer holder took the volume. A file that cannot be read or does not check is an error, never `0/0`.
     pub(crate) fn read_held_token(config: &WriteCacheConfig) -> Result<(u64, u64), CacheError> {
         // Mutation: the restarted writer starts at `0/0` (main before this fix).
         if cfg!(feature = "mut_restart_forgets_token") {
             return Ok((0, 0));
         }
-        match std::fs::read(config.token_path()) {
-            Ok(b) if b.len() == 16 => Ok((
-                u64::from_le_bytes(b[..8].try_into().expect("8 bytes")),
-                u64::from_le_bytes(b[8..].try_into().expect("8 bytes")),
-            )),
-            Ok(_) => Err(CacheError::InvalidMetadata),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((0, 0)),
-            Err(e) => Err(CacheError::Io(e)),
-        }
+        const WHAT: &str = "the held token";
+        let path = config.token_path();
+        let Some(b) = crate::block::local_record::read(&path, Some(16), WHAT)? else { return Ok((0, 0)) };
+        let b: [u8; 16] = b.try_into().map_err(|_| crate::block::local_record::damaged(&path, WHAT))?;
+        Ok((u64::from_le_bytes(b[..8].try_into().expect("8 bytes")), u64::from_le_bytes(b[8..].try_into().expect("8 bytes"))))
     }
 
-    /// The rotation marker's boundary, if the file holds one. No file, or one shorter than a boundary (created empty and not yet written),
-    /// holds none; a file that cannot be read is an error, never "no marker" (recovery would then run without the previous run's boundary).
+    /// The rotation marker's boundary, if the file holds one (`local_record::slot`): none for no file, or one a crash left unwritten. A file
+    /// that cannot be read or does not check is an error, never "no marker" (recovery would then run without the previous run's boundary).
     pub(super) fn read_rotation_boundary(config: &WriteCacheConfig) -> Result<Option<u64>, CacheError> {
-        let bytes = match std::fs::read(config.rotation_path()) {
+        let path = config.rotation_path();
+        let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        Ok(bytes.first_chunk::<8>().map(|b| u64::from_le_bytes(*b)))
+        const WHAT: &str = "the rotation boundary";
+        if glidefs_kernels::local_record::older_release(bytes.len() as u64, 8, bytes.iter().all(|&b| b == 0)) {
+            return Err(crate::block::local_record::damaged(&path, WHAT));
+        }
+        let held = crate::block::local_record::slot(&bytes, 0, 8, &path, WHAT)?;
+        Ok(held.and_then(|b| b.first_chunk::<8>()).map(|b| u64::from_le_bytes(*b)))
     }
 
     /// Open (creating, with the directory synced) the rotation marker file.
@@ -555,25 +551,20 @@ impl WriteCache<Initializing> {
         let mut config = WriteCacheConfig { cache_dir: cache_dir.to_path_buf(), device_name: name.to_string(), device_size: 0, block_size: 0 };
         let mut owed = std::collections::HashSet::new();
         let (mut persisted_max_seq, mut rotation_seq) = (0, 0);
-        match std::fs::File::open(config.metadata_path()) {
-            Ok(mut file) => {
-                // magic, version, device size, block size (`CacheInner::load_metadata`, which checks them and the CRC).
-                let mut header = [0u8; 28];
-                std::io::Read::read_exact(&mut file, &mut header)?;
-                config.device_size = u64::from_le_bytes(header[12..20].try_into().expect("8 bytes"));
-                config.block_size = usize::try_from(u64::from_le_bytes(header[20..28].try_into().expect("8 bytes"))).map_err(|_| CacheError::invalid_metadata())?;
-                config.validate()?;
-                let (map, max_seq, rotation) = CacheInner::load_metadata(&config)?;
-                (persisted_max_seq, rotation_seq) = (max_seq, rotation);
-                owed.extend(map.iter_present().filter(|(_, st)| matches!(crate::block::block_map::phase_of_raw(*st), Phase::Dirty | Phase::Syncing)).map(|(i, _)| i as u64));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(CacheError::Io(e)),
+        if let Some(meta) = CacheInner::read_metadata(&config.metadata_path())? {
+            // magic, version, device size, block size (`CacheInner::load_metadata`, which checks them).
+            let header = meta.get(..28).ok_or_else(CacheError::invalid_metadata)?;
+            config.device_size = u64::from_le_bytes(header[12..20].try_into().expect("8 bytes"));
+            config.block_size = usize::try_from(u64::from_le_bytes(header[20..28].try_into().expect("8 bytes"))).map_err(|_| CacheError::invalid_metadata())?;
+            config.validate()?;
+            let (map, max_seq, rotation) = CacheInner::load_metadata(&config)?;
+            (persisted_max_seq, rotation_seq) = (max_seq, rotation);
+            owed.extend(map.iter_present().filter(|(_, st)| matches!(crate::block::block_map::phase_of_raw(*st), Phase::Dirty | Phase::Syncing)).map(|(i, _)| i as u64));
         }
         let floor = glidefs_kernels::durability::replay_floor(persisted_max_seq, rotation_seq);
-        let replay = Wal::replay_outcome(&config.wal_path(), floor, true).map_err(CacheError::Io)?;
+        let replay = Wal::replay_outcome(&config.wal_path(), floor, true, false)?;
         if replay.corrupt_records > 0 {
-            return Err(CacheError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "the WAL has a corrupt record")));
+            return Err(crate::block::local_record::damaged(&config.wal_path(), CORRUPT_RECORD));
         }
         owed.extend(replay.entries.iter().map(|e| e.block_index));
         let flushing = config.flushing_path().try_exists()?;
@@ -585,7 +576,7 @@ impl WriteCache<Initializing> {
         use glidefs_kernels::flushing_file::{Fresh, MetaFact, Presence, fresh_open_verdict};
         // The entries the WAL holds (not its length: the file may carry a header), counted by the replay itself; a WAL that cannot be read is
         // a refusal.
-        let wal_entries = Wal::replay(&config.wal_path(), 0).map_err(CacheError::Io)?.len() as u64;
+        let wal_entries = Wal::replay(&config.wal_path(), 0)?.len() as u64;
         let flushing = if config.flushing_path().try_exists()? { Presence::Present } else { Presence::Absent };
         let meta = if !config.metadata_path().try_exists()? {
             MetaFact::Absent
@@ -784,7 +775,7 @@ mod failloud_tests {
         assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), None, "no file");
         std::fs::write(c.rotation_path(), b"").unwrap();
         assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), None, "created empty, not yet written");
-        std::fs::write(c.rotation_path(), 7u64.to_le_bytes()).unwrap();
+        std::fs::write(c.rotation_path(), crate::block::local_record::seal(&7u64.to_le_bytes())).unwrap();
         assert_eq!(WriteCache::<Initializing>::read_rotation_boundary(&c).unwrap(), Some(7));
         std::fs::remove_file(c.rotation_path()).unwrap();
         std::fs::create_dir(c.rotation_path()).unwrap(); // reading a directory: EISDIR, a read that fails

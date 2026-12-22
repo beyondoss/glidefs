@@ -2103,6 +2103,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
                 let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
                 let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
+                let _ = writeln!(output, "# HELP glidefs_local_file_damaged_total Local files GlideFS wrote that do not check: never read as absent");
+                let _ = writeln!(output, "# TYPE glidefs_local_file_damaged_total counter");
+                let _ = writeln!(output, "glidefs_local_file_damaged_total {}", crate::block::local_record::DAMAGED.load(std::sync::atomic::Ordering::Relaxed));
                 let _ = writeln!(output, "# HELP glidefs_create_live_failures_total Creates unwound because the head's Creating -> Live PUT, run beside the attach's io, failed");
                 let _ = writeln!(output, "# TYPE glidefs_create_live_failures_total counter");
                 let _ = writeln!(output, "glidefs_create_live_failures_total {}", router.unlive_creates());
@@ -2311,7 +2314,7 @@ where
                     }
                 }
                 {
-                    use crate::block::device_map::{GIVE_UPS, QUARANTINED, UNREGISTER_FAILURES, WRITE_FAILURES};
+                    use crate::block::device_map::{GIVE_UPS, UNREGISTER_FAILURES, WRITE_FAILURES};
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_write_failures_total writes of ublk_devices.json that failed (each is retried with backoff; a create or delete waits on it). Rising means the cache dir is unwritable");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_write_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_write_failures_total {}", WRITE_FAILURES.load(Ordering::Relaxed));
@@ -2321,9 +2324,6 @@ where
                     let _ = writeln!(output, "# HELP glidefs_ublk_unregister_failures_total ublk devices that could not be taken down after their device-map write failed at registration (each is leaked)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_unregister_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_unregister_failures_total {}", UNREGISTER_FAILURES.load(Ordering::Relaxed));
-                    let _ = writeln!(output, "# HELP glidefs_ublk_device_map_quarantined_total startup files ublk_devices.json that existed and could not be read or parsed, set aside as .corrupt");
-                    let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_quarantined_total counter");
-                    let _ = writeln!(output, "glidefs_ublk_device_map_quarantined_total {}", QUARANTINED.load(Ordering::Relaxed));
                     let _ = writeln!(output, "# HELP glidefs_ublk_device_map_stray_tmp_failures_total stray ublk_devices.json temporary files of a crashed run that could not be removed at startup (each stays on disk)");
                     let _ = writeln!(output, "# TYPE glidefs_ublk_device_map_stray_tmp_failures_total counter");
                     let _ = writeln!(output, "glidefs_ublk_device_map_stray_tmp_failures_total {}", crate::block::device_map::STRAY_TMP_FAILURES.load(Ordering::Relaxed));

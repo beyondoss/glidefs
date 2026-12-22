@@ -8,7 +8,6 @@ assert_not_impl_any!(glidefs_kernels::gc_pass::Gauge: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::handoff_phase::WritesEnded: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::durability::RecoverPlan: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::socket_path::PathAct: Clone, Copy);
-assert_not_impl_any!(glidefs_kernels::device_map_kernel::SetAside: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::ublk_admit_kernel::DelCommand: Clone, Copy);
 assert_not_impl_any!(glidefs::block::cut_hold::CutHold<'static>: Clone, Copy);
 assert_not_impl_any!(glidefs_kernels::gc_liveness::Retract: Clone, Copy);

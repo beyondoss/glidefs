@@ -65,7 +65,7 @@ device not exclusive    → poll O_EXCL every 50ms, max 5s → Err on timeout
 | socketpair | The pipe connecting kernel NBD driver to the session handler | Not a network socket — Unix domain, in-process |
 | `dead_conn_timeout` | Seconds the kernel queues I/O when the socket dies | Not a read/write timeout — only applies to socket-closed state |
 | `preferred_index` | Requested device number for stable `/dev/nbdN` path | Not guaranteed — kernel may assign a different index |
-| `nbd_devices.json` | Persisted export→device-index map enabling hot reload | Not authoritative — stale entries are silently ignored |
+| `nbd_devices.json` | Persisted export→device-index map enabling hot reload | Sealed with a CRC32C. A stale entry is skipped; a damaged file fails the boot |
 | `NBD_CMD_RECONFIGURE` | Swaps the socket fd without removing the device | Not a reconnect — device stays mounted, I/O resumes |
 | `NBD_CMD_CONNECT` | Creates a new `/dev/nbdN` or reclaims a specific index | Not idempotent — will create a new device if index is free |
 | `TRANSMISSION_FLAGS` | Bitmask of NBD capabilities advertised to the kernel | Not a negotiation — kernel accepts what server offers |
@@ -124,7 +124,7 @@ If the server sends an error reply type (`≥ 0x80000000`), `client_handshake()`
 - Is **not deleted** when the process drops `NbdDeviceManager` (hot reload path)
 - Is **deleted** on `shutdown()` (clean exit path), after every device's disconnect is confirmed: `device_map_kernel::map_removal(seen, unconfirmed)` (`seen`: a `stat` of the map taken in `shutdown`, never a config flag) licenses the removal only when the map is not absent and no device's disconnect failed (other than "already gone"), because a restart reclaims a possibly-connected device by this map (`thm_a_map_of_a_device_that_may_be_up_is_kept`, red `mut_nbd_map_removed_with_devices_up`, `mut_nbd_map_removed_unseen`); the shutdown then fails naming it
   Liveness: under the named axiom **FA-devices-confirmed-down** (some shutdown attempt confirms every device down) the map is removed (`device_map_kernel::lemma_a_fair_devices_down_then_shutdown_removes_the_map`; a device that never disconnects keeps it and fails the shutdown loudly).
-- Is silently ignored if missing or corrupted
+- Is a first start when missing; when it does not check or parse the boot fails and the file stays (move it aside, start, attach each volume again)
 
 On `add_device()`, if a persisted index exists:
 1. Check `/sys/block/nbdN/pid` — is the device still alive in kernel?

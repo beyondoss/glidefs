@@ -255,10 +255,15 @@ mut_d4_today = []
 mut_d5_today = []
 # A bad WAL record that no completed sync covered makes replay refuse (a legitimate power loss refuses to open).
 mut_d5b_today = []
-# A WAL with no V2 header (a previous release's) is read as V2: every export of the previous release is withheld.
-mut_d5c_today = []
-# An append is acknowledged through a rewritten WAL before the rewrite's rename is durable (the directory fsync is skipped).
-mut_d5d_today = []
+# A complete bad WAL record is dropped as a torn tail although no write was cut since it was appended: the last records of a FLUSH are lost.
+mut_same_boot_bad_record_torn = []
+# `kernels::local_record`: a replaced file that does not check is read; a damaged in-place record is taken for one never written; a damaged
+# directory is dropped although the head holds a writer mark.
+mut_damaged_record_accepted = []
+mut_damaged_slot_unwritten = []
+mut_wal_fragment_is_a_record = []
+mut_old_record_is_unwritten = []
+mut_damaged_dir_dropped_under_mark = []
 # A WAL record marks its block after a power loss though no durable marker says its data reached the disk (H-2): origin/main.
 mut_h2_today = []
 # A checkpoint names blocks DIRTY before syncing their data.
@@ -305,6 +310,12 @@ mut_creating_reaped_early = []
 mut_creating_seen_forgotten = []
 # The collector visits only the pools the object store lists: a pool whose heads are its only trace is never collected.
 mut_gc_pools_object_listing_only = []
+# A head listing waits for every pool, however long one works.
+mut_gc_listing_waits_for_every_pool = []
+# A head listing begun before a pool asked answers it.
+mut_gc_listing_reused = []
+mut_gc_pools_admitted_without_bound = []
+mut_gc_listing_grows_without_bound = []
 mut_holder_stamp_all_heads = []
 # A bless's end keeps the markers its own store still holds: a scratch cache's markers block for ever (its token is never superseded).
 mut_scratch_markers_kept_after_drop = []
@@ -725,6 +736,8 @@ mut_f17_today = []
 mut_f18_today = []
 # Recovery treats every block the WAL lists as written after the rotation: `thm_f_recovery_copies_exactly_the_blocks_written_before_the_rotation`.
 mut_f19_today = []
+# A block given back from the flushing file is not logged (`flushing_file::handback_records`).
+mut_handback_unlogged = []
 # Only the SYNCING blocks are copied back (the handoff successor's own pick): `thm_f_no_block_whose_bytes_are_only_in_the_flushing_file_is_left_behind`.
 mut_copy_back_syncing_only = []
 # A rotation renames the active file over an existing flushing file: `thm_f_a_rotation_never_overwrites_a_flushing_file`.
