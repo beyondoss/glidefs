@@ -417,6 +417,8 @@ mut_reserve_grants_a_taken_name = ["glidefs-kernels/mut_reserve_grants_a_taken_n
 mut_reserve_overcommits = ["glidefs-kernels/mut_reserve_overcommits"]
 mut_scan_ignores_ownership = ["glidefs-kernels/mut_scan_ignores_ownership"]
 mut_scan_skips_dead = ["glidefs-kernels/mut_scan_skips_dead"]
+mut_scan_reclaims_owed = ["glidefs-kernels/mut_scan_reclaims_owed"]
+mut_detach_forgets_withheld = ["glidefs-kernels/mut_detach_forgets_withheld"]
 mut_scan_unmarked_is_owned = ["glidefs-kernels/mut_scan_unmarked_is_owned"]
 mut_reclaim_skips_recheck = ["glidefs-kernels/mut_reclaim_skips_recheck"]
 # The sweep and a register act on one kernel device id without holding its claim: `ublk_id_claim::id_claim_tests::test_a_sweep_never_stops_a_device_a_register_holds` red.
