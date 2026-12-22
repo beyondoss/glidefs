@@ -285,14 +285,11 @@ fn a_rotten_wal_record_that_a_sync_covered_is_refused() {
 fn an_index_entry_left_by_a_delete_that_died_is_not_lost_data() {
     let fork = json!([12_000, {"Control": [1, {"Fork": {"on": 0, "from": {"Volume": 0}}}]}]);
     let kill = json!({"Kill": {"node": 0, "down_ms": 1000}});
+    let h = collects("gc-leftover", 1, &[create(), write(10_000), fork, chaos(12_570, kill)]);
+    // The first settle: the look purges every volume after it, and a purge takes the entry too.
+    let settled = h.iter().map(|e| &e["what"]["Stored"]).find(|s| s["settled"] == true).expect("a settle");
     let dangling = |f: &Value| f["via"].as_str().is_some_and(|v| v.starts_with("snapshot-index:"));
-    // When the two deletes happen moves with every change to what a story does first, so the kill looks for them.
-    let landed = (12_400..13_000).step_by(10).any(|at| {
-        let h = collects("gc-leftover", 1, &[create(), write(10_000), fork.clone(), chaos(at, kill.clone())]);
-        let settled = h.iter().rev().find_map(|e| e["what"]["Stored"]["findings"].as_array()).expect("a last look");
-        settled.iter().any(dangling)
-    });
-    assert!(landed, "no kill lands between the two");
+    assert!(settled["findings"].as_array().expect("findings").iter().any(dangling), "the kill no longer lands between the two: {settled}");
 }
 
 /// Every fault at once on a busy volume, over 500 seeds, each run twice.
