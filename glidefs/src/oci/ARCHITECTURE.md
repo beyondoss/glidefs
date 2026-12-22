@@ -65,7 +65,7 @@ OCI Registry
  SyncIoBridge (AsyncRead → std::io::Read)
       │
       ▼
- GzDecoder              ← decompresses in-flight
+ read_layer_blob        ← all gzip members, to a temp file; checked against the manifest's sha256 and size
       │
       ▼
  convert_tar_to_ext4()  ← same as ingest path
@@ -73,6 +73,12 @@ OCI Registry
       ▼
  BlockAdapter → BlockHandler → SSD
 ```
+
+**A layer is used only if the bytes read are the layer the manifest names.** `pull::read_layer_blob` is the one reader of a layer
+blob (flattened ext4, EROFS and layered blesses alike). It decodes every gzip member (an eStargz layer is many), hashes and counts every
+compressed byte up to the end of the stream, and returns `Ok` only if `layer_blob::blob_verdict` accepts them: nothing is published or
+stored from a blob before that. The decompressed cap holds over all members together. A media type other than a gzip'd tar (zstd,
+uncompressed tar) or a digest other than sha256 is refused by name before anything is fetched.
 
 Layers are processed sequentially. If layer N fails, layers 0..N-1 are already committed to local SSD. After pull, data is on SSD but **not yet on S3** — async flush scheduler handles that.
 
@@ -284,6 +290,8 @@ The merge can target either filesystem; the choice is about **how the base is us
 | Writer origin | ported from [hcsshim/compactext4](https://github.com/microsoft/hcsshim) | hand-rolled (`ext4/src/erofs.rs`) |
 
 Both are kernel-native with no userspace daemon. Pick ext4 when the base must be writable; pick EROFS for an immutable rootfs that's overlaid at runtime (the format is read-only **by design** — container image layers are immutable, so this is the correct representation, and it's more compact: no journal, compact inodes, inline tails). `--layered` is a third option (per-layer content-addressed blobs that survive for overlay stacking).
+
+A stored layer's id is its digest plus the conversion version (`layer_store::layer_id`, `{digest}.c{N}`): its path, markers, claims and the image descriptor all use it. A converter change raises `N`, so a layer an older converter wrote is never reused; a test pins the converted bytes to `N`. The old layer stays while an `images/*` descriptor names it (blessing the image again under the same name replaces the descriptor), and then `glidefs gc` deletes it after its grace period.
 
 ### Why inline data
 

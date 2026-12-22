@@ -291,9 +291,9 @@ pub struct Reservation {
     preferred_node: Option<usize>,
     features: KernelFeatures,
     pool: Arc<WorkerPool>,
-    /// The kernel device id the register placed (`-1` until it has one): a register that panics leaves the device up, and this names it.
     /// The register is recovering a parked device, so a panic must not delete it.
     recovering: std::sync::atomic::AtomicBool,
+    /// The kernel device id the register placed (`-1` until it has one): a register that panics leaves the device up, and this names it.
     placed: Arc<std::sync::atomic::AtomicI32>,
     /// Cleared by `commit_device`; a reservation dropped while still armed was abandoned (its future was cancelled) and is released.
     armed: std::sync::atomic::AtomicBool,
