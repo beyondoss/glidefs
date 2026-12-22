@@ -30,7 +30,7 @@
 //! `mut_attach_answers_before_live` (success is answered before the head's `Creating -> Live` PUT is acknowledged),
 //! `mut_attach_keeps_deviceless` (an export whose definition is saved
 //! is kept whether or not its device is registered), `mut_drop_counts_inflight_registration` (a registration still running counts as registered
-//! when the guard decides), `mut_attach_no_hold` (a second attach of a name is admitted while the first is in progress).
+//! when the guard decides), `mut_keeps_owed_unwind` (an attach is kept over a head an earlier create still owes the delete of), `mut_attach_no_hold` (a second attach of a name is admitted while the first is in progress).
 
 use vstd::prelude::*;
 
@@ -190,6 +190,46 @@ pub proof fn lemma_an_unwind_of_a_head_its_create_wrote_deletes(wrote: bool, adm
         unwind_purge_spec(true, Know::Unknown) == Purge::Retry,
         admitted != Know::Unknown ==> unwind_purge_spec(wrote, admitted) != Purge::Retry,
         admitted != Know::Unknown ==> pending_after(pending, unwind_purge_spec(wrote, admitted)) < pending,
+{
+}
+
+// ---- An unwind an earlier create of the name still owes ----
+
+/// Whether an attach may be kept while an earlier failed create of its name owes its unwind. The replay deletes the head that still carries that
+/// create's writer nonce, and its journal entry may outlive its removal, so the attach is kept only once the head carries another (`head_taken`).
+pub open spec fn may_keep_spec(owes_unwind: bool, head_taken: bool) -> bool {
+    !owes_unwind || head_taken
+}
+
+#[cfg(not(feature = "mut_keeps_owed_unwind"))]
+pub fn may_keep(owes_unwind: bool, head_taken: bool) -> (k: bool)
+    ensures
+        k == may_keep_spec(owes_unwind, head_taken),
+{
+    !owes_unwind || head_taken
+}
+
+/// Mutation: what an earlier create owes is not asked.
+#[cfg(feature = "mut_keeps_owed_unwind")]
+pub fn may_keep(owes_unwind: bool, head_taken: bool) -> (k: bool)
+    ensures
+        k == may_keep_spec(owes_unwind, head_taken),
+{
+    true
+}
+
+/// P.volume.a-late-cleanup-never-touches-anothers-volume: an attach kept while an unwind is owed has taken the head over.
+pub proof fn thm_a_kept_attach_took_an_owed_head_over(owes_unwind: bool, head_taken: bool)
+    ensures
+        may_keep_spec(owes_unwind, head_taken) && owes_unwind ==> head_taken,
+{
+}
+
+/// Liveness partner: an attach that owes nothing is kept as it is, and one that took the head over is kept (under FA-store, the head write
+/// that takes it over is eventually accepted on a retry).
+pub proof fn lemma_an_attach_that_owes_nothing_or_took_the_head_is_kept(owes_unwind: bool, head_taken: bool)
+    ensures
+        !owes_unwind || head_taken ==> may_keep_spec(owes_unwind, head_taken),
 {
 }
 
@@ -389,7 +429,8 @@ pub enum NEvent {
     Unwind { b: bool },
     /// It ended without unwinding.
     End { b: bool },
-    /// A detach or purge removes the export. It installs nothing, so it takes no hold.
+    /// A removal of the export: a `DELETE` (which takes the hold in the code) or an attach closing a superseded export under its own. It
+    /// installs nothing, so the model lets it happen at any time, more than the code can.
     Detach,
 }
 
