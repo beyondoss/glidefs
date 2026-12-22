@@ -1004,6 +1004,35 @@ fn only_a_rollback_still_in_its_node_lands_late() {
     h.illegal("served_a_lost_cache");
 }
 
+#[test]
+fn a_rollback_nobody_heard_of_may_have_dropped_the_holders_writes() {
+    let history = |answer: Option<Answer>| {
+        let mut h = H::new();
+        h.write(0);
+        h.refused(1, attach(1), 2, "cache_lost");
+        let s = h.request(1, 0, takeover_to(1), Request::Rollback, 2);
+        if let Some(answer) = answer {
+            h.answer(s, answer);
+        }
+        h.down(1, DiskLeft::Nothing);
+        h.ctl(0, 0, attach(0), 3);
+        h
+    };
+    for answer in [None, Some(Answer::TimedOut), Some(Answer::Refused { status: 500, code: "unnamed".into() })] {
+        let mut h = history(answer);
+        h.read(0, Page::Zero);
+        h.legal();
+        // It ran once at most: the next attach finds what is written from here on.
+        h.write(0);
+        h.ctl(0, 0, attach(0), 4);
+        h.read(0, Page::Zero);
+        h.illegal("stale_read");
+    }
+    let mut h = history(Some(Answer::Refused { status: 409, code: "mark_moved".into() }));
+    h.read(0, Page::Zero);
+    h.illegal("stale_read");
+}
+
 /// A fork of volume 0 is asked for and not answered; the volume is written and `then` happens; the create is sent again and answered.
 fn retried_fork(h: &mut H, then: impl FnOnce(&mut H) -> NodeId) {
     let fork = Control::Fork { on: 0, from: Source::Volume(0) };

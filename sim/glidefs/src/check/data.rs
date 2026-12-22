@@ -325,12 +325,14 @@ impl Data {
             Request::Attach if matches!(op, Control::Resize { .. }) => Some(Ask::Resize(disk)),
             Request::Create | Request::Attach => Some(Ask::Attach(disk)),
             Request::Detach | Request::Purge => Some(Ask::Release(disk)),
-            Request::Rollback => Some(Ask::Rollback),
             _ => None,
         };
         v.owner.asked(token);
         if let Some(ask) = ask {
             v.owner.mark.send(key, on.node, ask);
+        }
+        if request == Request::Rollback {
+            v.owner.send_rollback(key, on.node);
         }
         let reign = v.owner.reign;
         self.calls.insert(key, Call::Control { vol, on, op, request, token, at, reign });
@@ -349,6 +351,9 @@ impl Data {
                 if f.open == 0 {
                     v.forking = None;
                 }
+            }
+            if request == Request::Rollback && matches!(answer, Answer::Refused { status: ..500, .. }) {
+                v.owner.rollback_refused(key);
             }
             match answer {
                 // The request is still in the node, which may be stalled: a rollback may land until the node is gone.
