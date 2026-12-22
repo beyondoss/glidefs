@@ -267,7 +267,7 @@ fn a_rotten_dirty_block_is_never_published() {
 }
 
 /// A flipped bit in a WAL record that a later sync witnessed refuses the volume. Red when replay does not check a record's CRC.
-/// A flip anywhere else in the WAL drops the record without a word (`findings/wal-bit-rot.md`), so this asks for the refusal and no more.
+/// The refusal is `cache_lost`: the head holds the writer's mark, so only a rollback gives the directory up.
 #[test]
 fn a_rotten_wal_record_that_a_sync_covered_is_refused() {
     let flip = json!({"FlipBits": {"node": 0, "n": 1}});
@@ -275,7 +275,7 @@ fn a_rotten_wal_record_that_a_sync_covered_is_refused() {
     let attach = json!([60_000, {"Control": [0, {"Attach": {"on": 0}}]}]);
     let far = json!([10, {"Guest": [0, {"Write": {"page": 64, "pages": PAGES, "fua": false, "fill": "Own"}}]}]);
     let steps = [create(), write(10_000), flush(10), far, flush(10), attach, chaos(10_200, flip), chaos(0, kill)];
-    let refused = (0..100).filter(|&seed| answer(&history("wal-rot", seed, &steps).0, 6).is_some_and(|a| a.0["Refused"]["status"] == 500)).count();
+    let refused = (0..100).filter(|&seed| answer(&history("wal-rot", seed, &steps).0, 6).is_some_and(|a| a.0["Refused"]["code"] == "cache_lost")).count();
     assert!(refused > 0, "no restart refused a rotten record");
 }
 

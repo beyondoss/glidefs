@@ -387,31 +387,24 @@ fn after_a_failed_sync_a_kill_still_keeps_what_was_answered() {
     }
 }
 
+/// A damaged `.wal` or `.boot` is refused by GlideFS, never read as fewer records: a flip excuses no lost write.
 #[test]
-fn a_flipped_wal_or_boot_record_may_cost_what_was_not_flushed() {
-    let hit = |vol: Vol, file: &str, before: bool, flushed: bool| {
-        let rot = What::Rotted { node: 0, file: file.into(), vol: Some(vol), page: None };
-        let mut h = H::new();
-        h.write(0);
-        if flushed {
-            h.flush(0);
+fn a_flipped_wal_or_boot_record_costs_nothing() {
+    for file in ["vol-0.wal", "vol-0.boot"] {
+        for before in [false, true] {
+            let rot = What::Rotted { node: 0, file: file.into(), vol: Some(0), page: None };
+            let mut h = H::new();
+            h.write(0);
+            if before {
+                h.push(rot.clone());
+            }
+            h.down(0, DiskLeft::Whole);
+            if !before {
+                h.push(rot);
+            }
+            h.read(0, ZERO);
+            h.illegal("lost_acked_write");
         }
-        if before {
-            h.push(rot.clone());
-        }
-        h.down(0, DiskLeft::Whole);
-        if !before {
-            h.push(rot);
-        }
-        h.read(0, ZERO);
-        h
-    };
-    for before in [false, true] {
-        hit(0, "vol-0.wal", before, false).legal();
-        hit(0, "vol-0.boot", before, false).legal();
-        hit(0, "vol-0.wal", before, true).illegal("lost_flushed_write");
-        hit(1, "vol-1.wal", before, false).illegal("lost_acked_write");
-        hit(0, "vol-0.meta", before, false).illegal("lost_acked_write");
     }
 }
 

@@ -82,9 +82,6 @@ struct Excuses {
     /// Syncs a fault made fail. With two, the failed one's record may have failed too: "if that write or sync fails the file is removed, so the
     /// next open is the second row".
     failed_syncs: u32,
-    /// Volumes with a flipped bit in their WAL ("Every other bad record, short or failing its CRC, is dropped and counted") or their `.boot`
-    /// ("the record or the boot id is absent or unreadable").
-    rotten: BTreeSet<Vol>,
     /// When reads last began to fail: the record may be "unreadable".
     reads_failed: Option<Duration>,
 }
@@ -158,13 +155,6 @@ impl Rule for Data {
             }
             What::Rotted { node, vol, page, .. } => {
                 self.flipped = true;
-                if let (Some(vol), None) = (*vol, *page)
-                    && let What::Rotted { file, .. } = &event.what
-                    && (file.ends_with(".wal") || file.ends_with(".boot"))
-                {
-                    self.excuses.entry(*node).or_default().rotten.insert(vol);
-                    self.reopens_loose(*node);
-                }
                 if let (Some(vol), Some(page)) = (*vol, *page) {
                     let disk = self.disk(*node);
                     self.hits.push(Hit { vol, page, disk, uploaded: false });
@@ -576,7 +566,7 @@ impl Data {
     /// Whether the next open of `vol` on `node` may be one after a power loss though the machine ran on.
     fn loose(&self, node: NodeId, vol: Vol) -> bool {
         self.excuses.get(&node).is_some_and(|e| {
-            e.failed_syncs >= 2 || e.rotten.contains(&vol) || e.reads_failed.is_some_and(|since| self.at < since + READS_FAIL)
+            e.failed_syncs >= 2 || e.reads_failed.is_some_and(|since| self.at < since + READS_FAIL)
         })
     }
 

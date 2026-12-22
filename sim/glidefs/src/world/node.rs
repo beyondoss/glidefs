@@ -270,7 +270,7 @@ impl Devices {
     /// Temporary file, fsync, rename, directory fsync, as `block::device_map::write_file`. A failure is the daemon's log line: the next change
     /// writes the whole map again.
     async fn write(&self, held: &BTreeMap<String, i32>) {
-        let (map, json) = (self.map.clone(), serde_json::to_vec(held).expect("a map is json"));
+        let (map, json) = (self.map.clone(), glidefs::block::local_record::seal(&serde_json::to_vec(held).expect("a map is json")));
         let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let tmp = map.with_extension("tmp");
             let mut f = std::fs::File::create(&tmp)?;
