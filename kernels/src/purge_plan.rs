@@ -27,6 +27,8 @@
 //! * [`thm_the_inc_tomb_precedes_the_head_delete`] (F4, CE-3a): a slow head delete is requested only with the tomb PUT, the ix/so/image deletes
 //!   done, and the head Purging; the head is deleted last.
 //! * [`thm_fast_purge_leaves_no_snapshot`]: a head deleted with no inc tomb has no acked cut, and a snapshot is PUT only after an acked cut.
+//! * [`markers_swept`] licenses both writes under `so/{vol}/{inc}/` (an owner's cut marker, a closed tag) only for a head with a W-cut, and
+//!   [`lemma_a_purge_after_a_marker_is_never_fast`] says the purge of that incarnation then lists them. A close of a never-cut volume takes a W-cut.
 //! * [`thm_done_means_every_item_was_removed`] (kept, new items): a deleted head of a volume that was cut or promoted has its tomb, ix and so
 //!   entries (and its image entry) gone.
 //! * [`thm_a_purge_destroys_only_its_expected_incarnation`] (CE-G): admission of another incarnation writes nothing, and no request changes a
@@ -38,7 +40,7 @@
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/purge_plan.rs`): `mut_head_deleted_first`,
 //! `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`, `mut_purge_plan_ignores_inc`,
-//! `mut_ix_deleted_by_cut_hw_range`, `mut_image_delete_ignores_inc`.
+//! `mut_ix_deleted_by_cut_hw_range`, `mut_image_delete_ignores_inc`, `mut_marker_before_any_cut`.
 
 use vstd::prelude::*;
 
@@ -174,6 +176,58 @@ pub open spec fn ended(p: Plan) -> Plan {
 
 pub open spec fn restarted(p: Plan) -> Plan {
     Plan { phase: Phase::Admit, ver: 0, indexed: false, hw: 0, tag: 0, ..p }
+}
+
+/// Proof that the purge of this incarnation LISTs `so/{vol}/{inc}/`: the head holds a W-cut. Both writers of that prefix
+/// (`ContentStore::put_snapshot_owner`, `put_owner_closed`) take one, so no marker can be written that its volume's purge would leave.
+#[derive(Debug)]
+pub struct MarkersSwept {
+    cut_hw: u64,
+}
+
+impl MarkersSwept {
+    pub closed spec fn hw(self) -> u64 {
+        self.cut_hw
+    }
+}
+
+/// Granted exactly when `cut_hw`, read from a head of the incarnation at any time before the write, is not 0. `cut_hw` never falls
+/// (`head_kernel`), so every later purge of that incarnation refuses the fast path ([`lemma_a_purge_after_a_marker_is_never_fast`]).
+#[cfg(not(feature = "mut_marker_before_any_cut"))]
+pub fn markers_swept(cut_hw: u64) -> (r: Option<MarkersSwept>)
+    ensures
+        r is Some <==> cut_hw > 0,
+        r matches Some(m) ==> m.hw() == cut_hw,
+{
+    if cut_hw > 0 {
+        Some(MarkersSwept { cut_hw })
+    } else {
+        None
+    }
+}
+
+/// Mutation: a marker is licensed for a volume that was never cut, whose purge deletes only the head.
+#[cfg(feature = "mut_marker_before_any_cut")]
+pub fn markers_swept(cut_hw: u64) -> (r: Option<MarkersSwept>)
+    ensures
+        r is Some <==> cut_hw > 0,
+        r matches Some(m) ==> m.hw() == cut_hw,
+{
+    Some(MarkersSwept { cut_hw })
+}
+
+/// P.purge.glidefs-a-purge-lists-the-markers-of-every-volume-that-has-one: a marker was licensed at `m.hw() > 0` and the head a purge
+/// admits on is no older (`cut_hw` never falls): admission never takes the fast head delete, so the plan reaches `DeleteSo` before the head
+/// goes ([`thm_the_inc_tomb_precedes_the_head_delete`]).
+pub proof fn lemma_a_purge_after_a_marker_is_never_fast(m: MarkersSwept, p: Plan, h: HeadRead)
+    requires
+        !cfg!(feature = "mut_fast_path_with_cut_hw"),
+        p.phase == Phase::Admit,
+        m.hw() > 0,
+        h.cut_hw >= m.hw(),
+    ensures
+        admit_spec(p, h).0.phase != Phase::DeleteFast,
+{
 }
 
 pub open spec fn fast_ok(h: HeadRead) -> bool {

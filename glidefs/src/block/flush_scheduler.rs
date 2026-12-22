@@ -146,6 +146,38 @@ async fn flush_and_sync(
     }
 }
 
+const RESTAMP_FIRST_BACKOFF: Duration = Duration::from_millis(100);
+const RESTAMP_MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// One attempt at the owed restamp; a failed one arms `timer` after `backoff`, which doubles. `false`: shutdown, the scheduler ends (an attempt cut
+/// off here may have landed: the writer's next head write adopts it).
+async fn try_restamp(
+    cache: &WriteCache<Active>,
+    shutdown: &mut watch::Receiver<bool>,
+    timer: std::pin::Pin<&mut tokio::time::Sleep>,
+    backoff: &mut Duration,
+) -> bool {
+    let attempt = cache.restamp();
+    tokio::pin!(attempt);
+    let result = loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return false;
+                }
+            }
+            result = &mut attempt => break result,
+        }
+    };
+    if let Err(e) = result {
+        warn!(error = %e, retry_in = ?backoff, "the re-opened writer's restamp did not land: a rollback naming it as it was is still accepted");
+        timer.reset(tokio::time::Instant::now() + *backoff);
+        *backoff = (*backoff * 2).min(RESTAMP_MAX_BACKOFF);
+    }
+    true
+}
+
 /// Run the flush scheduler for a single export.
 ///
 /// Loops until `shutdown` signals true. Two select branches:
@@ -213,6 +245,18 @@ pub async fn flush_scheduler(
         };
     }
 
+    // A re-opened writer's restamp (`FreshEvent::Restamp`): tried here, before any flush, so it lands before the export serves; a store that does
+    // not answer is tried again with backoff until it lands or the head says nothing is owed.
+    let restamp_timer = tokio::time::sleep(FAR_FUTURE);
+    tokio::pin!(restamp_timer);
+    let mut restamp_backoff = RESTAMP_FIRST_BACKOFF;
+    if cache.restamp_owed() {
+        restamp_timer.as_mut().reset(tokio::time::Instant::now());
+        if !try_restamp(&cache, &mut shutdown, restamp_timer.as_mut(), &mut restamp_backoff).await {
+            return;
+        }
+    }
+
     // If WAL recovery left dirty blocks, activate the timer immediately so
     // they get checkpointed AND fire `flush_notify` so the event-driven
     // branch actually attempts an S3 flush.
@@ -256,6 +300,12 @@ pub async fn flush_scheduler(
                         return;
                     }
                     _ => {} // spurious wakeup with value still false
+                }
+            }
+
+            () = &mut restamp_timer, if cache.restamp_owed() => {
+                if !try_restamp(&cache, &mut shutdown, restamp_timer.as_mut(), &mut restamp_backoff).await {
+                    return;
                 }
             }
 
