@@ -431,13 +431,13 @@ pub proof fn lemma_another_nodes_attach_supersedes_the_cache(pred: Head, tok: u1
 /// token a cache held the head at (`held <= pred.tok`), whether or not the node knows its own identity.
 pub proof fn thm_a_rollback_supersedes_every_cache_attached_before_it(pred: Head, id: u128, me: Option<u128>, held: u128)
     requires
-        hk::step_fresh_spec(pred, FreshEvent::Rollback { inc: pred.inc }) is Ok,
+        hk::step_fresh_spec(pred, FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since }) is Ok,
         id != 0,
         held <= pred.tok,
     ensures
-        superseded_spec(hk::made_f(pred, FreshEvent::Rollback { inc: pred.inc }), Some(pred.inc), Local::Attached(id), me, held),
+        superseded_spec(hk::made_f(pred, FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since }), Some(pred.inc), Local::Attached(id), me, held),
 {
-    let ev = FreshEvent::Rollback { inc: pred.inc };
+    let ev = FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since };
     hk::thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(pred, ev);
     hk::thm_a_rollback_clears_the_mark_and_is_counted(pred, ev);
 }
@@ -953,7 +953,7 @@ proof fn lemma_cleared_within_has_a_step(h: Head, evs: Seq<TEv>, k: nat, local: 
     }
 }
 
-/// Liveness: the operator's rollback of a marked head lets a later attach proceed.
+/// Liveness: the operator's rollback of a marked head, naming the writer attach it reports, is admitted and lets a later attach proceed.
 pub proof fn lemma_a_rollback_lets_a_fresh_attach_proceed(pred: Head, local: Local)
     requires
         pred.life == hk::Life::Live,
@@ -962,10 +962,10 @@ pub proof fn lemma_a_rollback_lets_a_fresh_attach_proceed(pred: Head, local: Loc
         pred.rollbacks < u64::MAX,
         pred.tok + 1 < hk::TOK_MAX,
     ensures
-        hk::step_fresh_spec(pred, FreshEvent::Rollback { inc: pred.inc }) is Ok,
-        verdict_spec(hk::made_f(pred, FreshEvent::Rollback { inc: pred.inc }).mark, local) == Verdict::Proceed,
+        hk::step_fresh_spec(pred, FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since }) is Ok,
+        verdict_spec(hk::made_f(pred, FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since }).mark, local) == Verdict::Proceed,
 {
-    hk::thm_a_rollback_clears_the_mark_and_is_counted(pred, FreshEvent::Rollback { inc: pred.inc });
+    hk::thm_a_rollback_clears_the_mark_and_is_counted(pred, FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since });
 }
 
 /// Liveness: an attach whose seize set its id over a clear head replays after a restart with the same directory (no operator step).
