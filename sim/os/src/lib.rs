@@ -14,13 +14,15 @@ use std::os::unix::process::CommandExt;
 mod disk;
 mod hooks;
 mod hooks_fs;
+mod proc;
 mod raw;
 mod rng;
 mod sched;
 
 pub use disk::Disk;
+pub use proc::adopt;
 pub use rng::Rng;
-pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule};
+pub use sched::{Config, EXIT_HANG, EXIT_LIMIT, EXIT_STUCK, Proc, Report, Schedule, on_run};
 
 /// Run `f` as the simulation's first thread, in [`Proc::WORLD`]. Call once per OS process, from its main thread.
 ///
@@ -64,6 +66,7 @@ pub fn spawn_in(proc: Proc, f: impl FnOnce() + Send + 'static) -> std::thread::J
 /// `SIGKILL`: no thread of `proc` runs again, and no destructor of it either. Killing the caller's own proc does not return.
 pub fn kill(proc: Proc) {
     disk::release(proc);
+    proc::died(proc);
     sched::kill(proc);
 }
 
