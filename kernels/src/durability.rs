@@ -1109,8 +1109,10 @@ pub open spec fn tally_spec(t: Tally, r: Record) -> Tally {
 /// `started` of the first intact record after it; `witness_done`: the highest `done` among the intact records after it that share that
 /// record's session. `mut_d5_today` is origin/main (a bad record is skipped, nothing counted); `mut_d5b_today` refuses every bad record that
 /// has a later intact record (a legitimate power loss tears unsynced records anywhere in the unsynced tail).
-/// The rows' text: replay refuses a complete bad record when the file is `whole` or a completed WAL sync covered it, and drops and counts every
-/// other bad record.
+/// The rows' text: replay refuses a complete bad record when the file is `whole`, or when a later intact record of the session of the first
+/// intact record after it saw more syncs completed than that first one saw started; it drops and counts every other bad record. A record a
+/// completed sync covered is therefore dropped, with a warning only, when the file is not `whole` and no such later record exists: a sync
+/// that began before the next intact record was appended gives no witness on its own.
 /// Liveness partner (completeness): a bad record with such a witness is always refused; a torn, uncovered record never makes replay refuse.
 pub fn wal_record_verdict(complete: bool, crc_ok: bool, whole: bool, ref_started: Option<u32>, witness_done: Option<u32>, t: Tally) -> (r: Judged)
     ensures
@@ -1147,11 +1149,23 @@ pub fn wal_record_verdict(complete: bool, crc_ok: bool, whole: bool, ref_started
     Judged { record, tally }
 }
 
-/// How far replay moves from a record that does not check, and whether what it passes is a fragment. `next`: how far on the first intact
-/// record inside it starts. An append that ends short (a full disk, a quota) leaves part of a record, never acknowledged, and the records
-/// appended behind it are off the grid: an intact record fewer than `record` bytes on is one of them, and the bytes before it are that
-/// part. Damage in place moves nothing: the next intact record stays on the grid.
-/// The row's text: replay passes over less than a record only to reach an intact one, and otherwise judges the whole record.
+/// Whether replay takes up again at an offset fewer than a record past one that does not check. `magic`: a record's magic starts there;
+/// `intact`: an intact record does; `slot_ends`: another record's magic, or the end of the file, is exactly one record past the record that
+/// does not check, so those bytes are one record's slot. Short appends follow one another (each leaves a part that starts with the magic),
+/// so what comes next need not be intact; a damaged record in its own slot is judged whole, whatever its bytes hold.
+/// The row's text: replay takes up at an intact record, or at a record's start inside bytes that are no record's slot.
+pub fn wal_resumes(magic: bool, intact: bool, slot_ends: bool) -> (r: bool)
+    ensures
+        r == (intact || (magic && !slot_ends)),
+{
+    intact || (magic && !slot_ends && !cfg!(feature = "mut_wal_resume_needs_intact"))
+}
+
+/// How far replay moves from a record that does not check, and whether what it passes is part of one. `next`: how far on replay takes up
+/// again ([`wal_resumes`]). An append that ends short (a full disk, a quota) leaves part of a record, never acknowledged, and the records
+/// appended behind it are off the grid: the bytes before the next one are that part. Damage in place moves nothing: the next record stays
+/// on the grid.
+/// The row's text: replay passes over less than a record only to take up again, and otherwise judges the whole record.
 pub fn wal_step(next: Option<u64>, record: u64) -> (r: (u64, bool))
     ensures
         r.1 == (next is Some && 0 < next->Some_0 < record),
@@ -1954,6 +1968,14 @@ mod tests {
     fn a_fragment_is_passed_over_to_an_intact_record() {
         assert_eq!(wal_step(Some(10), 36), (10, true));
         assert_eq!((wal_step(None, 36), wal_step(Some(36), 36), wal_step(Some(0), 36)), ((36, false), (36, false), (36, false)));
+    }
+
+    /// Red under `mut_wal_resume_needs_intact`: a second part of a record is where replay takes up after the first.
+    #[test]
+    fn replay_takes_up_at_a_second_fragment() {
+        assert!(wal_resumes(true, false, false));
+        assert!(wal_resumes(true, true, true) && wal_resumes(true, true, false));
+        assert!(!wal_resumes(true, false, true) && !wal_resumes(false, false, false));
     }
 
     /// Red under `mut_publish_before_sync`.

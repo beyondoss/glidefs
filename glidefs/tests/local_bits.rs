@@ -179,6 +179,7 @@ async fn an_open_over_a_flipped(ext: &str, at: isize) {
     let opened = WriteCache::<Initializing>::open(cache_config(&dir));
     let err = opened.err().unwrap_or_else(|| panic!("the cache opened over a flipped bit of .{ext}"));
     assert!(err.to_string().starts_with("local_file_damaged:"), "{err}");
+    assert!(err.to_string().contains("rollback"), "{err}");
 }
 
 #[tokio::test]
@@ -303,6 +304,7 @@ async fn a_flipped_node_holder_does_not_answer_superseded() {
     n0.router.boot_recover(config).await;
     let (_, message) = n0.router.withheld_answer("vol").expect("withheld while the node holder is damaged");
     assert!(message.contains("local_file_damaged:"), "{message}");
+    assert!(message.contains("an attach that names the holder writes it again") && !message.contains("rollback"), "{message}");
 
     // An attach names the holder, which writes the record again.
     n0.attach(&vol, 1).await;
@@ -324,6 +326,8 @@ async fn a_flipped_pool_record_withholds_the_volume_with_the_damage_named() {
     let local = n0.router.discover_local_exports().await.unwrap();
     assert!(local.configs.is_empty());
     assert!(local.load_failed[0].1.contains("local_file_damaged:"), "{:?}", local.load_failed);
+    let why = &local.load_failed[0].1;
+    assert!(why.contains("an attach that names the pool writes it again") && !why.contains("rollback"), "{why}");
     // The attach names the pool, which writes the record again.
     n0.attach(&vol, 1).await;
 }
@@ -338,5 +342,6 @@ async fn a_damaged_device_map_fails_the_boot() {
     flip(&map, 2);
     let err = n0.router.discover_local_exports().await.err().expect("the boot fails");
     assert!(err.to_string().contains("nbd_devices.json"), "{err}");
+    assert!(err.to_string().contains("move it aside") && !err.to_string().contains("rollback"), "{err}");
     assert!(map.exists(), "left for the operator");
 }

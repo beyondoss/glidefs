@@ -522,6 +522,7 @@ mut_same_boot_bad_record_torn = ["glidefs-kernels/mut_same_boot_bad_record_torn"
 mut_damaged_record_accepted = ["glidefs-kernels/mut_damaged_record_accepted"]
 mut_damaged_slot_unwritten = ["glidefs-kernels/mut_damaged_slot_unwritten"]
 mut_wal_fragment_is_a_record = ["glidefs-kernels/mut_wal_fragment_is_a_record"]
+mut_wal_resume_needs_intact = ["glidefs-kernels/mut_wal_resume_needs_intact"]
 mut_old_record_is_unwritten = ["glidefs-kernels/mut_old_record_is_unwritten"]
 mut_damaged_dir_dropped_under_mark = ["glidefs-kernels/mut_damaged_dir_dropped_under_mark"]
 mut_h2_today = ["glidefs-kernels/mut_h2_today"]

@@ -61,6 +61,35 @@ async fn a_write_acknowledged_after_a_short_append_survives_a_restart() {
     assert_eq!(read_after_restart(dir.path(), 201).await, 3);
 }
 
+/// Two appends cut short one after the other, 20 bytes each: together more than a record, and neither acknowledged. The write behind them is
+/// read back, and so is the volume when nothing follows them.
+#[tokio::test]
+async fn two_short_appends_in_a_row_lose_and_refuse_nothing() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for write_after in [true, false] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cache = open(dir.path()).await;
+        for block in 1..=200u64 {
+            cache.write(block * BLOCK as u64, &[1; BLOCK]).unwrap();
+        }
+        let wal = dir.path().join("v.wal");
+        for _ in 0..2 {
+            let whole = std::fs::metadata(&wal).unwrap().len();
+            let was = fsize_limit(whole + 20);
+            let short = cache.write(0, &[2; BLOCK]);
+            fsize_limit(was);
+            assert!(short.is_err(), "the append that ended short was acknowledged");
+            assert_eq!(std::fs::metadata(&wal).unwrap().len(), whole + 20, "the write did not end short");
+        }
+        if write_after {
+            cache.write(201 * BLOCK as u64, &[3; BLOCK]).unwrap();
+        }
+        drop(cache);
+        let block = if write_after { 201 } else { 200 };
+        assert_eq!(read_after_restart(dir.path(), block).await, if write_after { 3 } else { 1 });
+    }
+}
+
 #[tokio::test]
 async fn a_successors_write_behind_a_short_append_survives_a_restart() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
