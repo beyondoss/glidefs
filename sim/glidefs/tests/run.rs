@@ -36,8 +36,15 @@ fn run(dir: &Path, selftest: Option<&str>, args: &[&str], status: i32) -> String
 #[test]
 fn every_regression_story_holds() {
     let stories = Path::new(env!("CARGO_MANIFEST_DIR")).join("stories");
-    let files: Vec<_> = std::fs::read_dir(stories).expect("the stories").map(|f| f.expect("a story").path()).collect();
+    let (mut dirs, mut files) = (vec![stories], Vec::new());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).expect("the stories") {
+            let path = entry.expect("a story").path();
+            if path.is_dir() { dirs.push(path) } else { files.push(path) }
+        }
+    }
     assert!(!files.is_empty());
+    files.sort();
     for file in files {
         let told = run(&scratch("stories"), None, &["replay", file.to_str().expect("a name")], 0);
         assert!(told.contains("No promise was broken."), "{}: {told}", file.display());
