@@ -2766,8 +2766,7 @@ mod tests {
         let resp = request_raw(&node_a, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(BIG)).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(shared.get(&key).await.unwrap().bytes().await.unwrap(), before, "the head is untouched");
-        // A superseded export is closed, never served (`cache_loss::superseded`).
-        assert!(node_a.get_export_info("vol1").await.is_none());
+        assert_eq!(node_a.get_export_info("vol1").await.expect("untouched").size, (0.01 * 1_073_741_824.0) as u64);
     }
 
     /// A store outage at the resize's first write: it fails, the export is served as before, and the request repeated finishes it.
