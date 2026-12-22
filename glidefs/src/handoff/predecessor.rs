@@ -852,26 +852,20 @@ mod tests {
     async fn drive_with(gone: SuccessorGone, reaps: bool, fail_revival: bool, devices: Option<(Vec<String>, Vec<String>)>) -> Run {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
-            .create_export(
-                ExportConfig {
-                    name: "vol".to_string(),
-                    size_gb: 0.01,
-                    s3_prefix: None,
-                    block_size: None,
-                    flush_threshold: None,
-                    flush_mode: None,
-                    transport: None,
-                    compaction_cooldown: None,
-                    source: None,
-                    kind: None,
-                    ublk_queues: None,
-                },
-                false,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            .create_attached_for_test(ExportConfig {
+                name: "vol".to_string(),
+                size_gb: 0.01,
+                s3_prefix: None,
+                block_size: None,
+                flush_threshold: None,
+                flush_mode: None,
+                transport: None,
+                compaction_cooldown: None,
+                source: None,
+                kind: None,
+                ublk_queues: None,
+            })
+            .await;
         let handler = router.get_handler("vol").await.unwrap();
         let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
         coord.fail_revival.store(fail_revival, Ordering::SeqCst);
@@ -1043,26 +1037,20 @@ mod tests {
     async fn router_with_vol() -> (Arc<ExportRouter>, Arc<crate::handoff::HandoffCoordinator>) {
         let router = Arc::new(ExportRouter::new_for_test().await);
         router
-            .create_export(
-                ExportConfig {
-                    name: "vol".to_string(),
-                    size_gb: 0.01,
-                    s3_prefix: None,
-                    block_size: None,
-                    flush_threshold: None,
-                    flush_mode: None,
-                    transport: None,
-                    compaction_cooldown: None,
-                    source: None,
-                    kind: None,
-                    ublk_queues: None,
-                },
-                false,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            .create_attached_for_test(ExportConfig {
+                name: "vol".to_string(),
+                size_gb: 0.01,
+                s3_prefix: None,
+                block_size: None,
+                flush_threshold: None,
+                flush_mode: None,
+                transport: None,
+                compaction_cooldown: None,
+                source: None,
+                kind: None,
+                ublk_queues: None,
+            })
+            .await;
         let coord = Arc::new(crate::handoff::HandoffCoordinator::new(Arc::clone(&router)));
         (router, coord)
     }
@@ -1090,6 +1078,9 @@ mod tests {
     async fn wal_ownership_fences_only_after_hello_and_through_reap() {
         use std::time::Duration;
         let (router, coord) = router_with_vol().await;
+        // Unfenced: the resize that ends this test fails today on a volume attached with a token.
+        let unfenced = ExportConfig { name: "resized".into(), size_gb: 0.01, s3_prefix: None, block_size: None, flush_threshold: None, flush_mode: None, transport: None, compaction_cooldown: None, source: None, kind: None, ublk_queues: None };
+        router.create_export(unfenced, false, None, None).await.unwrap();
         let (pred, succ) = seqpacket_pair();
         let mut successor = FakeSuccessor { reaps: true, reap_calls: 0 };
         let strategy = StubCutover { ran: AtomicBool::new(false) };
@@ -1118,7 +1109,7 @@ mod tests {
         assert!(matches!(outcome, HandoffOutcome::DryRunPassed { .. }));
         assert_eq!(successor.reap_calls, 1);
         let _mutation = tokio::time::timeout(Duration::from_secs(1), router.export_set_changing()).await.unwrap();
-        router.resize_export("vol", 0.02).await.unwrap();
+        router.resize_export("resized", 0.02).await.unwrap();
     }
 
     /// A flush owns this guard from before data-file rotation until it

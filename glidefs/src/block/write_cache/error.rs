@@ -2,6 +2,13 @@ use thiserror::Error;
 
 use crate::block::content_store::ContentStoreError;
 
+impl CacheError {
+    /// A block's bytes were not the ones its index names: the cached index has been dropped and the read is made once more.
+    pub(super) fn is_damaged_block(&self) -> bool {
+        matches!(self, Self::HashMismatch { .. } | Self::DecompressFailed(_))
+    }
+}
+
 /// Errors that can occur during cache operations.
 #[derive(Error, Debug)]
 pub enum CacheError {

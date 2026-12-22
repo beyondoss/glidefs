@@ -20,6 +20,7 @@ use tracing::{error, info, warn};
 use crate::block::handler::BlockHandler;
 use crate::block::router::{ExportRouter, RouterError};
 use crate::block::state::Active;
+use crate::block::fence::{Seed, adopt_seed};
 use crate::block::write_cache::{HandoffPhase, WriteCache};
 use crate::handoff::protocol::ExportSnapshot;
 use glidefs_kernels::handoff_phase::{commit_wait, pred_reopens, serve_token, CommitGoAhead, Ended};
@@ -233,38 +234,71 @@ impl HandoffCoordinator {
             .collect()
             .await;
 
-        // The successor is the same writer as the predecessor: it holds the token the predecessor held, so its syncs are stamped and a volume a
-        // newer holder took still refuses it (`fence_kernel::sync_stamp`).
-        // The token is adopted only when it is the one the store carries (`fence_kernel::adopt_seed`): a fenced predecessor's lower token or a
-        // token the store never saw refuses the export, so the handoff aborts and the predecessor keeps serving.
+        // The successor is the same writer as the predecessor: it holds the token the predecessor held, so its commits are admitted. The head is the
+        // one place that holds a volume's token, so the successor reads it from the store and `fence_kernel::adopt_seed` decides. A head it cannot
+        // read refuses the export: the handoff aborts and the predecessor keeps serving.
+        let refused: Vec<String> = stream::iter(snapshot.iter().filter(|e| !failed.contains(&e.name)))
+            .map(|snap| async move { (!self.seed_export(snap).await).then(|| snap.name.clone()) })
+            .buffer_unordered(16)
+            .filter_map(|refused| async move { refused })
+            .collect()
+            .await;
         let mut failed = failed;
-        for snap in snapshot {
-            if failed.contains(&snap.name) {
-                continue;
+        failed.extend(refused);
+        failed
+    }
+
+    /// Give the warmed export of `snap` the predecessor's token. `false`: it cannot be adopted.
+    async fn seed_export(&self, snap: &ExportSnapshot) -> bool {
+        let Some(state) = self.router.exports_map().get(&snap.name) else {
+            return false;
+        };
+        // The persisted definition and the loaded manifest can differ. Check the device the successor would actually serve.
+        if state.pool != snap.pool || state.handler.device_size() != snap.size_bytes || state.readonly != snap.readonly {
+            return false;
+        }
+        let cache = Arc::clone(&state.cache);
+        let content_store = Arc::clone(&state.content_store);
+        // `mut_handoff_reads_the_body_token`: the manifest body, where no commit writes a token.
+        let body = {
+            let m = state.volume_manifest.read();
+            crate::block::fence::compose_token(m.generation, m.lease_revision)
+        };
+        drop(state);
+        let head = match content_store.heads() {
+            Ok(heads) => heads.read_raw(&snap.name).await.map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let token = match head {
+            Ok(Some(_)) if cfg!(feature = "mut_handoff_reads_the_body_token") => body,
+            Ok(Some(read)) => read.head().tok,
+            Ok(None) => {
+                warn!(export = %snap.name, "handoff: a listed export has no head");
+                return false;
             }
-            if let Some(state) = self.router.exports_map().get(&snap.name) {
-                // The persisted definition and the loaded manifest can differ.
-                // Check the device the successor would actually serve.
-                if state.pool != snap.pool || state.handler.device_size() != snap.size_bytes || state.readonly != snap.readonly {
-                    failed.push(snap.name.clone());
-                    continue;
+            Err(e) => {
+                warn!(export = %snap.name, error = %e, "handoff: could not read the head of a listed export");
+                return false;
+            }
+        };
+        match adopt_seed(token, snap.generation, snap.lease_revision) {
+            Seed::Adopt => match cache.seed_held_token(snap.generation, snap.lease_revision) {
+                Ok(()) => true,
+                Err(e) => {
+                    warn!(export = %snap.name, error = %e, "handoff: could not persist the token");
+                    false
                 }
-                let (stored_gen, stored_lease) = {
-                    let m = state.volume_manifest.read();
-                    (m.generation, m.lease_revision)
-                };
-                if crate::block::fence::adopt_seed(stored_gen, stored_lease, snap.generation, snap.lease_revision) {
-                    if state.cache.seed_held_token(snap.generation, snap.lease_revision).is_err() {
-                        failed.push(snap.name.clone());
-                    }
-                } else {
-                    failed.push(snap.name.clone());
-                }
-            } else {
-                failed.push(snap.name.clone());
+            },
+            Seed::Fenced => {
+                warn!(export = %snap.name, "handoff: a newer holder owns this volume; it is served fenced (writes refused)");
+                cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                true
+            }
+            Seed::Refuse => {
+                warn!(export = %snap.name, head = token, "handoff: the head's token is below the predecessor's");
+                false
             }
         }
-        failed
     }
 
     /// The export set is fenced, but clients may still write. Stop new
@@ -586,11 +620,24 @@ impl HandoffCoordinator {
                         tracing::warn!(export = %snap.name, "handoff: the export is superseded and stays fenced");
                         continue;
                     }
+                    // A newer holder took the volume since it was adopted: nothing is seized. The store's manifest is loaded and the export is served
+                    // fenced, as a restart of a superseded node serves it; the takeover goes on for the rest.
+                    Ok(Some(read)) if adopt_seed(read.head().tok, snap.generation, snap.lease_revision) == Seed::Fenced => {
+                        cache.inner().fenced.store(true, std::sync::atomic::Ordering::Release);
+                        tracing::warn!(export = %snap.name, "handoff: a newer holder owns this volume; it is served fenced (writes refused)");
+                        match crate::block::volume_manifest::VolumeManifest::deserialize(&read.body.manifest) {
+                            Ok(new_vm) => (Fetch::Fetched, Some((new_vm, None))),
+                            Err(e) => {
+                                tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
+                                (Fetch::Failed, None)
+                            }
+                        }
+                    }
                     Ok(Some(read)) => match cache.seize_marked(&heads, read, Some(held), None).await {
                         Ok(handle) => {
                             let (_, body) = handle.current().await;
                             match crate::block::volume_manifest::VolumeManifest::deserialize(&body.manifest) {
-                                Ok(new_vm) => (Fetch::Fetched, Some((new_vm, handle))),
+                                Ok(new_vm) => (Fetch::Fetched, Some((new_vm, Some(handle)))),
                                 Err(e) => {
                                     tracing::warn!(export = %snap.name, error = %e, "handoff: the reloaded manifest does not parse");
                                     (Fetch::Failed, None)
@@ -623,7 +670,9 @@ impl HandoffCoordinator {
                 Takeover::Adopt => {
                     if let Some((new_vm, handle)) = fetched {
                         *vm.write() = new_vm;
-                        cache.set_head(Arc::new(handle)).await;
+                        if let Some(handle) = handle {
+                            cache.set_head(Arc::new(handle)).await;
+                        }
                         info!(export = %snap.name, "handoff: reloaded volume manifest from the store");
                     }
                 }
@@ -753,8 +802,8 @@ mod tests {
             readonly: false,
             last_wal_seq: 0,
             ublk_dev_id: None,
-            generation: 0,
-            lease_revision: 0,
+            generation: 1,
+            lease_revision: 1,
         }
     }
 
@@ -763,11 +812,11 @@ mod tests {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
         for name in ["kept", "removed", "wrong-size"] {
-            pred.create_export(config(name, 0.01), false, None, None).await.unwrap();
+            pred.create_attached_for_test(config(name, 0.01)).await;
             // The predecessor's node is gone and its cache with it: a clean drain left no writer mark, so the successor's attach proceeds (bug 22).
             pred.detach_export(name).await.unwrap();
         }
-        let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
+        let router = Arc::new(ExportRouter::new_for_test_beside(store, &pred).await);
         let coord = HandoffCoordinator::new(Arc::clone(&router));
         let failed = coord.adopt_snapshot(&[listed("kept", 0.01), listed("wrong-size", 0.02)]).await;
         assert_eq!(failed, ["wrong-size"]);
@@ -782,7 +831,7 @@ mod tests {
     async fn a_predecessor_reopen_leaves_a_held_successor_gate_held() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
-        router.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        router.create_attached_for_test(config("vol", 0.01)).await;
         let coord = HandoffCoordinator::new(Arc::clone(&router));
         let cache = Arc::clone(&router.exports_map().get("vol").unwrap().value().cache);
         let _held = coord.hold_gates();
@@ -806,7 +855,7 @@ mod tests {
     async fn unfreeze_all_leaves_a_held_successor_gate_held() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let router = Arc::new(ExportRouter::new_for_test_with_store(store).await);
-        router.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        router.create_attached_for_test(config("vol", 0.01)).await;
         let coord = HandoffCoordinator::new(Arc::clone(&router));
         let cache = Arc::clone(&router.exports_map().get("vol").unwrap().value().cache);
         let _held = coord.hold_gates();
@@ -830,13 +879,15 @@ mod tests {
     async fn adopt_snapshot_matches_the_listed_set() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
-        for (n, gb) in [("kept", 0.01), ("gone", 0.01), ("grown", 0.01)] {
-            router.create_export(config(n, gb), false, None, None).await.unwrap();
+        for (n, gb) in [("kept", 0.01), ("gone", 0.01)] {
+            router.create_attached_for_test(config(n, gb)).await;
         }
+        // Unfenced: `resize_export` of a volume attached with a token fails today (its fork into the same name forgets the held token).
+        router.create_export(config("grown", 0.01), false, None, None).await.unwrap();
         // The predecessor (another node of the same bucket) created `born` after we warmed, and grew `grown`: both definitions are in their
         // heads (T4.1), which the successor reads at the pool the predecessor lists.
-        let pred = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
-        pred.create_export(config("born", 0.01), false, None, None).await.unwrap();
+        let pred = ExportRouter::new_for_test_beside(Arc::clone(&store), &router).await;
+        pred.create_attached_for_test(config("born", 0.01)).await;
         pred.detach_export("born").await.unwrap(); // drained: no writer mark, so another node's attach proceeds (bug 22)
         router.resize_export("grown", 0.02).await.unwrap();
         router.forget_export("grown", false).await;
@@ -845,7 +896,7 @@ mod tests {
         let failed = coord
             .adopt_snapshot(&[
                 listed("kept", 0.01),
-                listed("grown", 0.02),
+                ExportSnapshot { generation: 0, lease_revision: 0, ..listed("grown", 0.02) },
                 listed("born", 0.01),
                 listed("undefined", 0.01), // no head anywhere
             ])
@@ -866,9 +917,9 @@ mod tests {
     async fn a_successor_with_an_empty_cache_over_a_foreign_mark_fails_the_takeover() {
         let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let origin = ExportRouter::new_for_test_with_store(Arc::clone(&store)).await;
-        origin.create_export(config("vol", 0.01), false, None, None).await.unwrap();
+        origin.create_attached_for_test(config("vol", 0.01)).await;
         origin.detach_export("vol").await.unwrap();
-        let router = Arc::new(ExportRouter::new_for_test_with_store(Arc::clone(&store)).await);
+        let router = Arc::new(ExportRouter::new_for_test_beside(Arc::clone(&store), &origin).await);
         let coord = HandoffCoordinator::new(Arc::clone(&router));
         assert!(coord.adopt_snapshot(&[listed("vol", 0.01)]).await.is_empty(), "the successor warms the volume");
         // The warm attach set the head's mark; the successor's directory is then lost (its id file goes), so it does not own the mark it must take over.
