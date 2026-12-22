@@ -271,19 +271,9 @@ pub async fn build_router_only(config_path: PathBuf) -> Result<BuiltRouter> {
             .await;
         recovered += fates.iter().filter(|f| **f == glidefs_kernels::export_lifecycle::Fate::Serve).count();
     }
+    // Every re-opened writer's restamp, concurrently and under one bound, before anything serves them.
+    router.await_restamps(None).await;
     info!("{} export(s) serving, {} withheld", recovered, router.withheld_count());
-
-    // FA-supervisor-retry: a withheld export is attempted again on a timer until it serves.
-    if router.withheld_count() > 0 {
-        let router = Arc::clone(router);
-        tokio::spawn(async move {
-            while router.withheld_count() > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let _set = router.export_set_changing().await;
-                router.retry_withheld().await;
-            }
-        });
-    }
 
     // Prefetch chunk metadata from S3.
     {
@@ -602,6 +592,9 @@ async fn serve_with_router_inner(
     info!("GlideFS ready. Available exports:");
     // Tell systemd we're ready (Type=notify). No-op when not running
     // under systemd ($NOTIFY_SOCKET unset).
+    // FA-supervisor-retry: a withheld export (at boot, or by a grow's reopen since) is attempted again on a timer until it serves.
+    tokio::spawn(Arc::clone(&router).supervise_withheld());
+
     crate::sd_notify::notify_ready();
     for export in router.list_exports().await {
         let device_info = export

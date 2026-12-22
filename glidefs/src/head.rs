@@ -586,10 +586,15 @@ pub struct HeadRegister {
 /// to write a create without asking again, so a create cannot skip the gate; it is not `Clone`, so one grant admits one create.
 pub struct Granted(());
 
+/// This call's own create-only head write landed (an ambiguous reply re-read as the head sent included). Only [`HeadRegister::create_granted`]
+/// makes one, so whatever asks for it (the unwind that deletes a failed create's head) cannot be had by a create that adopted a head.
+#[derive(Debug)]
+pub struct Wrote(());
+
 /// What [`HeadRegister::create`] answered.
 pub enum Created {
     /// The head was absent and now holds the create; the writer's handle.
-    Created(HeadHandle),
+    Created(HeadHandle, Wrote),
     /// A head is stored (a create-only refusal): nothing changed. The kernel's create step decides what that means (K4).
     Exists(Box<Read>),
     /// The create did not apply: the key was removed while it was in flight and is absent now (S3's create-only 409).
@@ -734,7 +739,7 @@ impl HeadRegister {
             Written::Landed(o) => {
                 let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: key.clone(), why: "an applied create left no etag" })?;
                 let v_a = adopt(&fresh_of(o.head())).await;
-                Ok(Created::Created(self.handle(key, o, v_a, etag, body)))
+                Ok(Created::Created(self.handle(key, o, v_a, etag, body), Wrote(())))
             }
             Written::Refused(Some(f)) => Ok(Created::Exists(Box::new(self.spills.resolve(&key, io.last_read(&f)?).await?))),
             Written::Refused(None) => Ok(Created::DeletedConcurrently),
@@ -1262,6 +1267,41 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     if f.head().ver == st.v_own.head().ver {
                         let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied clear left no etag" })?;
+                        st.v_own = o;
+                        st.etag = etag;
+                        st.body = r.body;
+                    }
+                    return Ok(());
+                }
+                Written::Refused(_) => {
+                    tries += 1;
+                    if next_try(Site::ManifestRebase, tries, true) == Next::GiveUp {
+                        return Err(Error::Raced);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `W-restamp`: a writer that re-opened its cache and wrote nothing takes a new name (`FreshEvent::Restamp`), so a rollback that named it before
+    /// it re-opened is `MarkMoved`. `mark` and `since` are the name the open found. `Ok`: it landed, or nothing is owed (the kernel refused: the
+    /// head no longer holds that name, or the fence refuses this writer; or there is no head). `Err`: the store did not answer, and the caller tries
+    /// again. A landed write whose answer was lost is found by the next try as a moved name. Conditioned on a fresh read; when that read is this
+    /// writer's own version the written head is adopted, otherwise the next commit rebases over it.
+    pub async fn restamp(&self, held: u128, mark: u128, since: u64) -> Result<()> {
+        let mut st = self.st.lock().await;
+        let mut tries = 0u32;
+        loop {
+            let io = Io::new(&*self.store, &self.key, vec![], Body::default());
+            let Some(f) = io.read().await? else { return Ok(()) };
+            let inc = st.v_own.head().inc;
+            let Ok(c) = hk::step_fresh(&f, &FreshEvent::Restamp { inc, held, mark, since }) else { return Ok(()) };
+            let r = io.last_read(&f)?;
+            let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
+            match hk::write(&io, &c).await? {
+                Written::Landed(o) => {
+                    if f.head().ver == st.v_own.head().ver {
+                        let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied restamp left no etag" })?;
                         st.v_own = o;
                         st.etag = etag;
                         st.body = r.body;

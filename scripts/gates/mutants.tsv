@@ -20,6 +20,7 @@ mut_attach_answers_before_live	y	kernels+glidefs:a_fork_whose_live_put_fails_is_
 mut_attach_dir_ahead_refused	-	glidefs:a_directory_ahead_of_the_head_recovers_and_agrees	-
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_attach_keeps_deviceless	y	kernels	-
+mut_attach_no_hold	y	kernels+glidefs:a_failed_attach_never_tears_down_the_export_another_attach_serves	-
 mut_attach_keeps_superseded_cache	y	kernels+glidefs:a_node_taken_back_does_not_serve_the_copy_it_kept	-
 mut_rollback_leaves_cache	y	kernels+glidefs:a_rollback_is_not_undone_by_the_node_it_rolled_back	-
 mut_absent_head_makes_blank	y	kernels+glidefs:a_restart_over_a_store_with_no_head_touches_nothing_and_creates_nothing	-
@@ -160,6 +161,7 @@ mut_delete_one_owner	-	kernels	-
 mut_delete_pending	y	kernels+models:a_spilled_commit_names_its_m_first_and_loses_no_pack	-
 mut_delete_snapshot_unlicensed	-	glidefs:a_snapshots_markers_are_deleted_only_on_its_own_markers_go_ahead	-
 mut_delete_without_claim	-	glidefs:test_the_delete_decision_needs_every_condition	-
+mut_detach_forgets_withheld	y	kernels	-
 mut_detach_forgives_failed_close	claimed	kernels	GATES-1
 mut_detach_forgives_held_cache	claimed	kernels	GATES-1
 mut_detach_ignores_the_final_sync	y	kernels	-
@@ -204,6 +206,7 @@ mut_f1_never_rotates	y	glidefs:test_a_rotation_with_every_directory_change_synce
 mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+models:a_failed_flush_cycle_loses_no_write	-
 mut_f20_today	y	glidefs:test_a_rotation_refuses_to_overwrite_a_flushing_file	-
 mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands	GATES-1
+mut_rotated_closed_while_kept	y	glidefs:test_flush_syncs_the_rotated_file_a_failed_checkpoint_kept	-
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
 mut_failed_create_clears_ahead	y	kernels	-
@@ -218,6 +221,7 @@ mut_failloud_probe_uncounted	-	glidefs:a_probe_object_that_cannot_be_removed_or_
 mut_family_name_forgets_ix	y	glidefs:a_volume_named_for_a_key_family_is_refused	-
 mut_fast_path_claims	-	glidefs:a_never_snapshotted_volumes_purge_is_one_delete	-
 mut_fast_path_with_cut_hw	y	kernels	-
+mut_marker_before_any_cut	y	kernels+glidefs:test_a_purge_leaves_no_closed_marker_of_a_volume_never_cut	-
 mut_fence_admits_older_tok	y	kernels	head_kernel
 mut_fence_decides_on_stale_read	y	kernels+glidefs:a_reattach_at_a_higher_lease_is_not_refused_its_own_mark+models:h6_a_wake_attaches_twice_and_is_never_refused	-
 mut_flush_unwritten	-	kernels+glidefs:a_flush_waits_for_the_file_write	-
@@ -391,6 +395,7 @@ mut_owed_bad_nonce_is_zero	-	glidefs:an_unparsable_entry_or_a_bad_nonce_is_repor
 mut_owed_forgets_failed	y	glidefs:a_failed_unwind_is_owed_and_a_later_pass_finishes_it	-
 mut_owed_keyed_by_name	-	glidefs:a_purge_and_an_unwind_owed_for_one_name_both_settle	-
 mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
+mut_latched_fence_says_superseded	y	kernels+glidefs:a_latched_writer_with_no_newer_token_is_never_answered_superseded	-
 mut_own_conflict_ends_the_drain	-	kernels+glidefs:a_publish_that_is_always_raced_gives_up_after_its_bound	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
@@ -491,7 +496,7 @@ mut_retired_dir_unseen	y	kernels	-
 mut_retired_dirs_include_live	y	kernels	-
 mut_retry_answers_bare_marker	y	kernels	-
 mut_retry_answers_lowest	y	kernels	-
-mut_rollback_deletes_other	-	kernels	-
+mut_rollback_deletes_other	-	kernels+glidefs:an_unanswered_fork_never_deletes_the_child_another_create_wrote	-
 mut_rollback_forgives_unread	-	kernels	-
 mut_rollback_ignores_inc	y	kernels	-
 mut_rollback_ignores_name	y	kernels+glidefs:a_late_rollback_is_409_once_another_writer_attached	-
@@ -508,6 +513,7 @@ mut_s9_live_by_delta	claimed	glidefs:a_block_zeroed_twice_is_counted_once	GATES-
 mut_save_leaves_tmp	-	glidefs:a_failed_checkpoint_leaves_no_temporary	-
 mut_scan_heads_last	y	kernels	-
 mut_scan_ignores_ownership	y	kernels	-
+mut_scan_reclaims_owed	y	kernels	-
 mut_scan_skips_dead	y	kernels	-
 mut_scan_unmarked_is_owned	y	kernels	-
 mut_scratch_marker_reclaimable	y	glidefs:test_a_bless_scratchs_marker_blocks_the_delete_of_a_pack_marked_dead_before_it+glidefs:a_crashed_bless_scratch_marker_is_reclaimed_once_its_token_is_dead	-
@@ -576,6 +582,7 @@ mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_is_not_absent	-
 mut_unknown_version_is_same	y	kernels	-
 mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
+mut_unwind_deletes_adopted	y	kernels+glidefs:an_unwind_of_a_create_that_adopted_the_head_deletes_nothing	-
 mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
 mut_unwind_keeps_manifest	-	glidefs:a_failed_unwind_purge_is_counted_and_left_to_the_purge_of_the_name	-
 mut_unwind_removes_recovered_wal	claimed	kernels	GATES-1
@@ -629,5 +636,10 @@ mut_zero_held_conflict_halts	y	kernels	-
 mut_request_any_success_relaxes	y	kernels+glidefs:a_small_success_does_not_shorten_a_slow_upload	-
 mut_request_bound_never_grows	y	kernels+glidefs:an_upload_slower_than_its_bound_lands_on_a_later_try	-
 mut_request_unbounded	y	kernels+glidefs:an_attach_is_answered_while_a_pack_put_is_never_answered	-
+mut_restamp_keeps_name	y	kernels+glidefs:a_rollback_named_before_the_writer_came_back_is_refused	-
+mut_reopen_owes_nothing	y	kernels+glidefs:a_rollback_named_before_the_writer_came_back_is_refused	-
 mut_stop_answers_all	y	kernels+glidefs:a_stopping_daemon_answers_retry_later_on_every_route+glidefs:a_request_running_when_the_stop_begins_is_never_answered_not_found	-
 mut_stop_passes_empty_success	y	kernels	-
+mut_teardown_leaves_gate_open	y	kernels+glidefs:bug_repro_a_stop_acknowledges_no_write_after_it_cleared_the_mark	-
+mut_writes_ended_ignores_inflight	y	kernels+glidefs:a_stop_with_a_write_that_never_ends_finishes_and_keeps_the_mark	-
+mut_closed_gate_reopens	y	kernels+glidefs:a_closed_gate_is_never_reopened	-

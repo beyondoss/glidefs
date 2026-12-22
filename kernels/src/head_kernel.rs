@@ -192,6 +192,11 @@ pub enum FreshEvent {
     /// one (live on any node): its next commit is `Fenced`. The operator holds no token of its own. `mark` and `since` are the writer attach the
     /// refusal reported: a head that names another one is left (`MarkMoved`), so a rollback that lands late accepts no loss nobody was told of.
     Rollback { inc: u128, mark: u128, since: u64 },
+    /// A writer that re-opened the same cache and wrote nothing (same token, same holder, its own mark) takes a new name: `mark_since` moves, so a
+    /// rollback that named the writer before it re-opened is `MarkMoved`. `mark` and `since` are the name the open found: a head that no longer holds
+    /// it (an attach renamed it, a clear or a rollback dropped it, an earlier restamp landed unanswered) has nothing left to restamp, and neither has
+    /// a writer the fence refuses. Every refusal therefore means "not owed" ([`lemma_an_owed_restamp_is_admitted`]).
+    Restamp { inc: u128, held: u128, mark: u128, since: u64 },
     /// The purge claim: `Purging`, token `MAX`.
     Claim { inc: u128 },
     /// Owns `def`; the held token only has to pass the fence.
@@ -252,6 +257,7 @@ pub open spec fn ev_inc_f(ev: FreshEvent) -> u128 {
         FreshEvent::Resize { inc, .. } => inc,
         FreshEvent::Clear { inc, .. } => inc,
         FreshEvent::Rollback { inc, .. } => inc,
+        FreshEvent::Restamp { inc, .. } => inc,
     }
 }
 
@@ -270,12 +276,13 @@ pub open spec fn ev_held_f(ev: FreshEvent) -> u128 {
         FreshEvent::Resize { held, .. } => held,
         FreshEvent::Clear { held, .. } => held,
         FreshEvent::Rollback { .. } => 0,
+        FreshEvent::Restamp { held, .. } => held,
     }
 }
 
 /// The fresh events that write under the fence: they carry a held token that must not be below the stored one.
 pub open spec fn fenced_write_f(ev: FreshEvent) -> bool {
-    ev is Resize || ev is Clear
+    ev is Resize || ev is Clear || ev is Restamp
 }
 
 pub open spec fn with_inc_o(ev: OwnedEvent, inc: u128) -> OwnedEvent {
@@ -292,6 +299,7 @@ pub open spec fn with_inc_f(ev: FreshEvent, inc: u128) -> FreshEvent {
         FreshEvent::Resize { held, def, .. } => FreshEvent::Resize { inc, held, def },
         FreshEvent::Clear { held, .. } => FreshEvent::Clear { inc, held },
         FreshEvent::Rollback { mark, since, .. } => FreshEvent::Rollback { inc, mark, since },
+        FreshEvent::Restamp { held, mark, since, .. } => FreshEvent::Restamp { inc, held, mark, since },
     }
 }
 
@@ -444,6 +452,20 @@ pub open spec fn step_fresh_spec(pred: Head, ev: FreshEvent) -> Result<Checked, 
                         mark_since: if cfg!(feature = "mut_clear_keeps_mark") { pred.mark_since } else { 0 },
                         ..pred
                     }, pred.ver)),
+            },
+            FreshEvent::Restamp { held, mark, since, .. } => match fence_spec(pred, held) {
+                Some(r) => Err(r),
+                None => if pred.mark == 0 {
+                    Err(Refusal::NoMark)
+                } else if mark != pred.mark || since != pred.mark_since {
+                    Err(Refusal::MarkMoved)
+                } else {
+                    Ok(mk_checked(Head {
+                            ver: (pred.ver + 1) as u64,
+                            mark_since: if cfg!(feature = "mut_restamp_keeps_name") { pred.mark_since } else { (pred.ver + 1) as u64 },
+                            ..pred
+                        }, pred.ver))
+                },
             },
             FreshEvent::Rollback { mark, since, .. } => if pred.life != Life::Live {
                 Err(Refusal::BadLife)
@@ -1129,6 +1151,39 @@ fn step_fresh_head(pred: &Head, ev: &FreshEvent) -> (r: Result<Checked, Refusal>
                     },
                     cond: pred.ver,
                 }),
+            },
+        },
+        FreshEvent::Restamp { inc, held, mark, since } => match gate(pred, *inc) {
+            Some(x) => Err(x),
+            None => match fence(pred, *held) {
+                Some(x) => Err(x),
+                None => if pred.mark == 0 {
+                    Err(Refusal::NoMark)
+                } else if *mark != pred.mark || *since != pred.mark_since {
+                    Err(Refusal::MarkMoved)
+                } else {
+                    Ok(Checked {
+                        head: Head {
+                            fmt: pred.fmt,
+                            holder: pred.holder,
+                            class: pred.class,
+                            vol: pred.vol,
+                            inc: pred.inc,
+                            ver: pred.ver + 1,
+                            tok: pred.tok,
+                            life: pred.life,
+                            def: pred.def,
+                            published: pred.published,
+                            cut_hw: pred.cut_hw,
+                            indexed: pred.indexed,
+                            manifest: pred.manifest,
+                            mark: pred.mark,
+                            mark_since: if cfg!(feature = "mut_restamp_keeps_name") { pred.mark_since } else { pred.ver + 1 },
+                            rollbacks: pred.rollbacks,
+                        },
+                        cond: pred.ver,
+                    })
+                },
             },
         },
         FreshEvent::Rollback { inc, mark, since } => match gate(pred, *inc) {
@@ -2226,7 +2281,7 @@ pub proof fn thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_
         made_f(pred, ev).inc == pred.inc,
         made_f(pred, ev).ver == pred.ver + 1,
         ev is Seize ==> made_f(pred, ev).tok == ev->Seize_tok && made_f(pred, ev).life == pred.life,
-        (ev is Clear || ev is Resize) ==> made_f(pred, ev).tok == pred.tok && made_f(pred, ev).life == pred.life,
+        (ev is Clear || ev is Resize || ev is Restamp) ==> made_f(pred, ev).tok == pred.tok && made_f(pred, ev).life == pred.life,
         ev is Rollback ==> made_f(pred, ev).tok == pred.tok + 1 && made_f(pred, ev).life == pred.life,
         ev is Claim ==> made_f(pred, ev).life == Life::Purging,
 {
@@ -2291,6 +2346,78 @@ pub proof fn thm_a_rollback_fences_the_prior_writer(pred: Head, ev: FreshEvent)
     ensures
         made_f(pred, ev).tok == pred.tok + 1,
         fence_spec(made_f(pred, ev), pred.tok) == Some(Refusal::Fenced),
+{
+}
+
+/// Whether an open that found a writer's mark `(found_mark, found_since)` and now holds `(mark, since)` left that name standing, so it owes a
+/// restamp. An open whose own seize wrote the head renamed it ([`thm_a_seize_sets_its_mark`]); one that found no mark, or set another, has no old
+/// name to retire.
+pub open spec fn owes_restamp_spec(found_mark: u128, found_since: u64, mark: u128, since: u64) -> bool {
+    // `mut_reopen_owes_nothing`: the open that wrote nothing keeps the name (the hole this closes).
+    !cfg!(feature = "mut_reopen_owes_nothing") && found_mark != 0 && mark == found_mark && since == found_since
+}
+
+pub fn owes_restamp(found_mark: u128, found_since: u64, mark: u128, since: u64) -> (r: bool)
+    ensures
+        r == owes_restamp_spec(found_mark, found_since, mark, since),
+{
+    !cfg!(feature = "mut_reopen_owes_nothing") && found_mark != 0 && mark == found_mark && since == found_since
+}
+
+/// An open that left the name it found standing owes its replacement, and one whose writer's name moved, or that found no mark, owes nothing.
+pub proof fn thm_a_name_left_standing_is_owed(mark: u128, since: u64, now_mark: u128, now_since: u64)
+    ensures
+        mark != 0 && now_mark == mark && now_since == since ==> owes_restamp_spec(mark, since, now_mark, now_since),
+        mark == 0 || now_mark != mark || now_since != since ==> !owes_restamp_spec(mark, since, now_mark, now_since),
+{
+}
+
+/// A rollback that named the writer before its restamp is refused after it: the writer keeps its mark and its token.
+pub proof fn thm_a_rollback_named_before_a_restamp_is_refused(pred: Head, held: u128)
+    requires
+        step_fresh_spec(pred, FreshEvent::Restamp { inc: pred.inc, held, mark: pred.mark, since: pred.mark_since }) is Ok,
+        pred.mark_since <= pred.ver,
+        pred.ver + 1 < u64::MAX,
+    ensures
+        step_fresh_spec(
+            made_f(pred, FreshEvent::Restamp { inc: pred.inc, held, mark: pred.mark, since: pred.mark_since }),
+            FreshEvent::Rollback { inc: pred.inc, mark: pred.mark, since: pred.mark_since },
+        ) == Err::<Checked, Refusal>(Refusal::MarkMoved),
+{
+}
+
+/// The writer's own next commit is not stale after a restamp: a commit conditioned on the head before it finds the head at its token, its
+/// `published` and its manifest, and rebases; and a commit that lands first leaves the restamp admitted.
+pub proof fn thm_a_restamp_and_the_writers_commit_both_work(pred: Head, v_a: Head, commit: OwnedEvent, held: u128)
+    requires
+        held == pred.tok,
+        pred.ver + 2 < u64::MAX,
+    ensures
+        ({
+            let e = FreshEvent::Restamp { inc: pred.inc, held, mark: pred.mark, since: pred.mark_since };
+            step_fresh_spec(pred, e) is Ok ==> on_conflict_spec(Some(made_f(pred, e)), false, pred.inc, held, pred, v_a) == Conflict::Rebase
+        }),
+        ({
+            let e = FreshEvent::Restamp { inc: pred.inc, held, mark: pred.mark, since: pred.mark_since };
+            commit is Commit && commit->Commit_held == held && step_owned_spec(pred, commit) is Ok && step_fresh_spec(pred, e) is Ok
+                ==> step_fresh_spec(made_o(pred, commit), e) is Ok
+        }),
+{
+}
+
+/// Liveness partner: an owed restamp is admitted on a `Live` head still holding the name the open found, under a token the fence admits, and after it
+/// nothing is owed. Under the fairness axiom that the store answers one attempt, every owed restamp therefore settles: it lands here, or the step
+/// refuses, and it refuses only when the head no longer holds that name or the fence refuses the writer.
+pub proof fn lemma_an_owed_restamp_is_admitted(pred: Head, held: u128, mark: u128, since: u64)
+    requires
+        since <= pred.ver,
+        pred.ver < u64::MAX,
+    ensures
+        ({
+            let e = FreshEvent::Restamp { inc: pred.inc, held, mark, since };
+            &&& step_fresh_spec(pred, e) is Ok <==> fence_spec(pred, held) is None && mark != 0 && pred.mark == mark && pred.mark_since == since
+            &&& step_fresh_spec(pred, e) is Ok ==> !owes_restamp_spec(mark, since, made_f(pred, e).mark, made_f(pred, e).mark_since)
+        }),
 {
 }
 

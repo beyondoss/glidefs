@@ -3101,7 +3101,7 @@ mod tests {
             .create_unheld("vm1", crate::block::fence::compose_token(1, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into())
             .await
             .unwrap();
-        assert!(matches!(made, crate::head::Created::Created(_)));
+        assert!(matches!(made, crate::head::Created::Created(..)));
 
         // The collector's register is a different (empty) one: it reads no head for this pool.
         let other: Arc<dyn crate::metastore::MetaStore> = Arc::new(crate::metastore::objects::ObjectMetaStore::new(
@@ -4514,7 +4514,7 @@ mod tests {
         let mut vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         let tok1 = crate::block::fence::compose_token(1, 0);
         let handle = match cs.heads().unwrap().create_unheld("vm1", tok1, crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap() {
-            crate::head::Created::Created(h) => h,
+            crate::head::Created::Created(h, _) => h,
             _ => panic!("fresh volume"),
         };
         let commit = |vm: &VolumeManifest| crate::head::Commit { manifest: vm.serialize().unwrap().into(), held: tok1, cut: false, keys: vec![] };
@@ -4550,7 +4550,7 @@ mod tests {
         cs.stream_chunk_pack(0, p1, one_block_pack(3), 4096, &owner("vm1", 1)).await.unwrap();
         let vm = VolumeManifest::new(1024 * 1024 * 1024, 131072);
         let made = cs.heads().unwrap().create_unheld("vm1", crate::block::fence::compose_token(2, 0), crate::head::HeadLife::Live, bytes::Bytes::from_static(b"{}"), vm.serialize().unwrap().into()).await.unwrap();
-        assert!(matches!(made, crate::head::Created::Created(_)));
+        assert!(matches!(made, crate::head::Created::Created(..)));
         // Gone: no head, no definition.
         let p2: PackId = 0x3232323232323232;
         cs.stream_chunk_pack(0, p2, one_block_pack(4), 4096, &owner("vmgone", 1)).await.unwrap();

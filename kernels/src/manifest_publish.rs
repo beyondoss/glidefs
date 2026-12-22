@@ -432,6 +432,23 @@ pub fn ending_of(f: Failure) -> (e: Ending)
     }
 }
 
+/// Whether a failure proves the writer's volume has a newer owner or is gone: the only two cases a caller may be told `superseded`, on which it
+/// releases the export and drops what was not published. A purge proves itself (`Gone`). `Fenced` proves it only when a newer token was seen
+/// (`newer_seen`): a write path latched for any other reason refuses with the same error, and nothing says another node holds the volume.
+/// The liveness half is the other direction of the `iff`: a purged volume and a seen newer token are always said.
+///
+/// Mutation: `mut_latched_fence_says_superseded` says it for any latched writer.
+pub fn says_superseded(f: Failure, newer_seen: bool) -> (b: bool)
+    ensures
+        b <==> (f == Failure::Gone || (f == Failure::Fenced && newer_seen)),
+{
+    match f {
+        Failure::Gone => true,
+        Failure::Fenced => newer_seen || cfg!(feature = "mut_latched_fence_says_superseded"),
+        Failure::Conflict | Failure::Unversioned | Failure::Raced => false,
+    }
+}
+
 /// Whether a failed publish latches the writer's `fenced` flag, so the write path stops acking writes that can never commit. Every failure does:
 /// each ends the scheduler (`Abandon` or `Halt`), and a stopped scheduler with the write path still acking is the NEW-5 bug (writes acked and never
 /// flushed until a re-attach). `publish_error` asks this, so a new failure kind cannot stop the scheduler and leave the latch off.
@@ -1731,6 +1748,16 @@ mod tests {
     }
 
     /// `mut_own_conflict_ends_the_drain`: a refusal under the writer's own lineage never abandons its work.
+    #[test]
+    fn superseded_is_said_only_of_a_purge_or_a_seen_newer_token() {
+        assert!(says_superseded(Failure::Gone, false));
+        assert!(says_superseded(Failure::Fenced, true));
+        assert!(!says_superseded(Failure::Fenced, false), "a latched writer proves no newer owner");
+        for f in [Failure::Conflict, Failure::Unversioned, Failure::Raced] {
+            assert!(!says_superseded(f, true), "{f:?}");
+        }
+    }
+
     #[test]
     fn only_a_foreign_newer_token_or_a_purge_abandons() {
         assert_eq!(ending_of(Failure::Fenced), Ending::Abandon);

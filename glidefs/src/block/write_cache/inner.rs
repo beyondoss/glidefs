@@ -748,6 +748,10 @@ pub(crate) struct CacheInner {
     /// Latched when a failed write's slot could not be emptied (`discard_failed_write`): writes are refused until a restart.
     pub(super) slot_unemptied: AtomicBool,
 
+    /// The writer's name this open found on the head and has not yet replaced (`(mark, mark_since)`, `head_kernel::owes_restamp`): `None` owes
+    /// nothing. Set before the flush scheduler starts; the scheduler settles it (`WriteCache::restamp`).
+    pub(super) restamp: tokio::sync::watch::Sender<Option<(u128, u64)>>,
+
     /// Monotonic sequence counter for WAL replay ordering and snapshot versioning.
     /// Lock-free AtomicU64.
     pub(super) sequence: SequenceNumber,
@@ -843,6 +847,10 @@ pub(crate) struct CacheInner {
     /// stops. Self-contained so the cache fences itself without reaching for the
     /// handler/router.
     pub(crate) fenced: AtomicBool,
+
+    /// Set with `fenced` when what latched it was another owner seen (`latch_fenced_by_newer_owner`); read only into the refusal's
+    /// `CacheError::Fenced { newer_owner }`.
+    pub(crate) newer_owner: AtomicBool,
     /// This cache's unpublished blocks were already counted as dropped (`ExportRouter::report_stranded`).
     pub(crate) stranded_counted: AtomicBool,
 
@@ -889,6 +897,9 @@ pub(crate) struct CacheInner {
     pub(super) flush_group: parking_lot::Mutex<glidefs_kernels::durability::GroupState>,
     pub(super) flush_group_cv: parking_lot::Condvar,
 
+    /// Test seam: the metadata snapshot fails at its first write (a full disk), before it syncs any data.
+    #[cfg(test)]
+    pub(super) meta_write_fails: AtomicBool,
     /// Test: every directory fsync fails.
     #[cfg(test)]
     pub(super) dir_sync_fails: AtomicBool,
@@ -1920,6 +1931,10 @@ impl CacheInner {
             .create(true)
             .truncate(true)
             .open(tmp_path)?;
+        #[cfg(test)]
+        if self.meta_write_fails.load(Ordering::Acquire) {
+            return Err(CacheError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC)));
+        }
 
         // Incremental CRC32 hasher — fed every byte written to the file.
         let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);

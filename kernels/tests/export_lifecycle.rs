@@ -3,7 +3,7 @@
 
 use glidefs_kernels::detach_kernel::{detach_reported, drained};
 use glidefs_kernels::export_lifecycle::{
-    DefRead, Fate, Gate, Lineage, Mutation, Recovery, Stored, bless_drained, boot_fate, lineage_record, mutation_gate, owed_after_close,
+    DefRead, Fate, Gate, Lineage, Mutation, Recovery, Stored, bless_drained, boot_fate, detach_withheld, lineage_record, mutation_gate, owed_after_close,
     local_files_done, unwind_removes_local_files,
 };
 
@@ -90,4 +90,12 @@ fn a_local_removal_is_done_only_with_every_file_gone() {
     assert!(!local_files_done(1), "one file could not be removed");
     assert!(!local_files_done(8));
     assert!(local_files_done(0), "every file gone: done");
+}
+
+/// `mut_detach_forgets_withheld`: a detach is refused while a retry can still serve the export; one that can never serve is detached.
+#[test]
+fn a_detach_gives_up_only_an_export_that_can_never_serve() {
+    assert!(!detach_withheld(Fate::Withhold503, false));
+    assert!(detach_withheld(Fate::Withhold503, true));
+    assert!(detach_withheld(Fate::Withhold410, false));
 }

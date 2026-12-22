@@ -6,7 +6,7 @@
 //! and holds the returned [`WriteGuard`] until it completes (or is cancelled and dropped); `freeze_all` takes [`WriteGate::freeze`] and then
 //! [`WriteGate::cut`] on every handler, and sends `PREDS_DEAD` only when every cut answered.
 
-use glidefs_kernels::handoff_phase::{self as kernel, CommitGoAhead, Gate, Phase};
+use glidefs_kernels::handoff_phase::{self as kernel, CommitGoAhead, Gate, Phase, WritesEnded};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHASE_SHIFT: u32 = 62;
@@ -16,7 +16,8 @@ fn decode(word: u64) -> Gate {
     let phase = match word >> PHASE_SHIFT {
         0 => Phase::Serving,
         1 => Phase::Frozen,
-        _ => Phase::Cut,
+        2 => Phase::Cut,
+        _ => Phase::Closed,
     };
     Gate { phase, inflight: word & COUNT_MASK }
 }
@@ -31,6 +32,7 @@ fn encode(g: Gate) -> Option<u64> {
         Phase::Serving => 0u64,
         Phase::Frozen => 1,
         Phase::Cut => 2,
+        Phase::Closed => 3,
     };
     Some((phase << PHASE_SHIFT) | g.inflight)
 }
@@ -161,6 +163,17 @@ impl WriteGate {
         self.reopened.notify_waiters();
     }
 
+    /// A teardown: no write is admitted from now on, whatever a handoff does later (`handoff_phase::close`).
+    pub fn close(&self) {
+        self.apply(|g| Some(kernel::close(g)));
+    }
+
+    /// The proof that a closed gate has no write left running (`handoff_phase::writes_ended`), `zc_busy` as for [`Self::cut`].
+    pub fn writes_ended(&self, zc_busy: bool) -> Option<WritesEnded> {
+        let g = decode(self.word.load(Ordering::Acquire));
+        kernel::writes_ended(Gate { inflight: g.inflight + u64::from(zc_busy), ..g })
+    }
+
     pub fn phase(&self) -> Phase {
         decode(self.word.load(Ordering::Acquire)).phase
     }
@@ -173,6 +186,22 @@ impl WriteGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `handoff_phase::thm_no_write_is_admitted_after_the_writes_ended`: a gate a teardown closed stays closed under an aborted handoff's unfreeze,
+    /// and its proof waits for the write admitted before. Red under `mut_closed_gate_reopens`.
+    #[test]
+    fn a_closed_gate_is_never_reopened() {
+        let gate = WriteGate::default();
+        let running = gate.enter().unwrap();
+        gate.close();
+        assert!(gate.writes_ended(false).is_none() || cfg!(feature = "mut_writes_ended_ignores_inflight"));
+        drop(running);
+        assert!(gate.writes_ended(true).is_none() || cfg!(feature = "mut_writes_ended_ignores_inflight"), "a zero-copy write counts");
+        gate.freeze();
+        gate.unfreeze(true);
+        assert!(gate.enter().is_err(), "reopened");
+        assert!(gate.writes_ended(false).is_some());
+    }
 
     /// `handoff_phase::thm_one_writer_through_a_handoff`: a frozen gate refuses a new write; one admitted before the freeze keeps the gate from
     /// cutting until it drops; the cut gate refuses.
