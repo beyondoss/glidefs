@@ -219,6 +219,8 @@ async fn an_attach_over_a_damaged_file_of_an_undrained_volume(file: &str) {
     let (status, body) = n0.put("attach", Some(&vol), 1).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body["error"].as_str().unwrap().starts_with("cache_lost:"), "{body}");
+    // The directory may hold the only copy of acknowledged writes: the refusal removes nothing.
+    assert!(path.exists() && n0.dir.path().join("vol.cache").exists(), "kept for the operator");
     let (status, body) = n0.rollback(&s3, &vol).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     n0.attach(&vol, 2).await;

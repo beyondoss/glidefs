@@ -79,7 +79,7 @@ pub proof fn lemma_a_slot_a_crash_left_is_never_damaged(present: u64, len: u64, 
 /// is read exactly when it has its length and checks, so the writer's own file always is (completeness) and no other is.
 pub fn replaced_verdict(len_ok: bool, checks: bool) -> (r: bool)
     ensures
-        r == (len_ok && (checks || cfg!(feature = "mut_damaged_record_accepted"))),
+        r == (len_ok && checks),
 {
     len_ok && (checks || cfg!(feature = "mut_damaged_record_accepted"))
 }
@@ -94,7 +94,7 @@ pub enum Damaged {
 }
 
 pub open spec fn damaged_open_spec(mark: u128, passive: bool) -> Damaged {
-    if (mark == 0 || cfg!(feature = "mut_damaged_dir_dropped_under_mark")) && !passive { Damaged::Discard } else { Damaged::Lost }
+    if mark == 0 && !passive { Damaged::Discard } else { Damaged::Lost }
 }
 
 /// `mark`: the head's writer mark; `passive`: a handoff successor, whose predecessor still holds the files. The row's text: a damaged directory
