@@ -689,6 +689,7 @@ impl ExportMetrics {
             flush_task_panics: self.flush_task_panics.load(Ordering::Relaxed),
             flush_degraded: self.flush_degraded.load(Ordering::Relaxed) != 0,
             write_cache_degraded: self.write_cache_degraded.load(Ordering::Relaxed) != 0,
+            local_sync_failed: false,
             dirty_blocks: None,
             syncing_blocks: None,
             dirty_bytes: None,
@@ -750,6 +751,8 @@ pub struct MetricsSnapshot {
     /// True if a mutating handler panicked and left write_cache state
     /// potentially poisoned. While true, all ops on this export return EIO.
     pub write_cache_degraded: bool,
+    /// A sync of the cache's data files or WAL failed: no FLUSH succeeds until the export is opened again.
+    pub local_sync_failed: bool,
 
     // Cache state (populated by router)
     /// Number of dirty blocks waiting to be synced to S3
@@ -873,6 +876,7 @@ impl MetricsSnapshot {
         let _ = writeln!(out, "glidefs_flush_task_panics_total{{{label}}} {}", self.flush_task_panics);
         let _ = writeln!(out, "glidefs_flush_degraded{{{label}}} {}", u64::from(self.flush_degraded));
         let _ = writeln!(out, "glidefs_write_cache_degraded{{{label}}} {}", u64::from(self.write_cache_degraded));
+        let _ = writeln!(out, "glidefs_local_sync_failed{{{label}}} {}", u64::from(self.local_sync_failed));
 
         // Cache state (gauges)
         if let Some(dirty) = self.dirty_blocks {
@@ -1036,6 +1040,8 @@ pub fn prometheus_header() -> &'static str {
 # TYPE glidefs_flush_degraded gauge
 # HELP glidefs_write_cache_degraded 1 if a mutating handler panicked and the write_cache is potentially poisoned (all ops return EIO until daemon restart)
 # TYPE glidefs_write_cache_degraded gauge
+# HELP glidefs_local_sync_failed 1 if a sync of the local cache failed: every FLUSH fails until the export is opened again; drain or detach it
+# TYPE glidefs_local_sync_failed gauge
 # HELP glidefs_read_latency_seconds NBD read operation latency
 # TYPE glidefs_read_latency_seconds histogram
 # HELP glidefs_write_latency_seconds NBD write operation latency
