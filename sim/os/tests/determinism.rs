@@ -110,13 +110,22 @@ fn child(name: &str, seed: u64, schedule: &str, trace: &str) -> ! {
     std::process::exit(0);
 }
 
+/// One run, with a temporary directory to itself: virtual time gives every run the same "random" file names, and two that share a directory would
+/// see each other. The path's length is the same for every run of one seed, since what is allocated follows from it.
 fn start(name: &str, seed: u64, schedule: Schedule, trace: &str) -> Output {
+    let tmp = format!("{}/{name}-{seed}-{}", env!("CARGO_TARGET_TMPDIR"), matches!(schedule, Schedule::Pct { .. }));
+    if std::fs::exists(&tmp).expect("tmp") {
+        std::fs::remove_dir_all(&tmp).expect("a run's old directory goes");
+    }
+    std::fs::create_dir_all(&tmp).expect("a run's directory");
     let schedule = match schedule {
         Schedule::Random { one_in } => format!("random:{one_in}"),
         Schedule::Pct { depth } => format!("pct:{depth}"),
     };
     let me = std::env::current_exe().expect("this program");
-    Command::new(me).args(["--child", name, &seed.to_string(), &schedule, trace]).output().expect("spawn")
+    let o = Command::new(me).args(["--child", name, &seed.to_string(), &schedule, trace]).env("TMPDIR", &tmp).output().expect("spawn");
+    std::fs::remove_dir_all(&tmp).expect("a run's directory goes");
+    o
 }
 
 fn describe(o: &Output) -> String {
@@ -358,9 +367,7 @@ fn tokio_runtime() -> String {
 }
 
 fn tokio_fs() -> String {
-    // the same names in every run: a path's length decides what is allocated, and so where
-    let dir = format!("{}/fs-{}", env!("CARGO_TARGET_TMPDIR"), std::process::id());
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::env::temp_dir().display().to_string();
     let out = tasks('a'..='d', |c, log| {
         let path = format!("{dir}/{c}");
         async move {
@@ -371,7 +378,6 @@ fn tokio_fs() -> String {
             }
         }
     });
-    std::fs::remove_dir_all(&dir).unwrap();
     out
 }
 
