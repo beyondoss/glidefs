@@ -6,8 +6,10 @@
 use std::io::{self, Read, Seek, Write};
 use std::sync::Arc;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
+use glidefs_kernels::layer_blob::{Blob, blob_verdict};
 use oci_registry::{Credentials, OciDescriptor, Reference, ResolvedImage};
+use sha2::{Digest, Sha256};
 use tokio_util::io::StreamReader;
 use tracing::{debug, warn};
 
@@ -136,26 +138,48 @@ fn boot_ranges_to_blocks(ranges: &[(u64, u64)]) -> Vec<u64> {
     set.into_iter().collect()
 }
 
-/// Download and decompress a single layer to a seekable temp file.
+/// The layer media types this crate decodes: a gzip'd tar, under its OCI and Docker names.
+const GZIP_LAYER_MEDIA_TYPES: [&str; 4] = [
+    "application/vnd.oci.image.layer.v1.tar+gzip",
+    "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+    "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip",
+];
+
+/// Refuse, by name and before any byte is fetched, a layer this crate cannot read and check.
+fn check_readable(layer: &OciDescriptor) -> io::Result<()> {
+    let refuse = |what: &str, value: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("layer {}: unsupported {what} '{value}'", layer.digest),
+        ))
+    };
+    if !GZIP_LAYER_MEDIA_TYPES.contains(&layer.media_type.as_str()) {
+        return refuse("media type", &layer.media_type);
+    }
+    match layer.digest.split_once(':') {
+        Some(("sha256", _)) => Ok(()),
+        _ => refuse("digest algorithm", &layer.digest),
+    }
+}
+
+/// Download and decompress a single layer to a seekable temp file. The file is returned only when [`read_layer_blob`] accepted the
+/// whole blob, so nothing is published or stored from a blob that was not checked.
 pub async fn pull_layer_to_tempfile(
     client: &oci_registry::RegistryClient,
     image: &Reference,
     layer: &OciDescriptor,
     auth: &Credentials,
 ) -> Result<std::fs::File, PullError> {
+    check_readable(layer)?;
     let stream = client.pull_layer(image, layer, auth).await?;
     let async_reader = StreamReader::new(stream);
-    let layer_digest = layer.digest.clone();
+    let layer = layer.clone();
 
     let file = tokio::task::spawn_blocking(move || {
         let sync_reader = tokio_util::io::SyncIoBridge::new(async_reader);
         let mut tmpfile = tempfile::tempfile()?;
-        bounded_gz_copy(
-            sync_reader,
-            &mut tmpfile,
-            DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES,
-            &layer_digest,
-        )?;
+        read_layer_blob(sync_reader, &layer, &mut tmpfile, DEFAULT_MAX_LAYER_DECOMPRESSED_BYTES)?;
         tmpfile.seek(io::SeekFrom::Start(0))?;
         Ok::<_, io::Error>(tmpfile)
     })
@@ -165,33 +189,71 @@ pub async fn pull_layer_to_tempfile(
     Ok(file?)
 }
 
-/// Stream gzip data from `src` into `dst`, capped at `cap` decompressed bytes.
+/// Counts and hashes every byte read from a blob and remembers its end. After the end the source is not polled again.
+struct BlobSource<R> {
+    inner: R,
+    sha256: Sha256,
+    read: u64,
+    at_end: bool,
+}
+
+impl<R: Read> Read for BlobSource<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.at_end || buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.at_end = n == 0;
+        self.read += n as u64;
+        self.sha256.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// The one reader of a layer blob: decompress `src` into `dst`, every gzip member of it, and answer `Ok` only when every compressed
+/// byte was read and their sha256 and count are the manifest's (`layer_blob::blob_verdict`). `dst` holds unchecked bytes until then.
 ///
-/// Uses `Read::take(cap + 1)` so we can distinguish "source ended at or under
-/// the cap" from "source had more bytes but we stopped" — the latter is the
-/// bomb signal. `layer_label` is included in the error / log for diagnostics.
-fn bounded_gz_copy<R: Read, W: Write>(
-    src: R,
-    dst: &mut W,
-    cap: u64,
-    layer_label: &str,
-) -> io::Result<u64> {
-    let mut bounded = GzDecoder::new(src).take(cap.saturating_add(1));
-    let written = io::copy(&mut bounded, dst)?;
+/// `cap` bounds the decompressed size over all members (a decompression bomb). The source is read at most one byte past the declared
+/// size, so a registry that never ends the stream cannot hold the bless.
+fn read_layer_blob<R: Read, W: Write>(src: R, layer: &OciDescriptor, dst: &mut W, cap: u64) -> io::Result<u64> {
+    let label = &layer.digest;
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("layer {label}: {e}"));
+    let limit = u64::try_from(layer.size).unwrap_or(0).saturating_add(1);
+    let mut src = BlobSource { inner: src.take(limit), sha256: Sha256::new(), read: 0, at_end: false };
+    let decoded = {
+        #[cfg(not(feature = "mut_oci12_one_member"))]
+        let decoder = MultiGzDecoder::new(&mut src);
+        // Today: the first member's trailer ends the layer.
+        #[cfg(feature = "mut_oci12_one_member")]
+        let decoder = flate2::read::GzDecoder::new(&mut src);
+        io::copy(&mut decoder.take(cap.saturating_add(1)), dst)
+    };
+    let written = decoded.map_err(named)?;
     if written > cap {
         warn!(
-            layer = %layer_label,
+            layer = %label,
             cap_bytes = cap,
             "layer decompression hit the cap — refusing as possible decompression bomb",
         );
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "layer {layer_label}: decompressed size exceeds {cap}-byte cap (possible decompression bomb)",
-            ),
+            format!("layer {label}: decompressed size exceeds {cap}-byte cap (possible decompression bomb)"),
         ));
     }
-    Ok(written)
+    // Whatever the decoder did not ask for is still part of the blob.
+    io::copy(&mut src, &mut io::sink()).map_err(named)?;
+
+    let computed = format!("sha256:{:x}", src.sha256.finalize());
+    match blob_verdict(src.at_end, src.read, layer.size, computed.as_bytes(), layer.digest.as_bytes()) {
+        Blob::Accept => Ok(written),
+        refused => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "layer {label}: the blob read is not the one the manifest names ({refused:?}: read {} bytes with digest {computed}, the manifest says {} bytes)",
+                src.read, layer.size,
+            ),
+        )),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -223,43 +285,91 @@ mod tests {
         enc.finish().unwrap()
     }
 
+    fn descriptor(blob: &[u8]) -> OciDescriptor {
+        OciDescriptor {
+            media_type: GZIP_LAYER_MEDIA_TYPES[0].to_string(),
+            digest: format!("sha256:{:x}", Sha256::digest(blob)),
+            size: blob.len() as i64,
+            ..Default::default()
+        }
+    }
+
+    fn gz(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    const CAP: u64 = 4 * 1024 * 1024;
+
     #[test]
-    fn bounded_gz_copy_accepts_layer_under_cap() {
-        // 1 MB of zeros, cap at 4 MB — should pass.
-        let gz = make_zero_gz(1024 * 1024);
+    fn a_layer_under_the_cap_is_read() {
+        let blob = make_zero_gz(1024 * 1024);
         let mut dst = Vec::new();
-        let written =
-            bounded_gz_copy(&gz[..], &mut dst, 4 * 1024 * 1024, "test-ok").expect("under cap");
+        let written = read_layer_blob(&blob[..], &descriptor(&blob), &mut dst, CAP).expect("under cap");
         assert_eq!(written, 1024 * 1024);
         assert_eq!(dst.len(), 1024 * 1024);
     }
 
+    /// OCI-12 (`mut_oci12_one_member`): a layer of several gzip members (eStargz) is the concatenation of all of them.
     #[test]
-    fn bounded_gz_copy_rejects_bomb_over_cap() {
-        // 2 MB of zeros compresses to a few KB; cap at 1 MB → bomb.
-        let gz = make_zero_gz(2 * 1024 * 1024);
+    fn a_layer_of_several_gzip_members_is_read_whole() {
+        let blob = [gz(b"first member "), gz(b"second member "), gz(b""), gz(b"last")].concat();
         let mut dst = Vec::new();
-        let err = bounded_gz_copy(&gz[..], &mut dst, 1024 * 1024, "test-bomb")
-            .expect_err("bomb must be rejected");
+        read_layer_blob(&blob[..], &descriptor(&blob), &mut dst, CAP).expect("a well-formed blob");
+        assert_eq!(String::from_utf8_lossy(&dst), "first member second member last");
+    }
+
+    /// OCI-12 (`mut_oci12_today`): a short blob (cut at a member boundary, where the decoder sees a whole stream), a long one, another
+    /// layer, a wrong or negative size and bytes after the last member are all refused.
+    #[test]
+    fn a_blob_that_is_not_the_manifests_is_refused() {
+        let first = gz(b"first member ");
+        let blob = [first.clone(), gz(b"second member")].concat();
+        let other = gz(b"another layer");
+        let padded = [blob.clone(), vec![0; 512]].concat();
+        let named = descriptor(&blob);
+        for (what, served, layer) in [
+            ("short", first, named.clone()),
+            ("long", [blob.clone(), gz(b"appended")].concat(), named.clone()),
+            ("other", other.clone(), OciDescriptor { size: other.len() as i64, ..named.clone() }),
+            ("negative size", blob.clone(), OciDescriptor { size: -1, ..named.clone() }),
+            ("size too large", blob.clone(), OciDescriptor { size: named.size + 1, ..named.clone() }),
+            ("padded", padded.clone(), descriptor(&padded)),
+        ] {
+            assert!(read_layer_blob(&served[..], &layer, &mut Vec::new(), CAP).is_err(), "{what} was accepted");
+        }
+    }
+
+    /// The cap covers all members together.
+    #[test]
+    fn a_bomb_split_over_members_is_refused() {
+        let blob = [make_zero_gz(700 * 1024), make_zero_gz(700 * 1024)].concat();
+        let mut dst = Vec::new();
+        let err = read_layer_blob(&blob[..], &descriptor(&blob), &mut dst, 1024 * 1024).expect_err("bomb must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(
-            err.to_string().contains("possible decompression bomb"),
-            "error message should flag bomb, got: {err}",
-        );
-        // dst received up to cap+1 bytes before the error fired.
-        assert!(dst.len() >= 1024 * 1024);
+        assert!(err.to_string().contains("possible decompression bomb"), "{err}");
         assert!(dst.len() <= 1024 * 1024 + 1);
     }
 
     #[test]
-    fn bounded_gz_copy_propagates_io_error_for_corrupt_gzip() {
-        // Random bytes that aren't valid gzip → decoder errors.
+    fn corrupt_gzip_is_refused() {
         let garbage = vec![0xDEu8; 1024];
-        let mut dst = Vec::new();
-        let err = bounded_gz_copy(&garbage[..], &mut dst, 1024 * 1024, "test-corrupt")
-            .expect_err("corrupt gzip should error");
-        // Not our bomb error — should be an underlying decode error.
+        let err = read_layer_blob(&garbage[..], &descriptor(&garbage), &mut Vec::new(), CAP).expect_err("corrupt gzip");
         assert!(!err.to_string().contains("possible decompression bomb"));
+    }
+
+    #[test]
+    fn a_layer_that_cannot_be_decoded_is_refused_by_name() {
+        for media_type in ["application/vnd.oci.image.layer.v1.tar+zstd", "application/vnd.oci.image.layer.v1.tar"] {
+            let e = check_readable(&OciDescriptor { media_type: media_type.to_string(), ..descriptor(b"x") }).expect_err("refused");
+            assert!(e.to_string().contains(media_type), "{e}");
+        }
+        let sha512 = OciDescriptor { digest: "sha512:00".to_string(), ..descriptor(b"x") };
+        assert!(check_readable(&sha512).expect_err("refused").to_string().contains("sha512"));
+        for media_type in GZIP_LAYER_MEDIA_TYPES {
+            check_readable(&OciDescriptor { media_type: media_type.to_string(), ..descriptor(b"x") }).expect("readable");
+        }
     }
 
     /// OCI-1 (`mut_oci1_today`): a pull uses the manifest it was given and does not resolve the tag again (the registry here is unreachable,
@@ -312,5 +422,72 @@ mod tests {
             Err(PullError::Registry(e)) => panic!("the tag was resolved again: {e}"),
             Err(_) => {}
         }
+    }
+
+    /// A registry that answers `/v2/` and serves `blob` for every blob GET, whatever digest was asked for.
+    async fn registry(blob: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                let blob = blob.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match conn.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body = if request.starts_with(b"GET /v2/ ") { Vec::new() } else { blob };
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = conn.write_all(head.as_bytes()).await;
+                    let _ = conn.write_all(&body).await;
+                    let _ = conn.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// Pull the layer `named` from a registry that serves `served`: the decompressed bytes, or the error.
+    async fn pull(served: &[u8], named: &[u8]) -> Result<String, String> {
+        use sha2::Digest as _;
+        let addr = registry(served.to_vec()).await;
+        let client = oci_registry::RegistryClient::with_config(oci_registry::ClientConfig {
+            protocol: oci_registry::ClientProtocol::Http,
+            ..Default::default()
+        });
+        let image: Reference = format!("{addr}/repo:tag").parse().unwrap();
+        let layer = OciDescriptor {
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".to_string(),
+            digest: format!("sha256:{:x}", sha2::Sha256::digest(named)),
+            size: named.len() as i64,
+            ..Default::default()
+        };
+        let mut file = pull_layer_to_tempfile(&client, &image, &layer, &Credentials::Anonymous).await.map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        file.read_to_string(&mut out).unwrap();
+        Ok(out)
+    }
+
+    fn member(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// OCI-12: what a pull returns is the whole blob the manifest names, or an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pulled_layer_is_the_whole_named_blob_or_an_error() {
+        let blob = [member(b"first member "), member(b"second member")].concat();
+        assert_eq!(pull(&blob, &blob).await, Ok("first member second member".to_string()), "every member");
+        let other = member(b"not the layer");
+        let got = pull(&other, &blob).await;
+        assert!(got.is_err(), "another blob than the manifest's was accepted: {got:?}");
+        let got = pull(&member(b"first member "), &blob).await;
+        assert!(got.is_err(), "a blob cut at a member boundary was accepted: {got:?}");
     }
 }

@@ -11,17 +11,18 @@
 //! | Status, code | Legal when |
 //! |---|---|
 //! | 409 `cache_lost` | the writer mark may be on another node, or on a disk that was lost. Never for a node's own mark (#436) |
-//! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too) |
-//! | 409 `stale_record`, `expect_mismatch`, 404/410 `lineage_lost` | the volume may be purged, or no create of it was answered Ok |
+//! | 409 `superseded`, `fenced` | a newer token, or another node's equal one, was sent before (a rollback raises it too). `superseded`: before the call was answered, even if the node has attached anew since; or a newer attach that failed may have seized the head all the same |
+//! | 409 `stale_record`, `expect_mismatch`, 404/410 `lineage_lost` | the volume may be purged, or no create of it was answered Ok. `stale_record` and `expect_mismatch`: or a replaced holder names the record of an incarnation purged since |
 //! | 409 `still_attached` | the node may hold the volume |
+//! | 409 `head_absent` | a create on a node that may still hold the files of a volume since purged elsewhere (`kernels/src/cache_loss.rs`, `may_make_head`: with no head, a directory that has served is left alone unless it owes nothing; a purge DELETE on that node releases it) |
 //! | 409 `name_exists` | a create of the name by another boot, or of another definition, may have made a head, or the volume was resized |
-//! | 409 `fork_source_not_held` | the node is not certain to hold the source |
+//! | 409 `fork_source_not_held` | the node is not certain to hold the source, or a resize of it ran there while the call did |
 //! | 409 `unnamed` | a fork of a volume's own snapshot (restore in place), or a promote to a base that may be taken |
 //! | 409 `owner_closed` | an owner's close may have happened |
-//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist |
-//! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist |
-//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished |
-//! | 500 `detaching` | the node may hold a claim on the volume or its source |
+//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
+//! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
+//! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized). On a fork: its source was taken from the node, so the cut of it may be refused (`CutRefused`) |
+//! | 500 `detaching` | the node may hold a claim on the volume or its source, or another claiming call of the name ran there while this one did. A node that started with the files of a volume whose purge may have happened withholds it and retries the recovery, and each try claims the name |
 //! | 500 `resizing` | the node may be resizing the volume or its source |
 //! | 500 `unnamed` | the fork's source was purged or its snapshot deleted; a write raced the drain |
 //! | 400, 507, anything else | never: an honest caller sends nothing malformed, and there is no ublk to fill |
@@ -30,7 +31,8 @@
 //!
 //! A guest I/O error is legal on an unhealthy node, on a superseded one, past the volume's size, while a call that moves the volume runs, or
 //! while a claim or an unfinished purge is left. After `Settled` every fault is healed, and every live volume must have been written, flushed
-//! and read.
+//! and read. Not one whose purge was refused `fenced` and that nothing attached since: instd drops its record then (`world/control.rs`,
+//! `Life::Retired`), and whether the refusal was right is judged by the table.
 //!
 //! **Every excuse ends with its cause.** A call whose node died is over; only what it may have left in the store or on a disk is kept.
 //! "May have happened" is an answer that is not a 4xx, or none because the node died.
@@ -39,7 +41,10 @@
 //! |---|---|---|
 //! | unhealthy: every deadline and 500/503 | a link, stall, full disk or handoff fault | its end plus `RECOVERY` (a `Slow` link under 10 s: its own length); `Settled` |
 //! | a sync fails: errors of calls that sync | `FailSyncs` | an Ok flush or FUA write sent since (`disk.rs` fails the next `n` syncs, so one that succeeds leaves none); a disk cut or replaced; `Settled` |
+//! | a cache may be latched: a flush or FUA write fails, and a call that syncs answers 500 | the same, for a volume open on that disk while a sync may fail | a power cut or a new disk on its node (a restart of the daemon keeps the latch); an Ok detach or purge on that node; an Ok flush or FUA write of it sent since, once no sync is left to fail |
 //! | the same, a restart under it | `Up` | `RECOVERY` |
+//! | the same, a volume held back: guest I/O finds no export | `Up` | `RECOVERY`; `Settled` |
+//! | a cache latched by a handoff's look at its `.boot` record (`ARCHITECTURE.md`, "A restart is not a power loss"): errors of syncs, as above | a handoff while a read may fail | as a latch |
 //! | a read fails: any 500 or 503, `recovery_failed`, guest EIO | `FailReads` | `READS_FAIL` plus `RECOVERY`; a disk cut or replaced; `Settled` |
 //! | damage: the same, and `cache_lost`, for a volume with a file hit (all sent there, if the node's) and its forks | `Rotted` | the disk replaced |
 //! | a body arrives damaged | `Link`, `Damaged` | as any link fault: it is refused, so a deadline or a 500/503 and never a 4xx |
@@ -54,9 +59,10 @@
 //! | a newer token | a newer attach sent | an Ok create after a purge |
 //! | refused `cache_lost` after settle | that refusal | an Ok attach or rollback |
 //!
-//! `FailSyncs` poisons nothing in GlideFS: every FLUSH the failed one covered gets the error, and the next runs afresh
-//! (`block/write_cache/flush.rs`, `WriteCache::flush`; blocks a failed sync stranded are retried by the next pack flush). A sync may be any
-//! volume's or a background one, so the excuse covers the node's disk, and never a timeout.
+//! A failed sync latches the open cache it hit (`../ARCHITECTURE.md`, `durability::SyncLatch`): no FLUSH, FUA write or checkpoint of it succeeds
+//! again, since the kernel reports a write-back error once and marks the pages clean. Reads and unflushed writes go on. Only opening the cache anew
+//! clears it, so the excuse outlives `Settled`, as GlideFS asks for an operator's restart. A sync may be any volume's or a background one, so it
+//! covers every volume open on the disk, and never a timeout.
 //!
 //! A damaged or unreadable disk excuses an error, never silence: the deadlines stand. A flipped bit in bytes nobody else has is a loss that lasts,
 //! so its excuse outlives `Settled`: such a volume may be refused for good on that disk. It is not excused anywhere else.
@@ -88,19 +94,29 @@ pub struct Progress {
     sick: Spans,
     /// When a node's disk may still have a sync to fail. An open span ends at `Duration::MAX` until an event closes it.
     failing: Spans,
+    /// The volumes whose cache on a node may have taken a failed sync.
+    latched: BTreeSet<(NodeId, Vol)>,
     /// When a node's disk may fail a read.
     unreadable: Spans,
+    /// When a start of a node under failing syncs may still hold a volume back.
+    withheld: Spans,
     /// The volumes whose files on a node's disk may have a flipped bit, until that disk is replaced.
     damaged: BTreeSet<(NodeId, Vol)>,
     calls: BTreeMap<(StepId, u32), Call>,
     ios: BTreeMap<StepId, Guest>,
     vols: BTreeMap<Vol, State>,
     promoted: BTreeSet<u8>,
+    /// The blesses not yet answered, and the base each names.
+    blessing: BTreeMap<StepId, u8>,
     /// Bases a promote may have made.
     taken: BTreeSet<u8>,
     settled: bool,
+    /// What came with the answer about to be judged, for the violation's text.
+    said: Option<String>,
     /// The steps of a replaced holder: what they cut, no plan can name.
     stale: BTreeSet<StepId>,
+    /// Forks of a live volume not yet answered Ok or refused: how often the source had been purged at the first try.
+    forks: Vec<((Vol, Control), u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +128,15 @@ struct Call {
     request: Request,
     token: Token,
     stale: bool,
+    /// Its node was superseded, or was reopening a volume it reads for a resize, at some point since the call was sent.
+    superseded: bool,
+    reopened: bool,
+    /// Another step's call that writes the head was pending at some point while this attach was.
+    raced: bool,
+    /// Another step's claiming call of the name was pending on its node at some point while this one was.
+    claimed: bool,
+    /// A fork sent again after its first try was cut short and its source purged: it still names the source that was there then.
+    remade: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +154,8 @@ struct State {
     /// The newest token each node was sent in a `PUT`.
     sent: BTreeMap<NodeId, Token>,
     top: Token,
+    /// The newest token of an attach that was not answered Ok: it may have seized the head all the same.
+    unproven: Token,
     /// The nodes whose cache the head's writer mark may name, and whether that disk was lost.
     mark: BTreeSet<NodeId>,
     lost: bool,
@@ -146,6 +173,8 @@ struct State {
     /// Nodes that may keep a claim on the name (`detach_handoff`: a teardown that runs or is stranded), or still run a resize.
     held: BTreeSet<NodeId>,
     resizing: BTreeSet<NodeId>,
+    /// Nodes that stopped with the volume's files still on their disk: their next start recovers it.
+    kept: BTreeSet<NodeId>,
     snapshots: u32,
     deleted: BTreeSet<u8>,
     closed: bool,
@@ -153,9 +182,24 @@ struct State {
     moves: u32,
     grown: u32,
     refused_after_settle: bool,
+    /// Purges sent, over every life of the name.
+    purges: u32,
+    /// `purges` when each node was last sent an attach: the record a replaced holder there still names.
+    knew: BTreeMap<NodeId, u32>,
+    /// Its purge was refused `fenced` and nothing has attached it since: the caller's record is gone and it asks for the volume no more.
+    given_up: bool,
     wrote: bool,
     flushed: bool,
     read: bool,
+}
+
+/// The volume a call names, and the one a fork reads.
+fn touches(vol: Vol, op: Control) -> impl Iterator<Item = Vol> {
+    let source = match op {
+        Control::Fork { from: Source::Volume(s) | Source::Snapshot(s, _), .. } => Some(s),
+        _ => None,
+    };
+    [Some(vol), source].into_iter().flatten()
 }
 
 /// Whether the request attaches the volume where it is sent.
@@ -189,6 +233,7 @@ impl State {
         if attaches(c.request) {
             self.mark.insert(c.on.node);
             self.may_hold.insert(c.on.node);
+            self.unproven = self.unproven.max(c.token);
         }
         match (c.request, c.op) {
             (Request::Create, op) => {
@@ -228,8 +273,21 @@ impl Progress {
                 (node, lasts + extra)
             }
             Fault::Stall { node, for_ms } | Fault::DiskFull { node, for_ms } => (node, Duration::from_millis(u64::from(for_ms)) + RECOVERY),
-            Fault::Handoff { node } | Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
-            Fault::FailSyncs { node, .. } => return self.failing.entry(node).or_default().push((at, Duration::MAX)),
+            Fault::Handoff { node } => {
+                // The other process's look at the `.boot` record may fail to read it, and a record it cannot read latches the cache.
+                if !clear(&self.unreadable, node, at, at) {
+                    let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| (node, vol));
+                    self.latched.extend(open.collect::<Vec<_>>());
+                }
+                (node, RECOVERY)
+            }
+            Fault::KillSuccessor { node } | Fault::Stop { node } => (node, RECOVERY),
+            Fault::FailSyncs { node, .. } => {
+                let open = self.vols.iter().filter(|(_, v)| v.may_hold.contains(&node)).map(|(&vol, _)| vol);
+                let opening = self.calls.values().filter(|c| c.on.node == node && attaches(c.request)).map(|c| c.vol);
+                self.latched.extend(open.chain(opening).map(|vol| (node, vol)));
+                return self.failing.entry(node).or_default().push((at, Duration::MAX));
+            }
             Fault::FailReads { node, .. } => return self.unreadable.entry(node).or_default().push((at, at + READS_FAIL + RECOVERY)),
             Fault::Kill { .. } | Fault::PowerLoss { .. } | Fault::LoseDisk { .. } | Fault::ClockSkew { .. } | Fault::FlipBits { .. } => return,
         };
@@ -256,11 +314,17 @@ impl Progress {
         }
     }
 
+    /// Whether a sync may yet fail on the node's disk.
+    fn may_fail(&self, node: NodeId) -> bool {
+        self.failing.get(&node).is_some_and(|s| s.iter().any(|&(_, to)| to == Duration::MAX))
+    }
+
     /// A start under failing syncs may withhold a volume, which the daemon tries again (`cli/server.rs`, `retry_withheld`).
     fn up(&mut self, at: Duration, boot: Boot) {
         let spans = self.failing.entry(boot.node).or_default();
         if spans.iter().any(|&(_, to)| to == Duration::MAX) {
             spans.push((at, at + RECOVERY));
+            self.withheld.entry(boot.node).or_default().push((at, at + RECOVERY));
         }
     }
 
@@ -274,6 +338,10 @@ impl Progress {
         }
         if disk == DiskLeft::Nothing {
             self.damaged.retain(|&(node, _)| node != boot.node);
+        }
+        // A failed sync latches until the machine restarts, across restarts of the daemon (`ARCHITECTURE.md`, "A failed sync").
+        if disk != DiskLeft::Whole {
+            self.latched.retain(|&(node, _)| node != boot.node);
         }
         self.ios.retain(|_, g| g.on != boot);
         for c in self.calls.values().filter(|c| c.on == boot) {
@@ -292,6 +360,9 @@ impl Progress {
             if disk == DiskLeft::Nothing {
                 v.lost |= v.mark.contains(&boot.node);
                 v.may_hold.remove(&boot.node);
+                v.kept.remove(&boot.node);
+            } else if v.may_hold.contains(&boot.node) {
+                v.kept.insert(boot.node);
             }
         }
     }
@@ -302,11 +373,15 @@ impl Progress {
         {
             self.damaged.insert((c.on.node, c.vol));
         }
+        if attaches(c.request) && self.may_fail(c.on.node) {
+            self.latched.insert((c.on.node, c.vol));
+        }
         let v = self.vols.entry(c.vol).or_default();
         if attaches(c.request) {
             let sent = v.sent.entry(c.on.node).or_default();
             *sent = (*sent).max(c.token);
             v.top = v.top.max(c.token);
+            v.knew.insert(c.on.node, v.purges);
             if v.holder.is_some_and(|h| h != c.on) {
                 v.holder = None;
             }
@@ -315,7 +390,36 @@ impl Progress {
             v.holder = None;
         }
         v.moves += u32::from(moves(c.request));
+        let mut c = c;
+        if c.request == Request::Purge {
+            v.purges += 1;
+            self.forks.retain(|&((vol, _), _)| vol != c.vol);
+        }
+        if let Control::Fork { from: Source::Volume(source), .. } = c.op
+            && c.request == Request::Create
+        {
+            let purges = self.vols.get(&source).map_or(0, |s| s.purges);
+            let first = self.forks.iter().find(|(fork, _)| *fork == (c.vol, c.op)).map(|&(_, at)| at);
+            if first.is_none() {
+                self.forks.push(((c.vol, c.op), purges));
+            }
+            c.remade = first.is_some_and(|at| at < purges);
+        }
         self.calls.insert((step, call), c);
+        let writes_head = |r: Request| !matches!(r, Request::Get | Request::ListOwned);
+        let writers: Vec<(StepId, Vol)> = self.calls.iter().filter(|(_, o)| writes_head(o.request)).map(|(&(step, _), o)| (step, o.vol)).collect();
+        let claimers: Vec<(StepId, Boot, Vol)> = self.calls.iter().filter(|(_, o)| claims(o.request)).map(|(&(step, _), o)| (step, o.on, o.vol)).collect();
+        for (&(step, _), o) in &mut self.calls {
+            o.raced |= attaches(o.request) && writers.iter().any(|&(other, vol)| other != step && vol == o.vol);
+            o.claimed |= claimers.iter().any(|&(other, on, vol)| other != step && on == o.on && vol == o.vol);
+        }
+        let resizes = |o: &Call| matches!(o.op, Control::Resize { .. });
+        let resizing: Vec<(Boot, Vol)> = self.calls.values().filter(|o| resizes(o)).map(|o| (o.on, o.vol)).collect();
+        for o in self.calls.values_mut() {
+            o.superseded |= self.vols.get(&o.vol).is_some_and(|v| v.sent.get(&o.on.node).is_some_and(|&mine| v.top > mine));
+            o.reopened |= !resizes(o)
+                && touches(o.vol, o.op).any(|vol| resizing.contains(&(o.on, vol)) || self.vols.get(&vol).is_some_and(|v| v.resizing.contains(&o.on.node)));
+        }
     }
 
     /// Whether the disk could have caused an error: a read that failed, or a flipped bit in a file of one of `vols`.
@@ -325,21 +429,33 @@ impl Progress {
 
     /// What a call's answer leaves of the volume.
     fn answered(&mut self, c: Call, answer: &Answer) {
+        if done(answer) || matches!(answer, Answer::Refused { status: ..500, .. }) {
+            self.forks.retain(|(fork, _)| *fork != (c.vol, c.op));
+        }
         let v = self.vols.entry(c.vol).or_default();
         v.moves += u32::from(moves(c.request));
+        if c.request == Request::Purge && matches!(answer, Answer::Refused { code, .. } if code == "fenced") {
+            v.given_up = true;
+        } else if attaches(c.request) && done(answer) {
+            v.given_up = false;
+        }
         if matches!(answer, Answer::Refused { status: ..500, .. }) {
             return;
         }
         let ok = done(answer);
         if ok && c.request == Request::Create && v.purged {
             // A new head: nothing of the purged volume is left in it.
-            *v = State { moves: v.moves, ..State::default() };
+            *v = State { moves: v.moves, purges: v.purges, knew: std::mem::take(&mut v.knew), ..State::default() };
         }
         v.may_have(&c);
         if let Control::Promote { base, .. } = c.op {
             self.taken.insert(base);
         }
         if !ok {
+            // A resize that failed may have left the export closed.
+            if matches!(c.op, Control::Resize { .. }) && v.holder == Some(c.on) {
+                v.holder = None;
+            }
             if claims(c.request) {
                 v.held.insert(c.on.node);
             }
@@ -348,7 +464,11 @@ impl Progress {
             }
             return;
         }
+        // Either closes the export, and with it the cache.
+        // A latched cache cannot drain (`ARCHITECTURE.md`, `SyncLatch`), and only a drain that emptied it clears the mark.
+        let latched = matches!(c.request, Request::Detach | Request::Purge) && self.latched.remove(&(c.on.node, c.vol));
         if claims(c.request) {
+            v.kept.remove(&c.on.node);
             v.held.remove(&c.on.node);
             v.resizing.remove(&c.on.node);
         }
@@ -364,6 +484,9 @@ impl Progress {
         }
         match (c.request, c.op) {
             (Request::Create | Request::Attach, op) => {
+                if c.token >= v.unproven {
+                    v.unproven = Token::default();
+                }
                 if c.token >= v.top {
                     v.mark = BTreeSet::from([c.on.node]);
                     v.lost = false;
@@ -376,7 +499,10 @@ impl Progress {
             // A detach that drained clears the mark; a superseded node's clears nothing.
             (Request::Detach, _) => {
                 v.may_hold.remove(&c.on.node);
-                if !v.superseded(c.on.node) {
+                // `c.superseded`: the node may have been sent a newer attach since, which this answer is not about.
+                // A clear passes only a writer at least at the head's token (`HeadHandle::clear_mark`), and an attach that failed may have
+                // raised the head past it.
+                if !latched && v.unproven <= c.token && !c.superseded && !v.superseded(c.on.node) {
                     v.mark.clear();
                     v.lost = false;
                 }
@@ -442,7 +568,10 @@ impl Progress {
         // The volume, and the one a fork reads.
         let touched = || [Some(c.vol), source_vol].into_iter().flatten();
         let any = |fits: &dyn Fn(Vol, &State) -> bool| touched().any(|vol| self.vols.get(&vol).is_some_and(|s| fits(vol, s)));
-        let detaching = any(&|vol, s| s.held.contains(&node) || self.pending(vol, |o| o.on == c.on && claims(o.request)));
+        // A start that cannot recover a volume (its head is claimed by a purge) retries it, and each try claims the name.
+        let detaching = any(&|vol, s| {
+            s.held.contains(&node) || s.purging && s.kept.contains(&node) || self.pending(vol, |o| o.on == c.on && claims(o.request))
+        }) || c.claimed;
         let resizing = any(&|vol, s| s.resizing.contains(&node) || self.pending(vol, |o| o.on == c.on && matches!(o.op, Control::Resize { .. })));
         let unfinished = any(&|vol, s| {
             // Once all is healed, a create's own retry adopts the head it left.
@@ -450,7 +579,7 @@ impl Progress {
             s.purging || s.creating && !own_head || self.pending(vol, |o| matches!(o.request, Request::Create | Request::Purge))
         });
         let fenced = v.top > c.token || v.sent.iter().any(|(&n, &t)| n != node && t >= c.token);
-        let superseded = v.superseded(node);
+        let superseded = c.superseded || v.superseded(node);
         let gone = self.purged(c.vol) || !v.live;
         let other_attach = self.pending(c.vol, |o| o.on.node != node && attaches(o.request));
         let source_gone = source.is_some_and(|s| !self.source_stands(s));
@@ -459,25 +588,35 @@ impl Progress {
             409 if code == "cache_lost" => v.lost || other_attach || v.mark.iter().any(|&n| n != node),
             // The writer a rollback names took a new name since: another attach, or its own re-open.
             409 if code == "mark_moved" => c.request == Request::Rollback,
-            409 if code == "superseded" => superseded,
+            // An attach that failed may have seized the head all the same, over the node's own export.
+            409 if code == "superseded" => superseded || v.unproven > c.token,
             409 if code == "fenced" => fenced || superseded,
-            409 if code == "stale_record" || code == "expect_mismatch" => self.purged(c.vol),
+            409 if code == "stale_record" || code == "expect_mismatch" => {
+                self.purged(c.vol) || c.stale && v.knew.get(&node).is_some_and(|&at| v.purges > at)
+            }
+            409 if code == "head_absent" => c.request == Request::Create && self.purged(c.vol) && v.may_hold.contains(&node),
             409 if code == "still_attached" => v.may_hold.contains(&node) || self.pending(c.vol, |o| o.on.node == node && attaches(o.request)),
             409 if code == "name_exists" => {
                 v.grown > 0 || v.made.iter().any(another_head) || self.pending(c.vol, |o| o.request == Request::Create && another_head(&(o.on, o.op)))
             }
-            409 if code == "fork_source_not_held" => source_vol.is_none_or(|s| self.vols.get(&s).is_none_or(|s| s.holder != Some(c.on))),
+            409 if code == "fork_source_not_held" => c.reopened || source_vol.is_none_or(|s| self.vols.get(&s).is_none_or(|s| s.holder != Some(c.on))),
             409 if code == "owner_closed" => v.closed || self.pending(c.vol, |o| o.request == Request::CloseOwner),
             409 if code == "unnamed" => {
                 matches!(source, Some(Source::Snapshot(s, _)) if s == c.vol)
                     || matches!(c.op, Control::Promote { base, .. } if self.taken.contains(&base))
             }
             404 if code == "not_found" => {
-                !holds || matches!(c.op, Control::Promote { nth, .. } | Control::DeleteSnapshot { nth } if !self.snapshot_stands(c.vol, nth))
+                !holds || c.reopened || matches!(c.op, Control::Promote { nth, .. } | Control::DeleteSnapshot { nth } if !self.snapshot_stands(c.vol, nth))
             }
-            404 if code == "source_not_found" || code == "manifest_missing" => source_gone,
+            404 if code == "source_not_found" => source_gone || c.remade,
+            404 if code == "manifest_missing" => source_gone,
             404 | 410 if code == "lineage_lost" => gone || source_gone,
-            503 if code == "retry_later" || code == "unnamed" => unfinished,
+            // A fork cuts its live source, and a head another node has since written refuses the cut's recheck (`CutRefused`).
+            503 if code == "retry_later" => {
+                let taken = |s: &State| s.sent.get(&node).is_some_and(|&mine| s.top > mine || s.sent.iter().any(|(&n, &t)| n != node && t >= mine));
+                unfinished || c.raced || source_vol.and_then(|s| self.vols.get(&s)).is_some_and(taken)
+            }
+            503 if code == "unnamed" => unfinished,
             500 if code == "detaching" => detaching,
             500 if code == "resizing" => resizing,
             500 if code == "unnamed" => {
@@ -502,6 +641,7 @@ impl Progress {
             _ => None,
         };
         let rotten = self.rotten(c.on.node, c.at, at, [Some(c.vol), source].into_iter().flatten());
+        let latched = syncs(c.request) && [Some(c.vol), source].into_iter().flatten().any(|vol| self.latched.contains(&(c.on.node, vol)));
         let well = |syncs| !rotten && self.well(c.on.node, c.at, at, syncs);
         match answer {
             Answer::Refused { code, .. } if code == "cache_lost" && self.damaged.contains(&(c.on.node, c.vol)) => Ok(()),
@@ -509,7 +649,7 @@ impl Progress {
                 // A volume a start could not recover answers this to any request.
                 let healthy = well(syncs(c.request) || code == "recovery_failed");
                 match status {
-                    500 if healthy => broken("unexplained_error", format!("{what}: 500 {code} on a healthy node")),
+                    500 if healthy && !latched => broken("unexplained_error", format!("{what}: 500 {code} on a healthy node")),
                     500 => Ok(()),
                     503 if !healthy => Ok(()),
                     _ => broken("wrong_refusal", format!("{what}: {status} {code}, and nothing before it allows that")),
@@ -538,7 +678,9 @@ impl Progress {
             Io::Flush => false,
         };
         let synced = matches!(g.io, Io::Flush | Io::Write { fua: true, .. });
-        if superseded || moved || past_end || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
+        let latched = synced && self.latched.contains(&(node, g.vol));
+        let withheld = e.starts_with("no export serves") && !clear(&self.withheld, node, g.at, at);
+        if superseded || moved || past_end || latched || withheld || self.rotten(node, g.at, at, [g.vol].into_iter()) || !self.well(node, g.at, at, synced) {
             return Ok(());
         }
         broken("unexplained_error", format!("{what}: {e} on a healthy node"))
@@ -548,6 +690,10 @@ impl Progress {
     fn works(&mut self, at: Duration, g: Guest) {
         if matches!(g.io, Io::Flush | Io::Write { fua: true, .. }) {
             self.synced(g.on.node, g.at, at);
+            // A latched cache answers no flush Ok, and with no sync left to fail none latches it.
+            if !self.may_fail(g.on.node) {
+                self.latched.remove(&(g.on.node, g.vol));
+            }
         }
         if !self.settled {
             return;
@@ -585,20 +731,34 @@ impl Rule for Progress {
                 self.settled = true;
                 self.sick.clear();
                 self.failing.clear();
+                self.withheld.clear();
                 self.unreadable.clear();
                 self.vols.values_mut().for_each(|v| v.resizing.clear());
             }
             What::Control { step, call, vol, on, op, request, token } => {
                 let stale = self.stale.contains(step);
-                self.control(*step, *call, Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale });
+                let c = Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale, superseded: false, reopened: false, raced: false, claimed: false, remade: false };
+                self.control(*step, *call, c);
             }
             What::Io { step, vol, on, io } => {
                 let moves = self.vols.entry(*vol).or_default().moves;
                 self.ios.insert(*step, Guest { at, on: *on, vol: *vol, io: *io, moves });
             }
+            What::Said { text, .. } => self.said = Some(text.clone()),
             What::Answer { step, call, answer } => {
+                let said = self.said.take();
+                if let Some(base) = self.blessing.remove(step)
+                    && matches!(answer, Answer::Ok)
+                {
+                    self.promoted.insert(base);
+                }
                 if let Some(c) = self.calls.remove(&(*step, *call)) {
-                    self.judge_call(at, *step, &c, answer)?;
+                    self.judge_call(at, *step, &c, answer).map_err(|mut v| {
+                        if let Some(said) = &said {
+                            v.text = format!("{}: {said}", v.text);
+                        }
+                        v
+                    })?;
                     if self.settled && matches!(answer, Answer::Refused { code, .. } if code == "cache_lost") {
                         self.vols.entry(c.vol).or_default().refused_after_settle = true;
                     }
@@ -616,7 +776,9 @@ impl Rule for Progress {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
-            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
+            What::Bless { step, base, .. } => drop(self.blessing.insert(*step, *base)),
+            What::Abandon { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
             What::Rotted { node, vol, .. } => self.rotted(*node, *vol),
         }
         Ok(())
@@ -634,8 +796,9 @@ impl Rule for Progress {
             }
         }
         for (vol, v) in &self.vols {
+            let latched = self.latched.iter().any(|&(node, of)| of == *vol && v.may_hold.contains(&node));
             let rotten = self.damaged.iter().any(|&(node, of)| of == *vol && (v.may_hold.contains(&node) || v.mark.contains(&node)));
-            if self.settled && v.live && !v.refused_after_settle && !rotten && !(v.wrote && v.flushed && v.read) {
+            if self.settled && v.live && !v.given_up && !v.refused_after_settle && !rotten && !(v.wrote && (v.flushed || latched) && v.read) {
                 let text = format!("volume {vol} after settle: written {}, flushed {}, read {}", v.wrote, v.flushed, v.read);
                 return broken("stuck_after_settle", text);
             }
@@ -691,8 +854,11 @@ mod tests {
             self.answer(0, Answer::Refused { status, code: code.into() })
         }
         fn io(&mut self, on: Boot, io: Io, answer: Answer) -> &mut Self {
+            self.io_of(0, on, io, answer)
+        }
+        fn io_of(&mut self, vol: Vol, on: Boot, io: Io, answer: Answer) -> &mut Self {
             self.step += 1;
-            self.push(What::Io { step: self.step, vol: 0, on, io });
+            self.push(What::Io { step: self.step, vol, on, io });
             self.answer(0, answer)
         }
         fn fault(&mut self, fault: Fault) -> &mut Self {
@@ -714,6 +880,96 @@ mod tests {
 
     fn settle(h: &mut H) {
         h.push(What::Settled).io(N0, W, Answer::Ok).io(N0, Io::Flush, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+    }
+
+    #[test]
+    fn a_create_over_the_files_of_a_purged_volume_may_be_refused() {
+        let recreate = |held: bool, purged: bool| {
+            let mut h = made();
+            if held {
+                h.call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).ok();
+            } else {
+                h.call(N0, 0, Control::Detach, Request::Detach, 1).ok();
+            }
+            if purged {
+                h.call(N1, 0, Control::Purge, Request::Purge, 2).ok();
+            }
+            h.call(N0, 0, Control::Create { on: 0 }, Request::Create, 3).refused(409, "head_absent");
+            h.judge()
+        };
+        assert_eq!(recreate(true, true), None, "its files are there, and may hold writes");
+        assert_eq!(recreate(false, true).as_deref(), Some("wrong_refusal"), "a clean detach removed them");
+        assert_eq!(recreate(true, false).as_deref(), Some("wrong_refusal"), "nothing removed the head");
+    }
+
+    #[test]
+    fn an_attach_beside_a_head_write_may_be_told_to_retry() {
+        let attach = |beside: bool| {
+            let mut h = made();
+            h.call(N0, 0, Control::Detach, Request::Drain, 1);
+            let drain = h.step;
+            if !beside {
+                h.ok();
+            }
+            h.call(N1, 0, Control::Attach { on: 1 }, Request::Attach, 2);
+            let attach = h.step;
+            if beside {
+                h.step = drain;
+                h.ok();
+                h.step = attach;
+            }
+            h.refused(503, "retry_later");
+            h.judge()
+        };
+        assert_eq!(attach(true), None);
+        assert_eq!(attach(false).as_deref(), Some("wrong_refusal"), "the head write was over");
+    }
+
+    #[test]
+    fn a_fork_of_a_source_taken_from_the_node_may_be_told_to_retry() {
+        let fork = |taken: bool| {
+            let mut h = made();
+            if taken {
+                h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok();
+            }
+            h.call(N0, 1, Control::Fork { on: 0, from: Source::Volume(0) }, Request::Create, 3).refused(503, "retry_later");
+            h.judge()
+        };
+        assert_eq!(fork(true), None);
+        assert_eq!(fork(false).as_deref(), Some("wrong_refusal"), "nothing wrote the source's head elsewhere");
+    }
+
+    #[test]
+    fn a_fork_sent_again_may_name_a_source_since_made_anew() {
+        let fork = |purged: bool| {
+            let mut h = made();
+            let fork = Control::Fork { on: 0, from: Source::Volume(0) };
+            h.call(N0, 1, fork, Request::Create, 2);
+            h.push(What::Down { boot: N0, disk: DiskLeft::Whole });
+            let back = Boot { node: 0, boot: 2 };
+            if purged {
+                h.call(back, 0, Control::Purge, Request::Purge, 3).ok();
+                h.call(back, 0, Control::Create { on: 0 }, Request::Create, 4).ok();
+            }
+            h.call(back, 1, fork, Request::Create, 2).refused(404, "source_not_found");
+            h.judge()
+        };
+        assert_eq!(fork(true), None);
+        assert_eq!(fork(false).as_deref(), Some("wrong_refusal"), "the source is the one it was");
+    }
+
+    #[test]
+    fn a_volume_whose_purge_was_refused_fenced_is_asked_for_no_more() {
+        let after = |request| {
+            let mut h = made();
+            h.fault(Fault::FailSyncs { node: 1, n: 1 });
+            h.call(N1, 0, Control::Attach { on: 1 }, Request::Attach, 2).answer(0, server_error("unnamed"));
+            h.call(N0, 0, Control::Purge, request, 1).refused(409, "fenced");
+            h.push(What::Settled);
+            h.judge()
+        };
+        assert_eq!(after(Request::Purge), None);
+        assert_eq!(after(Request::Drain).as_deref(), Some("stuck_after_settle"), "only a purge gives the volume up");
     }
 
     #[test]
@@ -858,6 +1114,80 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_holders_detach_clears_no_mark() {
+        let mut h = made();
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok();
+        h.call(N0, 0, DETACH.0, DETACH.1, 1);
+        let detach = h.step;
+        h.call(N0, 0, attach_on(0).0, Request::Attach, 3);
+        let attach = h.step;
+        h.late(detach, Answer::Ok);
+        h.step = attach;
+        h.refused(409, "cache_lost");
+        assert_eq!(h.judge(), None, "the mark is still node 1's, whatever node 0 has been sent since");
+    }
+
+    #[test]
+    fn a_replaced_holder_names_a_record_since_purged() {
+        let detach = |purged: bool| {
+            let mut h = made();
+            h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok();
+            if purged {
+                h.call(N1, 0, PURGE.0, PURGE.1, 2).ok().call(N1, 0, Control::Create { on: 1 }, Request::Create, 3).ok();
+            }
+            h.push(What::Stale { step: h.step + 1 });
+            h.call(N0, 0, DETACH.0, DETACH.1, 1).refused(409, "stale_record");
+            h.judge()
+        };
+        assert_eq!(detach(true), None);
+        assert_eq!(detach(false).as_deref(), Some("wrong_refusal"), "its record is the volume's");
+    }
+
+    #[test]
+    fn a_detach_of_a_latched_cache_may_leave_the_mark() {
+        let takeover = |failed: bool| {
+            let mut h = made();
+            if failed {
+                h.fault(Fault::FailSyncs { node: 0, n: 1 });
+            }
+            h.call(N0, 0, DETACH.0, DETACH.1, 1).ok();
+            h.call(N1, 0, attach_on(1).0, Request::Attach, 2).refused(409, "cache_lost");
+            h.judge()
+        };
+        assert_eq!(takeover(true), None);
+        assert_eq!(takeover(false).as_deref(), Some("wrong_refusal"), "it drained, and cleared the mark");
+    }
+
+    #[test]
+    fn a_failed_attach_may_supersede_the_nodes_own_export() {
+        let call = |failed: bool| {
+            let mut h = made();
+            if failed {
+                h.fault(LINK_DOWN).call(N0, 0, attach_on(0).0, Request::Attach, 2).answer(0, server_error("unnamed")).wait(100);
+            }
+            h.call(N0, 0, DRAIN.0, DRAIN.1, 1).refused(409, "superseded");
+            h.judge()
+        };
+        assert_eq!(call(true), None);
+        assert_eq!(call(false).as_deref(), Some("wrong_refusal"));
+    }
+
+    #[test]
+    fn a_detach_below_a_failed_attachs_token_may_leave_the_mark() {
+        let takeover = |failed: bool| {
+            let mut h = made();
+            if failed {
+                h.fault(LINK_DOWN).call(N0, 0, attach_on(0).0, Request::Attach, 2).answer(0, server_error("unnamed")).wait(100);
+            }
+            h.call(N0, 0, DETACH.0, DETACH.1, 1).ok();
+            h.call(N1, 0, attach_on(1).0, Request::Attach, 3).refused(409, "cache_lost");
+            h.judge()
+        };
+        assert_eq!(takeover(true), None);
+        assert_eq!(takeover(false).as_deref(), Some("wrong_refusal"), "it was cleared");
+    }
+
+    #[test]
     fn a_refusal_needs_its_reason() {
         let refused = |(op, request): (Control, Request), on: Boot, generation, status, code: &str| {
             let mut h = made();
@@ -893,6 +1223,46 @@ mod tests {
     }
 
     #[test]
+    fn a_call_overtaken_while_it_runs_may_be_superseded() {
+        let back = Control::Takeover { to: 0, accept_loss: true };
+        let mut h = made();
+        h.call(N0, 0, DRAIN.0, DRAIN.1, 1);
+        let drain = h.step;
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok().call(N0, 0, back, Request::Attach, 3).ok();
+        h.late(drain, Answer::Refused { status: 409, code: "superseded".into() });
+        assert_eq!(h.judge(), None);
+        let mut h = made();
+        h.call(N1, 0, attach_on(1).0, Request::Attach, 2).ok().call(N0, 0, back, Request::Attach, 3).ok();
+        assert_eq!(h.then(DRAIN, 3, 409, "superseded").as_deref(), Some("wrong_refusal"), "it had attached anew before the call");
+    }
+
+    #[test]
+    fn a_resize_takes_the_export_away_while_it_runs() {
+        let fork = (Control::Fork { on: 0, from: Source::Volume(0) }, Request::Create);
+        for (during, code, status) in [(DRAIN, "not_found", 404), (fork, "fork_source_not_held", 409)] {
+            let vol = u8::from(during.1 == Request::Create);
+            let mut h = made();
+            h.call(N0, 0, RESIZE.0, RESIZE.1, 1);
+            let resize = h.step;
+            h.call(N0, vol, during.0, during.1, 1);
+            h.late(resize, Answer::Ok).refused(status, code);
+            // `late` answers the resize; `refused` answers the call made during it.
+            assert_eq!(h.judge(), None, "{code}");
+            let mut h = made();
+            h.call(N0, 0, RESIZE.0, RESIZE.1, 1).ok().call(N0, vol, during.0, during.1, 1).refused(status, code);
+            assert_eq!(h.judge().as_deref(), Some("wrong_refusal"), "{code}: the resize had ended");
+        }
+        let mut h = made();
+        h.failed(RESIZE, 1, server_error("unnamed"));
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found"), None, "it may have failed with the export closed");
+        h.call(N0, 0, attach_on(0).0, Request::Attach, 1).ok();
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found").as_deref(), Some("wrong_refusal"), "attached again");
+        let mut h = made();
+        h.failed(DRAIN, 1, server_error("unnamed"));
+        assert_eq!(h.then(DRAIN, 1, 404, "not_found").as_deref(), Some("wrong_refusal"), "a drain closes nothing");
+    }
+
+    #[test]
     fn a_rollback_raises_the_token() {
         let takeover = Control::Takeover { to: 1, accept_loss: true };
         let mut h = made();
@@ -911,9 +1281,9 @@ mod tests {
         h.call(N0, 0, PURGE.0, PURGE.1, 1).ok().push(What::Settled);
         assert_eq!(h.judge(), None, "purged");
         let mut h = made();
-        h.fault(Fault::FailSyncs { node: 0, n: 1 }).push(What::Settled);
+        h.fault(Fault::FailSyncs { node: 1, n: 1 }).push(What::Settled);
         h.io(N0, W, Answer::Ok).io(N0, Io::Flush, Answer::IoError("Io".into()));
-        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "nothing is excused after settle");
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "another node's sync excuses nothing after settle");
         let mut h = made();
         h.push(What::Settled).call(N1, 0, attach_on(1).0, Request::Attach, 2).refused(409, "cache_lost");
         assert_eq!(h.judge(), None, "a loss nobody accepted stays refused");
@@ -961,6 +1331,40 @@ mod tests {
     }
 
     #[test]
+    fn a_start_that_cannot_recover_a_purged_volume_holds_its_name_for_each_try() {
+        let again = Boot { node: 0, boot: 2 };
+        let mut h = made();
+        h.failed(PURGE, 1, Answer::TimedOut);
+        h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(again));
+        h.call(again, 0, PURGE.0, PURGE.1, 1).refused(500, "detaching");
+        assert_eq!(h.judge(), None);
+
+        let mut h = made();
+        h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(again));
+        h.call(again, 0, DETACH.0, DETACH.1, 1).refused(500, "detaching");
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "no purge: the recovery has no reason to fail");
+    }
+
+    #[test]
+    fn a_claim_that_ran_beside_the_call_may_have_refused_it() {
+        let attach = |beside: bool| {
+            let mut h = made();
+            if beside {
+                h.call(N0, 0, DETACH.0, DETACH.1, 1);
+                h.call(N0, 0, attach_on(0).0, Request::Attach, 2);
+                h.push(What::Answer { step: h.step - 1, call: 0, answer: Answer::Ok });
+            } else {
+                h.call(N0, 0, DETACH.0, DETACH.1, 1).ok();
+                h.call(N0, 0, attach_on(0).0, Request::Attach, 2);
+            }
+            h.refused(500, "detaching");
+            h.judge()
+        };
+        assert_eq!(attach(true), None);
+        assert_eq!(attach(false).as_deref(), Some("unexplained_error"), "nothing else claimed the name");
+    }
+
+    #[test]
     fn a_leftover_ends_with_its_cause() {
         let mut h = made();
         h.failed(DRAIN, 1, Answer::TimedOut);
@@ -989,6 +1393,71 @@ mod tests {
         let mut h2 = H { events: h.events.clone(), now: h.now, step: h.step };
         h2.call(N0, 0, DETACH.0, DETACH.1, 1).refused(500, "resizing");
         assert_eq!(h2.judge().as_deref(), Some("unexplained_error"), "nothing runs on after settle");
+    }
+
+    #[test]
+    fn a_latched_cache_fails_its_flushes_until_it_is_opened_anew() {
+        let eio = || Answer::IoError("Io".into());
+        let latched = || {
+            let mut h = made();
+            h.fault(Fault::FailSyncs { node: 0, n: 1 }).io(N0, Io::Flush, eio()).wait(3600).push(What::Settled);
+            h
+        };
+        let mut h = latched();
+        h.io(N0, Io::Flush, eio()).call(N0, 0, DRAIN.0, DRAIN.1, 1).refused(500, "unnamed");
+        h.io(N0, W, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+        assert_eq!(h.judge(), None, "for good, and no flush to show after settle");
+        let mut h = latched();
+        h.io(N0, R, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "reads go on");
+        let mut h = latched();
+        h.call(N0, 0, Control::Detach, Request::Detach, 1).ok().call(N0, 0, Control::Attach { on: 0 }, Request::Attach, 1).ok();
+        h.io(N0, Io::Flush, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "opened anew");
+        let restarted = |disk| {
+            let mut h = latched();
+            h.push(What::Down { boot: N0, disk }).push(What::Up(Boot { node: 0, boot: 2 })).wait(3600);
+            let back = Boot { node: 0, boot: 2 };
+            h.io(back, W, Answer::Ok).io(back, R, Answer::Pages(vec![])).io(back, Io::Flush, eio());
+            h.judge()
+        };
+        assert_eq!(restarted(DiskLeft::Whole), None, "a restart keeps the latch");
+        assert_eq!(restarted(DiskLeft::SyncedAtLeast).as_deref(), Some("unexplained_error"), "a new boot clears it");
+        let mut h = latched();
+        h.call(N0, 1, Control::Create { on: 0 }, Request::Create, 1).ok().io_of(1, N0, Io::Flush, Answer::Ok).io_of(1, N0, Io::Flush, eio());
+        assert_eq!(h.judge().as_deref(), Some("unexplained_error"), "another volume, which has flushed since");
+    }
+
+    #[test]
+    fn a_start_under_failing_syncs_may_hold_a_volume_back_for_a_while() {
+        let after = |fault: bool, secs| {
+            let mut h = made();
+            if fault {
+                h.fault(Fault::FailSyncs { node: 0, n: 1 });
+            }
+            let next = Boot { node: 0, boot: 2 };
+            h.push(What::Down { boot: N0, disk: DiskLeft::Whole }).push(What::Up(next));
+            h.wait(secs).io(next, W, Answer::IoError("no export serves the device".into()));
+            h.judge()
+        };
+        assert_eq!(after(true, 1), None);
+        assert_eq!(after(true, 3600).as_deref(), Some("unexplained_error"), "it is tried again");
+        assert_eq!(after(false, 1).as_deref(), Some("unexplained_error"), "nothing failed");
+    }
+
+    #[test]
+    fn a_handoff_that_cannot_read_its_record_latches() {
+        let flush = |unreadable: bool| {
+            let mut h = made();
+            if unreadable {
+                h.fault(Fault::FailReads { node: 0, n: 3 });
+            }
+            h.fault(Fault::Handoff { node: 0 }).wait(3600).push(What::Settled).io(N0, W, Answer::Ok).io(N0, R, Answer::Pages(vec![]));
+            h.io(N0, Io::Flush, Answer::IoError("IoError".into()));
+            h.judge()
+        };
+        assert_eq!(flush(true), None);
+        assert_eq!(flush(false).as_deref(), Some("unexplained_error"), "a handoff alone latches nothing");
     }
 
     #[test]

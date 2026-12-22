@@ -15,7 +15,6 @@ use crate::history::{Answer, What};
 use crate::plan::StepId;
 use glidefs::fsck::{Depth, Finding};
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -35,40 +34,50 @@ const DEADLINE: Duration = Duration::from_secs(3600);
 const MAX_RUNS: u32 = 12;
 
 /// How a run ended: what it removed or why it failed, or `None` if it was killed.
-type End = Option<Result<usize, Answer>>;
+pub(super) type End = Option<Result<usize, Answer>>;
 
-/// The collector's machine: its network, the directory of each collector's `--state-file` and the runs on it now.
+/// The collector's machine: its network and the runs on it now. What a collector remembers between runs is in the bucket.
 pub struct Collector {
     link: Link,
-    dir: PathBuf,
     /// Locked only around code that makes no hooked call.
     running: Mutex<[Option<Run>; COLLECTORS]>,
+    /// What else runs on this machine ([`super::bless`]). Locked as `running` is, and never while it is held.
+    pub(super) operator: Mutex<super::bless::Operator>,
 }
 
-struct Run {
-    proc: simos::Proc,
-    end: mpsc::Sender<End>,
+pub(super) struct Run {
+    pub proc: simos::Proc,
+    pub end: mpsc::Sender<End>,
 }
 
 impl Collector {
     pub fn new(link: Link) -> Collector {
-        let dir = std::env::temp_dir().join("gc");
-        std::fs::create_dir_all(&dir).expect("a state directory");
-        Collector { link, dir, running: Mutex::default() }
+        Collector { link, running: Mutex::default(), operator: Mutex::default() }
     }
 
     fn running(&self) -> MutexGuard<'_, [Option<Run>; COLLECTORS]> {
         self.running.lock().expect("no thread dies holding the collector's runs")
     }
 
-    fn procs(&self) -> Vec<simos::Proc> {
-        self.running().iter().flatten().map(|r| r.proc).collect()
+    pub(super) fn link(&self) -> Link {
+        self.link.clone()
     }
 
-    /// Kill every run in progress, as a crash of their machine does: what each had in flight may still land, and its state file is as it left it.
+    /// Whether a collector run is in progress.
+    pub(super) fn collecting(&self) -> bool {
+        self.running().iter().any(Option::is_some)
+    }
+
+    fn procs(&self) -> Vec<simos::Proc> {
+        let operator = self.operator.lock().expect("no thread dies holding the operator's runs").procs();
+        self.running().iter().flatten().map(|r| r.proc).chain(operator).collect()
+    }
+
+    /// Kill every run in progress, as a crash of their machine does: what each had in flight may still land.
     /// `false`: none was running.
     pub fn kill(&self) -> bool {
-        let killed: Vec<Run> = self.running().iter_mut().filter_map(Option::take).collect();
+        let mut killed: Vec<Run> = self.running().iter_mut().filter_map(Option::take).collect();
+        killed.extend(self.operator.lock().expect("no thread dies holding the operator's runs").take());
         for run in &killed {
             simos::kill(run.proc);
         }
@@ -92,6 +101,8 @@ impl Collector {
 
     /// One run in its own process, as the collector of the first free slot, or of `slot`. `drained`: the pools named with `--pool-drained`.
     fn run(&self, proc: u32, slot: Option<usize>, grace: Duration, drained: Vec<String>) -> End {
+        // The operator has stopped cron while he abandons a bless.
+        super::bless::wait_for_abandon(self);
         let (end, ended) = mpsc::channel();
         let slot = {
             let mut running = self.running();
@@ -100,12 +111,11 @@ impl Collector {
             slot
         };
         let link = self.link.clone();
-        let state_file = self.dir.join(format!("gc-state-{slot}.json"));
         simos::spawn_in(simos::Proc(proc), move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
             let run = rt.block_on(async move {
                 let (objects, heads, cond_delete) = (link.objects(), link.metastore().await, link.cond_delete());
-                glidefs::cli::gc::gc_one_shot_for_test(&state_file, &objects, super::DB, grace, &heads, &drained, &cond_delete, IDS[slot]).await
+                glidefs::cli::gc::gc_one_shot_for_test(&objects, super::DB, grace, &heads, &drained, &cond_delete, IDS[slot]).await
             });
             drop(end.send(Some(run.map_err(|e| Answer::Refused { status: 500, code: format!("{e:#}") }))));
         });

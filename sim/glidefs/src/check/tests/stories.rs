@@ -1,6 +1,6 @@
 //! Hand-written histories. Volume 0, page 0 unless said otherwise; node 0 holds it first, at generation 1.
 use super::H;
-use crate::check::judge;
+use super::judge;
 use crate::history::{Answer, Boot, DiskLeft, Page, Request, What};
 use crate::plan::{Control, Fault, Fill, Io, NodeId, Source, StepId, Vol};
 use glidefs::fsck::{Finding, Severity};
@@ -603,6 +603,25 @@ fn a_lost_disk_must_be_refused() {
     .illegal("served_a_lost_cache");
 }
 
+/// Seed 94251: a stop cleared the mark of a volume that owed nothing, the disk was lost, and the guest read before the attach was answered.
+#[test]
+fn a_replaced_disk_may_serve_while_its_attach_is_in_flight() {
+    let served = |stopped: bool| {
+        let mut h = H::new();
+        if stopped {
+            h.push(What::Fault { step: 90, fault: Fault::Stop { node: 0 } });
+        }
+        h.down(0, DiskLeft::Nothing);
+        let s = h.call(0, 0, attach(0), 2);
+        h.read(0, ZERO);
+        h.answer(s, Answer::Ok);
+        h.read(0, ZERO);
+        h
+    };
+    served(true).legal();
+    served(false).illegal("served_a_lost_cache");
+}
+
 /// Seed 6010: the answer of a machine that was being replaced arrived just after it.
 #[test]
 fn an_answer_of_the_machine_that_was_replaced_is_not_its_successors() {
@@ -871,6 +890,30 @@ fn a_purged_name_starts_again_blank() {
     h.ctl(0, 0, Control::Create { on: 0 }, 2);
     h.read(0, ZERO);
     h.legal();
+}
+
+#[test]
+fn a_fork_takes_nothing_of_a_source_made_anew_while_it_ran() {
+    for from in [Source::Volume(0), Source::Snapshot(0, 0)] {
+        let history = || {
+            let mut h = H::new();
+            let old = h.write(0);
+            h.snapshot();
+            let fork = h.call(0, 1, Control::Fork { on: 0, from }, 1);
+            h.ctl(0, 0, Control::Purge, 1);
+            h.ctl(0, 0, Control::Create { on: 0 }, 2);
+            let new = h.write(0);
+            h.answer(fork, Answer::Ok);
+            (h, old, new)
+        };
+        let (mut h, old, _) = history();
+        h.read_at(0, 1, w(old));
+        h.legal();
+        // The request names the incarnation it was sent for.
+        let (mut h, _, new) = history();
+        h.read_at(0, 1, w(new));
+        h.illegal("copy_changed");
+    }
 }
 
 #[test]
@@ -1537,6 +1580,32 @@ fn a_copy_carries_the_flips_uploaded_before_it_was_cut() {
     }
 }
 
+#[test]
+fn a_flipped_unwitnessed_record_may_cost_unpublished_writes_of_its_volume_after_a_power_loss() {
+    // `publish`: a drain covers the write before the cut. `lost`: the volume whose WAL's end was damaged, if any.
+    let after = |publish: bool, lost: Option<Vol>, found: fn(StepId) -> Page| {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.flush(0);
+        if publish {
+            h.snapshot();
+        }
+        h.down(0, DiskLeft::SyncedAtLeast);
+        if let Some(vol) = lost {
+            h.push(What::LostTail { node: 0, vol });
+        }
+        h.push(What::Up(h.boot(0)));
+        h.read(0, found(a));
+        h
+    };
+    after(false, Some(0), |_| ZERO).legal();
+    after(false, Some(0), w).legal();
+    after(false, None, |_| ZERO).illegal("lost_flushed_write");
+    after(false, Some(1), |_| ZERO).illegal("lost_flushed_write");
+    after(true, Some(0), |_| ZERO).illegal("lost_flushed_write");
+    after(false, Some(0), |_| Page::Garbage).illegal("garbage");
+}
+
 /// Every file of the cache directory that is not a data file, and a stored object, which no `Rotted` names.
 #[test]
 fn a_flip_anywhere_else_excuses_no_wrong_bytes() {
@@ -1583,4 +1652,52 @@ fn a_read_tells_a_flipped_page_from_the_rest() {
     let mut torn = fill(7, 3, Fill::Own);
     torn[..512].copy_from_slice(&fill(8, 3, Fill::Own)[..512]);
     assert_eq!(read_stamp(&torn, 3), Page::Garbage);
+}
+
+impl H {
+    /// The operator's `glidefs bless`, answered or not.
+    fn bless(&mut self, base: u8, image: u8, answer: Option<Answer>) {
+        self.step += 1;
+        let step = self.step;
+        self.push(What::Bless { step, base, image });
+        if let Some(answer) = answer {
+            self.answer(step, answer);
+        }
+    }
+}
+
+/// `ARCHITECTURE.md`, "A bless never replaces another writer's base" and "a fork reads them via the parent manifest".
+#[test]
+fn a_fork_of_a_blessed_base_reads_the_image_and_nothing_else() {
+    let forked = |page| {
+        let mut h = H::new();
+        h.bless(0, 1, Some(Answer::Ok));
+        h.fork(1, Source::Base(0));
+        h.read_at(0, 1, page);
+        h
+    };
+    forked(w(crate::history::IMAGE)).legal();
+    forked(ZERO).illegal("copy_missed_write");
+}
+
+#[test]
+fn a_base_answered_published_is_never_answered_with_other_content() {
+    let twice = |image| {
+        let mut h = H::new();
+        h.bless(0, 1, Some(Answer::Ok));
+        h.bless(0, image, Some(Answer::Ok));
+        h
+    };
+    twice(1).legal();
+    twice(2).illegal("base_replaced");
+}
+
+#[test]
+fn a_bless_that_was_refused_or_killed_promises_nothing() {
+    for answer in [None, Some(Answer::Refused { status: 500, code: "x".into() }), Some(Answer::TimedOut)] {
+        let mut h = H::new();
+        h.bless(0, 1, answer);
+        h.bless(0, 2, Some(Answer::Ok));
+        h.legal();
+    }
 }

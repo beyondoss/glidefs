@@ -1,0 +1,15 @@
+{
+  "seed": 3715155302735351721,
+  "commit": "unknown",
+  "violation": {"rule":"progress","kind":"wrong_refusal","text":"step 37, Get of volume 1 on node 0: 503 recovery_failed, and nothing before it allows that: {\"success\":false,\"error\":\"recovery_failed: the grow of 'vol-1' is recorded and the export is not served yet: Cache error: I/O error: Input/output error (os error 5)\"}"},
+  "plan": {
+    "seed": 3715155302735351721,
+    "nodes": 1,
+    "setup": {"heads":"S3","path":"ZeroCopy","flush_blocks":2},
+    "steps": [
+      {"id":20,"gap_ms":0,"act":{"Chaos":{"FailReads":{"node":0,"n":1}}}},
+      {"id":28,"gap_ms":0,"act":{"Control":[1,{"Create":{"on":0}}]}},
+      {"id":32,"gap_ms":0,"act":{"Control":[1,{"Resize":{"grow_pages":1}}]}}
+    ]
+  }
+}

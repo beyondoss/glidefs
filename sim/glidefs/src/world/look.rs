@@ -172,7 +172,7 @@ impl<'a> Look<'a> {
 fn vol_of(act: &Act) -> Option<Vol> {
     match act {
         Act::Guest(v, _) | Act::Control(v, _) | Act::Stale(v, _) => Some(*v),
-        Act::Gc { .. } | Act::Chaos(_) => None,
+        Act::Gc { .. } | Act::Bless { .. } | Act::AbandonBless { .. } | Act::Chaos(_) => None,
     }
 }
 
@@ -204,7 +204,13 @@ fn written(plan: &Plan, vols: &[Vol]) -> Vec<(u32, u32)> {
             }
         }
     }
-    merged(plan.steps.iter().filter_map(|s| {
+    // What a blessed image holds, should any of them come from one.
+    let images = plan.steps.iter().filter_map(|s| match s.act {
+        Act::Bless { image, .. } => Some(image),
+        _ => None,
+    });
+    let images = images.flat_map(crate::history::image_pages).map(|page| (page, page + 1));
+    let writes = plan.steps.iter().filter_map(|s| {
         let (v, io) = match s.act {
             Act::Guest(v, io) | Act::Stale(v, crate::plan::Stale::Io(io)) => (v, io),
             _ => return None,
@@ -213,7 +219,8 @@ fn written(plan: &Plan, vols: &[Vol]) -> Vec<(u32, u32)> {
             Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } if all.contains(&v) => Some((page, page.saturating_add(pages))),
             _ => None,
         }
-    }))
+    });
+    merged(images.chain(writes))
 }
 
 /// `ranges` in order, with none empty and none touching.

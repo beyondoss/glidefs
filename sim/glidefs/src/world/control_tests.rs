@@ -1,7 +1,7 @@
 //! The caller against real nodes: each act on a healthy world, each refusal produced by a second caller, and each lost answer.
 //! Each scenario runs in its own process, as there is one simulation per process.
 use super::*;
-use crate::history::{Event, Page};
+use crate::history::{DiskLeft, Event, Page};
 use crate::plan::{Control as Op, Io};
 use crate::world::{IoReply, World, done};
 use std::cell::Cell;
@@ -209,6 +209,26 @@ fn a_caller_that_was_overtaken_lets_go() {
     });
 }
 
+/// A new disk is a new holder, which GlideFS never lets adopt another's head: instd purges what the create made instead of sending it for ever.
+#[test]
+fn a_create_cut_short_whose_disk_is_lost_is_purged() {
+    in_sim("a_create_cut_short_whose_disk_is_lost_is_purged", |s, c| {
+        use Request::*;
+        s.ok(c, 0, Op::Create { on: 0 });
+        // The record as a node's death between the reply and the tag leaves it.
+        let made = Making { op: Op::Create { on: 0 }, on: 0, from: Origin::Blank, token: c.volume(0).token };
+        c.state().vols.get_mut(&0).expect("the record").life = Life::Making(made);
+        let node = &s.world.nodes[0];
+        node.power_off(DiskLeft::Nothing);
+        node.power_on();
+        assert!(node.wait_up(IO_WITHIN));
+        let calls = s.run(c, 0, Op::Drain);
+        assert!(refused(&calls, Create, "name_exists"), "{calls:?}");
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Create, Purge]);
+        assert_eq!(s.ok(c, 0, Op::Create { on: 0 }), [Create, Snapshot]);
+    });
+}
+
 #[test]
 fn a_resize_of_a_placed_volume_grows_it() {
     in_sim("a_resize_of_a_placed_volume_grows_it", |s, c| {
@@ -284,5 +304,103 @@ fn a_lost_answer_converges() {
         let calls = s.run(c, 0, Op::Takeover { to: 1, accept_loss: true });
         assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [Attach, Rollback, Rollback, Attach]);
         assert_eq!(c.attached(0), Some(1));
+    });
+}
+
+/// What the operator was answered for the step it took: `None` if it was killed.
+fn operated(s: &Stage, run: impl FnOnce(&World, StepId)) -> Option<Answer> {
+    s.step.set(s.step.get() + 1);
+    let id = s.step.get();
+    run(&s.world, id);
+    s.world.history.events().iter().find_map(|e| match &e.what {
+        What::Answer { step, answer, .. } if *step == id => Some(answer.clone()),
+        _ => None,
+    })
+}
+
+fn bless(s: &Stage, base: u8, image: u8, kill_ms: Option<u32>) -> Option<Answer> {
+    operated(s, |world, step| super::super::bless::bless(world, step, base, image, kill_ms))
+}
+
+fn abandon(s: &Stage, base: u8) -> Option<Answer> {
+    operated(s, |world, step| super::super::bless::abandon(world, step, base))
+}
+
+/// What `fsck` still finds once the collector has settled.
+fn left_in_the_store(s: &Stage) -> usize {
+    super::super::gc::until_quiet(&s.world, 0);
+    s.world.history.events().iter().rev().find_map(|e| match &e.what {
+        What::Stored { settled: true, findings, gc_error } => {
+            assert_eq!(*gc_error, None);
+            Some(findings.len())
+        }
+        _ => None,
+    })
+    .expect("a settled store")
+}
+
+#[test]
+fn a_blessed_image_is_forked_and_read() {
+    in_sim("a_blessed_image_is_forked_and_read", |s, _| {
+        assert_eq!(bless(s, 0, 1, None), Some(Answer::Ok));
+        // Run again by its caller.
+        assert_eq!(bless(s, 0, 1, None), Some(Answer::Ok));
+        // The name keeps what it was first given.
+        assert!(matches!(bless(s, 0, 2, None), Some(Answer::Refused { .. })));
+        s.ok(&s.world.control, 0, Op::Fork { on: 0, from: Source::Base(0) });
+        assert_eq!(s.read(0, 0), Page::Written(crate::history::IMAGE));
+    });
+}
+
+#[test]
+fn two_blesses_of_one_name_at_once_make_one_base() {
+    in_sim("two_blesses_of_one_name_at_once_make_one_base", |s, _| {
+        std::thread::scope(|scope| {
+            let world = &s.world;
+            let other = scope.spawn(move || super::super::bless::bless(world, 101, 0, 1, None));
+            super::super::bless::bless(world, 102, 0, 1, None);
+            other.join().expect("the other operator");
+        });
+        let answers = s.world.history.events().iter().filter(|e| matches!(e.what, What::Answer { answer: Answer::Ok, .. })).count();
+        assert!(answers >= 1, "neither was answered");
+        s.ok(&s.world.control, 0, Op::Fork { on: 0, from: Source::Base(0) });
+        assert_eq!(s.read(0, 0), Page::Written(crate::history::IMAGE));
+    });
+}
+
+#[test]
+fn what_a_killed_bless_left_goes_once_it_is_abandoned() {
+    in_sim("what_a_killed_bless_left_goes_once_it_is_abandoned", |s, _| {
+        // Killed with a pack uploaded and no manifest yet.
+        assert_eq!(bless(s, 0, 1, Some(100)), None);
+        assert!(left_in_the_store(s) > 0, "the kill left nothing to abandon");
+        // Its lease stands, so the operator is refused.
+        assert!(matches!(abandon(s, 0), Some(Answer::Refused { .. })));
+        std::thread::sleep(Duration::from_secs(1300));
+        assert_eq!(abandon(s, 0), Some(Answer::Ok));
+        assert_eq!(left_in_the_store(s), 0);
+    });
+}
+
+#[test]
+fn an_abandon_waits_for_the_bless_of_its_base() {
+    in_sim("an_abandon_waits_for_the_bless_of_its_base", |s, _| {
+        std::thread::scope(|scope| {
+            let world = &s.world;
+            let blessing = scope.spawn(move || super::super::bless::bless(world, 101, 0, 1, None));
+            std::thread::sleep(Duration::from_millis(1));
+            super::super::bless::abandon(world, 102, 0);
+            blessing.join().expect("the bless");
+        });
+        assert!(s.world.history.events().iter().any(|e| matches!(e.what, What::Skipped { step: 102 })));
+    });
+}
+
+#[test]
+fn settle_abandons_what_an_unfinished_bless_left() {
+    in_sim("settle_abandons_what_an_unfinished_bless_left", |s, _| {
+        assert_eq!(bless(s, 0, 1, Some(100)), None);
+        s.step.set(super::super::bless::clean_up(&s.world, s.step.get() + 1));
+        assert_eq!(left_in_the_store(s), 0);
     });
 }

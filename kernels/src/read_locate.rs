@@ -8,10 +8,14 @@
 //! * [`cold_location`]: once the manifest's packs were searched: a block the index names (`resolved`) with data (`comp_length != 0`) is the clean
 //!   cache's copy of that hash or a fetch from the store, never zeros; zeros only for a block no pack names, or one a pack names as a zero tombstone.
 //!
-//! [`thm_a_block_a_node_lacks_and_the_manifest_names_is_read_from_the_store`] states them together.
+//! * [`walk_step`]: the walk over a chunk's packs, newest first, leaves a pack behind only on that pack's own index: an index that is not in hand
+//!   (not cached, evicted, unreadable) is needed, never passed over (an older pack would answer with older bytes, or none with zeros).
+//!
+//! [`thm_a_block_a_node_lacks_and_the_manifest_names_is_read_from_the_store`] states the first two together.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features <m>` must go red): `mut_absent_block_reads_local` (a block not present locally is read from
-//! the local file), `mut_named_block_reads_zero` (a block the index names, not in the clean cache, reads as zeros).
+//! the local file), `mut_named_block_reads_zero` (a block the index names, not in the clean cache, reads as zeros), `mut_missing_index_passed_over`
+//! (the walk goes on to an older pack past an index it does not hold).
 
 use vstd::prelude::*;
 
@@ -75,6 +79,65 @@ pub fn cold_location(resolved: bool, comp_length: u32, cached: bool) -> (c: Cold
     } else {
         Cold::Fetch
     }
+}
+
+/// What the walk holds of one pack's index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Index {
+    /// The index is in hand and names the block.
+    Names,
+    /// The index is in hand and does not name the block.
+    Lacks,
+    /// The index is not in hand: never read, evicted, or the read of it failed.
+    NotInHand,
+}
+
+/// What the walk does with that pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Walk {
+    /// This pack answers for the block.
+    Answer,
+    /// Go on to the next older pack.
+    Older,
+    /// The index must be fetched, or the read fails.
+    Needed,
+}
+
+pub open spec fn walk_spec(index: Index) -> Walk {
+    match index {
+        Index::Names => Walk::Answer,
+        Index::Lacks => Walk::Older,
+        Index::NotInHand => Walk::Needed,
+    }
+}
+
+/// One step of the newest-first walk over a chunk's packs. A pack is left behind only when its index is in hand and lacks the block, so
+/// whatever answers (an older pack, or zeros when none is left) was preceded by the index of every newer pack.
+pub fn walk_step(index: Index) -> (w: Walk)
+    ensures
+        w == walk_spec(index),
+        w == Walk::Older <==> index == Index::Lacks,
+        w == Walk::Answer <==> index == Index::Names,
+{
+    match index {
+        Index::Names => Walk::Answer,
+        Index::Lacks => Walk::Older,
+        Index::NotInHand => {
+            if cfg!(feature = "mut_missing_index_passed_over") {
+                return Walk::Older;
+            }
+            Walk::Needed
+        }
+    }
+}
+
+/// Liveness partner of the refusal: an index in hand always answers or moves the walk on, so a walk that holds every index it meets ends.
+pub proof fn lemma_an_index_in_hand_is_never_needed_again(index: Index)
+    requires
+        index != Index::NotInHand,
+    ensures
+        walk_spec(index) != Walk::Needed,
+{
 }
 
 /// A block a node does not hold locally (`NOT_PRESENT`, whatever the local read says) is never answered by the local file; and one the pack index

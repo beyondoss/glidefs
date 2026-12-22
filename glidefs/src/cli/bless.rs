@@ -178,8 +178,6 @@ pub async fn run_bless(
         .with_writer(std::io::stderr)
         .init();
 
-    let start = Instant::now();
-
     // --- Setup ---
     let settings = Settings::from_file(&config_path)
         .with_context(|| format!("Failed to load config from {}", config_path.display()))?;
@@ -204,49 +202,8 @@ pub async fn run_bless(
     )?;
     let content_store = Arc::new(ContentStore::new(Arc::clone(&object_store), &base, Arc::clone(&cond_delete)));
 
-    info!(image = %image_path.display(), name = %name, "starting bless");
-
-    // --- Read image ---
-    let file = std::fs::File::open(&image_path)
-        .with_context(|| format!("Failed to open image {}", image_path.display()))?;
-    let device_size = file.metadata()?.len();
-    let total_blocks = device_size.div_ceil(u64::from(BLOCK_SIZE)) as usize;
-
-    info!(device_size, total_blocks, "reading image");
-
-    // --- Stream image: read blocks, upload each chunk as it completes ---
-    // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
-    // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
-    let bless_token = super::gc::acquire_lease(&object_store, &format!("{}/bless-lease/bases/{}", db_path, name), super::gc::now_ms()).await?.0;
-    let (mut volume_manifest, stats) = store_ext4_stream(
-        &content_store,
-        file,
-        device_size,
-        crate::block::block_map::COMPRESSION_BLESS,
-        &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), bless_token, 0),
-    )
-    .await?;
-    volume_manifest.generation = bless_token;
-
-    // --- Upload manifest as a base ---
+    let (name, device_size, total_blocks, stats, elapsed) = bless_image(&object_store, &content_store, &db_path, image_path, name, s3_prefix).await?;
     let manifest_key = format!("bases/{}", name);
-    let manifest_data = volume_manifest.serialize()?;
-    publish_base(&content_store, &name, &manifest_key, manifest_data.clone(), None).await?;
-    register_image_index(&object_store, &db_path, &name, &s3_prefix, &manifest_key, manifest_data).await?;
-
-    let elapsed = start.elapsed();
-
-    info!(
-        name = %name,
-        total_blocks,
-        zero_blocks = stats.zero_blocks,
-        unique_blocks = stats.unique_blocks,
-        packs_uploaded = stats.packs_uploaded,
-        bytes_uploaded = stats.bytes_uploaded,
-        chunks_written = stats.chunks_written,
-        elapsed_secs = elapsed.as_secs_f64(),
-        "bless complete"
-    );
 
     println!("Blessed '{}' successfully:", name);
     println!("  Image size:      {:.1} GB", device_size as f64 / 1e9);
@@ -263,6 +220,80 @@ pub async fn run_bless(
     println!("  Manifest:        manifests/{}", manifest_key);
 
     Ok(())
+}
+
+/// [`run_bless`] from its stores on: everything `glidefs bless --image` does once its config is read.
+async fn bless_image(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    content_store: &Arc<ContentStore>,
+    db_path: &str,
+    image_path: PathBuf,
+    name: String,
+    s3_prefix: String,
+) -> Result<(String, u64, usize, crate::oci::ext4_store::StoreStats, Duration)> {
+    let start = Instant::now();
+
+    info!(image = %image_path.display(), name = %name, "starting bless");
+
+    // --- Read image ---
+    let file = std::fs::File::open(&image_path)
+        .with_context(|| format!("Failed to open image {}", image_path.display()))?;
+    let device_size = file.metadata()?.len();
+    let total_blocks = device_size.div_ceil(u64::from(BLOCK_SIZE)) as usize;
+
+    info!(device_size, total_blocks, "reading image");
+
+    // --- Stream image: read blocks, upload each chunk as it completes ---
+    // This bless's fence token: a counter per base, so a later bless of the base holds a higher one and, once published, supersedes the
+    // markers a crashed bless of it left (`gc_liveness::marker_reclaimable`: the base manifest carries a newer token).
+    let bless_token = super::gc::acquire_lease(object_store, &format!("{}/bless-lease/bases/{}", db_path, name), super::gc::now_ms()).await?.0;
+    let (mut volume_manifest, stats) = store_ext4_stream(
+        content_store,
+        file,
+        device_size,
+        crate::block::block_map::COMPRESSION_BLESS,
+        &crate::block::content_store::PublishOwner::new(&format!("bases/{}", name), bless_token, 0),
+    )
+    .await?;
+    volume_manifest.generation = bless_token;
+
+    // --- Upload manifest as a base ---
+    let manifest_key = format!("bases/{}", name);
+    let manifest_data = volume_manifest.serialize()?;
+    publish_base(content_store, &name, &manifest_key, manifest_data.clone(), None).await?;
+    register_image_index(object_store, db_path, &name, &s3_prefix, &manifest_key, manifest_data).await?;
+
+    let elapsed = start.elapsed();
+
+    info!(
+        name = %name,
+        total_blocks,
+        zero_blocks = stats.zero_blocks,
+        unique_blocks = stats.unique_blocks,
+        packs_uploaded = stats.packs_uploaded,
+        bytes_uploaded = stats.bytes_uploaded,
+        chunks_written = stats.chunks_written,
+        elapsed_secs = elapsed.as_secs_f64(),
+        "bless complete"
+    );
+
+    Ok((name, device_size, total_blocks, stats, elapsed))
+}
+
+/// `glidefs bless --image` on stores the caller built: the simulator's, which has no URL to build them from.
+#[cfg(feature = "test-utils")]
+pub async fn run_bless_for_test(
+    object_store: &Arc<dyn object_store::ObjectStore>,
+    cond_delete: &Arc<dyn crate::metastore::CondDelete>,
+    db_path: &str,
+    image_path: PathBuf,
+    name: String,
+    s3_prefix: String,
+) -> Result<()> {
+    check_base_name(&name)?;
+    let base = format!("{}/exports/{}", db_path, s3_prefix);
+    let content_store = Arc::new(ContentStore::new(Arc::clone(object_store), &base, Arc::clone(cond_delete)));
+    bless_image(object_store, &content_store, db_path, image_path, name, s3_prefix).await.map(drop)
 }
 
 /// Bless an OCI image into a content-addressed base image.

@@ -1,7 +1,7 @@
 //! K8 (`purge_plan::start`, `step`): design v5.1 s8, F4. A step machine over a tiny store, driven by the real kernel. Red under
 //! `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`,
-//! `mut_purge_plan_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
-use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, markers_swept, start, step};
+//! `mut_purge_plan_ignores_inc`, `mut_ix_deleted_by_cut_hw_range` and `mut_discard_before_accept`.
+use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, accepted, purge_reaches, admit_from, markers_swept, start, step};
 
 const INC: u128 = 9;
 
@@ -60,7 +60,7 @@ impl Store {
                 }
                 _ => Obs::Moved,
             },
-            Next::Done | Next::AlreadyGone | Next::Stale | Next::Failed => Obs::Ok,
+            Next::Done | Next::AlreadyGone | Next::AnothersHead | Next::Stale | Next::Failed => Obs::Ok,
         }
     }
 }
@@ -70,7 +70,7 @@ fn run(store: &mut Store, req: Req) -> Next {
     let (mut plan, mut next): (Plan, Next) = start(req);
     for _ in 0..40 {
         match next {
-            Next::Done | Next::AlreadyGone | Next::Stale | Next::Failed => return next,
+            Next::Done | Next::AlreadyGone | Next::AnothersHead | Next::Stale | Next::Failed => return next,
             _ => {}
         }
         let obs = store.reply(next);
@@ -142,7 +142,7 @@ fn a_purge_of_an_absent_head_or_another_incarnation_writes_nothing() {
     assert_eq!(s.log, vec![Next::ReadHead], "only the read");
     let other = HeadRead { inc: INC + 1, ..head(5, 3, false) };
     let mut s = Store { head: Some(other), ..Default::default() };
-    assert_eq!(run(&mut s, req()), Next::AlreadyGone);
+    assert_eq!(run(&mut s, req()), Next::AnothersHead);
     assert_eq!(s.head, Some(other), "the other incarnation is untouched");
     assert_eq!(s.log, vec![Next::ReadHead]);
 }
@@ -243,11 +243,11 @@ fn an_admitted_held_head_is_never_turned_away() {
     for h in [head(5, 0, false), head(7, 0, false), head(PURGING, 3, true), head(5, 9, true)] {
         for src in [Source::Held(h), Source::Read(Some(h))] {
             let n = admit_from(req(), src).1;
-            assert!(!matches!(n, Next::Failed | Next::Stale | Next::AlreadyGone), "{n:?}");
+            assert!(!matches!(n, Next::Failed | Next::Stale | Next::AlreadyGone | Next::AnothersHead), "{n:?}");
         }
     }
     assert_eq!(admit_from(req(), Source::Read(None)).1, Next::AlreadyGone);
-    assert_eq!(admit_from(req(), Source::Held(HeadRead { inc: INC + 1, ..head(5, 0, false) })).1, Next::AlreadyGone);
+    assert_eq!(admit_from(req(), Source::Held(HeadRead { inc: INC + 1, ..head(5, 0, false) })).1, Next::AnothersHead);
 }
 
 /// A marker under `so/` is licensed only for a head whose purge lists `so/`; a never-cut head's purge is one DELETE of the head. Red under
@@ -261,4 +261,34 @@ fn a_marker_is_licensed_only_where_the_purge_lists_the_markers() {
         assert_eq!(run(&mut store, Req { inc: INC, token: 1 }), Next::Done);
         assert!(store.so, "cut_hw {cut_hw}: the purge did not list the markers");
     }
+}
+
+/// The local files go only once the head accepted: not while its write is outstanding, never on a refusal, and always once it has.
+#[test]
+fn a_discard_waits_for_the_heads_answer() {
+    let head = |tok, cut_hw| HeadRead { inc: INC, tok, ver: 1, cut_hw, indexed: false };
+    let req = Req { inc: INC, token: 5 };
+    for h in [head(5, 0), head(5, 3)] {
+        let (plan, next) = admit_from(req, Source::Read(Some(h)));
+        assert!(accepted(&next, None, INC).is_none(), "{next:?} is still to be answered");
+        for refused in [Obs::Moved, Obs::Err] {
+            assert!(accepted(&step(plan, refused).1, None, INC).is_none(), "{next:?} answered {refused:?}");
+        }
+        let granted = if h.cut_hw == 0 { Obs::Ok } else { Obs::Applied(2) };
+        assert!(accepted(&step(plan, granted).1, None, INC).is_some(), "{next:?} landed");
+    }
+    assert!(accepted(&admit_from(req, Source::Read(Some(head(6, 0)))).1, None, INC).is_none(), "a newer token");
+    assert!(accepted(&admit_from(req, Source::Read(Some(head(PURGING, 3)))).1, None, INC).is_some(), "already claimed");
+    assert!(accepted(&admit_from(req, Source::Read(None)).1, None, INC).is_some(), "no head");
+}
+
+/// Another incarnation's head lets only the purged incarnation's own files go. Red under `mut_discard_anothers_files`, `mut_purge_reaches_any_inc`.
+#[test]
+fn a_purge_takes_nothing_of_another_incarnation() {
+    let other = HeadRead { inc: INC + 1, ..head(5, 0, false) };
+    let (_, next) = admit_from(req(), Source::Read(Some(other)));
+    assert!(accepted(&next, None, INC).is_none(), "the files may be the successor's");
+    assert!(accepted(&next, Some(INC), INC).is_some(), "the purged incarnation's own");
+    assert!(!purge_reaches(Some(INC + 1), Some(INC)));
+    assert!(purge_reaches(Some(INC), Some(INC)) && purge_reaches(None, Some(INC)) && purge_reaches(Some(INC), None));
 }

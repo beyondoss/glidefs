@@ -13,6 +13,9 @@
 //! history does not see uploads, so a disk may have uploaded from the first moment it both held the volume and ran a process, after the hit: a
 //! running daemon compares a block with the CRC of the guest's buffer (`write_cache/flush.rs`), but not every page has one. Zeros, older values and
 //! other pages' bytes stay illegal, flipped or not. So does every flipped bit in any other file, and in a stored object.
+//!
+//! One flipped bit loses flushed writes, and only so: a WAL record that no later record shows a completed sync to cover, read by the open after a
+//! power loss, looks like an unfinished write ([`What::LostTail`]). What was published is kept.
 use super::content::{Content, Time};
 use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
@@ -48,6 +51,9 @@ struct Forking {
     /// The source as it was before each event since `sent` that removed values from it. The create's cut may be that old: a retry adopts
     /// the child an unanswered attempt stored.
     had: Vec<Rc<Cut>>,
+    /// The volume it names has been purged since `sent`. The request names it by incarnation (`from_inc`), so a volume made anew
+    /// under the name is never its source.
+    purged: bool,
     /// A plain create was sent too, so an Ok does not say that the fork ever ran: the volume may as well be blank.
     or_blank: bool,
 }
@@ -102,6 +108,8 @@ pub struct Data {
     bases: BTreeMap<u8, Rc<Cut>>,
     /// What each promote not yet answered would make of its base. One never answered may have stored nothing, so it decides nothing.
     promoting: BTreeMap<(StepId, u32), (u8, Rc<Cut>)>,
+    /// The blesses not yet answered: the base each names and the image it was given.
+    blessing: BTreeMap<StepId, (u8, u8)>,
     /// The writes sent of each value (several, with [`crate::plan::Fill::Like`]): where and when.
     written: BTreeMap<Page, Vec<(Vol, Time)>>,
     /// The steps of a replaced holder: the caller never learns what they cut.
@@ -140,6 +148,7 @@ impl Rule for Data {
             What::Answer { step, call, answer } => match self.calls.remove(&(*step, *call)) {
                 // The machine that was asked is gone with its disk: its last words prove nothing of the one in its place, and the request stays one without an answer.
                 Some(Call::Io { on, disk, .. }) if disk != self.disk(on.node) => {}
+                None if self.blessing.contains_key(step) => self.blessed(*step, answer)?,
                 Some(Call::Io { vol, on, io, at, reign, .. }) => self.io_answered(*step, vol, on, io, at, reign, answer)?,
                 Some(Call::Control { vol, on, op, request, token, at, reign }) => {
                     self.control_answered((*step, *call), vol, on, op, request, token, at, reign, answer)?
@@ -149,7 +158,9 @@ impl Rule for Data {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
+            What::Bless { step, base, image } => drop(self.blessing.insert(*step, (*base, *image))),
             What::Down { boot, disk } => self.down(*boot, *disk),
+            What::LostTail { node, vol } => self.lost_tail(*node, *vol),
             What::Up(boot) => {
                 self.up.insert(boot.node, boot.boot);
             }
@@ -360,7 +371,7 @@ impl Data {
             let v = self.volumes.entry(vol).or_default();
             match op {
                 Control::Fork { from, .. } if v.owner.holder.is_none() => {
-                    v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), or_blank: false }).open += 1;
+                    v.forking.get_or_insert(Forking { from, sent: now, open: 0, had: Vec::new(), purged: false, or_blank: false }).open += 1;
                 }
                 Control::Fork { .. } => {}
                 _ => v.forking.iter_mut().for_each(|f| f.or_blank = true),
@@ -398,7 +409,7 @@ impl Data {
         if let Some((base, copy)) = self.promoting.remove(&key)
             && matches!(answer, Answer::Ok)
         {
-            self.bases.entry(base).or_insert(copy);
+            self.published(step, base, copy)?;
         }
         let Some(v) = self.volumes.get_mut(&vol) else { return Ok(()) };
         v.story.push(format!("step {step} {request:?} on node {}: {answer:?}", on.node));
@@ -455,8 +466,9 @@ impl Data {
                     return Err(broken("ownership", "served_a_lost_cache", text));
                 };
                 self.serve(vol, served);
-                if let Some(Forking { from, sent, had, or_blank, .. }) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
-                    let Some(origin) = self.source(from, sent, &had, or_blank) else {
+                if let Some(f) = self.volumes.get_mut(&vol).expect("it was here").forking.take() {
+                    let from = f.from;
+                    let Some(origin) = self.source(&f) else {
                         let text = format!("step {step}: node {} answered a fork of {from:?} Ok, which was purged before the fork was asked for", on.node);
                         return Err(broken("data", "fork_of_nothing", text));
                     };
@@ -489,10 +501,39 @@ impl Data {
                 self.keep(vol);
                 self.volumes.remove(&vol);
                 self.hits.retain(|h| h.vol != vol);
+                for f in self.volumes.values_mut().filter_map(|v| v.forking.as_mut()) {
+                    f.purged |= matches!(f.from, Source::Volume(from) | Source::Snapshot(from, _) if from == vol);
+                }
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// A bless that answered. One that was refused, or never answered, promises nothing of its name.
+    fn blessed(&mut self, step: StepId, answer: &Answer) -> Result<(), Violation> {
+        let Some((base, image)) = self.blessing.remove(&step) else { return Ok(()) };
+        if !matches!(answer, Answer::Ok) {
+            return Ok(());
+        }
+        let copy = Cut::image(crate::history::image_pages(image), self.now);
+        self.published(step, base, copy)
+    }
+
+    /// A bless or a promote of `base` answered Ok with `copy`. A base is never replaced (`ARCHITECTURE.md`, "A bless never replaces another
+    /// writer's base"): another Ok of the name is of the same content.
+    fn published(&mut self, step: StepId, base: u8, copy: Rc<Cut>) -> Result<(), Violation> {
+        match self.bases.get(&base) {
+            Some(held) if !held.same(&copy) => {
+                let text = format!("step {step}: base-{base} was answered published again, with other content than before");
+                Err(broken("copies", "base_replaced", text))
+            }
+            Some(_) => Ok(()),
+            None => {
+                self.bases.insert(base, copy);
+                Ok(())
+            }
+        }
     }
 
     /// `vol` is served as `served` says.
@@ -527,14 +568,13 @@ impl Data {
         }
     }
 
-    /// What a fork first asked at `sent` and answered now was made from; `had`: see [`Forking::had`], `or_blank`: [`Forking::or_blank`]. `None`: it was gone before
-    /// `sent`.
-    fn source(&mut self, from: Source, sent: Time, had: &[Rc<Cut>], or_blank: bool) -> Option<Rc<Cut>> {
-        let now = self.now;
+    /// What the fork answered now was made from. `None`: it was gone before it was asked for.
+    fn source(&mut self, f: &Forking) -> Option<Rc<Cut>> {
+        let (now, from, sent, had, or_blank) = (self.now, f.from, f.sent, &f.had[..], f.or_blank);
         let copy = match from {
             Source::Volume(of) => {
                 let rot = self.uploaded(of);
-                match self.volumes.get_mut(&of) {
+                match self.volumes.get_mut(&of).filter(|_| !f.purged) {
                     Some(v) => {
                         // A fork of a live volume is a snapshot of it, which publishes it.
                         if !or_blank {
@@ -546,7 +586,7 @@ impl Data {
                 }
             }
             Source::Snapshot(of, nth) => {
-                let copy = || self.volumes.get(&of)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
+                let copy = || self.volumes.get(&of).filter(|_| !f.purged)?.snapshots.get(usize::from(nth)).map(|(_, copy)| copy);
                 had.first().or_else(copy).cloned()
             }
             Source::Base(base) => Some(Rc::clone(&self.bases[&base])),
@@ -581,6 +621,19 @@ impl Data {
             self.keep(vol);
             self.volumes.get_mut(&vol).expect("just listed").pages.values_mut().for_each(|p| p.crash(now, false));
         }
+    }
+
+    /// `ARCHITECTURE.md` ("What Is NOT Verified"): after a power loss, a flipped record that no later one witnesses reads as a torn tail. Only
+    /// what was never published can go, and only from the disk that holds the volume.
+    fn lost_tail(&mut self, node: NodeId, vol: Vol) {
+        let disk = self.disk(node);
+        if self.volumes.get(&vol).is_none_or(|v| v.owner.holder != Some(disk)) {
+            return;
+        }
+        self.keep(vol);
+        let v = self.volumes.get_mut(&vol).expect("just found");
+        v.story.push(format!("node{node} lost the unwitnessed end of its WAL to a flipped bit"));
+        v.pages.values_mut().for_each(|p| p.lose_tail());
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {

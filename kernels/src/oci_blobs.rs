@@ -52,7 +52,7 @@ pub fn manifest_digests(all: &mut Vec<Vec<u8>>, config: Vec<u8>, layers: &mut Ve
     all.append(layers);
 }
 
-fn digest_equal(a: &[u8], b: &[u8]) -> (r: bool)
+pub(crate) fn digest_equal(a: &[u8], b: &[u8]) -> (r: bool)
     ensures
         r == (a@ == b@),
 {

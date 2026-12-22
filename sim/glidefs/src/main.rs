@@ -463,6 +463,8 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                     Some(Act::Stale(v, op)) => (Some(*v), format!("stale {op:?}").to_lowercase()),
                     Some(Act::Control(v, op)) => (Some(*v), control_text(*op)),
                     Some(Act::Gc { .. }) => (None, "gc".into()),
+                    Some(Act::Bless { base, .. }) => (None, format!("bless base-{base}")),
+                    Some(Act::AbandonBless { base }) => (None, format!("abandon the bless of base-{base}")),
                     Some(Act::Chaos(f)) => (None, fault_text(*f, plan.nodes)),
                     None => (None, String::new()),
                 };
@@ -473,7 +475,9 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 let at = page.map_or(String::new(), |p| format!(", page {p}"));
                 line("", None, None, format!("flipped a bit of {file}{at} on node{node}"))
             }
+            What::LostTail { node, vol } => line("", None, None, format!("node{node} may read back a flipped last record of volume {vol}'s WAL as unfinished")),
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
+            What::Said { step, text, .. } => line("", None, Some(*step), format!("said: {text}")),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),
             What::Down { boot: b, disk } => {
@@ -485,6 +489,8 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 line(boot(*b), None, None, format!("down; its disk {disk}"))
             }
             What::Built(setup) => line("", None, None, format!("built with {setup:?}")),
+            What::Bless { step, base, image } => line("op", None, Some(*step), format!("bless image {image} as base-{base}")),
+            What::Abandon { step, base } => line("op", None, Some(*step), format!("abandon the bless of base-{base}")),
             What::GcBegan { step, grace_ms } => line("gc", None, Some(*step), format!("collector run, grace {grace_ms} ms")),
             What::Multipart { uploads } => line("", None, None, format!("{uploads} uploads in parts")),
             What::GcPass { step, deleted } => line("gc", None, Some(*step), format!("collector pass deleted {deleted}")),

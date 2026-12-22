@@ -1,4 +1,5 @@
 //! The world a plan runs in: nodes, their disks, the cloud and the control plane. It does what the plan says and writes down what happened.
+mod bless;
 mod chaos;
 mod cloud;
 mod control;
@@ -8,6 +9,7 @@ mod lanes;
 mod look;
 mod node;
 mod stale;
+mod tail;
 
 use crate::history::{Answer, History, What};
 use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};
@@ -22,6 +24,9 @@ use std::time::Duration;
 const DB: &str = "sim";
 /// How long a caller waits for any one answer.
 const DEADLINE: Duration = Duration::from_secs(120);
+/// How long the settle waits for a daemon that is starting. A start's request on a link that was cut waits out the object store client's whole
+/// timeout (`parse_object_store.rs`, `DEFAULT_REQUEST_TIMEOUT`, 300 s) though the link has healed; instd's sweep waits for as long as it takes.
+const BOOT_DEADLINE: Duration = Duration::from_secs(900);
 
 pub struct World {
     pub history: Arc<History>,
@@ -96,6 +101,8 @@ impl World {
                 }
             }
             Act::Control(vol, op) => self.control.step(self, s, *vol, *op),
+            Act::Bless { base, image, kill_ms } => bless::bless(self, s.id, *base, *image, *kill_ms),
+            Act::AbandonBless { base } => bless::abandon(self, s.id, *base),
         }
     }
 
@@ -128,10 +135,11 @@ impl World {
             n.skew_clock(0);
             n.fail_syncs(0);
             // A node that does not come up stays without an `Up`: the rules see that.
-            n.wait_up(DEADLINE);
+            n.wait_up(BOOT_DEADLINE);
         }
         std::thread::sleep(RECOVERY);
         let step = self.control.finish(self, plan.steps.iter().map(|s| s.id).max().unwrap_or(0) + 1);
+        let step = bless::clean_up(self, step);
         gc::until_quiet(self, 0);
         self.history.push(What::Settled);
         step

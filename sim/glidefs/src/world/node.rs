@@ -12,7 +12,8 @@
 //!
 //! * A kernel to make `/dev/nbdN`. A PUT takes the default transport, `nbd`; netlink refuses (the simulator runs unprivileged), and production
 //!   carries on without the device (`block/api.rs:880`). It then writes no `nbd_devices.json`, which is how a restart knows its volumes
-//!   (`block/router.rs:2234`), so [`Devices`] writes it where the daemon would.
+//!   (`block/router.rs:2234`), so [`Devices`] writes a map. It writes `ublk_devices.json`, which a boot reads too: the NBD server, whose every
+//!   registration fails here, rewrites `nbd_devices.json` from its own empty list on each removal.
 //! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
 //! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
 //! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
@@ -23,6 +24,7 @@
 //! answer a slot the caller watches.
 use super::cloud::Link;
 use super::guest::Transport;
+use super::tail;
 use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What};
 use crate::plan::{GuestPath, Io, NodeId, Setup, StepId, Vol};
 use bytes::Bytes;
@@ -102,6 +104,7 @@ pub struct Node {
     history: Arc<History>,
     machine: Mutex<Machine>,
     disk: Disk,
+    flips: Mutex<tail::Flips>,
 }
 
 #[derive(Default)]
@@ -232,7 +235,7 @@ impl Daemon {
     }
 }
 
-/// The kernel's NBD devices, as far as the daemon's disk remembers them.
+/// The guests' devices, as far as the daemon's disk remembers them.
 struct Devices {
     map: PathBuf,
     /// The exports this process has a device for, and its index.
@@ -240,9 +243,17 @@ struct Devices {
 }
 
 impl Devices {
+    /// The map as the last process left it: a name stays in it until it has a device again or is detached or purged (`ARCHITECTURE.md`, "An export
+    /// the node was serving is served again with no request"). An unreadable one names nothing.
+    fn open(map: PathBuf) -> Devices {
+        let held = std::fs::read(&map).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Devices { map, held: tokio::sync::Mutex::new(held) }
+    }
+
     /// Register what is served and has no device, one at a time, and forget what is served no more, writing the map after each change as the
-    /// device server does (`block/nbd/mod.rs:420`).
-    async fn sync(&self, router: &ExportRouter) {
+    /// device server does (`block/nbd/mod.rs:420`). A stop removes no device (`router.rs`, `shutdown`), so once it has begun the map stands:
+    /// `stopping` is asked after the listing, which a stop may have emptied.
+    async fn sync(&self, router: &ExportRouter, stopping: impl Fn() -> bool) {
         let mut held = self.held.lock().await;
         let mut served: Vec<String> = router
             .list_exports()
@@ -252,8 +263,11 @@ impl Devices {
             .filter(|e| e.transport == "nbd")
             .map(|e| e.name)
             .collect();
+        if stopping() {
+            return;
+        }
         served.sort();
-        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n)).cloned().collect();
+        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n) && !router.owes_export(n)).cloned().collect();
         for name in gone {
             held.remove(&name);
             self.write(&held).await;
@@ -287,7 +301,7 @@ impl Node {
     pub fn new(id: NodeId, dir: PathBuf, setup: Setup, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
         let disk = Disk::mount(&dir);
-        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk })
+        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk, flips: Mutex::default() })
     }
 
     fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
@@ -429,6 +443,23 @@ impl Node {
         for p in procs {
             self.gone(&p, disk);
         }
+        if disk == DiskLeft::SyncedAtLeast {
+            self.flips().cut();
+            self.lost_tails();
+        }
+    }
+
+    fn flips(&self) -> std::sync::MutexGuard<'_, tail::Flips> {
+        self.flips.lock().expect("no thread dies holding the flips")
+    }
+
+    /// Tell the history of each volume whose WAL the next open will read with a flipped record it takes for unfinished ([`tail`]).
+    fn lost_tails(&self) {
+        let lost: std::collections::BTreeSet<Vol> =
+            self.flips().wals().filter(|(_, path, at, byte)| self.disk.peek(path).is_some_and(|wal| tail::unfinished(&wal, *at, *byte))).map(|f| f.0).collect();
+        for vol in lost {
+            self.history.push(What::LostTail { node: self.id, vol });
+        }
     }
 
     /// How often the machine has restarted. A daemon that restarts alone leaves it, and the guests run on.
@@ -493,7 +524,18 @@ impl Node {
 
     pub fn flip_bits(&self, n: u32) {
         for (path, at) in self.disk.flip_bits(n) {
-            self.history.push(self.rotted(&path, at));
+            let what = self.rotted(&path, at);
+            if let What::Rotted { vol: Some(vol), ref file, .. } = what
+                && file.ends_with(".wal")
+                && let Some(&byte) = self.disk.peek(&path).as_ref().and_then(|wal| wal.get(at as usize))
+            {
+                self.flips().flipped(vol, path, at as usize, byte);
+            }
+            self.history.push(what);
+        }
+        // The machine lost power and no daemon has opened anything since: the flip is read by the same open.
+        if self.flips().unopened() {
+            self.lost_tails();
         }
     }
 
@@ -538,6 +580,7 @@ impl Node {
         });
         let Some(daemon) = started else { self.exit(me, None) };
         me.up.store(true, Ordering::Relaxed);
+        self.flips().opened();
         self.history.push(What::Up(me.boot));
         me.bell.ring();
         for order in &inbox {
@@ -638,8 +681,8 @@ impl Node {
             }
         });
         // A device for every export that serves.
-        let devices = Devices { map: self.dir.join("nbd_devices.json"), held: Default::default() };
-        devices.sync(&router).await;
+        let devices = Devices::open(self.dir.join("ublk_devices.json"));
+        devices.sync(&router, || false).await;
         let transport = dispatch.map_or(Transport::Handler, Transport::ZeroCopy);
         Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default() })
     }
@@ -720,7 +763,7 @@ impl Node {
             let status = response.status().as_u16();
             let body = response.into_body().collect().await.ok()?.to_bytes();
             if changes {
-                d.devices.sync(&d.router).await;
+                d.devices.sync(&d.router, || d.held.lock().expect("no thread dies holding the devices").is_some()).await;
             }
             Some((status, String::from_utf8_lossy(&body).into_owned()))
         });
@@ -818,16 +861,8 @@ async fn recover(router: &Arc<ExportRouter>) {
             .collect::<Vec<_>>()
             .await;
     }
-    // server.rs:289. The loop holds the export set steady while it retries (`export_set_changing`, private): only a handoff fences that set.
-    if router.withheld_count() > 0 {
-        let router = Arc::clone(router);
-        tokio::spawn(async move {
-            while router.withheld_count() > 0 {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                router.retry_withheld().await;
-            }
-        });
-    }
+    // server.rs:289. For as long as the daemon runs: a grow's reopen withholds an export long after boot.
+    tokio::spawn(Arc::clone(router).supervise_withheld());
     router.prefetch_chunk_metas().await;
 }
 

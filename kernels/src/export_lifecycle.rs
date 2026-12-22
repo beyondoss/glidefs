@@ -949,7 +949,7 @@ pub proof fn thm_a_reopen_closes_only_over_a_saved_map(sync_failed: bool, map_sa
 pub enum Resize {
     /// A newer holder owns the volume: refused.
     Fenced,
-    /// Smaller than the device: refused.
+    /// Smaller than the device or than the recorded size: refused.
     Shrink,
     /// The size the device has.
     Noop,
@@ -958,13 +958,29 @@ pub enum Resize {
 }
 
 /// `stored` is the head's token read now, `held` the token the export's cache holds. A holder below the stored token was replaced (the attach's
-/// fence, `fence_kernel::attach_fence`). A grown size is written with the holder's own token, never another.
-pub open spec fn resize_plan_spec(stored: u128, held: u128, current: u64, requested: u64) -> Resize {
+/// fence, `fence_kernel::attach_fence`). `device` is the size the export shows, `recorded` its manifest's: larger after a grow whose close failed, which
+/// the same size repeated finishes. A grown size is written with the holder's own token, never another.
+pub open spec fn resize_floor_spec(device: u64, recorded: u64) -> u64 {
+    if recorded > device && !cfg_resize_ignores_recorded() { recorded } else { device }
+}
+
+#[cfg(not(feature = "mut_resize_ignores_recorded"))]
+pub open spec fn cfg_resize_ignores_recorded() -> bool {
+    false
+}
+
+/// Mutation: a size is judged against the device alone.
+#[cfg(feature = "mut_resize_ignores_recorded")]
+pub open spec fn cfg_resize_ignores_recorded() -> bool {
+    true
+}
+
+pub open spec fn resize_plan_spec(stored: u128, held: u128, device: u64, recorded: u64, requested: u64) -> Resize {
     if held < stored {
         Resize::Fenced
-    } else if requested < current {
+    } else if requested < resize_floor_spec(device, recorded) {
         Resize::Shrink
-    } else if requested == current {
+    } else if requested == device {
         Resize::Noop
     } else if cfg!(feature = "mut_resize_drops_the_token") {
         Resize::Grow { token: 0 }
@@ -973,15 +989,16 @@ pub open spec fn resize_plan_spec(stored: u128, held: u128, current: u64, reques
     }
 }
 
-pub fn resize_plan(stored: u128, held: u128, current: u64, requested: u64) -> (r: Resize)
+pub fn resize_plan(stored: u128, held: u128, device: u64, recorded: u64, requested: u64) -> (r: Resize)
     ensures
-        r == resize_plan_spec(stored, held, current, requested),
+        r == resize_plan_spec(stored, held, device, recorded, requested),
 {
+    let floor = if recorded > device && !cfg!(feature = "mut_resize_ignores_recorded") { recorded } else { device };
     if let Fence::Reject = fence_kernel::attach_fence(stored, held) {
         Resize::Fenced
-    } else if requested < current {
+    } else if requested < floor {
         Resize::Shrink
-    } else if requested == current {
+    } else if requested == device {
         Resize::Noop
     } else if cfg!(feature = "mut_resize_drops_the_token") {
         Resize::Grow { token: 0 }
@@ -990,21 +1007,24 @@ pub fn resize_plan(stored: u128, held: u128, current: u64, requested: u64) -> (r
     }
 }
 
-/// R: a resize writes only for a holder that was not replaced, with the token it holds, and only to grow.
-pub proof fn thm_a_resize_runs_under_the_holders_token(stored: u128, held: u128, current: u64, requested: u64)
+/// R: a resize writes only for a holder that was not replaced, with the token it holds, and only to grow the device to no less than the
+/// recorded size.
+pub proof fn thm_a_resize_runs_under_the_holders_token(stored: u128, held: u128, device: u64, recorded: u64, requested: u64)
     ensures
-        resize_plan_spec(stored, held, current, requested) matches Resize::Grow { token } ==> token == held && held >= stored && requested > current,
-        held < stored ==> resize_plan_spec(stored, held, current, requested) == Resize::Fenced,
+        resize_plan_spec(stored, held, device, recorded, requested) matches Resize::Grow { token } ==> token == held && held >= stored && requested > device
+            && requested >= recorded,
+        held < stored ==> resize_plan_spec(stored, held, device, recorded, requested) == Resize::Fenced,
 {
 }
 
-/// Liveness: the holder's own request to grow is never refused.
-pub proof fn lemma_the_holders_resize_is_admitted(stored: u128, held: u128, current: u64, requested: u64)
+/// Liveness: the holder's own request to grow past the device, to no less than the recorded size, is never refused.
+pub proof fn lemma_the_holders_resize_is_admitted(stored: u128, held: u128, device: u64, recorded: u64, requested: u64)
     requires
         held >= stored,
-        requested > current,
+        requested > device,
+        requested >= recorded,
     ensures
-        resize_plan_spec(stored, held, current, requested) is Grow,
+        resize_plan_spec(stored, held, device, recorded, requested) is Grow,
 {
 }
 

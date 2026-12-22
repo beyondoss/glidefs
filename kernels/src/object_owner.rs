@@ -30,6 +30,9 @@
 //!   entry leaves the books only when its cleanup finished or the name is live ([`thm_an_owed_entry_is_retired_only_when_settled`]); liveness
 //!   [`thm_a_failed_cleanup_is_tried_again`] and [`thm_a_settled_cleanup_is_retired`] (a name that is not live is attempted each pass, and a
 //!   failure keeps the entry for the next).
+//! * [`owed_purge_runs`]: the replay of an owed purge deletes a standing head only when it carries the writer nonce it carried when the purge
+//!   failed; an attach since then has put another on it ([`thm_an_owed_purge_never_takes_anothers_head`]; liveness
+//!   [`lemma_an_owed_purge_of_its_own_head_runs`]; `mut_owed_purge_by_token`).
 //! * [`orphan_purge`]: a purge of a name with no definition reads the pool a blank create uses (the name): [`thm_a_purge_never_forgives_an_unread_pool`],
 //!   liveness [`thm_a_manifest_with_no_definition_is_swept`].
 
@@ -296,13 +299,13 @@ pub proof fn thm_a_failed_claim_is_retracted_and_a_landed_one_held(p: ClaimPut)
 {
 }
 
-/// What the store answered to a writer's create-if-absent PUT of its pending-publish marker `{pack}.pack.{owner token}.mk` (the owner token is in the
-/// key, so an object already there is this owner's own marker: an earlier try of the same upload, or this PUT landed and the client re-sent it).
+/// What the store answered to a writer's create-if-absent PUT of its pending-publish marker `{pack}.pack.{owner token}.{try}.mk` (the try is this
+/// PUT's alone, `marker_release::try_segment`, so an object already there is this PUT's own: it landed and the client re-sent it).
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum MarkerPut {
     /// Created: the marker stands, and it is the upload's.
     Created,
-    /// "Already exists": this owner's own marker (the key names the owner) stands, and it is the upload's.
+    /// "Already exists": this try's own marker stands, and it is the upload's.
     Exists,
     /// The PUT failed: the marker may or may not have landed, and the writer never learns the key if it returns the error.
     Failed,
@@ -332,8 +335,8 @@ pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
     MarkerPutFate::Hold
 }
 
-/// Mutation (a marker that cannot tell whose it is): a marker already standing is deleted, so a second upload of the same pack by the same owner
-/// removes the marker the first one's pack depends on.
+/// Mutation (a marker that cannot tell whose it is): a marker already standing is deleted, so an upload whose PUT was re-sent removes the marker
+/// its own pack depends on.
 #[cfg(feature = "mut_marker_exists_taken_back")]
 pub open spec fn marker_put_spec(p: MarkerPut) -> MarkerPutFate {
     match p {
@@ -558,6 +561,56 @@ pub proof fn thm_a_manifest_with_no_definition_is_swept(r: OrphanRead)
     ensures
         r == OrphanRead::Manifest ==> orphan_spec(r) == OrphanPurge::SweepPool,
         orphan_spec(r) == OrphanPurge::SweepPool ==> r == OrphanRead::Manifest,
+{
+}
+
+// ---- the head an owed purge may delete ----
+
+/// What the replay of an owed purge finds at the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwedHead {
+    /// No head: what is left of the purge is swept.
+    Absent,
+    /// A head a purge claimed (`Purging`): no attach is granted on it.
+    Claimed,
+    /// A head somebody may attach. `recorded_writer`: its manifest carries the nonce it carried when the purge failed.
+    Standing { recorded_writer: bool },
+}
+
+pub open spec fn owed_purge_runs_spec(h: OwedHead) -> bool {
+    cfg_owed_purge_by_token() || h != (OwedHead::Standing { recorded_writer: false })
+}
+
+#[cfg(not(feature = "mut_owed_purge_by_token"))]
+pub open spec fn cfg_owed_purge_by_token() -> bool {
+    false
+}
+
+/// Mutation: the replay is admitted on the token alone.
+#[cfg(feature = "mut_owed_purge_by_token")]
+pub open spec fn cfg_owed_purge_by_token() -> bool {
+    true
+}
+
+/// Whether the replay of an owed purge goes on to the token gate.
+pub fn owed_purge_runs(h: OwedHead) -> (r: bool)
+    ensures
+        r == owed_purge_runs_spec(h),
+{
+    cfg!(feature = "mut_owed_purge_by_token") || !matches!(h, OwedHead::Standing { recorded_writer: false })
+}
+
+/// Safety: a replay never goes on over a head that carries another nonce than the one its purge failed on.
+pub proof fn thm_an_owed_purge_never_takes_anothers_head(h: OwedHead)
+    ensures
+        owed_purge_runs_spec(h) ==> h != (OwedHead::Standing { recorded_writer: false }),
+{
+}
+
+/// Liveness partner: nothing else is refused.
+pub proof fn lemma_an_owed_purge_of_its_own_head_runs(h: OwedHead)
+    ensures
+        h != (OwedHead::Standing { recorded_writer: false }) ==> owed_purge_runs_spec(h),
 {
 }
 

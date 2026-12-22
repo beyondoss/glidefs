@@ -126,6 +126,11 @@ impl Disk {
         });
     }
 
+    /// What a file of the disk holds now, read by the simulator itself: no fault of the disk's applies.
+    pub fn peek(&self, path: &std::path::Path) -> Option<Vec<u8>> {
+        inside(|| std::fs::read(path).ok())
+    }
+
     /// A new, empty disk in place of this one.
     pub fn wipe(&self) {
         inside(|| {
