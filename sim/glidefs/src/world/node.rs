@@ -212,7 +212,7 @@ impl Bell {
 struct Daemon {
     router: Arc<ExportRouter>,
     devices: Devices,
-    /// One handoff at a time (`server.rs`, `handoff_in_progress`).
+    /// One handoff at a time (`server.rs`, `handoff_in_progress`), and no other signal while it is awaited.
     handoff: tokio::sync::Mutex<()>,
     /// Once stopping, what the guests' devices hold: the router forgets its exports as it drains them, and ublk goes on calling them.
     held: Mutex<Option<BTreeMap<String, Arc<BlockHandler>>>>,
@@ -613,6 +613,9 @@ impl Node {
     /// `server.rs`, `run_predecessor_handoff_with_opts`, and what the signal loop makes of the outcome.
     async fn hand_off(self: &Arc<Self>, me: &Arc<Process>, d: &Daemon) {
         let Ok(_one) = d.handoff.try_lock() else { return };
+        if me.stopping.load(Ordering::Relaxed) {
+            return;
+        }
         let (ours, theirs) = socket_pair();
         me.holds(&ours);
         let mut child = Child { process: self.succeed(me, theirs), node: Arc::clone(self) };
@@ -623,6 +626,8 @@ impl Node {
             Ok(HandoffOutcome::NotServed { .. }) => Some(RESTART_AFTER),
             _ => return,
         };
+        // The signal loop has ended: a `SIGTERM` that waited for this handoff finds no one to take it.
+        me.stopping.store(true, Ordering::Relaxed);
         drop(me.jobs.send(Order::Exit { restart }));
     }
 
@@ -698,6 +703,8 @@ impl Node {
 /// `SIGTERM` as the signal loop takes it, step by step: the listeners close, the exports drain and close within `shutdown_timeout`, and the
 /// process exits whether or not they could; then the next one starts. The guests' devices go on meanwhile (`router.rs`, `shutdown`).
 async fn shut_down(me: &Process, d: &Daemon) {
+    // The signal loop awaits a handoff before it takes the next signal.
+    let _after = d.handoff.lock().await;
     if me.stopping.swap(true, Ordering::Relaxed) {
         return;
     }
