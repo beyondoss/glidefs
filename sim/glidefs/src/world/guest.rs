@@ -1,0 +1,276 @@
+//! A guest's I/O to an attached volume, by the path the story's [`GuestPath`] names.
+//!
+//! The handler path is the NBD server's. The zero-copy path is `glidefs/src/block/ublk/device.rs`, which writes to and reads from the cache file
+//! itself: `GlidefsZcTarget::dispatch` needs a queue only a ublk worker can make, so its arms are walked here, step for step, over the same
+//! handler calls, and its other methods are called as the worker calls them (`ublk-core/src/zc.rs`, `apply_action` and `finalize`).
+//!
+//! The kernel is here too: its block layer (the split at `max_sectors`, the refusals the device's parameters ask of it) and its `WRITE_FIXED` and
+//! `READ_FIXED`, a page at a time with other work between pages. A request has a thread of its own, as neither it nor the ublk worker may
+//! hold up the daemon's runtime while it holds the data file's rotation gate.
+use crate::history::{Answer, PAGE, fill, read_stamp};
+use crate::plan::{GuestPath, Io, StepId};
+use futures::future::join_all;
+use glidefs::block::error::CommandError;
+use glidefs::block::handler::{BlockHandler, ZcWriteHold};
+use glidefs::block::ublk::device::kernelless::{
+    MAX_IO_BYTES, Target, UBLK_IO_F_FUA, UBLK_IO_OP_READ, UBLK_IO_OP_WRITE, ZcAck, ZcAction, ZcChunkOp, completion_kernel, owed_ack,
+    run_mutating,
+};
+use std::any::Any;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::runtime::Handle;
+
+/// Whether a guest on this path can ask for this at all. The ublk device advertises `max_discard_sectors = 0` (`device.rs`, its parameters),
+/// so the kernel answers a discard itself and nothing reaches GlideFS.
+pub fn offered(path: GuestPath, io: Io) -> bool {
+    !(path == GuestPath::ZeroCopy && matches!(io, Io::Zero { trim: true, .. }))
+}
+
+pub enum Transport {
+    Handler,
+    /// The runtime the device's deferred arms run on.
+    ZeroCopy(Handle),
+}
+
+impl Transport {
+    pub async fn io(&self, h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {
+        match self {
+            Transport::Handler => handler(h, step, io).await,
+            Transport::ZeroCopy(dispatch) => zero_copy(Device { handler: h, dispatch: dispatch.clone() }, step, io).await,
+        }
+    }
+}
+
+fn at(page: u32) -> u64 {
+    u64::from(page) * PAGE as u64
+}
+
+fn data(step: StepId, page: u32, pages: u32, with: crate::plan::Fill) -> Vec<u8> {
+    (page..page + pages).flat_map(|p| fill(step, p, with)).collect()
+}
+
+fn pages_of(bytes: &[u8], page: u32) -> Answer {
+    Answer::Pages(bytes.chunks(PAGE).zip(page..).map(|(b, p)| read_stamp(b, p)).collect())
+}
+
+async fn handler(h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {
+    let r = match io {
+        Io::Write { page, pages, fua, fill: with } => h.write(at(page), &data(step, page, pages, with), fua).await,
+        Io::Zero { page, pages, trim: true } => h.trim(at(page), pages * PAGE as u32, false).await,
+        Io::Zero { page, pages, trim: false } => h.write_zeroes(at(page), pages * PAGE as u32, false).await,
+        Io::Flush => tokio::task::spawn_blocking(move || h.flush()).await.expect("a flush does not panic"),
+        Io::Read { page, pages } => match h.read(at(page), pages * PAGE as u32).await {
+            Ok(b) => return pages_of(&b, page),
+            Err(e) => Err(e),
+        },
+    };
+    r.map_or_else(|e| Answer::IoError(format!("{e:?}")), |()| Answer::Ok)
+}
+
+/// What the guest's block layer does with one call, over the device of one volume.
+async fn zero_copy(device: Device, step: StepId, io: Io) -> Answer {
+    let size = device.handler.device_size();
+    if let Io::Write { page, pages, .. } | Io::Zero { page, pages, .. } | Io::Read { page, pages } = io {
+        // The kernel refuses what reaches past the disk's capacity; the device never sees it.
+        if at(page + pages) > size {
+            return failed(-libc::EIO);
+        }
+    }
+    let per_request = MAX_IO_BYTES / PAGE as u32;
+    let split = move |page: u32, pages: u32| (page..page + pages).step_by(per_request as usize).map(move |p| (p, per_request.min(page + pages - p)));
+    let done = |results: Vec<i32>| results.into_iter().find(|r| *r < 0).map_or(Answer::Ok, failed);
+    match io {
+        Io::Write { page, pages, fua, fill: with } => done(
+            join_all(split(page, pages).map(|(p, n)| {
+                let bytes = data(step, p, n, with);
+                device.request(move |d| d.write(at(p), &bytes, fua))
+            }))
+            .await,
+        ),
+        Io::Zero { page, pages, trim: false } => done(vec![device.request(move |d| d.write_zeroes(at(page), pages * PAGE as u32)).await]),
+        Io::Zero { trim: true, .. } => unreachable!("the device offers no discard"),
+        Io::Flush => done(vec![device.request(Device::flush).await]),
+        Io::Read { page, pages } => {
+            let parts = join_all(split(page, pages).map(|(p, n)| device.request(move |d| d.read(at(p), n * PAGE as u32)))).await;
+            match parts.into_iter().collect::<Result<Vec<_>, i32>>() {
+                Ok(parts) => pages_of(&parts.concat(), page),
+                Err(errno) => failed(errno),
+            }
+        }
+    }
+}
+
+fn failed(errno: i32) -> Answer {
+    Answer::IoError(format!("errno {}", -errno))
+}
+
+#[derive(Clone)]
+struct Device {
+    handler: Arc<BlockHandler>,
+    dispatch: Handle,
+}
+
+impl Device {
+    /// One ublk request, on a thread that stands for the ublk worker and the kernel under it.
+    async fn request<T: Send + 'static>(&self, f: impl FnOnce(&Device) -> T + Send + 'static) -> T {
+        let device = self.clone();
+        tokio::task::spawn_blocking(move || f(&device)).await.expect("a request does not panic")
+    }
+
+    /// A deferred arm: the work runs as a task, and its result comes back to the worker. A task that dies answers EIO (`SubmitGuard`).
+    fn deferred<T: Send + 'static>(&self, task: impl Future<Output = Result<T, i32>> + Send + 'static) -> Result<T, i32> {
+        Handle::current().block_on(self.dispatch.spawn(task)).unwrap_or(Err(-libc::EIO))
+    }
+
+    fn target(&self) -> Result<Arc<Target>, i32> {
+        // A file with no name stands for the memfd of the tag's scratch slot.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("zc-scratch-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let file = File::options().read(true).write(true).create_new(true).open(&path).and_then(|f| {
+            std::fs::remove_file(&path)?;
+            Target::new(Arc::clone(&self.handler), self.dispatch.clone(), OwnedFd::from(f))
+        });
+        file.map(Arc::new).map_err(|_| -libc::EIO)
+    }
+
+    /// `dispatch`'s WRITE arm.
+    fn write(&self, offset: u64, data: &[u8], fua: bool) -> i32 {
+        let (h, length) = (&self.handler, data.len() as u64);
+        // Inline: the gate is free and `pre_write_sync` needs no backfill.
+        if let Some(gate) = h.try_zc_inflight_enter()
+            && let Some(prepared) = h.pre_write_sync(offset, length, fua)
+        {
+            let Ok(claims) = prepared else { return -libc::EIO };
+            match h.zc_promote_for_write_with(&gate, offset, length) {
+                Ok(promoted) => return self.write_fixed(ZcWriteHold::new(claims, gate, promoted), offset, data, fua),
+                // A flush evicted a block under us: the deferred arm backfills it again. The gate goes before the claims.
+                Err(CommandError::BlockEvicted) => drop(gate),
+                Err(_) => return -libc::EIO,
+            }
+        }
+        let h = Arc::clone(h);
+        match self.deferred(async move { h.zc_prepare_write(offset, length, fua).await.map_err(|_| -libc::EIO) }) {
+            Ok(hold) => self.write_fixed(hold, offset, data, fua),
+            Err(errno) => errno,
+        }
+    }
+
+    /// The `WRITE_FIXED` of the held write, then what the worker does with its completion (`finalize`).
+    fn write_fixed(&self, hold: ZcWriteHold, offset: u64, data: &[u8], fua: bool) -> i32 {
+        let Ok(target) = self.target() else { return -libc::EIO };
+        let length = data.len() as u32;
+        let written = write_pages(hold.gate().as_raw_fd_for_ublk_zc(), offset, data);
+        let result = completion_kernel::finish(completion_kernel::on_chunk(completion_kernel::start(length), length, written));
+        let keepalive: Box<dyn Any + Send> = Box::new(hold);
+        let op_flags = UBLK_IO_OP_WRITE | if fua { UBLK_IO_F_FUA } else { 0 };
+        let ack = target.target().after_write(UBLK_IO_OP_WRITE as u8, op_flags, offset, length, 0, result, Some(&*keepalive));
+        // The gate and the claims go before the sync: a rotation waiting for the gate would keep the flush waiting for ever.
+        drop(keepalive);
+        match ack {
+            ZcAck::Done(result) => result,
+            ZcAck::SyncThen(result) => {
+                let (done, synced) = tokio::sync::oneshot::channel();
+                target.target().sync_owed(Box::new(move |ok| done.send(ok).unwrap_or(())));
+                owed_ack(result, synced.blocking_recv().unwrap_or(false))
+            }
+        }
+    }
+
+    /// `dispatch`'s READ arm.
+    fn read(&self, offset: u64, length: u32) -> Result<Vec<u8>, i32> {
+        let target = self.target()?;
+        let h = &self.handler;
+        if let Some(gate) = h.try_zc_inflight_enter()
+            && let Some(action) = target.read_hot(&gate, offset, length)
+        {
+            let read = read_fixed(&target, action, offset, length);
+            drop(gate);
+            return read;
+        }
+        let (h, theirs) = (Arc::clone(h), Arc::clone(&target));
+        let (action, gate) = self.deferred(async move {
+            {
+                let gate = h.zc_inflight_enter();
+                if let Some(action) = theirs.read_hot(&gate, offset, length) {
+                    return Ok((action, gate));
+                }
+            }
+            let plan = h.resolve_read(offset, length).await.map_err(|_| -libc::EIO)?;
+            let gate = h.zc_inflight_enter();
+            Ok((theirs.read_cold(&plan), gate))
+        })?;
+        let read = read_fixed(&target, action, offset, length);
+        drop(gate);
+        read
+    }
+
+    /// `dispatch`'s FLUSH arm.
+    fn flush(&self) -> i32 {
+        let h = Arc::clone(&self.handler);
+        let flushed = self.deferred(async move {
+            tokio::task::spawn_blocking(move || h.flush()).await.ok().and_then(Result::ok).ok_or(-libc::EIO)
+        });
+        flushed.map_or_else(|errno| errno, |()| 0)
+    }
+
+    /// `dispatch`'s `WRITE_ZEROES` arm.
+    fn write_zeroes(&self, offset: u64, length: u32) -> i32 {
+        let h = Arc::clone(&self.handler);
+        let zeroed = self.deferred(async move {
+            Ok(run_mutating("ublk-zc-write-zeroes", &h, || h.write_zeroes(offset, length, false)).await)
+        });
+        zeroed.unwrap_or_else(|errno| errno)
+    }
+}
+
+/// What `WRITE_FIXED` does: the guest's pages go into the cache file one by one, and others run between them (each write is a hooked call). Its
+/// result is the bytes written, or the errno if there are none.
+fn write_pages(fd: RawFd, offset: u64, data: &[u8]) -> i32 {
+    // SAFETY: the caller holds the rotation gate the descriptor belongs to; the file is not closed here.
+    let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    let mut done = 0;
+    for page in data.chunks(PAGE) {
+        match file.write_at(page, offset + done as u64) {
+            Ok(n) if n == page.len() => done += n,
+            Ok(n) => return (done + n) as i32,
+            Err(e) if done == 0 => return -e.raw_os_error().unwrap_or(libc::EIO),
+            Err(_) => break,
+        }
+    }
+    done as i32
+}
+
+/// The `READ_FIXED`s of an action into the guest's pages, a page at a time, then the worker's completion (`finalize`, `after_read`).
+fn read_fixed(target: &Target, action: ZcAction, offset: u64, length: u32) -> Result<Vec<u8>, i32> {
+    let mut bio = vec![0xAA; length as usize];
+    let mut io = completion_kernel::start(length);
+    let chunks = match action {
+        ZcAction::Complete(result) => return Err(result.min(-libc::EIO)),
+        ZcAction::Chunks(chunks) => chunks,
+    };
+    for chunk in chunks {
+        let ZcChunkOp::ReadFixed { fd, src_offset } = chunk.op else { return Err(-libc::EINVAL) };
+        // SAFETY: the descriptor is the held gate's data file, the target's scratch file or `/dev/zero`; none is closed here.
+        let file = std::mem::ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let into = &mut bio[chunk.buf_offset as usize..][..chunk.length as usize];
+        let (mut read, mut errno) = (0, 0);
+        for page in into.chunks_mut(PAGE) {
+            std::thread::yield_now();
+            match file.read_at(page, src_offset + read as u64) {
+                Ok(n) => read += n,
+                Err(e) => {
+                    errno = e.raw_os_error().unwrap_or(libc::EIO);
+                    break;
+                }
+            }
+        }
+        // As the kernel: the bytes it moved, or the errno if it moved none.
+        io = completion_kernel::on_chunk(io, chunk.length, if read > 0 { read as i32 } else { -errno });
+    }
+    let result = target.target().after_read(UBLK_IO_OP_READ as u8, UBLK_IO_OP_READ, offset, length, 0, completion_kernel::finish(io), None);
+    if result < 0 { Err(result) } else { Ok(bio) }
+}

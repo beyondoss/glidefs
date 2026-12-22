@@ -1,0 +1,21 @@
+{
+  "seed": 1,
+  "nodes": 1,
+  "setup": {"heads": "Dynamo", "path": "ZeroCopy", "flush_blocks": 1},
+  "steps": [
+    {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+    {"id":2,"gap_ms":2000,"act":{"Guest":[0,{"Write":{"page":0,"pages":64,"fua":false,"fill":"Own"}}]}},
+    {"id":3,"gap_ms":1,"act":{"Guest":[0,"Flush"]}},
+    {"id":4,"gap_ms":2000,"act":{"Guest":[0,{"Write":{"page":30,"pages":4,"fua":false,"fill":"Own"}}]}},
+    {"id":5,"gap_ms":1,"act":{"Guest":[0,{"Write":{"page":33,"pages":2,"fua":false,"fill":"Own"}}]}},
+    {"id":6,"gap_ms":1,"act":{"Guest":[0,{"Write":{"page":1,"pages":1,"fua":true,"fill":"Own"}}]}},
+    {"id":7,"gap_ms":1,"act":{"Guest":[0,{"Read":{"page":28,"pages":8}}]}},
+    {"id":8,"gap_ms":2000,"act":{"Guest":[0,{"Zero":{"page":31,"pages":2,"trim":false}}]}},
+    {"id":9,"gap_ms":1,"act":{"Guest":[0,{"Read":{"page":0,"pages":64}}]}},
+    {"id":10,"gap_ms":2000,"act":{"Guest":[0,{"Write":{"page":62,"pages":4,"fua":true,"fill":"Own"}}]}},
+    {"id":11,"gap_ms":1,"act":{"Guest":[0,{"Read":{"page":30,"pages":40}}]}},
+    {"id":12,"gap_ms":1,"act":{"Guest":[0,"Flush"]}},
+    {"id":13,"gap_ms":2000,"act":{"Control":[0,"Drain"]}},
+    {"id":14,"gap_ms":2000,"act":{"Guest":[0,{"Read":{"page":0,"pages":66}}]}}
+  ]
+}

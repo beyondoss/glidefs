@@ -13,13 +13,13 @@
 //! The world never touches a node's runtime: a killed thread may hold any of its locks. A call is a job on a channel the daemon reads, and its
 //! answer a slot the caller watches.
 use super::cloud::Link;
-use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What, fill, read_stamp};
-use crate::plan::{Io, NodeId, StepId, Vol};
+use super::guest::Transport;
+use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What};
+use crate::plan::{GuestPath, Io, NodeId, Setup, StepId, Vol};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
 use glidefs::block::api::handle_request_for_test;
-use glidefs::block::handler::BlockHandler;
 use glidefs::block::router::{ExportRouter, RouterConfig};
 use glidefs::block::{base_cache::DEFAULT_BASE_CACHE_BYTES, cache::SimpleBlockCache};
 use http_body_util::{BodyExt, Full};
@@ -57,6 +57,7 @@ pub fn name(vol: Vol) -> String {
 pub struct Node {
     pub id: NodeId,
     dir: PathBuf,
+    setup: Setup,
     link: Link,
     history: Arc<History>,
     machine: Mutex<Machine>,
@@ -134,6 +135,7 @@ impl Bell {
 struct Daemon {
     router: Arc<ExportRouter>,
     devices: Devices,
+    transport: Transport,
 }
 
 /// The kernel's NBD devices, as far as the daemon's disk remembers them.
@@ -188,14 +190,19 @@ impl Devices {
 }
 
 impl Node {
-    pub fn new(id: NodeId, dir: PathBuf, link: Link, history: Arc<History>) -> Arc<Node> {
+    pub fn new(id: NodeId, dir: PathBuf, setup: Setup, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
         let disk = Disk::mount(&dir);
-        Arc::new(Node { id, dir, link, history, machine: Mutex::default(), disk })
+        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk })
     }
 
     fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
         self.machine.lock().expect("no thread dies holding a machine")
+    }
+
+    /// How this machine's guests reach their volumes.
+    pub fn guest_path(&self) -> GuestPath {
+        self.setup.path
     }
 
     /// The process that takes requests: the newest one that is up.
@@ -317,9 +324,13 @@ impl Node {
     /// The daemon's life, on its own threads.
     fn daemon(&self, me: &Process, inbox: mpsc::Receiver<Job>) {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime");
+        // The zero-copy device runs its async work on a runtime of its own (`device.rs`, `zc_dispatch_runtime`), here one per process, so that
+        // it dies with the daemon.
+        let dispatch = (self.setup.path == GuestPath::ZeroCopy)
+            .then(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("a runtime"));
         let daemon = rt.block_on(async {
             loop {
-                match self.open().await {
+                match self.open(dispatch.as_ref().map(|d| d.handle().clone())).await {
                     Ok(d) => break d,
                     // The process exits and systemd starts another (`deploy/systemd/glidefs.service`, `RestartSec=10`).
                     Err(_) => tokio::time::sleep(Duration::from_secs(10)).await,
@@ -336,7 +347,7 @@ impl Node {
     }
 
     /// Start up, in the order `server.rs` does.
-    async fn open(&self) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
+    async fn open(&self, dispatch: Option<tokio::runtime::Handle>) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
         // server.rs:65-80: the store and its conditional DELETE. :112-127: the metadata store, connected, paired and probed.
         let (objects, cond_delete, heads) = (self.link.objects(), self.link.cond_delete(), self.link.metastore().await);
         // server.rs:181: the router, with the production defaults.
@@ -350,7 +361,7 @@ impl Node {
             pack_index_cache: None,
             max_s3_uploads: nbd.max_s3_uploads(),
             max_s3_downloads: nbd.max_s3_downloads(),
-            default_flush_threshold: nbd.flush_threshold(),
+            default_flush_threshold: self.setup.flush_blocks.map_or_else(|| nbd.flush_threshold(), usize::from),
             ublk_nr_queues: 1,
             ublk_max_devices: None,
             nbd_dead_conn_timeout: nbd.nbd_dead_conn_timeout(),
@@ -371,7 +382,7 @@ impl Node {
         // server.rs:440-505: a device for every export that serves.
         let devices = Devices { map: self.dir.join("nbd_devices.json"), held: Default::default() };
         devices.sync(&router).await;
-        Ok(Arc::new(Daemon { router, devices }))
+        Ok(Arc::new(Daemon { router, devices, transport: dispatch.map_or(Transport::Handler, Transport::ZeroCopy) }))
     }
 
     /// Send `f` to the serving process and wait for what it returns. `None` from `f`: it gave no answer.
@@ -417,11 +428,11 @@ impl Node {
         }
     }
 
-    /// Guest I/O, straight to the handler as ublk and NBD send it. `None`: the volume is not attached here.
+    /// Guest I/O, by the path the story chose. `None`: the volume is not attached here.
     pub fn io(&self, vol: Vol, step: StepId, io: Io, within: Duration) -> Option<IoReply> {
         let answer = self.call(within, move |d| async move {
             Some(match d.router.get_handler(&name(vol)).await {
-                Some(h) => Some(guest(h, step, io).await),
+                Some(h) => Some(d.transport.io(h, step, io).await),
                 None => None,
             })
         });
@@ -470,22 +481,4 @@ async fn recover(router: &Arc<ExportRouter>) {
 
 fn set_skew(proc: simos::Proc, ms: i32) {
     simos::set_wall_skew(proc, Duration::from_millis(u64::from(ms.unsigned_abs())), ms > 0);
-}
-
-async fn guest(h: Arc<BlockHandler>, step: StepId, io: Io) -> Answer {
-    let at = |page: u32| u64::from(page) * PAGE as u64;
-    let r = match io {
-        Io::Write { page, pages, fua, fill: with } => {
-            let data: Vec<u8> = (page..page + pages).flat_map(|p| fill(step, p, with)).collect();
-            h.write(at(page), &data, fua).await
-        }
-        Io::Zero { page, pages, trim: true } => h.trim(at(page), pages * PAGE as u32, false).await,
-        Io::Zero { page, pages, trim: false } => h.write_zeroes(at(page), pages * PAGE as u32, false).await,
-        Io::Flush => tokio::task::spawn_blocking(move || h.flush()).await.expect("a flush does not panic"),
-        Io::Read { page, pages } => match h.read(at(page), pages * PAGE as u32).await {
-            Ok(b) => return Answer::Pages(b.chunks(PAGE).zip(page..).map(|(b, p)| read_stamp(b, p)).collect()),
-            Err(e) => Err(e),
-        },
-    };
-    r.map_or_else(|e| Answer::IoError(format!("{e:?}")), |()| Answer::Ok)
 }

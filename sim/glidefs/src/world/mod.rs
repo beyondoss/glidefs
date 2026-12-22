@@ -3,11 +3,12 @@ mod chaos;
 mod cloud;
 mod control;
 mod gc;
+mod guest;
 mod lanes;
 mod node;
 
 use crate::history::{Answer, History, What};
-use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
+use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
 use std::sync::atomic::AtomicU32;
@@ -43,7 +44,7 @@ struct Line {
 
 /// Run `plan` to its end and return what happened. Call inside a simulation.
 pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
-    let world = Arc::new(World::start(plan.seed, plan.nodes));
+    let world = Arc::new(World::start(plan.seed, plan.nodes, plan.setup));
     lanes::run(&world, &plan.steps);
     world.settle(plan);
     world.history.events()
@@ -51,7 +52,7 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
 
 impl World {
     /// Nodes that are up, one cloud between them and a caller that knows of no volume. Once per simulation.
-    fn start(seed: u64, nodes: NodeId) -> World {
+    fn start(seed: u64, nodes: NodeId, setup: Setup) -> World {
         // Rayon's one pool is the process's. Its threads must be the world's: a flush hashes on it (`write_cache/flush.rs:96`), and a pool born
         // to one node would die with it under every other.
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
@@ -61,7 +62,7 @@ impl World {
         let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: AtomicU32::new(0) }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());
         let nodes: Vec<_> = (0..nodes)
-            .map(|n| Node::new(n, dir.join(format!("node{n}")), lines[usize::from(n)].link.clone(), Arc::clone(&history)))
+            .map(|n| Node::new(n, dir.join(format!("node{n}")), setup, lines[usize::from(n)].link.clone(), Arc::clone(&history)))
             .collect();
         for n in &nodes {
             n.start();
@@ -91,7 +92,7 @@ impl World {
     }
 
     fn guest(&self, node: &Node, step: StepId, vol: Vol, io: Io) {
-        let Some(on) = node.boot() else { return self.history.push(What::Skipped { step }) };
+        let Some(on) = node.boot().filter(|_| guest::offered(node.guest_path(), io)) else { return self.history.push(What::Skipped { step }) };
         // No hooked call between the boot read above and the call, so the event names the boot that gets it.
         self.history.push(What::Io { step, vol, on, io });
         let answer = match node.io(vol, step, io, DEADLINE) {
