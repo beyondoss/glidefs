@@ -15,10 +15,10 @@
 //!   can finish (or fail) after the client went away and after the spawned teardown: once the attach ended and its teardown ran, an export
 //!   that needs its device and remains in the map has it.
 //!
-//! * [`unwind_purge`]: whether the unwind of an attach that failed also deletes the store state the attach wrote (the volume's manifest). Only
-//!   a volume that had no definition before the attach, has none now, and whose token the purge gate admitted: [`thm_an_unwind_deletes_only_what_the_attach_made`].
-//!   [`lemma_an_unwind_of_a_new_unsaved_volume_deletes`] is its liveness partner; a state the unwind cannot read is `Retry` (the manifest
-//!   stays for the purge of the name), never a delete and never a drop.
+//! * [`unwind_purge`]: whether the unwind of a create that failed also deletes its head. Only a head this create's own create-only write made
+//!   (never one it adopted, which may hold another attach's acknowledged data), and whose token the purge gate admitted:
+//!   [`thm_an_unwind_deletes_only_a_head_its_create_wrote`]. [`lemma_an_unwind_of_a_head_its_create_wrote_deletes`] is its liveness partner; a
+//!   holder the unwind cannot read is `Retry` (the head stays for the purge of the name), never a delete and never a drop.
 //!
 //! * [`attach_admit`]: one attach of a volume name at a time on a daemon (the router's `AttachHold`). Over two attaches of one name, in every
 //!   interleaving with each other and with a detach, the unwind of one never removes the export the other installed
@@ -26,6 +26,7 @@
 //!   FA-attach-ends: an admitted attach ends (every wait of it is a request with a bound), and ending releases the name.
 //!
 //! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_unwind_keeps_manifest` (an unwind never deletes the store state),
+//! `mut_unwind_deletes_adopted` (an unwind deletes a head its create adopted),
 //! `mut_attach_answers_before_live` (success is answered before the head's `Creating -> Live` PUT is acknowledged),
 //! `mut_attach_keeps_deviceless` (an export whose definition is saved
 //! is kept whether or not its device is registered), `mut_drop_counts_inflight_registration` (a registration still running counts as registered
@@ -93,60 +94,79 @@ pub enum Purge {
     Retry,
 }
 
-/// `defined_before`: the volume had a definition when the attach began. `defined_now`: the definition read at the purge. `admitted`: the purge
-/// gate (`lifecycle_gate`, the caller's token against the store's) admitted the purge.
-pub open spec fn unwind_purge_spec(defined_before: bool, defined_now: Know, admitted: Know) -> Purge {
-    if defined_before || defined_now == Know::Yes || admitted == Know::No {
+/// `wrote`: this create's own create-only write made the head (`head::Wrote`). `admitted`: the purge gate (`lifecycle_gate`, the caller's token
+/// against the store's, and the manifest still this attempt's) admitted the purge.
+#[cfg(not(feature = "mut_unwind_deletes_adopted"))]
+pub open spec fn unwind_purge_spec(wrote: bool, admitted: Know) -> Purge {
+    if !wrote || admitted == Know::No {
         Purge::Keep
-    } else if defined_now == Know::No && admitted == Know::Yes {
+    } else if admitted == Know::Yes {
         Purge::Delete
     } else {
         Purge::Retry
     }
 }
 
-#[cfg(not(feature = "mut_unwind_keeps_manifest"))]
-#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
-pub fn unwind_purge(defined_before: bool, defined_now: Know, admitted: Know) -> (p: Purge)
-    ensures
-        p == unwind_purge_spec(defined_before, defined_now, admitted),
-{
-    let now_yes = match defined_now { Know::Yes => true, _ => false };
-    let now_no = match defined_now { Know::No => true, _ => false };
-    let adm_yes = match admitted { Know::Yes => true, _ => false };
-    let adm_no = match admitted { Know::No => true, _ => false };
-    if defined_before || now_yes || adm_no {
+/// Mutation: who wrote the head is not asked.
+#[cfg(feature = "mut_unwind_deletes_adopted")]
+pub open spec fn unwind_purge_spec(wrote: bool, admitted: Know) -> Purge {
+    if admitted == Know::No {
         Purge::Keep
-    } else if now_no && adm_yes {
+    } else if admitted == Know::Yes {
         Purge::Delete
     } else {
         Purge::Retry
+    }
+}
+
+#[cfg(not(any(feature = "mut_unwind_keeps_manifest", feature = "mut_unwind_deletes_adopted")))]
+#[allow(clippy::match_like_matches_macro)] // verus! exec code: keep the match form Verus verifies
+pub fn unwind_purge(wrote: bool, admitted: Know) -> (p: Purge)
+    ensures
+        p == unwind_purge_spec(wrote, admitted),
+{
+    if !wrote {
+        return Purge::Keep;
+    }
+    match admitted {
+        Know::No => Purge::Keep,
+        Know::Yes => Purge::Delete,
+        Know::Unknown => Purge::Retry,
     }
 }
 
 /// Mutation: the unwind never deletes what the attach wrote.
 #[cfg(feature = "mut_unwind_keeps_manifest")]
-pub fn unwind_purge(defined_before: bool, defined_now: Know, admitted: Know) -> (p: Purge)
+pub fn unwind_purge(wrote: bool, admitted: Know) -> (p: Purge)
     ensures
-        p == unwind_purge_spec(defined_before, defined_now, admitted),
+        p == unwind_purge_spec(wrote, admitted),
 {
-    let now_yes = match defined_now { Know::Yes => true, _ => false };
-    let now_no = match defined_now { Know::No => true, _ => false };
-    let adm_no = match admitted { Know::No => true, _ => false };
-    if defined_before || now_yes || adm_no || now_no {
-        Purge::Keep
-    } else {
-        Purge::Retry
+    match admitted {
+        Know::Unknown => if wrote { Purge::Retry } else { Purge::Keep },
+        _ => Purge::Keep,
     }
 }
 
-/// P.volume.a-failed-attach-deletes-only-what-it-made: a delete is decided only for a volume with no definition before the attach and none now,
-/// whose token the gate admitted; a definition, a newer token or an unreadable fact never deletes.
-pub proof fn thm_an_unwind_deletes_only_what_the_attach_made(defined_before: bool, defined_now: Know, admitted: Know)
+/// Mutation: who wrote the head is not asked.
+#[cfg(all(feature = "mut_unwind_deletes_adopted", not(feature = "mut_unwind_keeps_manifest")))]
+pub fn unwind_purge(wrote: bool, admitted: Know) -> (p: Purge)
     ensures
-        unwind_purge_spec(defined_before, defined_now, admitted) == Purge::Delete ==> (!defined_before && defined_now == Know::No && admitted == Know::Yes),
-        (defined_before || defined_now == Know::Yes) ==> unwind_purge_spec(defined_before, defined_now, admitted) == Purge::Keep,
-        (defined_now == Know::Unknown || admitted == Know::Unknown) ==> unwind_purge_spec(defined_before, defined_now, admitted) != Purge::Delete,
+        p == unwind_purge_spec(wrote, admitted),
+{
+    match admitted {
+        Know::No => Purge::Keep,
+        Know::Yes => Purge::Delete,
+        Know::Unknown => Purge::Retry,
+    }
+}
+
+/// P.volume.a-failed-attach-deletes-only-what-it-made: a delete is decided only for a head this create's own write made, whose token the gate
+/// admitted; an adopted head is kept whatever the gate says, and a holder that cannot be read never deletes.
+pub proof fn thm_an_unwind_deletes_only_a_head_its_create_wrote(wrote: bool, admitted: Know)
+    ensures
+        unwind_purge_spec(wrote, admitted) == Purge::Delete ==> (wrote && admitted == Know::Yes),
+        !wrote ==> unwind_purge_spec(wrote, admitted) == Purge::Keep,
+        admitted == Know::Unknown ==> unwind_purge_spec(wrote, admitted) != Purge::Delete,
 {
 }
 
@@ -159,18 +179,17 @@ pub open spec fn pending_after(pending: nat, p: Purge) -> nat {
 }
 
 /// Liveness partner, a ranking under FA-unsaved-purge (instd sends the purge of a failed create's name until it is answered, and every store read and
-/// delete eventually answers): once the purge reads a fact it could not read, the verdict for an undefined volume is `Delete` or `Keep`, never `Retry`, and each
-/// such decision lowers the number of undecided unwinds (`pending`), so under the axiom every unwind is decided. A new volume that is still
-/// undefined and admitted is always deleted; an unreadable fact is retried while the volume is new.
-pub proof fn lemma_an_unwind_of_a_new_unsaved_volume_deletes(defined_now: Know, admitted: Know, pending: nat)
+/// delete eventually answers): once the purge reads a holder it could not read, the verdict is `Delete` or `Keep`, never `Retry`, and each such
+/// decision lowers the number of undecided unwinds (`pending`), so under the axiom every unwind is decided. A head its create wrote and the gate
+/// admits is deleted; an unreadable holder of one is retried.
+pub proof fn lemma_an_unwind_of_a_head_its_create_wrote_deletes(wrote: bool, admitted: Know, pending: nat)
     requires
         pending > 0,
     ensures
-        unwind_purge_spec(false, Know::No, Know::Yes) == Purge::Delete,
-        (defined_now == Know::Unknown && admitted != Know::No) ==> unwind_purge_spec(false, defined_now, admitted) == Purge::Retry,
-        (defined_now == Know::No && admitted == Know::Unknown) ==> unwind_purge_spec(false, defined_now, admitted) == Purge::Retry,
-        (defined_now != Know::Unknown && admitted != Know::Unknown) ==> unwind_purge_spec(false, defined_now, admitted) != Purge::Retry,
-        (defined_now != Know::Unknown && admitted != Know::Unknown) ==> pending_after(pending, unwind_purge_spec(false, defined_now, admitted)) < pending,
+        unwind_purge_spec(true, Know::Yes) == Purge::Delete,
+        unwind_purge_spec(true, Know::Unknown) == Purge::Retry,
+        admitted != Know::Unknown ==> unwind_purge_spec(wrote, admitted) != Purge::Retry,
+        admitted != Know::Unknown ==> pending_after(pending, unwind_purge_spec(wrote, admitted)) < pending,
 {
 }
 

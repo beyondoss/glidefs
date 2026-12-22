@@ -7,11 +7,13 @@
 /// The store layout this build implements (DESIGN v5.2). Served at `GET /api/version`; instd drives exactly one layout and checks it at start.
 pub const STORE_LAYOUT: &str = "v5.2";
 
+mod refusal;
+use refusal::refusal;
+
 use crate::block::metrics::prometheus_header;
 use glidefs_kernels::attach_kernel;
 use crate::block::registry::FromRef;
 use crate::block::router::{AttachHold, ExportInfo, ExportRouter, PendingLive, RouterError, UnsavedAttempt};
-use crate::block::write_cache::CacheError;
 use crate::config::{ExportConfig, ExportKind};
 use crate::task;
 use bytes::Bytes;
@@ -494,42 +496,6 @@ impl RecordQuery {
     }
 }
 
-/// The answer for a source that did not resolve: not found is 404, a source the caller got wrong is 400, anything else (a store read) is 500.
-fn source_error(e: RouterError) -> Response<BoxBody> {
-    match e {
-        RouterError::SourceNotFound(s) => error_response(StatusCode::NOT_FOUND, &format!("{SOURCE_NOT_FOUND_PREFIX} {s}")),
-        e @ (RouterError::BaseNotByImage(_) | RouterError::InvalidFromRef(_)) => error_response(StatusCode::BAD_REQUEST, &e.to_string()),
-        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
-}
-
-/// The answer for a drain, snapshot or close-owner that failed. A writer whose publish is abandoned (`Ending::Abandon`: a newer token owns the
-/// volume, or its manifest was purged) can never succeed here, so it is the stable `409 superseded:` its caller releases the export on; anything
-/// else may pass and is a 500.
-fn cut_error(name: &str, e: RouterError) -> Response<BoxBody> {
-    use glidefs_kernels::manifest_publish::Ending;
-    match e {
-        RouterError::Cache(e) if e.publish_ending() == Some(Ending::Abandon) => error_response(
-            StatusCode::CONFLICT,
-            &format!("{SUPERSEDED_PREFIX} volume '{name}' is owned by a newer fence token or was purged ({e})"),
-        ),
-        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
-}
-
-/// The answer for a record the router refused (`ExportRouter::admit_record`).
-fn record_error(name: &str, e: RouterError) -> Response<BoxBody> {
-    match e {
-        RouterError::StaleRecord(_) => error_response(StatusCode::CONFLICT, &format!("stale_record: the record of '{name}' is not its current incarnation; re-read it")),
-        RouterError::ExpectMismatch(_) => error_response(StatusCode::CONFLICT, &format!("expect_mismatch: the head of '{name}' is not what the purge expected")),
-        RouterError::PurgeRunning(_) => error_response(StatusCode::GONE, &format!("lineage_lost: a purge of '{name}' is running")),
-        RouterError::ExportNotFound(_) => error_response(StatusCode::NOT_FOUND, &format!("Export '{name}' not found")),
-        RouterError::InvalidExportName(_) => error_response(StatusCode::BAD_REQUEST, &format!("Invalid export name '{name}'")),
-        ref e @ RouterError::Cache(CacheError::CacheLost { attach_id, since_version }) => cache_lost_response(e, attach_id, since_version),
-        e => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    }
-}
-
 /// Check if an export name is valid: 1-128 chars, alphanumeric/hyphen/underscore/dot,
 /// starting with an alphanumeric character.
 /// Proxy to the local handoff control socket. Used by the HTTP API
@@ -663,11 +629,11 @@ async fn create_or_attach_volume(
             match older {
                 Ok(true) => {
                     if let Err(e) = router.close_superseded(name).await {
-                        return record_error(name, e);
+                        return refusal(name, e);
                     }
                 }
-                Ok(false) => return record_error(name, RouterError::StaleRecord(name.to_string())),
-                Err(e) => return record_error(name, e),
+                Ok(false) => return refusal(name, RouterError::StaleRecord(name.to_string())),
+                Err(e) => return refusal(name, e),
             }
         } else {
             // Re-PUT of an already-attached export: re-run the fence. A strictly
@@ -688,18 +654,15 @@ async fn create_or_attach_volume(
                 // a node that never had it.
                 Err(RouterError::Superseded(_)) => {
                     if let Err(e) = router.close_superseded(name).await {
-                        return record_error(name, e);
+                        return refusal(name, e);
                     }
                 }
-                Err(e @ RouterError::Cache(CacheError::CacheLost { .. })) => return record_error(name, e),
                 // No head of a resident export: answered as an attach of a volume with none, and nothing of the export is touched.
                 Err(e @ RouterError::HeadAbsent(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: {e}")),
                 Err(e @ RouterError::Resizing(_)) => return resize_retry_response(&e),
                 Err(e) => {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("attach fence failed for '{name}': {e}"),
-                    );
+                    error!(export = %name, error = %e, "attach fence failed");
+                    return refusal(name, e);
                 }
             }
         }
@@ -731,9 +694,7 @@ async fn create_or_attach_volume(
                     }
                 }
                 Err(e @ RouterError::Resizing(_)) => resize_retry_response(&e),
-                // A newer holder owns the volume: refused before anything changed.
-                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             };
         }
         // A ublk export attached here with no block device is unusable: a create that was cut off after
@@ -777,17 +738,17 @@ async fn create_or_attach_volume(
             // that timed out on the destination answered 400 and read as a request the caller got wrong).
             None => {
                 return match source {
-                    Err(e) => source_error(e),
+                    Err(e) => refusal(name, e),
                     Ok(_) => error_response(StatusCode::BAD_REQUEST, "missing_pool: an attach names the pool of the volume's record"),
                 };
             }
         };
         match router.admit_record_def(name, &pool, req_inc).await {
             Ok(Some((def, read))) if def.s3_prefix() == pool => (Some(def), Some(read)),
-            Ok(Some(_)) => return record_error(name, RouterError::StaleRecord(name.to_string())),
+            Ok(Some(_)) => return refusal(name, RouterError::StaleRecord(name.to_string())),
             Ok(None) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("attach of '{name}': the export is in the map but was not found there")),
             Err(RouterError::ExportNotFound(_)) => return error_response(StatusCode::NOT_FOUND, &format!("lineage_lost: no head of '{name}' in pool '{pool}'")),
-            Err(e) => return record_error(name, e),
+            Err(e) => return refusal(name, e),
         }
     } else {
         (None, None)
@@ -833,7 +794,7 @@ async fn create_or_attach_volume(
         // works; blank volumes get their own pool (= their name).
         let src = match source {
             Ok(s) => s,
-            Err(e) => return source_error(e),
+            Err(e) => return refusal(name, e),
         };
         // D29: a restore in place (a snapshot of this very volume as its own source) is refused. The collector's soundness (Theorem H)
         // covers a copy into a NEW manifest name; no production state reaches this, and a refusal is cheaper than a proof for it.
@@ -904,17 +865,8 @@ async fn create_or_attach_volume(
                 }
                 Err(e) => {
                     attach.unwind().await;
-                    if matches!(e, RouterError::Cache(CacheError::HeadMoved)) {
-                        return retry_later_response(&CacheError::HeadMoved.to_string());
-                    }
-                    // Another writer marked the head since this cache was opened: the same typed refusal the re-PUT gives.
-                    if matches!(e, RouterError::Cache(CacheError::CacheLost { .. })) {
-                        return record_error(name, e);
-                    }
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("attach fence failed for '{name}': {e}"),
-                    );
+                    error!(export = %name, error = %e, "attach fence failed");
+                    return refusal(name, e);
                 }
             }
 
@@ -985,7 +937,7 @@ async fn create_or_attach_volume(
             if let Err(e) = register_result {
                 warn!(export = %name, error = %e, "device registration failed");
             }
-            attach.finish();
+            attach.kept();
             let _ = transport;
 
             tracing::info!(
@@ -1009,37 +961,9 @@ async fn create_or_attach_volume(
                 ),
             }
         }
-        // 410 Gone: the volume exists in the index but its lineage (fork
-        // manifest) is lost. Retrying cannot help -- the caller must re-fork.
-        Err(e @ RouterError::LineageLost { .. }) => {
-            error_response(StatusCode::GONE, &format!("lineage_lost: {e}"))
-        }
-        // 409: the head holds a writer mark this node's cache does not own (bug 22): acknowledged writes may be unpublished. Typed, so instd and the operator
-        // never read the text of a 500; `POST /api/exports/{name}/rollback` accepts the loss, naming the `mark` and `since` given here.
-        Err(ref e @ RouterError::Cache(CacheError::CacheLost { attach_id, since_version })) => cache_lost_response(e, attach_id, since_version),
-        // 404: the fork's source is not in the store (a snapshot deleted under the request included): typed, so it is not retried.
-        Err(e @ RouterError::SourceNotFound(_)) => source_error(e),
-        // 409: a head of another definition stands at the name (T4.2): a different volume under the same id.
-        Err(e @ RouterError::NameExists(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
         // 503: a resize of the name began since this request looked.
         Err(e @ RouterError::Resizing(_)) => resize_retry_response(&e),
-        // 503: the name's own head is claimed by a purge that ends within its retry (T4.2).
-        Err(e @ RouterError::RetryLater(_)) => retry_later_response(&e.to_string()),
-        // 503: the head was written under the attach (`cache_loss::map_still_current`); the retry reads it afresh.
-        Err(RouterError::Cache(e @ CacheError::HeadMoved)) => retry_later_response(&e.to_string()),
-        // 409: a create over files this node served of a volume the store has no head of: only a purge DELETE releases them.
-        Err(e @ RouterError::HeadAbsent(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
-        // 409: restore in place is refused (D29); the caller forks the snapshot to a new name.
-        Err(e @ RouterError::RestoreInPlace(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
-        // 503: the fork's source volume has a head its create has not made Live; the retry reads it once acknowledged.
-        Err(e @ RouterError::SourceNotLive(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
-        // 409: a fork of a live volume cuts it, and only the node that holds the volume can; the caller forks a snapshot of it or asks the holder.
-        Err(e @ RouterError::SourceNotHeld(_)) => error_response(StatusCode::CONFLICT, &format!("fork_source_not_held: {e}")),
-        // 404: the volume's manifest is not in the store. Typed, so a client never reads the text of a 500.
-        Err(e @ RouterError::ManifestMissing(_)) => {
-            error_response(StatusCode::NOT_FOUND, &format!("{MANIFEST_MISSING_PREFIX} {e}"))
-        }
-        Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => refusal(name, e),
     }
 }
 
@@ -1063,9 +987,8 @@ fn going_live_response(name: &str) -> Response<BoxBody> {
     )
 }
 
-/// Unwind a failed attach (`unwind_failed_create`): a volume this create made (no definition before it: `defined` false) also loses the store
-/// state the create wrote, decided by `attach_kernel::unwind_purge`; a re-attach of a defined volume only leaves the map. A failed purge is
-/// counted and its durable intent stays for the sweep.
+/// Unwind a failed attach (`unwind_failed_create`): a head this create wrote is also deleted (`attach_kernel::unwind_purge`); a re-attach, and a
+/// create that adopted a head, only leave the map. A failed purge is counted and its durable intent stays for the sweep.
 async fn unwind_unsaved(router: &ExportRouter, hold: &AttachHold, transport: &str, attempt: Option<&UnsavedAttempt>) {
     if let Err(e) = router.unwind_failed_create(hold, transport, attempt).await {
         error!(export = %hold.name(), error = %e, "unwind of a failed create left its store state to the sweep");
@@ -1082,8 +1005,7 @@ struct AttachGuard {
     hold: Option<AttachHold>,
     transport: String,
     needs_device: bool,
-    /// The attempt, when the volume was new (no definition before this create): its unwind deletes what the create wrote, and its intent is
-    /// already durable, so a drop whose spawned unwind never runs leaves an intent the sweep decides.
+    /// The attempt, when this request is a create: its unwind deletes the head only if this create wrote it.
     attempt: Option<UnsavedAttempt>,
     registered: bool,
     saved: bool,
@@ -1113,6 +1035,14 @@ impl AttachGuard {
         }
     }
 
+    /// The export stays and is served.
+    fn kept(&mut self) {
+        self.finish();
+        if let Some(hold) = &self.hold {
+            self.router.end_owed_unwinds(hold.name());
+        }
+    }
+
     /// The attach ended on its own path (success, or it has unwound the export itself): nothing for the drop to do.
     fn finish(&mut self) {
         self.finished = true;
@@ -1133,6 +1063,7 @@ impl Drop for AttachGuard {
             return;
         }
         if attach_kernel::drop_fate(self.needs_device, self.registered, self.saved, self.live, self.registering) == attach_kernel::Fate::Keep {
+            self.kept();
             return;
         }
         let Some(hold) = self.hold.take() else { return };
@@ -1265,7 +1196,7 @@ where
         match if conditional { Ok(()) } else { router.admit_record(name, &pool, Some(inc)).await } {
             Ok(()) => {}
             Err(RouterError::ExportNotFound(_) | RouterError::PurgeRunning(_)) if method == Method::DELETE && rest.is_empty() => {}
-            Err(e) => return Ok(record_error(name, e)),
+            Err(e) => return Ok(refusal(name, e)),
         }
         record = Some((pool, inc));
     }
@@ -1513,7 +1444,7 @@ where
                         Some((pool, _)) => match router.stored_export_info(name, pool).await {
                             Ok(Some(info)) => json_response(StatusCode::OK, &ExportInfoResponse::from(info)),
                             Ok(None) => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
-                            Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                            Err(e) => refusal(name, e),
                         },
                         None => error_response(StatusCode::NOT_FOUND, &format!("Export '{}' not found", name)),
                     },
@@ -1537,7 +1468,7 @@ where
                     StatusCode::NOT_FOUND,
                     &format!("Image '{}' not found", name),
                 ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1548,15 +1479,7 @@ where
                     StatusCode::OK,
                     &ApiResponse::success(format!("Export '{}' drained", name)),
                 ),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
-                Err(RouterError::InvalidExportName(_)) => error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Invalid export name '{}'", name),
-                ),
-                Err(e) => cut_error(name, e),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1574,8 +1497,7 @@ where
             };
             match router.rollback_export(name, &pool, mark, since).await {
                 Ok(rollbacks) => json_response(StatusCode::OK, &serde_json::json!({ "name": name, "rollbacks": rollbacks })),
-                Err(e @ (RouterError::StillAttached(_) | RouterError::MarkMoved(_))) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => record_error(name, e),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1603,16 +1525,7 @@ where
             };
             match router.snapshot_export_owned(name, tag.as_deref(), owner.as_deref()).await {
                 Ok(result) => json_response(StatusCode::OK, &result),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
-                Err(RouterError::InvalidExportName(_)) => error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Invalid export name '{}'", name),
-                ),
-                Err(RouterError::Cache(e @ CacheError::OwnerClosed(_))) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => cut_error(name, e),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1621,15 +1534,11 @@ where
         (Method::POST, ["api", "exports", name, "snapshot-owners", owner, "close"]) => {
             match router.close_snapshot_owner(name, owner).await {
                 Ok(()) => json_response(StatusCode::OK, &serde_json::json!({})),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
                 Err(RouterError::InvalidExportName(_)) => error_response(
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}' or owner '{}'", name, owner),
                 ),
-                Err(e) => cut_error(name, e),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1656,16 +1565,11 @@ where
                         name, tag_req.tag
                     )),
                 ),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
                 Err(RouterError::InvalidExportName(_)) => error_response(
                     StatusCode::BAD_REQUEST,
                     "Invalid export or tag name",
                 ),
-                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1673,15 +1577,7 @@ where
         (Method::GET, ["api", "exports", name, "snapshots"]) => {
             match router.list_export_snapshots(name).await {
                 Ok(sequences) => json_response(StatusCode::OK, &sequences),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
-                Err(RouterError::InvalidExportName(_)) => error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Invalid export name '{}'", name),
-                ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1690,15 +1586,11 @@ where
         (Method::GET, ["api", "exports", name, "snapshot-owners", owner]) => {
             match router.list_export_snapshots_owned(name, Some(owner)).await {
                 Ok(sequences) => json_response(StatusCode::OK, &sequences),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
                 Err(RouterError::InvalidExportName(_)) => error_response(
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid export name '{}' or owner '{}'", name, owner),
                 ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1722,13 +1614,7 @@ where
                             &format!("Snapshot {sequence} of '{name}' not found"),
                         )
                     }
-                    Err(RouterError::InvalidExportName(_)) => error_response(
-                        StatusCode::BAD_REQUEST,
-                        &format!("Invalid export name '{}'", name),
-                    ),
-                    Err(e) => {
-                        error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
-                    }
+                    Err(e) => refusal(name, e),
                 },
             }
         }
@@ -1748,17 +1634,7 @@ where
                             sequence, name
                         )),
                     ),
-                    Err(RouterError::ExportNotFound(name)) => error_response(
-                        StatusCode::NOT_FOUND,
-                        &format!("Export '{}' not found", name),
-                    ),
-                    Err(RouterError::InvalidExportName(_)) => error_response(
-                        StatusCode::BAD_REQUEST,
-                        &format!("Invalid export name '{}'", name),
-                    ),
-                    Err(e) => {
-                        error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
-                    }
+                    Err(e) => refusal(name, e),
                 },
             }
         }
@@ -1771,17 +1647,7 @@ where
                     StatusCode::OK,
                     &ApiResponse::success(format!("Export '{}' promoted to read-write", name)),
                 ),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
-                Err(RouterError::InvalidExportName(_)) => error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Invalid export name '{}'", name),
-                ),
-                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1816,10 +1682,6 @@ where
                         format!("bases/{} already exists", promote_req.base_name)
                     }),
                 ),
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
                 Err(RouterError::InvalidExportName(_)) => error_response(
                     StatusCode::BAD_REQUEST,
                     "Invalid export or base name",
@@ -1827,8 +1689,7 @@ where
                 Err(RouterError::Manifest(m)) => {
                     error_response(StatusCode::NOT_FOUND, &m)
                 }
-                Err(e @ RouterError::BaseConflict(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1883,18 +1744,7 @@ where
                     body.dropped_blocks = Some(dropped);
                     json_response(StatusCode::OK, &body)
                 }
-                Err(RouterError::ExportNotFound(name)) => error_response(
-                    StatusCode::NOT_FOUND,
-                    &format!("Export '{}' not found", name),
-                ),
-                Err(RouterError::InvalidExportName(_)) => error_response(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Invalid export name '{}'", name),
-                ),
-                Err(e @ RouterError::ExpectMismatch(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
-                Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1907,7 +1757,7 @@ where
             match router.head_manifest(s3_prefix, manifest_name).await {
                 Ok(true) => empty_response(StatusCode::OK),
                 Ok(false) => empty_response(StatusCode::NOT_FOUND),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(manifest_name, e),
             }
         }
 
@@ -1920,7 +1770,7 @@ where
             match router.head_manifest(s3_prefix, &manifest_name).await {
                 Ok(true) => empty_response(StatusCode::OK),
                 Ok(false) => empty_response(StatusCode::NOT_FOUND),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -1987,7 +1837,7 @@ where
                     };
                     json_response(code, &status)
                 }
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -2012,9 +1862,7 @@ where
                         },
                     ),
                     Ok(false) => empty_response(StatusCode::NOT_FOUND),
-                    Err(e) => {
-                        error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
-                    }
+                    Err(e) => refusal(name, e),
                 }
             }
         }
@@ -2077,7 +1925,7 @@ where
                     StatusCode::BAD_REQUEST,
                     &format!("Invalid name '{}'", name),
                 ),
-                Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+                Err(e) => refusal(name, e),
             }
         }
 
@@ -2101,9 +1949,7 @@ where
                         },
                     ),
                     Ok(false) => empty_response(StatusCode::NOT_FOUND),
-                    Err(e) => {
-                        error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
-                    }
+                    Err(e) => refusal(name, e),
                 }
             }
         }
@@ -3476,6 +3322,37 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
     }
 
+    /// A write that lands after a detach's first drain is drained by its teardown. When a newer owner took the volume in between, that drain
+    /// can never finish: the same DELETE releases the export and says what it dropped, instead of `500 Drain incomplete`.
+    #[tokio::test]
+    async fn a_detach_that_a_takeover_overtakes_releases_the_export() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = create_test_router_with_store(&temp_a, Arc::clone(&shared)).await;
+        let resp = request(&node_a, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 5}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let guest = node_a.get_handler("vol1").await.unwrap();
+        let gate = Arc::new(crate::block::router::LookupGate::default());
+        node_a.set_drained_gate(Some(Arc::clone(&gate)));
+        let detaching = Arc::clone(&node_a);
+        let detach = tokio::spawn(async move { request(&detaching, Method::DELETE, "/api/exports/vol1", None).await });
+        gate.reached.notified().await;
+        guest.write(0, &[0xEE; 4096], false).await.unwrap();
+        drop(guest);
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
+        let q = attach_q(&node_b, "vol1", "vol1").await.replace("holder=1:1", "holder=2:1");
+        let resp = request(&node_b, Method::PUT, &format!("/api/exports/vol1?{q}"), Some(r#"{"size_gb": 0.01, "generation": 6}"#)).await;
+        assert!(resp.status().is_success(), "node B attaches: {}", resp.status());
+        gate.release.notify_one();
+        let resp = detach.await.unwrap();
+        let (status, body) = (resp.status(), body_json(resp).await);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["dropped_blocks"], 1, "{body}");
+        assert!(node_a.get_export_info("vol1").await.is_none(), "export dropped");
+    }
+
     /// A superseded writer's snapshot and close-owner, and the drain of a volume purged under its writer, are permanent: each answers the
     /// stable `409 superseded:`, never a 500 that reads as a failure that may pass. The message names the lease, not only the generation.
     #[tokio::test]
@@ -3512,6 +3389,14 @@ mod tests {
         assert!(why.contains("generation 6 lease 0"), "{why}");
         superseded(request(&node_a, Method::POST, "/api/exports/gone/drain", None).await).await;
         superseded(request(&node_a, Method::POST, "/api/exports/gone/snapshot", None).await).await;
+        // A fork of the live volume cuts it here. The refusal is about the source, so it never tells the caller to release the child's name.
+        let inc = node_a.get_export_info("vol1").await.unwrap().inc;
+        let uri = format!("/api/exports/child?from_pool=vol1&from_inc={}", inc_hex(inc));
+        let fork = request(&node_a, Method::PUT, &uri, Some(r#"{"size_gb": 0.01, "from": "volume:vol1"}"#)).await;
+        let (status, body) = (fork.status(), body_json(fork).await);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with("fork_source_not_held:"), "{body}");
+        assert!(node_a.get_export_info("child").await.is_none(), "nothing was forked");
     }
 
     /// T7.2 (L6): a CLEAN superseded export owes nothing, so its drain commits nothing and cannot learn it was fenced: 200, twice, writing nothing
@@ -4269,6 +4154,11 @@ mod tests {
         fail_manifest_deletes: std::sync::atomic::AtomicU32,
         /// GETs of any volume head (`.../h/{4 hex}/{name}`) served: a conditional purge reads the head once.
         head_gets: std::sync::atomic::AtomicU32,
+        /// The next this-many create-only PUTs of `vol1`'s head LAND and answer an error (the reply is lost).
+        lose_create_reply: std::sync::atomic::AtomicU32,
+        /// The next this-many create-only PUTs of `vol1`'s head fail without landing, and the read that would settle each fails too.
+        fail_create_puts: std::sync::atomic::AtomicU32,
+        fail_head_get: std::sync::atomic::AtomicBool,
         /// While set, no PUT answers (each signals `put_stalled` first).
         stall_puts: std::sync::atomic::AtomicBool,
         put_stalled: tokio::sync::Notify,
@@ -4284,6 +4174,9 @@ mod tests {
                 live_stalled: tokio::sync::Notify::new(),
                 fail_manifest_deletes: std::sync::atomic::AtomicU32::new(0),
                 head_gets: std::sync::atomic::AtomicU32::new(0),
+                lose_create_reply: std::sync::atomic::AtomicU32::new(0),
+                fail_create_puts: std::sync::atomic::AtomicU32::new(0),
+                fail_head_get: std::sync::atomic::AtomicBool::new(false),
                 stall_puts: std::sync::atomic::AtomicBool::new(false),
                 put_stalled: tokio::sync::Notify::new(),
             }
@@ -4347,6 +4240,18 @@ mod tests {
                     source: Box::new(std::io::Error::other("503 SlowDown: the head was not made live")),
                 });
             }
+            if location.as_ref().ends_with(&crate::head::key_of("vol1")) && matches!(opts.mode, object_store::PutMode::Create) {
+                let take = |n: &std::sync::atomic::AtomicU32| n.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                let lost = |what: &'static str| object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::other(what)) };
+                if take(&self.fail_create_puts) {
+                    self.fail_head_get.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(lost("503: the create-only PUT did not land"));
+                }
+                if take(&self.lose_create_reply) {
+                    self.inner.put_opts(location, payload, opts).await?;
+                    return Err(lost("the create-only PUT landed and its reply was lost"));
+                }
+            }
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -4365,6 +4270,9 @@ mod tests {
         ) -> object_store::Result<object_store::GetResult> {
             if !options.head && location.as_ref().contains("/h/") {
                 self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            if location.as_ref().ends_with(&crate::head::key_of("vol1")) && self.fail_head_get.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::other("503: the head was not read")) });
             }
             self.inner.get_opts(location, options).await
         }
@@ -6278,6 +6186,250 @@ mod tests {
         let mut after = keys(&store).await;
         after.sort();
         assert_eq!(after, before, "the Creating head is gone");
+    }
+
+    /// The config the `PUT` handler builds for a create of `vol1` (the head records it: a repeated create adopts only the same one).
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn ublk_config(router: &Arc<ExportRouter>, from: Option<&str>) -> (crate::config::ExportConfig, crate::block::registry::ResolvedSource) {
+        let from_ref = FromRef::parse(from).unwrap();
+        let src = router.resolve_source(&from_ref, None).await.unwrap();
+        let mut config = blank_config();
+        config.s3_prefix = src.pool.clone();
+        config.transport = Some("ublk".to_string());
+        config.source = from_ref.as_source();
+        (config, src)
+    }
+
+    /// The first create of `vol1` over ublk, step by step as the `PUT` handler runs it (no kernel device is needed), with a flushed write,
+    /// then a drain and a detach: the volume answered 201, holds acknowledged data and is attached nowhere.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn made_written_and_detached(router: &Arc<ExportRouter>, from: Option<&str>) {
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        let (config, src) = ublk_config(router, from).await;
+        let pool = config.s3_prefix.clone().unwrap_or_else(|| "vol1".to_string());
+        let hold = router.hold_attach("vol1").unwrap();
+        let a = router.begin_unsaved("vol1", &pool, 1, 1);
+        let intake = crate::block::router::Intake { base: src.base, head: None, grant: None };
+        let pending = router.create_export_deferred(config, false, src.manifest_name.as_deref(), src.snapshot_sequence, intake, Some(&a), Some(who), &hold).await.unwrap();
+        router.stamp_writer("vol1", &a);
+        assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+        if let Some(p) = pending {
+            p.handle().live().await.unwrap();
+        }
+        drop(hold);
+        let handler = router.get_handler("vol1").await.unwrap();
+        handler.write(0, &[0x5A; 4096], false).await.unwrap();
+        handler.flush().unwrap();
+        drop(handler); // a detach waits for every holder of the cache
+        let resp = request(router, Method::POST, "/api/exports/vol1/drain", None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "{}", body_json(resp).await);
+        let resp = request(router, Method::DELETE, "/api/exports/vol1", None).await;
+        assert!(resp.status().is_success(), "detach: {} {}", resp.status(), body_json(resp).await);
+        assert!(router.get_export_info("vol1").await.is_none());
+    }
+
+    /// How the repeated create ends after it adopted the head.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Dies {
+        /// Its device is refused.
+        Register,
+        /// Its future is dropped while the device is registering.
+        ClientGone,
+    }
+
+    /// A repeated create of `vol1` waits at its device's registration; `snapshot` publishes the manifest there (any commit does), then it dies.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    async fn repeat_the_create(router: &Arc<ExportRouter>, from: Option<&str>, snapshot: bool, dies: Dies) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let fault = router.ublk_server_mutex().lock().await.register_fault();
+        fault.mode.store(1, SeqCst);
+        let body = match from {
+            Some(f) => format!(r#"{{"size_gb": 0.01, "transport": "ublk", "generation": 1, "lease_revision": 1, "from": "{f}"}}"#),
+            None => r#"{"size_gb": 0.01, "transport": "ublk", "generation": 1, "lease_revision": 1}"#.to_string(),
+        };
+        let from_ref = FromRef::parse(from).unwrap();
+        let put_req: CreateVolumeRequest = serde_json::from_str(&body).unwrap();
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        let mut create = Box::pin(create_or_attach_volume(router, "vol1", &put_req, &from_ref, None, Intent::Create, None, None, who));
+        let registering = async {
+            while router.ublk_server_mutex().try_lock().map(|u| u.pending_count() != 1).unwrap_or(true) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            r = &mut create => panic!("the create answered {} before its device", r.status()),
+            _ = registering => {}
+        }
+        if snapshot {
+            let resp = request(router, Method::POST, "/api/exports/vol1/snapshot", None).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        match dies {
+            Dies::Register => {
+                fault.gate.add_permits(1);
+                let resp = create.await;
+                assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            Dies::ClientGone => {
+                drop(create);
+                fault.gate.add_permits(1);
+                for _ in 0..500 {
+                    if router.hold_attach("vol1").is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
+        assert!(router.get_export_info("vol1").await.is_none(), "the export left the map");
+    }
+
+    async fn head_of_vol1(router: &Arc<ExportRouter>, pool: &str) -> Option<u128> {
+        router.head_incarnation("vol1", pool).await.unwrap()
+    }
+
+    /// Every source a create takes, every way the repeated create can end. The volume was answered 201, holds acknowledged data and was
+    /// detached: a later create of it that adopts its head and fails must leave that head.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ublk_reserve_a_repeated_create_that_fails_never_deletes_the_head_it_adopted() {
+        let mut lost = Vec::new();
+        for source in ["blank", "snapshot", "image"] {
+            for (snapshot, dies) in [(false, Dies::Register), (true, Dies::Register), (true, Dies::ClientGone)] {
+                let temp = TempDir::new().unwrap();
+                let router = create_test_router_with_store(&temp, Arc::new(PutFailingStore::new())).await;
+                let from = match source {
+                    "blank" => None,
+                    _ => {
+                        let resp = request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await;
+                        assert_eq!(resp.status(), StatusCode::CREATED);
+                        let snap = body_json(request(&router, Method::POST, "/api/exports/base/snapshot", None).await).await;
+                        if source == "image" {
+                            let seq = snap["sequence"].as_u64().unwrap();
+                            let resp = request(&router, Method::POST, "/api/exports/base/promote-base", Some(&format!(r#"{{"sequence": {seq}, "base_name": "ubuntu"}}"#))).await;
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            Some("image:ubuntu".to_string())
+                        } else {
+                            Some(format!("snapshot:{}", snap["snapshot_id"].as_str().unwrap()))
+                        }
+                    }
+                };
+                let pool = if source == "blank" { "vol1" } else { "base" };
+                made_written_and_detached(&router, from.as_deref()).await;
+                let inc = head_of_vol1(&router, pool).await.expect("the volume's head");
+                repeat_the_create(&router, from.as_deref(), snapshot, dies).await;
+                if head_of_vol1(&router, pool).await != Some(inc) {
+                    lost.push(format!("{source} snapshot={snapshot} client_gone={}", dies == Dies::ClientGone));
+                }
+            }
+        }
+        assert!(lost.is_empty(), "the head of a detached volume with acknowledged data was deleted: {lost:?}");
+    }
+
+    /// A create on another node does not adopt the head: another holder's volume is `name_exists`, and the head is untouched.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test]
+    async fn ublk_reserve_a_create_on_another_node_is_refused_and_touches_nothing() {
+        let (temp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        made_written_and_detached(&router, None).await;
+        let before = head_of_vol1(&router, "vol1").await;
+        let b = create_test_router_with_store(&other, store.clone()).await;
+        let resp = request(&b, Method::PUT, "/api/exports/vol1?holder=2:1&class=instance", Some(r#"{"size_gb": 0.01, "transport": "ublk", "generation": 1, "lease_revision": 1}"#)).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(head_of_vol1(&b, "vol1").await, before);
+    }
+
+    /// The liveness side: the create that wrote the head, and only fails, still deletes it, its head write's reply lost or not.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ublk_reserve_the_create_that_wrote_the_head_deletes_it_when_it_fails() {
+        for reply_lost in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let store = Arc::new(PutFailingStore::new());
+            let router = create_test_router_with_store(&temp, store.clone()).await;
+            store.lose_create_reply.store(u32::from(reply_lost), std::sync::atomic::Ordering::SeqCst);
+            repeat_the_create(&router, None, true, Dies::Register).await;
+            assert_eq!(head_of_vol1(&router, "vol1").await, None, "reply_lost={reply_lost}: the failed create left its head");
+        }
+    }
+
+    /// A create's unwind that could not delete its head is owed. A later create that adopts the head and is answered 201 ends that debt: the
+    /// sweep must not delete the volume it now is, attached or detached again.
+    #[tokio::test]
+    async fn an_owed_unwind_is_settled_by_the_create_that_adopts_its_head() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        let who = crate::head::Holder::new(1, 1, crate::head::HeadClass::Instance);
+        // A create over NBD, step by step as the handler runs it, whose unwind cannot delete the head.
+        let a = router.begin_unsaved("vol1", "vol1", 1, 1);
+        {
+            let hold = router.hold_attach("vol1").unwrap();
+            router.create_export_deferred(blank_config(), false, None, None, Default::default(), Some(&a), Some(who), &hold).await.unwrap();
+            router.stamp_writer("vol1", &a);
+            assert_eq!(router.enforce_attach_fence("vol1", 1, 1, Some(who)).await.unwrap(), crate::block::fence::Fence::Grant);
+            router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
+            assert_eq!(request(&router, Method::POST, "/api/exports/vol1/drain", None).await.status(), StatusCode::OK);
+            store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
+            router.unwind_failed_create(&hold, "nbd", Some(&a)).await.expect_err("the delete outage fails the unwind");
+        }
+        assert_eq!(router.owed_cleanups(), 1);
+        store.fail_manifest_deletes.store(0, std::sync::atomic::Ordering::SeqCst);
+        let resp = request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        let adopted = resp.status();
+        let inc = head_of_vol1(&router, "vol1").await;
+        assert_eq!(adopted, StatusCode::CREATED);
+        // A write the volume acknowledged and has not published, then the daemon dies: the sweep of its successor runs before the volume is back.
+        let handler = router.get_handler("vol1").await.unwrap();
+        handler.write(4096, &[0x77; 4096], false).await.unwrap();
+        handler.flush().unwrap();
+        drop((handler, router));
+        let restarted = create_test_router_with_store(&temp, store.clone()).await;
+        restarted.settle_owed().await;
+        assert_eq!(head_of_vol1(&restarted, "vol1").await, inc, "the sweep deleted a volume answered 201, with acknowledged writes in its cache");
+    }
+
+    /// A create that adopted an existing head deletes nothing when it fails, even once it has published that head's manifest under its own
+    /// nonce (a snapshot taken while its device was registering does). Red under `mut_unwind_deletes_adopted`.
+    #[tokio::test]
+    async fn an_unwind_of_a_create_that_adopted_the_head_deletes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store).await;
+        attempt_through_seize(&router).await;
+        router.get_handler("vol1").await.unwrap().write(0, &[0x5A; 4096], false).await.unwrap();
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/drain", None).await.status(), StatusCode::OK);
+        assert!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status().is_success());
+        let inc = head_of_vol1(&router, "vol1").await.expect("the volume's head");
+        let again = attempt_through_seize(&router).await;
+        assert_eq!(request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await.status(), StatusCode::OK);
+        router.unwind_failed_create(&router.hold_attach("vol1").unwrap(), "nbd", Some(&again)).await.unwrap();
+        assert_eq!(head_of_vol1(&router, "vol1").await, Some(inc), "the head of a volume with acknowledged data was deleted");
+    }
+
+    /// Two nodes fork one snapshot into one name. The second's create-only PUT is not answered and did not land, nor is the read that would
+    /// settle it: the `Creating` head its rollback then reads holds the first's bytes, not its own, so it is left, and the first goes live on it.
+    /// Red under `mut_rollback_deletes_other`.
+    #[tokio::test]
+    async fn an_unanswered_fork_never_deletes_the_child_another_create_wrote() {
+        let (temp, other) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/base", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let snap = router.snapshot_export("base", None).await.unwrap();
+        let from = Some((router.export_inc("base").unwrap(), snap.sequence));
+        let mut config = blank_config();
+        config.s3_prefix = Some("base".to_string());
+        let b = create_test_router_with_store(&other, store.clone()).await;
+        let hold = router.hold_attach("vol1").unwrap();
+        let pending = router.create_export_deferred(config.clone(), false, Some("base"), from, Default::default(), None, None, &hold).await.unwrap().expect("deferred");
+        store.fail_create_puts.store(1, std::sync::atomic::Ordering::SeqCst);
+        let hold_b = b.hold_attach("vol1").unwrap();
+        assert!(b.create_export_deferred(config, false, Some("base"), from, Default::default(), None, None, &hold_b).await.is_err());
+        pending.handle().live().await.expect("the first create's child stands");
     }
 
     /// DESIGN-v5.2 T5.6, the measurement: `BENCH_N` (default 30) forks from one blessed base against a store that holds every GET, HEAD and PUT
