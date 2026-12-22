@@ -228,6 +228,7 @@ mut_scratch_marker_reclaimable = ["glidefs-kernels/mut_scratch_marker_reclaimabl
 mut_scratch_reclaim_unexpired = ["glidefs-kernels/mut_scratch_reclaim_unexpired"]
 mut_creating_reaped_early = ["glidefs-kernels/mut_creating_reaped_early"]
 mut_creating_seen_forgotten = ["glidefs-kernels/mut_creating_seen_forgotten"]
+mut_gc_pools_object_listing_only = ["glidefs-kernels/mut_gc_pools_object_listing_only"]
 mut_holder_stamp_all_heads = ["glidefs-kernels/mut_holder_stamp_all_heads"]
 mut_scratch_markers_kept_after_drop = ["glidefs-kernels/mut_scratch_markers_kept_after_drop"]
 mut_scratch_token_shared = ["glidefs-kernels/mut_scratch_token_shared"]

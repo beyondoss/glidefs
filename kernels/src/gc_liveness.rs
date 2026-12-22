@@ -1013,6 +1013,29 @@ pub proof fn lemma_a_recorded_head_is_reaped_by_a_later_run(t: u64, now_ms: int)
 {
 }
 
+/// Whether a collector run visits a pool: `listed`, the object store lists an object under `exports/{pool}/`; `registered`, the metadata store lists
+/// a head of it. A head is in the metadata store, not under the pool's object prefix, so a pool can hold one and no object (a fork's child that was
+/// never written, its source purged): the object listing alone never visits it, and no run reaps its `Creating` head. Red under
+/// `mut_gc_pools_object_listing_only`.
+pub open spec fn pool_visited_spec(listed: bool, registered: bool) -> bool {
+    listed || (registered && !cfg!(feature = "mut_gc_pools_object_listing_only"))
+}
+
+pub fn pool_visited(listed: bool, registered: bool) -> (r: bool)
+    ensures
+        r == pool_visited_spec(listed, registered),
+{
+    listed || (registered && !cfg!(feature = "mut_gc_pools_object_listing_only"))
+}
+
+/// Liveness partner: a pool that registers a head is visited, whatever the object store holds. A pool neither store names is not.
+pub proof fn lemma_a_pool_with_a_head_is_visited(listed: bool)
+    ensures
+        pool_visited_spec(listed, true),
+        !pool_visited_spec(false, false),
+{
+}
+
 /// Where a holder's fence stamp is read: a volume's is its head, a base's is its manifest object. A bless scratch cache holds neither (it is a base
 /// writer: no head, no scratch manifest) and an unknown shape has none. Red under `mut_holder_stamp_all_heads`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
