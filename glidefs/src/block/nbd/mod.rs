@@ -906,7 +906,7 @@ mod tests {
     async fn the_map_keeps_a_name_with_no_device_until_it_is_forgotten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DEVICE_MAP_FILE);
-        std::fs::write(&path, r#"{"owed":3}"#).unwrap();
+        std::fs::write(&path, crate::block::local_record::seal(br#"{"owed":3}"#)).unwrap();
         let mut mgr = manager().with_cache_dir(dir.path().to_path_buf());
         assert!(mgr.keep("owed").await.unwrap());
         assert!(!mgr.keep("never-had-one").await.unwrap());
