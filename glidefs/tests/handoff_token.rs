@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use glidefs::block::cache::SimpleBlockCache;
-use glidefs::block::router::{ExportRouter, RouterConfig};
+use glidefs::block::router::{ExportRouter, RouterConfig, RouterError};
+use glidefs::block::write_cache::CacheError;
 use glidefs::config::ExportConfig;
 use glidefs::handoff::HandoffCoordinator;
 use object_store::memory::InMemory;
@@ -259,4 +260,38 @@ async fn a_token_above_the_heads_is_refused() {
     let new = node(&store, &inherited).await;
     let refused = format!("{:?}", HandoffCoordinator::new(new).adopt_snapshot(&snapshot).await);
     assert!(refused.contains("vol"), "{refused}");
+}
+
+/// Red under `mut_unheld_is_not_fenced` (the simulator's seed 61898): a successor adopts an export a newer holder took and never reads its head,
+/// so it holds no pack slot. Every call that needs one says the volume has a newer owner, which releases it, never "no pack slot".
+#[tokio::test]
+async fn a_superseded_export_a_successor_adopted_answers_fenced_to_every_call() {
+    let (store, dir, other_dir) = (Arc::new(Store::default()), TempDir::new().unwrap(), TempDir::new().unwrap());
+    let old = node(&store, &dir).await;
+    attach(&old, "taken").await;
+    assert!(write(&old, "taken", 0, 1).await);
+    old.drain_export("taken").await.unwrap();
+    assert!(write(&old, "taken", 2, 5).await);
+    let other = node(&store, &other_dir).await;
+    other.rollback_standing_for_test("taken", "taken").await.unwrap();
+
+    let pred = HandoffCoordinator::new(Arc::clone(&old));
+    let snapshot = pred.snapshot().await;
+    pred.freeze_all().await.unwrap();
+    let inherited = inherit(&dir);
+    let new = node(&store, &inherited).await;
+    let succ = HandoffCoordinator::new(Arc::clone(&new));
+    assert!(succ.adopt_snapshot(&snapshot).await.is_empty());
+    take_over(&succ, &snapshot).await;
+
+    let superseded = |call: &str, e: Result<(), RouterError>| {
+        assert!(matches!(e, Err(RouterError::Cache(CacheError::Fenced { newer_owner: true, .. }))), "{call}: {e:?}");
+    };
+    superseded("snapshot", new.snapshot_export("taken", None).await.map(drop));
+    superseded("owned snapshot", new.snapshot_export_owned("taken", None, Some("o1")).await.map(drop));
+    superseded("close owner", new.close_snapshot_owner("taken", "o1").await);
+    superseded("tag", new.tag_export("taken", "t1").await);
+    superseded("self tag", new.tag_export("taken", "taken").await);
+    superseded("drain", new.drain_export("taken").await);
+    new.detach_export("taken").await.expect("a superseded export is released");
 }
