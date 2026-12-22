@@ -42,6 +42,10 @@ use std::time::Duration;
 const COMMAND: Duration = Duration::from_secs(30);
 const SNAPSHOT: Duration = Duration::from_secs(900);
 
+/// How often the sweep comes, and how often a settle waits for it.
+const SWEEP: Duration = Duration::from_secs(30);
+const SWEEPS: u32 = 4;
+
 /// The size of a new volume.
 const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
 
@@ -256,6 +260,29 @@ impl Control {
         if run.calls == 0 {
             world.history.push(What::Skipped { step: step.id });
         }
+    }
+
+    /// What instd's sweep does when nobody asks for anything: what [`Self::resume`] owes each volume, until it owes nothing or has tried enough.
+    /// Its calls belong to steps numbered from `step`; returns the next free number.
+    pub fn finish(&self, world: &World, mut step: StepId) -> StepId {
+        for _ in 0..SWEEPS {
+            let vols: Vec<Vol> = self.state().vols.keys().copied().collect();
+            let mut calls = 0;
+            for vol in vols {
+                let mut v = self.volume(vol);
+                // The act is replaced by the one that is owed.
+                let mut run = Run { world, step, vol, op: plan::Control::Drain, calls: 0 };
+                self.resume(&mut run, &mut v);
+                self.save(vol, &v);
+                calls += run.calls;
+                step += u32::from(run.calls > 0);
+            }
+            if calls == 0 {
+                break;
+            }
+            std::thread::sleep(SWEEP);
+        }
+        step
     }
 
     /// What instd does on its own before anything new: replays an unfinished create or purge, re-attaches after its node restarted, and pays
