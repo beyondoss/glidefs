@@ -5,8 +5,9 @@
 //! The export's `.boot` file carries what the next open needs to know (`durability::open_trust`): the boot the cache was last opened in and the
 //! boot a sync last failed in, each a sealed in-place record (`local_record::slot`) of the 36 bytes of `/proc/sys/kernel/random/boot_id`. A
 //! damaged one is an error at the open. The first is written without a sync: a power cut that takes
-//! it also changes the boot. The second is written and synced when a sync fails; if that fails too the file is removed, and the next open trusts
-//! only what a durable marker covers.
+//! it also changes the boot. The same write leaves the second slot as zeros (`local_record::mark_room`), so the mark a failed sync writes there
+//! needs no new bytes on a full disk. It is written and synced when a sync fails; if that fails too the file is removed, and the next open
+//! trusts only what a durable marker covers.
 
 use std::fs::OpenOptions;
 use std::io;
@@ -21,7 +22,8 @@ use parking_lot::{Mutex, RwLock};
 
 const BOOT_ID_BYTES: usize = 36;
 const OPENED_AT: u64 = 0;
-const FAILED_AT: u64 = (BOOT_ID_BYTES + local_record::SEAL_BYTES) as u64;
+const SLOT_BYTES: usize = BOOT_ID_BYTES + local_record::SEAL_BYTES;
+const FAILED_AT: u64 = SLOT_BYTES as u64;
 
 /// The running boot's id; `None` when it cannot be read, which every open takes for another boot.
 fn boot_id() -> Option<[u8; BOOT_ID_BYTES]> {
@@ -157,7 +159,10 @@ impl LocalSync {
         let _record = self.record_lock.lock();
         match self.boot {
             Some(boot) if durability::record_open_due(self.failed()) => {
-                self.write_record(&boot, OPENED_AT)?;
+                let file = self.write_record(&boot, OPENED_AT)?;
+                // The mark's slot is made now, while the disk takes it (`local_record::mark_room`).
+                let room = glidefs_kernels::local_record::mark_room(file.metadata()?.len(), FAILED_AT);
+                file.write_all_at(&[0; SLOT_BYTES][..room as usize], 2 * FAILED_AT - room)?;
                 self.seen_record.store(true, Ordering::Release);
                 Ok(())
             }
@@ -302,6 +307,24 @@ mod tests {
         // A successor's takeover records its open after the latch is set: it must not put the record back without the mark.
         s.record_open().unwrap();
         assert!(std::fs::symlink_metadata(&path).is_err(), "a dropped record stays dropped");
+    }
+
+    /// Red under `mut_mark_has_no_room`: a full disk refuses a file that grows, and a daemon restarted there loses every write it answered when
+    /// the mark of a failed sync cannot be written. The open makes the mark's slot, so the mark does not grow the file.
+    #[test]
+    fn the_failed_sync_mark_is_written_over_bytes_the_open_made() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("x.boot");
+        let len = || std::fs::metadata(&path).unwrap().len();
+        let s = LocalSync::new("x", path.clone());
+        s.record_open().unwrap();
+        assert_eq!(len(), 2 * FAILED_AT);
+        fail(&s);
+        assert_eq!(len(), 2 * FAILED_AT, "the mark grew the file");
+        assert_eq!(LocalSync::new("x", path.clone()).this_boot().unwrap(), (true, true));
+        // A later open of the same file does not write over what the second slot holds.
+        LocalSync::new("x", path.clone()).record_open().unwrap();
+        assert_eq!(LocalSync::new("x", path.clone()).this_boot().unwrap(), (true, true));
     }
 
     fn fail(s: &LocalSync) {

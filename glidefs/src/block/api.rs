@@ -2300,6 +2300,8 @@ where
                         ("glidefs_ublk_scan_skipped_unowned_total", "ublk devices the startup scan found without glidefs's ownership mark and left alone", crate::block::ublk::SCAN_SKIPPED_UNOWNED.load(Ordering::Relaxed)),
                         ("glidefs_ublk_scan_reclaim_changed_total", "Leftover ublk devices the sweep left alone because the device at the id changed after the scan (reused, serving, or being built by this process)", crate::block::ublk::SCAN_RECLAIM_CHANGED.load(Ordering::Relaxed)),
                         ("glidefs_ublk_scan_reclaimed_total", "Leftover glidefs ublk devices the startup scan stopped and deleted (DEAD, or QUIESCED with no export to recover onto)", crate::block::ublk::SCAN_RECLAIMED.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_scan_unknown_devices_total", "Parked glidefs ublk devices the scan could not identify and left alone (alert: increase > 0)", crate::block::ublk::SCAN_UNKNOWN_DEVICES.load(Ordering::Relaxed)),
+                        ("glidefs_ublk_recover_failures_total", "Recoveries of a parked ublk device that failed: it stays parked, its export withheld and retried (alert: increase > 0)", crate::block::ublk::RECOVER_FAILURES.load(Ordering::Relaxed)),
                         ("glidefs_ublk_scan_reclaim_failures_total", "Leftover glidefs ublk devices the startup scan could not delete: each is leaked and logged at error", crate::block::ublk::SCAN_RECLAIM_FAILURES.load(Ordering::Relaxed)),
                         ("glidefs_ublk_late_register_cleanups_total", "ublk registers that returned after their caller gave up at the deadline: a device they built was deleted and the name released (never published)", crate::block::ublk::LATE_REGISTER_CLEANUPS.load(Ordering::Relaxed)),
                         ("glidefs_ublk_reservations_abandoned_total", "ublk reservations dropped without a settle (a register whose task was cancelled); the next table operation released the name", crate::block::ublk::RESERVATIONS_ABANDONED.load(Ordering::Relaxed)),
@@ -3643,6 +3645,25 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT, "the attach is fenced");
         let resp = request(&node_b, Method::POST, "/api/exports/vol1/drain", None).await;
         assert_eq!(resp.status(), StatusCode::OK, "the new owner still drains fine");
+    }
+
+    /// The simulator's `superseded-drain-ok-equal-bytes`: a superseded writer whose guest writes again what the volume already held owes a write and
+    /// has nothing to commit. Its drain answers 409 `superseded:`, never Ok. Red under `mut_unwritten_flush_unasked`.
+    #[tokio::test]
+    async fn a_superseded_drain_with_nothing_to_commit_answers_superseded() {
+        let shared: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let temp_a = TempDir::new().unwrap();
+        let node_a = attached(&temp_a, Arc::clone(&shared)).await;
+        node_a.drain_export("vol1").await.unwrap();
+        let temp_b = TempDir::new().unwrap();
+        let node_b = create_test_router_with_store(&temp_b, Arc::clone(&shared)).await;
+        node_b.rollback_standing_for_test("vol1", "vol1").await.unwrap();
+
+        write_block(&node_a, 0, 0x11).await;
+        let resp = request(&node_a, Method::POST, "/api/exports/vol1/drain", None).await;
+        let (status, body) = (resp.status(), body_json(resp).await);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body["error"].as_str().unwrap().starts_with(SUPERSEDED_PREFIX), "{body}");
     }
 
     /// Single-attach generation fence: two nodes sharing one object store cannot

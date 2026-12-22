@@ -298,6 +298,10 @@ mut_publish_before_sync = []
 mut_latched_cut_reported = []
 mut_restart_is_power_loss = []
 mut_restart_forgets_failed_sync = []
+# A flush that wrote no commit evicts without asking whether it still owns the head (`manifest_cover::must_ask_owner`).
+mut_unwritten_flush_unasked = []
+# An open leaves no room in the `.boot` record for the failed-sync mark (`local_record::mark_room`): on a full disk the mark fails.
+mut_mark_has_no_room = []
 mut_latched_open_rewrites_wal = []
 mut_open_recorded_after_failed_sync = []
 mut_unmarked_record_kept = []
@@ -554,6 +558,12 @@ mut_nbd_tuning_set_drops_scheduler = []
 mut_run_file_always_removed = []
 # Bite-test only (today's scan skips foreign and serving devices in the shell, so the proof holds today): the startup scan judges a device on its recorded export alone: Verus red on `ublk_ctrl_kernel::scan_verdict`.
 mut_scan_ignores_ownership = []
+# `ublk_ctrl_kernel`: a parked device whose run file cannot be read is deleted: Verus red on `scan_verdict`; `kernels/tests/device_kernels.rs`.
+mut_scan_reclaims_unnamed = []
+# `ublk_ctrl_kernel`: a second device is added beside a parked one that cannot be read: Verus red on `add_verdict`; the same test file.
+mut_add_replaces_unnamed = []
+# `ublk_ctrl_kernel`: a failed recovery deletes the parked device as a failed add does: Verus red on `after_failed_build`; the same test file.
+mut_failed_recover_deletes = []
 # The startup scan skips a non-QUIESCED device (a DEAD one a dropped reservation left is never reclaimed): Verus red and `the_scan_reclaims_a_dead_device`.
 mut_scan_skips_dead = []
 # The startup scan deletes the parked device of a withheld export: Verus red on `ublk_ctrl_kernel::scan_verdict`.

@@ -291,6 +291,8 @@ The merge can target either filesystem; the choice is about **how the base is us
 
 Both are kernel-native with no userspace daemon. Pick ext4 when the base must be writable; pick EROFS for an immutable rootfs that's overlaid at runtime (the format is read-only **by design** — container image layers are immutable, so this is the correct representation, and it's more compact: no journal, compact inodes, inline tails). `--layered` is a third option (per-layer content-addressed blobs that survive for overlay stacking).
 
+A stored layer's id is its digest plus the conversion version (`layer_store::layer_id`, `{digest}.c{N}`): its path, markers, claims and the image descriptor all use it. A converter change raises `N`, so a layer an older converter wrote is never reused; a test pins the converted bytes to `N`. The old layer stays while an `images/*` descriptor names it (blessing the image again under the same name replaces the descriptor), and then `glidefs gc` deletes it after its grace period.
+
 ### Why inline data
 
 Container images contain thousands of small configuration files, JSON, and scripts. Files ≤200 bytes stored as inline data (inside the inode, no data block allocated) eliminate block allocation overhead and improve read locality. Disabled by default for compatibility with kernels that may not support `EXT4_FEATURE_INCOMPAT_INLINE_DATA`.

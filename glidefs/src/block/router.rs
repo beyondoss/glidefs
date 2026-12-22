@@ -4207,6 +4207,7 @@ impl ExportRouter {
                 match handle.holds(held).await {
                     Ok(()) => {}
                     Err(crate::head::Error::Fenced { .. }) => {
+                        crate::head::count_tag_fenced();
                         return Err(RouterError::Fenced { name: name.to_string(), op: "tag", generation: g, lease_revision: l });
                     }
                     Err(e) => return Err(RouterError::Manifest(e.to_string())),
@@ -5691,8 +5692,13 @@ impl ExportRouter {
                 if let Err(e) = flush.wait().await {
                     self.fail_cleanup(name, &format!("the ublk device map could not be written: {e}"));
                 }
-                if parked {
-                    // No handler and not owed: the scan reclaims it (`scan_verdict`).
+                let halted = self.ublk_server.lock().await.take_halted(name);
+                if let Some(device) = halted {
+                    if let Err(e) = crate::block::ublk::unregister_device(name, device).await {
+                        self.fail_cleanup(name, &format!("its half-recovered ublk device could not be deleted: {e}"));
+                    }
+                } else if parked {
+                    // Out of the map, no handler and not owed: the scan reclaims it (`scan_verdict`).
                     self.ublk_server.lock().await.recover_quiesced_devices_of(name, None).await;
                 }
             }
@@ -5710,8 +5716,15 @@ impl ExportRouter {
             return Ok(());
         }
         #[cfg(all(target_os = "linux", feature = "ublk"))]
-        if transport == "ublk" && self.ublk_server.lock().await.recover_quiesced_devices_of(name, Some(handler)).await > 0 {
-            return Ok(());
+        if transport == "ublk" {
+            let done = self.ublk_server.lock().await.recover_quiesced_devices_of(name, Some(handler)).await;
+            if done.recovered > 0 {
+                return Ok(());
+            }
+            // A new device beside the parked one would not be the disk the guest holds.
+            if let Some((_, why)) = done.parked.first() {
+                return Err(RouterError::Io(std::io::Error::other(format!("its parked device could not be recovered: {why}"))));
+            }
         }
         let _ = handler;
         #[cfg(target_os = "linux")]
@@ -5745,8 +5758,17 @@ impl ExportRouter {
             .collect();
 
         let mut ublk = self.ublk_server.lock().await;
-        ublk.recover_quiesced_devices(|name| handlers.get(name).cloned(), |name| self.withheld.contains_key(name))
-            .await
+        let done = ublk.recover_quiesced_devices(|name| handlers.get(name).cloned(), |name| self.withheld.contains_key(name)).await;
+        drop(ublk);
+        self.withhold_parked(done.parked);
+        done.recovered
+    }
+
+    /// Withhold each export whose parked device a recovery pass could not take: the retry pass tries again, and a detach or a purge ends it.
+    pub(crate) fn withhold_parked(&self, parked: Vec<(String, String)>) {
+        for (name, why) in parked {
+            self.withhold_unreadable(&name, format!("its block device is parked and could not be recovered: {why}"));
+        }
     }
 
     /// Snapshot ublk worker pool capacity and utilization. Forwarded
