@@ -141,5 +141,5 @@ impl World {
 /// Whether an answer says the thing was done.
 #[cfg(test)]
 pub fn done(a: &Answer) -> bool {
-    matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_))
+    matches!(a, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_) | Answer::Dropped(_))
 }

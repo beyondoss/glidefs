@@ -425,6 +425,11 @@ async fn replay(op: Op) -> usize {
                     continue; // no head, an unmarked or not-live one: no such crash state exists
                 }
                 with_mark_cleared(&state).await.unwrap_or_else(|e| panic!("{op:?}: prefix {k}/{n}: {e}"));
+                // The detach that cleared the mark held the head's token, and a token is on disk before its grant is reported
+                // (`WriteCache::install_held_token`): the directory holds it. Without it the directory is one another writer has passed.
+                let tok = heads_at_k.heads().unwrap().read(VOL).await.unwrap().expect("a marked head").head().tok;
+                let held = [((tok >> 64) as u64).to_le_bytes(), (tok as u64).to_le_bytes()].concat();
+                std::fs::write(dir_b.path().join(format!("{VOL}.token")), held).unwrap();
                 std::fs::write(dir_b.path().join(format!("{VOL}.attach")), ahead_id(k).to_le_bytes()).unwrap();
                 ahead += 1;
             } else if let Some(r) = heads_at_k.heads().unwrap().read(VOL).await.unwrap().filter(|r| r.head().mark != 0) {

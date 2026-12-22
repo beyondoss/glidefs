@@ -207,7 +207,7 @@ impl Seen {
         if *answer == Answer::TimedOut {
             self.hit("no answer in time");
         }
-        let ok = matches!(answer, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_));
+        let ok = matches!(answer, Answer::Ok | Answer::Pages(_) | Answer::Snapshot(_) | Answer::Dropped(_));
         if let Some((boot, vol, op, request, token)) = self.calls.remove(&(step, call)) {
             match answer {
                 Answer::Refused { code, .. } if code == "cache_lost" => self.hit("attach answered cache_lost"),

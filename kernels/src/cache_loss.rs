@@ -21,8 +21,22 @@
 //!   assumed), [`lemma_a_delivered_drain_ranks_the_head_down_and_a_fresh_attach_proceeds`] (the end state, under the extra premise of no marking write
 //!   after the clear), [`lemma_a_rollback_lets_a_fresh_attach_proceed`] and [`lemma_an_attach_that_set_its_mark_replays_after_a_restart`].
 //!
+//! **A superseded cache.** The verdict above reads the mark alone, and a head another node attached, drained and detached holds none: a cache this
+//! node kept across that would `Proceed` and serve, then publish, its old map over the other node's writes. [`superseded`] is the decision every
+//! attach over a kept cache takes first: the head is gone or another incarnation, or another node attached since (the head's `holder` is not this
+//! node, and the head does not hold this cache's own mark). A superseded cache is closed and its files removed; its dirty blocks can never be
+//! published.
+//! * [`lemma_another_nodes_attach_supersedes_the_cache`] and [`lemma_a_superseded_cache_stays_superseded`]: another node's attach supersedes, and
+//!   no later write but this node's own seize undoes it.
+//! * [`lemma_the_same_node_is_never_superseded`] (the liveness partner): with no other node's seize (a rollback, a drain's clear, a resize, commits
+//!   and this node's own seizes included) the cache is never superseded.
+//! * [`thm_a_cache_that_holds_its_own_mark_is_never_superseded`]: whatever the holder says.
+//!
 //! Mutation (`scripts/verify-kernels.sh --features mut_x` must go red): `mut_cache_loss_today` is main before this module: the open path reads no
 //! mark (every verdict is `Proceed`) and sets none (`mark_to_set` is `0`, so no `.attach` is written and no head gains a mark).
+//! `mut_attach_keeps_superseded_cache`: no cache is ever superseded (main before [`superseded`]: a kept cache goes on after another node's writes).
+//! `mut_rollback_leaves_cache`, `mut_absent_head_makes_blank`, `mut_create_ignores_what_is_owed`, `mut_reread_not_judged`: see [`superseded`],
+//! [`may_make_head`], [`map_still_current`].
 
 #[cfg_attr(not(verus_only), allow(unused_imports))] // used inside `verus!` only: a build without Verus strips the proofs that name them
 use crate::head_kernel::{self as hk, FreshEvent, Head, OwnedEvent};
@@ -187,6 +201,282 @@ pub fn clear_go_failed_create(quiesced: bool, drained: bool, fenced_out: bool, m
         Some(ClearGo { sealed: () })
     } else {
         None
+    }
+}
+
+/// The node identity a cache directory records (`.node-holder`), which a restart and a `DELETE` judge [`superseded`] by: `Some(id)` is the
+/// identity to write, `None` keeps the file. A caller that names no holder never erases or replaces the recorded one.
+pub fn holder_to_record(kept: u128, caller: Option<u128>) -> (r: Option<u128>)
+    ensures
+        r is Some <==> caller is Some && caller->Some_0 != 0 && caller->Some_0 != kept,
+        r is Some ==> r == caller,
+{
+    match caller {
+        Some(id) => if id != 0 && id != kept {
+            Some(id)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+/// Whether the cache a node kept is no longer this volume's. `head` is a head that was READ: an absent one says nothing about who wrote (a wrong
+/// bucket, prefix or pool reads the same), so it can supersede nothing, and the type leaves no way to ask. `inc` is the incarnation the cache was
+/// opened at (`None`: a reopened directory, which records none), `local` the attach id the directory holds, `me` this node's holder identity
+/// (`None`: not known yet, so the holder says nothing), `held` the composite token the directory holds.
+///
+/// * Another incarnation: purged and created again.
+/// * The head holds this cache's own mark: nobody has attached or rolled back since this cache set it (another writer sets its own over a clear head,
+///   and `attach_go` mints none for it over this one; a rollback clears it).
+/// * Otherwise the head's `holder` is the last node that seized it: another node than this one has attached since, and may have written.
+/// * Or its token is above the one this cache holds: a seize or a rollback this cache never saw. A rollback keeps the holder, so the token is what
+///   says that this node's own cache was given up.
+pub open spec fn superseded_spec(head: Head, inc: Option<u128>, local: Local, me: Option<u128>, held: u128) -> bool {
+    // `mut_attach_keeps_superseded_cache`: main reads none of it. `mut_rollback_leaves_cache`: the token is not read, so a rollback is undone by the
+    // node it rolled back.
+    !cfg!(feature = "mut_attach_keeps_superseded_cache") && ((inc is Some && head.inc != inc->Some_0) || (verdict_spec(head.mark, local) != Verdict::Replay
+        && ((me is Some && head.holder != me->Some_0) || (head.tok > held && !cfg!(feature = "mut_rollback_leaves_cache")))))
+}
+
+pub fn superseded(head: Head, inc: Option<u128>, local: Local, me: Option<u128>, held: u128) -> (b: bool)
+    ensures
+        b == superseded_spec(head, inc, local, me, held),
+{
+    if cfg!(feature = "mut_attach_keeps_superseded_cache") {
+        return false;
+    }
+    let other_incarnation = match inc {
+        Some(i) => head.inc != i,
+        None => false,
+    };
+    let other_node = match me {
+        Some(m) => head.holder != m,
+        None => false,
+    };
+    let passed = head.tok > held && !cfg!(feature = "mut_rollback_leaves_cache");
+    other_incarnation || (!matches!(attach_verdict(head.mark, local), Verdict::Replay) && (other_node || passed))
+}
+
+/// Whether an open that read NO head may make one. `served`: this directory records that it has served an export of the name (`{name}.pool`,
+/// written before the export is served and removed with its files). `explicit_create`: the caller asked for a new volume (`intent=create`), not a
+/// boot, a retry or an attach. `owed`: the blocks recovery would count as unpublished in the directory, `None` when it cannot read them.
+///
+/// No head is what a wrong bucket, prefix or pool reads too, so a directory that has served is left alone, except by an explicit create over one
+/// that owes nothing: it holds no write that exists only here, and a create on any other node makes the same volume. The caller removes the
+/// leftover files before it makes the head.
+pub open spec fn may_make_head_spec(served: bool, explicit_create: bool, owed: Option<u64>) -> bool {
+    // `mut_absent_head_makes_blank`: any open makes one. `mut_create_ignores_what_is_owed`: an explicit create does, whatever is owed.
+    !served || (explicit_create && (owed == Some(0u64) || cfg!(feature = "mut_create_ignores_what_is_owed")))
+        || cfg!(feature = "mut_absent_head_makes_blank")
+}
+
+pub fn may_make_head(served: bool, explicit_create: bool, owed: Option<u64>) -> (b: bool)
+    ensures
+        b == may_make_head_spec(served, explicit_create, owed),
+{
+    let nothing_owed = match owed {
+        Some(n) => n == 0,
+        None => false,
+    };
+    !served || (explicit_create && (nothing_owed || cfg!(feature = "mut_create_ignores_what_is_owed"))) || cfg!(feature = "mut_absent_head_makes_blank")
+}
+
+/// Safety: no head is made over a directory that has served by anything but an explicit create, and by no open at all while the directory owes a
+/// block or cannot be read.
+pub proof fn thm_no_head_is_made_over_a_directory_that_owes(explicit_create: bool, owed: Option<u64>)
+    ensures
+        may_make_head_spec(true, explicit_create, owed) ==> explicit_create && owed == Some(0u64),
+{
+}
+
+/// Liveness (completeness of the validator): a directory that has served nothing (a new volume, or a create that crashed before its head) may, and
+/// an explicit create over one that owes nothing may, whatever the node served before.
+pub proof fn lemma_a_directory_that_owes_nothing_may_make_a_head(served: bool, explicit_create: bool, owed: Option<u64>)
+    ensures
+        may_make_head_spec(false, explicit_create, owed),
+        may_make_head_spec(served, true, Some(0u64)),
+{
+}
+
+/// Whether a head read for a seize still carries the volume the writer's map was read from (`basis`): the same incarnation, no commit, no other
+/// holder, and no token raised. A read made after a lost CAS is judged by this, so no seize is conditioned on a head the map is older than.
+pub open spec fn map_still_current_spec(basis: Head, head: Head) -> bool {
+    // `mut_reread_not_judged`: the re-read is seized over whatever was written since.
+    cfg!(feature = "mut_reread_not_judged") || (head.inc == basis.inc && head.published == basis.published && head.holder == basis.holder
+        && head.tok == basis.tok)
+}
+
+pub fn map_still_current(basis: &Head, head: &Head) -> (b: bool)
+    ensures
+        b == map_still_current_spec(*basis, *head),
+{
+    cfg!(feature = "mut_reread_not_judged") || (head.inc == basis.inc && head.published == basis.published && head.holder == basis.holder
+        && head.tok == basis.tok)
+}
+
+/// Safety: a commit, another node's seize and a rollback each leave a map read before them not current.
+pub proof fn thm_a_write_under_the_map_is_seen(basis: Head, o: OwnedEvent, f: FreshEvent)
+    ensures
+        o is Commit && hk::step_owned_spec(basis, o) is Ok ==> !map_still_current_spec(basis, hk::made_o(basis, o)),
+        f is Seize && f->Seize_holder != basis.holder && hk::step_fresh_spec(basis, f) is Ok ==> !map_still_current_spec(basis, hk::made_f(basis, f)),
+        f is Rollback && hk::step_fresh_spec(basis, f) is Ok ==> !map_still_current_spec(basis, hk::made_f(basis, f)),
+{
+    if o is Commit && hk::step_owned_spec(basis, o) is Ok {
+        hk::thm_head_counters_monotone(basis, o);
+    }
+    if hk::step_fresh_spec(basis, f) is Ok {
+        hk::thm_the_holder_is_the_last_seizers(basis, f);
+        hk::thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(basis, f);
+    }
+}
+
+/// Liveness (completeness of the validator): a head nobody wrote is current.
+pub proof fn lemma_an_unwritten_head_is_current(h: Head)
+    ensures
+        map_still_current_spec(h, h),
+{
+}
+
+/// A cache whose own mark stands in the head of its incarnation is never superseded: it holds the writes the mark stands for.
+pub proof fn thm_a_cache_that_holds_its_own_mark_is_never_superseded(h: Head, id: u128, me: Option<u128>, held: u128)
+    requires
+        id != 0,
+        h.mark == id,
+    ensures
+        !superseded_spec(h, Some(h.inc), Local::Attached(id), me, held),
+{
+}
+
+/// Safety: another node's admitted seize, carrying its own mark (or a clear head's none), supersedes this node's cache. `mark != id`: a directory's
+/// id is its own random draw.
+pub proof fn lemma_another_nodes_attach_supersedes_the_cache(pred: Head, tok: u128, holder: u128, class: hk::Class, mark: u128, id: u128, me: u128, held: u128)
+    requires
+        hk::step_fresh_spec(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark }) is Ok,
+        holder != me,
+        id != 0,
+        mark != id,
+        mark != 0 || pred.mark != id,
+    ensures
+        superseded_spec(hk::made_f(pred, FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark }), Some(pred.inc), Local::Attached(id), Some(me), held),
+{
+    let ev = FreshEvent::Seize { inc: pred.inc, tok, holder, class, mark };
+    hk::thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(pred, ev);
+    hk::thm_a_seize_sets_its_mark(pred, ev);
+    hk::thm_the_holder_is_the_last_seizers(pred, ev);
+}
+
+/// Safety: an admitted rollback supersedes every cache attached before it, on its own node too: it clears the mark and raises the token above every
+/// token a cache held the head at (`held <= pred.tok`), whether or not the node knows its own identity.
+pub proof fn thm_a_rollback_supersedes_every_cache_attached_before_it(pred: Head, id: u128, me: Option<u128>, held: u128)
+    requires
+        hk::step_fresh_spec(pred, FreshEvent::Rollback { inc: pred.inc }) is Ok,
+        id != 0,
+        held <= pred.tok,
+    ensures
+        superseded_spec(hk::made_f(pred, FreshEvent::Rollback { inc: pred.inc }), Some(pred.inc), Local::Attached(id), me, held),
+{
+    let ev = FreshEvent::Rollback { inc: pred.inc };
+    hk::thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(pred, ev);
+    hk::thm_a_rollback_clears_the_mark_and_is_counted(pred, ev);
+}
+
+/// A write that cannot hand the head back to the node `me` whose directory holds `id`: any write but a seize as `me` or one carrying `id`.
+pub open spec fn not_taken_back(ev: TEv, me: u128, id: u128) -> bool {
+    match ev {
+        TEv::Fresh(FreshEvent::Seize { holder, mark, .. }) => holder != me && mark != id,
+        _ => true,
+    }
+}
+
+/// Safety: once superseded, a cache stays superseded through every write of every writer, until its own node seizes again (which the attach only
+/// does after it has closed the cache). So a drain's clear, a rollback or a resize after the other node's attach never makes the old cache good.
+pub proof fn lemma_a_superseded_cache_stays_superseded(h: Head, evs: Seq<TEv>, id: u128, me: u128, held: u128)
+    requires
+        id != 0,
+        superseded_spec(h, None, Local::Attached(id), Some(me), held),
+        forall|j: int| 0 <= j < evs.len() ==> not_taken_back(#[trigger] evs[j], me, id),
+    ensures
+        superseded_spec(run(h, evs), None, Local::Attached(id), Some(me), held),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        assert(not_taken_back(evs[0], me, id));
+        let next = step_or_stay(h, evs[0]);
+        assert(superseded_spec(next, None, Local::Attached(id), Some(me), held)) by {
+            match evs[0] {
+                TEv::Fresh(f) => {
+                    if hk::step_fresh_spec(h, f) is Ok {
+                        hk::thm_the_holder_is_the_last_seizers(h, f);
+                        hk::thm_a_mark_rises_only_at_a_seize(h, f);
+                        hk::thm_head_counters_monotone_fresh(h, f);
+                        if f is Seize {
+                            hk::thm_a_seize_sets_its_mark(h, f);
+                        }
+                    }
+                },
+                TEv::Owned(o) => {
+                    if hk::step_owned_spec(h, o) is Ok {
+                        hk::thm_an_owner_write_keeps_the_holder(h, o);
+                        hk::thm_an_owner_write_keeps_the_mark(h, o);
+                        hk::thm_head_counters_monotone(h, o);
+                    }
+                },
+            }
+        }
+        let rest = evs.skip(1);
+        assert forall|j: int| 0 <= j < rest.len() implies not_taken_back(#[trigger] rest[j], me, id) by {
+            assert(rest[j] == evs[j + 1]);
+        }
+        lemma_a_superseded_cache_stays_superseded(next, rest, id, me, held);
+    }
+}
+
+/// A write that is not another node's seize.
+pub open spec fn not_another_nodes_seize(ev: TEv, me: u128) -> bool {
+    match ev {
+        TEv::Fresh(FreshEvent::Seize { holder, .. }) => holder == me,
+        _ => true,
+    }
+}
+
+/// Liveness (completeness of the validator): a head this node holds, after any writes that leave this writer standing (no rollback, no claim, no
+/// token above the one it holds) with no other node's seize among them (its own re-attaches, a drain's clear, resizes and commits), never
+/// supersedes this node's cache, whatever it holds.
+pub proof fn lemma_the_same_node_is_never_superseded(h: Head, evs: Seq<TEv>, local: Local, me: u128, held: u128)
+    requires
+        h.holder == me,
+        h.tok <= held,
+        forall|j: int| 0 <= j < evs.len() ==> not_another_nodes_seize(#[trigger] evs[j], me) && leaves_the_writer_standing(evs[j], held),
+    ensures
+        !superseded_spec(run(h, evs), Some(h.inc), local, Some(me), held),
+    decreases evs.len(),
+{
+    if evs.len() > 0 {
+        assert(not_another_nodes_seize(evs[0], me) && leaves_the_writer_standing(evs[0], held));
+        let next = step_or_stay(h, evs[0]);
+        assert(next.holder == me && next.inc == h.inc && next.tok <= held) by {
+            match evs[0] {
+                TEv::Fresh(f) => {
+                    if hk::step_fresh_spec(h, f) is Ok {
+                        hk::thm_an_admitted_write_keeps_the_incarnation_and_moves_the_token_by_its_event(h, f);
+                        hk::thm_the_holder_is_the_last_seizers(h, f);
+                    }
+                },
+                TEv::Owned(o) => {
+                    if hk::step_owned_spec(h, o) is Ok {
+                        hk::thm_an_admitted_owner_write_keeps_the_incarnation_and_sets_its_token(h, o);
+                        hk::thm_an_owner_write_keeps_the_holder(h, o);
+                        hk::thm_step_keeps_unowned_fields(h, o);
+                    }
+                },
+            }
+        }
+        let rest = evs.skip(1);
+        assert forall|j: int| 0 <= j < rest.len() implies not_another_nodes_seize(#[trigger] rest[j], me) && leaves_the_writer_standing(rest[j], held) by {
+            assert(rest[j] == evs[j + 1]);
+        }
+        lemma_the_same_node_is_never_superseded(next, rest, local, me, held);
     }
 }
 
