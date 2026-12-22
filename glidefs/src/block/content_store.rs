@@ -3408,8 +3408,8 @@ mod tests {
         assert!(after.len() > keys.len() - 2, "only the manifest and the owner marker went; the tomb arrived");
     }
 
-    /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and `purge_s3_state` reaches nothing else. A
-    /// delete without its gate, an extra step in `purge_s3_state` or a direct store call there turns this red.
+    /// Every deleter a purge reaches passes each key through `purge_gate` before the delete, and the purge reaches nothing else. A delete
+    /// without its gate, or a direct store call in the purge, turns this red.
     #[test]
     fn purge_gate_structure() {
         fn body<'a>(src: &'a str, head: &str) -> &'a str {
@@ -3418,11 +3418,15 @@ mod tests {
             &rest[..rest.find("\n    }\n").unwrap_or_else(|| panic!("no end of {head}"))]
         }
         let router = include_str!("router.rs");
-        let purge = body(router, "async fn purge_s3_state");
+        // The purge's requests are all performed by `purge_step`; `accept_purge` and `finish_purge` only drive it.
+        let purge = body(router, "async fn purge_step");
         for call in [".put_inc_tomb(", ".delete_all_snapshots(", ".delete_own_image_entry("] {
-            assert!(purge.contains(call), "purge_s3_state must call {call}");
+            assert!(purge.contains(call), "purge_step must call {call}");
         }
-        assert!(!purge.contains("object_store") && !purge.contains(".delete(") && !purge.contains("chunk"), "purge_s3_state reaches only the gated deleters");
+        for head in ["async fn purge_step", "async fn accept_purge", "async fn finish_purge", "async fn purge_s3_state"] {
+            let b = body(router, head);
+            assert!(!b.contains("object_store") && !b.contains(".delete(") && !b.contains("chunk"), "{head} reaches only the gated deleters");
+        }
         let store = include_str!("content_store.rs");
         // `delete_all_snapshots` deletes through `delete_purge_target`, which takes the gate's `PurgeTarget` and nothing else: its body is part of the deleter.
         let helper = body(store, "async fn delete_purge_target(");

@@ -940,6 +940,9 @@ pub struct ExportRouter {
     create_gate: parking_lot::Mutex<Option<Arc<LifecycleGate>>>,
     #[cfg(test)]
     purge_gate: parking_lot::Mutex<Option<Arc<LifecycleGate>>>,
+    /// Test hook: holds a purge before it asks the head to accept it.
+    #[cfg(test)]
+    accept_gate: parking_lot::Mutex<Option<Arc<LifecycleGate>>>,
     /// Test seam: a create's PUT stops after its read of the map, before it reads the going-live hold, until released (`after_map_lookup`).
     #[cfg(any(test, feature = "test-utils"))]
     lookup_gate: parking_lot::Mutex<Option<Arc<LookupGate>>>,
@@ -1251,6 +1254,59 @@ async fn run_flush_supervisor(
     .await;
 }
 
+/// A purge between the head's answers: the plan and what it holds.
+struct PurgeRun {
+    claim: Option<crate::head::Claim>,
+    read: Option<crate::head::Read>,
+    held_handle: Option<Arc<crate::head::HeadHandle>>,
+    conditional: bool,
+    plan: glidefs_kernels::purge_plan::Plan,
+    next: glidefs_kernels::purge_plan::Next,
+    rounds: u32,
+    last_err: Option<RouterError>,
+    /// The ETag of the image entry the plan read (`ReadImage`): the version its conditional delete names.
+    image_etag: Option<String>,
+    /// That delete found another version (a promote's entry), so the plan reads the entry again; the head's claim and read stand.
+    image_raced: bool,
+}
+
+/// A purge the head has accepted: what the discard of the local files takes. Only [`ExportRouter::purge_releasing`] makes one, from
+/// [`ExportRouter::accept_purge`]'s answer.
+struct Discard {
+    go: glidefs_kernels::purge_plan::Accepted,
+    run: PurgeRun,
+    pool: String,
+    cs: Arc<ContentStore>,
+    hold: PurgeHold,
+}
+
+/// The name held for a purge from before the head is asked: it reads `Closing` (no create, attach or detach of it starts) while the export, if
+/// any, stays in the map and served. Dropped unused (the head refused, or the request was cancelled) it puts back what was there.
+struct PurgeHold {
+    detaching: Arc<parking_lot::Mutex<std::collections::HashMap<String, Detaching>>>,
+    name: String,
+    before: Option<Detaching>,
+    held: bool,
+}
+
+impl PurgeHold {
+    fn restore(&mut self, map: &mut std::collections::HashMap<String, Detaching>) {
+        if std::mem::take(&mut self.held) {
+            match self.before.take() {
+                Some(d) => map.insert(self.name.clone(), d),
+                None => map.remove(&self.name),
+            };
+        }
+    }
+}
+
+impl Drop for PurgeHold {
+    fn drop(&mut self) {
+        let map = Arc::clone(&self.detaching);
+        self.restore(&mut map.lock());
+    }
+}
+
 fn promote_gave_up(name: &str, sequence: u64, base_name: &str, why: &str) -> RouterError {
     RouterError::Manifest(format!("promote of snapshot {sequence} of '{name}' to '{base_name}' gave up: {why}"))
 }
@@ -1390,6 +1446,8 @@ impl ExportRouter {
             create_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
             purge_gate: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            accept_gate: parking_lot::Mutex::new(None),
             #[cfg(any(test, feature = "test-utils"))]
             lookup_gate: parking_lot::Mutex::new(None),
             #[cfg(test)]
@@ -2230,13 +2288,21 @@ impl ExportRouter {
     }
 
     /// Purge an export's durable S3 state: manifest, snapshot manifests, snapshot
-    /// index entries, its own image-index entry, and last the export definition. The definition is the
-    /// retry handle: a purge that fails part-way leaves it in place, so the
-    /// next purge finds the volume and runs every step again. `pool` is the export's pool (`cs` is rooted at it).
+    /// index entries, its own image-index entry, and last the head (the definition is in it). A claimed head is the
+    /// retry handle: a purge that fails part-way leaves it `Purging`, so the next purge finds the volume and runs every
+    /// step again. `pool` is the export's pool (`cs` is rooted at it).
     async fn purge_s3_state(&self, name: &str, pool: &str, cs: &ContentStore) -> Result<(), RouterError> {
+        let (run, _) = self.accept_purge(name, pool, cs).await?;
+        self.finish_purge(name, pool, cs, run).await
+    }
+
+    /// The first half of a purge: the plan runs until the head has accepted it (`purge_plan::accepted`: the claim landed, the head with nothing to
+    /// clean is deleted, or no head of this incarnation stands). Nothing local is touched here, so a purge the head refuses, or whose write gets no
+    /// answer, leaves the export as it was. The `Accepted` is the only way into the discard of the volume's local files ([`Self::purge_swept`]).
+    async fn accept_purge(&self, name: &str, pool: &str, cs: &ContentStore) -> Result<(PurgeRun, glidefs_kernels::purge_plan::Accepted), RouterError> {
         #[cfg(test)]
         {
-            let gate = self.purge_gate.lock().take();
+            let gate = self.accept_gate.lock().take();
             if let Some(g) = gate {
                 g.reached.notify_one();
                 g.release.notified().await;
@@ -2246,17 +2312,17 @@ impl ExportRouter {
         // purge (`cut_hw == 0`, not indexed) is one conditional DELETE of the head at the version read: no claim, no LIST, no image GET. A slow one
         // (the head names cuts or an image) goes claim -> incarnation tomb -> LIST+delete `ix/{vol}/{inc}/` -> LIST+delete `so/{h}/{vol}/{inc}/` ->
         // image entry -> head, LAST. A purge deletes no snapshot object and no pack: the collector is the only deleter of either (D13).
-        use glidefs_kernels::purge_plan::{HeadRead, ImageEntry as PlanImage, Next as P, Obs, PURGING, Req, admit_from, step, Source};
+        use glidefs_kernels::purge_plan::{HeadRead, PURGING, Req, accepted, admit_from, Source};
         let heads = cs.heads()?;
         let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
         // What admission already read: a conditional purge's own read (`expect_ver`: deleted on, never re-read), the fast read of an unconditional
         // one, or the claim a purge made before it ran.
         // `mut_expect_path_rereads`: the purge forgets the read admission made and reads the head again.
         let clean = self.purge_clean_reads.lock().remove(name).filter(|_| !cfg!(feature = "mut_expect_path_rereads"));
-        let mut claim = self.purge_claims.lock().remove(name);
+        let claim = self.purge_claims.lock().remove(name);
         let purge_inc = self.purge_incs.lock().remove(name);
         // The handle the gate admitted this purge on (`held_purge`): its version is the purge's read.
-        let mut held_handle = self.purge_held.lock().remove(name);
+        let held_handle = self.purge_held.lock().remove(name);
         let conditional = clean.as_ref().is_some_and(|(_, c)| *c) && !cfg!(feature = "mut_expect_path_rereads");
         let mut read: Option<crate::head::Read> = clean.map(|(r, _)| r);
         let held_head = match (&held_handle, &read, &claim) {
@@ -2274,163 +2340,185 @@ impl ExportRouter {
                 read.as_ref().map(|r| to_read(r.head()))
             }
         };
-        // The incarnation this purge destroys: the one the caller named, else the head's (an owed sweep).
-        let Some(inc) = purge_inc.or(first.map(|h| h.inc)) else { return Ok(()) };
+        // The incarnation this purge destroys: the one the caller named, else the head's (an owed sweep). With neither there is no head to ask.
+        let inc = purge_inc.or(first.map(|h| h.inc));
         let token = first.map_or(0, |h| h.tok);
-        let req = Req { inc, token };
+        let req = Req { inc: inc.unwrap_or(0), token };
         // The head admission already holds (the clean read or the claim) or has just read is the plan's first input: `admit_from`, no `ReadHead`.
         let held = clean_or_claim;
-        let admitted = admit_from(req, if held { Source::Held(first.expect("held implies a head")) } else { Source::Read(first) });
-        let mut plan = admitted.0;
-        let mut pending = Some(admitted);
-        let mut obs = Obs::Ok;
-        let mut rounds = 0u32;
-        let mut last_err: Option<RouterError> = None;
-        // The ETag of the image entry the plan read (`ReadImage`): the version its conditional delete names. `image_raced`: that delete found another
-        // version (a promote's entry), so the plan reads the entry again; the head's claim and read stand.
-        let mut image_etag: Option<String> = None;
-        let mut image_raced = false;
+        let admitted = match inc {
+            Some(_) => admit_from(req, if held { Source::Held(first.expect("held implies a head")) } else { Source::Read(first) }),
+            None => admit_from(req, Source::Read(None)),
+        };
+        let mut run = PurgeRun { claim, read, held_handle, conditional, plan: admitted.0, next: admitted.1, rounds: 0, last_err: None, image_etag: None, image_raced: false };
         loop {
-            let (p, next) = pending.take().unwrap_or_else(|| step(plan, obs));
-            plan = p;
-            obs = match next {
-                P::ReadHead => {
-                    read = heads.read(name).await.map_err(map_err)?;
-                    Obs::Head(read.as_ref().map(|r| to_read(r.head())))
-                }
-                P::Claim { inc, ver } => match &read {
-                    Some(r) if r.head().ver == ver && r.head().inc == inc => match heads.claim_at(name, read.take().expect("matched Some")).await {
-                        Ok(c) => {
-                            let v = c.head().ver;
-                            claim = Some(c);
-                            Obs::Applied(v)
-                        }
-                        // Not `Live` (a create that never went live), or the head moved under the claim: decide again on a fresh read.
-                        Err(crate::head::Error::NotFound | crate::head::Error::Refused(_) | crate::head::Error::Raced) => Obs::Moved,
-                        Err(e) => {
-                            last_err = Some(map_err(e));
-                            Obs::Err
-                        }
-                    },
-                    _ => Obs::Moved,
+            if let Some(go) = accepted(&run.next) {
+                return Ok((run, go));
+            }
+            self.purge_step(name, pool, cs, &mut run).await?;
+        }
+    }
+
+    /// The second half: what is left in the store after the head accepted the purge.
+    async fn finish_purge(&self, name: &str, pool: &str, cs: &ContentStore, mut run: PurgeRun) -> Result<(), RouterError> {
+        #[cfg(test)]
+        {
+            let gate = self.purge_gate.lock().take();
+            if let Some(g) = gate {
+                g.reached.notify_one();
+                g.release.notified().await;
+            }
+        }
+        while !self.purge_step(name, pool, cs, &mut run).await? {}
+        Ok(())
+    }
+
+    /// Perform the plan's next request and step the plan with its reply. `true`: the purge is done.
+    async fn purge_step(&self, name: &str, pool: &str, cs: &ContentStore, run: &mut PurgeRun) -> Result<bool, RouterError> {
+        use glidefs_kernels::purge_plan::{HeadRead, ImageEntry as PlanImage, Next as P, Obs, step};
+        let heads = cs.heads()?;
+        let map_err = |e: crate::head::Error| RouterError::ContentStore(e.into());
+        let to_read = |h: &crate::head::KernelHead| HeadRead { inc: h.inc, tok: h.tok, ver: h.ver, cut_hw: h.cut_hw, indexed: h.indexed };
+        let PurgeRun { claim, read, held_handle, conditional, plan, next, rounds, last_err, image_etag, image_raced } = run;
+        let conditional = *conditional;
+    let obs = match *next {
+            P::ReadHead => {
+                *read = heads.read(name).await.map_err(map_err)?;
+                Obs::Head(read.as_ref().map(|r| to_read(r.head())))
+            }
+            P::Claim { inc, ver } => match &*read {
+                Some(r) if r.head().ver == ver && r.head().inc == inc => match heads.claim_at(name, read.take().expect("matched Some")).await {
+                    Ok(c) => {
+                        let v = c.head().ver;
+                        *claim = Some(c);
+                        Obs::Applied(v)
+                    }
+                    // Not `Live` (a create that never went live), or the head moved under the claim: decide again on a fresh read.
+                    Err(crate::head::Error::NotFound | crate::head::Error::Refused(_) | crate::head::Error::Raced) => Obs::Moved,
+                    Err(e) => {
+                        *last_err = Some(map_err(e));
+                        Obs::Err
+                    }
                 },
-                // The model's range delete of the index: no decision returns it (a mutant's), and no performer does it.
-                P::DeleteIxRange { .. } => {
-                    last_err = Some(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                _ => Obs::Moved,
+            },
+            // The model's range delete of the index: no decision returns it (a mutant's), and no performer does it.
+            P::DeleteIxRange { .. } => {
+                *last_err = Some(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                Obs::Err
+            }
+            P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc, None).await {
+                Ok(()) => Obs::Ok,
+                Err(e) => {
+                    *last_err = Some(RouterError::ContentStore(e));
                     Obs::Err
                 }
-                P::PutIncTomb { inc } => match cs.put_inc_tomb(name, inc, None).await {
-                    Ok(()) => Obs::Ok,
-                    Err(e) => {
-                        last_err = Some(RouterError::ContentStore(e));
-                        Obs::Err
+            },
+            P::DeleteIx { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.index_entries_prefix(&self.db_path, name, inc)).await {
+                Ok(()) => Obs::Ok,
+                Err(e) => {
+                    *last_err = Some(RouterError::ContentStore(e));
+                    Obs::Err
+                }
+            },
+            P::DeleteSo { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.owner_markers_prefix(name, inc)).await {
+                Ok(()) => Obs::Ok,
+                Err(e) => {
+                    *last_err = Some(RouterError::ContentStore(e));
+                    Obs::Err
+                }
+            },
+            P::ReadImage => match self.load_image_entry_versioned(name).await {
+                Ok(None) => Obs::Image(None),
+                Ok(Some((e, etag))) => {
+                    *image_etag = etag;
+                    let ours = glidefs_kernels::purge_gate::image_entry_goes(e.pool.as_bytes(), e.manifest.as_bytes(), pool.as_bytes(), name.as_bytes());
+                    Obs::Image(Some(PlanImage { names: ours.then_some(plan.req.inc), tag: 0 }))
+                }
+                Err(e) => {
+                    *last_err = Some(e);
+                    Obs::Err
+                }
+            },
+            // The plan read the entry (`ReadImage`) and names it ours: delete it at the version read, no second GET.
+            P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, image_etag.as_deref()).await {
+                Ok(true) => Obs::Ok,
+                // Another version stands (a promote registered one since the read): left, and the plan reads it again.
+                Ok(false) => {
+                    *image_raced = true;
+                    Obs::Moved
+                }
+                Err(e) => {
+                    *last_err = Some(e);
+                    Obs::Err
+                }
+            },
+            P::DeleteHead { inc, ver } => {
+                let deleted = match (&*claim, &*read) {
+                    (Some(c), _) if c.head().ver == ver => heads.delete_claimed(c, inc, 0).await,
+                    (None, Some(r)) if r.head().ver == ver && r.head().life != crate::head::HeadLife::Purging => {
+                        heads.delete_clean_at(name, r, inc, r.head().tok).await
                     }
-                },
-                P::DeleteIx { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.index_entries_prefix(&self.db_path, name, inc)).await {
-                    Ok(()) => Obs::Ok,
-                    Err(e) => {
-                        last_err = Some(RouterError::ContentStore(e));
-                        Obs::Err
-                    }
-                },
-                P::DeleteSo { inc } => match cs.delete_all_snapshots(&self.db_path, &cs.owner_markers_prefix(name, inc)).await {
-                    Ok(()) => Obs::Ok,
-                    Err(e) => {
-                        last_err = Some(RouterError::ContentStore(e));
-                        Obs::Err
-                    }
-                },
-                P::ReadImage => match self.load_image_entry_versioned(name).await {
-                    Ok(None) => Obs::Image(None),
-                    Ok(Some((e, etag))) => {
-                        image_etag = etag;
-                        let ours = glidefs_kernels::purge_gate::image_entry_goes(e.pool.as_bytes(), e.manifest.as_bytes(), pool.as_bytes(), name.as_bytes());
-                        Obs::Image(Some(PlanImage { names: ours.then_some(inc), tag: 0 }))
-                    }
-                    Err(e) => {
-                        last_err = Some(e);
-                        Obs::Err
-                    }
-                },
-                // The plan read the entry (`ReadImage`) and names it ours: delete it at the version read, no second GET.
-                P::DeleteImageIf { .. } => match self.delete_own_image_entry(name, image_etag.as_deref()).await {
+                    // The head this process holds, admitted by `held_purge`: deleted on its version, no GET (`delete_held`).
+                    (None, None) if held_handle.is_some() => held_handle.as_ref().expect("checked").delete_held(inc, ver).await,
+                    // A head a crashed purge left `Purging`: its claim is adopted for the delete that ends the purge.
+                    (None, _) => match heads.resume_claim(name, inc, None).await {
+                        Ok(Some(c)) => {
+                            let v = c.head().ver;
+                            let d = if v == ver { heads.delete_claimed(&c, inc, 0).await } else { Ok(false) };
+                            *claim = Some(c);
+                            d
+                        }
+                        Ok(None) => Ok(false),
+                        Err(e) => Err(e),
+                    },
+                    _ => Ok(false),
+                };
+                match deleted {
                     Ok(true) => Obs::Ok,
-                    // Another version stands (a promote registered one since the read): left, and the plan reads it again.
-                    Ok(false) => {
-                        image_raced = true;
+                    Ok(false) | Err(crate::head::Error::Refused(_)) => {
+                        // A conditional purge decided on the caller's read: a head that moved is a stale read, nothing was written.
+                        if conditional {
+                            return Err(RouterError::ExpectMismatch(name.to_string()));
+                        }
+                        *claim = None;
                         Obs::Moved
                     }
+                    Err(crate::head::Error::NotFound) => Obs::Ok,
                     Err(e) => {
-                        last_err = Some(e);
+                        *last_err = Some(map_err(e));
                         Obs::Err
                     }
-                },
-                P::DeleteHead { inc, ver } => {
-                    let deleted = match (&claim, &read) {
-                        (Some(c), _) if c.head().ver == ver => heads.delete_claimed(c, inc, 0).await,
-                        (None, Some(r)) if r.head().ver == ver && r.head().life != crate::head::HeadLife::Purging => {
-                            heads.delete_clean_at(name, r, inc, r.head().tok).await
-                        }
-                        // The head this process holds, admitted by `held_purge`: deleted on its version, no GET (`delete_held`).
-                        (None, None) if held_handle.is_some() => held_handle.as_ref().expect("checked").delete_held(inc, ver).await,
-                        // A head a crashed purge left `Purging`: its claim is adopted for the delete that ends the purge.
-                        (None, _) => match heads.resume_claim(name, inc, None).await {
-                            Ok(Some(c)) => {
-                                let v = c.head().ver;
-                                let d = if v == ver { heads.delete_claimed(&c, inc, 0).await } else { Ok(false) };
-                                claim = Some(c);
-                                d
-                            }
-                            Ok(None) => Ok(false),
-                            Err(e) => Err(e),
-                        },
-                        _ => Ok(false),
-                    };
-                    match deleted {
-                        Ok(true) => Obs::Ok,
-                        Ok(false) | Err(crate::head::Error::Refused(_)) => {
-                            // A conditional purge decided on the caller's read: a head that moved is a stale read, nothing was written.
-                            if conditional {
-                                return Err(RouterError::ExpectMismatch(name.to_string()));
-                            }
-                            claim = None;
-                            Obs::Moved
-                        }
-                        Err(crate::head::Error::NotFound) => Obs::Ok,
-                        Err(e) => {
-                            last_err = Some(map_err(e));
-                            Obs::Err
-                        }
-                    }
                 }
-                // The head is gone, and it was the volume's only record (T4.1): nothing follows it. Nothing writes `index/images/{volume}` any more (a
-                // tag writes no entry, P6a-1; a promote writes the BASE's entry under the base's own name, which `image_entry_goes` never deletes), so
-                // there is no entry to sweep: no GET for one (DESIGN-v5.1 s8: the fast purge is the DELETE-if alone).
-                P::Done | P::AlreadyGone => return Ok(()),
-                P::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: "purge", generation: 0, lease_revision: 0 }),
-                P::Failed => {
-                    // The plan restarts at admission; a failed attempt is loud and bounded (the retry is the caller's).
-                    rounds += 1;
-                    let e = last_err.take().unwrap_or_else(|| RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
-                    warn!(export = %name, round = rounds, error = %e, "purge attempt failed");
-                    return Err(e);
-                }
-            };
-            // A version that keeps moving is bounded: the caller retries the purge.
-            if matches!(obs, Obs::Moved) {
-                rounds += 1;
-                if rounds > 8 {
-                    return Err(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
-                }
-                if !std::mem::take(&mut image_raced) {
-                    claim = None;
-                    read = None;
-                    held_handle = None;
-                }
-                obs = Obs::Moved;
             }
-            // A `Moved` the plan answers with `ReadHead`; the next iteration performs it.
+            // The head is gone, and it was the volume's only record (T4.1): nothing follows it. Nothing writes `index/images/{volume}` any more (a
+            // tag writes no entry, P6a-1; a promote writes the BASE's entry under the base's own name, which `image_entry_goes` never deletes), so
+            // there is no entry to sweep: no GET for one (DESIGN-v5.1 s8: the fast purge is the DELETE-if alone).
+            P::Done | P::AlreadyGone => return Ok(true),
+            P::Stale => return Err(RouterError::Fenced { name: name.to_string(), op: "purge", generation: 0, lease_revision: 0 }),
+            P::Failed => {
+                // The plan restarts at admission; a failed attempt is loud and bounded (the retry is the caller's).
+                *rounds += 1;
+                let e = last_err.take().unwrap_or_else(|| RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+                warn!(export = %name, round = *rounds, error = %e, "purge attempt failed");
+                return Err(e);
+            }
+        };
+        // A version that keeps moving is bounded: the caller retries the purge.
+        if matches!(obs, Obs::Moved) {
+            *rounds += 1;
+            if *rounds > 8 {
+                return Err(RouterError::HolderUnreadable { name: name.to_string(), op: "purge" });
+            }
+            if !std::mem::take(image_raced) {
+                *claim = None;
+                *read = None;
+                *held_handle = None;
+            }
         }
+        // A `Moved` the plan answers with `ReadHead`; the next step performs it.
+        (*plan, *next) = step(*plan, obs);
+        Ok(false)
     }
 
     /// Wait, at most [`RESTAMP_WAIT`] for all of them together, for the restamps owed by `name` (`None`: every export). Past it the exports serve
@@ -2537,7 +2625,7 @@ impl ExportRouter {
             self.withheld.insert(name.to_string(), Withheld { message, ..w.clone() });
         };
         if self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Stranded
-            && let Err(e) = self.remove_export(name, false, None).await
+            && let Err(e) = self.remove_export(name, None).await
         {
             return keep(e.to_string());
         }
@@ -6089,9 +6177,32 @@ impl ExportRouter {
     /// Claim the export for a detach or a purge, atomically with the decision (`detach_handoff::entry`): the name is `Closing` from here until the
     /// teardown task records its outcome, so no other request sees it absent in between.
     fn claim_export(&self, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
-        use glidefs_kernels::detach_handoff::{Act, hold};
+        self.claim_in(&mut self.detaching.lock(), op, name)
+    }
+
+    /// Hold `name` for a purge before anything is asked or changed, or refuse it (`detach_handoff::claim_action`).
+    fn hold_for_purge(&self, name: &str) -> Result<PurgeHold, RouterError> {
+        use glidefs_kernels::detach_handoff::{Act, Op, claim_action};
         let mut held = self.detaching.lock();
         let loc = self.loc_in(&held, name);
+        let in_use = matches!(held.get(name), Some(Detaching::Stranded(s)) if Arc::strong_count(&s.cache) > 1);
+        if claim_action(Op::Purge, loc, in_use) == Act::Refuse {
+            return Err(RouterError::Detaching(name.to_string()));
+        }
+        let before = held.insert(name.to_string(), Detaching::Closing);
+        Ok(PurgeHold { detaching: Arc::clone(&self.detaching), name: name.to_string(), before, held: true })
+    }
+
+    /// [`Self::claim_export`] of a name a purge holds, as one step: nothing comes between the hold and the claim.
+    fn claim_held(&self, mut purge: PurgeHold) -> Claim {
+        let mut held = self.detaching.lock();
+        purge.restore(&mut held);
+        self.claim_in(&mut held, glidefs_kernels::detach_handoff::Op::Purge, &purge.name)
+    }
+
+    fn claim_in(&self, held: &mut std::collections::HashMap<String, Detaching>, op: glidefs_kernels::detach_handoff::Op, name: &str) -> Claim {
+        use glidefs_kernels::detach_handoff::{Act, hold};
+        let loc = self.loc_in(held, name);
         let in_use = matches!(held.get(name), Some(Detaching::Stranded(s)) if Arc::strong_count(&s.cache) > 1);
         let act = glidefs_kernels::detach_handoff::claim_action(op, loc, in_use);
         match act {
@@ -6306,7 +6417,7 @@ impl ExportRouter {
         // A cache known to be unable to save its block map is detached from the start: the drain runs while the export is served, and one that
         // cannot finish leaves it so. A sync that fails later is caught where the cache would be consumed (`close_export`).
         if self.exports.get(name).is_some_and(|e| reopen_close(e.value().cache.local_sync_failed(), true) == Reopen::Keep) {
-            return self.remove_export(name, false, None).await.map(|_| ());
+            return self.remove_export(name, None).await.map(|_| ());
         }
         #[cfg(target_os = "linux")]
         {
@@ -6326,7 +6437,7 @@ impl ExportRouter {
             // A cache that was kept is finished as a detach: drained, then its files removed. A failure keeps it, and the request repeated
             // finishes it.
             if self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Stranded {
-                return self.remove_export(name, false, None).await.map(|_| ());
+                return self.remove_export(name, None).await.map(|_| ());
             }
             return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining: owed, iterations: 0 });
         }
@@ -6338,7 +6449,7 @@ impl ExportRouter {
         if !self.withheld.contains_key(name) || self.loc_of(name) != glidefs_kernels::detach_handoff::Loc::Stranded {
             return Ok(());
         }
-        self.remove_export(name, false, None).await.map(|_| ())
+        self.remove_export(name, None).await.map(|_| ())
     }
 
     /// Whether a resize holds `name` now.
@@ -6830,18 +6941,23 @@ impl ExportRouter {
         Ok(())
     }
 
-    /// An absent map entry does not imply the previous cache is gone.
-    /// Before unlinking anything exclude other processes, other routers,
-    /// and held references from a teardown that has timed out.
-    fn remove_local_data(&self, name: &str) -> Result<WalPurge, RouterError> {
+    /// Exclude other processes and held caches from `name`'s local files, or say they are held.
+    fn lock_local(&self, name: &str) -> Result<WalPurge, RouterError> {
         let wal_path = self.cache_dir.join(format!("{name}.wal"));
-        let guard = WalPurge::acquire(wal_path.clone()).map_err(|error| {
+        WalPurge::acquire(wal_path.clone()).map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
                 RouterError::Cache(CacheError::Locked(wal_path))
             } else {
                 RouterError::Io(error)
             }
-        })?;
+        })
+    }
+
+    /// An absent map entry does not imply the previous cache is gone.
+    /// Before unlinking anything exclude other processes, other routers,
+    /// and held references from a teardown that has timed out.
+    fn remove_local_data(&self, name: &str) -> Result<WalPurge, RouterError> {
+        let guard = self.lock_local(name)?;
         let mut failed = 0u64;
         let mut first: Option<std::io::Error> = None;
         // Every candidate passes `local_files::own_file`: the export's own files by name, and the directory's entries that are its checkpoint
@@ -6922,7 +7038,7 @@ impl ExportRouter {
             self.drop_withheld(name).await?;
             0
         } else {
-            self.remove_export(name, false, None).await?
+            self.remove_export(name, None).await?
         };
         self.forget(name).await;
         Ok(dropped)
@@ -6990,6 +7106,13 @@ impl ExportRouter {
     /// [`Self::purge_export_at`], returning the unpublished blocks its local files held, which went with them.
     pub(crate) async fn purge_releasing(&self, name: &str, pool: &str, generation: u64, lease_revision: u64, expect: Option<(u64, u128)>, inc: Option<u128>) -> Result<u64, RouterError> {
         validate_export_name(name)?;
+        // Every refusal comes before anything is asked of the head or changed here.
+        self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Purge)?;
+        let hold = self.hold_for_purge(name)?;
+        // Files with no export and no stranded cache here: another process that holds them refuses the purge now, not after the head accepted it.
+        if hold.before.is_none() && !self.exports.contains_key(name) && self.cache_dir.join(format!("{name}.wal")).exists() {
+            drop(self.lock_local(name)?);
+        }
         // An export attached here holds its head's version: a clean one is deleted on it, with no GET of the head (DESIGN-v5.1 s8).
         let held = if expect.is_none() { self.held_purge(name, generation, lease_revision).await } else { None };
         match held {
@@ -7004,7 +7127,20 @@ impl ExportRouter {
             self.purge_incs.lock().insert(name.to_string(), i);
         }
         use glidefs_kernels::object_owner::Owed;
-        let purged = self.remove_export(name, true, Some(pool)).await;
+        // The export's own store and pool where one is served; else the caller's pool, never one found by name (T4.12).
+        let (cs, pool_of_files) = match self.exports.get(name).map(|e| (Arc::clone(&e.value().content_store), e.value().pool.clone())) {
+            Some(own) => own,
+            None => (self.content_store_for_prefix(pool), pool.to_string()),
+        };
+        // The head accepts before anything local is discarded: until it has, the export is served and its files stand.
+        let mut accepted = false;
+        let purged = match self.accept_purge(name, &pool_of_files, &cs).await {
+            Ok((run, go)) => {
+                accepted = true;
+                self.remove_export(name, Some(Discard { go, run, pool: pool_of_files, cs, hold })).await
+            }
+            Err(e) => Err(e),
+        };
         if purged.is_ok() {
             self.forget(name).await;
         }
@@ -7014,7 +7150,9 @@ impl ExportRouter {
         match &purged {
             Ok(_) => self.retire_owed(&c, glidefs_kernels::object_owner::owed_fate(Owed::Settled)),
             // The purge began and the store would not finish it: owed, so a later pass finishes it if the caller does not.
-            Err(e @ (RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
+            // Past the head's answer every failure is owed: the volume is gone or going, and its files are still here. Before it, a store that
+            // gave no answer is owed for a name nothing serves; a served export is as it was, and its caller repeats the purge.
+            Err(e) if accepted || (!self.exports.contains_key(name) && matches!(e, RouterError::ContentStore(_) | RouterError::ObjectStore(_) | RouterError::Io(_))) => {
                 let kind = Self::purge_error_kind(e);
                 let attempt = self.owed.lock().get(&c.key()).map_or(1, |o| o.attempts + 2);
                 *self.owed_purge_kinds.lock().entry(kind).or_default() += 1;
@@ -7029,23 +7167,22 @@ impl ExportRouter {
 
     /// Remove an export.
     ///
-    /// If `purge` is true, also delete the local cache files.
+    /// With a [`Discard`] (the head has accepted a purge) the local cache files go too; without one this is a detach.
     /// Properly transitions the cache through Draining state.
     ///
-    /// **Idempotent**: If export doesn't exist, returns Ok(()) without error. `pool` is the caller's pool for a purge of a name with no export
-    /// here (T4.12): the sweep never looks a pool up by name.
-    async fn remove_export(&self, name: &str, purge: bool, pool: Option<&str>) -> Result<u64, RouterError> {
+    /// **Idempotent**: If export doesn't exist, returns Ok(()) without error.
+    async fn remove_export(&self, name: &str, discard: Option<Discard>) -> Result<u64, RouterError> {
         use glidefs_kernels::detach_handoff::Op;
         validate_export_name(name)?;
-        self.admit_lifecycle(
-            name,
-            if purge { glidefs_kernels::export_lifecycle::LifeOp::Purge } else { glidefs_kernels::export_lifecycle::LifeOp::Detach },
-        )?;
-        // A request the name's state refuses (`detach_handoff::entry`: a teardown, a stranded cache, a create or a purge's sweep holds it) is refused
-        // before anything is drained or torn down: a refused request changes nothing. `claim_export` below decides again, atomically, for the
-        // request that passes.
-        if glidefs_kernels::detach_handoff::entry(if purge { Op::Purge } else { Op::Detach }, self.loc_of(name)) == glidefs_kernels::detach_handoff::Act::Refuse {
-            return Err(RouterError::Detaching(name.to_string()));
+        let purge = discard.is_some();
+        // A purge was refused or held before the head was asked (`hold_for_purge`). A detach the name's state refuses (`detach_handoff::entry`: a
+        // teardown, a stranded cache, a create or a purge's sweep holds it) is refused before anything is drained or torn down: a refused request
+        // changes nothing. `claim_export` below decides again, atomically, for the request that passes.
+        if !purge {
+            self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Detach)?;
+            if glidefs_kernels::detach_handoff::entry(Op::Detach, self.loc_of(name)) == glidefs_kernels::detach_handoff::Act::Refuse {
+                return Err(RouterError::Detaching(name.to_string()));
+            }
         }
         // A detach drains BEFORE the export leaves the map: a drain that cannot finish (the store is down, the manifest cannot be published)
         // is an error the caller retries against the same export, whose dirty blocks and cache are still here. Removing first would make the
@@ -7124,26 +7261,26 @@ impl ExportRouter {
         let op = if purge { Op::Purge } else { Op::Detach };
         // A purge discards: what the export had not published goes with its files, and is said.
         let mut dropped = 0;
-        let (snapshot_cs, sweep_held, handle) = match self.claim_export(op, name) {
+        let (discard, claim) = match discard {
+            Some(Discard { go, run, pool, cs, hold }) => (Some((go, run, pool, cs)), self.claim_held(hold)),
+            None => (None, self.claim_export(op, name)),
+        };
+        let (sweep_held, handle) = match claim {
             Claim::Done => {
                 info!("Export '{}' doesn't exist, nothing to remove", name);
                 return Ok(0);
             }
             Claim::Refused => return Err(RouterError::Detaching(name.to_string())),
             Claim::Absent(held) => {
-                if purge {
-                    // A purge always names its pool (`purge_export_at`); a detach has nothing to sweep.
-                    let pool = pool.ok_or_else(|| RouterError::Manifest(format!("a purge of '{name}' names no pool")))?;
+                if let Some((go, run, pool, cs)) = discard {
                     // The mark keeps the name `Closing` through the sweep; a purge the claim did not hold has no go-ahead to sweep: refused, loud.
                     let (_mark, sweep) = held.ok_or_else(|| RouterError::Detaching(name.to_string()))?;
-                    return self.purge_absent_export(name, pool, &sweep).await;
+                    return self.purge_absent_export(name, &pool, &cs, &sweep, go, run).await;
                 }
                 return Ok(0);
             }
             Claim::Live(state, sweep_held) => {
                 info!("Removing export '{}'...", name);
-                // Retain a handle to the content store for snapshot cleanup after teardown.
-                let snapshot_cs = if purge { Some((Arc::clone(&state.content_store), state.pool.clone())) } else { None };
                 if purge {
                     dropped = state.cache.dirty_block_count() + state.cache.syncing_block_count();
                 }
@@ -7155,7 +7292,7 @@ impl ExportRouter {
                     let t = Self::teardown_export(&task_name, *state, if purge { CloseFor::Discard } else { CloseFor::Detach }, purge, pre_drained, true).await;
                     mark.finish(t)
                 });
-                (snapshot_cs, sweep_held, handle)
+                (sweep_held, handle)
             }
             Claim::Strand(strand) => {
                 info!("Resuming the detach of export '{}'...", name);
@@ -7165,7 +7302,7 @@ impl ExportRouter {
                     let t = Self::close_export(&task_name, None, strand, CloseFor::Detach, false, true).await;
                     mark.finish(t)
                 });
-                (None, None, handle)
+                (None, handle)
             }
         };
         let (remaining, _held) = handle
@@ -7194,9 +7331,9 @@ impl ExportRouter {
             };
         }
 
-        if let Some((cs, pool)) = snapshot_cs {
+        if let Some((go, run, pool, cs)) = discard {
             let sweep = sweep_held.ok_or_else(|| RouterError::Detaching(name.to_string()))?;
-            self.purge_swept(name, &pool, &cs, &sweep).await?;
+            self.purge_swept(name, &pool, &cs, &sweep, go, run).await?;
             info!("Purged cache files for export '{}'", name);
         }
         info!("Export '{}' removed", name);
@@ -7206,7 +7343,7 @@ impl ExportRouter {
     /// A purge of a name with no export in this process: clean its local files and sweep its store state. The caller named the pool: that pool's
     /// state is swept, with no pool looked up by name (T4.12). A pool with no head is swept for the volume's snapshots, index entries and manifests
     /// a crashed purge or create left (every step is idempotent), and the index entries are keyed by name alone, so they go too.
-    async fn purge_absent_export(&self, name: &str, pool: &str, sweep: &glidefs_kernels::detach_handoff::SweepHeld) -> Result<u64, RouterError> {
+    async fn purge_absent_export(&self, name: &str, pool: &str, cs: &ContentStore, sweep: &glidefs_kernels::detach_handoff::SweepHeld, go: glidefs_kernels::purge_plan::Accepted, run: PurgeRun) -> Result<u64, RouterError> {
         // Files left with no export (a volume withheld, or purged on another node): what they had not published is counted before they go.
         let dropped = match std::fs::metadata(self.cache_dir.join(format!("{name}.cache"))) {
             Ok(m) => {
@@ -7221,20 +7358,19 @@ impl ExportRouter {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
             Err(e) => return Err(RouterError::Io(e)),
         };
-        let s3_prefix = format!("{}/exports/{}", self.db_path, pool);
-        let cs = ContentStore::new(Arc::clone(&self.object_store), &s3_prefix, self.store_cond_delete()).with_metastore(self.meta.clone()).with_circuit_breaker(Arc::clone(&self.s3_circuit_breaker));
-        self.purge_swept(name, pool, &cs, sweep).await?;
+        self.purge_swept(name, pool, cs, sweep, go, run).await?;
         Ok(dropped)
     }
 
-    /// The sweep of a purged export: its local files (under the WAL's purge lock), then its store state (`purge_s3_state`, whose steps are
-    /// `purge_plan::step`), then the lock released. It runs only under the claim that holds the name `Closing` (`SweepHeld`, minted by
-    /// `detach_handoff::hold`), so no create of the name goes live under it and no other teardown or purge runs on it.
-    async fn purge_swept(&self, name: &str, pool: &str, cs: &ContentStore, _sweep: &glidefs_kernels::detach_handoff::SweepHeld) -> Result<(), RouterError> {
+    /// The sweep of a purged export: its local files (under the WAL's purge lock), then what is left of its store state (`finish_purge`), then the
+    /// lock released. It runs only under the claim that holds the name `Closing` (`SweepHeld`, minted by `detach_handoff::hold`), so no create of
+    /// the name goes live under it and no other teardown or purge runs on it, and only once the head has accepted the purge
+    /// (`purge_plan::Accepted`), so a refused purge has discarded nothing.
+    async fn purge_swept(&self, name: &str, pool: &str, cs: &ContentStore, _sweep: &glidefs_kernels::detach_handoff::SweepHeld, _accepted: glidefs_kernels::purge_plan::Accepted, run: PurgeRun) -> Result<(), RouterError> {
         let guard = self.remove_local_data(name)?;
         // The files a boot withheld are gone: nothing of it is retried.
         self.withheld.remove(name);
-        self.purge_s3_state(name, pool, cs).await?;
+        self.finish_purge(name, pool, cs, run).await?;
         guard.finish()?;
         Ok(())
     }
@@ -9535,11 +9671,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let router = Arc::new(create_test_router(&dir).await);
         router.create_export(test_export_config("pending"), false, None, None).await.unwrap();
+        // A cut: the head is claimed and stands until the sweep ends (a clean head's purge is its one DELETE).
+        router.snapshot_export("pending", None).await.unwrap();
         let gate = Arc::new(LifecycleGate::default());
         *router.purge_gate.lock() = Some(Arc::clone(&gate));
         let sweep = {
             let router = Arc::clone(&router);
-            tokio::spawn(async move { router.remove_export("pending", true, Some("pending")).await })
+            tokio::spawn(async move { router.purge_export("pending", 0, 0).await })
         };
         tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
         assert!(!dir.path().join("pending.wal").exists());
@@ -9554,6 +9692,123 @@ mod tests {
         router.create_export(test_export_config("pending"), false, None, None).await.unwrap();
     }
 
+    /// A volume attached at token (1,1) holding one acknowledged, flushed, unpublished write, whose head another attach then stamped (3,1) without
+    /// installing it here (a lost reply, a failed sync after the stamp).
+    async fn resident_behind_its_head(s3: &Arc<dyn ObjectStore>, dir: &TempDir) -> ExportRouter {
+        let router = create_test_router_on(dir, Arc::clone(s3)).await;
+        router.create_export(test_export_config("v"), false, None, None).await.unwrap();
+        assert_eq!(router.enforce_attach_fence("v", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        let guest = router.get_handler("v").await.unwrap();
+        guest.write(0, &[0xD1; 4096], false).await.unwrap();
+        guest.flush().unwrap();
+        router.content_store_for_prefix("v").heads().unwrap().attach("v", crate::block::fence::compose_token(3, 1)).await.unwrap();
+        router
+    }
+
+    /// The export is served, its files stand, and after the newer attach the write is published and read by another node.
+    async fn assert_nothing_was_discarded(s3: &Arc<dyn ObjectStore>, dir: &TempDir, router: &ExportRouter) {
+        assert!(dir.path().join("v.wal").exists() && dir.path().join("v.cache").exists(), "the local files stand");
+        let guest = router.get_handler("v").await.expect("the export is still served");
+        assert_eq!(guest.read(0, 4096).await.unwrap().as_ref(), &[0xD1; 4096]);
+        drop(guest);
+        assert_eq!(router.enforce_attach_fence("v", 3, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        router.detach_export("v").await.expect("the acknowledged write is published");
+        let other = create_test_router_on(&TempDir::new().unwrap(), Arc::clone(s3)).await;
+        other.create_export(test_export_config("v"), false, None, None).await.unwrap();
+        assert_eq!(other.get_handler("v").await.unwrap().read(0, 4096).await.unwrap().as_ref(), &[0xD1; 4096]);
+    }
+
+    /// A DELETE answered 409 `fenced` has changed nothing: the unpublished writes of the export are not destroyed by it.
+    /// Red under `mut_discard_before_accept`.
+    #[tokio::test]
+    async fn a_refused_purge_discards_nothing() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let dir = TempDir::new().unwrap();
+        let router = resident_behind_its_head(&s3, &dir).await;
+        let refused = router.purge_export("v", 1, 1).await;
+        assert!(matches!(refused, Err(RouterError::Fenced { .. })), "{refused:?}");
+        assert_nothing_was_discarded(&s3, &dir, &router).await;
+    }
+
+    /// The head moves between the purge's admission and its write to the head (no claim on a clean head: the conditional DELETE is the answer).
+    #[tokio::test]
+    async fn a_purge_whose_head_moved_after_admission_discards_nothing() {
+        let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router_on(&dir, Arc::clone(&s3)).await);
+        router.create_export(test_export_config("v"), false, None, None).await.unwrap();
+        assert_eq!(router.enforce_attach_fence("v", 1, 1, None).await.unwrap(), crate::block::fence::Fence::Grant);
+        let guest = router.get_handler("v").await.unwrap();
+        guest.write(0, &[0xD1; 4096], false).await.unwrap();
+        guest.flush().unwrap();
+        drop(guest);
+        let gate = Arc::new(LifecycleGate::default());
+        *router.accept_gate.lock() = Some(Arc::clone(&gate));
+        let purge = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.purge_export("v", 1, 1).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
+        assert!(router.get_handler("v").await.is_some(), "served until the head accepts");
+        assert!(matches!(router.claim_for_create("v"), Ok(_) | Err(RouterError::Detaching(_))));
+        assert!(matches!(router.detach_export("v").await, Err(RouterError::Detaching(_))), "the name is held");
+        router.content_store_for_prefix("v").heads().unwrap().attach("v", crate::block::fence::compose_token(3, 1)).await.unwrap();
+        gate.release.notify_one();
+        let refused = purge.await.unwrap();
+        assert!(matches!(refused, Err(RouterError::Fenced { .. })), "{refused:?}");
+        assert_nothing_was_discarded(&s3, &dir, &router).await;
+    }
+
+    /// A request cancelled before the head answered leaves the export served and the name free.
+    #[tokio::test]
+    async fn a_purge_cancelled_before_the_head_answers_changes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let router = Arc::new(create_test_router(&dir).await);
+        router.create_export(test_export_config("v"), false, None, None).await.unwrap();
+        let gate = Arc::new(LifecycleGate::default());
+        *router.accept_gate.lock() = Some(Arc::clone(&gate));
+        let purge = {
+            let router = Arc::clone(&router);
+            tokio::spawn(async move { router.purge_export("v", 0, 0).await })
+        };
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified()).await.unwrap();
+        purge.abort();
+        assert!(purge.await.unwrap_err().is_cancelled());
+        assert!(router.get_handler("v").await.is_some());
+        assert_eq!(router.loc_of("v"), glidefs_kernels::detach_handoff::Loc::Serving);
+        router.purge_export("v", 0, 0).await.unwrap();
+    }
+
+    /// The claim or the fast delete landed and nothing local was discarded (its answer lost, or a crash in between): the repeated DELETE
+    /// finishes the purge, on the node that served and on one that restarted.
+    #[tokio::test]
+    async fn a_purge_the_head_already_accepted_is_finished_by_its_repeat() {
+        for claimed in [true, false] {
+            for restarted in [false, true] {
+                let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+                let dir = TempDir::new().unwrap();
+                let mut router = create_test_router_on(&dir, Arc::clone(&s3)).await;
+                router.create_export(test_export_config("v"), false, None, None).await.unwrap();
+                router.get_handler("v").await.unwrap().write(0, &[0xD1; 4096], false).await.unwrap();
+                let heads = router.content_store_for_prefix("v").heads().unwrap();
+                let inc = head_in(&router, "v", "v").await.inc;
+                if claimed {
+                    heads.claim("v", inc).await.unwrap();
+                } else {
+                    assert!(heads.delete_clean("v", inc, 0).await.unwrap());
+                }
+                if restarted {
+                    drop(router);
+                    router = create_test_router_on(&dir, Arc::clone(&s3)).await;
+                }
+                router.purge_export("v", 0, 0).await.unwrap_or_else(|e| panic!("claimed {claimed}, restarted {restarted}: {e}"));
+                assert!(router.get_handler("v").await.is_none());
+                assert!(!dir.path().join("v.wal").exists() && !dir.path().join("v.cache").exists());
+                assert!(router.read_definition("v", "v").await.unwrap().is_none());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn wal_ownership_absent_router_cannot_purge_live_volume() {
         use std::os::unix::fs::MetadataExt;
@@ -9564,14 +9819,11 @@ mod tests {
         owner.create_export(test_export_config("busy"), false, None, None).await.unwrap();
         let path = dir.path().join("busy.wal");
         let ino = path.metadata().unwrap().ino();
-        let Claim::Absent(Some((mark, sweep))) = other.claim_export(glidefs_kernels::detach_handoff::Op::Purge, "busy") else { panic!("a purge of a name this router does not serve holds it") };
-        assert!(other.purge_absent_export("busy", "busy", &sweep).await.is_err());
-        drop(mark);
+        assert!(matches!(other.purge_export("busy", 0, 0).await, Err(RouterError::Cache(CacheError::Locked(_)))));
         assert_eq!(path.metadata().unwrap().ino(), ino);
-        assert!(other.read_definition("busy", "busy").await.unwrap().is_some());
+        assert_eq!(head_in(&other, "busy", "busy").await.life, crate::head::HeadLife::Live, "a refused purge claimed and deleted nothing");
         owner.detach_export("busy").await.unwrap();
-        let Claim::Absent(Some((_mark, sweep))) = other.claim_export(glidefs_kernels::detach_handoff::Op::Purge, "busy") else { panic!("a purge of a name this router does not serve holds it") };
-        other.purge_absent_export("busy", "busy", &sweep).await.unwrap();
+        other.purge_export("busy", 0, 0).await.unwrap();
         assert!(!path.exists());
     }
 
@@ -9584,19 +9836,22 @@ mod tests {
         let result = router.purge_export("busy", 0, 0).await;
         assert!(dir.path().join("busy.wal").exists());
         assert!(dir.path().join("busy.wal.lock").exists());
-        assert!(router.read_definition("busy", "busy").await.unwrap().is_some());
+        // The head accepted (a clean head: its one DELETE), so what is left is owed, not forgotten.
+        assert!(router.read_definition("busy", "busy").await.unwrap().is_none());
         assert!(matches!(result, Err(RouterError::DrainIncomplete { .. })));
+        assert_eq!(router.owed_cleanups(), 1);
         assert!(matches!(router.claim_for_create("busy"), Err(RouterError::Detaching(_))));
         assert!(matches!(router.purge_export("busy", 0, 0).await, Err(RouterError::Detaching(_))));
         assert!(dir.path().join("busy.wal").exists());
         drop(held);
         router.purge_export("busy", 0, 0).await.unwrap();
         assert!(!dir.path().join("busy.wal").exists());
+        assert_eq!(router.owed_cleanups(), 0);
     }
 
     /// A purge reports done only with every local file gone (`export_lifecycle::local_files_done`, `mut_local_remove_forgiven`): a file that
-    /// cannot be removed fails the purge with the store state still in place (the definition is the retry handle), and the retry that
-    /// finds the file removable finishes it. The failure of a path that returns nothing (the unwind) is counted.
+    /// cannot be removed fails the purge, which the head has already accepted, so it is owed; the retry that finds the file removable
+    /// finishes it. The failure of a path that returns nothing (the unwind) is counted.
     #[tokio::test]
     async fn a_purge_with_an_unremovable_local_file_fails_and_the_retry_completes() {
         let temp_dir = TempDir::new().unwrap();
@@ -9611,7 +9866,7 @@ mod tests {
         let err = router.purge_export("stuck-file", 0, 0).await.expect_err("a file that stays fails the purge");
         assert!(err.to_string().contains("stuck-file.token.tmp"), "the error names the file: {err}");
         assert!(temp_dir.path().join("stuck-file.boot").exists(), "the boot record goes only after every other file: it remembers a failed sync");
-        assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_some(), "the definition stays: it is the retry handle");
+        assert_eq!(router.owed_cleanups(), 1, "the head accepted the purge: what is left is owed");
 
         // The counted path (a failed-create unwind or a handoff forget) cannot return it: it counts.
         assert_eq!(router.local_file_remove_failures(), 0);
@@ -9620,7 +9875,8 @@ mod tests {
 
         std::fs::remove_dir(&stuck).unwrap();
         router.purge_export("stuck-file", 0, 0).await.expect("the retry finds every file removable");
-        assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_none(), "the retry deleted the definition last");
+        assert!(router.read_definition("stuck-file", "stuck-file").await.unwrap().is_none());
+        assert_eq!(router.owed_cleanups(), 0);
     }
 
     /// A purge leaves none of the files the code creates for an export (`LOCAL_FILE_EXTS` and the `meta.tmp.{id}` checkpoint temporaries), and
@@ -10559,8 +10815,8 @@ mod tests {
         {
             let _claim = router.claim_for_resize("vol1").unwrap();
             assert!(matches!(router.claim_for_resize("vol1"), Err(RouterError::Resizing(_))), "a second resize is refused");
-            assert!(matches!(router.remove_export("vol1", false, None).await, Err(RouterError::Resizing(_))), "a detach is refused");
-            assert!(matches!(router.remove_export("vol1", true, None).await, Err(RouterError::Resizing(_))), "a purge is refused");
+            assert!(matches!(router.remove_export("vol1", None).await, Err(RouterError::Resizing(_))), "a detach is refused");
+            assert!(matches!(router.purge_export("vol1", 0, 0).await, Err(RouterError::Resizing(_))), "a purge is refused");
             assert!(matches!(router.promote_export("vol1", 0, 0).await, Err(RouterError::Resizing(_))), "a promote is refused");
             assert!(matches!(router.enforce_attach_fence("vol1", 1, 1, None).await, Err(RouterError::Resizing(_))), "an attach is refused");
             assert!(

@@ -289,7 +289,7 @@ pub fn info(s: Site) -> SiteInfo {
         CutSourceGet => s!("cut: read the manifest the snapshot copies (model: the stored head)", CS, "pub async fn get_manifest("),
         CutSnapshotPut => s!("cut: PUT the snapshot manifest, create-only; no collector claim is consulted", CS, "pub async fn put_snapshot("),
         CutFlushLock => s!("cut: the cut holds its head's flush lock from its read to the landing of its root", FL, "The cut's one hold of the lock"),
-        PurgeManifest => s!("purge: DELETE the volume's manifest (v5.1: its head), first", RT, "async fn purge_s3_state(&self, name: &str, pool: &str, cs: &ContentStore)"),
+        PurgeManifest => s!("purge: DELETE the volume's manifest (v5.1: its head), first", RT, "async fn purge_step(&self, name: &str, pool: &str, cs: &ContentStore, run: &mut PurgeRun)"),
         V51RecordPut => s!("v5.1 collector: PUT the pass record, create-only (gc_pass `Next::PutCreate`)", GP, "Next::PutCreate { key }"),
         V51List => s!("v5.1 collector: one LIST page of the phase's prefix (gc_pass `Next::List`)", GP, "Next::List { prefix, continuation: None }"),
         V51Get => s!("v5.1 collector: GET or HEAD one key the phase named (gc_pass `Next::Get`)", GP, "Next::Get { key }"),

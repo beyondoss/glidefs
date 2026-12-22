@@ -38,7 +38,12 @@
 //! * Liveness partners: [`lemma_a_stale_purge_is_admitted_once_its_token_catches_up`], [`lemma_a_moved_version_re_reads`], [`lemma_a_failed_attempt_restarts_at_admission`],
 //!   [`lemma_a_clean_run_completes`] (every phase advances on its ok reply: a ranking, no fairness beyond the store answering).
 //!
-//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/purge_plan.rs`): `mut_head_deleted_first`,
+//! * [`thm_local_files_go_only_after_the_head_accepted`]: an [`Accepted`] (what the performer's discard of the volume's local files takes) is had
+//!   exactly when the head has accepted the purge: it was already `Purging`, absent or of another incarnation, the claim landed, or the clean
+//!   head's delete did. A stale token, a refused or unanswered write and every other reply give none. [`accepted`] is the only constructor.
+//!
+//! Mutations (`scripts/verify-kernels.sh --features mut_x` must go red, and `kernels/tests/purge_plan.rs`): `mut_discard_before_accept`,
+//! `mut_head_deleted_first`,
 //! `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`, `mut_purge_plan_ignores_inc`,
 //! `mut_ix_deleted_by_cut_hw_range`, `mut_image_delete_ignores_inc`, `mut_marker_before_any_cut`.
 
@@ -943,6 +948,55 @@ pub proof fn thm_no_attach_after_a_purge_claim(w: World, inc: u128, ver: u64, cu
 pub proof fn thm_ix_is_deleted_by_list(p: Plan, o: Obs)
     ensures
         !(step_spec(p, o).1 is DeleteIxRange),
+{
+}
+
+/// The head has accepted the purge. Sealed: [`accepted`] is the only constructor.
+#[allow(dead_code)] // the private `seal` is the guarantee: nothing else builds one, and nothing reads it
+#[derive(Debug)]
+pub struct Accepted {
+    seal: (),
+}
+
+/// Whether the plan asks for `next` only once the head has accepted the purge: everything past the claim or the fast delete.
+pub open spec fn accepts_spec(next: Next) -> bool {
+    match next {
+        Next::PutIncTomb { .. } | Next::DeleteIx { .. } | Next::DeleteIxRange { .. } | Next::DeleteSo { .. } | Next::ReadImage
+        | Next::DeleteImageIf { .. } | Next::Done | Next::AlreadyGone => true,
+        Next::Claim { .. } | Next::DeleteHead { .. } => cfg!(feature = "mut_discard_before_accept"),
+        Next::ReadHead | Next::Stale | Next::Failed => false,
+    }
+}
+
+pub fn accepted(next: &Next) -> (r: Option<Accepted>)
+    ensures
+        r is Some <==> accepts_spec(*next),
+{
+    let yes = match next {
+        Next::PutIncTomb { .. } | Next::DeleteIx { .. } | Next::DeleteIxRange { .. } | Next::DeleteSo { .. } | Next::ReadImage
+        | Next::DeleteImageIf { .. } | Next::Done | Next::AlreadyGone => true,
+        Next::Claim { .. } | Next::DeleteHead { .. } => cfg!(feature = "mut_discard_before_accept"),
+        Next::ReadHead | Next::Stale | Next::Failed => false,
+    };
+    if yes { Some(Accepted { seal: () }) } else { None }
+}
+
+/// What the head has to have said, for each phase that comes before the acceptance.
+pub open spec fn head_accepted(p: Plan, o: Obs) -> bool {
+    match p.phase {
+        Phase::Admit => o matches Obs::Head(h) && (h matches Some(r) ==> r.inc != p.req.inc || r.tok == PURGING),
+        Phase::Claim => o is Applied,
+        _ => o is Ok,
+    }
+}
+
+/// Both directions: nothing is accepted that the head did not accept (safety), and everything it did accept is (the refusal's liveness partner: a
+/// landed claim or delete, an absent head, a `Purging` one, all let the discard run).
+pub proof fn thm_local_files_go_only_after_the_head_accepted(p: Plan, o: Obs)
+    requires
+        p.phase == Phase::Admit || p.phase == Phase::Claim || p.phase == Phase::DeleteFast,
+    ensures
+        accepts_spec(step_spec(p, o).1) <==> head_accepted(p, o),
 {
 }
 

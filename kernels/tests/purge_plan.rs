@@ -1,7 +1,7 @@
 //! K8 (`purge_plan::start`, `step`): design v5.1 s8, F4. A step machine over a tiny store, driven by the real kernel. Red under
 //! `mut_head_deleted_first`, `mut_head_deleted_before_inc_tomb`, `mut_purge_absent_creates_head`, `mut_fast_path_with_cut_hw`,
-//! `mut_purge_plan_ignores_inc` and `mut_ix_deleted_by_cut_hw_range`.
-use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, admit_from, markers_swept, start, step};
+//! `mut_purge_plan_ignores_inc`, `mut_ix_deleted_by_cut_hw_range` and `mut_discard_before_accept`.
+use glidefs_kernels::purge_plan::{HeadRead, ImageEntry, Next, Obs, PURGING, Plan, Req, Source, accepted, admit_from, markers_swept, start, step};
 
 const INC: u128 = 9;
 
@@ -261,4 +261,23 @@ fn a_marker_is_licensed_only_where_the_purge_lists_the_markers() {
         assert_eq!(run(&mut store, Req { inc: INC, token: 1 }), Next::Done);
         assert!(store.so, "cut_hw {cut_hw}: the purge did not list the markers");
     }
+}
+
+/// The local files go only once the head accepted: not while its write is outstanding, never on a refusal, and always once it has.
+#[test]
+fn a_discard_waits_for_the_heads_answer() {
+    let head = |tok, cut_hw| HeadRead { inc: INC, tok, ver: 1, cut_hw, indexed: false };
+    let req = Req { inc: INC, token: 5 };
+    for h in [head(5, 0), head(5, 3)] {
+        let (plan, next) = admit_from(req, Source::Read(Some(h)));
+        assert!(accepted(&next).is_none(), "{next:?} is still to be answered");
+        for refused in [Obs::Moved, Obs::Err] {
+            assert!(accepted(&step(plan, refused).1).is_none(), "{next:?} answered {refused:?}");
+        }
+        let granted = if h.cut_hw == 0 { Obs::Ok } else { Obs::Applied(2) };
+        assert!(accepted(&step(plan, granted).1).is_some(), "{next:?} landed");
+    }
+    assert!(accepted(&admit_from(req, Source::Read(Some(head(6, 0)))).1).is_none(), "a newer token");
+    assert!(accepted(&admit_from(req, Source::Read(Some(head(PURGING, 3)))).1).is_some(), "already claimed");
+    assert!(accepted(&admit_from(req, Source::Read(None)).1).is_some(), "no head");
 }

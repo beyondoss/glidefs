@@ -4559,7 +4559,7 @@ mod tests {
         assert_eq!(again.owed_cleanups(), 0, "and its journal entry");
     }
 
-    /// A purge whose manifest DELETE fails answers an error and leaves the export's definition (the retry handle); if the caller never retries,
+    /// A purge whose head DELETE fails answers an error and leaves the head; for a name nothing serves, if the caller never retries,
     /// the owed purge is finished by a later pass with the token it was admitted with.
     #[tokio::test]
     async fn a_failed_purge_is_owed_and_a_later_pass_finishes_it() {
@@ -4570,6 +4570,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
+        // Served here, the head's refusal leaves it served and owes nothing: the caller repeats the purge.
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
+        assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
+        assert!(router.get_handler("vol1").await.is_some());
+        assert_eq!(router.owed_cleanups(), 0);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
         assert_eq!(router.owed_cleanups(), 1);
@@ -7420,6 +7429,8 @@ mod tests {
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
         assert_eq!(put_vol1(Arc::clone(&router), 1, 1).await.0, StatusCode::CREATED);
+        // Detached first: a purge of a served export that the head does not answer changes nothing and owes nothing.
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
         store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success());
