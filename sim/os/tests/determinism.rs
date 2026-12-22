@@ -26,7 +26,7 @@ macro_rules! scenarios {
 const SCENARIOS: &[Scenario] = scenarios![
     threads: true, parking: true, tokio_runtime: true, rayon_pool: true, tokio_fs: true, notify: true, rwlock: false, timers_under_load: true,
     in_place: true, two_spawners: true, wake_order: false, kill_a_proc: true, kill_every_wait: true, kill_self: false, stall_a_proc: false,
-    detached: true, failed_create: false, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
+    detached: true, failed_create: false, older_doors: true, yield_spin: true, silent_spin: false, behind_a_chain: true, many_threads: false, parked_memory: false, glidefs_router: false,
 ];
 
 /// A run that cannot go on: how it ends, and what it says.
@@ -662,6 +662,20 @@ fn failed_create() -> String {
     assert!(huge.is_err(), "a stack of 64 TiB was mapped");
     std::thread::spawn(step).join().unwrap();
     "refused and went on".into()
+}
+
+/// `time`, `gettimeofday` and `getentropy` answer from the simulation, as the clock and `getrandom` do.
+fn older_doors() -> String {
+    // SAFETY: live buffers and null pointers where libc allows them.
+    let (seconds, micros, entropy) = unsafe {
+        let mut tv: libc::timeval = std::mem::zeroed();
+        assert_eq!(libc::gettimeofday(&raw mut tv, std::ptr::null_mut()), 0);
+        let mut bytes = [0u8; 8];
+        assert_eq!(libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()), 0);
+        (libc::time(std::ptr::null_mut()), tv, u64::from_le_bytes(bytes))
+    };
+    assert_eq!((seconds, micros.tv_sec), (1_767_225_600, 1_767_225_600), "the run begins at 2026-01-01");
+    format!("{seconds} {} {entropy}", micros.tv_usec)
 }
 
 /// A thread that spins on `sched_yield` for another's work gets out of its way, whatever their priorities.
