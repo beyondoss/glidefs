@@ -2102,6 +2102,11 @@ impl CacheInner {
         Ok(())
     }
 
+    /// The metadata file's bytes, checked against its CRC32C trailer before anything reads them; `None` when there is none.
+    pub(super) fn read_metadata(path: &std::path::Path) -> Result<Option<Vec<u8>>, CacheError> {
+        crate::block::local_record::read(path, None, "the cache metadata")
+    }
+
     /// Load block states and presence from metadata file.
     ///
     /// Returns `(SparseStateMap, max_sequence, rotation_seq)`. The block counters are not returned: `open` counts the final phases
@@ -2112,26 +2117,15 @@ impl CacheInner {
         let path = config.metadata_path();
         let num_blocks = config.num_blocks();
 
-        // A stat that fails is an error, never "no file": a fresh map would drop every unflushed write.
-        if !path.try_exists()? {
+        let Some(meta) = Self::read_metadata(&path)? else {
             // No metadata file -- all blocks are NOT_PRESENT
             debug!(path = %path.display(), "no metadata file, starting fresh");
             return Ok((SparseStateMap::new(num_blocks), 0, 0));
-        }
-
-        let mut file = File::open(&path)?;
-        let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32Iscsi);
-
-        // Helper: read from file and feed the hasher.
-        macro_rules! read_hashed {
-            ($buf:expr) => {{
-                file.read_exact($buf)?;
-                hasher.update($buf);
-            }};
-        }
+        };
+        let mut file = meta.as_slice();
 
         let mut header = [0u8; 8 + 4 + 8 + 8 + 8]; // magic + version + size + block_size + num_blocks
-        read_hashed!(&mut header);
+        file.read_exact(&mut header)?;
 
         // Validate header
         if &header[0..8] != METADATA_MAGIC {
@@ -2187,12 +2181,12 @@ impl CacheInner {
 
         // v4/v5: sparse format -- entry_count(u64) + entries of index(u32) + state(u8)
         let mut count_buf = [0u8; 8];
-        read_hashed!(&mut count_buf);
+        file.read_exact(&mut count_buf);
         let entry_count = u64::from_le_bytes(count_buf) as usize;
 
         let mut entry_buf = [0u8; 5]; // u32 index + u8 state
         for _ in 0..entry_count {
-            read_hashed!(&mut entry_buf);
+            file.read_exact(&mut entry_buf);
             let idx = u32::from_le_bytes(entry_buf[0..4].try_into().unwrap()) as usize;
             let state = entry_buf[4];
 
@@ -2210,28 +2204,12 @@ impl CacheInner {
 
         // Trailing fields: max_sequence + rotation_seq
         let mut seq_buf = [0u8; 8];
-        read_hashed!(&mut seq_buf);
+        file.read_exact(&mut seq_buf);
         persisted_max_seq = u64::from_le_bytes(seq_buf);
 
         let mut rot_buf = [0u8; 8];
-        read_hashed!(&mut rot_buf);
+        file.read_exact(&mut rot_buf);
         let rotation_seq = u64::from_le_bytes(rot_buf);
-
-        // Verify CRC32 trailer (mandatory).
-        let computed_crc = hasher.finalize() as u32;
-        let mut crc_buf = [0u8; 4];
-        file.read_exact(&mut crc_buf).map_err(|_| {
-            warn!("metadata file missing CRC32 trailer");
-            CacheError::invalid_metadata()
-        })?;
-        let stored_crc = u32::from_le_bytes(crc_buf);
-        if stored_crc != computed_crc {
-            warn!(
-                stored_crc,
-                computed_crc, "metadata CRC32 mismatch — file corrupted"
-            );
-            return Err(CacheError::invalid_metadata());
-        }
 
         if is_growing {
             info!(

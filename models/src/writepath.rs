@@ -1660,7 +1660,8 @@ fn replay(wal: &[Rec], min_seq: u8) -> (Vec<(u8, u8)>, u8, u64) {
             (false, Some((sess, started))) => (Some(started as u32), best_done.get(&sess).map(|d| *d as u32)),
         };
         // Site::WpRecordVerdict
-        let j = wal_record_verdict(true, intact, ref_started, witness_done, tally);
+        // The model's recovery follows a power loss, so the file is never whole (`durability::wal_record_verdict`).
+        let j = wal_record_verdict(true, intact, false, ref_started, witness_done, tally);
         tally = j.tally;
         verdicts[i] = j.record;
         if intact {
