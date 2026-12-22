@@ -23,6 +23,12 @@ struct Mem {
     writes: Mutex<u64>,
     /// `before_grant` calls.
     grants: Mutex<u64>,
+    /// The next conditional write is held in the network: it answers ambiguous now and applies when [`Mem::land`] delivers it, if its etag still
+    /// stands then.
+    delay: Mutex<bool>,
+    /// The caller of a delayed write never gets an answer at all (its future is dropped by a deadline).
+    hang: Mutex<bool>,
+    delayed: Mutex<Vec<(String, String, Bytes)>>,
 }
 
 impl Mem {
@@ -30,6 +36,17 @@ impl Mem {
         let mut n = self.n.lock().unwrap();
         *n += 1;
         *n
+    }
+    /// Deliver the `i`th delayed write: whether the store applied it.
+    fn land(&self, i: usize) -> bool {
+        let (key, etag, value) = self.delayed.lock().unwrap()[i].clone();
+        let e = self.etag();
+        let mut o = self.objs.lock().unwrap();
+        if o.get(&key).is_none_or(|(_, cur)| cur.to_string() != etag) {
+            return false;
+        }
+        o.insert(key, (value, e));
+        true
     }
     fn faulted(&self, applied: bool) -> Option<Failure> {
         if (std::mem::take(&mut *self.lose.lock().unwrap()) || *self.outage.lock().unwrap()) && !applied {
@@ -59,6 +76,13 @@ impl MetaStore for Mem {
     }
     async fn put_if(&self, key: &str, etag: &str, value: Bytes) -> metastore::Result<MCas> {
         *self.writes.lock().unwrap() += 1;
+        if std::mem::take(&mut *self.delay.lock().unwrap()) {
+            self.delayed.lock().unwrap().push((key.to_string(), etag.to_string(), value));
+            if std::mem::take(&mut *self.hang.lock().unwrap()) {
+                std::future::pending::<()>().await;
+            }
+            return Err(Failure::Ambiguous("delayed".into()));
+        }
         if let Some(f) = self.faulted(false) {
             return Err(f);
         }
@@ -386,6 +410,104 @@ async fn a_commit_that_never_lands_with_the_head_unmoved_is_a_store_error_not_a_
     assert!(matches!(e, Error::Store(Failure::Ambiguous(_))), "{e:?}");
     *m.outage.lock().unwrap() = false;
     assert_eq!(h.commit(commit("m1", 10)).await.unwrap().published, 1);
+}
+
+/// A commit that gets no answer: it is held in the network and every retry is lost.
+async fn unanswered(h: &HeadHandle, m: &Mem, manifest: &str) {
+    *m.delay.lock().unwrap() = true;
+    *m.outage.lock().unwrap() = true;
+    let e = h.commit(commit(manifest, 10)).await.unwrap_err();
+    assert!(matches!(e, Error::Store(Failure::Ambiguous(_))), "{e:?}");
+    *m.outage.lock().unwrap() = false;
+}
+
+/// A writer that has committed once since its attach, so a head it does not know would be a live peer's.
+async fn writer(r: &HeadRegister) -> HeadHandle {
+    let h = created(r, "vol", 10).await;
+    h.commit(commit("m1", 10)).await.unwrap();
+    h
+}
+
+/// The lone writer's own commit lands long after its call gave up: it is its own, not a live peer's.
+#[tokio::test]
+async fn our_commit_that_lands_late_is_our_own() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    unanswered(&h, &m, "m2").await;
+    assert!(m.land(0));
+    let c = h.commit(commit("m3", 10)).await.unwrap();
+    assert_eq!(c.published, 3, "over the landed commit");
+    assert_eq!(r.read("vol").await.unwrap().unwrap().body.manifest, b("m3"));
+}
+
+/// The same when the caller's deadline drops the commit part way: nothing ran after the write was sent.
+#[tokio::test]
+async fn our_commit_whose_call_was_dropped_is_our_own() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    *m.delay.lock().unwrap() = true;
+    *m.hang.lock().unwrap() = true;
+    tokio::time::timeout(std::time::Duration::from_millis(20), h.commit(commit("m2", 10))).await.expect_err("the call is dropped");
+    assert!(m.land(0));
+    assert_eq!(h.commit(commit("m3", 10)).await.unwrap().published, 3);
+}
+
+/// Whichever of several unanswered commits lands, it is recognised, also when the writer read the head unmoved in between.
+#[tokio::test]
+async fn any_one_of_our_unanswered_commits_is_our_own() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    unanswered(&h, &m, "m2").await;
+    unanswered(&h, &m, "m3").await;
+    h.resolve(10).await.unwrap();
+    assert!(m.land(0), "the older one lands");
+    assert!(!m.land(1), "both were conditioned on one version");
+    assert_eq!(h.commit(commit("m4", 10)).await.unwrap().published, 3);
+}
+
+/// A resize over our own landed commit does not turn that commit into a peer's.
+#[tokio::test]
+async fn a_resize_over_our_late_commit_keeps_it_ours() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    unanswered(&h, &m, "m2").await;
+    assert!(m.land(0));
+    h.resize(10, b("def1")).await.unwrap();
+    assert_eq!(h.commit(commit("m3", 10)).await.unwrap().published, 3);
+}
+
+/// While a commit is unanswered, one that would otherwise change nothing is still written, so the unanswered one cannot land after it.
+#[tokio::test]
+async fn a_commit_is_not_elided_while_one_is_unanswered() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    unanswered(&h, &m, "m2").await;
+    assert_eq!(h.commit(commit("m1", 10)).await.unwrap().published, 2);
+    assert!(!m.land(0), "nothing lands after the answer");
+}
+
+/// A second writer at the same token is refused as before while a commit of ours is unanswered.
+#[tokio::test]
+async fn a_peer_is_refused_while_our_commit_is_unanswered() {
+    let (r, m) = reg();
+    let h = writer(&r).await;
+    let peer = r.attach("vol", 10).await.unwrap();
+    unanswered(&h, &m, "m2").await;
+    peer.commit(commit("peer", 10)).await.unwrap();
+    assert!(matches!(h.commit(commit("m3", 10)).await, Err(Error::LivePeer)));
+}
+
+/// A pack named under a token below the one the head now holds can never be committed: the writer is told to rebuild and re-stage, and its
+/// next commit lands.
+#[tokio::test]
+async fn a_pack_named_under_an_older_token_is_slot_lost_not_a_refusal_for_good() {
+    let (r, _) = reg();
+    let h = created(&r, "vol", 10).await;
+    let (head, _) = h.current().await;
+    let keys = vec![PackKey { vol: head.vol, inc: head.inc, tok: 9, seq: 1 }];
+    let Err(Error::SlotLost(read)) = h.commit(Commit { manifest: b("m1"), held: 10, cut: false, keys }).await else { panic!("slot lost") };
+    assert_eq!(read.body.manifest, b("m0"), "rebuild from the head as it stands");
+    h.commit(commit("m1", 10)).await.unwrap();
 }
 
 #[tokio::test]

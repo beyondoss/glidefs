@@ -973,6 +973,8 @@ mut_reopen_owes_nothing = []
 # An attach whose token is equal but whose holder differs writes nothing (write == seize): `reconcile` cannot see a holder change.
 mut_attach_skips_holder_change = []
 mut_slot_lost_abandons = []
+# A writer with several unanswered writes remembers only the last: an earlier one that lands reads as a peer's.
+mut_only_last_sent_is_ours = []
 mut_slot_lost_ignores_v_own = []
 mut_step_changes_inc = []
 mut_step_takes_unowned_field_from_writer = []

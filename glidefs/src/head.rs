@@ -10,7 +10,11 @@
 //! * [`HeadRegister::attach`]: attach/seize. The fence decision is `fence_kernel::attach_fence`; a higher token is stamped with `W-seize`, an equal
 //!   one writes nothing. Returns the writer's [`HeadHandle`].
 //! * [`HeadHandle::commit`]: `W-commit` (flush, compaction, drain, publish_live) and, with `cut`, `W-cut`. A refused or ambiguous CAS goes through
-//!   `head_kernel::on_conflict`: a rebase is re-run here; [`Error::SlotLost`] hands the stored head to the caller to re-stage; the rest are errors.
+//!   `head_kernel::on_conflict`: a rebase is re-run here; [`Error::SlotLost`] hands the head to the caller to re-stage; the rest are errors.
+//!
+//! A writer remembers every head it sent and has no answer for, and knows its own write by it (`head_kernel::was_sent`), whichever of them landed
+//! and however late. A commit that names a pack the slot rule refuses (the token rose, or the slot passed, since the pack was named) is
+//! [`Error::SlotLost`] too: the caller rebuilds from the head and uploads those blocks again.
 //! * [`HeadHandle::resize`], [`HeadHandle::live`]: `W-resize`, `W-live`.
 //! * [`HeadRegister::claim`], [`HeadRegister::delete_claimed`], [`HeadRegister::delete_clean`]: `W-claim`, `W-delete`. There is no `W-promote` writer: no index write names a volume's own manifest (DESIGN v5.2 W1-ROWS 1.11).
 //!
@@ -62,7 +66,9 @@ pub enum Error {
     /// Any other equal-token move: a live second writer (`Conflict::LivePeer`). Halt loudly.
     #[error("a live peer holds the same token")]
     LivePeer,
-    /// Exactly one foreign commit on the attach version (`Conflict::SlotLost`): the handle has adopted the stored head; re-stage on it and commit again.
+    /// The commit's packs cannot be named over the head the writer holds: exactly one foreign commit on the attach version (`Conflict::SlotLost`,
+    /// the stored head adopted), or a slot or token that moved since the packs were named (`Refusal::OutsideSlot`). Rebuild from this head,
+    /// re-stage and commit again.
     #[error("slot lost: re-stage on the stored head")]
     SlotLost(Box<Read>),
     /// Every rebase attempt lost the race (`attempts::Site::ManifestRebase`): terminal.
@@ -446,19 +452,16 @@ async fn adopt(f: &Fresh) -> Owned {
     }
 }
 
-/// The pack keys a commit names that the head has not committed: this writer's own (`vol`, the head's incarnation) at slots after the head's
-/// `published`. A key of another volume or incarnation (a fork's copied refs) or at an older slot is already named by a committed head. Each goes to
-/// the kernel's slot rule (`may_name`) with the commit.
+/// The slot-rule keys of `refs`, the packs this writer's manifest names that no commit of its has named yet (`VolumeManifest::unnamed`). Every
+/// one goes to the kernel's slot rule with the commit, so none is named under another token or at a slot already passed.
 pub fn new_pack_keys<'a>(vol: &str, head: &Head, refs: impl Iterator<Item = &'a crate::block::pack_ref::PackRef>) -> Vec<PackKey> {
     use crate::block::pack_ref::PackRef;
     let mut keys = Vec::new();
     for r in refs {
         if let PackRef::Vol { src, seq, .. } = r
             && &*src.vol == vol
-            && src.inc == head.inc
-            && *seq > head.published
         {
-            let k = PackKey { vol: head.vol, inc: head.inc, tok: src.tok, seq: *seq };
+            let k = PackKey { vol: head.vol, inc: src.inc, tok: src.tok, seq: *seq };
             if !keys.contains(&k) {
                 keys.push(k);
             }
@@ -614,9 +617,26 @@ struct State {
     v_a: Owned,
     etag: String,
     body: Body,
-    /// The manifest of a commit whose CAS ended with no answer and whose re-read failed too: it may have landed. The next call that needs `V_own`
-    /// reads the head and, if the stored manifest is these bytes, adopts that version as `V_own` (`on_conflict` with equal bytes: `Adopt`).
-    unresolved: Option<Bytes>,
+    /// Every head a commit sent over `V_own` that has no answer yet: recorded before the CAS, so a call that fails, or is dropped part way, cannot
+    /// forget it. Each is conditioned on `V_own`'s version, so at most one lands, however late; a re-read that holds one of them is this writer's
+    /// own write (`head_kernel::was_sent`). Emptied when `V_own` moves: nothing conditioned on an older version can land after that.
+    sent: Vec<Head>,
+    /// A commit this writer never sent is under its own (a dead same-token predecessor's, `Conflict::SlotLost`), found by a write other than a
+    /// commit: the manifest it serves lacks that commit's, so the next commit is answered [`Error::SlotLost`].
+    behind: bool,
+}
+
+impl State {
+    /// `o` is this writer's version now. A version that moved leaves every unanswered write dead: each was conditioned on the old one. Re-adopting
+    /// the same version keeps them.
+    fn own(&mut self, o: Owned, etag: String, body: Body) {
+        if o.head().ver != self.v_own.head().ver {
+            self.sent.clear();
+        }
+        self.v_own = o;
+        self.etag = etag;
+        self.body = body;
+    }
 }
 
 /// What a commit wrote.
@@ -688,7 +708,7 @@ impl HeadRegister {
     }
 
     fn handle(&self, key: String, v_own: Owned, v_a: Owned, etag: String, body: Body) -> HeadHandle {
-        HeadHandle { store: self.store.clone(), spills: self.spills.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, unresolved: None }) }
+        HeadHandle { store: self.store.clone(), spills: self.spills.clone(), key, st: tokio::sync::Mutex::new(State { v_own, v_a, etag, body, sent: Vec::new(), behind: false }) }
     }
 
     /// [`Self::create`] by a test holder (node 0, incarnation 0, an instance): only tests create a head with no holder of their own.
@@ -1024,7 +1044,7 @@ impl HeadHandle {
     pub async fn delete_held(&self, expected_inc: u128, ver: u64) -> Result<bool> {
         let st = self.st.lock().await;
         let h = st.v_own.head();
-        if h.ver != ver || st.unresolved.is_some() {
+        if h.ver != ver || !st.sent.is_empty() {
             return Ok(false);
         }
         hk::delete_owned(&st.v_own, expected_inc, h.tok).map_err(Error::Refused)?;
@@ -1052,32 +1072,51 @@ impl HeadHandle {
         self.st.lock().await.etag.clone()
     }
 
-    /// Adopt the stored head as `V_own` (a conflict verdict that adopts), with the etag and body its read carried.
-    fn adopted(st: &mut State, o: Owned, r: &Read) {
-        st.v_own = o;
-        st.etag = r.etag.clone();
-        st.body = r.body.clone();
+    /// A read this handle made, before anything is written over it: one of this writer's own unanswered writes is adopted (it landed); a commit
+    /// it never sent, under its own token on the attach version (`Conflict::SlotLost`), is adopted and owed to the next commit. Any other head is
+    /// left for the write to decide.
+    async fn observe(&self, st: &mut State, f: &Fresh, read: Read, held: u128) -> Result<()> {
+        if f.head().ver == st.v_own.head().ver {
+            return Ok(());
+        }
+        let mine = hk::was_sent(f.head(), &st.sent);
+        let inc = st.v_own.head().inc;
+        let v = hk::on_conflict(&Some(f.clone()), mine, inc, held, &st.v_own, &st.v_a);
+        if matches!(v.conflict, Conflict::Adopt | Conflict::SlotLost)
+            && let Some(o) = v.adopted
+        {
+            let r = self.spills.resolve(&self.key, read).await?;
+            st.own(o, r.etag, r.body);
+            st.behind |= v.conflict == Conflict::SlotLost;
+        }
+        Ok(())
     }
 
-    /// Settle a commit that may have landed unanswered: read the head, and when it holds that commit's manifest under this incarnation, adopt it as
-    /// `V_own` (the commit landed), else keep `V_own` (it did not). A failed read leaves the question open for the next call.
+    /// Settle commits that may have landed unanswered: read the head, and adopt it if it is one of them. They stay open while the head is still
+    /// `V_own`: one may land later. A failed read leaves them open too.
     async fn settle(&self, st: &mut State, held: u128) -> Result<()> {
-        let Some(sent) = st.unresolved.clone() else { return Ok(()) };
+        if st.sent.is_empty() {
+            return Ok(());
+        }
         let io = Io::new(&*self.store, &self.key, vec![], Body::default());
         if let Some(f) = io.read().await? {
             let r = io.last_read(&f)?;
-            let inc = st.v_own.head().inc;
-            if f.head().inc == inc && named_id(&f.head().manifest) == content_id(&sent) {
-                let v = hk::on_conflict(&Some(f), true, inc, held, &st.v_own, &st.v_a);
-                if let Some(o) = v.adopted {
-                    // The bytes are the ones this writer sent, so a spilled head needs no read of its `m/`.
-                    let r = Read { body: Body { manifest: sent, ..r.body.clone() }, ..r };
-                    Self::adopted(st, o, &r);
-                }
-            }
+            self.observe(st, &f, r, held).await?;
         }
-        st.unresolved = None;
         Ok(())
+    }
+
+    /// The head this writer holds, as the read [`Error::SlotLost`] carries, its manifest resolved.
+    async fn held_read(&self, st: &State) -> Result<Read> {
+        let r = Read { fresh: fresh_of(st.v_own.head()), body: st.body.clone(), etag: st.etag.clone() };
+        self.spills.resolve(&self.key, r).await
+    }
+
+    /// The head this writer holds and its body, once any unanswered commit that has landed is adopted ([`Self::settle`]): what a commit is built over.
+    pub async fn settled(&self, held: u128) -> Result<(Head, Body)> {
+        let mut st = self.st.lock().await;
+        self.settle(&mut st, held).await?;
+        Ok((*st.v_own.head(), st.body.clone()))
     }
 
     /// Settle an unanswered commit now ([`Self::settle`]), so the slot the writer names its next packs at is the head's. Returns the head the writer holds.
@@ -1115,11 +1154,17 @@ impl HeadHandle {
     pub async fn commit(&self, req: Commit) -> Result<Committed> {
         let mut st = self.st.lock().await;
         self.settle(&mut st, req.held).await?;
+        if st.behind {
+            let r = self.held_read(&st).await?;
+            st.behind = false;
+            return Err(Error::SlotLost(Box::new(r)));
+        }
         let cid = content_id(&req.manifest);
         // T7.2: a commit the kernel says would change nothing but `ver` and `published` (not a cut, the manifest `V_own` stores, the token it holds) is
         // not written: `V_own` already names every block the manifest names, and answers the commit. A foreign write since is learned at the next
         // real commit, as today.
-        if !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
+        // With a commit unanswered it is written anyway: only a write over `V_own` stops the unanswered one from landing after this answer.
+        if st.sent.is_empty() && !hk::commit_needed(&st.v_own, cid, req.cut, req.held) {
             let h = st.v_own.head();
             return Ok(Committed { published: h.published, cut_hw: h.cut_hw, ver: h.ver, tok: h.tok });
         }
@@ -1143,7 +1188,12 @@ impl HeadHandle {
                 cut: req.cut,
                 keys: req.keys.clone(),
             };
-            let c = hk::step_owned(&st.v_own, &ev).map_err(Error::Refused)?;
+            let c = match hk::step_owned(&st.v_own, &ev) {
+                Ok(c) => c,
+                // The token rose, or the slot passed, since the packs were named: no retry of this request can name them.
+                Err(hk::Refusal::OutsideSlot) => return Err(Error::SlotLost(Box::new(self.held_read(&st).await?))),
+                Err(r) => return Err(Error::Refused(r)),
+            };
             let mut man = Body { def: st.body.def.clone(), manifest: req.manifest.clone(), spill: Bytes::new() };
             if form == Form::Spill {
                 // The `m/` first, then the head that names it: a head never names a missing `m/`. A failed PUT is an error and nothing is named; a CAS
@@ -1153,26 +1203,20 @@ impl HeadHandle {
                 man.spill = Bytes::from(at.into_bytes());
             }
             let io = Io::new(&*self.store, &self.key, vec![(st.v_own.head().ver, st.etag.clone())], man.clone());
-            let written = match hk::write(&io, &c).await {
-                Ok(w) => w,
-                Err(e) => {
-                    // No answer and no way to read the head: the commit may have landed. The next call settles it before it uses `V_own`.
-                    st.unresolved = Some(req.manifest.clone());
-                    return Err(e);
-                }
-            };
-            match written {
+            if !st.sent.contains(c.head()) {
+                st.sent.push(*c.head());
+            }
+            match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
                     let ver = o.head().ver;
                     let (etag, _) = io.version(ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied commit left no etag" })?;
                     let done = Committed { published: o.head().published, cut_hw: o.head().cut_hw, ver, tok: o.head().tok };
-                    st.v_own = o;
-                    st.etag = etag;
-                    st.body = man;
+                    st.own(o, etag, man);
                     return Ok(done);
                 }
                 Written::Refused(stored) => {
-                    let v = hk::on_conflict(&stored, false, inc, req.held, &st.v_own, &st.v_a);
+                    let mine = stored.as_ref().is_some_and(|f| hk::was_sent(f.head(), &st.sent));
+                    let v = hk::on_conflict(&stored, mine, inc, req.held, &st.v_own, &st.v_a);
                     match v.conflict {
                         Conflict::Gone => return Err(Error::Gone),
                         Conflict::Fenced => return Err(Error::Fenced { stored: stored.map_or(0, |f| f.head().tok) }),
@@ -1183,13 +1227,17 @@ impl HeadHandle {
                             // The adopted body carries the manifest bytes: a spilled foreign head is read from its `m/` (s9.6).
                             let r = self.spills.resolve(&self.key, io.last_read(&f)?).await?;
                             moved |= f.head().ver != st.v_own.head().ver;
-                            Self::adopted(&mut st, o, &r);
+                            st.own(o, r.etag.clone(), r.body.clone());
                             if v.conflict == Conflict::SlotLost {
                                 return Err(Error::SlotLost(Box::new(r)));
                             }
                             if v.conflict == Conflict::Adopt {
-                                // The stored bytes are ours: the commit landed.
-                                return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok });
+                                if f.head() == c.head() {
+                                    // The store holds what this call sent: it landed.
+                                    return Ok(Committed { published: f.head().published, cut_hw: f.head().cut_hw, ver: f.head().ver, tok: f.head().tok });
+                                }
+                                // An earlier unanswered commit of this writer landed: this one is made over it.
+                                continue;
                             }
                             rebased += 1;
                             if next_try(Site::ManifestRebase, rebased, true) == Next::GiveUp {
@@ -1218,6 +1266,7 @@ impl HeadHandle {
             let io = Io::new(&*self.store, &self.key, vec![], Body::default());
             let Some(f) = io.read().await? else { return Err(Error::Gone) };
             let r = io.last_read(&f)?;
+            self.observe(&mut st, &f, r.clone(), held).await?;
             let inc = st.v_own.head().inc;
             let c = hk::step_fresh(&f, &FreshEvent::Resize { inc, held, def: content_id(&def) }).map_err(Error::Refused)?;
             let body = Body { def: def.clone(), ..r.body.clone() };
@@ -1226,9 +1275,7 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     if f.head().ver == st.v_own.head().ver {
                         let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied resize left no etag" })?;
-                        st.v_own = o;
-                        st.etag = etag;
-                        st.body = body;
+                        st.own(o, etag, body);
                     }
                     return Ok(());
                 }
@@ -1260,6 +1307,7 @@ impl HeadHandle {
                 return Ok(());
             }
             let r = io.last_read(&f)?;
+            self.observe(&mut st, &f, r.clone(), held).await?;
             let inc = st.v_own.head().inc;
             let c = hk::step_fresh(&f, &FreshEvent::Clear { inc, held }).map_err(Error::Refused)?;
             let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
@@ -1267,9 +1315,7 @@ impl HeadHandle {
                 Written::Landed(o) => {
                     if f.head().ver == st.v_own.head().ver {
                         let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied clear left no etag" })?;
-                        st.v_own = o;
-                        st.etag = etag;
-                        st.body = r.body;
+                        st.own(o, etag, r.body);
                     }
                     return Ok(());
                 }
@@ -1297,14 +1343,13 @@ impl HeadHandle {
             let inc = st.v_own.head().inc;
             let Ok(c) = hk::step_fresh(&f, &FreshEvent::Restamp { inc, held, mark, since }) else { return Ok(()) };
             let r = io.last_read(&f)?;
+            self.observe(&mut st, &f, r.clone(), held).await?;
             let io = Io::new(&*self.store, &self.key, vec![(f.head().ver, r.etag.clone())], r.body.clone());
             match hk::write(&io, &c).await? {
                 Written::Landed(o) => {
                     if f.head().ver == st.v_own.head().ver {
                         let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied restamp left no etag" })?;
-                        st.v_own = o;
-                        st.etag = etag;
-                        st.body = r.body;
+                        st.own(o, etag, r.body);
                     }
                     return Ok(());
                 }
@@ -1337,8 +1382,8 @@ impl HeadHandle {
         match hk::write(&io, &c).await? {
             Written::Landed(o) => {
                 let (etag, _) = io.version(o.head().ver).ok_or(Error::Corrupt { key: self.key.clone(), why: "an applied live left no etag" })?;
-                st.v_own = o;
-                st.etag = etag;
+                let body = st.body.clone();
+                st.own(o, etag, body);
                 Ok(())
             }
             Written::Refused(stored) => match hk::reread(&stored, inc) {
