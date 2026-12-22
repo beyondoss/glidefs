@@ -94,6 +94,7 @@ mut_create_conflict_retries = []
 mut_halt_without_fence = []
 # pack_index: every index entry is admitted, as `parse_pack_index` did: glidefs `pack::tests::a_pack_index_that_no_writer_produces_is_refused`.
 mut_p1_today = []
+mut_index_unchecked = []
 # pack_layout::cid_domain ignores the format version: Verus red on `thm_cids_of_different_format_versions_never_collide`; `block::pack::tests::a_content_id_is_domain_separated_by_the_pack_format_version`.
 mut_cid_no_domain = []
 # pack_layout::trailer writes nonzero reserved bytes: Verus red on `trailer`'s ensures; `block::pack::tests::the_small_and_the_multipart_path_write_the_same_object`.

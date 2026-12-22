@@ -373,6 +373,7 @@ mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
 mut_own_conflict_ends_the_drain	-	kernels+glidefs:a_publish_that_is_always_raced_gives_up_after_its_bound	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-
+mut_index_unchecked	y	glidefs:every_flipped_bit_of_a_pack_footer_is_refused	-
 mut_pack_append_sends	-	glidefs:append_below_a_part_touches_no_store_and_a_full_part_is_the_first_request	-
 mut_pack_claim_plain_put	-	glidefs:a_pack_claim_that_already_stands_is_refused_and_left	-
 mut_pack_margin_never_goes	y	kernels	-

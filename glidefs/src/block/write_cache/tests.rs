@@ -4260,6 +4260,29 @@ async fn test_cross_flush_dedup_cold_read_from_s3() {
     assert!(data.iter().all(|&b| b == 0x42), "cold read from S3 after dedup must return correct data");
 }
 
+/// A block that fails its hash drops the cached index that named it, and the read is made once more: a healed store path (or a damaged local
+/// copy of an index) does not leave the block unreadable until the daemon restarts.
+#[tokio::test]
+async fn a_block_that_fails_its_hash_drops_the_cached_index_and_is_read_again() {
+    const BS: usize = 128 * 1024;
+    let h = V2Harness::with_config(BS as u64 * 4, BS).await;
+    let written: Vec<u8> = (0..2 * BS).map(|i| (i / 7) as u8).collect();
+    h.cache.write(0, &written).unwrap();
+    h.flush().await;
+    let pack = h.manifest().chunk_pack_ids(0).expect("chunk 0 has a pack")[0];
+    let good = h.content_store.get_pack_index(0, pack).await.unwrap();
+    let mut bad = good.clone();
+    for e in &mut bad {
+        e.hash.0[0] ^= 1;
+    }
+    for len in [BS, 2 * BS] {
+        h.pack_index_cache.insert_entries(pack, &bad);
+        assert_eq!(h.pack_index_cache.get_entries(pack).await.as_deref(), Some(&bad[..]), "the damaged index is the cached one");
+        assert!(h.read(0, len).await[..] == written[..len], "read of {len} bytes");
+        assert_eq!(h.pack_index_cache.get_entries(pack).await.as_deref(), Some(&good[..]), "the cached index is the store's again");
+    }
+}
+
 /// End-to-end zstd: the production flush path compresses with zstd, uploads to
 /// S3, the block is evicted, and a cold read resolves pack-index → S3 →
 /// `decompress_block`. Asserts BOTH that the stored pack is actually zstd-framed

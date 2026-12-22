@@ -119,7 +119,7 @@ For each chunk (one pack per chunk per flush cycle):
     │   ├── WriteMultipart::new(put_multipart_opts(...))   ← streaming S3 upload
     │   ├── Write 16-byte header
     │   ├── For each block: writer.put(Bytes::from(compressed))  ← freed immediately
-    │   ├── Write block index footer (N × 28 bytes, sorted by chunk_offset)
+    │   ├── Write the index checksum (16 bytes) and the block index (N × 28 bytes, sorted by chunk_offset)
     │   ├── Write 8-byte GLIX trailer
     │   └── writer.finish()  ──► S3 at the pack's key (PackRef::key, built by key_grammar::build)
     ├── PackIndexCache::insert_entries(pack_ref, entries)
@@ -159,7 +159,7 @@ Each pack is self-describing — the block index is a footer (trailer → index 
 | Export | A virtual block device served over a transport, with its own cache and S3 prefix | Not a filesystem — raw blocks only |
 | Block | Fixed-size unit of data (default 128 KB to match ZFS recordsize) | Not variable-sized |
 | Volume Chunk | 128 MiB range of blocks (1,024 blocks of 128 KB = 1 ext4 block group). The unit of pack scoping, compaction, and metadata management. | Not a 128 KB block — "chunk" means 128 MiB range. Aligns with ext4 block groups, bounding database scatter to 2–3 chunks per flush |
-| Pack | GLPK S3 object containing compressed blocks scoped to one volume chunk (zstd by default; legacy LZ4 packs still read via per-block codec auto-detection). Footer-indexed: header + block data + index footer + GLIX trailer. | Not cross-chunk |
+| Pack | GLPK S3 object containing compressed blocks scoped to one volume chunk (zstd by default; legacy LZ4 packs still read via per-block codec auto-detection). Footer-indexed: header + block data + footer (checksum, index, GLIX trailer). | Not cross-chunk |
 | PackRef | A manifest's name for a pack (`block/pack_ref.rs`): `Chunk(id)` is a base or layer pack at `chunks/{idx:04}/{id:016x}.pack` (written by bless and the OCI importer, shared by every fork of the base), `Vol{vol, inc, tok, seq, cid}` is a volume's own pack at `p/{h}/{vol}/{inc}/{tok}/{seq}.{cid}` (layout v5.1 s1, s3). The `(vol, inc, tok)` triple is interned, so a ref is `Copy`; the GLVM manifest stores the triples once in a source table (flag bit 2, `FLAG_SOURCES`) and each ref as `source, seq (varint), cid`. A manifest that names only `chunks/` packs keeps the plain `[u64]` form. `PackSlot` (V_own's `inc` and `published`) names a flush's packs at `published + 1`, decided by `pack_window::may_name_exec`; a flush with no slot fails (`CacheError::NoPackSlot`). When the head's CAS answers `SlotLost` (exactly one foreign commit on the attach version, s4.3) `WriteCache::restage_after_slot_lost` rebuilds the in-memory manifest from the stored head, moves the `PackSlot` to the adopted head, asks `manifest_publish::restage_plan` which Dirty or Syncing blocks to upload again (each block's key is the pack it was last uploaded in and no commit has named: `CacheInner::staged_keys`, cleared when a commit lands), and fails the pass with `CacheError::SlotLost { restage }` (a retry, not a fence, and never retried in place: the manifest no longer names the pass's blocks). The failed pass gives back exactly the blocks of `restage` (`flush_dirty_inner` requeues the plan and nothing else; a block the stored head names stays as the pass left it and the next pass's flushing-file recovery settles it), so eviction still needs a head that names the block, and the next pass names its packs at the slot after the foreign commit. A stored manifest that cannot be read ends in `CacheError::SlotLostUnreadable`: the writer is fenced, nothing retries in place. The model's `Adder` (`models/src/v51.rs`) calls the same `restage_plan` after a refused commit. `head::key_of` and `manifest_s3_key` build their keys with `key_grammar::build` (`pack_ref::rel_key`). The old collector scans `VolumeManifest::chunk_packs()` (the `Chunk` refs only); `p/` GC is `gc_pass` (W5). | Not the content id: that is `PackId` (`u64`, `content_pack_id`, a BLAKE3 over `pack_layout::cid_domain` (the GLPK magic and format version) and then each block's `(chunk_offset, hash, comp_length, bytes)`; `pack_layout::thm_cids_of_different_format_versions_never_collide`, `mut_cid_no_domain`), the `{cid}` of both key forms. The small path (`assemble_pack`) and the multipart path (`stream_pack_to_writer`) build their header, index and trailer from the same `pack_header` / `pack_entries` / `pack_footer`, which call `pack_layout::{header, entry, trailer}` (each `ensures` its bytes equal the spec; `mut_pack_trailer_diverges`; the paths' composition is pinned by the byte test, not a lemma), so a key's bytes do not depend on the path that wrote it (tests `the_small_and_the_multipart_path_write_the_same_object`, `upload_pack_writes_the_assembled_bytes_on_both_paths`). Collision-safe: birthday bound ~4.3 billion within one slot of one volume | Not a UUID. Collision-safe: birthday bound ~4.3 billion per chunk, and chunks see hundreds of IDs over their lifetime |
 | VolumeManifest (GLVM) | Binary file mapping `chunk_idx → [pack_id, ...]`. Sparse: only written chunks appear. The root of an export's metadata. CRC32-protected. | Not the full block index — pack IDs point to self-describing packs that contain the block-level index |
 | ChunkEntry | `Vec<PackId>` for one chunk, ordered oldest-to-newest. After compaction: single entry. | Not block-level index — that lives in each pack's embedded index |
@@ -628,12 +628,15 @@ Self-describing S3 object. Each pack is scoped to one volume chunk. The block in
 │   [compressed blocks (zstd default; legacy LZ4 reads too)] │
 │   Offsets in index are absolute from pack start            │
 ├────────────────────────────────────────────────────────────┤
-│ Block Index footer (28 bytes × block_count)                │
+│ Index checksum (16 bytes)                                  │
+│   BLAKE3-128 of the index and the trailer                  │
+├────────────────────────────────────────────────────────────┤
+│ Block Index (28 bytes × block_count)                       │
 │   [hash:16][chunk_offset:u32 LE][offset:u32 LE][comp_length:u32 LE]
 │   Sorted by chunk_offset for binary search                 │
 ├────────────────────────────────────────────────────────────┤
 │ Trailer (8 bytes)                                          │
-│   block_count: u16 LE  _reserved: [u8; 2]  magic: "GLIX"   │
+│   block_count: u16 LE  version: u16 = 4    magic: "GLIX"   │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -659,7 +662,20 @@ S3 key: `chunks/{chunk_idx:04}/{pack_id:016x}.pack` (`content_store.rs:stream_ch
 
 **A multipart upload is completed or aborted on every end** (`glidefs_kernels::multipart_abort`, axiom `E-s3-mpu`: an upload that was created and not completed holds billed parts that no listing shows). `BoundedMultipart` (not `WriteMultipart`) owns the upload: `finish` aborts after a failed part, a failed final flush or a failed `complete` (which may or may not have landed); `abort` is the awaited abort for a caller whose stream failed first (`upload_pack`); `Drop` aborts a writer dropped in any other phase (a cancelled future, a panic, an early return) on the runtime, after cancelling the in-flight parts so none lands after the abort. `needs_abort(phase)` decides which phases still hold parts and `abort_next(attempt, reply)` decides each abort's end: an acknowledged abort, or "no such upload", is done; a failed one is retried (100 ms doubling, at most `MAX_ABORT_ATTEMPTS` = 5 requests) and then given up on, counted and logged at ERROR. `GET /metrics` shows `glidefs_multipart_abort_total{result="aborted|retried|abandoned|unscheduled"}`: a non-zero `abandoned` or `unscheduled` means an upload may still hold billed parts, which only the bucket's `AbortIncompleteMultipartUpload` rule (beyond `infra/modules/checkpoint-storage`: whole bucket, 1 day) then reclaims. Drop-spawned aborts are registered: graceful shutdown (`server.rs`) calls `pack::drain_drop_aborts` (10 s bound), and any abort cut off or still pending is counted `result="shutdown_pending"` and logged at ERROR. glidefs writes packs to `glidefs_s3_bucket` (`ansible/roles/glidefs/templates/glidefs.toml.j2:13`; `beyond-checkpoints-<env>`, `ansible/inventory/*/group_vars`), the `infra/modules/checkpoint-storage` bucket. A process killed mid-upload (no graceful shutdown) leaves its upload to that rule alone.
 
-**Fetching the pack index**: `ContentStore::get_pack_index()` suffix-reads the last `1,024 × 28 + 8 = 28,680` bytes. `parse_pack_index` validates the `GLIX` trailer magic, reads `block_count`, then parses the preceding `block_count × 28` bytes as index entries. One S3 round trip, independent of pack size. (`content_store.rs:get_pack_index`, `pack.rs:parse_pack_index`)
+**Fetching the pack index**: `ContentStore::get_pack_index()` suffix-reads 16 KB and, for a pack whose footer is longer (`count × 28 + 24`), reads exactly the footer. `parse_pack_index` is the only parser of an index: it checks the `GLIX` magic, then believes nothing before `pack_index::footer_verdict` has matched the version and the stored checksum against the bytes read, then admits each entry (`pack_index::admit`). A healthy read is one request. (`content_store.rs:get_pack_index`, `pack.rs:parse_pack_index`)
+
+### Bytes from the store are checked before they are believed
+
+Nothing read from the store decides anything before it has matched a check made by its writer.
+
+| Object | Check | Where | On mismatch |
+|---|---|---|---|
+| Pack footer (index, trailer) | BLAKE3-128 stored in the footer, format version, entry order | `pack.rs:parse_pack_index` | read once more, then `PackIndexRefused` naming the key; never cached |
+| Pack block data | BLAKE3-128 named by the verified index | `write_cache/read.rs`, `compact.rs` | the pack's cached index is dropped and the read made once more, then `HashMismatch` / `DecompressFailed` |
+| Head (S3 and DynamoDB) | CRC32C over the fields; BLAKE3-128 ids of the definition, inline manifest and `m/` spill | `head.rs:decode`, `resolve` | refused (`Corrupt`) |
+| Volume, base, snapshot and layer manifest | CRC32C | `volume_manifest.rs:deserialize` | refused |
+
+`glidefs_store_damaged_total{object="pack_index"|"block"}` counts refused replies, healed ones included. The pack header is written but no reader decides anything by it. **Not covered** (no checksum): the JSON objects (image index entries, snapshot index entries, image and layer descriptors, boot-set metadata, run specs), the boot-set block list (a prefetch hint), collector leases, base claims and the promoted base's trailer. Nor does the pack checksum bind an index to its key: a store that answers with another pack's whole footer is caught only by the block hashes of the blocks that footer names.
 
 ### VolumeManifest (GLVM)
 
@@ -884,7 +900,7 @@ Every layer has a verification mechanism. The goal: corruption is detected befor
 | S3 packs | Block data in transit/at rest | BLAKE3-128 | Read path: after S3 fetch + decompress (zstd/LZ4) | `HashMismatch` error |
 | Clean cache (Foyer) | Cached blocks on SSD/memory | BLAKE3-128 | Background scrubber | Evict from cache → re-fetch from S3 |
 | VolumeManifest | Chunk pack list root | CRC32 trailer | On deserialization | Reject manifest |
-| GLPK pack | Block index + data | BLAKE3-128 per block | On block read from S3 | `HashMismatch` error |
+| GLPK pack footer | Block index + trailer | BLAKE3-128 in the footer | Every index read from S3 (`parse_pack_index`) | Read again, then refused |
 | WAL entries | Per-entry metadata | CRC32 trailer | On replay (crash recovery) | Stop replay, discard torn tail |
 | Block state metadata (.meta) | Per-block state + sequence | CRC32 trailer | On load (open/recovery) | Reject file (`InvalidMetadata`) |
 | Dirty blocks (SSD) | Block data between write and flush | CRC32 in `SparseCrcMap` | Flush time: before BLAKE3 computation | Skip block (stays dirty), do NOT launder to S3 |
