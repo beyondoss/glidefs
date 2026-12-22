@@ -2710,7 +2710,7 @@ enum ChunkKey {
     Claim((u32, PackId), u64),
 }
 
-/// What a key under `chunks/` is: `{chunk}/{pack}.pack`, `{chunk}/{pack}.pack.claim`, `{chunk}/{pack}.pack.{owner}.mk`.
+/// What a key under `chunks/` is: `{chunk}/{pack}.pack`, `{chunk}/{pack}.pack.claim`, `{chunk}/{pack}.pack.{owner}[.{try}].mk`.
 fn classify_chunk_key(rel: &str) -> Option<ChunkKey> {
     let (chunk, file) = rel.split_once('/')?;
     let chunk_idx = chunk.parse::<u32>().ok()?;
@@ -2814,9 +2814,10 @@ async fn markers_block(
     Ok((blocking, reclaim))
 }
 
-/// `{hex of the volume name}@{generation:x}.{lease:x}`.
+/// `{hex of the volume name}@{generation:x}.{lease:x}`, then `.{try}` (`marker_release::try_segment`; a marker from before tries has none).
 fn parse_marker_token(token: &str) -> Option<(String, u64, u64)> {
     let (hex, fence) = token.rsplit_once('@')?;
+    let fence = fence.get(..glidefs_kernels::marker_release::fence_len(fence.as_bytes()))?;
     let (g, l) = fence.split_once('.')?;
     let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
     Some((String::from_utf8(bytes).ok()?, u64::from_str_radix(g, 16).ok()?, u64::from_str_radix(l, 16).ok()?))
@@ -6525,6 +6526,20 @@ mod tests {
         let (delta, stats) = reconcile_layers(&s3, db, &state, Duration::ZERO, &budget, false, &CancellationToken::new()).await.unwrap();
         assert_eq!(stats.layers_deleted, 0, "bless B still relies on the layer: its marker blocks the delete");
         assert!(delta.deleted_layers.is_empty());
+    }
+
+    /// The token of a marker key is read the same with a try after it and without one (a marker of the release before tries), a long lease is
+    /// not taken for a try, and the release before tries cannot read a key with one, so its collector keeps the pack. Red under
+    /// `mut_marker_try_unread` and `mut_marker_try_strips_lease`.
+    #[test]
+    fn a_marker_key_reads_back_its_token_with_and_without_a_try() {
+        let vm = |g, l| Some(("vm".to_string(), g, l));
+        assert_eq!(parse_marker_token("766d@1.2"), vm(1, 2));
+        assert_eq!(parse_marker_token("766d@1.2.0123456789abcdef"), vm(1, 2));
+        assert_eq!(parse_marker_token("766d@1.1234567890123456"), vm(1, 0x1234567890123456), "a lease of 16 digits is not a try");
+        assert_eq!(parse_marker_token("766d@1.2.0123"), None, "not a try: unread, so it blocks");
+        // What the release before tries does with the new form: `split_once('.')`, then the rest as the lease.
+        assert!("1.2.0123456789abcdef".split_once('.').is_some_and(|(_, l)| u64::from_str_radix(l, 16).is_err()));
     }
 
     /// The operator's abandon removes a bless's markers of both forms (the older `{image}.mk` an earlier build left, and `{image}.{owner}.mk`) and

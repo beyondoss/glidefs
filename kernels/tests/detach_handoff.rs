@@ -69,6 +69,7 @@ fn a_drain_pass_refused_by_a_handoff_ends_the_drain() {
     assert_eq!(drain_err(DrainErr::Held), Some(DrainEnd::Held));
     assert_eq!(drain_err(DrainErr::Fenced), Some(DrainEnd::Fenced));
     assert_eq!(drain_err(DrainErr::Other), None);
+    assert_eq!(drain_err(DrainErr::Latched), Some(DrainEnd::Exhausted), "a pass no cache can lift is not retried");
 }
 
 /// `mut_c2_claim_skipped`: a create or a purge of an absent name holds it `Closing`; every other admitted request leaves the location alone.

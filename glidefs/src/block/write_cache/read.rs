@@ -7,6 +7,7 @@ use tracing::{debug, instrument, warn};
 
 use crate::block::cache::BlockCache;
 use crate::block::content_store::ContentStore;
+use crate::block::pack::PackIndexEntry;
 use crate::block::pack_ref::PackRef;
 use crate::block::state::Active;
 use glidefs_kernels::read_locate;
@@ -698,104 +699,29 @@ impl WriteCache<Active> {
             return Ok(BlockLocation::Zero);
         }
 
-        // Iterate packs newest-first (last element = newest).
-        // Critical: once we encounter an uncached pack we must NOT resolve from
-        // older cached packs — the uncached pack might contain a newer version of
-        // the block. We stop the first-pass search and fall through to the fetch
-        // path which will load all uncached packs and re-resolve in order.
+        // The walk goes newest first (last element = newest) and leaves a pack behind only on that pack's own index
+        // (`read_locate::walk_step`): an older pack, or zeros, answers only after every newer index was in hand. The first
+        // index the cache does not give ends the cached walk; `walk_fetching` goes on from that pack.
         let mut resolved = None;
-        let mut uncached_packs: Vec<PackRef> = Vec::new();
-
-        for &pack_id in pack_ids.iter().rev() {
-            if !uncached_packs.is_empty() {
-                // Already have uncached newer packs — collect remaining uncached
-                // but don't resolve from older cached entries.
-                if pack_index_cache.get_entries(pack_id).await.is_none() {
-                    uncached_packs.push(pack_id);
+        let mut not_cached = None;
+        for (at, &pack_id) in pack_ids.iter().enumerate().rev() {
+            let entries = pack_index_cache.get_entries(pack_id).await;
+            let (index, named) = look(entries.as_deref(), block_offset);
+            match read_locate::walk_step(index) {
+                read_locate::Walk::Answer => {
+                    resolved = named.map(|e| (pack_id, e.hash, e.offset, e.comp_length));
+                    break;
                 }
-                continue;
-            }
-            // Use get_entries + linear scan instead of lookup_block to avoid
-            // a race where foyer's async insertion hasn't committed for
-            // lookup_block's .get() but has for get_entries' .get(). Both
-            // call the same foyer .get(), but the timing can differ.
-            match pack_index_cache.get_entries(pack_id).await {
-                Some(entries) => {
-                    if let Some(e) = entries.iter().find(|e| e.chunk_offset == block_offset) {
-                        resolved = Some((pack_id, e.hash, e.offset, e.comp_length));
-                        break;
-                    }
-                    // Pack cached but block not in it — try older packs.
-                }
-                None => {
-                    uncached_packs.push(pack_id);
+                read_locate::Walk::Older => {}
+                read_locate::Walk::Needed => {
+                    not_cached = Some(at);
+                    break;
                 }
             }
         }
 
-        // On cache miss: parallel prefetch ALL uncached pack indices for this chunk
-        if !uncached_packs.is_empty() {
-            for &pack_id in &pack_ids {
-                if !uncached_packs.contains(&pack_id)
-                    && pack_index_cache.get_entries(pack_id).await.is_none()
-                {
-                    uncached_packs.push(pack_id);
-                }
-            }
-
-            let mut fetch_futures = Vec::new();
-            for &pack_id in &uncached_packs {
-                let cs = content_store;
-                let ci = chunk_idx;
-                let pid = pack_id;
-                fetch_futures.push(async move {
-                    let result = cs.get_pack_index(ci, pid).await;
-                    (pid, result)
-                });
-            }
-
-            let results = futures::future::join_all(fetch_futures).await;
-            let mut last_fetch_error = None;
-            let mut failed_pack_ids: Vec<PackRef> = Vec::new();
-            for (pid, result) in results {
-                match result {
-                    Ok(entries) => {
-                        pack_index_cache.insert_entries(pid, &entries);
-                    }
-                    Err(e) => {
-                        warn!(
-                            chunk_idx, pack_id = %pid,
-                            error = %e,
-                            "failed to fetch pack index from S3"
-                        );
-                        failed_pack_ids.push(pid);
-                        last_fetch_error = Some(e);
-                    }
-                }
-            }
-
-            // Re-resolve newest-first using get_entries (not lookup_block)
-            // to avoid the foyer async insertion race. If we encounter a
-            // failed pack before finding a resolution, we must error — that
-            // pack might contain a newer version of the block, and returning
-            // older data would be a silent consistency violation.
-            for &pack_id in pack_ids.iter().rev() {
-                if failed_pack_ids.contains(&pack_id)
-                    && let Some(e) = last_fetch_error
-                {
-                    return Err(e.into());
-                }
-                if let Some(entries) = pack_index_cache.get_entries(pack_id).await
-                    && let Some(e) = entries.iter().find(|e| e.chunk_offset == block_offset)
-                {
-                    resolved = Some((pack_id, e.hash, e.offset, e.comp_length));
-                    break;
-                }
-            }
-
-            if resolved.is_none() && let Some(e) = last_fetch_error {
-                return Err(e.into());
-            }
+        if let Some(at) = not_cached {
+            resolved = walk_fetching(&pack_ids[..=at], chunk_idx, block_offset, pack_index_cache, content_store).await?;
         }
 
         // The index walk is over. Where the block comes from is `read_locate::cold_location`'s decision, the one exit to zeros on this path: no
@@ -1544,6 +1470,67 @@ impl WriteCache<Active> {
     }
 }
 
+
+/// A pack's index as this call holds it, and the block's entry in it.
+fn look(entries: Option<&[PackIndexEntry]>, block_offset: u32) -> (read_locate::Index, Option<&PackIndexEntry>) {
+    let Some(entries) = entries else { return (read_locate::Index::NotInHand, None) };
+    match entries.iter().find(|e| e.chunk_offset == block_offset) {
+        Some(e) => (read_locate::Index::Names, Some(e)),
+        None => (read_locate::Index::Lacks, None),
+    }
+}
+
+/// `locate_block`'s walk once the cache lacks an index: `packs` (oldest first, the newest of them the one the cache lacked) are all
+/// brought in hand, the missing ones fetched in parallel, and the walk reads what this call holds. The cache is only told of a
+/// fetched index, never asked for it back: it may have evicted it, or fail to read it. A fetch that failed fails the read if the
+/// walk reaches that pack.
+async fn walk_fetching(
+    packs: &[PackRef],
+    chunk_idx: u32,
+    block_offset: u32,
+    pack_index_cache: &crate::block::pack_index_cache::PackIndexCache,
+    content_store: &ContentStore,
+) -> Result<Option<(PackRef, crate::block::block_map::Blake3Hash, u32, u32)>, CacheError> {
+    let indexes = futures::future::join_all(packs.iter().map(|&pack_id| async move {
+        if let Some(entries) = pack_index_cache.get_entries(pack_id).await {
+            return Ok(entries);
+        }
+        match content_store.get_pack_index(chunk_idx, pack_id).await {
+            Ok(entries) => {
+                pack_index_cache.insert_entries(pack_id, &entries);
+                Ok(std::sync::Arc::<[PackIndexEntry]>::from(entries))
+            }
+            Err(e) => {
+                warn!(chunk_idx, %pack_id, error = %e, "failed to fetch pack index from S3");
+                Err(e)
+            }
+        }
+    }))
+    .await;
+
+    for (&pack_id, index) in packs.iter().zip(indexes).rev() {
+        // GLIDE-009 put back, for the simulator's exam: the fetched index is asked back of the cache and a miss is passed over.
+        let index = match index {
+            Ok(_) if cfg!(feature = "mut_index_miss_skipped") => match pack_index_cache.get_entries(pack_id).await {
+                Some(entries) => Ok(entries),
+                None => continue,
+            },
+            held => held,
+        };
+        let (seen, named) = look(index.as_deref().ok(), block_offset);
+        match read_locate::walk_step(seen) {
+            read_locate::Walk::Answer => return Ok(named.map(|e| (pack_id, e.hash, e.offset, e.comp_length))),
+            read_locate::Walk::Older => {}
+            read_locate::Walk::Needed => {
+                return Err(match index {
+                    Err(e) => e.into(),
+                    Ok(_) => CacheError::DecompressFailed("walk_step: an index in hand is never needed".into()),
+                });
+            }
+        }
+    }
+    Ok(None)
+}
 
 #[cfg(test)]
 mod read_locate_tests {

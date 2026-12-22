@@ -1695,9 +1695,6 @@ where
                     StatusCode::BAD_REQUEST,
                     "Invalid export or base name",
                 ),
-                Err(RouterError::Manifest(m)) => {
-                    error_response(StatusCode::NOT_FOUND, &m)
-                }
                 Err(e) => refusal(name, e),
             }
         }
@@ -2553,6 +2550,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::block::write_cache::CacheError;
     use crate::block::cache::SimpleBlockCache;
     use crate::block::router::RouterConfig;
     use tempfile::TempDir;
@@ -2969,6 +2967,77 @@ mod tests {
         gate.release.notify_one();
         assert_eq!(resizing.await.unwrap(), StatusCode::OK);
         assert_kept_every_write(&router).await;
+    }
+
+    /// Red under `mut_stuck_drain_retries` (the simulator's seed 20057): the one pass of a failed cache is spent, so no drain of it can succeed. A
+    /// resize, a drain and a detach end at once with that error instead of backing off for minutes under the volume's name, and a restart of
+    /// glidefs still finds every write.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_of_a_latched_cache_that_can_never_rotate_ends_at_once() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(&temp, store.clone()).await;
+        write_unflushed(&router, 0, 0x22).await;
+        router.get_handler("vol1").await.expect("attached").flush().unwrap();
+        fail_a_flush(&router).await;
+        write_unflushed(&router, UNFLUSHED, 0x33).await;
+        let q = attach_q(&router, "vol1", "vol1").await;
+        let uri = format!("/api/exports/vol1?{q}");
+        store.set_fail(true);
+        assert!(router.drain_export("vol1").await.is_err(), "the one pass is spent on a store that is down");
+        store.set_fail(false);
+
+        let started = tokio::time::Instant::now();
+        for _ in 0..2 {
+            let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+            let (status, body) = (resp.status(), body_json(resp).await);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert!(body["error"].as_str().unwrap().contains("flushing file cannot be retired"), "{body}");
+        }
+        assert!(matches!(router.drain_export("vol1").await, Err(RouterError::Cache(CacheError::FlushStuck))));
+        assert!(matches!(router.detach_export("vol1").await, Err(RouterError::Cache(CacheError::FlushStuck))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "no backoff: {:?}", started.elapsed());
+        assert_block(&router, 0, 0x22).await;
+        assert_block(&router, UNFLUSHED, 0x33).await;
+
+        // glidefs is restarted on the same directory: the open copies the flushing file back, which gives the drain its one pass again.
+        router.stop_flush_schedulers().await;
+        drop(router);
+        let router = create_test_router_on(&temp, store.clone()).await;
+        let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_block(&router, 0, 0x22).await;
+        assert_block(&router, UNFLUSHED, 0x33).await;
+        router.drain_export("vol1").await.expect("the restarted cache has its pass");
+        router.detach_export("vol1").await.expect("and detaches");
+        let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_block(&router, 0, 0x22).await;
+        assert_block(&router, UNFLUSHED, 0x33).await;
+    }
+
+    /// Red under `mut_create_absent_is_gone` (the simulator's seeds 61535 and 64696): the create's head write gets no answer and did not land,
+    /// so the read that settles it finds nothing. Nothing was purged: the create is told to try again, and the retry succeeds.
+    #[tokio::test]
+    async fn a_create_whose_head_write_is_not_answered_is_retried_not_superseded() {
+        let temp = TempDir::new().unwrap();
+        let store = Arc::new(PutFailingStore::new());
+        let router = create_test_router_with_store(&temp, store.clone()).await;
+        assert_eq!(request(&router, Method::PUT, "/api/exports/src", Some(r#"{"size_gb": 0.01}"#)).await.status(), StatusCode::CREATED);
+        let cut = body_json(request(&router, Method::POST, "/api/exports/src/snapshot", None).await).await;
+        let fork = format!(r#"{{"size_gb": 0.01, "from": "snapshot:{}"}}"#, cut["snapshot_id"].as_str().unwrap());
+        for (name, body) in [("vol1", r#"{"size_gb": 0.01}"#.to_string()), ("child", fork)] {
+            let uri = format!("/api/exports/{name}");
+            store.set_fail(true);
+            let resp = request(&router, Method::PUT, &uri, Some(&body)).await;
+            let retry_after = resp.headers().contains_key("Retry-After");
+            let (status, answer) = (resp.status(), body_json(resp).await);
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {answer}");
+            assert!(retry_after && answer["error"].as_str().unwrap().starts_with("retry_later:"), "{name}: {answer}");
+            store.set_fail(false);
+            let resp = request(&router, Method::PUT, &uri, Some(&body)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{name}: the retry");
+        }
     }
 
     /// The only way to save a failed cache is an upload: while the store refuses it the resize fails, and the export is still served with every
@@ -4559,7 +4628,7 @@ mod tests {
         assert_eq!(again.owed_cleanups(), 0, "and its journal entry");
     }
 
-    /// A purge whose manifest DELETE fails answers an error and leaves the export's definition (the retry handle); if the caller never retries,
+    /// A purge whose head DELETE fails answers an error and leaves the head; for a name nothing serves, if the caller never retries,
     /// the owed purge is finished by a later pass with the token it was admitted with.
     #[tokio::test]
     async fn a_failed_purge_is_owed_and_a_later_pass_finishes_it() {
@@ -4570,6 +4639,15 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst); // an outage: past the delete's bounded retry
+        // Served here, the head's refusal leaves it served and owes nothing: the caller repeats the purge.
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
+        assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
+        assert!(router.get_handler("vol1").await.is_some());
+        assert_eq!(router.owed_cleanups(), 0);
+        let resp = request(&router, Method::DELETE, "/api/exports/vol1", None).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success(), "the purge could not finish: {}", resp.status());
         assert_eq!(router.owed_cleanups(), 1);
@@ -5292,6 +5370,48 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Every refusal a promote's copy verdict can give, and the status it is answered with.
+    #[test]
+    fn a_refused_promote_source_is_answered_by_its_cause() {
+        use glidefs_kernels::copy_verdict::Why;
+        for why in [Why::SourceGone, Why::SourceChanged, Why::SourceTombed, Why::HeadOfAnotherInc, Why::HeadPurging, Why::IncTombed, Why::HeadAbsent, Why::CutHeadGone, Why::CutHeadMoved] {
+            let want = match why {
+                Why::SourceGone | Why::SourceTombed | Why::HeadAbsent | Why::CutHeadGone => 404,
+                Why::HeadOfAnotherInc => 409,
+                Why::HeadPurging | Why::IncTombed => 410,
+                Why::SourceChanged | Why::CutHeadMoved => 503,
+            };
+            let got = refusal("v", crate::block::router::promote_refused(why, "v", 1, "base")).status().as_u16();
+            assert_eq!(got, want, "{why:?}");
+        }
+    }
+
+    /// A read that failed in passing (a damaged reply: the object is flipped and put back) is not "no such snapshot": 503 `retry_later`, and
+    /// the repeat promotes.
+    #[tokio::test]
+    async fn a_promote_that_gave_up_is_answered_retryable() {
+        use futures::TryStreamExt;
+        let temp = TempDir::new().unwrap();
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let router = create_test_router_with_store(&temp, Arc::clone(&store)).await;
+        request(&router, Method::PUT, "/api/exports/vol1", Some(r#"{"size_gb": 0.01}"#)).await;
+        let resp = request(&router, Method::POST, "/api/exports/vol1/snapshot", None).await;
+        let snap: serde_json::Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let body = format!(r#"{{"base_name": "b", "sequence": {}}}"#, snap["sequence"]);
+        let all: Vec<object_store::ObjectMeta> = store.list(None).try_collect().await.unwrap();
+        let key = all.into_iter().map(|m| m.location).find(|k| k.as_ref().contains("/s/")).expect("the snapshot's object");
+        let good = store.get(&key).await.unwrap().bytes().await.unwrap();
+        let mut bad = good.to_vec();
+        bad[24] ^= 1;
+        store.put(&key, bytes::Bytes::from(bad).into()).await.unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote-base", Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key("Retry-After"));
+        store.put(&key, good.into()).await.unwrap();
+        let resp = request(&router, Method::POST, "/api/exports/vol1/promote-base", Some(&body)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -7465,6 +7585,8 @@ mod tests {
         let store = Arc::new(PutFailingStore::new());
         let router = create_test_router_with_store(&temp, store.clone()).await;
         assert_eq!(put_vol1(Arc::clone(&router), 1, 1).await.0, StatusCode::CREATED);
+        // Detached first: a purge of a served export that the head does not answer changes nothing and owes nothing.
+        assert_eq!(request(&router, Method::DELETE, "/api/exports/vol1", None).await.status(), StatusCode::OK);
         store.fail_manifest_deletes.store(100, std::sync::atomic::Ordering::SeqCst);
         let resp = request(&router, Method::DELETE, "/api/exports/vol1?purge=true&generation=1&lease_revision=1", None).await;
         assert!(!resp.status().is_success());
