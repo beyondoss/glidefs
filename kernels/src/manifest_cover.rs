@@ -15,6 +15,9 @@
 //! Liveness: [`lemma_an_ahead_manifest_is_put_by_the_next_flush`] (a failed PUT is retried by the next flush whatever it stages, and its
 //! landing evicts), [`lemma_a_flush_with_nothing_ahead_puts_nothing`] (no extra PUT on the steady path).
 //!
+//! The stored manifest is this writer's only while this writer owns the head. A pass that writes no commit asks ([`must_ask_owner`]):
+//! [`thm_only_the_owner_publishes_blocks`], `mut_unwritten_flush_unasked`.
+//!
 //! Mutation (`scripts/verify-kernels.sh --features mut_new4_today` must go red): the flush PUTs only when it staged a pack (as before).
 
 use vstd::prelude::*;
@@ -45,6 +48,49 @@ pub fn covered(needed: bool, landed: bool) -> (b: bool)
         b == covered_spec(needed, landed),
 {
     !needed || landed
+}
+
+/// Whether a flush pass asks the head if this writer still owns it: the pass is about to evict blocks as published and no commit of its was
+/// written (every block is named by the manifest already, or the commit would have changed nothing: `head_kernel::commit_needed`), so it has
+/// heard nothing from the store. A superseded writer's manifest is not the volume's, and what it names says nothing of what the volume holds.
+///
+/// Mutation: `mut_unwritten_flush_unasked` never asks.
+pub fn must_ask_owner(evicting: bool, committed: bool) -> (b: bool)
+    ensures
+        b == must_ask_owner_spec(evicting, committed),
+{
+    evicting && !committed && !cfg!(feature = "mut_unwritten_flush_unasked")
+}
+
+pub open spec fn must_ask_owner_spec(evicting: bool, committed: bool) -> bool {
+    evicting && !committed && !cfg!(feature = "mut_unwritten_flush_unasked")
+}
+
+/// Whether a pass can end without an error: a commit lands only for the head's owner (the head's CAS and its token fence, `head_kernel`), and
+/// the question [`must_ask_owner_spec`] puts is answered yes only to the owner.
+pub open spec fn pass_ends_ok(evicting: bool, committed: bool, owner: bool) -> bool {
+    &&& committed ==> owner
+    &&& must_ask_owner_spec(evicting, committed) ==> owner
+}
+
+/// A pass that reports blocks published was the owner's: a superseded writer's evicts none, whether or not there was anything to commit.
+pub proof fn thm_only_the_owner_publishes_blocks(evicting: bool, committed: bool, owner: bool)
+    requires
+        pass_ends_ok(evicting, committed, owner),
+        evicting,
+    ensures
+        owner,
+{
+}
+
+/// Liveness (completeness): the owner is never refused, and a pass with no block to evict asks nothing (a drain with nothing dirty makes no
+/// request).
+pub proof fn lemma_the_owner_passes_and_an_idle_pass_asks_nothing(evicting: bool, committed: bool)
+    ensures
+        pass_ends_ok(evicting, committed, true),
+        !must_ask_owner_spec(false, committed),
+        committed ==> !must_ask_owner_spec(evicting, committed),
+{
 }
 
 /// The model: packs named by the in-memory manifest and by the stored one, whether the in-memory one is ahead, the packs blocks were evicted for.
