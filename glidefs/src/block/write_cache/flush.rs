@@ -486,6 +486,11 @@ impl WriteCache<Active> {
         })
     }
 
+    /// The attach id this cache's directory holds (`{name}.attach`).
+    pub(crate) fn local_attach_id(&self) -> Result<glidefs_kernels::cache_loss::Local, CacheError> {
+        self.inner.config.read_attach_id()
+    }
+
     /// The mark this attach's seize carries (`go.mark()`, `cache_loss::mark_to_set`: the id for a `Proceed`, `0` otherwise), persisted in the directory, durably (a temp
     /// file, synced, renamed over the old one, the directory synced, as the held token is) BEFORE the seize's CAS sets it in the head: a head that holds
     /// the mark always has a directory that can own it; a crash between the two leaves an id the head never held, which no verdict reads. A failure
