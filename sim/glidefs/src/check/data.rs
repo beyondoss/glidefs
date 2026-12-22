@@ -11,7 +11,7 @@ use super::copies::Cut;
 use super::ownership::{Disk, Mark, Owner, Served};
 use super::{Rule, Violation};
 use crate::history::{Answer, Boot, DiskLeft, Event, Page, Request, Token, What, holds};
-use crate::plan::{Control, Io, NodeId, Source, StepId, Vol};
+use crate::plan::{Control, Fault, Io, NodeId, Source, StepId, Vol};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -93,6 +93,7 @@ impl Rule for Data {
                 None => {}
             },
             What::Down { boot, disk } => self.down(*boot, *disk),
+            What::Fault { fault: Fault::Stop { node }, .. } => self.stopping(*node),
             _ => {}
         }
         Ok(())
@@ -315,6 +316,14 @@ impl Data {
             }
             Source::Snapshot(of, nth) => Rc::clone(&self.volumes[&of].snapshots[usize::from(nth)].1),
             Source::Base(base) => Rc::clone(&self.bases[&base]),
+        }
+    }
+
+    /// A stopping daemon drains, and clears the writer mark of what it drained clean (`block/router.rs`, `close_export`).
+    fn stopping(&mut self, node: NodeId) {
+        let disk = self.disk(node);
+        for v in self.volumes.values_mut() {
+            v.owner.releasing(Some(disk));
         }
     }
 
