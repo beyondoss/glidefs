@@ -583,7 +583,7 @@ impl GcStats {
         glidefs_kernels::gc_state::run_verdict(
             self.pools_found,
             self.pools_judged,
-            // Some of what keeps an object unjudged is known only of the run (a failed listing of the heads), not of a pool.
+            // A sweep that ran to its end may have left objects unjudged too (its lease expired), and no pool counts that.
             self.sweeps_unfinished == 0 && faults.unjudged.is_empty(),
             self.stopped,
             self.limit_reached(),
@@ -5034,8 +5034,16 @@ mod tests {
         let (stats, _, left) = run_over_pools(3, 2, 0).await;
         assert_eq!((stats.packs_deleted, left), (0, 2), "nothing is deleted on a listing that did not answer");
         assert!(stats.head_listings_failed > 0);
-        assert_eq!(stats.verdict(), (false, false), "a run that kept packs for want of a listing is not complete");
         assert!(exit_verdict(&stats).is_err());
+    }
+
+    /// Every pool was judged and every sweep ended, but the layer sweep's lease expired before some of its claims: those layers were not judged.
+    #[test]
+    fn a_run_whose_sweep_left_objects_unjudged_is_not_complete() {
+        let mut stats = GcStats { discovered: true, pools_found: 1, pools_judged: 1, ..GcStats::default() };
+        assert_eq!(stats.verdict(), (true, true));
+        stats.claims_expired = 1;
+        assert_eq!(stats.verdict(), (false, false));
     }
 
     /// A pool whose last head goes after discovery holds packs no listing has a head for: the guard refuses it on the listing the delete rests
