@@ -1102,7 +1102,7 @@ async fn a_dropped_unflushed_write_does_not_return_with_a_neighbouring_write() {
     let store = glidefs::block::content_store::ContentStore::new_for_test(s3, "test");
     let packs = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
     let volume = parking_lot::RwLock::new(VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32));
-    let clean: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let clean = SimpleBlockCache::new(64 * 1024 * 1024);
     let metrics = glidefs::block::metrics::ExportMetrics::new();
     let page4 = async || cache.read(4 * 4096, 4096, &clean, &packs, &volume, &store, &metrics).await.unwrap();
     assert!(page4().await.iter().all(|&b| b == 0), "the unflushed write is dropped");

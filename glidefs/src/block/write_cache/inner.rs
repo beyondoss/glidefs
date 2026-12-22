@@ -100,6 +100,7 @@ mod sync_file {
         /// The next stretch at or after `from` that holds data, as `(start, end)`; `None`: the rest of the file is a hole.
         /// `lseek` moves the descriptor's position, which nothing reads: all I/O here is positional.
         #[cfg(target_os = "linux")]
+        #[allow(clippy::cast_possible_wrap)] // offsets are below the device size
         pub fn next_data(&self, from: u64) -> std::io::Result<Option<(u64, u64)>> {
             let seek = |at: u64, whence| {
                 // SAFETY: lseek on an open descriptor; no memory is passed.
@@ -122,6 +123,7 @@ mod sync_file {
 
         /// Make `[offset, offset + len)` read zeros and hold no blocks (a punched hole).
         #[cfg(target_os = "linux")]
+        #[allow(clippy::cast_possible_wrap)] // offsets are below the device size
         pub fn punch(&self, offset: u64, len: u64) -> std::io::Result<()> {
             let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
             // SAFETY: fallocate on an open descriptor; no memory is passed.
