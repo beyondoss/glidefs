@@ -47,6 +47,13 @@ Transport ──► ExportRouter ──► BlockHandler
 
 **Backfill on write**: Sub-block writes (e.g., 4KB ext4 blocks into 128KB cache blocks) to NOT_PRESENT blocks fetch the complete block from foyer/S3, overlay the guest data in memory, and write the full 128KB. This ensures every block on SSD is always complete — no partial data, no holes. Once a block is DIRTY, subsequent sub-block writes are fast 4KB pwrites (no backfill until the block is evicted). Cost: one S3 fetch per block per eviction cycle, amortized across all sub-block writes while DIRTY.
 
+**A block that is not present has no bytes in the cache file** (`kernels/src/cache_slot.rs`). A sub-block write to a block the store has no image of is not backfilled: the rest of its slot is taken to be zero, so anything left there would come back with that write. Every way into `NOT_PRESENT` keeps the slot empty:
+
+- **Cold open** (`cache_slot::reopen_slot`, `init.rs`): after recovery has settled every block and before anything is served, each block not present is punched out of the data file (an unflushed write no durable record covers, a CLEAN claim that did not survive). Only what the file holds is walked (`SEEK_DATA`/`SEEK_HOLE`). A fresh cache over an earlier export's data file does the same. A punch that fails fails the open. A passive handoff successor punches nothing: its predecessor is writing the file. A punch lost in a power cut is redone by the next open, since a block counts as present again only after a data-file sync, which persists the punch too.
+- **A data write that fails** (`cache_slot::failed_write_slot`; guest writes, materialized backfills and prefetches, the promote's copy, the ublk zero-copy write): the range it asked for is punched out of every block that is not DIRTY, before the block's claim is given back. Only that range, so a writer beside it in the block loses nothing. If the punch fails, the cache refuses every further write until a restart (`glidefs_slot_punch_failures_total`).
+- **Eviction** needs nothing: the rotation that precedes it starts a new, empty data file, and a block written there afterwards is DIRTY, which is never evicted without another rotation.
+- **Trim and write-zeroes** leave the block present; **a failed backfill fetch** wrote nothing; **a grow** extends the file with a hole.
+
 Hash computation is **deferred to flush time**. The write path does zero hash or CRC work —
 it only claims the blocks (set_present), writes data, marks them dirty, and appends to the WAL.
 BLAKE3 is computed at flush time when the block is read from SSD anyway.
@@ -364,7 +371,7 @@ If a crash occurs mid-flush, the flushing file persists on disk. On startup:
 2. If `{name}.flushing` exists: copy all DIRTY block data from flushing file to active file
 3. fsync the active file and the cache directory, then delete the flushing file (`durability::recover_plan`: the copies are the only copy once the source goes, so they are durable first; the same tail runs in `release_flushing_file`, `recover_pending_flush_file` and the orphan removal in `flush_dirty_inner`)
 
-**Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3).
+**Invariant**: after recovery, no flushing file exists. All blocks are DIRTY (in active) or NOT_PRESENT (in S3). The slot of every NOT_PRESENT block is a hole (see "Backfill on write").
 
 ### What an acknowledged FLUSH makes durable
 

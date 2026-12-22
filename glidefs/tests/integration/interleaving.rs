@@ -1047,6 +1047,8 @@ async fn manifest_window_writes_after_sync() {
 
     // Write NEW data after manifest sync.
     cache.write(0, &vec![0x77; BLOCK_SIZE]).unwrap();
+    // The guest's FLUSH: only a write one covers is owed after a crash.
+    cache.flush().unwrap();
 
     // Crash (drop without re-flush).
     drop(cache);
