@@ -1,0 +1,22 @@
+{
+  "seed": 16454252013629577608,
+  "commit": "unknown",
+  "violation": {"rule":"ownership","kind":"served_a_lost_cache","text":"step 38: volume 0 was opened on node 3 while its writer's cache was elsewhere or lost; since: step 1 Create on node 0: Ok | step 1 Snapshot on node 0: Snapshot(1) | step 9 Attach on node 1: TimedOut | step 9 Attach on node 1: TimedOut | step 31 Attach on node 1: Refused { status: 409, code: \"cache_lost\" } | step 31 Rollback on node 1: Ok | step 31 Attach on node 1: Ok | step 34 Attach on node 0: Refused { status: 409, code: \"cache_lost\" } | step 38 Attach on node 3: Ok"},
+  "plan": {
+    "seed": 16454252013629577608,
+    "nodes": 2,
+    "setup": {"heads":"S3","path":"Handler","flush_blocks":5},
+    "steps": [
+      {"id":1,"gap_ms":0,"act":{"Control":[0,{"Create":{"on":0}}]}},
+      {"id":4,"gap_ms":0,"act":{"Chaos":{"Stall":{"node":1,"for_ms":77701}}}},
+      {"id":9,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}},
+      {"id":20,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":32765,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":25,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":32766,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":27,"gap_ms":0,"act":{"Guest":[0,{"Write":{"page":1,"pages":1,"fua":false,"fill":"Own"}}]}},
+      {"id":31,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":1,"accept_loss":true}}]}},
+      {"id":32,"gap_ms":0,"act":{"Chaos":{"DiskFull":{"node":0,"for_ms":0}}}},
+      {"id":34,"gap_ms":0,"act":{"Control":[0,{"Takeover":{"to":0,"accept_loss":false}}]}},
+      {"id":36,"gap_ms":0,"act":{"Guest":[0,{"Read":{"page":2,"pages":1}}]}}
+    ]
+  }
+}
