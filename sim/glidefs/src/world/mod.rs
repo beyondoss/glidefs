@@ -16,7 +16,7 @@ use std::time::Duration;
 
 /// How long a caller waits for any one answer.
 const DEADLINE: Duration = Duration::from_secs(120);
-/// How much of a volume one read of the final look asks for, and how much it writes first.
+/// The most one read of the final look asks for, and how much it writes first.
 const LOOK_PAGES: u32 = 256;
 const LOOK_WRITE: u32 = 4;
 
@@ -93,8 +93,8 @@ impl World {
         self.history.push(What::Answer { step, call: 0, answer });
     }
 
-    /// Heal everything and let owed work finish. Then each attached volume takes a write, a flush and a read of it, and is read in full, so
-    /// the rules see that it still works and what it ended up holding.
+    /// Heal everything and let owed work finish. Then each attached volume takes a write, a flush and a read of it, and every range the plan
+    /// wrote on it is read, so the rules see that it still works and what it ended up holding.
     fn settle(&self, cloud: &Cloud, plan: &Plan) {
         self.healed();
         cloud.heal();
@@ -111,7 +111,7 @@ impl World {
             let Some(size) = node.volume_pages(vol, DEADLINE) else { continue };
             let write = Io::Write { page: 0, pages: LOOK_WRITE, fua: false };
             let mut ios = vec![write, Io::Flush, Io::Read { page: 0, pages: LOOK_WRITE }];
-            ios.extend((0..size).step_by(LOOK_PAGES as usize).map(|page| Io::Read { page, pages: LOOK_PAGES.min(size - page) }));
+            ios.extend(looked_at(plan, vol, size).into_iter().map(|(page, pages)| Io::Read { page, pages }));
             for io in ios {
                 step += 1;
                 self.guest(node, step, vol, io);
@@ -127,6 +127,29 @@ impl World {
         });
         creates.collect()
     }
+}
+
+/// What the final look reads of a volume of `size` pages: each range the plan wrote to it, and its last pages, which most plans leave untouched
+/// and which must still read zeros. The whole volume would cost a scheduling step for every block of it.
+fn looked_at(plan: &Plan, vol: Vol, size: u32) -> Vec<(u32, u32)> {
+    let mut wrote: Vec<(u32, u32)> = plan
+        .steps
+        .iter()
+        .filter_map(|s| match s.act {
+            Act::Guest(v, Io::Write { page, pages, .. } | Io::Zero { page, pages, .. }) if v == vol => Some((page, page.saturating_add(pages))),
+            _ => None,
+        })
+        .chain([(size.saturating_sub(LOOK_WRITE), size)])
+        .collect();
+    wrote.sort_unstable();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (from, to) in wrote.into_iter().map(|(from, to)| (from, to.min(size))).filter(|(from, to)| from < to) {
+        match ranges.last_mut() {
+            Some((_, end)) if from <= *end => *end = to.max(*end),
+            _ => ranges.push((from, to)),
+        }
+    }
+    ranges.into_iter().flat_map(|(from, to)| (from..to).step_by(LOOK_PAGES as usize).map(move |p| (p, LOOK_PAGES.min(to - p)))).collect()
 }
 
 /// Whether an answer says the thing was done.
