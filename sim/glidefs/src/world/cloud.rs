@@ -19,8 +19,8 @@ use crate::plan::LinkFault;
 use async_trait::async_trait;
 use glidefs::config::StorageConfig;
 use glidefs::metastore::dynamo::{DdbApi, DdbMetaStore};
-use glidefs::metastore::objects::{HEAD_WRITE_TIMEOUT, ObjectMetaStore};
-use glidefs::metastore::{CondDelete, MetaStore, probe};
+use glidefs::metastore::objects::ObjectMetaStore;
+use glidefs::metastore::{CondDelete, HEAD_WRITE_TIMEOUT, MetaStore, probe};
 use glidefs::parse_object_store::{S3CreateOnly, S3Delete};
 use http_body_util::BodyExt;
 use mem_ddb::MemDdb;
@@ -267,8 +267,8 @@ impl Link {
         let base = Path::from(format!("{DB_PATH}/metastore"));
         let sentinel = ObjectMetaStore::new(self.store(HEAD_WRITE_TIMEOUT, once), self.delete(HEAD_WRITE_TIMEOUT), base)
             .with_reader(self.store(request_timeout(), RetryConfig::default()));
-        // `ddb_store` gives the DynamoDB transport the storage request timeout, on reads and writes alike.
-        let api = Arc::new(Table { link: self.clone(), bound: request_timeout() });
+        // `HttpApi::new` bounds every DynamoDB request as a head write, reads too.
+        let api = Arc::new(Table { link: self.clone(), bound: HEAD_WRITE_TIMEOUT });
         DdbMetaStore::with_api(api, TABLE, POOL, Arc::new(sentinel))
     }
 
