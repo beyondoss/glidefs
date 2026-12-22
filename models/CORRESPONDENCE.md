@@ -5,31 +5,31 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 
 | step | what it stands for | production site |
 |---|---|---|
-| `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:1310` |
-| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests) | `glidefs/src/cli/gc.rs:2253` |
-| `GcListHeads` | collector: LIST the heads (the head register), the first class of a scan | `glidefs/src/cli/gc.rs:2538` |
-| `GcGetHead` | collector: GET one listed head (a Creating child head is a root) | `glidefs/src/cli/gc.rs:2620` |
-| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:2655` |
-| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:2668` |
-| `GcListManifests` | collector: LIST manifests/ (bases and self-tags), pages | `glidefs/src/cli/gc.rs:2442` |
-| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:2275` |
-| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:1840` |
-| `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1509` |
+| `GcListChunks` | collector: LIST chunks/ (packs and markers, one listing), pages | `glidefs/src/cli/gc.rs:1694` |
+| `GcScanAfter` | collector: the next root class to scan, from the kernel (gc_scan::scan_after: heads, snapshots, manifests) | `glidefs/src/cli/gc.rs:2668` |
+| `GcListHeads` | collector: LIST the heads (the head register), the first class of a scan | `glidefs/src/cli/gc.rs:2963` |
+| `GcGetHead` | collector: GET one listed head (a Creating child head is a root) | `glidefs/src/cli/gc.rs:3045` |
+| `GcListSnapshots` | collector: LIST snapshots/, pages | `glidefs/src/cli/gc.rs:3080` |
+| `GcGetSnapshot` | collector: GET one listed snapshot (16 wide, any order) | `glidefs/src/cli/gc.rs:3093` |
+| `GcListManifests` | collector: LIST manifests/ (bases and self-tags), pages | `glidefs/src/cli/gc.rs:2867` |
+| `GcGetManifest` | collector: GET one listed manifest (16 wide, any order); 404 = vanished, skipped | `glidefs/src/cli/gc.rs:2690` |
+| `GcAction` | collector: the first-scan decision for a listed pack (gc_liveness::gc_action) | `glidefs/src/cli/gc.rs:2246` |
+| `GcClockGet` | collector: read the wall clock for a scratch marker's reclaim decision (gc_liveness::marker_reclaimable_at) | `glidefs/src/cli/gc.rs:1893` |
 | `GcBaseClaimGet` | collector: GET the base name of a scratch whose marker is reclaimable, before reclaiming it (promote_base::reap_verdict) | `glidefs/src/block/content_store.rs:1126` |
 | `GcBaseClaimReap` | collector: DELETE the scratch's claim on its base name, If-Match the version read, BEFORE its markers go | `glidefs/src/block/content_store.rs:1130` |
 | `WrClockGet` | bless: read the wall clock and ask the kernel whether the scratch's token is expired, before the base is published (bless_may_publish_at) | `glidefs/src/block/router.rs:5893` |
 | `Tick` | the wall clock advances (no production line: time passes; the reads are `now_ms()`) | `glidefs/src/block/lease.rs:12` |
-| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2329` |
-| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2338` |
-| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable_at, through Reclaim::marker) | `glidefs/src/cli/gc.rs:2376` |
-| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:1903` |
+| `GcMarkersList` | collector: LIST the markers on one pack key (markers_block) | `glidefs/src/cli/gc.rs:2744` |
+| `GcMarkerStampGet` | collector: GET the marker holder's volume manifest for its fence stamp | `glidefs/src/cli/gc.rs:2753` |
+| `GcMarkerReclaimable` | collector: may this marker be removed (gc_liveness::marker_reclaimable_at, through Reclaim::marker) | `glidefs/src/cli/gc.rs:2791` |
+| `GcClaimPut` | collector: PUT its own claim, create-only | `glidefs/src/cli/gc.rs:2314` |
 | `GcClaimTakeBack` | collector: a claim PUT that errored may have landed: DELETE it | `glidefs/src/block/content_store.rs:2674` |
-| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:1916` |
-| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision, through PackVerdict::decide) | `glidefs/src/cli/gc.rs:1987` |
-| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:2006` |
-| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:2049` |
-| `GcRecordPut` | collector: PUT the pass record (create-only) before the second scan lists the heads (gc_scan::record_begins) | `glidefs/src/cli/gc.rs:2203` |
-| `GcRecordGet` | collector: read the own pass record: back after an ambiguous PUT, and before any delete (gc_scan::record_begins, record_stands) | `glidefs/src/cli/gc.rs:2232` |
+| `GcReclaimMarkerDelete` | collector: DELETE a reclaimable marker | `glidefs/src/cli/gc.rs:2327` |
+| `GcDeleteDecision` | collector: delete or release after the second scan (gc_liveness::delete_decision, through PackVerdict::decide) | `glidefs/src/cli/gc.rs:2401` |
+| `GcDeletePack` | collector: DELETE the pack (an error is logged; the own claim goes either way) | `glidefs/src/cli/gc.rs:2420` |
+| `GcClearClaim` | collector: DELETE its own claim | `glidefs/src/cli/gc.rs:2463` |
+| `GcRecordPut` | collector: PUT the pass record (create-only) before the second scan lists the heads (gc_scan::record_begins) | `glidefs/src/cli/gc.rs:2618` |
+| `GcRecordGet` | collector: read the own pass record: back after an ambiguous PUT, and before any delete (gc_scan::record_begins, record_stands) | `glidefs/src/cli/gc.rs:2647` |
 | `GcRecordDelete` | collector: DELETE the pass record once the deletes are done | `glidefs/src/block/content_store.rs:2698` |
 | `WrMarkerPut` | writer: PUT the pending-publish marker before the first byte of the pack | `glidefs/src/block/content_store.rs:2205` |
 | `WrPackPut` | writer: PUT the pack, create-only | `glidefs/src/block/content_store.rs:2368` |
@@ -93,8 +93,8 @@ is stale or an anchor is gone. Each row: a step an actor takes in the models (`m
 | `V51PurgeClaim` | v5.1 purge: the claim, a head CAS to Purging (token MAX) | `kernels/src/head_kernel.rs:1229` |
 | `V51PurgeIncTomb` | v5.1 purge: the incarnation tomb, create-only, before the head goes | `kernels/src/gc_pass.rs:1431` |
 | `V51PurgeHead` | v5.1 purge: DELETE the head if it is still the claim | `kernels/src/head_kernel.rs:1295` |
-| `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2558` |
-| `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2563` |
+| `V51ReapGet` | v5.1 reaper: GET a head old enough to be stale, judge it Creating (gc_liveness `creating_head_reapable`) | `glidefs/src/cli/gc.rs:2983` |
+| `V51ReapDelete` | v5.1 reaper: DELETE the head at the version judged (HeadRegister::reap_creating) | `glidefs/src/cli/gc.rs:2988` |
 | `V51AttachGet` | attach: the head read the fence decides on (`attach_seize`); `attach_on` may be handed the read the route already made, which only makes it older | `glidefs/src/head.rs:798` |
 | `V51AttachSeize` | attach: the seize, one CAS on the version of the read the decision was made on (`step_fresh` Seize); a head that moved is a refused CAS and the attach reads again; this attacher carries no writer mark; the cache-loss verdict over each re-read is modelled by `HoAttDecide` (`handoff.rs`) | `glidefs/src/head.rs:826` |
 | `HoWriteEnter` | guest write reaches a daemon: the write gate admits it (handoff_phase::enter) and counts it in flight | `glidefs/src/handoff/gate.rs:98` |
