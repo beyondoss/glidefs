@@ -8,6 +8,7 @@ mod lanes;
 mod look;
 mod node;
 mod stale;
+mod tail;
 
 use crate::history::{Answer, History, What};
 use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};

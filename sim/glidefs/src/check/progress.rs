@@ -616,7 +616,7 @@ impl Rule for Progress {
             What::Stale { step } => {
                 self.stale.insert(*step);
             }
-            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } | What::LostTail { .. } => {}
             What::Rotted { node, vol, .. } => self.rotted(*node, *vol),
         }
         Ok(())

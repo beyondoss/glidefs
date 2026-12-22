@@ -1537,6 +1537,32 @@ fn a_copy_carries_the_flips_uploaded_before_it_was_cut() {
     }
 }
 
+#[test]
+fn a_flipped_unwitnessed_record_may_cost_unpublished_writes_of_its_volume_after_a_power_loss() {
+    // `publish`: a drain covers the write before the cut. `lost`: the volume whose WAL's end was damaged, if any.
+    let after = |publish: bool, lost: Option<Vol>, found: fn(StepId) -> Page| {
+        let mut h = H::new();
+        let a = h.write(0);
+        h.flush(0);
+        if publish {
+            h.snapshot();
+        }
+        h.down(0, DiskLeft::SyncedAtLeast);
+        if let Some(vol) = lost {
+            h.push(What::LostTail { node: 0, vol });
+        }
+        h.push(What::Up(h.boot(0)));
+        h.read(0, found(a));
+        h
+    };
+    after(false, Some(0), |_| ZERO).legal();
+    after(false, Some(0), w).legal();
+    after(false, None, |_| ZERO).illegal("lost_flushed_write");
+    after(false, Some(1), |_| ZERO).illegal("lost_flushed_write");
+    after(true, Some(0), |_| ZERO).illegal("lost_flushed_write");
+    after(false, Some(0), |_| Page::Garbage).illegal("garbage");
+}
+
 /// Every file of the cache directory that is not a data file, and a stored object, which no `Rotted` names.
 #[test]
 fn a_flip_anywhere_else_excuses_no_wrong_bytes() {

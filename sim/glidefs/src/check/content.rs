@@ -310,6 +310,16 @@ impl Content {
         self.0.iter_mut().for_each(|w| w.crash(now, torn));
     }
 
+    /// The disk dropped marks of writes it had flushed: what the store holds may be read again.
+    pub fn lose_tail(&mut self) {
+        for w in &mut self.0 {
+            for c in w.clusters.iter_mut().filter(|c| c.in_store) {
+                (c.place, c.on_disk) = (Place::Initial, true);
+            }
+            w.covered = None;
+        }
+    }
+
     /// The volume is served from another disk, or (`same_disk`) from this one after its loss was accepted.
     pub fn reload(&mut self, now: Time, same_disk: bool) {
         self.0.iter_mut().for_each(|w| w.reload(now, same_disk));

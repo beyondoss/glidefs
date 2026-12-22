@@ -473,6 +473,7 @@ fn tell(plan: &Plan, outcome: &Outcome) -> String {
                 let at = page.map_or(String::new(), |p| format!(", page {p}"));
                 line("", None, None, format!("flipped a bit of {file}{at} on node{node}"))
             }
+            What::LostTail { node, vol } => line("", None, None, format!("node{node} may read back a flipped last record of volume {vol}'s WAL as unfinished")),
             What::NotSimulated { step } => line("", None, Some(*step), "NOT SIMULATED".into()),
             What::Stale { step } => line("", None, Some(*step), "from the replaced holder".into()),
             What::Up(b) => line(boot(*b), None, None, "up".into()),

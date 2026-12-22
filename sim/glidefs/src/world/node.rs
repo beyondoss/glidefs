@@ -23,6 +23,7 @@
 //! answer a slot the caller watches.
 use super::cloud::Link;
 use super::guest::Transport;
+use super::tail;
 use crate::history::{Answer, Boot, DiskLeft, History, PAGE, What};
 use crate::plan::{GuestPath, Io, NodeId, Setup, StepId, Vol};
 use bytes::Bytes;
@@ -102,6 +103,7 @@ pub struct Node {
     history: Arc<History>,
     machine: Mutex<Machine>,
     disk: Disk,
+    flips: Mutex<tail::Flips>,
 }
 
 #[derive(Default)]
@@ -287,7 +289,7 @@ impl Node {
     pub fn new(id: NodeId, dir: PathBuf, setup: Setup, link: Link, history: Arc<History>) -> Arc<Node> {
         std::fs::create_dir_all(&dir).expect("a cache directory");
         let disk = Disk::mount(&dir);
-        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk })
+        Arc::new(Node { id, dir, setup, link, history, machine: Mutex::default(), disk, flips: Mutex::default() })
     }
 
     fn machine(&self) -> std::sync::MutexGuard<'_, Machine> {
@@ -429,6 +431,23 @@ impl Node {
         for p in procs {
             self.gone(&p, disk);
         }
+        if disk == DiskLeft::SyncedAtLeast {
+            self.flips().cut();
+            self.lost_tails();
+        }
+    }
+
+    fn flips(&self) -> std::sync::MutexGuard<'_, tail::Flips> {
+        self.flips.lock().expect("no thread dies holding the flips")
+    }
+
+    /// Tell the history of each volume whose WAL the next open will read with a flipped record it takes for unfinished ([`tail`]).
+    fn lost_tails(&self) {
+        let lost: std::collections::BTreeSet<Vol> =
+            self.flips().wals().filter(|(_, path, at, byte)| self.disk.peek(path).is_some_and(|wal| tail::unfinished(&wal, *at, *byte))).map(|f| f.0).collect();
+        for vol in lost {
+            self.history.push(What::LostTail { node: self.id, vol });
+        }
     }
 
     /// How often the machine has restarted. A daemon that restarts alone leaves it, and the guests run on.
@@ -493,7 +512,18 @@ impl Node {
 
     pub fn flip_bits(&self, n: u32) {
         for (path, at) in self.disk.flip_bits(n) {
-            self.history.push(self.rotted(&path, at));
+            let what = self.rotted(&path, at);
+            if let What::Rotted { vol: Some(vol), ref file, .. } = what
+                && file.ends_with(".wal")
+                && let Some(&byte) = self.disk.peek(&path).as_ref().and_then(|wal| wal.get(at as usize))
+            {
+                self.flips().flipped(vol, path, at as usize, byte);
+            }
+            self.history.push(what);
+        }
+        // The machine lost power and no daemon has opened anything since: the flip is read by the same open.
+        if self.flips().unopened() {
+            self.lost_tails();
         }
     }
 
@@ -538,6 +568,7 @@ impl Node {
         });
         let Some(daemon) = started else { self.exit(me, None) };
         me.up.store(true, Ordering::Relaxed);
+        self.flips().opened();
         self.history.push(What::Up(me.boot));
         me.bell.ring();
         for order in &inbox {

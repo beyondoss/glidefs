@@ -13,6 +13,9 @@
 //! history does not see uploads, so a disk may have uploaded from the first moment it both held the volume and ran a process, after the hit: a
 //! running daemon compares a block with the CRC of the guest's buffer (`write_cache/flush.rs`), but not every page has one. Zeros, older values and
 //! other pages' bytes stay illegal, flipped or not. So does every flipped bit in any other file, and in a stored object.
+//!
+//! One flipped bit loses flushed writes, and only so: a WAL record that no later record shows a completed sync to cover, read by the open after a
+//! power loss, looks like an unfinished write ([`What::LostTail`]). What was published is kept.
 use super::content::{Content, Time};
 use super::copies::Cut;
 use super::ownership::{Ask, Call as Key, Disk, Owner, Ran, Served};
@@ -150,6 +153,7 @@ impl Rule for Data {
                 self.stale.insert(*step);
             }
             What::Down { boot, disk } => self.down(*boot, *disk),
+            What::LostTail { node, vol } => self.lost_tail(*node, *vol),
             What::Up(boot) => {
                 self.up.insert(boot.node, boot.boot);
             }
@@ -581,6 +585,19 @@ impl Data {
             self.keep(vol);
             self.volumes.get_mut(&vol).expect("just listed").pages.values_mut().for_each(|p| p.crash(now, false));
         }
+    }
+
+    /// `ARCHITECTURE.md` ("What Is NOT Verified"): after a power loss, a flipped record that no later one witnesses reads as a torn tail. Only
+    /// what was never published can go, and only from the disk that holds the volume.
+    fn lost_tail(&mut self, node: NodeId, vol: Vol) {
+        let disk = self.disk(node);
+        if self.volumes.get(&vol).is_none_or(|v| v.owner.holder != Some(disk)) {
+            return;
+        }
+        self.keep(vol);
+        let v = self.volumes.get_mut(&vol).expect("just found");
+        v.story.push(format!("node{node} lost the unwitnessed end of its WAL to a flipped bit"));
+        v.pages.values_mut().for_each(|p| p.lose_tail());
     }
 
     fn down(&mut self, boot: Boot, left: DiskLeft) {

@@ -48,6 +48,9 @@ pub enum What {
     /// A flipped bit landed in `file`, a name in the node's cache directory. `vol`: whose file it is; `None` for one of the node's own. `page`: the
     /// volume's page it hit, in a file that holds the volume's data.
     Rotted { node: NodeId, file: String, vol: Option<Vol>, page: Option<u32> },
+    /// A power cut read back a flipped record of `vol`'s WAL that no later record shows a completed sync to cover: GlideFS cannot tell it from
+    /// an unfinished write, so it drops it, and what it marked, if flushed and not published, may be gone.
+    LostTail { node: NodeId, vol: Vol },
     Up(Boot),
     /// The process is gone. `disk` says what it left.
     Down { boot: Boot, disk: DiskLeft },
