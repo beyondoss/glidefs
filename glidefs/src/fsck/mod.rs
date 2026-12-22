@@ -15,6 +15,31 @@
 //! **A store in motion.** Before a root's `Missing` is reported the root is read again: an object that went together with its root (a purge, a delete)
 //! is not damage.
 //!
+//! **Who removes what.** For each object GlideFS writes, who removes it, also when its writer dies. "collector" is `glidefs gc`, which only looks
+//! into a pool that has an object under `exports/{pool}/`.
+//!
+//! | Object | Writer | Removed by | How long |
+//! |---|---|---|---|
+//! | head | create, fork | purge; the collector if still `Creating`; `glidefs orphan` if never written | 20 min after the first run that saw it |
+//! | `p/` pack, `m/` spill | flush, publish | collector, once nothing names it and the slot rule releases it | two passes of one run; no grace |
+//! | the same, at or above its head's `published` | a flush that did not commit | nobody, until a seize, the second commit after it or a purge | unbounded |
+//! | `s/` snapshot, its tomb, an incarnation's tomb | cut, delete, purge | collector, after every pass record open when first seen dead has gone | one run |
+//! | `so/` owner marker | owned cut | purge | with the volume |
+//! | `ix/` entry | cut | snapshot delete, purge; else the collector's sweep | grace |
+//! | tag manifest, its sidecars | publish | purge | with the volume |
+//! | base, its sidecars, image-index entry | bless, promote | nobody: bases are never deleted | |
+//! | a bless's claim on a base name | bless | the bless; else the collector | 24 h 5 min |
+//! | a bless's scratch manifest, layer markers | bless | the bless; else an operator (`--abandon-bless`) | |
+//! | `chunks/` pack | bless, OCI import | collector, once nothing names it and no marker holds it | grace |
+//! | chunk pack `.mk` marker | pack writer | writer; else the collector once the writer is superseded | next run; a bless's: 24 h 5 min |
+//! | chunk pack `.claim.` | collector | that collector; else any, once the pack is gone | 20 min |
+//! | layer, OCI blob | bless, publish | collector, once no descriptor or manifest names it | grace |
+//! | `gc.pass/` record | collector | the pass; else the next run of the same collector id | never, if that id never runs again |
+//! | `gc.lease` | collector | collector, once it is all the prefix holds | 20 min |
+//! | `gc.layers.lease`, `gc.oci.lease`, `bless-lease/`, pairing and probe objects | | nobody | |
+//! | `.glidefs_compatibility_test_*` | daemon start | the same start; nobody if it dies between | |
+//! | unfinished multipart upload (no listing shows it) | upload | writer; nobody in GlideFS if it dies | the bucket's lifecycle rule, if any |
+//!
 //! **One state the store cannot tell from damage.** A snapshot delete that died between its tomb and its index delete, after the collector removed the
 //! tombed object and then the tomb, leaves an index entry of a live volume whose snapshot is gone. It is reported `Missing`: the entry still resolves
 //! `snapshot:<id>`, and the retried delete removes it.

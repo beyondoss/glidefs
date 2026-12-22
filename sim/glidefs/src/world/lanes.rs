@@ -1,5 +1,6 @@
 //! A plan's steps run in lanes (`ARCHITECTURE.md`): a lane's steps start in order, lanes race.
 use super::World;
+use super::gc::COLLECTORS;
 use crate::plan::{Lane, Step};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, mpsc};
@@ -18,7 +19,11 @@ pub fn run(world: &Arc<World>, steps: &[Step]) {
         .into_iter()
         .map(|(lane, steps)| {
             let world = Arc::clone(world);
-            let depth = if matches!(lane, Lane::Guest(_)) { QUEUE_DEPTH } else { 1 };
+            let depth = match lane {
+                Lane::Guest(_) => QUEUE_DEPTH,
+                Lane::Gc => COLLECTORS,
+                _ => 1,
+            };
             std::thread::spawn(move || lane_of(&world, steps, depth))
         })
         .collect();
