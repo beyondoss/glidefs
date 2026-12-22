@@ -19,7 +19,7 @@
 //! | 409 `fork_source_not_held` | the node is not certain to hold the source, or a resize of it ran there while the call did |
 //! | 409 `unnamed` | a fork of a volume's own snapshot (restore in place), or a promote to a base that may be taken |
 //! | 409 `owner_closed` | an owner's close may have happened |
-//! | 404 `not_found` | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
+//! | 404 `not_found`, 503 `recovery_failed` (the node withholds the volume) | the node is not certain to hold the volume, or the snapshot named is not certain to exist; a resize of it ran there while the call did, or one failed (`block/router.rs`, `resize_export`, closes the export and opens it again; a failure between leaves it closed) |
 //! | 404 `source_not_found`, `manifest_missing` | the source is not certain to exist. `source_not_found`: or the fork's first try was cut short and the source purged since, so the retry names the one that was there (`resolve_source`, the incarnation in `from_inc`) |
 //! | 503 `retry_later`, `unnamed` | a create or purge of the volume (or the fork's source) is in flight or unfinished. `retry_later` on an attach: or another step's call that may write the head ran while it did (`CacheError`, `map_still_current`: nothing was seized) |
 //! | 500 `detaching` | the node may hold a claim on the volume or its source |
@@ -559,7 +559,8 @@ impl Progress {
                 matches!(source, Some(Source::Snapshot(s, _)) if s == c.vol)
                     || matches!(c.op, Control::Promote { base, .. } if self.taken.contains(&base))
             }
-            404 if code == "not_found" => {
+            // `recovery_failed`: the typed answer for a volume the node withholds (a start or a grow could not open it), where it would not be found.
+            404 | 503 if code == "not_found" || code == "recovery_failed" => {
                 !holds || c.reopened || matches!(c.op, Control::Promote { nth, .. } | Control::DeleteSnapshot { nth } if !self.snapshot_stands(c.vol, nth))
             }
             404 if code == "source_not_found" => source_gone || c.remade,

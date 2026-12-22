@@ -258,7 +258,8 @@ impl Devices {
             return;
         }
         served.sort();
-        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n)).cloned().collect();
+        // A name the node owes and does not serve keeps its entry, as the device server keeps it (`ublk/mod.rs`, `persist_devices`).
+        let gone: Vec<String> = held.keys().filter(|n| !served.contains(n) && !router.owes_export(n)).cloned().collect();
         for name in gone {
             held.remove(&name);
             self.write(&held).await;
@@ -608,7 +609,7 @@ impl Node {
     /// Start up, in the order `server.rs` does.
     async fn open(&self, dispatch: Option<tokio::runtime::Handle>) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
         let router = self.router().await?;
-        recover(&router).await;
+        recover(&router).await?;
         Ok(self.serve(router, dispatch).await)
     }
 
@@ -642,6 +643,8 @@ impl Node {
                 owed.settle_owed().await;
             }
         });
+        // `server.rs`, `serve_with_router_inner`: the retry of withheld exports.
+        tokio::spawn(Arc::clone(&router).supervise_withheld());
         // A device for every export that serves.
         let devices = Devices { map: self.dir.join("ublk_devices.json"), held: Default::default() };
         devices.sync(&router, || false).await;
@@ -807,10 +810,11 @@ fn socket(fd: OwnedFd) -> tokio::net::UnixDatagram {
     tokio::net::UnixDatagram::from_std(fd.into()).expect("a socket")
 }
 
-/// `build_router_only` from line 214: recover this node's exports, retry the withheld ones, prefetch.
-async fn recover(router: &Arc<ExportRouter>) {
+/// `build_router_only` from line 214: recover this node's exports, prefetch. A start that cannot discover them fails, as the daemon does.
+async fn recover(router: &Arc<ExportRouter>) -> Result<(), Box<dyn std::error::Error>> {
     // server.rs:226-257. No static exports: the control plane creates every volume.
-    if let Ok(local) = router.discover_local_exports().await {
+    let local = router.discover_local_exports().await?;
+    {
         for (name, message) in local.load_failed {
             router.withhold_unreadable(&name, message);
         }
@@ -823,17 +827,8 @@ async fn recover(router: &Arc<ExportRouter>) {
             .collect::<Vec<_>>()
             .await;
     }
-    // server.rs:289. The loop holds the export set steady while it retries (`export_set_changing`, private): only a handoff fences that set.
-    if router.withheld_count() > 0 {
-        let router = Arc::clone(router);
-        tokio::spawn(async move {
-            while router.withheld_count() > 0 {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                router.retry_withheld().await;
-            }
-        });
-    }
     router.prefetch_chunk_metas().await;
+    Ok(())
 }
 
 fn set_skew(proc: simos::Proc, ms: i32) {
