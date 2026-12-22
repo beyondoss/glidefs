@@ -711,15 +711,6 @@ async fn create_or_attach_volume(
         if req.size_gb > current_size_gb {
             return match router.resize_export(name, req.size_gb).await {
                 Ok(()) => {
-                    let transport = export.transport.as_str();
-                    #[cfg(target_os = "linux")]
-                    if let Err(e) = router.register_device(name, transport).await {
-                        warn!(export = %name, error = %e, "device re-registration after resize failed");
-                        if transport == "ublk" {
-                            return device_error_response(name, &e);
-                        }
-                    }
-                    let _ = transport;
                     match router.get_export_info(name).await {
                         Some(info) => {
                             json_response(StatusCode::OK, &ExportInfoResponse::from(info))
@@ -731,6 +722,8 @@ async fn create_or_attach_volume(
                     }
                 }
                 Err(e @ RouterError::Resizing(_)) => resize_retry_response(&e),
+                // The grow is recorded and the export is not served: said, and retried with no request.
+                Err(e @ RouterError::Withheld(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 // A newer holder owns the volume: refused before anything changed.
                 Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -1508,10 +1501,7 @@ where
                 ),
                 // Boot withheld it (`boot_fate`): a typed error, never a 404 that reads as "gone".
                 None => match router.withheld_answer(name) {
-                    Some((glidefs_kernels::export_lifecycle::Fate::Withhold410, msg)) => {
-                        error_response(StatusCode::GONE, &format!("lineage_lost: {msg}"))
-                    }
-                    Some((_, msg)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {msg}")),
+                    Some((fate, msg)) => withheld_response(fate, &msg),
                     None => match record.as_ref() {
                         // Not attached here: the head at the caller's pool answers (the gate admitted the record).
                         Some((pool, _)) => match router.stored_export_info(name, pool).await {
@@ -1898,6 +1888,7 @@ where
                 Err(e @ RouterError::ExpectMismatch(_)) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e @ RouterError::Fenced { .. }) => error_response(StatusCode::CONFLICT, &e.to_string()),
                 Err(e @ RouterError::HolderUnreadable { .. }) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+                Err(e @ RouterError::Withheld(_)) => error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
                 Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
             }
         }
@@ -2241,6 +2232,9 @@ where
                 let _ = writeln!(output, "# HELP glidefs_superseded_dropped_blocks_total Unpublished blocks dropped with exports another node's attach superseded: they could never be published");
                 let _ = writeln!(output, "# TYPE glidefs_superseded_dropped_blocks_total counter");
                 let _ = writeln!(output, "glidefs_superseded_dropped_blocks_total {}", router.superseded_dropped_blocks());
+                let _ = writeln!(output, "# HELP glidefs_exports_withheld Exports this node owes and does not serve (boot recovery or a grow's reopen failed): retried every 30 s (alert: > 0 for 5m)");
+                let _ = writeln!(output, "# TYPE glidefs_exports_withheld gauge");
+                let _ = writeln!(output, "glidefs_exports_withheld {}", router.withheld_count());
                 let _ = writeln!(output, "# HELP glidefs_pool_record_missing_total Device-map names with no pool record: withheld, never treated as purged");
                 let _ = writeln!(output, "# TYPE glidefs_pool_record_missing_total counter");
                 let _ = writeln!(output, "glidefs_pool_record_missing_total {}", router.pool_record_missing());
@@ -2517,7 +2511,23 @@ where
         _ => error_response(StatusCode::NOT_FOUND, "Not found"),
     };
 
+    // A withheld export is not gone: a route that answered 404 because it is not open here says so, typed, instead.
+    if response.status() == StatusCode::NOT_FOUND
+        && let ["api", "exports", name, _, ..] = path_parts.as_slice()
+        && let Some((fate, message)) = router.withheld_answer(name)
+    {
+        return Ok(withheld_response(fate, &message));
+    }
+
     Ok(response)
+}
+
+/// The typed answer for a withheld export: `410 lineage_lost:` or `503 recovery_failed:`.
+fn withheld_response(fate: glidefs_kernels::export_lifecycle::Fate, message: &str) -> Response<BoxBody> {
+    match fate {
+        glidefs_kernels::export_lifecycle::Fate::Withhold410 => error_response(StatusCode::GONE, &format!("lineage_lost: {message}")),
+        _ => error_response(StatusCode::SERVICE_UNAVAILABLE, &format!("recovery_failed: {message}")),
+    }
 }
 
 /// HTTP API server for export management.
@@ -2919,6 +2929,115 @@ mod tests {
 
         let resp = request_raw(&router, Method::PUT, &uri, Some(BIG)).await;
         assert!(resp.status().is_success(), "{}", resp.status());
+        assert_resized(&router).await;
+    }
+
+    const SMALL_BYTES: u64 = (0.01 * 1_073_741_824.0) as u64;
+
+    /// A grow that records the size and then cannot open the volume again (every read fails from the close on).
+    async fn failed_reopen(temp: &TempDir) -> (Arc<ExportRouter>, Arc<PutFailingStore>, String) {
+        let store = Arc::new(PutFailingStore::new());
+        let router = attached(temp, store.clone()).await;
+        router.drain_export("vol1").await.unwrap();
+        let uri = format!("/api/exports/vol1?{}", attach_q(&router, "vol1", "vol1").await);
+        let gate = router.hold_resize_at(3);
+        let (r, u) = (Arc::clone(&router), uri.clone());
+        let put = tokio::spawn(async move { request_raw(&r, Method::PUT, &u, Some(BIG)).await });
+        gate.reached.notified().await;
+        store.fail_gets.store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.release.notify_one();
+        let resp = put.await.unwrap();
+        let status = resp.status();
+        let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert!(text.contains("recovery_failed:"), "{text}");
+        (router, store, uri)
+    }
+
+    fn heal(store: &PutFailingStore) {
+        store.fail_gets.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The query of a name route of `vol1` (its record).
+    fn record_of(attach_uri: &str) -> &str {
+        attach_uri.split_once('?').unwrap().1
+    }
+
+    /// Red on the base: the reopen's one failure left no export, nothing retried it, and every route answered 404.
+    #[tokio::test]
+    async fn a_grow_whose_reopen_fails_is_served_again_with_no_request() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        assert_eq!(router.withheld_count(), 1, "the node still owes the export");
+        heal(&store);
+        // What the daemon runs, started after the grow failed.
+        tokio::time::pause();
+        let supervisor = tokio::spawn(Arc::clone(&router).supervise_withheld());
+        tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+        tokio::time::resume();
+        for _ in 0..500 {
+            if router.withheld_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        supervisor.abort();
+        assert_eq!(router.withheld_count(), 0, "served again with no request: {uri}");
+        assert_resized(&router).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_grow_that_could_not_reopen_gets_a_typed_answer() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        // Still failing: the retry keeps it, at the size the head has.
+        router.retry_withheld().await;
+        assert_eq!(router.withheld_count(), 1);
+        heal(&store);
+        let q = record_of(&uri);
+        for (method, path) in [
+            (Method::GET, format!("/api/exports/vol1?{q}")),
+            (Method::GET, format!("/api/exports/vol1/metrics?{q}")),
+            (Method::POST, format!("/api/exports/vol1/snapshot?{q}")),
+            (Method::POST, format!("/api/exports/vol1/drain?{q}")),
+        ] {
+            let resp = request_raw(&router, method.clone(), &path, None).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method} {path}");
+        }
+        // A detach is not answered Ok: the retry would serve the volume again after it.
+        let resp = request_raw(&router, Method::DELETE, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        router.retry_withheld().await;
+        assert_resized(&router).await;
+        let resp = request_raw(&router, Method::DELETE, &uri, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "detached once it serves");
+        assert_eq!(router.withheld_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_purge_of_a_withheld_export_works() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        heal(&store);
+        let resp = request_raw(&router, Method::DELETE, &format!("{uri}&purge=true&generation=1&lease_revision=1"), None).await;
+        let status = resp.status();
+        let text = String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).into_owned();
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(router.withheld_count(), 0, "nothing is retried");
+        router.retry_withheld().await;
+        assert!(router.get_export_info("vol1").await.is_none());
+    }
+
+    /// The caller's record still says the old size: the volume opens at the size the head has.
+    #[tokio::test]
+    async fn a_put_of_the_old_size_opens_a_withheld_export_at_the_heads_size() {
+        let temp = TempDir::new().unwrap();
+        let (router, store, uri) = failed_reopen(&temp).await;
+        heal(&store);
+        let resp = request_raw(&router, Method::PUT, &uri, Some(r#"{"size_gb": 0.01, "generation": 1, "lease_revision": 1}"#)).await;
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(router.withheld_count(), 0);
+        assert!(router.get_export_info("vol1").await.expect("attached").size > SMALL_BYTES);
         assert_resized(&router).await;
     }
 
@@ -4261,6 +4380,8 @@ mod tests {
     struct PutFailingStore {
         inner: object_store::memory::InMemory,
         fail_puts: std::sync::atomic::AtomicBool,
+        /// While set, every GET fails: a disk or store read error that passes.
+        fail_gets: std::sync::atomic::AtomicBool,
         /// The next this-many If-Match PUTs of the volume `vol1`'s head (`Creating -> Live`) fail without landing.
         fail_live_puts: std::sync::atomic::AtomicU32,
         /// While set, the `Creating -> Live` PUT of `vol1`'s head never answers (it signals `live_stalled` first): the create's join is cut off there.
@@ -4277,6 +4398,7 @@ mod tests {
             Self {
                 inner: object_store::memory::InMemory::new(),
                 fail_puts: std::sync::atomic::AtomicBool::new(false),
+                fail_gets: std::sync::atomic::AtomicBool::new(false),
                 fail_live_puts: std::sync::atomic::AtomicU32::new(0),
                 stall_live: std::sync::atomic::AtomicBool::new(false),
                 live_stalled: tokio::sync::Notify::new(),
@@ -4355,6 +4477,9 @@ mod tests {
             location: &object_store::path::Path,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if self.fail_gets.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(object_store::Error::Generic { store: "PutFailingStore", source: Box::new(std::io::Error::from_raw_os_error(5)) });
+            }
             if !options.head && location.as_ref().contains("/h/") {
                 self.head_gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
