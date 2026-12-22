@@ -234,7 +234,7 @@ async fn test_concurrent_flushes_share_syncs_and_a_failed_one_acknowledges_nobod
 }
 
 /// Red under `mut_w1_today` (the fence is not read): every cache-level write path refuses on a fenced cache, none acknowledges a write the
-/// others refuse (NEW-7: `write_materialized`, `zero_range`, `pwrite_and_commit` and the zero-copy commit had no fence check).
+/// others refuse (NEW-7: `write_materialized`, `zero_range` and the zero-copy commit had no fence check).
 #[tokio::test]
 async fn test_every_cache_write_path_refuses_when_fenced() {
     let dir = TempDir::new().unwrap();
@@ -252,7 +252,6 @@ async fn test_every_cache_write_path_refuses_when_fenced() {
         let df = cache.inner.data_file.read();
         assert!(fenced(cache.commit_after_zc_write_with(&df, cache.zc_promote_for_write_with(&df, 0, 4096).unwrap().kernel_landed(), 0, 4096)));
         drop(df);
-        assert!(fenced(cache.pwrite_and_commit(0, b"x")));
     }
     assert_eq!(cache.dirty_block_count(), 0, "no refused write marked a block dirty");
 }
@@ -2994,7 +2993,7 @@ async fn test_bottomless_flush_failure_recovery() {
 /// Prove: ublk two-phase write race causes data corruption.
 ///
 /// When a flush completes (SYNCING→NOT_PRESENT + flushing_file.take())
-/// between pre_write and pwrite_and_commit, promote_syncing_blocks
+/// between the fill and the data landing, promote_syncing_blocks
 /// silently skips the NOT_PRESENT block. A sub-block pwrite then lands
 /// in a sparse active file, leaving the non-written portion as zeros.
 ///
@@ -3064,7 +3063,7 @@ async fn test_promote_syncing_blocks_silent_skip_when_ff_none() {
         "without the fix: non-written portion is zeros (original 0xAA data lost)"
     );
 
-    // === Part 2: With require_promotion (ublk pwrite_and_commit safety net) ===
+    // === Part 2: With require_promotion (the sub-block safety net) ===
     // promote_syncing_blocks with require_promotion=true returns BlockEvicted,
     // preventing the corrupt pwrite from happening.
     //
@@ -4913,7 +4912,7 @@ async fn promote_claimed_late_does_not_clobber_sibling_write() {
     }
 }
 
-/// A plain writer (`require_promotion=false`: `write`, `zero_range`) that waits
+/// A plain writer (`require_promotion=false`: `write`) that waits
 /// on a promoter's claim must wait for it, however long the holder's disk
 /// takes: failing the I/O (EIO) can turn the guest filesystem read-only, and
 /// proceeding unpromoted loses the rest of the block. The holder here is a
@@ -4932,7 +4931,7 @@ async fn promote_waits_past_five_seconds_for_a_slow_holder() {
     assert!(h.cache.inner.promote_claim.try_claim(0));
     let cache = &h.cache;
     let res = std::thread::scope(|s| {
-        let w = s.spawn(|| cache.zero_range(4096, 4096));
+        let w = s.spawn(|| cache.write(4096, &[0; 4096]));
         // Past the old 5 s deadline.
         std::thread::sleep(std::time::Duration::from_secs(6));
         cache.inner.promote_claim.release(0);
@@ -4942,7 +4941,7 @@ async fn promote_waits_past_five_seconds_for_a_slow_holder() {
     let got = h.cache.read_local_only(0, 4096).unwrap();
     assert!(got.iter().all(|&b| b == 0xAA), "page 0 lost: {:#04x}", got[0]);
     let got = h.cache.read_local_only(4096, 4096).unwrap();
-    assert!(got.iter().all(|&b| b == 0), "page 1 not zeroed");
+    assert!(got.iter().all(|&b| b == 0), "page 1 not written");
 }
 
 /// A materialization holds the block's promote claim across its S3 fetch and

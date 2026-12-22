@@ -71,6 +71,7 @@ pub mod snapshot_owner;
 pub mod snapshot_put;
 pub mod ddb_meta;
 pub mod metastore_reply;
+pub mod stop_answer;
 pub mod store_probe;
 pub mod wal_lock;
 pub mod write_guard;
