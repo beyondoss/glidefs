@@ -35,7 +35,9 @@ pub struct Cleanup {
     pub generation: u64,
     pub lease_revision: u64,
     /// The create attempt's writer nonce; `0` for a purge.
-    #[serde(with = "dec")]
+    /// Stored as `writer`. An entry that says `nonce` was booked by a daemon whose attaches did not take an owed head over, so the head may be
+    /// someone else's with that nonce still on it: it does not parse (counted, left for an operator), never replayed.
+    #[serde(rename = "writer", with = "dec")]
     pub nonce: u128,
 }
 
@@ -179,6 +181,17 @@ mod tests {
         assert_eq!(Journal::open(dir.path()).1.len(), 2, "a Keep verdict removes nothing");
     }
 
+    /// An entry an older daemon wrote is never read as one to replay.
+    #[test]
+    fn an_older_daemons_entry_is_reported_and_never_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("owed")).unwrap();
+        std::fs::write(dir.path().join("owed/a.json"), br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"nonce":"7"}"#).unwrap();
+        let (_j, owed, bad) = Journal::open(dir.path());
+        assert!(owed.is_empty(), "{owed:?}");
+        assert_eq!(bad.len(), 1);
+    }
+
     /// An `owed` directory that cannot be read is reported, never "nothing owed".
     #[test]
     fn an_unreadable_owed_directory_is_reported() {
@@ -198,7 +211,7 @@ mod tests {
         std::fs::write(dir.path().join("owed/a.json"), b"{not json").unwrap();
         std::fs::write(
             dir.path().join("owed/b.json"),
-            br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"nonce":"not-a-number"}"#,
+            br#"{"name":"vm1","purge":false,"pool":"vm1","generation":1,"lease_revision":1,"writer":"not-a-number"}"#,
         )
         .unwrap();
         let (_j, owed, bad) = Journal::open(dir.path());
