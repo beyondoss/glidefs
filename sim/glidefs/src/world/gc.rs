@@ -67,6 +67,7 @@ fn fsck(cloud: &Arc<Cloud>) -> Vec<Finding> {
 
 /// A plan's collector step.
 pub fn pass(world: &World, step: StepId) -> Answer {
+    world.history.push(What::GcBegan { step, grace_ms: GRACE.as_millis() as u32 });
     let answer = match run(world, PROC + step, Vec::new()) {
         Ok(deleted) => {
             world.history.push(What::GcPass { step, deleted: deleted as u64 });
