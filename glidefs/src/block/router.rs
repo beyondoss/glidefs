@@ -226,6 +226,9 @@ pub enum RouterError {
     RestoreInPlace(String),
 
     /// A resize holds the export (`export_lifecycle::lifecycle_gate`): create, attach, detach, purge and promote of it wait for the resize to end.
+    /// A volume this node owes and does not serve now; the message says why and what ends it.
+    #[error("recovery_failed: {0}")]
+    Withheld(String),
     #[error("Export '{0}' is being resized")]
     Resizing(String),
 
@@ -712,12 +715,13 @@ impl Drop for ClosingMark {
     }
 }
 
-/// An export boot recovery withheld: why, and what a retry needs (`config`: its definition when it was read, else the retry reads it).
+/// An export this node owes and does not serve (boot recovery or a grow's reopen withheld it): why, and what a retry needs (`config`: its definition when it was read, else the retry reads it).
 #[derive(Debug, Clone)]
 pub struct Withheld {
     pub fate: glidefs_kernels::export_lifecycle::Fate,
     pub message: String,
     pub config: Option<ExportConfig>,
+    pub readonly: bool,
 }
 
 /// What `admit_mutation` read of a volume's holder record.
@@ -738,6 +742,9 @@ pub struct LocalExports {
     /// Mapped exports whose definition could not be read: `(name, error)`.
     pub load_failed: Vec<(String, String)>,
 }
+
+/// How often [`ExportRouter::supervise_withheld`] tries the withheld exports again.
+const WITHHELD_RETRY: Duration = Duration::from_secs(30);
 
 /// Maximum drain iterations before giving up (`attempts::Site::DrainPass`). Prevents infinite loops when
 /// concurrent writes keep producing new dirty blocks faster than we flush.
@@ -853,8 +860,6 @@ pub struct ExportRouter {
 
     /// Names a resize holds (`export_lifecycle::lifecycle_gate`): every other lifecycle operation on one is refused until the resize's claim guard drops.
     resizing: parking_lot::Mutex<std::collections::HashSet<String>>,
-    /// Names whose resize left its detach owed: the request repeated finishes it (`finish_resize_detach`).
-    resize_owes: parking_lot::Mutex<std::collections::HashSet<String>>,
     /// Test-only: the step a resize stops at (`hold_resize_at`).
     #[cfg(test)]
     resize_gate: parking_lot::Mutex<Option<(u8, Arc<LifecycleGate>)>>,
@@ -1353,7 +1358,6 @@ impl ExportRouter {
             exports: DashMap::new(),
             lifecycle: Arc::new(tokio::sync::RwLock::new(())),
             resizing: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            resize_owes: parking_lot::Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             resize_gate: parking_lot::Mutex::new(None),
             detaching: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
@@ -2399,12 +2403,17 @@ impl ExportRouter {
     /// not in the map (a create that fails installs nothing), recorded with its typed error, and retried by [`Self::retry_withheld`]. It holds the
     /// name like any attach; a name an attach holds is left to that attach and tried again on the next pass. Never affects another export.
     pub async fn boot_recover(&self, config: ExportConfig) -> glidefs_kernels::export_lifecycle::Fate {
+        let Some(hold) = self.hold_attach(&config.name) else {
+            return glidefs_kernels::export_lifecycle::Fate::Withhold503;
+        };
+        self.recover_export(config, false, &hold).await
+    }
+
+    async fn recover_export(&self, config: ExportConfig, readonly: bool, hold: &AttachHold) -> glidefs_kernels::export_lifecycle::Fate {
         use glidefs_kernels::export_lifecycle::{Fate, Recovery, boot_fate};
         let name = config.name.clone();
-        let Some(_hold) = self.hold_attach(&name) else {
-            return Fate::Withhold503;
-        };
-        let (rec, message) = match self.create_export(config.clone(), false, None, None).await {
+        debug_assert_eq!(hold.name(), name);
+        let (rec, message) = match self.create_export(config.clone(), readonly, None, None).await {
             Ok(()) => (Recovery::Recovered, String::new()),
             Err(e @ RouterError::LineageLost { .. }) => (Recovery::LineageLost, e.to_string()),
             Err(e) => (Recovery::Failed, e.to_string()),
@@ -2416,7 +2425,7 @@ impl ExportRouter {
             return fate;
         }
         warn!(export = %name, fate = ?fate, error = %message, "export withheld: not served until its recovery succeeds");
-        self.withheld.insert(name, Withheld { fate, message, config: Some(config) });
+        self.withheld.insert(name, Withheld { fate, message, config: Some(config), readonly });
         fate
     }
 
@@ -2424,7 +2433,15 @@ impl ExportRouter {
     pub fn withhold_unreadable(&self, name: &str, message: String) {
         use glidefs_kernels::export_lifecycle::{Recovery, boot_fate};
         let fate = boot_fate(Recovery::Failed, true);
-        self.withheld.insert(name.to_string(), Withheld { fate, message, config: None });
+        self.withheld.insert(name.to_string(), Withheld { fate, message, config: None, readonly: false });
+    }
+
+    /// Withhold a volume this node was serving and could not open again (a grow's reopen): the retry pass opens it from its head.
+    fn withhold_reopen(&self, config: ExportConfig, readonly: bool, message: String) {
+        use glidefs_kernels::export_lifecycle::{Recovery, boot_fate};
+        let name = config.name.clone();
+        let fate = boot_fate(Recovery::Failed, true);
+        self.withheld.insert(name, Withheld { fate, message, config: Some(config), readonly });
     }
 
     /// The typed answer for an export boot withheld (`410` lost lineage, `503` otherwise), if it is withheld and not served.
@@ -2439,29 +2456,75 @@ impl ExportRouter {
         self.withheld.len()
     }
 
-    /// One retry pass over the withheld exports (FA-supervisor-retry: the caller runs it on a timer for as long as any is withheld).
-    pub async fn retry_withheld(&self) {
-        let pending: Vec<(String, Withheld)> = self.withheld.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
-        for (name, w) in pending {
-            let config = match w.config {
-                Some(c) => c,
-                None => match self.load_local_export(&name).await {
+    /// One retry pass over the withheld exports (FA-supervisor-retry: [`Self::supervise_withheld`] runs it on a timer for as long as any is
+    /// withheld). Each attempt holds the name as a resize and as an attach do, so no request runs on it meanwhile (they are answered "retry").
+    pub async fn retry_withheld(self: &Arc<Self>) {
+        let pending: Vec<String> = self.withheld.iter().map(|e| e.key().clone()).collect();
+        for name in pending {
+            // Held by a request: the next pass.
+            let Ok(_claim) = self.claim_for_resize(&name) else { continue };
+            let Some(hold) = self.hold_attach(&name) else { continue };
+            // Read under the claim: a request may have served, detached or purged it since the list was taken.
+            let Some(w) = self.withheld.get(&name).map(|e| e.value().clone()) else { continue };
+            RESIZING.scope(name.clone(), self.retry_one(&name, w, &hold)).await;
+        }
+    }
+
+    /// One attempt on a withheld export: finish a close that could not end, open the export, give it back its device. It leaves the withheld
+    /// list only when all of it is done.
+    async fn retry_one(self: &Arc<Self>, name: &str, w: Withheld, hold: &AttachHold) {
+        let keep = |message: String| {
+            warn!(export = %name, error = %message, "export still withheld: not served until its recovery succeeds");
+            self.withheld.insert(name.to_string(), Withheld { message, ..w.clone() });
+        };
+        if self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Stranded
+            && let Err(e) = self.remove_export(name, false, None).await
+        {
+            return keep(e.to_string());
+        }
+        if !self.exports.contains_key(name) {
+            let config = match &w.config {
+                Some(c) => c.clone(),
+                None => match self.load_local_export(name).await {
                     Ok(Some(c)) => c,
-                    Ok(None) => {
-                        let message = RouterError::HeadAbsent(name.clone()).to_string();
-                        self.withheld.insert(name.clone(), Withheld { message, ..w });
-                        continue;
-                    }
-                    Err(e) => {
-                        self.withheld.insert(name.clone(), Withheld { message: e.to_string(), ..w });
-                        continue;
-                    }
+                    Ok(None) => return keep(RouterError::HeadAbsent(name.to_string()).to_string()),
+                    Err(e) => return keep(e.to_string()),
                 },
             };
-            // The fate is not a result to act on here: `boot_recover` records a withheld export (with its error) or clears it.
-            self.boot_recover(config).await;
+            // `recover_export` records a withheld export with its error.
+            if self.recover_export(config, w.readonly, hold).await != glidefs_kernels::export_lifecycle::Fate::Serve {
+                return;
+            }
         }
-        self.await_restamps(None).await;
+        self.await_restamps(Some(name)).await;
+        // Owed a device only if the node's device maps name it: a static export with none gets none.
+        let device = match self.keep_device(name).await {
+            Ok(true) => self.restore_device(name).await,
+            other => other.map(|_| ()),
+        };
+        match device {
+            Ok(()) => {
+                self.withheld.remove(name);
+                info!(export = %name, "withheld export is served again");
+            }
+            Err(e) => keep(format!("the export is open and has no block device: {e}")),
+        }
+    }
+
+    /// Retry withheld exports for as long as the process runs: an export can be withheld at any time (a grow's reopen), not only at boot.
+    pub async fn supervise_withheld(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(WITHHELD_RETRY).await;
+            if self.withheld_count() > 0 {
+                let _set = self.export_set_changing().await;
+                self.retry_withheld().await;
+            }
+        }
+    }
+
+    /// Whether this node owes `name` and does not serve it now (withheld, or a resize has it closed): its device and device-map entry stay.
+    pub fn owes_export(&self, name: &str) -> bool {
+        !self.exports.contains_key(name) && (self.withheld.contains_key(name) || self.is_resizing(name))
     }
 
     /// The pool a volume of this node was attached at: the node's own record (`{name}.pool` in `cache_dir`), written before the export is
@@ -5381,6 +5444,99 @@ impl ExportRouter {
         paths
     }
 
+    /// Whether `name` has a block device now.
+    async fn has_device(&self, name: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.nbd_devices.lock().await.has(name) {
+            return true;
+        }
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        if self.ublk_server.lock().await.has(name) {
+            return true;
+        }
+        let _ = name;
+        false
+    }
+
+    /// Keep `name`'s device-map entry while the node owes it, device or none. Whether the node's maps name it: it then is owed a device.
+    async fn keep_device(&self, name: &str) -> Result<bool, RouterError> {
+        #[allow(unused_mut)]
+        let mut named = false;
+        #[cfg(target_os = "linux")]
+        {
+            let io = |e: anyhow::Error| RouterError::Io(std::io::Error::other(e));
+            named |= self.nbd_devices.lock().await.keep(name).await.map_err(io)?;
+            #[cfg(feature = "ublk")]
+            {
+                let flush = {
+                    let mut ublk = self.ublk_server.lock().await;
+                    if ublk.keep(name).map_err(io)? {
+                        named = true;
+                        Some(ublk.flush())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(flush) = flush {
+                    flush.wait().await.map_err(|e| RouterError::Io(std::io::Error::other(e)))?;
+                }
+            }
+        }
+        let _ = name;
+        Ok(named)
+    }
+
+    /// Drop a name the node no longer owes from its device maps, and reclaim a device still parked for it.
+    async fn forget_device(&self, name: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(e) = self.nbd_devices.lock().await.forget(name).await {
+                self.fail_cleanup(name, &format!("the nbd device map could not be written: {e}"));
+            }
+            #[cfg(feature = "ublk")]
+            {
+                let (flush, parked) = {
+                    let mut ublk = self.ublk_server.lock().await;
+                    let parked = ublk.forget(name);
+                    (ublk.flush(), parked)
+                };
+                if let Err(e) = flush.wait().await {
+                    self.fail_cleanup(name, &format!("the ublk device map could not be written: {e}"));
+                }
+                if parked {
+                    // No handler and not owed: the scan reclaims it (`scan_verdict`).
+                    self.ublk_server.lock().await.recover_quiesced_devices_of(name, None).await;
+                }
+            }
+        }
+        let _ = name;
+    }
+
+    /// Give the open export `name` the block device the node owes it: the one still parked for it (a restart's, which its guest holds open), or a
+    /// new one. An NBD device that cannot be made is a warning, as at a create.
+    async fn restore_device(self: &Arc<Self>, name: &str) -> Result<(), RouterError> {
+        let Some((transport, handler)) = self.exports.get(name).map(|e| (e.value().transport.clone(), Arc::clone(&e.value().handler))) else {
+            return Err(RouterError::ExportNotFound(name.to_string()));
+        };
+        if self.has_device(name).await {
+            return Ok(());
+        }
+        #[cfg(all(target_os = "linux", feature = "ublk"))]
+        if transport == "ublk" && self.ublk_server.lock().await.recover_quiesced_devices_of(name, Some(handler)).await > 0 {
+            return Ok(());
+        }
+        let _ = handler;
+        #[cfg(target_os = "linux")]
+        if let Err(e) = self.register_device(name, &transport).await {
+            if transport == "ublk" {
+                return Err(e);
+            }
+            warn!(export = %name, error = %e, "nbd device registration failed");
+        }
+        let _ = transport;
+        Ok(())
+    }
+
     /// Recover QUIESCED ublk devices left by a previous daemon crash.
     ///
     /// Scans `/sys/class/ublk-char/` for glidefs-owned devices in QUIESCED
@@ -5401,7 +5557,7 @@ impl ExportRouter {
             .collect();
 
         let mut ublk = self.ublk_server.lock().await;
-        ublk.recover_quiesced_devices(|name| handlers.get(name).cloned())
+        ublk.recover_quiesced_devices(|name| handlers.get(name).cloned(), |name| self.withheld.contains_key(name))
             .await
     }
 
@@ -5985,7 +6141,7 @@ impl ExportRouter {
     /// **Idempotent**: If new_size_gb <= current size, returns Ok(()) without changes.
     ///
     /// Note: NBD client must reconnect to see the new size.
-    pub async fn resize_export(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
+    pub async fn resize_export(self: &Arc<Self>, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         validate_export_name(name)?;
         // One lifecycle transition: the name is claimed from before the drain until the resize ends (success or failure), so no create,
         // attach, detach, purge or promote of it runs between the remove and the recreate (`export_lifecycle::lifecycle_gate`).
@@ -5993,7 +6149,7 @@ impl ExportRouter {
         RESIZING.scope(name.to_string(), self.resize_export_claimed(name, new_size_gb)).await
     }
 
-    async fn resize_export_claimed(&self, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
+    async fn resize_export_claimed(self: &Arc<Self>, name: &str, new_size_gb: f64) -> Result<(), RouterError> {
         use glidefs_kernels::export_lifecycle::{Resize, resize_plan};
         validate_export_name(name)?;
         let (current_size, readonly, cache, content_store, volume_manifest, transport, compaction_cooldown, ublk_queues) = {
@@ -6051,19 +6207,35 @@ impl ExportRouter {
             handle.resize(token, def_bytes(&config)).await.map_err(|e| RouterError::ContentStore(e.into()))?;
         }
 
-        // Open it again at that size, as a restart does (`close_for_reopen`): the local cache files and the token stay. A close that cannot finish
-        // leaves the export served, or keeps its cache for the retry (`finish_resize_detach`).
+        // Open it again at that size, as a restart does (`close_for_reopen`): the local cache files and the token stay. From here the node may
+        // hold no export of the name, so its device-map entry is kept first (a restart in between finds it), and a failure withholds it: the
+        // retry pass opens it again with no request.
         self.resize_step(2).await;
         drop((cache, content_store, volume_manifest, handle));
-        if let Err(e) = self.close_for_reopen(name).await {
-            if self.loc_of(name) != glidefs_kernels::detach_handoff::Loc::Serving {
-                self.resize_owes.lock().insert(name.to_string());
+        let had_device = self.keep_device(name).await?;
+        let reopened = match self.close_for_reopen(name).await {
+            Ok(()) => {
+                self.resize_step(3).await;
+                match self.create_export(config.clone(), readonly, None, None).await {
+                    Ok(()) => {
+                        self.await_restamps(Some(name)).await;
+                        if had_device { self.restore_device(name).await } else { Ok(()) }
+                    }
+                    Err(e) => Err(e),
+                }
             }
-            return Err(e);
+            Err(e) => Err(e),
+        };
+        if let Err(e) = reopened {
+            // Still served with its device (a close that was refused): nothing is owed.
+            if self.exports.contains_key(name) && (!had_device || self.has_device(name).await) {
+                return Err(e);
+            }
+            error!(export = %name, error = %e, "a grow is recorded on the head and the export could not be opened again: withheld, and retried");
+            let message = format!("the grow of '{name}' is recorded and the export is not served yet: {e}");
+            self.withhold_reopen(config, readonly, message.clone());
+            return Err(RouterError::Withheld(message));
         }
-        self.resize_step(3).await;
-        self.create_export(config, readonly, None, None).await?;
-        self.await_restamps(Some(name)).await;
         info!("Export '{}' resized to {}GB", name, new_size_gb);
         Ok(())
     }
@@ -6100,7 +6272,7 @@ impl ExportRouter {
         // A cache known to be unable to save its block map is detached from the start: the drain runs while the export is served, and one that
         // cannot finish leaves it so. A sync that fails later is caught where the cache would be consumed (`close_export`).
         if self.exports.get(name).is_some_and(|e| reopen_close(e.value().cache.local_sync_failed(), true) == Reopen::Keep) {
-            return self.detach_export(name).await;
+            return self.remove_export(name, false, None).await.map(|_| ());
         }
         #[cfg(target_os = "linux")]
         {
@@ -6120,21 +6292,19 @@ impl ExportRouter {
             // A cache that was kept is finished as a detach: drained, then its files removed. A failure keeps it, and the request repeated
             // finishes it.
             if self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Stranded {
-                return self.detach_export(name).await;
+                return self.remove_export(name, false, None).await.map(|_| ());
             }
             return Err(RouterError::DrainIncomplete { name: name.to_string(), remaining: owed, iterations: 0 });
         }
         Ok(())
     }
 
-    /// Finish the detach a resize of `name` left owed, so the request repeated can open the volume again. Nothing to do for any other name.
+    /// Finish the close a withheld export's grow left owed, so a PUT of the name can open the volume again. Nothing to do for any other name.
     pub async fn finish_resize_detach(&self, name: &str) -> Result<(), RouterError> {
-        if !self.resize_owes.lock().contains(name) {
+        if !self.withheld.contains_key(name) || self.loc_of(name) != glidefs_kernels::detach_handoff::Loc::Stranded {
             return Ok(());
         }
-        self.detach_export(name).await?;
-        self.resize_owes.lock().remove(name);
-        Ok(())
+        self.remove_export(name, false, None).await.map(|_| ())
     }
 
     /// Whether a resize holds `name` now.
@@ -6687,7 +6857,37 @@ impl ExportRouter {
 
     /// [`Self::detach_export`], returning the unpublished blocks it dropped: nonzero only for a superseded export ([`Self::close_superseded`]).
     pub(crate) async fn release_export(&self, name: &str) -> Result<u64, RouterError> {
-        self.remove_export(name, false, None).await
+        let dropped = if self.withheld.contains_key(name) && self.loc_of(name) == glidefs_kernels::detach_handoff::Loc::Absent {
+            self.drop_withheld(name).await?;
+            0
+        } else {
+            self.remove_export(name, false, None).await?
+        };
+        self.forget(name).await;
+        Ok(dropped)
+    }
+
+    /// A detach of a withheld export (`export_lifecycle::detach_withheld`): refused while a retry can still serve it, because nothing has been
+    /// published for it since it closed; dropped from the retry list when nothing ever can. Its local files stay.
+    async fn drop_withheld(&self, name: &str) -> Result<(), RouterError> {
+        self.admit_lifecycle(name, glidefs_kernels::export_lifecycle::LifeOp::Detach)?;
+        let Some(w) = self.withheld.get(name).map(|e| e.value().clone()) else { return Ok(()) };
+        let headless = matches!(self.load_local_export(name).await, Ok(None));
+        if !glidefs_kernels::export_lifecycle::detach_withheld(w.fate, headless) {
+            return Err(RouterError::Withheld(format!(
+                "'{name}' is withheld and was not detached: detach it again once it serves, or purge it. {}",
+                w.message
+            )));
+        }
+        self.withheld.remove(name);
+        warn!(export = %name, fate = ?w.fate, "a withheld export that cannot be served was detached; its local files stay");
+        Ok(())
+    }
+
+    /// The node no longer owes `name`: its retry entry, device-map entry and any device left parked for it go.
+    async fn forget(&self, name: &str) {
+        self.withheld.remove(name);
+        self.forget_device(name).await;
     }
 
     /// Purge an export: delete its local files and its store state (manifest, snapshots, definition). Admitted only for a token at or above the
@@ -6744,6 +6944,9 @@ impl ExportRouter {
         }
         use glidefs_kernels::object_owner::Owed;
         let purged = self.remove_export(name, true, Some(pool)).await;
+        if purged.is_ok() {
+            self.forget(name).await;
+        }
         self.purge_incs.lock().remove(name);
         self.purge_held.lock().remove(name);
         let c = crate::block::owed::Cleanup { name: name.to_string(), purge: true, pool: pool.to_string(), generation, lease_revision, nonce: 0 };
@@ -9491,10 +9694,11 @@ mod tests {
         assert_eq!(local.load_failed[0].0, "by-name");
         assert!(local.load_failed[0].1.starts_with("pool_record_missing:"), "{}", local.load_failed[0].1);
         assert_eq!(router.pool_record_missing(), 1, "counted");
-        // The retry pass keeps it withheld instead of dropping it as a purged volume.
-        router.withhold_unreadable("by-name", local.load_failed[0].1.clone());
-        router.retry_withheld().await;
-        assert_eq!(router.withheld_count(), 1, "still withheld, never silently dropped");
+        // The retry pass of the next start, which serves nothing yet, keeps it withheld instead of dropping it as a purged volume.
+        let next = Arc::new(create_test_router(&temp_dir).await);
+        next.withhold_unreadable("by-name", local.load_failed[0].1.clone());
+        next.retry_withheld().await;
+        assert_eq!(next.withheld_count(), 1, "still withheld, never silently dropped");
     }
 
     /// A restart finds what the maps recorded: both device maps written by the atomic writer (`device_map::write_file`, the ublk and the
@@ -10294,7 +10498,7 @@ mod tests {
     #[tokio::test]
     async fn test_no_operation_runs_inside_a_resize() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
         router.create_export(test_export_config("vol1"), false, None, None).await.unwrap();
         {
             let _claim = router.claim_for_resize("vol1").unwrap();
@@ -11053,7 +11257,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_export_grow() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         router
             .create_export(test_export_config("vol1"), false, None, None)
@@ -11074,7 +11278,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_export_same_size_noop() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         router
             .create_export(test_export_config("vol1"), false, None, None)
@@ -11089,7 +11293,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_export_shrink_rejected() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         router
             .create_export(test_export_config("vol1"), false, None, None)
@@ -11107,7 +11311,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_export_nonexistent() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         let result = router.resize_export("nonexistent", 0.02).await;
         assert!(result.is_err(), "Resize of nonexistent should fail");
@@ -11194,7 +11398,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_grows_export_and_allows_writes() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         router
             .create_export(test_export_config("resize-vol"), false, None, None)
@@ -11242,7 +11446,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_preserves_readonly_flag() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         // Create as readonly
         router
@@ -11316,7 +11520,7 @@ mod tests {
     #[tokio::test]
     async fn test_resize_with_dirty_blocks() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         router
             .create_export(test_export_config("resize-dirty"), false, None, None)
@@ -11678,7 +11882,7 @@ mod tests {
     #[tokio::test]
     async fn test_export_transport_preserved_through_resize() {
         let temp_dir = TempDir::new().unwrap();
-        let router = create_test_router(&temp_dir).await;
+        let router = Arc::new(create_test_router(&temp_dir).await);
 
         // Create export with explicit transport
         let mut config = test_export_config("vol1");
