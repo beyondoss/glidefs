@@ -1,5 +1,5 @@
 //! What happened: facts in the order they happened, with no verdicts. The world writes it; the rules read nothing else.
-use crate::plan::{Control, Fault, Fill, Io, NodeId, StepId, Vol};
+use crate::plan::{Control, Fault, Fill, Io, NodeId, Setup, StepId, Vol};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -44,7 +44,13 @@ pub enum What {
     Up(Boot),
     /// The process is gone. `disk` says what it left.
     Down { boot: Boot, disk: DiskLeft },
+    /// What the world was built as, which need not be all that the plan's setup asks: the part that honours a field records it here.
+    Built(Setup),
+    /// A collector run of the plan's began, with the grace it in fact runs with: what happens until its answer happens during it.
+    GcBegan { step: StepId, grace_ms: u32 },
     GcPass { step: StepId, deleted: u64 },
+    /// Uploads the store took in parts, over the whole story.
+    Multipart { uploads: u64 },
     /// What `glidefs::fsck` says of the store, after a collector run and at settle (`settled`: what stays). `gc_error`: a settle's run failed.
     Stored { settled: bool, findings: Vec<glidefs::fsck::Finding>, gc_error: Option<String> },
     /// Faults healed, nodes up, writers quiet. What follows is judged as "eventually".

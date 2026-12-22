@@ -7,7 +7,7 @@ mod lanes;
 mod node;
 
 use crate::history::{Answer, History, What};
-use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
+use crate::plan::{Act, Fill, Io, NodeId, Plan, RECOVERY, Setup, Step, StepId, Vol};
 use cloud::{Cloud, Link};
 pub use node::{IoReply, Node, Reply};
 use std::sync::atomic::AtomicU32;
@@ -46,6 +46,7 @@ pub fn execute(plan: &Plan) -> Vec<crate::history::Event> {
     let world = Arc::new(World::start(plan.seed, plan.nodes));
     lanes::run(&world, &plan.steps);
     world.settle(plan);
+    world.history.push(What::Multipart { uploads: world.cloud.multipart_uploads() });
     world.history.events()
 }
 
@@ -57,6 +58,7 @@ impl World {
         rayon::ThreadPoolBuilder::new().num_threads(2).build_global().expect("nothing has used rayon yet");
         let cloud = Cloud::new(seed);
         let history = Arc::new(History::default());
+        history.push(What::Built(Setup::default()));
         let dir = std::env::temp_dir().join("nodes");
         let lines: Vec<_> = (0..=nodes).map(|n| Line { link: cloud.link(n), newest: AtomicU32::new(0) }).collect();
         let collector = gc::Collector::new(lines[usize::from(nodes)].link.clone());

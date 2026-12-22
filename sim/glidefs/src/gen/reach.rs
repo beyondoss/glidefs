@@ -159,6 +159,7 @@ impl Seen {
                 self.handoff.insert(*node);
             }
             What::Fault { .. } | What::NotSimulated { .. } | What::Settled | What::Stored { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::Multipart { .. } => {}
             What::Up(boot) => {
                 if self.handoff.remove(&boot.node) {
                     self.hit("handoff reached a new boot");

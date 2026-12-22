@@ -559,7 +559,7 @@ impl Rule for Progress {
             What::Skipped { step } => {
                 self.ios.remove(step);
             }
-            What::GcPass { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
+            What::Built(_) | What::GcBegan { .. } | What::GcPass { .. } | What::Multipart { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
         }
         Ok(())
     }
