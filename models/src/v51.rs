@@ -760,7 +760,7 @@ impl Purger {
             };
             (plan, next) = pp::step(plan, o);
         }
-        let done = matches!(next, pp::Next::Done | pp::Next::AlreadyGone | pp::Next::Stale | pp::Next::Failed);
+        let done = matches!(next, pp::Next::Done | pp::Next::AlreadyGone | pp::Next::AnothersHead | pp::Next::Stale | pp::Next::Failed);
         Purger { plan, next, etag, claim, done, ..self.clone() }
     }
     /// The purge read a head it decoded: its plan names the incarnation the head names, and claims the head.

@@ -75,6 +75,7 @@ fn answer(name: &str, e: &RouterError) -> Answer {
         R::LineageLost { .. } => With(StatusCode::GONE, format!("lineage_lost: {e}")),
         R::PurgeRunning(_) => With(StatusCode::GONE, format!("lineage_lost: a purge of '{name}' is running")),
         R::RetryLater(_) | R::CreateNotWritten(_) => RetryLater(e.to_string()),
+        R::PromoteGaveUp(_) => RetryLater(e.to_string()),
         R::SourceNotLive(_) | R::HolderUnreadable { .. } | R::Withheld(_) => With(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
         // `refusal` answers it from the error itself (507 `ublk_capacity`).
         R::DeviceCapacity { .. } => With(StatusCode::INSUFFICIENT_STORAGE, format!("ublk_capacity: {e}")),

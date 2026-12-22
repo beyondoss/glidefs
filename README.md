@@ -453,14 +453,13 @@ Writes accumulate new packs in S3. Run GC periodically to delete packs no longer
 glidefs gc --config glidefs.toml --collector-id gc-1
 ```
 
-GC reads pack IDs from all current and snapshot manifests, lists packs in S3, and deletes anything unreferenced. State is persisted between runs (default `gc-state.json`) to enforce the grace period.
+GC reads pack IDs from all current and snapshot manifests, lists packs in S3, and deletes anything unreferenced. State is kept in the bucket (`{db}/gc.state/`) to enforce the grace period, so the collector needs no disk and can run on any machine with access to the bucket.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--dry-run` | false | Report what would be deleted without deleting |
 | `--grace-period` | `24h` | Protect recently-dead packs from deletion |
 | `--max-deletes` | `100000` | Cap deletes per run |
-| `--state-file` | `gc-state.json` | Path to grace period state file |
 | `--snapshot-retention` | disabled | Auto-delete snapshots older than this (e.g. `30d`) |
 
 **When to run:** Daily cron is sufficient. Run immediately after bulk snapshot deletion to reclaim space faster.

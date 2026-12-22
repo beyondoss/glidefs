@@ -204,10 +204,9 @@ async fn gc_cost_pass() {
         seed(&inner, v, dead, snap_every).await;
         let store = Arc::new(Counting::new(Arc::clone(&inner)));
         let dynstore: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-        let mut state = new_gc_state_for_test();
         store.reset();
         let t0 = tokio::time::Instant::now();
-        let stats = gc_orchestrate(&dynstore, "db", &mut state, Duration::ZERO, 10_000_000, false, None, None, &[], &crate::block::content_store::test_cond_delete(&dynstore), &test_collector()).await.unwrap();
+        let stats = gc_orchestrate(&dynstore, "db", Duration::ZERO, 10_000_000, false, None, None, &[], &crate::block::content_store::test_cond_delete(&dynstore), &test_collector(), &tokio_util::sync::CancellationToken::new()).await.unwrap();
         let secs = t0.elapsed().as_secs_f64();
         assert_eq!(stats.packs_deleted, dead, "every dead pack reclaimed in the pass (grace 0)");
         let (list, get, head, put, del, bulk) = (store.verb("LIST"), store.verb("GET"), store.verb("HEAD"), store.verb("PUT"), store.verb("DELETE"), store.verb("DELETE_BULK"));
