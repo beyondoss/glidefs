@@ -1087,3 +1087,25 @@ async fn test_syncing_blocks_at_crash_become_dirty() {
         }
     }
 }
+
+/// An unflushed write that a crash dropped, and the guest has read as zeros, does not come back when a neighbouring page of its block is
+/// written (`cache_slot`; simulator seed 1276).
+#[tokio::test]
+async fn a_dropped_unflushed_write_does_not_return_with_a_neighbouring_write() {
+    let dir = TempDir::new().unwrap();
+    let s3: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (writer, ..) = super::create_test_cache(&dir, "stale-slot", Arc::clone(&s3)).await;
+    writer.write(4096, &[0xAB; 4 * 4096]).unwrap();
+    drop(writer);
+
+    let cache = WriteCache::<Initializing>::open(test_config(&dir, "stale-slot")).unwrap().skip_recovery_for_test();
+    let store = glidefs::block::content_store::ContentStore::new_for_test(s3, "test");
+    let packs = Arc::clone(&*super::SHARED_PACK_INDEX_CACHE);
+    let volume = parking_lot::RwLock::new(VolumeManifest::new(DEVICE_SIZE, BLOCK_SIZE as u32));
+    let clean: Arc<dyn glidefs::block::cache::BlockCache> = Arc::new(SimpleBlockCache::new(64 * 1024 * 1024));
+    let metrics = glidefs::block::metrics::ExportMetrics::new();
+    let page4 = async || cache.read(4 * 4096, 4096, &clean, &packs, &volume, &store, &metrics).await.unwrap();
+    assert!(page4().await.iter().all(|&b| b == 0), "the unflushed write is dropped");
+    cache.write(0, &[0x11; 4 * 4096]).unwrap();
+    assert!(page4().await.iter().all(|&b| b == 0), "the dropped write came back");
+}

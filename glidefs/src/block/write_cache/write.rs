@@ -164,7 +164,7 @@ impl WriteCache<Active> {
                     return Ok(false);
                 }
                 let landed = super::order::Promoted::claimed(claim).land(|| {
-                    df.write_all_at(data, offset)?;
+                    self.inner.write_data(&df, data, offset)?;
                     self.inner.capture_page_crcs(offset, data);
                     Ok(())
                 })?;
@@ -203,7 +203,7 @@ impl WriteCache<Active> {
             in_bounds: end.is_some_and(|e| e <= self.inner.config.device_size),
             empty: len == 0,
             fenced: self.is_fenced(),
-            degraded: false,
+            degraded: self.inner.slot_unemptied.load(std::sync::atomic::Ordering::Acquire),
             ssd_over_threshold: false,
             has_new_blocks: false,
             fua: false,
@@ -286,7 +286,7 @@ impl WriteCache<Active> {
 
         let outcome = (|| -> Result<(), CacheError> {
             let landed = promoted.land(|| {
-                df.write_all_at(data, offset)?;
+                self.inner.write_data(&df, data, offset)?;
                 self.inner.capture_page_crcs(offset, data);
                 Ok(())
             })?;
@@ -532,7 +532,7 @@ impl WriteCache<Active> {
         let promoted = super::order::Promoted::promote(&self.inner, &df, start_block, end_block, true)?;
 
         let landed = promoted.land(|| {
-            df.write_all_at(data, offset)?;
+            self.inner.write_data(&df, data, offset)?;
             self.inner.capture_page_crcs(offset, data);
             Ok(())
         })?;
@@ -543,6 +543,13 @@ impl WriteCache<Active> {
 
         tracing::debug!(start_block, end_block, "pwrite_and_commit: wrote + marked dirty");
         Ok(())
+    }
+
+    /// The kernel's `WRITE_FIXED` failed, or its commit did: empty what it may have landed in blocks about to be given back
+    /// (`CacheInner::discard_failed_write`). Caller holds the rotation gate and calls this before the write's claims drop.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub fn discard_failed_write(&self, df: &super::inner::SyncFile, offset: u64, length: u64) {
+        self.inner.discard_failed_write(df, offset, length);
     }
 
     /// Step 1 of ublk zero-copy write: promote any SYNCING blocks in the

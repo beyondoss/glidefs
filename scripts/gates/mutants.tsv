@@ -170,6 +170,8 @@ mut_dv12_today	claimed	kernels	GATES-1
 mut_dv13_today	claimed	kernels	GATES-1
 mut_dv14_today	claimed	kernels	GATES-1
 mut_dv15_today	claimed	kernels	GATES-1
+mut_reopen_keeps_stale_slots	claimed	kernels+glidefs:an_unflushed_write_recovery_dropped_never_comes_back	stale-slot
+mut_failed_write_keeps_slot	claimed	kernels+glidefs:a_failed_write_leaves_no_bytes_in_the_block_it_gives_back	stale-slot
 mut_dv1_today	claimed	kernels	GATES-1
 mut_dv3_today	claimed	kernels	GATES-1
 mut_dv4_today	claimed	kernels	GATES-1

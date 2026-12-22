@@ -97,6 +97,50 @@ mod sync_file {
             door.sync(of, || self.file.sync_all())
         }
 
+        /// The next stretch at or after `from` that holds data, as `(start, end)`; `None`: the rest of the file is a hole.
+        /// `lseek` moves the descriptor's position, which nothing reads: all I/O here is positional.
+        #[cfg(target_os = "linux")]
+        pub fn next_data(&self, from: u64) -> std::io::Result<Option<(u64, u64)>> {
+            let seek = |at: u64, whence| {
+                // SAFETY: lseek on an open descriptor; no memory is passed.
+                let r = unsafe { libc::lseek(self.as_raw_fd(), at as libc::off_t, whence) };
+                u64::try_from(r).map_err(|_| std::io::Error::last_os_error())
+            };
+            match seek(from, libc::SEEK_DATA) {
+                Ok(start) => Ok(Some((start, seek(start, libc::SEEK_HOLE)?))),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        /// Without hole seeking the whole rest of the file counts as data.
+        #[cfg(not(target_os = "linux"))]
+        pub fn next_data(&self, from: u64) -> std::io::Result<Option<(u64, u64)>> {
+            let len = self.file.metadata()?.len();
+            Ok((from < len).then_some((from, len)))
+        }
+
+        /// Make `[offset, offset + len)` read zeros and hold no blocks (a punched hole).
+        #[cfg(target_os = "linux")]
+        pub fn punch(&self, offset: u64, len: u64) -> std::io::Result<()> {
+            let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            // SAFETY: fallocate on an open descriptor; no memory is passed.
+            let r = unsafe { libc::fallocate(self.as_raw_fd(), mode, offset as libc::off_t, len as libc::off_t) };
+            if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        }
+
+        /// Without hole punching: write zeros over whatever is not zero already.
+        #[cfg(not(target_os = "linux"))]
+        pub fn punch(&self, offset: u64, len: u64) -> std::io::Result<()> {
+            let mut buf = vec![0u8; len as usize];
+            self.read_exact_at(&mut buf, offset)?;
+            if buf.iter().any(|&b| b != 0) {
+                buf.fill(0);
+                self.write_all_at(&buf, offset)?;
+            }
+            Ok(())
+        }
+
         /// Get the raw file descriptor (for fallocate, etc).
         #[cfg(target_os = "linux")]
         pub fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
@@ -118,6 +162,43 @@ mod sync_file {
 }
 
 pub use sync_file::SyncFile;
+
+/// Punch every slot `cache_slot::reopen_slot` calls stale, before a cold open serves anything: a block that is not present has no bytes in
+/// the file. Walks only what the file holds, so a sparse cache costs what it stores, not what the device could. Punching is idempotent: an
+/// open that dies here runs it again.
+pub(super) fn empty_absent_slots(
+    file: &SyncFile,
+    states: &SparseStateMap,
+    block_size: u64,
+    device_size: u64,
+    passive: bool,
+) -> std::io::Result<()> {
+    use glidefs_kernels::cache_slot::{Slot, reopen_slot};
+    let mut at = 0;
+    while let Some((start, end)) = file.next_data(at)? {
+        if start >= device_size {
+            break;
+        }
+        let blocks = start / block_size..end.min(device_size).div_ceil(block_size);
+        at = blocks.end * block_size;
+        // Neighbouring stale blocks go in one punch.
+        let mut run: Option<u64> = None;
+        for block in blocks.start..=blocks.end {
+            let stale = block < blocks.end
+                && reopen_slot(crate::block::block_map::phase_of_raw(states.get(block as usize)), passive) == Slot::Empty;
+            match (stale, run) {
+                (true, None) => run = Some(block),
+                (false, Some(first)) => {
+                    let from = first * block_size;
+                    file.punch(from, (block * block_size).min(device_size) - from)?;
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Check if a block is all zeros.
 ///
@@ -657,6 +738,13 @@ pub(crate) struct CacheInner {
     /// Test-only: blocks whose copy from the flushing file back to the active file fails (an injected SSD fault).
     #[cfg(test)]
     pub(super) copy_fault: parking_lot::Mutex<Vec<usize>>,
+    /// Test-only: the next `write_data` lands this many bytes and fails; punching a failed write fails.
+    #[cfg(test)]
+    pub(super) write_fault: parking_lot::Mutex<Option<usize>>,
+    #[cfg(test)]
+    pub(super) punch_fault: AtomicBool,
+    /// Latched when a failed write's slot could not be emptied (`discard_failed_write`): writes are refused until a restart.
+    pub(super) slot_unemptied: AtomicBool,
 
     /// Monotonic sequence counter for WAL replay ordering and snapshot versioning.
     /// Lock-free AtomicU64.
@@ -1296,6 +1384,48 @@ impl CacheInner {
         }
     }
 
+    /// Write `data` into the active file. A write that fails may have landed part of itself (`discard_failed_write`).
+    pub(super) fn write_data(&self, df: &SyncFile, data: &[u8], offset: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(landed) = self.write_fault.lock().take() {
+            df.write_all_at(&data[..landed.min(data.len())], offset)?;
+            self.discard_failed_write(df, offset, data.len() as u64);
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        df.write_all_at(data, offset).inspect_err(|_| self.discard_failed_write(df, offset, data.len() as u64))
+    }
+
+    /// A data write of `[offset, offset + len)` failed. Punch that range out of every block `cache_slot::failed_write_slot` names, before the
+    /// block's claim is given back: a block given back is not present, so it holds no bytes. Only the failed write's own range is touched, so
+    /// a writer beside it in the same block loses nothing. A range that cannot be emptied stops every later write of this cache until the
+    /// restart whose cold open empties it (`slot_unemptied`): no later write can then make those bytes visible.
+    pub(super) fn discard_failed_write(&self, df: &SyncFile, offset: u64, len: u64) {
+        use glidefs_kernels::cache_slot::{Slot, failed_write_slot};
+        let block_size = self.config.block_size as u64;
+        let end = offset.saturating_add(len).min(self.config.device_size);
+        for block in offset / block_size..end.div_ceil(block_size) {
+            let state = self.state_map.get(block as usize);
+            if failed_write_slot(crate::block::block_map::phase_of_raw(state)) == Slot::Keep {
+                continue;
+            }
+            let from = offset.max(block * block_size);
+            let to = end.min((block + 1) * block_size);
+            #[cfg(test)]
+            let punched = if self.punch_fault.load(Ordering::Relaxed) {
+                Err(std::io::Error::other("injected punch failure"))
+            } else {
+                df.punch(from, to - from)
+            };
+            #[cfg(not(test))]
+            let punched = df.punch(from, to - from);
+            if let Err(e) = punched {
+                self.slot_unemptied.store(true, Ordering::Release);
+                super::SLOT_PUNCH_FAILURES.fetch_add(1, Ordering::Relaxed);
+                error!(block, error = %e, "cannot empty the slot of a failed write: refusing every further write until a restart");
+            }
+        }
+    }
+
     /// Check if block is present (lock-free read).
     #[inline]
     pub(super) fn is_present(&self, block_num: usize) -> bool {
@@ -1656,7 +1786,7 @@ impl CacheInner {
                 // The block is marked first and the sequence taken after, as in `wal_append_and_mark_dirty`; it is counted from before the CAS
                 // to the end of the append (`write_order::append_needed`).
                 let mut copy = Some(|| -> Result<(Unlogged<'_>, bool), super::CacheError> {
-                    df.write_all_at(&buf[..valid], offset)?;
+                    self.write_data(df, &buf[..valid], offset)?;
                     // A copy from the flushing file, not synced: the file stays until a data-file sync covers it (`flushing_file::unlink_verdict`).
                     self.copied_epoch.fetch_add(1, Ordering::AcqRel);
 

@@ -12,6 +12,7 @@ pub mod claim_kernel;
 pub mod compaction_kernel;
 pub mod completion_kernel;
 pub mod cache_kernel;
+pub mod cache_slot;
 pub mod cut_hold;
 pub mod cut_plan;
 pub mod snapshot_delete;

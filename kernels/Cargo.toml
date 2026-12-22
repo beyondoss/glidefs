@@ -545,6 +545,10 @@ mut_dv14_today = []
 
 # A failed cache write or zeroing keeps its CLEAN claims: Verus red on `claim_kernel::cache_write_fate`.
 mut_dv15_today = []
+# A cold open leaves the bytes of a block it calls not present: Verus red on `cache_slot::reopen_slot`.
+mut_reopen_keeps_stale_slots = []
+# A failed data write leaves its bytes in a block that is then given back: Verus red on `cache_slot::failed_write_slot`.
+mut_failed_write_keeps_slot = []
 # A release gives back whatever CLEAN is there, not only its own claim: Verus red on `claim_kernel::release_verdict`.
 mut_release_ignores_token = []
 # `handoff_phase` (area W): the handoff write gate. Each is red in Verus and in the glidefs `handoff::gate` test named.

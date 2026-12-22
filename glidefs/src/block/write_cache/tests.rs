@@ -6279,3 +6279,131 @@ async fn a_failed_sync_of_the_rotated_file_fails_every_later_flush() {
     assert!(cache.flush().is_err());
     assert!(cache.flush().is_err());
 }
+
+// A block that is not present has no bytes in the cache file (`glidefs_kernels::cache_slot`).
+
+const PAGE: u64 = 4096;
+
+fn slot_config(dir: &Path) -> WriteCacheConfig {
+    WriteCacheConfig { cache_dir: dir.to_path_buf(), device_name: "slot".to_string(), device_size: 1024 * 1024, block_size: 128 * 1024 }
+}
+
+fn open_slot(dir: &Path) -> WriteCache<Active> {
+    WriteCache::<Initializing>::open(slot_config(dir)).unwrap().skip_recovery_for_test()
+}
+
+/// The bytes the active file holds, whatever the state map calls the block.
+fn file_bytes(cache: &WriteCache<Active>, offset: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0xEE; len];
+    cache.inner.data_file.read().read_exact_at(&mut buf, offset).unwrap();
+    buf
+}
+
+fn zeros(b: &[u8]) -> bool {
+    b.iter().all(|&x| x == 0)
+}
+
+/// Seed 1276: an unflushed write, a crash that recovery reads as "never happened", then a write to a neighbouring page of the same block.
+#[test]
+fn an_unflushed_write_recovery_dropped_never_comes_back() {
+    let dir = TempDir::new().unwrap();
+    open_slot(dir.path()).write(PAGE, &[0xAB; 4 * PAGE as usize]).unwrap();
+    let cache = open_slot(dir.path());
+    assert!(cache.block_state(0).is_not_present(), "no durable record covers the write");
+    cache.write(0, &[0x11; PAGE as usize]).unwrap();
+    assert!(zeros(&file_bytes(&cache, PAGE, 4 * PAGE as usize)), "the dropped write came back");
+}
+
+/// Stale slots are emptied, present ones kept, an open over another export's data file empties all of it, and a passive open nothing.
+#[test]
+fn a_cold_open_empties_exactly_the_slots_of_blocks_not_present() {
+    let dir = TempDir::new().unwrap();
+    let bs = 128 * 1024u64;
+    let data = [0xCD; PAGE as usize];
+    {
+        let cache = open_slot(dir.path());
+        cache.write(bs, &data).unwrap();
+        cache.save_metadata().unwrap();
+        for stale in [0, 2 * bs, 3 * bs, 1024 * 1024 - PAGE] {
+            cache.inner.data_file.read().write_all_at(&data, stale).unwrap();
+        }
+    }
+    for _ in 0..2 {
+        let cache = open_slot(dir.path());
+        assert!(file_bytes(&cache, bs, data.len()) == data, "a present block lost its bytes");
+        for stale in [0, 2 * bs, 3 * bs, 1024 * 1024 - PAGE] {
+            assert!(zeros(&file_bytes(&cache, stale, data.len())), "stale bytes at {stale}");
+        }
+    }
+
+    let other = TempDir::new().unwrap();
+    let config = slot_config(other.path());
+    std::fs::create_dir_all(other.path()).unwrap();
+    let leftover = super::inner::SyncFile::open(&config.data_path(), true, config.device_size).unwrap();
+    leftover.write_all_at(&data, PAGE).unwrap();
+    super::inner::empty_absent_slots(&leftover, &crate::block::block_map::SparseStateMap::new(8), bs, config.device_size, true).unwrap();
+    let mut buf = [0u8; PAGE as usize];
+    leftover.read_exact_at(&mut buf, PAGE).unwrap();
+    assert!(buf == data, "a passive successor's open empties nothing: its predecessor writes the file");
+    let cache = WriteCache::<Initializing>::open_fresh_active(config).unwrap();
+    assert!(zeros(&file_bytes(&cache, PAGE, data.len())), "a fresh cache kept another export's bytes");
+}
+
+/// A write that fails part way gives its blocks back empty; a block that already held data keeps it.
+#[test]
+fn a_failed_write_leaves_no_bytes_in_the_block_it_gives_back() {
+    let dir = TempDir::new().unwrap();
+    let cache = open_slot(dir.path());
+    let bs = 128 * 1024u64;
+    cache.write(0, &[0x11; PAGE as usize]).unwrap();
+    // Across the boundary of a DIRTY block 0 and a new block 1.
+    *cache.inner.write_fault.lock() = Some(3 * PAGE as usize);
+    assert!(cache.write(bs - 2 * PAGE, &[0xAB; 4 * PAGE as usize]).is_err());
+    assert!(cache.block_state(1).is_not_present());
+    assert!(zeros(&file_bytes(&cache, bs, 2 * PAGE as usize)), "the failed write stayed in the block given back");
+    assert!(file_bytes(&cache, 0, PAGE as usize) == [0x11; PAGE as usize]);
+    cache.write(bs + 8 * PAGE, &[0x22; PAGE as usize]).unwrap();
+    assert!(zeros(&file_bytes(&cache, bs, 2 * PAGE as usize)));
+}
+
+#[test]
+fn a_failed_materialization_leaves_no_bytes() {
+    let dir = TempDir::new().unwrap();
+    let cache = open_slot(dir.path());
+    let mut claims = cache.claim_set();
+    let claim = cache.claim_block_for_materialization(0, &mut claims).unwrap();
+    *cache.inner.write_fault.lock() = Some(PAGE as usize);
+    assert!(cache.write_materialized(0, &[0xAB; 2 * PAGE as usize], &claim).is_err());
+    claim.unclaim();
+    assert!(cache.block_state(0).is_not_present());
+    assert!(zeros(&file_bytes(&cache, 0, 2 * PAGE as usize)));
+}
+
+/// The promote's copy into a block being flushed: the flush evicts the block afterwards, so a part copy must not stay.
+#[test]
+fn a_failed_copy_from_the_flushing_file_leaves_no_bytes() {
+    let dir = TempDir::new().unwrap();
+    let cache = open_slot(dir.path());
+    cache.write(0, &[0x11; 4 * PAGE as usize]).unwrap();
+    cache.rotate_and_snapshot().unwrap();
+    *cache.inner.write_fault.lock() = Some(2 * PAGE as usize);
+    assert!(cache.write(8 * PAGE, &[0x22; PAGE as usize]).is_err());
+    assert_eq!(cache.block_state(0), SparseBlockState::SYNCING);
+    assert!(zeros(&file_bytes(&cache, 0, 4 * PAGE as usize)));
+}
+
+/// A slot that cannot be emptied is never written beside: every later write is refused until the restart that empties it.
+#[test]
+fn a_slot_that_cannot_be_emptied_refuses_writes_until_a_restart() {
+    let dir = TempDir::new().unwrap();
+    {
+        let cache = open_slot(dir.path());
+        cache.inner.punch_fault.store(true, Ordering::Relaxed);
+        *cache.inner.write_fault.lock() = Some(PAGE as usize);
+        assert!(cache.write(0, &[0xAB; 2 * PAGE as usize]).is_err());
+        assert!(cache.write(8 * PAGE, &[0x22; PAGE as usize]).is_err(), "a write made the stale bytes visible");
+    }
+    let cache = open_slot(dir.path());
+    cache.write(8 * PAGE, &[0x22; PAGE as usize]).unwrap();
+    assert!(zeros(&file_bytes(&cache, 0, PAGE as usize)));
+}
