@@ -2589,6 +2589,10 @@ impl WriteCache<Active> {
             let (stats, seq) = self
                 .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, None)
                 .await?;
+            // `mut_flush_publishes_past_skips` (292e7ac): a cut is published over blocks its pass skipped.
+            if cfg!(feature = "mut_flush_publishes_past_skips") {
+                return Ok((stats, seq));
+            }
             // Unexplained mismatch = possible cache-file corruption: retrying would re-read the same bytes with no baseline and upload
             // them; only write races are retried. A pass that never rotated flushed nothing. The kernel decides
             // (`cut_publish::thm_a_published_cut_holds_every_write_acked_before_it`).

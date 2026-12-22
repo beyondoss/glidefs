@@ -2775,6 +2775,11 @@ impl ExportRouter {
                 // retry whose create landed (reply lost, or a crash after it) finds that head by its definition, which is the request: the same
                 // request completes the same create, once. Another definition at the name is somebody's volume and is never overwritten.
                 let tok = if cfg!(feature = "mut_fork_unstamped_child") { 0 } else { stamp.map_or(0, |(g, l, _)| crate::block::fence::compose_token(g, l)) };
+                // `mut_fork_keeps_stamp` (#136): the child is born at its source's token, which refuses a child placed below it.
+                let tok = match manifest_name {
+                    source if cfg!(feature = "mut_fork_keeps_stamp") => heads.read(source).await.ok().flatten().map_or(tok, |r| tok.max(r.head().tok)),
+                    _ => tok,
+                };
                 let bytes = volume_manifest.read().serialize().map_err(|e| RouterError::Manifest(format!("serialize manifest: {e}")))?;
                 // `create_kernel::step` decides how the child is born (DESIGN-v5.2 T1.2): a fork of a Base entry's manifest needs no recheck (a base is
                 // immutable by name), so its head is PUT `Live` in one create; a snapshot, tag or volume source is `Creating` until its recheck commits.
@@ -2814,7 +2819,15 @@ impl ExportRouter {
                         let stored = VolumeManifest::deserialize(&read.body.manifest).map_err(|e| RouterError::Manifest(format!("head manifest of '{name}': {e}")))?;
                         *volume_manifest.write() = stored;
                         // The retry attaches through the verdict as every writer does (bug 26): a mark this directory does not own refuses it.
-                        cache.seize_marked(&heads, *read, Some(tok), who).await?
+                        if cfg!(feature = "mut_fork_retry_unjudged") {
+                            let unmarked = |_: &crate::head::KernelHead| {
+                                let go = glidefs_kernels::cache_loss::attach_go(0, glidefs_kernels::cache_loss::Local::Absent, birth);
+                                Ok::<_, std::convert::Infallible>(go.expect("a head with no mark refuses no one"))
+                            };
+                            heads.attach_marked(&name, tok, Some(*read), who, unmarked).await.map_err(|e| RouterError::ContentStore(crate::head::Decided::head(e).into()))?
+                        } else {
+                            cache.seize_marked(&heads, *read, Some(tok), who).await?
+                        }
                     }
                     Ok(crate::head::Created::DeletedConcurrently) => return Err(RouterError::ContentStore(crate::head::Error::Gone.into())),
                     // The create's answer never came: it may have landed. The head at the name that records this definition is this attempt's.

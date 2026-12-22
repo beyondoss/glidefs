@@ -99,6 +99,8 @@ pub struct Progress {
     /// Bases a promote may have made.
     taken: BTreeSet<u8>,
     settled: bool,
+    /// The steps of a replaced holder: what they cut, no plan can name.
+    stale: BTreeSet<StepId>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +111,7 @@ struct Call {
     op: Control,
     request: Request,
     token: Token,
+    stale: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -380,7 +383,7 @@ impl Progress {
                 v.top.lease += 1;
             }
             // Only a snapshot step's cuts are ones a plan can name: a create's tag is not.
-            (Request::Snapshot, Control::Snapshot) => v.snapshots += 1,
+            (Request::Snapshot, Control::Snapshot) if !c.stale => v.snapshots += 1,
             (Request::Promote, Control::Promote { base, .. }) => {
                 self.promoted.insert(base);
             }
@@ -575,7 +578,8 @@ impl Rule for Progress {
                 self.vols.values_mut().for_each(|v| v.resizing.clear());
             }
             What::Control { step, call, vol, on, op, request, token } => {
-                self.control(*step, *call, Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token });
+                let stale = self.stale.contains(step);
+                self.control(*step, *call, Call { at, on: *on, vol: *vol, op: *op, request: *request, token: *token, stale });
             }
             What::Io { step, vol, on, io } => {
                 let moves = self.vols.entry(*vol).or_default().moves;
@@ -597,6 +601,9 @@ impl Rule for Progress {
             }
             What::Skipped { step } => {
                 self.ios.remove(step);
+            }
+            What::Stale { step } => {
+                self.stale.insert(*step);
             }
             What::GcPass { .. } | What::Stored { .. } | What::NotSimulated { .. } => {}
         }
