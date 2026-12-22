@@ -12,8 +12,8 @@
 //!
 //! * A kernel to make `/dev/nbdN`. A PUT takes the default transport, `nbd`; netlink refuses (the simulator runs unprivileged), and production
 //!   carries on without the device (`block/api.rs:880`). It then writes no `nbd_devices.json`, which is how a restart knows its volumes
-//!   (`block/router.rs:2234`), so [`Devices`] writes a map. It writes `ublk_devices.json`, which a boot reads too: the NBD server, whose every
-//!   registration fails here, rewrites `nbd_devices.json` from its own empty list on each removal.
+//!   (`block/router.rs:2234`), so [`Devices`] keeps the map, in a file of its own ([`DEVICE_MAP`]): the NBD and ublk servers, whose every
+//!   registration fails here, rewrite theirs from their own empty lists on each removal. A boot puts it where a boot looks.
 //! * The probe for conditional requests (`server.rs:130`): it judges the store, and the fake is not on trial.
 //! * The foyer and pack-index caches (their own threads and io_uring): the clean cache is in memory, pack indexes are read from the store.
 //! * The scrubber (off by default, `config.rs:526`) and the SSD capacity monitor, which acts on the build machine's real free space.
@@ -235,6 +235,9 @@ impl Daemon {
     }
 }
 
+/// The device map, under a name no production code writes.
+const DEVICE_MAP: &str = "sim_devices.json";
+
 /// The guests' devices, as far as the daemon's disk remembers them.
 struct Devices {
     map: PathBuf,
@@ -253,6 +256,17 @@ impl Devices {
         };
         let held = std::fs::read(&map).ok().and_then(unsealed).unwrap_or_default();
         Devices { map, held: tokio::sync::Mutex::new(held) }
+    }
+
+    /// A `PUT` that answered has registered its device before it did (`block/api.rs`, `register_device`), though a stop that began meanwhile
+    /// may have taken the export from the router's map already.
+    async fn keep(&self, name: &str) {
+        let mut held = self.held.lock().await;
+        if !held.contains_key(name) {
+            let free = (0..).find(|i| !held.values().any(|h| h == i)).expect("an index");
+            held.insert(name.to_string(), free);
+            self.write(&held).await;
+        }
     }
 
     /// Register what is served and has no device, one at a time, and forget what is served no more, writing the map after each change as the
@@ -651,6 +665,12 @@ impl Node {
     /// Start up, in the order `server.rs` does.
     async fn open(&self, dispatch: Option<tokio::runtime::Handle>) -> Result<Arc<Daemon>, Box<dyn std::error::Error>> {
         let router = self.router().await?;
+        // Verbatim, so that a damaged map is damaged where the boot reads it.
+        match std::fs::read(self.dir.join(DEVICE_MAP)) {
+            Ok(map) => std::fs::write(self.dir.join("ublk_devices.json"), map)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         recover(&router).await;
         Ok(self.serve(router, dispatch).await)
     }
@@ -686,7 +706,7 @@ impl Node {
             }
         });
         // A device for every export that serves.
-        let devices = Devices::open(self.dir.join("ublk_devices.json"));
+        let devices = Devices::open(self.dir.join(DEVICE_MAP));
         devices.sync(&router, || false).await;
         let transport = dispatch.map_or(Transport::Handler, Transport::ZeroCopy);
         Arc::new(Daemon { router, devices, transport, handoff: Default::default(), held: Mutex::default() })
@@ -761,12 +781,16 @@ impl Node {
         }
         let answer = self.call(within, move |d| async move {
             let changes = method != Method::GET && method != Method::HEAD;
+            let put = (method == Method::PUT).then(|| uri.strip_prefix("/api/exports/").and_then(|p| p.split('?').next()).map(str::to_owned)).flatten();
             let request = Request::builder().method(method).uri(uri).body(Full::new(Bytes::from(body))).expect("a request");
             // A caller that gives up closes its connection, and hyper drops the handler's future (`block/api.rs:1312`).
             let response = tokio::time::timeout(within, handle_request_for_test(Arc::clone(&d.router), request)).await.ok()?;
             let response = response.unwrap_or_else(|never| match never {});
             let status = response.status().as_u16();
             let body = response.into_body().collect().await.ok()?.to_bytes();
+            if let Some(name) = put.filter(|n| status < 300 && !n.contains('/')) {
+                d.devices.keep(&name).await;
+            }
             if changes {
                 d.devices.sync(&d.router, || d.held.lock().expect("no thread dies holding the devices").is_some()).await;
             }
