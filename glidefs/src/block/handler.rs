@@ -1653,6 +1653,12 @@ impl BlockHandler {
         Ok(())
     }
 
+    /// A zero-copy write that failed: see `WriteCache::discard_failed_write`.
+    #[cfg(all(target_os = "linux", feature = "ublk"))]
+    pub fn discard_failed_write(&self, df: &crate::block::write_cache::SyncFile, offset: u64, length: u64) {
+        self.cache.discard_failed_write(df, offset, length);
+    }
+
     /// Step 1 of the ublk zero-copy write phase order — promote any
     /// SYNCING blocks in the range from the flushing file into the
     /// active cache file BEFORE the kernel's `IORING_OP_WRITE_FIXED`
