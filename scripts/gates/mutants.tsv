@@ -494,7 +494,7 @@ mut_retired_dir_unseen	y	kernels	-
 mut_retired_dirs_include_live	y	kernels	-
 mut_retry_answers_bare_marker	y	kernels	-
 mut_retry_answers_lowest	y	kernels	-
-mut_rollback_deletes_other	-	kernels	-
+mut_rollback_deletes_other	-	kernels+glidefs:an_unanswered_fork_never_deletes_the_child_another_create_wrote	-
 mut_rollback_forgives_unread	-	kernels	-
 mut_rollback_ignores_inc	y	kernels	-
 mut_rollback_ignores_name	y	kernels+glidefs:a_late_rollback_is_409_once_another_writer_attached	-
@@ -579,7 +579,7 @@ mut_unknown_reads_absent	-	glidefs:test_an_unanswered_definition_is_not_absent	-
 mut_unknown_version_is_same	y	kernels	-
 mut_unlink_dir_sync_forgiven	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
 mut_unlink_dir_sync_uncounted	-	glidefs:test_a_failed_directory_fsync_after_retiring_the_flushing_file_fails_flush_until_it_succeeds	-
-mut_unwind_deletes_adopted	-	kernels+glidefs:an_unwind_of_a_create_that_adopted_the_head_deletes_nothing	-
+mut_unwind_deletes_adopted	y	kernels+glidefs:an_unwind_of_a_create_that_adopted_the_head_deletes_nothing	-
 mut_unwind_ignores_identity	-	glidefs:an_unwind_never_purges_a_live_same_token_attach	-
 mut_unwind_keeps_manifest	-	glidefs:a_failed_unwind_purge_is_counted_and_left_to_the_purge_of_the_name	-
 mut_unwind_removes_recovered_wal	claimed	kernels	GATES-1
