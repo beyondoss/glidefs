@@ -141,6 +141,11 @@ campaign had. Half of each round's plans are fresh from `gen`, half are the pool
 * Campaign S draws its fresh plans from seeds S million on, so it can be compared with `run --seeds` of the same range (`sim/exam.sh`, `SEED` and
   `EXPLORE`).
 
+**Measured, and not found to pay.** Nine put-back bugs, seeds 0 to 2, 1,000 stories a cell, on this tree. Of the six that `run` misses at seed
+0, `run` found three (in 3 of 18 cells) and `explore` two (in 4 of 18): within chance. The other three are found by both within 7 stories, in the
+first round, which is all fresh. A story of `explore`'s costs more (2.4 against 2.9 a second on 4 cores, 8 against 16 on 32). By the rule that a
+part finding no more bugs per story is removed, `explore` should go.
+
 A failure file is the plan, the seed and the violation. A seed alone replays only on the same build; the plan is what a regression test keeps.
 Every failure is one of three things, and the triage says which: a GlideFS bug (fix it, keep the shrunk plan as a test), a simulator bug (fix the layer that
 lied), or a promise GlideFS never made (correct the rule here and in `ARCHITECTURE.md`, with the contract's text). Never a retry, never an ignore list.
