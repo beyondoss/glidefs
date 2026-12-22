@@ -633,6 +633,7 @@ fn random_operations() -> String {
 // --- production code ---
 
 fn production_wal() -> String {
+    use glidefs::block::local_sync::LocalSync;
     use glidefs::block::wal::{Wal, serialize_entry};
     let (mut shorter, mut longer) = (0, 0);
     for seed in 0..200u32 {
@@ -643,6 +644,7 @@ fn production_wal() -> String {
         let (s, a, wal_path, root) = (Arc::clone(&synced), Arc::clone(&appended), path.clone(), dir.path().to_path_buf());
         simos::spawn_in(Proc(seed + 1), move || {
             let wal = Wal::open(&wal_path).expect("opens");
+            let door = LocalSync::new("vol");
             sync_dir(&root);
             let mut next = 0;
             loop {
@@ -654,7 +656,7 @@ fn production_wal() -> String {
                 wal.append_batch(&mut batch).expect("appends");
                 a.store(next, Ordering::SeqCst);
                 if simos::random() % 3 == 0 {
-                    wal.sync().expect("syncs");
+                    wal.sync(&door).expect("syncs");
                     s.store(next, Ordering::SeqCst);
                 }
             }
@@ -682,8 +684,11 @@ fn production_wal() -> String {
 fn unseen_change() -> String {
     let (dir, disk) = disk();
     let f = durable(&dir.path().join("f"), b"seen");
-    // SAFETY: an open descriptor and a live buffer. `syscall(2)` passes the disk by.
-    unsafe { libc::syscall(libc::SYS_pwrite64, f.as_raw_fd(), b"hide".as_ptr(), 4, 0) };
+    // SAFETY: `pwrite64` of a live buffer to an open descriptor, by the instruction itself: libc's doors, `syscall(2)` among them, are all watched.
+    unsafe {
+        std::arch::asm!("syscall", inlateout("rax") libc::SYS_pwrite64 => _, in("rdi") f.as_raw_fd(), in("rsi") b"hide".as_ptr(), in("rdx") 4,
+                        in("r10") 0, lateout("rcx") _, lateout("r11") _);
+    }
     disk.power_loss();
     String::new()
 }

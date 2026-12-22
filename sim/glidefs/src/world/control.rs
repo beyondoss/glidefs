@@ -37,6 +37,10 @@ use std::time::Duration;
 const COMMAND: Duration = Duration::from_secs(30);
 const SNAPSHOT: Duration = Duration::from_secs(900);
 
+/// How often the sweep comes, and how often a settle waits for it.
+const SWEEP: Duration = Duration::from_secs(30);
+const SWEEPS: u32 = 4;
+
 /// The size of a new volume.
 const BYTES: u64 = VOLUME_PAGES as u64 * PAGE as u64;
 
@@ -56,11 +60,24 @@ struct State {
     generation: u64,
     lease: u64,
     leases: BTreeMap<Boot, u64>,
+    /// Who each volume was last taken from and not given back to.
+    former: BTreeMap<Vol, Former>,
+}
+
+/// The holder a takeover replaced, with what it knew then.
+#[derive(Clone)]
+pub(super) struct Former {
+    pub on: NodeId,
+    pub volume: Volume,
+    /// Whether its guest still runs: not after its instd detaches, which stops the VM first.
+    pub guest: bool,
+    /// The history's length when it was replaced.
+    pub since: usize,
 }
 
 #[derive(Clone, Default)]
-struct Volume {
-    life: Life,
+pub(super) struct Volume {
+    pub life: Life,
     /// `(pool, inc)` from the create's reply: what every later request names the volume by.
     record: Option<(String, String)>,
     bytes: u64,
@@ -74,7 +91,7 @@ struct Volume {
 }
 
 #[derive(Clone, Default)]
-enum Life {
+pub(super) enum Life {
     #[default]
     Absent,
     /// A create or fork was sent and is not known to have finished.
@@ -87,7 +104,7 @@ enum Life {
 }
 
 #[derive(Clone)]
-struct Making {
+pub(super) struct Making {
     op: plan::Control,
     on: NodeId,
     from: Origin,
@@ -96,7 +113,7 @@ struct Making {
 }
 
 #[derive(Clone)]
-enum Origin {
+pub(super) enum Origin {
     Blank,
     Base(u8),
     Snapshot(String),
@@ -104,7 +121,7 @@ enum Origin {
 }
 
 /// What the caller knows after a request.
-enum Got {
+pub(super) enum Got {
     Ok(Value),
     Refused { status: u16, code: String },
     /// No answer: it may or may not have happened.
@@ -125,13 +142,13 @@ impl Got {
 }
 
 /// The step being run.
-struct Run<'a> {
-    world: &'a World,
-    step: StepId,
-    vol: Vol,
+pub(super) struct Run<'a> {
+    pub world: &'a World,
+    pub step: StepId,
+    pub vol: Vol,
     /// The act the calls being made belong to.
-    op: plan::Control,
-    calls: u32,
+    pub op: plan::Control,
+    pub calls: u32,
 }
 
 impl Run<'_> {
@@ -205,6 +222,25 @@ impl Control {
         self.state.lock().expect("no thread dies holding the control plane")
     }
 
+    pub(super) fn former(&self, vol: Vol) -> Option<Former> {
+        self.state().former.get(&vol).cloned()
+    }
+
+    /// The former holder's instd has stopped the VM.
+    pub(super) fn former_stopped(&self, vol: Vol) {
+        if let Some(f) = self.state().former.get_mut(&vol) {
+            f.guest = false;
+        }
+    }
+
+    /// The volume is being placed on `on`: if that is who lost it, it knows now.
+    fn placing(&self, vol: Vol, on: NodeId) {
+        let mut state = self.state();
+        if state.former.get(&vol).is_some_and(|f| f.on == on) {
+            state.former.remove(&vol);
+        }
+    }
+
     fn volume(&self, vol: Vol) -> Volume {
         self.state().vols.get(&vol).cloned().unwrap_or_default()
     }
@@ -236,6 +272,29 @@ impl Control {
         if run.calls == 0 {
             world.history.push(What::Skipped { step: step.id });
         }
+    }
+
+    /// What instd's sweep does when nobody asks for anything: what [`Self::resume`] owes each volume, until it owes nothing or has tried enough.
+    /// Its calls belong to steps numbered from `step`; returns the next free number.
+    pub fn finish(&self, world: &World, mut step: StepId) -> StepId {
+        for _ in 0..SWEEPS {
+            let vols: Vec<Vol> = self.state().vols.keys().copied().collect();
+            let mut calls = 0;
+            for vol in vols {
+                let mut v = self.volume(vol);
+                // The act is replaced by the one that is owed.
+                let mut run = Run { world, step, vol, op: plan::Control::Drain, calls: 0 };
+                self.resume(&mut run, &mut v);
+                self.save(vol, &v);
+                calls += run.calls;
+                step += u32::from(run.calls > 0);
+            }
+            if calls == 0 {
+                break;
+            }
+            std::thread::sleep(SWEEP);
+        }
+        step
     }
 
     /// What instd does on its own before anything new: replays an unfinished create or purge, re-attaches after its node restarted, and pays
@@ -458,6 +517,7 @@ impl Control {
         self.save(run.vol, v);
         let on = m.on;
         let Some(boot) = run.up(on) else { return };
+        self.placing(run.vol, on);
         let (mut uri, mut class) = (run.path("?intent=create"), "data_volume");
         let (from, token) = match &m.from {
             Origin::Blank => (None, m.token),
@@ -518,6 +578,7 @@ impl Control {
     fn place(&self, run: &mut Run, v: &mut Volume, on: NodeId) {
         let token = self.claim(run, on);
         let Some(boot) = run.up(on) else { return };
+        self.placing(run.vol, on);
         if self.attach(run, v, on, token, v.bytes).ok() {
             (v.life, v.token, v.home) = (Life::Attached { on, boot }, token, on);
         }
@@ -526,6 +587,7 @@ impl Control {
     /// The same placement again, with the node's present lease: after a restart, for a redelivery, or with a larger size.
     fn reassert(&self, run: &mut Run, v: &mut Volume, on: NodeId, bytes: u64) {
         let Some(boot) = run.up(on) else { return };
+        self.placing(run.vol, on);
         let token = Token { generation: v.token.generation, lease: self.lease(boot) };
         let got = self.attach(run, v, on, token, bytes);
         if got.ok() {
@@ -538,6 +600,17 @@ impl Control {
     fn takeover(&self, run: &mut Run, v: &mut Volume, to: NodeId, accept_loss: bool) {
         let token = self.claim(run, to);
         let Some(boot) = run.up(to) else { return };
+        self.placing(run.vol, to);
+        // Recorded before the attach is sent: the old holder goes on while it runs.
+        let held = match v.life {
+            Life::Attached { on, .. } => Some((on, true)),
+            Life::Detaching => Some((v.home, false)),
+            _ => None,
+        };
+        if let Some((on, guest)) = held {
+            let since = run.world.history.events().len();
+            self.state().former.insert(run.vol, Former { on, volume: v.clone(), guest, since });
+        }
         let mut got = self.attach(run, v, to, token, v.bytes);
         if got.is("cache_lost") && accept_loss {
             let uri = run.named("/rollback", v);
@@ -554,7 +627,7 @@ impl Control {
     }
 
     /// Three tries on a failure that may pass (`DRAIN_ATTEMPTS`).
-    fn drain(&self, run: &mut Run, v: &Volume, on: NodeId) -> Got {
+    pub(super) fn drain(&self, run: &mut Run, v: &Volume, on: NodeId) -> Got {
         let mut wait = Duration::from_millis(200);
         for _ in 0..2 {
             let got = self.call(run, on, Request::Drain, v.token, Method::POST, run.named("/drain", v), vec![], COMMAND);
@@ -576,8 +649,15 @@ impl Control {
         // The VM is gone before the first request, and a detach that fails leaves the volume here.
         (v.life, v.home) = (Life::Detaching, on);
         self.save(run.vol, v);
+        if self.release(run, v, on, keep) {
+            v.life = Life::Detached;
+        }
+    }
+
+    /// The requests of a detach on `on`. Says whether the export is gone.
+    pub(super) fn release(&self, run: &mut Run, v: &Volume, on: NodeId, keep: bool) -> bool {
         match self.call(run, on, Request::Get, v.token, Method::GET, run.named("", v), vec![], COMMAND) {
-            Got::Refused { status: 404, .. } => v.life = Life::Detached,
+            Got::Refused { status: 404, .. } => return true,
             Got::Ok(_) if !keep || self.device(run, v, on) => {
                 let drained = self.drain(run, v, on);
                 let release = drained.is("superseded") || drained.ok() && {
@@ -587,13 +667,12 @@ impl Control {
                 };
                 if release {
                     let got = self.call(run, on, Request::Detach, v.token, Method::DELETE, run.named("", v), vec![], COMMAND);
-                    if got.ok() || matches!(got, Got::Refused { status: 404, .. }) {
-                        v.life = Life::Detached;
-                    }
+                    return got.ok() || matches!(got, Got::Refused { status: 404, .. });
                 }
             }
             _ => {}
         }
+        false
     }
 
     /// `flush_device`: instd opens the volume's device, and if there is none while the export "exists" (GlideFS answers a `GET` of a detached
@@ -629,7 +708,7 @@ impl Control {
     }
 
     /// A capture's cut names its owner, a volume's snapshot does not. Which this is turns on the step, so a plan can have either.
-    fn snapshot(&self, run: &mut Run, v: &mut Volume, on: NodeId) {
+    pub(super) fn snapshot(&self, run: &mut Run, v: &mut Volume, on: NodeId) {
         let owner = (run.step % 2 == 0).then(|| format!("cut-{:016x}", run.step));
         if matches!(self.cut(run, v, on, owner.as_deref()), Got::Lost) {
             v.owed = owner;

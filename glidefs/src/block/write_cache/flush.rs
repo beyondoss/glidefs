@@ -1,4 +1,5 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+use crate::block::local_sync::SyncOf;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -348,17 +349,17 @@ impl WriteCache<Active> {
         // the marker tells recovery which records it may trust (`durability::replay_action`).
         let next_seq = self.inner.sequence.current() + 1;
         if plan.sync_active {
-            df.sync_all()?;
+            df.sync_all(&self.inner.local_sync, SyncOf::Data)?;
         }
         if plan.sync_rotated {
             if let Some(rotated) = &rotated {
-                rotated.sync_all()?;
+                rotated.sync_all(&self.inner.local_sync, SyncOf::Rotated)?;
                 self.inner.rotated_synced.store(true, Ordering::Release);
             }
         }
         if plan.sync_wal {
             self.inner.wal.append_marker(next_seq)?;
-            self.inner.wal.sync()?;
+            self.inner.wal.sync(&self.inner.local_sync)?;
         }
         if plan.sync_dir {
             self.inner.sync_cache_dir(dir_epoch)?;
@@ -371,6 +372,36 @@ impl WriteCache<Active> {
     #[cfg(test)]
     pub(crate) fn fail_directory_fsync(&self, on: bool) {
         self.inner.dir_sync_fails.store(on, Ordering::Release);
+    }
+
+    /// Whether a sync of the data files or the WAL has failed since this cache was opened (`LocalSync`): no FLUSH, FUA write or checkpoint
+    /// succeeds from then on.
+    pub fn local_sync_failed(&self) -> bool {
+        self.inner.local_sync.failed()
+    }
+
+    /// Test seam: the next sync of `of` fails with EIO.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fail_next_sync(&self, of: SyncOf) {
+        self.inner.local_sync.fail_next(of);
+    }
+
+    /// Remove the files recovery would read, once the store holds every block of a cache whose local sync failed: they are older than what
+    /// was published, and no checkpoint can bring them up to date. The WAL and the metadata go first and are gone durably before the data
+    /// files: an open between the two finds the data beside them, never beside nothing.
+    pub(crate) fn discard_unsynced_state(&self) -> std::io::Result<()> {
+        let c = &self.inner.config;
+        let dir = std::fs::File::open(&c.cache_dir)?;
+        for paths in [[c.wal_path(), c.metadata_path()], [c.flushing_path(), c.data_path()]] {
+            for path in paths {
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            dir.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Get the number of dirty blocks pending sync.
@@ -1039,7 +1070,7 @@ impl WriteCache<Active> {
         }
         // The copied blocks are the only copy once the flushing file goes: durable first (`durability::recover_plan`).
         let plan = super::inner::copy_back_plan(self.inner.sequence.current())?;
-        super::inner::finish_copy_back(&plan, &df_guard, &self.inner.config.cache_dir, &flushing_path)?;
+        super::inner::finish_copy_back(&plan, &df_guard, &self.inner.config.cache_dir, &flushing_path, &self.inner.local_sync)?;
         drop(df_guard);
         drop(flushing_file);
         tracing::info!(
@@ -1248,8 +1279,10 @@ impl WriteCache<Active> {
     pub async fn shutdown(self) -> Result<WriteCache<Draining>, CacheError> {
         info!("starting graceful shutdown");
 
-        // Save final metadata
-        self.inner.save_metadata()?;
+        // Save final metadata. A cache whose local sync failed saves none: what is on the disk is what the next open recovers from.
+        if !self.inner.local_sync.failed() {
+            self.inner.save_metadata()?;
+        }
         info!("shutdown complete");
 
         Ok(WriteCache {
@@ -1303,6 +1336,7 @@ impl WriteCache<Active> {
                     inner.dir_synced_epoch.load(std::sync::atomic::Ordering::Acquire),
                     inner.sequence.current() == covered_seq,
                     handoff_active(),
+                    inner.local_sync.failed(),
                 )
             };
             let not_durable = |rename_epoch: u64| {
@@ -1340,6 +1374,7 @@ impl WriteCache<Active> {
                             inner.dir_synced_epoch.load(std::sync::atomic::Ordering::Acquire),
                             quiet,
                             handoff_active(),
+                            inner.local_sync.failed(),
                         ) == Ckpt::Truncate
                     },
                 )?;
@@ -1636,6 +1671,9 @@ impl WriteCache<Active> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         self.resolve_head().await?;
         let seq_cutpoint = self.inner.sequence.current();
+        if glidefs_kernels::durability::nothing_to_flush(self.local_sync_failed(), self.dirty_block_count(), self.syncing_block_count()) {
+            return Ok((FlushStats::default(), seq_cutpoint));
+        }
 
         // Guard: if a flushing file exists on disk from a previous flush whose
         // manifest hasn't been synced + checkpointed yet, skip this flush cycle.
@@ -1842,7 +1880,7 @@ impl WriteCache<Active> {
         // `.meta` lists DIRTY after a rotation (`flushing_file::recopy_verdict`). A failed sync leaves the copied blocks SYNCING (stranded).
         if !copied_now.is_empty() {
             let c = self.inner.copied_epoch.load(Ordering::Acquire);
-            match df.sync_all() {
+            match df.sync_all(&self.inner.local_sync, SyncOf::Data) {
                 Ok(()) => {
                     self.inner.synced_epoch.fetch_max(c, Ordering::AcqRel);
                 }
@@ -2463,6 +2501,11 @@ impl WriteCache<Active> {
         // The freeze window is bounded (~hundreds of ms). Dirty data
         // accumulates briefly; the new daemon resumes flushing once
         // takeover completes.
+        // After a failed local sync one rotation is left (`durability::nothing_to_flush`): it is kept for the drain, snapshot or detach that
+        // saves the volume.
+        if self.local_sync_failed() {
+            return Ok((FlushStats::default(), 0));
+        }
         match self
             .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, clean_cache)
             .await
@@ -2509,7 +2552,10 @@ impl WriteCache<Active> {
         let _put = self.inner.flush_gate.enter().map_err(|_| CacheError::HandoffInProgress)?;
         // The publish takes its ticket before it serializes and ends it once the manifest is in the store (`publish_live`), before the checkpoint.
         self.publish_live(content_store, volume_manifest).await?;
-        self.checkpoint_locked().await?;
+        // A cache whose local sync failed checkpoints nothing: the store is where the data is saved.
+        if !self.local_sync_failed() {
+            self.checkpoint_locked().await?;
+        }
         // Manifest synced and checkpoint persisted. The flushing file goes only if nothing needs it: a block stranded SYNCING by a failed flush
         // has its bytes only there (`flushing_file::unlink_verdict`).
         if let Err(e) = self.retire_flushing_file().await {
@@ -2543,6 +2589,10 @@ impl WriteCache<Active> {
             let (stats, seq) = self
                 .flush_dirty_inner(content_store, pack_index_cache, volume_manifest, None)
                 .await?;
+            // `mut_flush_publishes_past_skips` (292e7ac): a cut is published over blocks its pass skipped.
+            if cfg!(feature = "mut_flush_publishes_past_skips") {
+                return Ok((stats, seq));
+            }
             // Unexplained mismatch = possible cache-file corruption: retrying would re-read the same bytes with no baseline and upload
             // them; only write races are retried. A pass that never rotated flushed nothing. The kernel decides
             // (`cut_publish::thm_a_published_cut_holds_every_write_acked_before_it`).
