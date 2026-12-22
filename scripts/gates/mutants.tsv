@@ -20,6 +20,7 @@ mut_attach_answers_before_live	y	kernels+glidefs:a_fork_whose_live_put_fails_is_
 mut_attach_dir_ahead_refused	-	glidefs:a_directory_ahead_of_the_head_recovers_and_agrees	-
 mut_attach_first_cas_on_fresh	-	glidefs:an_attach_decided_on_a_stale_read_is_never_applied_over_a_newer_head	DESIGN-v5.2 T-COUNTS (attach reads the head once)
 mut_attach_keeps_deviceless	y	kernels	-
+mut_attach_no_hold	y	kernels+glidefs:a_failed_attach_never_tears_down_the_export_another_attach_serves	-
 mut_attach_keeps_superseded_cache	y	kernels+glidefs:a_node_taken_back_does_not_serve_the_copy_it_kept	-
 mut_rollback_leaves_cache	y	kernels+glidefs:a_rollback_is_not_undone_by_the_node_it_rolled_back	-
 mut_absent_head_makes_blank	y	kernels+glidefs:a_restart_over_a_store_with_no_head_touches_nothing_and_creates_nothing	-
@@ -204,6 +205,7 @@ mut_f1_never_rotates	y	glidefs:test_a_rotation_with_every_directory_change_synce
 mut_f1_today	y	glidefs:test_a_rotation_waits_for_an_unsynced_directory_change+models:a_failed_flush_cycle_loses_no_write	-
 mut_f20_today	y	glidefs:test_a_rotation_refuses_to_overwrite_a_flushing_file	-
 mut_f2_today	claimed	glidefs:test_a_failed_checkpoint_keeps_the_flushing_file_until_one_lands	GATES-1
+mut_rotated_closed_while_kept	y	glidefs:test_flush_syncs_the_rotated_file_a_failed_checkpoint_kept	-
 mut_f3_today	-	glidefs:test_sync_manifest_keeps_the_flushing_file_while_a_block_is_stranded	-
 mut_f6_today	-	glidefs:a_wal_that_fails_to_open_is_refused	-
 mut_failed_create_clears_ahead	y	kernels	-
@@ -391,6 +393,7 @@ mut_owed_bad_nonce_is_zero	-	glidefs:an_unparsable_entry_or_a_bad_nonce_is_repor
 mut_owed_forgets_failed	y	glidefs:a_failed_unwind_is_owed_and_a_later_pass_finishes_it	-
 mut_owed_keyed_by_name	-	glidefs:a_purge_and_an_unwind_owed_for_one_name_both_settle	-
 mut_owed_sweeps_live	y	glidefs:the_owed_pass_leaves_a_live_name_alone	-
+mut_latched_fence_says_superseded	y	kernels+glidefs:a_latched_writer_with_no_newer_token_is_never_answered_superseded	-
 mut_own_conflict_ends_the_drain	-	kernels+glidefs:a_publish_that_is_always_raced_gives_up_after_its_bound	-
 mut_owner_check_outside_lock	-	glidefs:test_concurrent_owned_cuts_answer_one_sequence	probabilistic: red only when the two same-owner cuts overlap (multi_thread test); a green run proves nothing
 mut_p1_today	-	kernels	-

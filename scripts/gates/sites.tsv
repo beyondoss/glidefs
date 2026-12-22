@@ -147,3 +147,4 @@ effect	glidefs/src/block/bounded_store.rs	delete_stream	store_delete	1	ok	-	pass
 effect	glidefs/src/block/bounded_store.rs	put_opts	store_put	1	ok	-	pass-through wrapper: the caller's own PUT, tried once under request_bound's wait; its mode (create, if-match) is passed unchanged
 failloud	glidefs/src/block/bounded_store.rs	attempt	is_ok_bool	1	ok	-	visible: error returned whole to the caller of attempt; is_ok only picks whether the elapsed time is learned from
 failloud	glidefs/src/block/router.rs	await_restamps	log_only	1	ok	-	visible: metric a wait that runs out drops no effect: each restamp stays owed, is retried by its flush scheduler and is counted by glidefs_restamp_owed (paged)
+failloud	glidefs/src/block/write_cache/flush.rs	attach_head_with	log_only	1	ok	-	visible: error a seize a newer token refuses warns and latches the writer fenced (latch_fenced_by_newer_owner): reads serve and every write is refused to its caller

@@ -1,7 +1,7 @@
 //! `attach_kernel`: an attach keeps an export only when it saved, its head is `Live` and, if it needs a device, a device is registered; a dropped
 //! attach does not count a registration still running as one. Red under `mut_attach_keeps_deviceless`, `mut_attach_answers_before_live` and
-//! `mut_drop_counts_inflight_registration`.
-use glidefs_kernels::attach_kernel::{attach_fate, drop_fate, Fate};
+//! `mut_drop_counts_inflight_registration`. One attach of a name at a time; red under `mut_attach_no_hold`.
+use glidefs_kernels::attach_kernel::{attach_admit, attach_fate, drop_fate, Admit, Fate};
 
 const B: [bool; 2] = [false, true];
 
@@ -48,4 +48,10 @@ fn a_dropped_attach_does_not_count_a_registration_still_running() {
         }
     }
     assert_eq!(drop_fate(true, false, true, true, true), Fate::Unwind, "the in-flight registration is abandoned with the attach");
+}
+
+#[test]
+fn a_held_name_admits_no_second_attach() {
+    assert_eq!(attach_admit(true), Admit::Retry);
+    assert_eq!(attach_admit(false), Admit::Admit, "a name no attach holds is admitted");
 }
