@@ -326,6 +326,8 @@ pub enum DrainErr {
     Fenced,
     /// A handoff holds the volume: the flush gate refuses every PUT until it ends (`CacheError::HandoffInProgress`).
     Held,
+    /// A sync of the local cache failed and the flushing file can never be retired (`flushing_file::rotation_stuck`): no pass can rotate again.
+    Latched,
     /// Any other error (a store outage): the next pass may succeed.
     Other,
 }
@@ -335,6 +337,7 @@ pub open spec fn drain_err_spec(e: DrainErr) -> Option<DrainEnd> {
     match e {
         DrainErr::Fenced => Some(DrainEnd::Fenced),
         DrainErr::Held => if cfg!(feature = "mut_c2_held_retries") { None } else { Some(DrainEnd::Held) },
+        DrainErr::Latched => Some(DrainEnd::Exhausted),
         DrainErr::Other => None,
     }
 }
@@ -346,6 +349,7 @@ pub fn drain_err(e: DrainErr) -> (r: Option<DrainEnd>)
     match e {
         DrainErr::Fenced => Some(DrainEnd::Fenced),
         DrainErr::Held => if cfg!(feature = "mut_c2_held_retries") { None } else { Some(DrainEnd::Held) },
+        DrainErr::Latched => Some(DrainEnd::Exhausted),
         DrainErr::Other => None,
     }
 }
