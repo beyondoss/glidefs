@@ -124,7 +124,7 @@ pub enum CacheError {
 
     /// A file this cache wrote for itself does not check (`local_record`): it is never read as absent, never written, or an older format. The
     /// open decides what becomes of the directory (`local_record::damaged_open`).
-    #[error("local_file_damaged: {} does not check ({what}); a volume with a writer mark answers cache_lost until a rollback accepts the loss, one without is read from the store", path.display())]
+    #[error("local_file_damaged: {} does not check ({what}); {}", path.display(), crate::block::local_record::way_out(path))]
     LocalDamaged { path: std::path::PathBuf, what: &'static str },
 
     /// The writer holds no head to commit through (`WriteCache::set_head` was never called): nothing was published.
