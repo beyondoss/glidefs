@@ -1385,14 +1385,25 @@ impl S {
                 d.bg = Bg::CkSnap;
             }
             Bg::Fail => {
-                // Site::WpRequeue: the blocks still SYNCING are copied back to the active file and given back to the flush.
+                // Site::WpRequeue: the blocks still SYNCING are copied back to the active file, the copies synced, and given back to the flush.
                 let rot = d.rot?;
-                for b in 0..NB {
-                    if d.snap >> b & 1 == 1 && ph(d.ph[b]) == Phase::Syncing {
-                        let v = disk.ino[rot as usize][b].vol;
-                        put(&mut disk.ino[d.act as usize][b], v);
-                        d.copied = d.copied.saturating_add(1);
-                        d.ph[b] = pc(flush_kernel::step(Phase::Syncing, Event::Requeue));
+                let back: Vec<usize> = (0..NB).filter(|&b| d.snap >> b & 1 == 1 && ph(d.ph[b]) == Phase::Syncing).collect();
+                for &b in &back {
+                    let v = disk.ino[rot as usize][b].vol;
+                    put(&mut disk.ino[d.act as usize][b], v);
+                    d.copied = d.copied.saturating_add(1);
+                }
+                if !back.is_empty() {
+                    fsync(&mut disk.ino[d.act as usize]);
+                    d.synced = d.copied;
+                }
+                for &b in &back {
+                    let records = flushing_file::handback_records(ph(d.ph[b]));
+                    d.ph[b] = pc(flush_kernel::step(Phase::Syncing, Event::Requeue));
+                    // Site::WpRequeueLog: a block given back is logged.
+                    if records {
+                        d.seq += 1;
+                        disk.wal.push(Rec { blk: b as u8, seq: d.seq, started: d.w_started, done: d.w_done, sess: d.sess, hole: false });
                     }
                 }
                 d.ck_done = true;

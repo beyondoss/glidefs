@@ -13,7 +13,7 @@
 //!   ([`lemma_x_the_counter_follows_obligation_after`]). A failed append leaves the obligation standing, so every later write that finds a DIRTY
 //!   block appends its own record: a block marked DIRTY by a write whose append failed is named by the next write's record.
 //! * The model ([`Sys`], [`step`]): any number of writers (each on one block), and the flush's rotation, eviction, give-back of a claimed block
-//!   (SYNCING to DIRTY, which logs nothing), checkpoint snapshot and WAL truncate. `step` calls `flush_kernel::step_spec` for every block phase and
+//!   (SYNCING to DIRTY with its WAL record, or with a standing obligation when the append fails), checkpoint snapshot and WAL truncate. `step` calls `flush_kernel::step_spec` for every block phase and
 //!   `append_needed_spec` for every mark. A write is modelled per block: a range write's one counter increment (taken at its first block that is
 //!   not DIRTY) covers at least what the per-block increments of the model do.
 //!
@@ -28,7 +28,7 @@
 //! * [`thm_x_a_dirty_block_has_its_data_written`]: a block marked DIRTY has had its data written in the active file.
 //! * [`thm_x_every_dirty_or_syncing_block_is_nameable`]: every DIRTY or SYNCING block is in the `.meta`, or has a WAL record appended, or has a
 //!   standing obligation (a writer in flight, or one whose append failed); this includes the give-back (SYNCING to DIRTY: `flush.rs` skipped-block
-//!   recovery and `Skip::MarkDirty`), which logs nothing because the block was nameable while SYNCING.
+//!   recovery and `Skip::MarkDirty`), made under the data-file write lock by `CacheInner::hand_back`, which appends the block's record or leaves an obligation.
 //! * [`thm_x_an_acknowledged_write_is_nameable_and_every_later_write_covers_a_standing_obligation`]: a block with an acknowledged write is in the
 //!   `.meta` or has a record appended, and while any obligation stands every write that marks a block appends.
 //! * [`thm_x_a_rotation_never_splits_a_write`]: every writer between gate entry and acknowledgement works on the file that is active now.
@@ -237,8 +237,9 @@ pub enum Ev {
     Rotate,
     /// The flush evicts a SYNCING block whose manifest is in the store.
     Evict { b: int },
-    /// A failed flush gives a claimed block back (SYNCING to DIRTY): no record is appended.
-    Requeue { b: int },
+    /// A flush gives a claimed block back (SYNCING to DIRTY) under the data-file write lock (`CacheInner::hand_back`): its WAL record is
+    /// appended, or the append fails and leaves an obligation standing.
+    Requeue { b: int, appended: bool },
     /// A checkpoint's snapshot: the `.meta` lists every DIRTY and SYNCING block.
     Snap,
     /// The checkpoint's WAL truncate.
@@ -260,7 +261,7 @@ pub open spec fn enabled(s: Sys, e: Ev) -> bool {
         Ev::Ack { w } => step_ph_spec((s.w)(w).ph, WEv::Ack).is_some() && !(s.w)(w).owes,
         Ev::Rotate => quiet(s),
         Ev::Evict { b } => (s.phase)(b) == Phase::Syncing,
-        Ev::Requeue { b } => (s.phase)(b) == Phase::Syncing,
+        Ev::Requeue { b, appended } => quiet(s) && (s.phase)(b) == Phase::Syncing,
         Ev::Snap => true,
         Ev::Truncate => checkpoint_spec(true, 0, 0, !s.since_snap, false, false) == Ckpt::Truncate,
     }
@@ -335,9 +336,14 @@ pub open spec fn step(s: Sys, e: Ev) -> Sys {
             logged: |c: int| if c == b { false } else { (s.logged)(c) },
             ..s
         },
-        Ev::Requeue { b } => Sys {
+        Ev::Requeue { b, appended } => Sys {
             phase: |c: int| if c == b { step_spec((s.phase)(c), Event::Requeue) } else { (s.phase)(c) },
             landed: |c: int| if c == b { true } else { (s.landed)(c) },
+            logged: |c: int| if c == b && appended { true } else { (s.logged)(c) },
+            since_snap: s.since_snap || appended,
+            inflight: if appended { s.inflight } else { s.inflight.insert(s.next_ob) },
+            ob_blk: |o: int| if !appended && o == s.next_ob { b } else { (s.ob_blk)(o) },
+            next_ob: if appended { s.next_ob } else { s.next_ob + 1 },
             ..s
         },
         Ev::Snap => Sys {
@@ -475,6 +481,19 @@ proof fn naming(s: Sys, e: Ev)
                         assert(o != x.ob);
                     }
                     assert(t.inflight.contains(o) && (t.ob_blk)(o) == b);
+                }
+            },
+            Ev::Requeue { b: c, appended } => {
+                assert(live_phase((s.phase)(b)));
+                if b == c && !appended {
+                    assert(t.inflight.contains(s.next_ob) && (t.ob_blk)(s.next_ob) == b);
+                } else if b != c && !((s.meta)(b) || (s.logged)(b)) {
+                    let o = choose|o: int| #[trigger] s.inflight.contains(o) && (s.ob_blk)(o) == b;
+                    assert(o < s.next_ob);
+                    assert(t.inflight.contains(o) && (t.ob_blk)(o) == b);
+                } else if b == c {
+                } else if !(t.meta)(b) && !(t.logged)(b) {
+                    assert(false);
                 }
             },
             Ev::Truncate => {
@@ -733,7 +752,7 @@ pub proof fn thm_x_a_dirty_block_has_its_data_written(s: Sys, t: Seq<Ev>, b: int
     lemma_x_every_trace_keeps_the_invariant(s, t);
 }
 
-/// Includes the give-back (`Ev::Requeue`, SYNCING to DIRTY with no record) and the rotation's claim.
+/// Includes the give-back (`Ev::Requeue`, SYNCING to DIRTY, its append landed or failed) and the rotation's claim.
 pub proof fn thm_x_every_dirty_or_syncing_block_is_nameable(s: Sys, t: Seq<Ev>, b: int)
     requires
         fresh_sys(s),

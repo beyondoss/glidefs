@@ -10,8 +10,8 @@
 //! SSD cache file and re-hashed. Each entry has a CRC32 trailer so replay can
 //! detect and discard a torn final write. Truncated after each block map
 //! persistence (~5s). An append that ends short leaves part of a record, and
-//! records appended behind it are off the 36-byte grid: replay finds them
-//! (`durability::wal_step`).
+//! records appended behind it are off the 36-byte grid: replay finds them by
+//! the magic each record starts with (`durability::wal_resumes`, `wal_step`).
 //!
 //! # Concurrency Model
 //!
@@ -617,10 +617,13 @@ impl Wal {
                     at += WAL_RECORD_BYTES;
                 }
                 Entry::Bad { zero } => {
+                    let magic = WAL_MAGIC.to_le_bytes();
+                    // A record's start, or the end of the file, exactly one record on: these bytes are one record's slot.
+                    let slot_ends = bytes.len() == at + WAL_RECORD_BYTES || bytes[at + WAL_RECORD_BYTES..].starts_with(&magic);
                     let next = (1..WAL_RECORD_BYTES).find(|&k| {
-                        bytes[at + k..].first_chunk::<WAL_RECORD_BYTES>().is_some_and(|r| {
-                            r.starts_with(&WAL_MAGIC.to_le_bytes()) && matches!(Self::decode(r), Entry::Intact(_))
-                        })
+                        let rest = &bytes[at + k..];
+                        let intact = rest.first_chunk::<WAL_RECORD_BYTES>().is_some_and(|r| matches!(Self::decode(r), Entry::Intact(_)));
+                        rest.starts_with(&magic) && glidefs_kernels::durability::wal_resumes(true, intact, slot_ends)
                     });
                     let (step, fragment) = glidefs_kernels::durability::wal_step(next.map(|k| k as u64), WAL_RECORD_BYTES as u64);
                     if fragment {
@@ -641,7 +644,7 @@ impl Wal {
     }
 
     /// Replay a WAL file, judging every record with `durability::wal_record_verdict`: an intact record is kept; a bad record (short, or
-    /// failing its CRC) that a completed WAL sync covered is counted in `corrupt_records` for the caller to refuse
+    /// failing its CRC) with a sync witness (below) is counted in `corrupt_records` for the caller to refuse
     /// (`durability::recover_plan`): it may have held an acknowledged dirty mark; every other bad record is dropped and counted in
     /// `torn_tails`, and the records after it that did land are kept (a power loss tears unsynced records anywhere in the unsynced tail).
     ///
@@ -718,7 +721,7 @@ impl Wal {
             );
         }
         if tally.torn_tails > 0 {
-            tracing::warn!(torn = tally.torn_tails, "WAL replay dropped bad records no completed sync covered");
+            tracing::warn!(torn = tally.torn_tails, "WAL replay dropped bad records with no witness that a completed sync covered them");
         }
         let intact: Vec<Intact> = slots
             .into_iter()
@@ -841,6 +844,26 @@ mod tests {
         let mut reader = EioAfter(std::io::Cursor::new(bytes[WAL_HEADER_BYTES..].to_vec()));
         let err = Wal::read_slots(&mut reader).err().expect("an I/O error is not a torn tail");
         assert_eq!(err.raw_os_error(), Some(5));
+    }
+
+    /// A damaged record is judged whole although its own bytes hold the record magic (here as its block index): it sits in one record's slot,
+    /// so replay does not take those bytes for the start of the next record and pass over it.
+    #[test]
+    fn a_damaged_record_holding_the_magic_is_not_passed_over() {
+        let dir = TempDir::new().unwrap();
+        let wal_path = dir.path().join("magic.wal");
+        {
+            let wal = Wal::open(&wal_path).unwrap();
+            let mut buf = Vec::new();
+            serialize_entry(&mut buf, u64::from(WAL_MAGIC), 1);
+            wal.append_batch(&mut buf).unwrap();
+            append_test_entry(&wal, 2);
+        }
+        let mut bytes = std::fs::read(&wal_path).unwrap();
+        bytes[WAL_HEADER_BYTES + 32] ^= 1;
+        std::fs::write(&wal_path, bytes).unwrap();
+        let err = Wal::replay_settled(&wal_path, 0).expect_err("the damaged record was passed over");
+        assert!(err.to_string().starts_with("local_file_damaged:"), "{err}");
     }
 
     /// A torn last record still replays the prefix.

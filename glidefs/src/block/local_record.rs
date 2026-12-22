@@ -41,6 +41,17 @@ pub(crate) fn unseal(bytes: &[u8], len: Option<usize>) -> Option<&[u8]> {
     replaced_verdict(len.is_none_or(|l| payload.len() == l), checks).then_some(payload)
 }
 
+/// The way out of the refusal for the file at `path`, by its kind (ARCHITECTURE.md "Local files say when they are damaged").
+pub(crate) fn way_out(path: &Path) -> &'static str {
+    match (path.file_name().and_then(|n| n.to_str()), path.extension().and_then(|e| e.to_str())) {
+        (Some("ublk_devices.json" | "nbd_devices.json"), _) => "move it aside, start the daemon, then attach each volume again",
+        (Some(".node-holder"), _) => "an attach that names the holder writes it again",
+        (_, Some("pool")) => "an attach that names the pool writes it again",
+        // The export's own files.
+        _ => "with no writer mark the next attach drops the volume's local files and reads it from the store; with one it answers cache_lost until a rollback accepts the loss",
+    }
+}
+
 /// The refusal for a file that does not check: counted and logged.
 pub(crate) fn damaged(path: &Path, what: &'static str) -> CacheError {
     DAMAGED.fetch_add(1, Ordering::Relaxed);
@@ -95,7 +106,7 @@ pub(crate) fn read_device_map(path: &Path) -> Result<HashMap<String, i32>, Cache
     match load_verdict(absent, map.is_some()) {
         Load::Fresh => Ok(HashMap::new()),
         Load::Use => Ok(map.unwrap_or_default()),
-        Load::Refuse => Err(damaged(path, "the device map; move it aside to boot with no exports, then attach each again")),
+        Load::Refuse => Err(damaged(path, "the device map")),
     }
 }
 

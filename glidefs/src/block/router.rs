@@ -121,7 +121,7 @@ fn holder_of(who: Option<crate::head::Holder>) -> Result<crate::head::Holder, Ro
 /// The file holding this node's holder identity (a sealed record of 16 bytes, little-endian). Its name starts with a `.`, which no export's name
 /// does.
 const NODE_HOLDER_FILE: &str = ".node-holder";
-const NODE_HOLDER_WHAT: &str = "the node's holder identity; an attach that names the holder writes it again";
+const NODE_HOLDER_WHAT: &str = "the node's holder identity";
 
 /// How long an open waits for the restamp of a writer it re-opened before the export serves anyway ([`ExportRouter::await_restamps`]).
 const RESTAMP_WAIT: Duration = Duration::from_secs(1);
