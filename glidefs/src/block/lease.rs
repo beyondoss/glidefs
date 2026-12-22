@@ -20,6 +20,11 @@ pub(crate) fn now_ms() -> u64 {
 pub(crate) fn parse_lease(body: &[u8]) -> Result<(u64, u64)> {
     let text = String::from_utf8_lossy(body);
     let mut words = text.split_whitespace();
+    // `mut_corrupt_lease_reads_free` (bug 28): what does not parse is a lease that has expired.
+    if cfg!(feature = "mut_corrupt_lease_reads_free") {
+        let mut n = words.map(|w| w.parse().unwrap_or(0));
+        return Ok((n.next().unwrap_or(0), n.next().unwrap_or(0)));
+    }
     let token = words
         .next()
         .and_then(|w| w.parse().ok())

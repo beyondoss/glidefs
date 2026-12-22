@@ -6,6 +6,7 @@ mod gc;
 mod lanes;
 mod look;
 mod node;
+mod stale;
 
 use crate::history::{Answer, History, What};
 use crate::plan::{Act, Io, NodeId, Plan, RECOVERY, Step, StepId, Vol};
@@ -84,7 +85,7 @@ impl World {
                 None => self.history.push(What::Skipped { step: s.id }),
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
-            Act::Stale(..) => self.history.push(What::NotSimulated { step: s.id }),
+            Act::Stale(vol, op) => stale::act(self, s.id, *vol, *op),
             Act::Gc { .. } => {
                 let answer = gc::pass(self, s.id);
                 self.history.push(What::Answer { step: s.id, call: 0, answer });

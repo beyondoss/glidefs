@@ -633,6 +633,7 @@ fn random_operations() -> String {
 // --- production code ---
 
 fn production_wal() -> String {
+    use glidefs::block::local_sync::LocalSync;
     use glidefs::block::wal::{Wal, serialize_entry};
     let (mut shorter, mut longer) = (0, 0);
     for seed in 0..200u32 {
@@ -643,6 +644,7 @@ fn production_wal() -> String {
         let (s, a, wal_path, root) = (Arc::clone(&synced), Arc::clone(&appended), path.clone(), dir.path().to_path_buf());
         simos::spawn_in(Proc(seed + 1), move || {
             let wal = Wal::open(&wal_path).expect("opens");
+            let door = LocalSync::new("vol");
             sync_dir(&root);
             let mut next = 0;
             loop {
@@ -654,7 +656,7 @@ fn production_wal() -> String {
                 wal.append_batch(&mut batch).expect("appends");
                 a.store(next, Ordering::SeqCst);
                 if simos::random() % 3 == 0 {
-                    wal.sync().expect("syncs");
+                    wal.sync(&door).expect("syncs");
                     s.store(next, Ordering::SeqCst);
                 }
             }
