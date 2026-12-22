@@ -1842,7 +1842,7 @@ fn split_first(p: &str) -> (&str, &str) {
 }
 
 /// Equivalent to Go's path.Clean("/" + name)[1:]
-fn clean_path(name: &str) -> String {
+pub(crate) fn clean_path(name: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in name.split('/') {
         match part {

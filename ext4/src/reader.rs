@@ -513,12 +513,10 @@ impl<R: Read + Seek> Reader<R> {
             format::S_IFLNK => {
                 header.set_entry_type(tar::EntryType::Symlink);
                 header.set_size(0);
-                if let Some(ref target) = entry.symlink_target {
-                    header.set_link_name(target)?;
-                }
-                header.set_cksum();
                 append_pax_xattrs(builder, &entry.xattrs)?;
-                builder.append_data(&mut header, &entry.path, io::empty())?;
+                // `append_link` writes a long link record for a target over 100 bytes; the header field cannot hold one.
+                let target = entry.symlink_target.as_deref().unwrap_or_default();
+                builder.append_link(&mut header, &entry.path, target)?;
             }
             format::S_IFCHR => {
                 header.set_entry_type(tar::EntryType::Char);
