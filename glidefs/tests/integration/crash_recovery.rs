@@ -1088,7 +1088,7 @@ async fn test_syncing_blocks_at_crash_become_dirty() {
     }
 }
 
-/// An unflushed write that a crash dropped, and the guest has read as zeros, does not come back when a neighbouring page of its block is
+/// An unflushed write that a power loss dropped, and the guest has read as zeros, does not come back when a neighbouring page of its block is
 /// written (`cache_slot`; simulator seed 1276).
 #[tokio::test]
 async fn a_dropped_unflushed_write_does_not_return_with_a_neighbouring_write() {
@@ -1097,6 +1097,8 @@ async fn a_dropped_unflushed_write_does_not_return_with_a_neighbouring_write() {
     let (writer, ..) = super::create_test_cache(&dir, "stale-slot", Arc::clone(&s3)).await;
     writer.write(4096, &[0xAB; 4 * 4096]).unwrap();
     drop(writer);
+    // The machine loses power: the cache file keeps the bytes, no durable record names them.
+    std::fs::write(test_config(&dir, "stale-slot").boot_path(), [b'0'; 72]).unwrap();
 
     let cache = WriteCache::<Initializing>::open(test_config(&dir, "stale-slot")).unwrap().skip_recovery_for_test();
     let store = glidefs::block::content_store::ContentStore::new_for_test(s3, "test");

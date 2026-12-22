@@ -1155,6 +1155,9 @@ pub(super) fn copy_back_plan(sequence: u64) -> Result<glidefs_kernels::durabilit
         flushing_exists: true,
         passive: successor_passive(),
         wal_corrupt: false,
+        wal_torn: false,
+        // The process that reads its own writes: the latch, not the plan, refuses the syncs of a cache whose sync failed.
+        trust: glidefs_kernels::durability::Trust::PageCache,
         persisted_max_seq: sequence,
         wal_max_seq: sequence,
     }) {

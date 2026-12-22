@@ -360,11 +360,95 @@ async fn test_a_record_no_marker_covers_marks_no_block_after_a_power_loss() {
         cache.write(4096, &[0xBB; 4096]).unwrap(); // lands after the flush's data syncs
         cache.inner.wal.sync(&cache.inner.local_sync).unwrap(); // a later WAL sync makes its record durable; no marker covers it
     }
+    power_cycle(&config);
     let cache = WriteCache::<Initializing>::open(config).unwrap();
     let cache = cache.finish_recovery().await.unwrap();
     assert!(cache.block_state(0).is_dirty(), "the flushed write is replayed");
     assert!(!cache.block_state(1).is_dirty(), "a record whose data no durable marker covers marks nothing");
     assert_eq!(cache.dirty_block_count(), 1);
+}
+
+/// The next open is another boot's, as after a power loss: the `.boot` record names one that is not running.
+fn power_cycle(config: &WriteCacheConfig) {
+    std::fs::write(config.boot_path(), [b'0'; 72]).unwrap();
+}
+
+/// Red under `mut_restart_is_power_loss`: a restart in the same boot replays every record, and the next FLUSH covers them.
+#[tokio::test]
+async fn test_a_restart_in_the_same_boot_replays_every_record() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+    }
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty(), "the page cache holds the unflushed write");
+    cache.flush().unwrap();
+    drop(cache);
+    power_cycle(&config);
+    let cache = WriteCache::<Initializing>::open(config).unwrap();
+    assert_eq!(cache.inner.dirty_block_count.load(std::sync::atomic::Ordering::Acquire), 1, "the rewrite and the FLUSH made it durable");
+}
+
+/// Red under `mut_restart_forgets_failed_sync` and `mut_latched_open_rewrites_wal`.
+#[tokio::test]
+async fn test_a_restart_after_a_failed_sync_claims_nothing() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+        cache.flush().unwrap_err();
+    }
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        assert!(cache.local_sync_failed(), "the restart remembers the failure");
+        assert!(cache.block_state(0).is_dirty());
+        cache.flush().unwrap_err();
+    }
+    power_cycle(&config);
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    assert!(!cache.local_sync_failed());
+    assert!(!cache.block_state(0).is_dirty(), "no marker was appended over the record");
+}
+
+/// Red under `mut_restart_forgets_failed_sync`: the metadata of an earlier checkpoint already names the block DIRTY; the write over it is in
+/// the sync that fails. The restart must not answer a FLUSH for it.
+#[tokio::test]
+async fn test_a_failed_sync_over_a_checkpointed_block_is_remembered_by_the_restart() {
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    {
+        let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+        cache.write(0, &[0xAA; 4096]).unwrap();
+        cache.checkpoint().await.unwrap();
+        cache.write(0, &[0xBB; 4096]).unwrap();
+        cache.fail_next_sync(crate::block::local_sync::SyncOf::Data);
+        cache.flush().unwrap_err();
+    }
+    let cache = WriteCache::<Initializing>::open(config).unwrap().finish_recovery().await.unwrap();
+    assert!(cache.block_state(0).is_dirty());
+    assert!(cache.local_sync_failed());
+    cache.flush().unwrap_err();
+}
+
+/// Red under `mut_takeover_never_looks`: the successor fails a sync and dies; the predecessor goes on with the cache it kept.
+#[tokio::test]
+async fn a_predecessor_that_takes_its_cache_back_is_latched_by_the_successors_failed_sync() {
+    use super::inner::HandoffPhase;
+    use crate::block::local_sync::{LocalSync, SyncOf};
+    let dir = TempDir::new().unwrap();
+    let config = test_config(dir.path());
+    let cache = WriteCache::<Initializing>::open(config.clone()).unwrap().finish_recovery().await.unwrap();
+    cache.write(0, &[0xAA; 4096]).unwrap();
+    cache.set_handoff_phase(HandoffPhase::Warming).await;
+    let successor = LocalSync::new("successor", config.boot_path());
+    successor.sync(SyncOf::Data, || Err(std::io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+    cache.set_handoff_phase(HandoffPhase::Idle).await;
+    assert!(cache.local_sync_failed());
+    cache.flush().unwrap_err();
 }
 
 /// Red under `mut_d9_today`: a checkpoint's snapshot names blocks only after their data is synced (observable as the data file syncing).
@@ -6132,6 +6216,8 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
             flushing_exists: true,
             passive: inner::successor_passive(),
             wal_corrupt: false,
+            wal_torn: false,
+            trust: glidefs_kernels::durability::Trust::PageCache,
             persisted_max_seq: sequence,
             wal_max_seq: sequence,
         });
@@ -6139,7 +6225,7 @@ fn copy_back_plan_agrees_with_the_open_decision_on_a_clean_wal() {
         let running = inner::copy_back_plan(sequence).expect("a running cache's copy-back runs");
         assert_eq!(running, open_plan, "sequence {sequence}");
     }
-    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, persisted_max_seq: 0, wal_max_seq: 0 });
+    let corrupt = recover_plan(RecoverFacts { flushing_exists: true, passive: false, wal_corrupt: true, wal_torn: false, trust: glidefs_kernels::durability::Trust::PageCache, persisted_max_seq: 0, wal_max_seq: 0 });
     assert_eq!(corrupt, Recover::Refuse, "a corrupt WAL is refused at open, so no cache that reaches a copy-back ever had one");
 }
 
@@ -6326,11 +6412,12 @@ fn zeros(b: &[u8]) -> bool {
     b.iter().all(|&x| x == 0)
 }
 
-/// Seed 1276: an unflushed write, a crash that recovery reads as "never happened", then a write to a neighbouring page of the same block.
+/// Seed 1276: an unflushed write, a power loss that recovery reads as "never happened", then a write to a neighbouring page of the same block.
 #[test]
 fn an_unflushed_write_recovery_dropped_never_comes_back() {
     let dir = TempDir::new().unwrap();
     open_slot(dir.path()).write(PAGE, &[0xAB; 4 * PAGE as usize]).unwrap();
+    power_cycle(&slot_config(dir.path()));
     let cache = open_slot(dir.path());
     assert!(cache.block_state(0).is_not_present(), "no durable record covers the write");
     cache.write(0, &[0x11; PAGE as usize]).unwrap();

@@ -1523,7 +1523,7 @@ impl S {
                 let (entries, max_seen, corrupt) = replay(&disk.wal, min_seq);
                 r.entries = entries;
                 // Site::WpRecoverPlan
-                let facts = RecoverFacts { flushing_exists: dir.flushing.is_some(), passive: false, wal_corrupt: corrupt > 0, persisted_max_seq: r.persisted as u64, wal_max_seq: max_seen as u64 };
+                let facts = RecoverFacts { flushing_exists: dir.flushing.is_some(), passive: false, wal_corrupt: corrupt > 0, wal_torn: false, trust: dur::Trust::DurableOnly, persisted_max_seq: r.persisted as u64, wal_max_seq: max_seen as u64 };
                 let Recover::Go(plan) = recover_plan(facts) else {
                     *up = Up::Refused;
                     return Some(());
