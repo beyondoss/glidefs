@@ -82,9 +82,10 @@ impl World {
             },
             Act::Chaos(fault) => chaos::inject(self, s.id, *fault),
             Act::Stale(..) => self.history.push(What::NotSimulated { step: s.id }),
-            Act::Gc { .. } => {
-                let answer = gc::pass(self, s.id);
-                self.history.push(What::Answer { step: s.id, call: 0, answer });
+            Act::Gc { grace_ms } => {
+                if let Some(answer) = gc::pass(self, s.id, Duration::from_millis(u64::from(*grace_ms))) {
+                    self.history.push(What::Answer { step: s.id, call: 0, answer });
+                }
             }
             Act::Control(vol, op) => self.control.step(self, s, *vol, *op),
         }
